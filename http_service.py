@@ -7238,6 +7238,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         self._agent_task_cache = {}
         self._agent_own_cache = {}
         self._request_reads = {}
+        self._wait_scope_at_read = None
         # What the answer to a lock wait that runs out depends on: whether the route had begun
         # (before it, nothing can have been carried out), which route, and whether a key came.
         begun = None
@@ -7292,8 +7293,22 @@ class ApiHandler(BaseHTTPRequestHandler):
             if status is not None:              # None: the route sent its own answer (a file download)
                 if status < 400 and method in WRITE_METHODS and ctx.principal is not None:
                     self.service.complete_activity(ctx.principal)
+                if name == 'agents_me_wait':
+                    status, response = self._finalize_wait(ctx, status, response)
                 self._send_json(status, response)
         except HttpError as error:
+            if begun is not None and begun[0] == 'agents_me_wait' \
+                    and self._wait_scope_at_read is not None:
+                try:
+                    status, response = self._finalize_wait(ctx, error.status, error.body(request_id))
+                except HttpError as current_error:
+                    error = current_error
+                else:
+                    if status >= 400:
+                        self._note_denied(error, request_id)
+                        self._retry_after = getattr(error, 'retry_after', None)
+                    self._send_json(status, response)
+                    return
             self._note_denied(error, request_id)
             self._retry_after = getattr(error, 'retry_after', None)
             self._send_json(error.status, error.body(request_id))
@@ -12124,6 +12139,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         import waiting
         from work import move_decision
         agent = self.service.agent_for_credential(ctx.principal)
+        self._wait_scope_at_read = self._wait_scope(ctx.principal, agent)
         actor = agent.get('actor') or agent.get('id')
         refuse_ambiguous_query(urlsplit(self.path).query, ('form', 'since', 'idle_minutes', 'timeout', 'comments'))
         # Both forms share this query, so a malformed threshold is refused even on the
@@ -12248,6 +12264,49 @@ class ApiHandler(BaseHTTPRequestHandler):
                                   'never sleeps and schedules nothing. --since is the caller\'s '
                                   'own memory of the last fingerprint it acted on.')
         return 200, view
+
+    def _wait_scope(self, principal, agent=None):
+        """Current wait authority, using the entry predicates, without tracker I/O.
+
+        No authority or caller result survives a request. The outer lock makes the
+        credential, memberships and coordinator grants one authority snapshot.
+        """
+        with self.service.store.lock:
+            agent = agent if agent is not None else self.service.agent_for_credential(principal)
+            self.service.revalidate_authority(principal)
+            projects = []
+            for project in sorted(set(agent.get('projects') or [])):
+                rights = []
+                for capability in (CAP_READ, CAP_COORDINATE):
+                    try:
+                        _project, role = self.service.check_authority(principal, project, capability)
+                    except HttpError as error:
+                        if error.status not in (403, 404):
+                            raise
+                    else:
+                        rights.append((capability, role))
+                projects.append((project, tuple(rights)))
+            return (agent.get('id'), agent.get('actor'), tuple(projects))
+
+    def _finalize_wait(self, ctx, status, response):
+        """Discard a projection if its authority changed before it could be sent.
+
+        Rebuilding uses the same entry route, including its legacy empty worker
+        response. It never sleeps again and clears all request-local read memos.
+        Persistent scope churn is unavailable, never an old authorized payload.
+        """
+        for _attempt in range(3):
+            if self._wait_scope(ctx.principal) == self._wait_scope_at_read:
+                return status, response
+            self._agent_task_cache = {}
+            self._request_reads = {}
+            query = ctx.query
+            try:
+                ctx.query = dict(query, timeout='0')
+                status, response = self.agents_me_wait(ctx)
+            finally:
+                ctx.query = query
+        raise busy()
 
     def _agent_coordinator_wait(self, ctx, agent):
         """Live project grants bound this read, never the service's host identity."""
