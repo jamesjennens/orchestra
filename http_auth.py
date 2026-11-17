@@ -3046,6 +3046,14 @@ class Service:
                                 allow_self_user=None, moment=None):
         moment = self._expiry_now() if moment is None else moment
         self._refresh_authority(principal, moment=moment)
+        return self._decide_authority_locked(principal, project_id, capability,
+                                             allow_self_user=allow_self_user, moment=moment)
+
+    def _decide_authority_locked(self, principal, project_id, capability, *,
+                                 allow_self_user=None, moment=None):
+        """Decide one capability after live validation under the caller's store lock (kittrial-5bb.207 candidate B,
+        with .592's request ``moment``)."""
+        moment = self._expiry_now() if moment is None else moment
         try:
             decision = decide(self.state,
                               authority_request(principal, project_id, capability,
@@ -6659,13 +6667,44 @@ class Service:
 
     def agent_for_credential(self, principal, moment=None):
         """The agent behind an agent credential, for ``GET /v1/agents/me``."""
-        if principal is None or principal.via != 'credential' or not principal.agent_id:
-            raise forbidden('An agent credential is required')
         with self.store.lock:
             moment = self._expiry_now() if moment is None else moment
-            self._refresh_authority(principal, moment=moment)
-            agent = self._agent(principal.agent_id)
-            return self.agent_view(agent, principal, moment=moment)
+            return self.agent_view(self._credential_agent(principal, moment=moment), principal, moment=moment)
+
+    def _credential_agent(self, principal, moment=None):
+        """The shared live validator; caller holds the authority lock."""
+        if principal is None or principal.via != 'credential' or not principal.agent_id:
+            raise forbidden('An agent credential is required')
+        self._refresh_authority(principal, moment=moment)
+        return self._agent(principal.agent_id)
+
+    def agent_wait_authority(self, principal):
+        """Read the small wait identity and scope from one live authority view."""
+        with self.store.lock:
+            moment = self._expiry_now()
+            agent = self._credential_agent(principal, moment=moment)
+            identity = {'id': agent['id'], 'actor': self.agent_actor(agent),
+                        'projects': list(agent.get('projects') or []),
+                        'role': agent.get('role')}
+            projects = []
+            for project in sorted(set(identity['projects'])):
+                rights = []
+                for capability in (CAP_READ, CAP_COORDINATE):
+                    try:
+                        _project, role = self._decide_authority_locked(principal, project, capability,
+                                                                       moment=moment)
+                    except HttpError as error:
+                        if error.status not in (403, 404):
+                            raise
+                    else:
+                        rights.append((capability, role))
+                projects.append((project, tuple(rights)))
+            # Time can advance while deciding rights even though authority writes
+            # cannot interleave. Refuse if the credential expired during this phase.
+            self._refresh_authority(principal)
+            scope = (identity['id'], identity['actor'], tuple(projects),
+                     tuple(principal.scopes), principal.credential_project)
+            return identity, scope
 
     def update_agent(self, principal, agent_id, payload, request_id=None):
         if principal is None or principal.via == 'credential':

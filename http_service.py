@@ -7082,21 +7082,32 @@ class WaitSlots:
         self._lock = threading.Lock()
         self._total = 0
         self._by_key = {}
+        self._by_address = {}
+        self._key_addresses = {}
 
-    def take(self, key, total_cap, key_cap):
+    def take(self, key, total_cap, key_cap, address=None, address_cap=None):
         with self._lock:
             if self._total >= total_cap or self._by_key.get(key, 0) >= key_cap:
                 return False
+            if address_cap is not None and self._by_address.get(address, 0) >= address_cap:
+                return False
             self._total += 1
             self._by_key[key] = self._by_key.get(key, 0) + 1
+            self._key_addresses.setdefault(key, []).append(address)
+            self._by_address[address] = self._by_address.get(address, 0) + 1
             return True
 
     def release(self, key):
         with self._lock:
             self._total -= 1
             self._by_key[key] -= 1
+            address = self._key_addresses[key].pop()
+            self._by_address[address] -= 1
+            if not self._by_address[address]:
+                del self._by_address[address]
             if not self._by_key[key]:
                 del self._by_key[key]
+                del self._key_addresses[key]
 
 
 class ApiHandler(BaseHTTPRequestHandler):
@@ -12138,8 +12149,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         """
         import waiting
         from work import move_decision
-        agent = self.service.agent_for_credential(ctx.principal)
-        self._wait_scope_at_read = self._wait_scope(ctx.principal, agent)
+        agent, self._wait_scope_at_read = self.service.agent_wait_authority(ctx.principal)
         actor = agent.get('actor') or agent.get('id')
         refuse_ambiguous_query(urlsplit(self.path).query, ('form', 'since', 'idle_minutes', 'timeout', 'comments'))
         # Both forms share this query, so a malformed threshold is refused even on the
@@ -12265,29 +12275,6 @@ class ApiHandler(BaseHTTPRequestHandler):
                                   'own memory of the last fingerprint it acted on.')
         return 200, view
 
-    def _wait_scope(self, principal, agent=None):
-        """Current wait authority, using the entry predicates, without tracker I/O.
-
-        No authority or caller result survives a request. The outer lock makes the
-        credential, memberships and coordinator grants one authority snapshot.
-        """
-        with self.service.store.lock:
-            agent = agent if agent is not None else self.service.agent_for_credential(principal)
-            self.service.revalidate_authority(principal)
-            projects = []
-            for project in sorted(set(agent.get('projects') or [])):
-                rights = []
-                for capability in (CAP_READ, CAP_COORDINATE):
-                    try:
-                        _project, role = self.service.check_authority(principal, project, capability)
-                    except HttpError as error:
-                        if error.status not in (403, 404):
-                            raise
-                    else:
-                        rights.append((capability, role))
-                projects.append((project, tuple(rights)))
-            return (agent.get('id'), agent.get('actor'), tuple(projects))
-
     def _finalize_wait(self, ctx, status, response):
         """Discard a projection if its authority changed before it could be sent.
 
@@ -12296,7 +12283,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         Persistent scope churn is unavailable, never an old authorized payload.
         """
         for _attempt in range(3):
-            if self._wait_scope(ctx.principal) == self._wait_scope_at_read:
+            _agent, scope = self.service.agent_wait_authority(ctx.principal)
+            if scope == self._wait_scope_at_read:
                 return status, response
             self._agent_task_cache = {}
             self._request_reads = {}
@@ -12325,43 +12313,57 @@ class ApiHandler(BaseHTTPRequestHandler):
         comments = ctx.query.get('comments')
         if comments is not None and comments != 'others':
             raise HttpError(400, 'invalid_request', 'comments must be others')
+        key = None
+        if timeout and since is not None:
+            # Entry authority is checked before a capacity answer, but no project
+            # projection is done until a slot has been reserved.
+            if not any(any(capability == CAP_COORDINATE for capability, _role in rights)
+                       for _project, rights in self._wait_scope_at_read[2]):
+                raise forbidden('A current project coordinator grant is required for coordinator wait')
+            key = ctx.principal.credential_id
+            if not self._take_wait_slot(key):
+                self._retry_after = 5
+                return 200, {'schema': waiting.WAIT_SCHEMA, 'form': 'coordinator',
+                             'agent': agent.get('id'), 'fingerprint': since, 'changed': False,
+                             'wait': {'blocked': False, 'reason': 'busy'}}
         began = time.monotonic()
-        view = self._coordinator_pass(ctx, agent, idle_minutes, comments is not None, since)
-        cost = time.monotonic() - began
-        # A baseline read (no since) has nothing to wait for, so it never blocks.
-        if timeout == 0 or since is None or view['changed']:
-            return 200, view
-        key = agent.get('id')
-        if not self._wait_slots.take(key, self.WAIT_GLOBAL_CAP, self.WAIT_PER_CREDENTIAL):
-            view['wait'] = {'blocked': False, 'reason': 'busy'}
-            return 200, view
         try:
-            # A soft bound, not a hard one: the deadline counts from before the first read (not from
-            # authentication or admission), and a pass only starts when the slowest pass so far
-            # still fits in what is left. A pass slower than every earlier one, or a loaded
-            # backend, can overrun it because nothing interrupts a read. wait.seconds says so.
+            view = self._coordinator_pass(ctx, agent, idle_minutes, comments is not None, since)
+            cost = time.monotonic() - began
+            if timeout == 0 or since is None or view['changed']:
+                return 200, view
+            # Soft bound: a slower pass can overrun it. Nothing is held during
+            # sleep except this request's admission slot and connection.
             deadline = began + timeout
             pause = self._wait_pause(deadline, cost)
             while pause > 0:
-                # Nothing is held here: no lock, no transaction and no backend read while asleep.
                 if not self._sleep_unless_gone(pause):
                     break
-                # Each pass re-decides the caller's authority; a revoked credential or a lost
-                # grant raises here and the wait ends with that refusal. Each pass takes its own clock
-                # reading (kittrial-5bb.592 r5): the request's first one must not stand for a long wait.
+                # Each pass re-decides the caller's authority (one atomic phase, kittrial-5bb.207 candidate B); a
+                # revoked credential or a lost grant raises here and the wait ends with that refusal. Each pass takes
+                # its own clock reading (kittrial-5bb.592 r5): the request's first one must not stand for a long wait.
                 self.service.begin_request_clock()
-                agent = self.service.agent_for_credential(ctx.principal)
+                agent, self._wait_scope_at_read = self.service.agent_wait_authority(ctx.principal)
                 pass_began = time.monotonic()
                 view = self._coordinator_pass(ctx, agent, idle_minutes, comments is not None, since)
                 cost = max(cost, time.monotonic() - pass_began)
                 if view['changed']:
                     break
                 pause = self._wait_pause(deadline, cost)
+            view['wait'] = {'blocked': True, 'timed_out': not view['changed'],
+                            'seconds': round(time.monotonic() - began, 1)}
+            return 200, view
         finally:
-            self._wait_slots.release(key)
-        view['wait'] = {'blocked': True, 'timed_out': not view['changed'],
-                        'seconds': round(time.monotonic() - began, 1)}
-        return 200, view
+            if key is not None:
+                self._wait_slots.release(key)
+
+    def _take_wait_slot(self, key):
+        """Share credential/global/address headroom between both hold forms."""
+        total_cap = min(self.WAIT_GLOBAL_CAP,
+                        int(getattr(self.server, 'connection_limit', CONNECTION_LIMIT)) // 2)
+        address_cap = int(getattr(self.server, 'address_limit', ADDRESS_LIMIT)) // 2
+        return self._wait_slots.take(key, total_cap, self.WAIT_PER_CREDENTIAL,
+                                     address_group(self._source()), address_cap)
 
     WAIT_TIMEOUT_MAX = 50
     WAIT_INTERVAL = 5.0
