@@ -369,5 +369,104 @@ class WaitingWebPageNodeTests(unittest.TestCase):
         self.assertIn('1 owner NOT reached', obs['overviewBannerText'])
 
 
+class Slice2R8HttpCounterexampleTests(WaitingHttpRouteTests):
+    """Counterexamples for items 1 (fail-visible summaries), 2 (one-lock authorize+write),
+    and 5 (/me/work cache role promotion & demotion)."""
+
+    def _seed_coord_wait(self):
+        self._plant_wait(self.task_coord, self.ids['carl'], waiting_on='coordinator', hours_ago=6, expect_hours=2)
+        listed = self.request('GET', f'/v1/projects/{self.project}/waiting', token=self.cora)
+        self.assertEqual(200, listed.status, listed.data)
+        return listed.data['items'][0]['episode_id']
+
+    def test_item1_summaries_report_unavailable_when_waiting_read_fails(self):
+        """Item 1: overdue_escalations and /me/work waiting_on_you must surface unavailable
+        rather than reporting silent zeros when waiting_read raises HttpError."""
+        from unittest import mock
+        import http_service
+        self._seed_coord_wait()
+        with mock.patch.object(self.backend, 'waiting_read',
+                               side_effect=http_service.HttpError(403, 'forbidden', 'blocked')):
+            proj = self.request('GET', f'/v1/projects/{self.project}', token=self.cora)
+            self.assertEqual(200, proj.status, proj.data)
+            self.assertTrue(proj.data['overdue_escalations'].get('unavailable'), proj.data['overdue_escalations'])
+            me = self.request('GET', '/v1/me/work', token=self.cora)
+            self.assertEqual(200, me.status, me.data)
+            woy = me.data['waiting_on_you']
+            self.assertTrue(woy.get('unavailable'), woy)
+
+    def test_item2_in_process_snooze_holds_one_lock_across_authorize_and_write(self):
+        """Item 2 (one-lock): live coordinate authorization and in-process snooze write must
+        occur within one continuous store.lock acquisition (zero release between them)."""
+        ep = self._seed_coord_wait()
+        real_lock = self.service.store.lock
+        orig_write = self.backend.waiting_snooze
+
+        class TrackingLock:
+            def __init__(self, inner):
+                self._inner = inner
+                self.depth = 0
+            def __enter__(self):
+                self._inner.__enter__()
+                self.depth += 1
+                return self
+            def __exit__(self, *args):
+                self.depth -= 1
+                return self._inner.__exit__(*args)
+
+        tracker = TrackingLock(real_lock)
+        depth_at_write = []
+
+        def wrapped_write(*args, **kwargs):
+            depth_at_write.append(tracker.depth)
+            return orig_write(*args, **kwargs)
+
+        self.service.store.lock = tracker
+        try:
+            self.backend.waiting_snooze = wrapped_write
+            until = _iso(self._now_dt() + timedelta(hours=6))
+            res = self.request(
+                'POST', f'/v1/projects/{self.project}/waiting/snooze',
+                {'task': self.task_coord, 'episode_id': ep, 'reason': 'One lock', 'until': until},
+                token=self.cora, key='one-lock-key-1',
+            )
+        finally:
+            self.backend.waiting_snooze = orig_write
+            self.service.store.lock = real_lock
+        self.assertEqual(201, res.status, res.data)
+        self.assertEqual(depth_at_write, [1], f'waiting_snooze ran outside _mutate lock: {depth_at_write}')
+
+    def test_item5_my_work_waiting_reflects_promotion_and_demotion_immediately(self):
+        """Item 5 (cache-scope): promoting a contributor to coordinator and demoting back
+        must immediately update /v1/me/work waiting_on_you (never serve stale cached scope)."""
+        self._seed_coord_wait()
+        rory_uid = self.ids['rory']
+        prev_ttl = getattr(self.backend, 'READ_CACHE_SECONDS', 0)
+        self.backend.READ_CACHE_SECONDS = 20
+        try:
+            before = self.request('GET', '/v1/me/work', token=self.rory)
+            self.assertEqual(200, before.status, before.data)
+            self.assertEqual(0, before.data['waiting_on_you']['total'])
+
+            prom = self.request('PUT', f'/v1/projects/{self.project}/members/{rory_uid}',
+                                {'role': 'coordinator'}, token=self.olive)
+            self.assertEqual(200, prom.status, prom.data)
+            after_prom = self.request('GET', '/v1/me/work', token=self.rory)
+            self.assertEqual(200, after_prom.status, after_prom.data)
+            self.assertEqual(1, after_prom.data['waiting_on_you']['total'],
+                             'promoted coordinator received stale cached 0 count')
+
+            dem = self.request('PUT', f'/v1/projects/{self.project}/members/{rory_uid}',
+                               {'role': 'contributor'}, token=self.olive)
+            self.assertEqual(200, dem.status, dem.data)
+            after_dem = self.request('GET', '/v1/me/work', token=self.rory)
+            self.assertEqual(200, after_dem.status, after_dem.data)
+            self.assertEqual(0, after_dem.data['waiting_on_you']['total'],
+                             'demoted contributor received stale cached coordinator rows')
+            self.assertEqual([], after_dem.data['waiting_on_you']['items'])
+        finally:
+            self.backend.READ_CACHE_SECONDS = prev_ttl
+
+
 if __name__ == '__main__':
     unittest.main()

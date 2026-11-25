@@ -2993,7 +2993,7 @@ class InProcessBackend:
         root = getattr(self, 'root', None)
         if root is not None:
             cand = Path(root) / 'projects' / project_id
-            if cand.is_dir():
+            if not cand.is_symlink() and cand.is_dir():
                 pdir = cand
         if not isinstance(registry, dict):
             registry = {'schema_version': 1, 'records': {}}
@@ -3069,20 +3069,24 @@ class InProcessBackend:
                     'id': cid, 'issue_id': tid, 'author': actor, 'text': text, 'created_at': stamp,
                 })
                 return cid
+            task_row_for_comments = self.state.get('tasks', {}).get(target_task)
+            task_comments = list(task_row_for_comments.get('comments') or ()) if isinstance(task_row_for_comments, dict) else None
             try:
                 result = wait_snooze.apply(
                     body, actor=actor, actor_display=actor_display or actor,
                     caller_user_id=principal.user_id if principal is not None else None,
                     wait_record=found, now=now, journal=pdir,
-                    existing_entries=snoozes.get(target_ep, ()),
+                    existing_entries=snoozes.get(target_ep, ()) if pdir is None else None,
                     resolver=computed['resolver'], authority_state=self.service.state,
                     project=project_id, is_human_project_owner=is_human_owner,
-                    write_comment=write_comment,
+                    write_comment=write_comment, task_comments=task_comments,
                 )
+            except wait_snooze.SnoozeUncertain:
+                raise UncertainOutcome() from None
             except wait_snooze.SnoozeRefusal as exc:
                 code = {403: 'forbidden', 404: 'not_found', 409: 'conflict', 422: 'invalid'}.get(exc.status, 'invalid')
                 raise HttpError(exc.status, code, str(exc)) from None
-            if pdir is None:
+            if pdir is None and not result.get('replayed'):
                 self.state.setdefault('wait_snoozes', {}).setdefault(project_id, {}).setdefault(
                     result['payload']['episode_id'], []
                 ).append(result['payload'])
@@ -4850,6 +4854,8 @@ class EndpointBackend:
                                authority=authority, require_authority=True,
                                extra={'payload': dict(body), 'actor_display': actor_display or actor})
         snooze_status = (reply.get('snooze_status') or reply.get('records_status')) if isinstance(reply, dict) else None
+        if isinstance(reply, dict) and reply.get('returncode') == 2 and snooze_status == 503:
+            raise UncertainOutcome()
         if isinstance(reply, dict) and reply.get('returncode') == 2 and snooze_status in (403, 404, 409, 422):
             status = int(snooze_status)
             code = {403: 'forbidden', 404: 'not_found', 409: 'conflict', 422: 'invalid'}.get(status, 'invalid')
@@ -10934,6 +10940,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         empty = {
             'total': 0, 'overdue_count': 0, 'unreached_count': 0,
             'project_visible_count': 0, 'silent_count': 0, 'snoozed_count': 0,
+            'unavailable': False,
         }
         if not hasattr(self.backend, 'waiting_read'):
             return empty
@@ -10943,10 +10950,10 @@ class ApiHandler(BaseHTTPRequestHandler):
                 project_id, ctx.principal, ['--all', '--limit', '1'],
                 self._lanes_actor(ctx.principal), scope,
             )
-        except HttpError:
-            return empty
+        except HttpError as error:
+            return {**empty, 'unavailable': True, 'error': error.code}
         if not isinstance(read, dict):
-            return empty
+            return {**empty, 'unavailable': True, 'error': 'unexpected_shape'}
         return {
             'total': int(read.get('total') or 0),
             'overdue_count': int(read.get('overdue_count') or 0),
@@ -10954,6 +10961,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             'project_visible_count': int(read.get('project_visible_count') or 0),
             'silent_count': int(read.get('silent_count') or 0),
             'snoozed_count': int(read.get('snoozed_count') or 0),
+            'unavailable': False,
         }
 
     def _may_set_agent_approval(self, ctx):
@@ -17386,7 +17394,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         pid = ctx.params['pid']
         self._project(ctx, CAP_COORDINATE)
         payload = dict(ctx.payload or {})
-        task_label = payload.get('task') if isinstance(payload.get('task'), str) else '?'
+        raw_task = payload.get('task') if isinstance(payload.get('task'), str) else ''
+        task_label = raw_task[:80] if (raw_task and SAFE_ID.fullmatch(raw_task)) else '?'
         actor = self._lanes_actor(ctx.principal)
         actor_display = ctx.principal.display_name or actor
 
@@ -17398,8 +17407,8 @@ class ApiHandler(BaseHTTPRequestHandler):
 
         return self._mutate(
             ctx, 'waiting.snooze', pid, write, capability=CAP_COORDINATE,
-            status=201, serialize=False,
-            reason='task %s' % task_label[:80],
+            status=201, serialize=not isinstance(self.backend, EndpointBackend),
+            reason='task %s' % task_label,
         )
 
     @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/waiting/metrics')
@@ -17736,7 +17745,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                     if not p.get('archived') and principal.user_id in (p.get('members') or [])]
         truncated = len(projects) > ME_WORK_MAX_PROJECTS
         assigned, to_review, unavailable, classified = [], [], [], []
-        waiting_items, waiting_silent = [], []
+        waiting_items, waiting_silent, waiting_unavailable = [], [], []
         waiting_totals = {'total': 0, 'overdue_count': 0, 'unreached_count': 0,
                           'snoozed_count': 0, 'silent_lanes_count': 0}
         generated_at = now_iso(self.service._now())
@@ -17762,15 +17771,20 @@ class ApiHandler(BaseHTTPRequestHandler):
                             pid, principal, ['--on-me', '--limit', str(MAX_PAGE)],
                             actor, wait_scope,
                         )
-                    except HttpError:
-                        return None
+                    except HttpError as err:
+                        return {'_unavailable': err.code}
                     if not isinstance(wread, dict):
-                        return None
+                        return {'_unavailable': 'unexpected_shape'}
                     wbody = dict(wread)
                     self._waiting_display_names(wbody, pid)
                     return wbody
-                wbody = self._cached_read('waiting-on-me', project['id'], _load_waiting, shared=True)
-                if isinstance(wbody, dict):
+                # Per-request memo only (shared=False): waiting-on-me depends on live role,
+                # coordinator grant, and lane ownership, so cross-request caching would serve
+                # stale scope after promotion or demotion.
+                wbody = self._cached_read('waiting-on-me', project['id'], _load_waiting, shared=False)
+                if isinstance(wbody, dict) and '_unavailable' in wbody:
+                    waiting_unavailable.append({'project': project['id'], 'reason': wbody['_unavailable']})
+                elif isinstance(wbody, dict):
                     waiting_totals['total'] += int(wbody.get('total') or 0)
                     waiting_totals['overdue_count'] += int(wbody.get('overdue_count') or 0)
                     waiting_totals['unreached_count'] += int(wbody.get('unreached_count') or 0)
@@ -17861,6 +17875,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             'silent_lanes_count': waiting_totals['silent_lanes_count'],
             'items': waiting_items[:MAX_PAGE],
             'silent': waiting_silent[:MAX_PAGE],
+            'unavailable': waiting_unavailable,
         }
         return 200, {'assigned': self._task_views(assigned[:MAX_PAGE]),
                      'to_review': self._task_views(to_review[:MAX_PAGE]),

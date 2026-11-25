@@ -230,13 +230,33 @@ class RealBdWaitingTests(unittest.TestCase):
                     'args': ['comments', 'add', task_id, 'Kind: wait-snooze-v1\n{"forged":true}'],
                 })
 
-            # 6. 2nd snooze succeeds; 3rd snooze refused 409.
+            # 6. 2nd snooze with --request-id succeeds; repeating the same --request-id replays idempotently;
+            #    reusing the same --request-id with a different payload is refused 409; 3rd distinct snooze refused 409.
             r2 = rb.endpoint.execute(self.root, {
                 'project': self.project.name, 'actor': 'coord-1', 'action': 'waiting',
-                'args': ['snooze', task_id, f'--until={future2}', '--reason=Second renewal'],
+                'args': ['snooze', task_id, f'--until={future2}', '--reason=Second renewal',
+                         '--request-id=ssh-real-bd-r2'],
             })
             self.assertEqual(r2['returncode'], 0, r2)
-            self.assertEqual(json.loads(r2['stdout'])['snooze_count'], 2)
+            out2 = json.loads(r2['stdout'])
+            self.assertEqual(out2['snooze_count'], 2)
+            r2_replay = rb.endpoint.execute(self.root, {
+                'project': self.project.name, 'actor': 'coord-1', 'action': 'waiting',
+                'args': ['snooze', task_id, f'--until={future2}', '--reason=Second renewal',
+                         '--request-id=ssh-real-bd-r2'],
+            })
+            self.assertEqual(r2_replay['returncode'], 0, r2_replay)
+            out2_replay = json.loads(r2_replay['stdout'])
+            self.assertTrue(out2_replay.get('replayed'))
+            self.assertEqual(out2_replay['snooze_count'], 2)
+            self.assertEqual(out2_replay['comment_id'], out2['comment_id'])
+            r2_conflict = rb.endpoint.execute(self.root, {
+                'project': self.project.name, 'actor': 'coord-1', 'action': 'waiting',
+                'args': ['snooze', task_id, f'--until={future3}', '--reason=Changed payload',
+                         '--request-id=ssh-real-bd-r2'],
+            })
+            self.assertEqual(r2_conflict['returncode'], 2, r2_conflict)
+            self.assertEqual(r2_conflict.get('snooze_status'), 409)
 
             r3 = rb.endpoint.execute(self.root, {
                 'project': self.project.name, 'actor': 'coord-1', 'action': 'waiting',
@@ -246,6 +266,181 @@ class RealBdWaitingTests(unittest.TestCase):
             self.assertEqual(r3.get('snooze_status'), 409)
         finally:
             dep_file.write_text(orig_dep, encoding='utf-8')
+
+
+@unittest.skipIf(rb.endpoint is None, 'real bd endpoint HTTP test needs POSIX endpoint imports')
+@unittest.skipIf(rb.BD is None, 'real bd endpoint HTTP test needs ORCHESTRA_BD_BIN or bd on PATH')
+class NativeWebWaitingEndpointTests(unittest.TestCase):
+    """End-to-end HTTP routes via EndpointBackend -> real endpoint.py -> real bd (Slice 2 r8 Item 1)."""
+
+    @classmethod
+    def setUpClass(cls):
+        from test_coordinator_rules_endpoint import RulesHelpers
+        cls._runtime = type('WaitingEndpointRuntime', (rb.RealBdLabelAliasTests,), {})
+        cls._runtime.setUpClass()
+        cls._rules_cls = RulesHelpers
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._runtime.tearDownClass()
+
+    def setUp(self):
+        import http_service
+        import test_http_review_fixes as fixes
+        import test_web_records as records
+
+        self.r = self._runtime(methodName='runTest')
+        self.root = self.r.root
+        self.project = self.r.project
+        self.pid = self.project.name
+        kit = Path(__file__).resolve().parents[1]
+        root = self.root
+
+        class Harness(fixes.Harness):
+            def make_backend(h):
+                return http_service.EndpointBackend(
+                    sys.executable, str(kit / 'endpoint.py'), str(root), service=h.service,
+                )
+
+        self.harness = Harness(methodName='runTest')
+        self.harness.setUp()
+        self.addCleanup(self.harness._stop_server)
+        self.owner_token = self.harness.admin_token()
+        reg = self.harness.request('POST', '/v1/projects', {'project_id': self.pid, 'name': 'Native Waiting'},
+                                   token=self.owner_token)
+        self.assertEqual(reg.status, 201, reg.data)
+        self._records_mixin = records._RecordsScenarioMixin()
+        self._records_mixin.pid = self.pid
+        self._records_mixin.owner_token = self.owner_token
+        self._records_mixin.assertEqual = self.assertEqual
+        self._records_mixin.assertIn = self.assertIn
+
+    def _writer(self, actor):
+        def run(args):
+            argv = list(args)
+            if argv[:2] == ['comments', 'add']:
+                argv += ['--author', actor]
+            result = self.r.bd(*argv, actor=actor)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout
+        return run
+
+    def test_endpoint_backed_http_waiting_metrics_summary_and_snooze_authority(self):
+        """Item 1 part 2: real EndpointBackend + endpoint.py + AuthorityConfig for all Slice 2 HTTP routes."""
+        people = self._records_mixin._setup_actors(self.harness)
+        granted = self.harness.request(
+            'PUT', f'/v1/projects/{self.pid}/agents/{people["coord1_agent"]["id"]}/coordinator',
+            {}, token=self.owner_token,
+        )
+        self.assertIn(granted.status, (200, 201), granted.data)
+
+        created = self.r.bd('create', 'Endpoint HTTP wait task', '--assignee', 'lane-ep', '--json')
+        self.assertEqual(created.returncode, 0, created.stderr)
+        task_id = json.loads(created.stdout)['id']
+
+        now = datetime.now(timezone.utc)
+        past_expect = (now - timedelta(hours=2)).replace(microsecond=0).isoformat().replace('+00:00', 'Z')
+        future1 = (now + timedelta(hours=6)).replace(microsecond=0).isoformat().replace('+00:00', 'Z')
+        future2 = (now + timedelta(hours=12)).replace(microsecond=0).isoformat().replace('+00:00', 'Z')
+        future3 = (now + timedelta(hours=18)).replace(microsecond=0).isoformat().replace('+00:00', 'Z')
+
+        rows = self.r.export_rows()
+        read = b.brief(rows, self.pid, task_id)
+        payload = {
+            'schema_version': 1, 'task': task_id, 'previous': None,
+            'activity_cursor': read['activity_cursor'], 'source_commit': '', 'branch': '',
+            'intent': 'endpoint http wait', 'acceptance': 'done',
+            'summary': 'waiting on coordinator', 'next_action': 'await review',
+            'open_items': [{'id': 'p1', 'kind': 'decision', 'text': 'review', 'source': 'spec.md'}],
+            'resolved': [],
+            'lane_state': {
+                'schema_version': 1, 'task': task_id, 'state': 'waiting-on-coordinator',
+                'waiting_on': 'coordinator', 'expect_by': past_expect,
+            },
+        }
+        b.save_checkpoint(rows, self.pid, task_id, payload, 'lane-ep', self._writer('lane-ep'))
+
+        coord_tok = people['coord1']['token']
+        agent_tok = people['coord1_agent']['token']
+        contrib_tok = people['contrib']['token']
+        viewer_tok = people['viewer']['token']
+
+        # 1. GET /waiting succeeds through EndpointBackend + endpoint.py AuthorityConfig.
+        w_coord = self.harness.request('GET', f'/v1/projects/{self.pid}/waiting', token=coord_tok)
+        self.assertEqual(w_coord.status, 200, w_coord.data)
+        self.assertEqual(w_coord.data['scope'], 'all')
+        self.assertTrue(w_coord.data['can_snooze'])
+        ep = next(item for item in w_coord.data['items'] if item['task'] == task_id)
+        episode_id = ep['episode_id']
+        self.assertTrue(ep['overdue'])
+
+        # Contributor gets own-scoped 200 and cannot snooze.
+        w_contrib = self.harness.request('GET', f'/v1/projects/{self.pid}/waiting', token=contrib_tok)
+        self.assertEqual(w_contrib.status, 200, w_contrib.data)
+        self.assertEqual(w_contrib.data['scope'], 'own')
+        self.assertFalse(w_contrib.data['can_snooze'])
+        self.assertNotIn(task_id, [item['task'] for item in w_contrib.data['items']])
+
+        # 2. GET /waiting/metrics succeeds through EndpointBackend.
+        m_resp = self.harness.request('GET', f'/v1/projects/{self.pid}/waiting/metrics?days=7', token=coord_tok)
+        self.assertEqual(m_resp.status, 200, m_resp.data)
+        self.assertIn('by_target', m_resp.data)
+
+        # 3. Project overview overdue_escalations and /me/work waiting_on_you succeed (unavailable=False/[]).
+        proj = self.harness.request('GET', f'/v1/projects/{self.pid}', token=coord_tok)
+        self.assertEqual(proj.status, 200, proj.data)
+        esc = proj.data['overdue_escalations']
+        self.assertFalse(esc.get('unavailable'), esc)
+        self.assertGreaterEqual(esc['overdue_count'], 1)
+        self.assertGreaterEqual(esc['total'], 1)
+
+        me = self.harness.request('GET', '/v1/me/work', token=coord_tok)
+        self.assertEqual(me.status, 200, me.data)
+        woy = me.data['waiting_on_you']
+        self.assertEqual(woy.get('unavailable'), [], woy)
+        self.assertGreaterEqual(woy['overdue_count'], 1)
+        self.assertIn(task_id, [item['task'] for item in woy['items']])
+
+        # 4. POST /waiting/snooze: contributor and viewer refused 403.
+        for tok, label in ((contrib_tok, 'contrib'), (viewer_tok, 'viewer')):
+            ref = self.harness.request(
+                'POST', f'/v1/projects/{self.pid}/waiting/snooze',
+                {'task': task_id, 'episode_id': episode_id, 'until': future1, 'reason': f'{label} try'},
+                token=tok, key=f'ep-snooze-forb-{label}',
+            )
+            self.assertEqual(ref.status, 403, (label, ref.data))
+
+        # 5. POST /waiting/snooze: coordinator succeeds (201) via real endpoint wait-snooze + AuthorityConfig.
+        s1 = self.harness.request(
+            'POST', f'/v1/projects/{self.pid}/waiting/snooze',
+            {'task': task_id, 'episode_id': episode_id, 'until': future1, 'reason': 'Batch hold'},
+            token=coord_tok, key='ep-snooze-1',
+        )
+        self.assertEqual(s1.status, 201, s1.data)
+        self.assertEqual(s1.data['snooze_count'], 1)
+        self.assertTrue(s1.data['comment_id'])
+
+        # 6. Coordinator-granted agent succeeds (201), then revoking its coordinator grant causes 403!
+        s2 = self.harness.request(
+            'POST', f'/v1/projects/{self.pid}/waiting/snooze',
+            {'task': task_id, 'episode_id': episode_id, 'until': future2, 'reason': 'Agent renewal'},
+            token=agent_tok, key='ep-snooze-2',
+        )
+        self.assertEqual(s2.status, 201, s2.data)
+        self.assertEqual(s2.data['snooze_count'], 2)
+
+        revoked = self.harness.request(
+            'DELETE', f'/v1/projects/{self.pid}/agents/{people["coord1_agent"]["id"]}/coordinator',
+            token=self.owner_token,
+        )
+        self.assertIn(revoked.status, (200, 204), revoked.data)
+
+        s3_after_revoke = self.harness.request(
+            'POST', f'/v1/projects/{self.pid}/waiting/snooze',
+            {'task': task_id, 'episode_id': episode_id, 'until': future3, 'reason': 'Revoked agent try'},
+            token=agent_tok, key='ep-snooze-3-revoked',
+        )
+        self.assertEqual(s3_after_revoke.status, 403, s3_after_revoke.data)
 
 
 if __name__ == '__main__':
