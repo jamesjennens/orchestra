@@ -428,5 +428,354 @@ class LaneWakeIsolationTests(unittest.TestCase):
         self.assertFalse(reserved_comments.is_wait_meta_comment('VERIFIED'))
 
 
+class Slice2R8CounterexampleTests(unittest.TestCase):
+    """Counterexamples from Opus + codexrev reviews of Slice 2 r7 (items 1, 3, 4, 6-12)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.pdir = Path(self.tmp.name) / 'proj'
+        self.pdir.mkdir()
+        self.now = datetime(2026, 11, 25, 12, 0, 0, tzinfo=timezone.utc)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_item1_block_capabilities_allow_waiting_reads_and_wait_snooze_and_refuse_cli_snooze(self):
+        """Item 1 (canonical-routes): BLOCK_CAPABILITIES must allow waiting reads under CAP_READ
+        (refusing snooze) and wait-snooze under CAP_COORDINATE."""
+        import http_authority as ha
+        cfg = ha.AuthorityConfig(store=str(Path(self.tmp.name) / 'state.json'))
+        self.assertEqual(ha.required_capability({'action': 'waiting', 'args': ['--all']}), ha.CAP_READ)
+        self.assertEqual(ha.required_capability({'action': 'waiting', 'args': ['--metrics', '--days', '14']}), ha.CAP_READ)
+        self.assertIsNone(ha.required_capability({'action': 'waiting', 'args': ['snooze', 'proj-1']}))
+        self.assertEqual(ha.required_capability({'action': 'wait-snooze', 'args': []}), ha.CAP_COORDINATE)
+
+        for action, args, cap in (
+            ('waiting', ['--all'], ha.CAP_READ),
+            ('waiting', ['--metrics'], ha.CAP_READ),
+            ('wait-snooze', [], ha.CAP_COORDINATE),
+        ):
+            req = {'action': action, 'project': 'proj', 'args': args,
+                   'authority': {'project': 'proj', 'capability': cap}}
+            self.assertIsNone(ha.block_mismatch_denial(req, cfg), (action, args, cap))
+
+        # CAP_READ cannot authorize wait-snooze or waiting snooze
+        bad_snooze = {'action': 'wait-snooze', 'project': 'proj', 'args': [],
+                      'authority': {'project': 'proj', 'capability': ha.CAP_READ}}
+        self.assertIsNotNone(ha.block_mismatch_denial(bad_snooze, cfg))
+        bad_cli = {'action': 'waiting', 'project': 'proj', 'args': ['snooze', 'proj-1'],
+                   'authority': {'project': 'proj', 'capability': ha.CAP_READ}}
+        self.assertIsNotNone(ha.block_mismatch_denial(bad_cli, cfg))
+
+    def test_item3_waited_on_party_includes_silent_lane_owner_and_waiting_lane_self(self):
+        """Item 3 (waited-on-party): owner of a silent lane AND the waiting lane itself
+        are both waited-on parties (suppresses_owner_notice=False, no owner-cap override)."""
+        auth = {
+            'memberships': {'proj': {'usr_owner_coord': 'owner', 'usr_coord': 'coordinator'}},
+            'agents': {'agent_sil': {'id': 'agent_sil', 'owner': 'usr_owner_coord'}},
+            'users': {
+                'usr_owner_coord': {'id': 'usr_owner_coord', 'display_name': 'Owner Coord'},
+                'usr_coord': {'id': 'usr_coord', 'display_name': 'Coord Sam'},
+            },
+        }
+        # Silent lane owned by usr_owner_coord
+        silent_row = {
+            'id': 'proj-sil', 'title': 'Silent task', 'status': 'in_progress',
+            'assignee': 'agent_sil',
+            'created_at': _iso(self.now - timedelta(hours=30)),
+            'updated_at': _iso(self.now - timedelta(hours=30)),
+            'comments': [],
+        }
+        computed_sil = waits.compute_waits([silent_row], now=self.now, project='proj', authority_state=auth)
+        self.assertEqual(len(computed_sil['silent']), 1)
+        sil_rec = computed_sil['silent'][0]
+        self.assertTrue(computed_sil['resolver'].caller_owns_lane('usr_owner_coord', 'agent_sil'))
+        self.assertTrue(wait_snooze.is_waited_on_party(
+            'usr_owner_coord', sil_rec, resolver=computed_sil['resolver'],
+            caller_user_id='usr_owner_coord', authority_state=auth, project='proj',
+        ))
+        res_sil = wait_snooze.apply(
+            {'task': 'proj-sil', 'episode_id': sil_rec['episode_id'],
+             'reason': 'Owner investigating', 'until': _iso(self.now + timedelta(hours=4))},
+            actor='usr_owner_coord', caller_user_id='usr_owner_coord', wait_record=sil_rec,
+            now=self.now, journal=self.pdir, resolver=computed_sil['resolver'],
+            authority_state=auth, project='proj', is_human_project_owner=True,
+        )
+        self.assertTrue(res_sil['waited_on_party'])
+        self.assertFalse(res_sil['suppresses_owner_notice'])
+
+        # Waiting lane itself snoozing its own waiting-on-coordinator wait
+        wait_row = _make_waiting_row(self.now, task='proj-self', holder='lane-a', waiting_on='coordinator')
+        computed_w = waits.compute_waits([wait_row], now=self.now, project='proj', authority_state=auth)
+        w_rec = computed_w['waits'][0]
+        self.assertTrue(wait_snooze.is_waited_on_party(
+            'lane-a', w_rec, resolver=computed_w['resolver'], authority_state=auth, project='proj',
+        ))
+
+    def test_item4_ssh_snooze_authority_requires_operator_and_uses_verified_key_identity(self):
+        """Item 4 (ssh-identity, kills Opus M4 without real bd): unbound and project-only SSH
+        keys must refuse non-operator --actor (403), and bound keys must use key_principal."""
+        try:
+            import endpoint
+        except ImportError:
+            self.skipTest('endpoint requires POSIX fcntl')
+        # Non-operator on unbound/project-only key (key_principal=None) -> 403
+        with self.assertRaises(wait_snooze.SnoozeRefusal) as ctx1:
+            endpoint._ssh_snooze_identity(
+                actor='random-worker', operators={'op-1'}, key_principal=None, owners={},
+            )
+        self.assertEqual(ctx1.exception.status, 403)
+        # Bound non-operator key spoofing --actor op-1 -> 403
+        with self.assertRaises(wait_snooze.SnoozeRefusal) as ctx2:
+            endpoint._ssh_snooze_identity(
+                actor='op-1', operators={'op-1'}, key_principal='worker-1', owners={},
+            )
+        self.assertEqual(ctx2.exception.status, 403)
+        # Bound operator key spoofing --actor other-name -> identity is key_principal ('op-1')
+        eff = endpoint._ssh_snooze_identity(
+            actor='spoofed-other', operators={'op-1'}, key_principal='op-1', owners={},
+        )
+        self.assertEqual(eff, 'op-1')
+        # Unbound listed operator -> identity is verified listed operator
+        eff2 = endpoint._ssh_snooze_identity(
+            actor='op-1', operators={'op-1'}, key_principal=None, owners={},
+        )
+        self.assertEqual(eff2, 'op-1')
+
+    def test_item6_same_second_renewals_persist_distinct_and_count_audit_comments(self):
+        """Item 6 (same-second-renewals): two accepted renewals in the same second produce
+        two distinct files, count=2, and a 3rd renewal is refused (409)."""
+        auth = _authority_state()
+        row = _make_waiting_row(self.now, holder='lane-a', waiting_on='coordinator')
+        computed = waits.compute_waits([row], now=self.now, project='proj', authority_state=auth)
+        w = computed['waits'][0]
+        body = {'task': 'proj-1', 'episode_id': w['episode_id'],
+                'reason': 'Batch hold', 'until': _iso(self.now + timedelta(hours=6))}
+        r1 = wait_snooze.apply(body, actor='usr_coord', caller_user_id='usr_coord',
+                               wait_record=w, now=self.now, journal=self.pdir,
+                               resolver=computed['resolver'], authority_state=auth, project='proj')
+        r2 = wait_snooze.apply(body, actor='usr_coord', caller_user_id='usr_coord',
+                               wait_record=w, now=self.now, journal=self.pdir,
+                               resolver=computed['resolver'], authority_state=auth, project='proj')
+        self.assertEqual(r1['snooze_count'], 1)
+        self.assertEqual(r2['snooze_count'], 2)
+        loaded = wait_snooze.load_snoozes(self.pdir).get(w['episode_id'], [])
+        self.assertEqual(len(loaded), 2)
+        with self.assertRaises(wait_snooze.SnoozeRefusal) as ctx:
+            wait_snooze.apply(body, actor='usr_coord', caller_user_id='usr_coord',
+                              wait_record=w, now=self.now, journal=self.pdir,
+                              resolver=computed['resolver'], authority_state=auth, project='proj')
+        self.assertEqual(ctx.exception.status, 409)
+
+    def test_item7_loader_limit_surfaces_incomplete_and_fails_closed_on_renewal(self):
+        """Item 7 (loader-limit): hitting MAX_JOURNAL_FILES surfaces snooze_journal_incomplete
+        on reads and refuses non-override renewals instead of silently undercounting."""
+        from unittest import mock
+        auth = _authority_state()
+        rows = [_make_waiting_row(self.now, task=f'proj-{i}', holder=f'lane-{i}', waiting_on='coordinator')
+                for i in (1, 2, 3)]
+        computed = waits.compute_waits(rows, now=self.now, project='proj', authority_state=auth)
+        for idx, w in enumerate(computed['waits']):
+            wait_snooze.apply(
+                {'task': w['task'], 'episode_id': w['episode_id'],
+                 'reason': f'Hold {idx}', 'until': _iso(self.now + timedelta(hours=6))},
+                actor='usr_coord', caller_user_id='usr_coord', wait_record=w,
+                now=self.now + timedelta(seconds=idx), journal=self.pdir,
+                resolver=computed['resolver'], authority_state=auth, project='proj',
+            )
+        with mock.patch.object(wait_snooze, 'MAX_JOURNAL_FILES', 2):
+            read_out = waits.read(rows, 'usr_coord', {'records': {}}, ['--all'],
+                                  now=self.now + timedelta(minutes=1), journal=self.pdir,
+                                  project='proj', authority_state=auth)
+            self.assertTrue(read_out.get('snooze_journal_incomplete'))
+            self.assertTrue(read_out.get('snooze_journal_warnings'))
+            with self.assertRaises(wait_snooze.SnoozeRefusal) as ctx:
+                wait_snooze.apply(
+                    {'task': computed['waits'][0]['task'],
+                     'episode_id': computed['waits'][0]['episode_id'],
+                     'reason': 'Another', 'until': _iso(self.now + timedelta(hours=8))},
+                    actor='usr_coord', caller_user_id='usr_coord', wait_record=computed['waits'][0],
+                    now=self.now + timedelta(minutes=2), journal=self.pdir,
+                    resolver=computed['resolver'], authority_state=auth, project='proj',
+                )
+            self.assertIn(ctx.exception.status, (409, 503))
+
+    def test_item8_partial_write_reports_uncertain_with_comment_id_and_reconciles_on_retry(self):
+        """Item 8 (honest-failure): rename failure after audit comment raises SnoozeUncertain(503)
+        naming comment_id (never 'Nothing was written'), and retry with same request_id reconciles."""
+        from unittest import mock
+        auth = _authority_state()
+        row = _make_waiting_row(self.now, holder='lane-a', waiting_on='coordinator')
+        computed = waits.compute_waits([row], now=self.now, project='proj', authority_state=auth)
+        w = computed['waits'][0]
+        written_comments = []
+
+        def fake_write_comment(tid, text):
+            cid = 'c-audit-%d' % (len(written_comments) + 1)
+            written_comments.append({
+                'id': cid, 'issue_id': tid, 'author': 'usr_coord',
+                'created_at': _iso(self.now), 'text': text,
+            })
+            row['comments'].append(written_comments[-1])
+            return cid
+
+        body = {'task': 'proj-1', 'episode_id': w['episode_id'],
+                'reason': 'Batch hold', 'until': _iso(self.now + timedelta(hours=6)),
+                'request_id': 'req-partial-001'}
+        with mock.patch('os.replace', side_effect=OSError('simulated disk full')):
+            with self.assertRaises(wait_snooze.SnoozeUncertain) as ctx:
+                wait_snooze.apply(
+                    body, actor='usr_coord', caller_user_id='usr_coord', wait_record=w,
+                    now=self.now, journal=self.pdir, resolver=computed['resolver'],
+                    authority_state=auth, project='proj', write_comment=fake_write_comment,
+                    task_comments=row['comments'],
+                )
+        self.assertEqual(ctx.exception.status, 503)
+        self.assertIn('c-audit-1', str(ctx.exception))
+        self.assertNotIn('Nothing was written', str(ctx.exception))
+        self.assertEqual(len(written_comments), 1)
+        self.assertEqual(wait_snooze.load_snoozes(self.pdir), {})
+
+        # Retry with the same request_id reconciles from the audit comment without writing a 2nd comment
+        reconciled = wait_snooze.apply(
+            body, actor='usr_coord', caller_user_id='usr_coord', wait_record=w,
+            now=self.now + timedelta(seconds=5), journal=self.pdir,
+            resolver=computed['resolver'], authority_state=auth, project='proj',
+            write_comment=fake_write_comment, task_comments=row['comments'],
+        )
+        self.assertEqual(len(written_comments), 1)
+        self.assertEqual(reconciled['comment_id'], 'c-audit-1')
+        self.assertTrue(reconciled.get('reconciled'))
+        self.assertEqual(reconciled['snooze_count'], 1)
+        self.assertEqual(len(wait_snooze.load_snoozes(self.pdir).get(w['episode_id'], [])), 1)
+
+    def test_item9_cli_request_id_parsed_and_idempotent_retry_does_not_spend_renewal(self):
+        """Item 9 (request-id): CLI --request-id is accepted in both spellings and replays idempotently."""
+        u = _iso(self.now + timedelta(hours=6))
+        p1 = wait_snooze.parse_cli_snooze_args(
+            ['snooze', 'proj-1', '--until', u, '--reason', 'Hold', '--request-id', 'rid-abc-1'])
+        self.assertEqual(p1['request_id'], 'rid-abc-1')
+        p2 = wait_snooze.parse_cli_snooze_args(
+            ['snooze', 'proj-1', f'--until={u}', '--reason=Hold', '--request-id=rid-abc-2'])
+        self.assertEqual(p2['request_id'], 'rid-abc-2')
+
+        auth = _authority_state()
+        row = _make_waiting_row(self.now, holder='lane-a', waiting_on='coordinator')
+        computed = waits.compute_waits([row], now=self.now, project='proj', authority_state=auth)
+        w = computed['waits'][0]
+        calls = []
+        def write_c(tid, text):
+            calls.append(text)
+            return 'c-%d' % len(calls)
+        body = {'task': 'proj-1', 'episode_id': w['episode_id'],
+                'reason': 'Hold', 'until': u, 'request_id': 'rid-abc-1'}
+        first = wait_snooze.apply(body, actor='usr_coord', caller_user_id='usr_coord',
+                                  wait_record=w, now=self.now, journal=self.pdir,
+                                  resolver=computed['resolver'], authority_state=auth,
+                                  project='proj', write_comment=write_c)
+        second = wait_snooze.apply(body, actor='usr_coord', caller_user_id='usr_coord',
+                                   wait_record=w, now=self.now + timedelta(seconds=10), journal=self.pdir,
+                                   resolver=computed['resolver'], authority_state=auth,
+                                   project='proj', write_comment=write_c)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(first['comment_id'], second['comment_id'])
+        self.assertEqual(second['snooze_count'], 1)
+        self.assertTrue(second.get('replayed'))
+
+        # Different payload with same request_id -> 409 conflict
+        with self.assertRaises(wait_snooze.SnoozeRefusal) as ctx:
+            wait_snooze.apply(dict(body, reason='Different reason'), actor='usr_coord',
+                              caller_user_id='usr_coord', wait_record=w,
+                              now=self.now + timedelta(seconds=20), journal=self.pdir,
+                              resolver=computed['resolver'], authority_state=auth, project='proj')
+        self.assertEqual(ctx.exception.status, 409)
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX file mode & O_NOFOLLOW test')
+    def test_item10_store_io_creates_0600_files_without_post_chmod_and_0700_dir(self):
+        """Item 10 (store-io): journal dir created 0700 and files created 0600 at open time
+        (never relying on post-write os.chmod)."""
+        from unittest import mock
+        import stat
+        auth = _authority_state()
+        row = _make_waiting_row(self.now, holder='lane-a', waiting_on='coordinator')
+        computed = waits.compute_waits([row], now=self.now, project='proj', authority_state=auth)
+        w = computed['waits'][0]
+        with mock.patch('os.chmod', side_effect=AssertionError('must not rely on post-write chmod')):
+            wait_snooze.apply(
+                {'task': 'proj-1', 'episode_id': w['episode_id'],
+                 'reason': 'Secure mode', 'until': _iso(self.now + timedelta(hours=6))},
+                actor='usr_coord', caller_user_id='usr_coord', wait_record=w,
+                now=self.now, journal=self.pdir, resolver=computed['resolver'],
+                authority_state=auth, project='proj',
+            )
+        jdir = self.pdir / wait_snooze.JOURNAL_DIR
+        self.assertEqual(stat.S_IMODE(jdir.stat().st_mode), 0o700)
+        files = list(jdir.glob('*.json'))
+        self.assertEqual(len(files), 1)
+        self.assertEqual(stat.S_IMODE(files[0].stat().st_mode), 0o600)
+
+    def test_item11_damaged_journal_history_surfaced_and_blocks_non_override_renewal(self):
+        """Item 11 (damaged-history): truncated/corrupt journal file is surfaced to operators
+        and prevents silently resetting the renewal cap."""
+        auth = _authority_state()
+        row = _make_waiting_row(self.now, holder='lane-a', waiting_on='coordinator')
+        computed = waits.compute_waits([row], now=self.now, project='proj', authority_state=auth)
+        w = computed['waits'][0]
+        jdir = self.pdir / wait_snooze.JOURNAL_DIR
+        jdir.mkdir(exist_ok=True)
+        (jdir / 'corrupt-entry.json').write_text('{truncated', encoding='utf-8')
+        read_out = waits.read([row], 'usr_coord', {'records': {}}, ['--all'],
+                              now=self.now, journal=self.pdir, project='proj', authority_state=auth)
+        self.assertIn('corrupt-entry.json', read_out.get('snooze_journal_damaged') or [])
+        self.assertTrue(read_out.get('snooze_journal_warnings'))
+        with self.assertRaises(wait_snooze.SnoozeRefusal) as ctx:
+            wait_snooze.apply(
+                {'task': 'proj-1', 'episode_id': w['episode_id'],
+                 'reason': 'Should not bypass cap', 'until': _iso(self.now + timedelta(hours=6))},
+                actor='usr_coord', caller_user_id='usr_coord', wait_record=w,
+                now=self.now, journal=self.pdir, resolver=computed['resolver'],
+                authority_state=auth, project='proj',
+            )
+        self.assertIn(ctx.exception.status, (409, 503))
+
+    def test_item12_shortened_snooze_is_authoritative_and_never_resurrects_earlier_until(self):
+        """Item 12 (shortening): shortening 18:00 -> 13:00 makes 13:00 authoritative;
+        reading at 14:00 must show expired (None), NOT the old 18:00 snooze."""
+        auth = _authority_state()
+        row = _make_waiting_row(self.now, holder='lane-a', waiting_on='coordinator')
+        computed = waits.compute_waits([row], now=self.now, project='proj', authority_state=auth)
+        w = computed['waits'][0]
+        t_1200 = self.now
+        t_1205 = self.now + timedelta(minutes=5)
+        t_1230 = self.now + timedelta(minutes=30)
+        t_1300 = self.now + timedelta(hours=1)
+        t_1400 = self.now + timedelta(hours=2)
+        t_1800 = self.now + timedelta(hours=6)
+
+        wait_snooze.apply(
+            {'task': 'proj-1', 'episode_id': w['episode_id'],
+             'reason': 'Long hold', 'until': _iso(t_1800)},
+            actor='usr_coord', caller_user_id='usr_coord', wait_record=w,
+            now=t_1200, journal=self.pdir, resolver=computed['resolver'],
+            authority_state=auth, project='proj',
+        )
+        wait_snooze.apply(
+            {'task': 'proj-1', 'episode_id': w['episode_id'],
+             'reason': 'Shortened hold', 'until': _iso(t_1300)},
+            actor='usr_coord', caller_user_id='usr_coord', wait_record=w,
+            now=t_1205, journal=self.pdir, resolver=computed['resolver'],
+            authority_state=auth, project='proj',
+        )
+        entries = wait_snooze.load_snoozes(self.pdir)[w['episode_id']]
+        at_1230, cnt_1230 = wait_snooze.active_snooze(entries, now=t_1230)
+        self.assertIsNotNone(at_1230)
+        self.assertEqual(at_1230['until'], _iso(t_1300))
+        self.assertEqual(cnt_1230, 2)
+
+        at_1400, cnt_1400 = wait_snooze.active_snooze(entries, now=t_1400)
+        self.assertIsNone(at_1400, 'shortened snooze must not resurrect earlier 18:00 until')
+        self.assertEqual(cnt_1400, 2)
+
+
 if __name__ == '__main__':
     unittest.main()

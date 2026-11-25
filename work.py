@@ -216,7 +216,7 @@ VALUE_OPTIONS = {'--owner', '--state', '--limit', '--offset', '--handoff-limit',
                  '--since', '--cursor', '--body-budget', '--ref-limit', '--ref-offset',
                  '--proposal-limit', '--proposal-offset', '--capability-limit', '--capability-offset',
                  '--recent', '--last', '--kind', '--role', '--silent-hours', '--days',
-                 '--until', '--reason', '--episode'}
+                 '--until', '--reason', '--episode', '--request-id'}
 
 #: At most this many request ids are named per work item (a review record holds at most 20 items).
 PENDING_REQUEST_IDS_MAX = 20

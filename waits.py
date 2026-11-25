@@ -1251,7 +1251,12 @@ def compute_waits(rows, *, now=None, project=None, registry=None, operators=None
     if ledger is None:
         ledger = load_frozen_ledger(journal)
     if snoozes is None:
-        snoozes = wait_snooze.load_snoozes(journal)
+        snooze_status = wait_snooze.load_snoozes_with_status(journal)
+        snoozes = snooze_status['entries']
+    else:
+        snooze_status = {
+            'incomplete': False, 'skipped_files': 0, 'damaged_files': [], 'warnings': [],
+        }
     snooze_map = snoozes if isinstance(snoozes, dict) else {}
 
     if evidence is None:
@@ -1352,6 +1357,9 @@ def compute_waits(rows, *, now=None, project=None, registry=None, operators=None
         'episodes': all_episodes,
         'by_task': by_task,
         'resolver': resolver,
+        'snooze_journal_incomplete': bool(snooze_status.get('incomplete')),
+        'snooze_journal_damaged': list(snooze_status.get('damaged_files') or ()),
+        'snooze_journal_warnings': list(snooze_status.get('warnings') or ()),
     }
 
 
@@ -1703,7 +1711,7 @@ def read(rows, actor, registry, args, now=None, operators=None, journal=None,
         if parsed.offset + parsed.limit < total_waits
         else None
     )
-    return {
+    out = {
         'schema_version': 1,
         'project': project or (Path(journal).name if journal is not None else None),
         'actor': actor,
@@ -1721,3 +1729,10 @@ def read(rows, actor, registry, args, now=None, operators=None, journal=None,
         'silent': silent_list,
         'next_offset': next_offset,
     }
+    if computed.get('snooze_journal_incomplete'):
+        out['snooze_journal_incomplete'] = True
+    if computed.get('snooze_journal_damaged'):
+        out['snooze_journal_damaged'] = list(computed['snooze_journal_damaged'])
+    if computed.get('snooze_journal_warnings'):
+        out['snooze_journal_warnings'] = list(computed['snooze_journal_warnings'])
+    return out

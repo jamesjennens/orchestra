@@ -1052,6 +1052,24 @@ def key_project_refusal(request,key_projects):
     if not isinstance(project,str) or project not in key_projects:
         raise ValueError('Unknown/uninitialized project')
 
+def _ssh_snooze_identity(actor,operators,key_principal,owners=None):
+    """Verify SSH waiting-snooze authority and return the verified snooze actor identity.
+
+    Uses the kit's single operator rule (``listed_operator_actor``) instead of
+    ``lanes_scope_for``, refusing non-operator actors on unbound and project-only keys
+    and binding snooze identity to ``key_principal`` when a key principal is configured
+    so self-declared ``--actor`` cannot evade anti-self-suppression.
+    """
+    import wait_snooze
+    from review_workflow import listed_operator_actor
+    effective = key_principal if key_principal is not None else actor
+    if not effective or not listed_operator_actor(effective, operators, owners):
+        raise wait_snooze.SnoozeRefusal(
+            403, 'Listed operator authority required to snooze a wait over SSH. Nothing was written.'
+        )
+    return effective
+
+
 def lanes_scope_for(actor,operators,key_principal,owners=None):
     """The lanes read's route isolation (kittrial-5bb.263): ``'all'`` or ``'own'``.
 
@@ -3424,6 +3442,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
             if not isinstance(body,dict):
                 return refused(wait_snooze.SnoozeRefusal(422,'Snooze request must be a JSON object. Nothing was written.'))
         authority=request.get('authority') if isinstance(request.get('authority'),dict) else {}
+        verified_actor = [actor]
         def snooze_authority():
             if authority_config is not None or not is_cli_snooze:
                 if not verified_web_authority(request,authority_config,CAP_COORDINATE,name):
@@ -3431,9 +3450,9 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
             else:
                 import sessions
                 ops=configured_operators(root)
-                owners_arg=(lambda: sessions.owners(path)) if key_principal is not None else None
-                if lanes_scope_for(actor,ops,key_principal,owners_arg) != 'all':
-                    raise wait_snooze.SnoozeRefusal(403,'Coordinator or operator authority required to snooze a wait. Nothing was written.')
+                verified_actor[0] = _ssh_snooze_identity(
+                    actor, ops, key_principal, lambda: sessions.owners(path),
+                )
         def snooze_effect():
             try:
                 now=datetime.now(timezone.utc)
@@ -3469,14 +3488,21 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                     user_rec=(state.get('users') or {}).get(user_id) or {}
                     if members.get(user_id)=='owner' or user_rec.get('superuser'):
                         is_human_owner=True
+                eff_actor = verified_actor[0]
+                eff_display = eff_actor if is_cli_snooze else (request.get('actor_display') or eff_actor)
+                task_comments = next(
+                    (r.get('comments') for r in rows if isinstance(r, dict) and str(r.get('id')) == target_task),
+                    None,
+                )
                 def write_comment(tid, text):
                     out=runner(['comments','add',tid,text,'--json'])
                     return wait_snooze.parse_comment_add_id(out)
                 result=wait_snooze.apply(
-                    req_body, actor=actor, actor_display=request.get('actor_display') or actor,
+                    req_body, actor=eff_actor, actor_display=eff_display,
                     caller_user_id=user_id, wait_record=found, now=now, journal=path,
                     resolver=computed['resolver'], authority_state=state, project=name,
                     is_human_project_owner=is_human_owner, write_comment=write_comment,
+                    task_comments=task_comments,
                 )
             except wait_snooze.SnoozeRefusal as error:
                 return refused(error)
