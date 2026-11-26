@@ -10,7 +10,6 @@ import hashlib
 import json
 import re
 import time
-import unicodedata
 from datetime import datetime, timedelta, timezone
 
 import briefing
@@ -39,12 +38,14 @@ TRUST_ORDER = {'accepted-record': 0, 'decision': 1, 'checkpoint-open': 2,
                'review': 3, 'draft': 4, 'checkpoint-closed': 5, 'prose': 6}
 DISPLAY_ESCAPE = re.compile(r'\\(?:u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8})')
 INVISIBLE = re.compile(r'[^\x00-\x7f]')
-# Default_Ignorable_Code_Point, Unicode 17.0.0 DerivedCoreProperties.txt.
-# U+2800 is a visible-width blank outside that property, also escaped for find.
-DEFAULT_IGNORABLE = re.compile(
-    '[\u00ad\u034f\u061c\u115f-\u1160\u17b4-\u17b5\u180b-\u180f'
-    '\u200b-\u200f\u202a-\u202e\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff'
-    '\uffa0\ufff0-\ufff8\U0001bca0-\U0001bca3\U0001d173-\U0001d17a\U000e0000-\U000e0fff]')
+# Unicode 17.0.0 Default_Ignorable_Code_Point union General_Category=Cf,
+# from DerivedCoreProperties.txt and extracted/DerivedGeneralCategory.txt.
+IGNORABLE_OR_FORMAT = re.compile(
+    '[\u00ad\u034f\u0600-\u0605\u061c\u06dd\u070f\u0890-\u0891\u08e2'
+    '\u115f-\u1160\u17b4-\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e'
+    '\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff0-\ufffb'
+    '\U000110bd\U000110cd\U00013430-\U0001343f\U0001bca0-\U0001bca3'
+    '\U0001d173-\U0001d17a\U000e0000-\U000e0fff]')
 DECISION_MARKER = re.compile(r'\s*(?:Decision:|Kind: decision)')
 PROTECTED_KINDS = frozenset(('ref', 'cap', 'requirement', 'decision'))
 KEY_LABEL_PREFIX = {'ref': 'reference-key:', 'cap': 'capability-key:'}
@@ -163,7 +164,7 @@ def _flat(value):
     def escape(match):
         char = match.group()
         code = ord(char)
-        if DEFAULT_IGNORABLE.fullmatch(char) or char == '\u2800' or unicodedata.category(char) == 'Cf':
+        if IGNORABLE_OR_FORMAT.fullmatch(char) or char == '\u2800':
             return ('\\u%04x' if code <= 0xffff else '\\U%08x') % code
         return char
     return INVISIBLE.sub(escape, briefing.plain_text(value)).replace('\n', ' ').replace('\t', ' ')
