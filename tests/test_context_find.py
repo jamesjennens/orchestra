@@ -298,6 +298,23 @@ class SearchTests(unittest.TestCase):
                 answer = search([row(title='a' * offset + '\U000e0041' + 'tail')])
                 self.assertEqual('a' * offset, answer['items'][0]['title']['text'])
 
+    def test_display_clip_drops_literal_partial_escape_at_boundary(self):
+        answer = search([row(title='a' * 197 + r'\u12xx')])
+        self.assertEqual('a' * 197, answer['items'][0]['title']['text'])
+
+    def test_title_display_does_not_escape_the_whole_source(self):
+        original = find._flat
+
+        def bounded(value):
+            self.assertLessEqual(len(value), 1200)
+            return original(value)
+
+        with mock.patch.object(find, '_flat', side_effect=bounded):
+            answer = search([row(title='orthogonal ' + 'a' * 45000)])
+        title = answer['items'][0]['title']
+        self.assertEqual(200, len(title['text']))
+        self.assertGreater(title['omitted_chars'], 0)
+
     def test_title_window_contains_late_match_after_multibyte_text(self):
         for prefix in ('\u3042' * 400, '\u202e' * 500, '\U0001f600' * 400):
             with self.subTest(codepoint=ord(prefix[0])):
@@ -349,6 +366,20 @@ class SearchTests(unittest.TestCase):
         self.assertIn('orthogonal field observations', hit['excerpt']['text'])
         self.assertEqual(hashlib.sha256(text.encode()).hexdigest(), hit['sha256'])
 
+    def test_start_of_long_comment_does_not_escape_the_remaining_suffix(self):
+        text = 'orthogonal beginning ' + '\u202e' * 1900000
+        original = find._flat
+
+        def bounded(value):
+            self.assertLessEqual(len(value), 1200)
+            return original(value)
+
+        with mock.patch.object(find, '_flat', side_effect=bounded):
+            answer = search([row(comments=[comment(text)])], args=['--kind', 'comment'])
+        self.assertEqual(1, answer['total'])
+        self.assertIn('orthogonal beginning', answer['items'][0]['excerpt']['text'])
+        self.assertEqual(hashlib.sha256(text.encode()).hexdigest(), answer['items'][0]['sha256'])
+
     def test_cutoff_keeps_matches_in_prepared_documents(self):
         import capabilities
         expired = False
@@ -360,7 +391,7 @@ class SearchTests(unittest.TestCase):
             expired = args[2][0].strip() == 'orthogonal two'
             return result
         build = capabilities.bm25_document
-        rows = [row('sample-1', 'orthogonal one'), row('sample-2', 'orthogonal two'),
+        rows = [row('sample-1', 'unrelated first document'), row('sample-2', 'orthogonal two'),
                 row('sample-3', 'orthogonal three')]
         with mock.patch.object(capabilities, 'bm25_document', side_effect=document):
             result = search(rows, clock=clock)
@@ -368,10 +399,10 @@ class SearchTests(unittest.TestCase):
         self.assertIn('computation-time', result['coverage']['cutoffs'])
         self.assertTrue(result['total_is_lower_bound'])
         self.assertEqual(2, result['coverage']['documents'])
-        self.assertEqual(2, result['total'])
+        self.assertEqual(1, result['total'])
         self.assertIsNone(result['cursor'])
-        self.assertEqual({'sample-1', 'sample-2'}, {item['task'] for item in result['items']})
-        self.assertIn('at least 2 confirmed matches', find.format_text(result))
+        self.assertEqual({'sample-2'}, {item['task'] for item in result['items']})
+        self.assertIn('at least 1 confirmed matches', find.format_text(result))
 
     def test_time_budget_stops_nonmatching_corpus(self):
         ticks = iter([0, 0.5, 0.8, 1.2, 2.1] + [3] * 200)
