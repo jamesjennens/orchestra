@@ -11,6 +11,7 @@ import unittest
 import uuid
 from unittest import mock
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_bd_label_aliases as fixture
 
 KIT = Path(__file__).resolve().parents[1]

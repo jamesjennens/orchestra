@@ -1,11 +1,13 @@
 """Every corpus kind uses its real reader and an escaped data envelope."""
 import hashlib
 import copy
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_context_find as fixture
 import context_find as find
 
@@ -191,6 +193,76 @@ class ReaderEnvelopeTests(unittest.TestCase):
                 answer = find_requirements(source)
                 self.assertEqual('partial', answer['stale'])
                 self.assertEqual([], answer['items'])
+
+    def test_unreadable_requirement_sibling_with_no_lookup_key_withholds_kind(self):
+        import requirement_http
+        import test_requirement_records as requirements
+        req = self.own_case(requirements.RequirementRecordTests)
+        req.apply(req.draft(title='orthogonal evidence'))
+        anchor = copy.deepcopy(req.native.row('req-1'))
+        damaged = dict(anchor, id='req-2', comments=[None])
+
+        def requirements_reader(rows, check):
+            return requirement_http.read_snapshot(req.project, fixture.PROJECT, ['list'], rows,
+                                                  req.native, ['alice'], check_budget=check)
+
+        options = dict(args=['--kind', 'requirement'], project_path=req.project,
+                       requirement_reader=requirements_reader)
+        self.assertEqual(1, fixture.search([anchor], **options)['total'])
+        answer = fixture.search([anchor, damaged], **options)
+        self.assertEqual([], answer['items'])
+        self.assertEqual('partial', answer['stale'])
+        self.assertIsNone(answer['cursor'])
+
+    def test_incomplete_decision_comments_are_not_read_as_standing(self):
+        decision = fixture.row(issue_type='decision', comments=[fixture.comment(
+            'Kind: decision-attestation-v1\n{', body_offset=0, body_total_chars=500)])
+        reader = mock.Mock(return_value=dict(decision, attestation='counts'))
+        answer = fixture.search([decision], args=['--kind', 'decision'], decision_reader=reader)
+        self.assertEqual([], answer['items'])
+        self.assertEqual('partial', answer['stale'])
+        reader.assert_not_called()
+
+    def test_limited_rows_cannot_prove_decision_standing(self):
+        decision = fixture.row(issue_type='decision')
+        another = dict(decision, id='sample-2')
+        reader = mock.Mock(return_value=dict(decision, attestation='counts'))
+        with mock.patch.object(find, 'MAX_ROWS', 1):
+            answer = fixture.search([decision, another, dict(decision)],
+                                    args=['--kind', 'decision'], decision_reader=reader)
+        self.assertEqual([], answer['items'])
+        self.assertEqual('partial', answer['stale'])
+        reader.assert_not_called()
+
+    def test_all_named_invisible_codepoints_escape_in_json_and_text_fields(self):
+        import json
+        import reference_records
+        import test_reference_records as refs
+        ref = self.own_case(refs.ReferenceCase)
+        ref.propose(statement='orthogonal')
+        rows = ref.native.rows
+        entries, _ = reference_records.catalog(rows, [refs.OPERATOR])
+        codepoints = [0x115f, 0x1160, 0xffa0, 0x17b4, 0x17b5, 0x2800,
+                      *range(0x180b, 0x1810), *range(0xe0100, 0xe01f0)]
+        for codepoint in codepoints:
+            with self.subTest(codepoint=codepoint):
+                char = chr(codepoint)
+                escaped = (r'\u%04x' if codepoint <= 0xffff else r'\U%08x') % codepoint
+                dirty = 'orthogonal-' + char
+                entry = dict(entries[0], state=dirty,
+                             proposed=dict(entries[0]['proposed'], title=dirty, statement=dirty, owner=dirty))
+                rows[0]['comments'][0]['author'] = dirty
+                with mock.patch.object(reference_records, 'catalog', return_value=([entry], [])):
+                    answer = fixture.search(rows, args=['--kind', 'ref'], operators=[refs.OPERATOR])
+                snapshot = find._bytes(answer).decode()
+                self.assertNotIn(char, snapshot)
+                item, = json.loads(snapshot)['items']
+                for value in (item['title']['text'], item['excerpt']['text'],
+                              item['author'], item['state'], item['owner']):
+                    self.assertIn(escaped, value)
+                rendered = find.format_text(answer)
+                self.assertNotIn(char, rendered)
+                self.assertGreaterEqual(rendered.count(escaped), 5)
 
 
 if __name__ == '__main__':

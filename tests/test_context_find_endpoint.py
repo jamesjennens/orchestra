@@ -74,6 +74,50 @@ class EndpointFindTests(unittest.TestCase):
         self.assertEqual(6, body['total'])
         self.assertEqual([mock.call(path), mock.call(path)], read.call_args_list)
 
+    def test_web_attestation_is_unknown_with_unavailable_or_malformed_authority(self):
+        import test_decision_attest as attest
+        from http_authority import SCHEMA_VERSION
+        decision = row('pp-3', issue_type='decision')
+        journal = attest.Case('runTest')
+        journal.journal = self.case.root / 'projects' / self.project
+        journal.seq = 0
+        journal.attest(decision, attest.OWNER, project=self.project)
+        self.rows.append(decision)
+        path = self.case.root / 'http-state.json'
+        valid = dict(attest.web_state(), schema_version=SCHEMA_VERSION)
+        valid['memberships'][self.project] = valid['memberships'].pop(attest.PROJECT)
+        path.write_text(json.dumps(valid))
+        request = self.request(['orthogonal', '--limit', '1', '--json'])
+        current = json.loads(self.execute(request)['stdout'])
+        self.assertEqual('counts', current['items'][0]['state'])
+        self.assertIsNotNone(current['cursor'])
+        path.unlink()
+        bad_states = (None, '{"schema_version":99}',
+                      '{"nested":' + '[' * 1100 + '0' + ']' * 1100 + '}',
+                      json.dumps(dict(valid, users=['bad'])),
+                      json.dumps(dict(valid, users={attest.OWNER: 'bad'})),
+                      json.dumps(dict(valid, memberships={self.project: ['bad']})))
+        for index, contents in enumerate(bad_states):
+            with self.subTest(state=index):
+                if contents is not None:
+                    path.write_text(contents)
+                body = json.loads(self.execute(request)['stdout'])
+                self.assertIn(body['stale'], ('unknown', 'partial'))
+                self.assertIsNone(body['cursor'])
+                self.assertEqual('unknown', body['items'][0]['state'])
+
+    def test_incomplete_projection_stays_partial_when_source_also_changes(self):
+        self.rows = [row('pp-1', title='\u3042' * 400 + ' orthogonal'),
+                     row('pp-2', issue_type='decision')]
+        fresh = [row('pp-1', title='Changed orthogonal'), row('pp-2', issue_type='decision')]
+        self.cache.side_effect = [{'rows': self.rows, 'generation': 'g1'},
+                                  {'rows': fresh, 'generation': 'g2'}]
+        with mock.patch('read_cache.project_generation', return_value='g2'):
+            body = json.loads(self.execute()['stdout'])
+        self.assertEqual('partial', body['stale'])
+        self.assertTrue(body['total_is_lower_bound'])
+        self.assertIsNone(body['cursor'])
+
     def test_decision_grant_is_read_again_before_returning_a_cursor(self):
         import test_decision_attest as attest
         from http_authority import SCHEMA_VERSION
