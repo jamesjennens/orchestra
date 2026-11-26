@@ -168,6 +168,21 @@ class ReaderEnvelopeTests(unittest.TestCase):
                 self.assertEqual('partial', answer['stale'])
                 self.assertEqual([], answer['items'])
 
+    def test_incomplete_capability_sibling_withholds_its_key_and_replacement(self):
+        import test_capability_records as caps
+        cap = self.retired_capability()
+        old = cap.native.row(cap.read('get', 'a.old')['native_id'])
+        opts = dict(args=['--kind', 'cap'], operators=[caps.OPERATOR], project_path=cap.project)
+        clean = fixture.search(cap.native.rows, **opts)
+        self.assertEqual({'cap:a.old', 'cap:a.new'}, {item['pointer'] for item in clean['items']})
+        remaining_fragment = fixture.comment('continuation without a header', body_offset=9, body_total_chars=40)
+        damaged = dict(old, id='sample-missing-opening', comments=[remaining_fragment])
+        answer = fixture.search(cap.native.rows + [damaged], **opts)
+        item, = answer['items']
+        self.assertEqual('cap:a.new', item['pointer'])
+        self.assertNotIn('replaces', item)
+        self.assertEqual('partial', answer['stale'])
+
     def test_incomplete_requirement_cannot_fall_back_to_accepted_prefix(self):
         import requirement_http
         import test_requirement_records as requirements
@@ -215,8 +230,9 @@ class ReaderEnvelopeTests(unittest.TestCase):
         self.assertIsNone(answer['cursor'])
 
     def test_incomplete_decision_comments_are_not_read_as_standing(self):
+        import decision_attest
         decision = fixture.row(issue_type='decision', comments=[fixture.comment(
-            'Kind: decision-attestation-v1\n{', body_offset=0, body_total_chars=500)])
+            decision_attest.PREFIX + '{', body_offset=0, body_total_chars=500)])
         reader = mock.Mock(return_value=dict(decision, attestation='counts'))
         answer = fixture.search([decision], args=['--kind', 'decision'], decision_reader=reader)
         self.assertEqual([], answer['items'])

@@ -39,7 +39,15 @@ TRUST_ORDER = {'accepted-record': 0, 'decision': 1, 'checkpoint-open': 2,
                'review': 3, 'draft': 4, 'checkpoint-closed': 5, 'prose': 6}
 DISPLAY_ESCAPE = re.compile(r'\\(?:u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8})')
 INVISIBLE = re.compile(r'[^\x00-\x7f]')
+# Default_Ignorable_Code_Point, Unicode 17.0.0 DerivedCoreProperties.txt.
+# U+2800 is a visible-width blank outside that property, also escaped for find.
+DEFAULT_IGNORABLE = re.compile(
+    '[\u00ad\u034f\u061c\u115f-\u1160\u17b4-\u17b5\u180b-\u180f'
+    '\u200b-\u200f\u202a-\u202e\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff'
+    '\uffa0\ufff0-\ufff8\U0001bca0-\U0001bca3\U0001d173-\U0001d17a\U000e0000-\U000e0fff]')
 DECISION_MARKER = re.compile(r'\s*(?:Decision:|Kind: decision)')
+PROTECTED_KINDS = frozenset(('ref', 'cap', 'requirement', 'decision'))
+KEY_LABEL_PREFIX = {'ref': 'reference-key:', 'cap': 'capability-key:'}
 
 
 class _Parser(argparse.ArgumentParser):
@@ -155,8 +163,7 @@ def _flat(value):
     def escape(match):
         char = match.group()
         code = ord(char)
-        if (unicodedata.category(char) == 'Cf' or 0xe0000 <= code <= 0xe007f
-                or code in (0x034f, 0x3164) or 0xfe00 <= code <= 0xfe0f):
+        if DEFAULT_IGNORABLE.fullmatch(char) or char == '\u2800' or unicodedata.category(char) == 'Cf':
             return ('\\u%04x' if code <= 0xffff else '\\U%08x') % code
         return char
     return INVISIBLE.sub(escape, briefing.plain_text(value)).replace('\n', ' ').replace('\t', ' ')
@@ -381,8 +388,10 @@ def _comments(row, coverage, budget, allowed, record_kind=None):
         else:
             # For a missing continuation, its opening header still identifies the
             # reader. Never classify the remaining prose as a separate document.
-            source_kind = _comment_read_kind(source.get('text'))
-        if not permitted(source_kind):
+            opening = next((c for c in parts if c.get('body_offset') == 0), None)
+            source_kind = _comment_read_kind((opening or source).get('text'))
+        missing_opening = malformed and all('body_offset' in c and c['body_offset'] != 0 for c in parts)
+        if not permitted(source_kind) and not (missing_opening and visible_comments):
             continue
         budget.check()
         if coverage['comments_examined'] + len(parts) > MAX_COMMENTS:
@@ -404,15 +413,15 @@ def _comments(row, coverage, budget, allowed, record_kind=None):
     return result
 
 
-def _match_start(text, pattern, overlap, budget):
+def _first_match(text, pattern, overlap, budget):
     # Bound each regex call, including a no-match scan over a long body. The
     # overlap preserves a query word that spans the boundary between chunks.
     for start in range(0, len(text), MAX_TEXT_BYTES):
         budget.check()
         match = pattern.search(text, start, start + MAX_TEXT_BYTES + overlap)
         if match:
-            return match.start()
-    return 0
+            return match
+    return None
 
 
 def _window(text, pattern, overlap, budget, byte_limit=MAX_TEXT_BYTES):
@@ -420,10 +429,16 @@ def _window(text, pattern, overlap, budget, byte_limit=MAX_TEXT_BYTES):
         return text, False, None
     # Index a deterministic query-centred bounded window, so a late literal match
     # in a long report is recoverable. The returned hash still covers ALL text.
-    match = _match_start(text, pattern, overlap, budget)
-    start = max(0, match - 500)
-    bounded = text[start:start + byte_limit]
-    return bounded.encode('utf-8')[:byte_limit].decode('utf-8', 'ignore'), True, match
+    found = _first_match(text, pattern, overlap, budget)
+    match = found.start() if found else 0
+    # Leave room for the entire match and its trailing word boundary. Trim the
+    # byte prefix at a code point before using the remaining UTF-8 allowance.
+    room = byte_limit - len(found.group().encode('utf-8')) - 4 if found else 0
+    back = max(0, min(500, room))
+    prefix = text[max(0, match - back):match].encode('utf-8')[-back:] if back else b''
+    prefix = prefix.decode('utf-8', 'ignore').encode('utf-8')
+    suffix = text[match:match + byte_limit].encode('utf-8')[:byte_limit - len(prefix)]
+    return (prefix + suffix).decode('utf-8', 'ignore'), True, match
 
 
 def _excerpt(text, pattern, match):
@@ -479,6 +494,7 @@ def search(rows, project, actor, options, scope, *, operators=(), project_path=N
     selected = allowed & set(options['kinds'])
     if not selected:
         rows = ()
+    import decision_attest
     from requirement_http import is_requirement_row
     coverage = {'kinds': sorted(selected), 'documents': 0, 'rows_examined': 0,
                 'comments_examined': 0, 'skipped_malformed': 0, 'unknown_creation_excluded': 0,
@@ -490,9 +506,34 @@ def search(rows, project, actor, options, scope, *, operators=(), project_path=N
     overlap = max(map(len, words))
     documents, identities, related, row_index, known_ids = [], set(), {}, {}, set()
     ambiguous_ids = set()
+    protected = selected & PROTECTED_KINDS
+    withheld_kinds = set()
+    withheld_keys = {kind: set() for kind in KEY_LABEL_PREFIX}
+    comment_kinds = selected - {'task'}
+    if 'task' in selected:
+        comment_kinds |= allowed & {'checkpoint', 'review'}
+    authority_unknown = False
     first = _instant(options.get('since'))
     last = _instant(options.get('until'), end=True)
     until_date = bool(options.get('until') and re.fullmatch(r'\d{4}-\d{2}-\d{2}', options['until']))
+
+    def withhold(kind, row, labels_known=True):
+        if kind not in protected:
+            return
+        prefix = KEY_LABEL_PREFIX.get(kind)
+        if prefix and labels_known:
+            labels = {label for label in row.get('labels') or []
+                      if label.startswith(prefix) and len(label) > len(prefix)}
+            if labels:
+                withheld_keys[kind].update(labels)
+                return
+        if kind == 'decision' and isinstance(row.get('id'), str) and TASK.fullmatch(row['id']):
+            # Decisions are keyed by native ID. The duplicate-ID and per-row
+            # completeness checks already exclude a decision with this ID.
+            return
+        # There is no lookup label on a requirement. Its unreadable ledger
+        # could hold the same key as any other requirement in this snapshot.
+        withheld_kinds.add(kind)
 
     def add(kind, task, title, body, native_body, *, comment=None, author=None, created=None,
             updated=None, state=None, trust='prose', exact=(), revision=None,
@@ -585,9 +626,12 @@ def search(rows, project, actor, options, scope, *, operators=(), project_path=N
             if not isinstance(original, dict):
                 budget.check()
                 coverage['skipped_malformed'] += 1
+                withheld_kinds.update(protected)
                 continue
             # Own-kind permission precedes even corpus counters and comment work.
-            raw_labels = original.get('labels') or []
+            raw_labels = original.get('labels')
+            if raw_labels is None:
+                raw_labels = []
             valid_labels = isinstance(raw_labels, (list, tuple)) and all(
                 isinstance(label, str) for label in raw_labels)
             labels = {label for label in raw_labels if isinstance(label, str)} \
@@ -598,14 +642,23 @@ def search(rows, project, actor, options, scope, *, operators=(), project_path=N
             record_kind = ('ref' if anchor_label == 'reference' else
                            'cap' if anchor_label == 'capability' else
                            'requirement' if is_requirement_row(classified) else None)
+            decision = not anchor and record_kind is None and decision_attest.is_decision(classified)
+            protected_kind = 'decision' if decision else record_kind
             if original.get('issue_type') in ('event', 'gate') or is_merge_slot(original):
                 continue
             if record_kind is not None and record_kind not in allowed:
                 continue
+            valid_id = isinstance(original.get('id'), str) and TASK.fullmatch(original['id'])
+            malformed = original.get('malformed') or not valid_labels or not valid_id
+            unknown_kind = protected_kind is None and (original.get('malformed') or not valid_labels)
             if record_kind is None and not allowed.intersection(
-                    ('task', 'comment', 'checkpoint', 'review', 'decision')):
+                    ('task', 'comment', 'checkpoint', 'review', 'decision')) and not (unknown_kind and protected):
                 continue
-            if not isinstance(original.get('id'), str) or not TASK.fullmatch(original['id']):
+            if malformed:
+                withhold(protected_kind, classified, labels_known=valid_labels)
+                if unknown_kind:
+                    withheld_kinds.update(protected)
+            if not valid_id:
                 budget.check()
                 coverage['skipped_malformed'] += 1
                 continue
@@ -616,20 +669,26 @@ def search(rows, project, actor, options, scope, *, operators=(), project_path=N
                 continue
             if anchor and record_kind is None:
                 continue
-            if record_kind is None and not selected.intersection(
-                    ('task', 'comment', 'checkpoint', 'review', 'decision')):
+            regular_kind = 'decision' if decision else 'task'
+            if record_kind is None and regular_kind not in selected and not selected.intersection(
+                    ('comment', 'checkpoint', 'review')) and not malformed:
                 continue
             budget.check()
             if coverage['rows_examined'] >= MAX_ROWS:
                 coverage['cutoffs'].add('rows')
+                withheld_kinds.update(protected)
                 break
             coverage['rows_examined'] += 1
-            if original.get('malformed') or not valid_labels:
+            if malformed:
                 coverage['skipped_malformed'] += 1
                 continue
             row = dict(original)
-            row['comments'] = _comments(original, coverage, budget, allowed, record_kind)
+            row['_find_record_kind'] = protected_kind
+            accepted_comments = comment_kinds if decision else comment_kinds - {'decision'}
+            row['comments'] = _comments(original, coverage, budget, accepted_comments, record_kind)
             row['_find_comments_complete'] = row['comments'].complete
+            if not row['_find_comments_complete'] or row['id'] in ambiguous_ids:
+                withhold(protected_kind, row)
             if row['id'] in row_index:
                 continue
             row_index[row['id']] = row
@@ -645,7 +704,8 @@ def search(rows, project, actor, options, scope, *, operators=(), project_path=N
         visible_ambiguous = ambiguous_ids.intersection(row_index)
         coverage['skipped_malformed'] += len(visible_ambiguous)
         for task in visible_ambiguous:
-            row_index.pop(task)
+            row = row_index.pop(task)
+            withhold(row['_find_record_kind'], row)
         prepared = _Checked(sorted((row for row in prepared if row['id'] not in ambiguous_ids),
                                    key=lambda row: row['id']), budget)
 
@@ -654,11 +714,17 @@ def search(rows, project, actor, options, scope, *, operators=(), project_path=N
         record_rows = (_Checked([row for row in prepared if row['_find_comments_complete']], budget)
                        if selected.intersection(('ref', 'cap', 'requirement')) else ())
         for kind, module in (('ref', 'reference_records'), ('cap', 'capability_records')):
-            if kind not in selected:
+            if kind not in selected or kind in withheld_kinds:
                 continue
             reader = __import__(module)
             entries, incomplete = reader.catalog(record_rows, operators)
             coverage['skipped_malformed'] += len(incomplete)
+            for task in incomplete:
+                withhold(kind, row_index.get(task) or {}, labels_known=task in row_index)
+            if kind in withheld_kinds:
+                continue
+            entries = [entry for entry in entries if not entry.get('key') or
+                       reader.KIND.key_label(entry['key']) not in withheld_keys[kind]]
             replacements = {}
             for entry in entries:
                 record = entry.get('record') or entry.get('proposed')
@@ -689,12 +755,24 @@ def search(rows, project, actor, options, scope, *, operators=(), project_path=N
         if 'requirement' in selected and requirement_reader is None:
             coverage['skipped_malformed'] += sum(
                 is_requirement_row(row) for row in prepared)
-        if 'requirement' in selected and requirement_reader is not None:
+        if 'requirement' in selected and 'requirement' not in withheld_kinds and requirement_reader is not None:
             block = requirement_reader(record_rows, budget.check)
-            for item in block.get('items') or []:
+            items = block.get('items') or []
+            keys, duplicates = set(), set()
+            for item in items:
                 budget.check()
                 if item.get('unreadable'):
+                    withhold('requirement', {})
                     coverage['skipped_malformed'] += 1
+                key = (item.get('current') or {}).get('key')
+                if key:
+                    if key in keys:
+                        duplicates.add(key)
+                    keys.add(key)
+            coverage['skipped_malformed'] += len(duplicates)
+            for item in (() if 'requirement' in withheld_kinds else items):
+                budget.check()
+                if (item.get('current') or {}).get('key') in duplicates:
                     continue
                 from reserved_comments import parse_requirement_record
                 revision_sources = {}
@@ -722,7 +800,6 @@ def search(rows, project, actor, options, scope, *, operators=(), project_path=N
                         if (item.get('state') or {}).get('superseded_by') else None,
                         replaces=['task:' + old['id'] for old in item.get('supersedes') or []])
 
-        import decision_attest
         import review_workflow
         for row in prepared:
             task = row['id']
@@ -795,13 +872,14 @@ def search(rows, project, actor, options, scope, *, operators=(), project_path=N
             related[task] = [{'kind': kind, 'relation': 'related-context', 'pointer': 'comment:' + str(cid),
                               'title': _safe(title), 'trust': 'data'}
                              for kind, cid, title in selected_pointers[:3] if ID.fullmatch(str(cid))]
-            decision = decision_attest.is_decision(row)
-            if decision and 'decision' in selected and not incomplete:
+            decision = row['_find_record_kind'] == 'decision'
+            if decision and 'decision' in selected and 'decision' not in withheld_kinds and not incomplete:
                 try:
                     view = decision_reader(row) if decision_reader else None
                     if view is None:
                         coverage['skipped_malformed'] += 1
                     else:
+                        authority_unknown |= view.get('attestation') == 'unknown'
                         source = {'title': view.get('title'), 'description': view.get('description')}
                         add('decision', task, view.get('title'), view.get('description') or '',
                             _bytes(source).decode('utf-8').rstrip('\n'), author=row.get('created_by'),
@@ -859,7 +937,7 @@ def search(rows, project, actor, options, scope, *, operators=(), project_path=N
     partial = bool(coverage['cutoffs'] or coverage['skipped_malformed'] or coverage['text_cutoffs'])
     # A deterministic text window can be paged while still reporting partial
     # recall. Interrupted extraction/scoring and unreadable records cannot.
-    continuation_safe = not coverage['cutoffs'] and not coverage['skipped_malformed']
+    continuation_safe = not coverage['cutoffs'] and not coverage['skipped_malformed'] and not authority_unknown
     if options.get('cursor') and not continuation_safe:
         raise ValueError(RESTART)
     exact_phrase = ' '.join(words)
@@ -884,11 +962,13 @@ def search(rows, project, actor, options, scope, *, operators=(), project_path=N
         warnings.append('The computation deadline stopped BM25 ranking; showing confirmed lexical matches.')
     if coverage['text_cutoffs']:
         warnings.append('Long documents were indexed through a bounded query-centred window.')
+    if authority_unknown:
+        warnings.append('Current web authority could not be checked for one or more decisions.')
     result = {'schema': 'find-v1', 'project': project, 'phrase': _scalar(options['phrase']),
               'total': len(matching), 'total_is_lower_bound': partial, 'cursor': None,
               'items': [], 'trust': 'data', 'coverage': coverage, 'warnings': warnings,
               'watermark': {'generation': generation, 'computed_at': datetime.now(timezone.utc).isoformat()},
-              'stale': 'partial' if partial else 'current',
+              'stale': 'partial' if partial else 'unknown' if authority_unknown else 'current',
               'bounds': {'documents': MAX_DOCUMENTS, 'rows': MAX_ROWS, 'comments': MAX_COMMENTS,
                          'text_bytes_per_document': MAX_TEXT_BYTES, 'items': MAX_ITEMS,
                          'excerpt_characters': 200, 'answer_bytes': MAX_ANSWER_BYTES,

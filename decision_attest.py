@@ -75,6 +75,7 @@ RANK = ('operator', 'owner', 'coordinator', 'agent-coordinator')
 REASONS = {'closed': 'a closed row binds nothing',
            'not-attested': 'no attestation: an author has not attested this text',
            'attestation-stale': 'the text changed after the newest attestation',
+           'unknown': 'current web authority is unavailable',
            'attester-not-authorised': 'the attester no longer holds the standing'}
 
 
@@ -361,7 +362,7 @@ def _newest_run(records):
     return run
 
 
-def standing(row, project, state, operators, journal):
+def standing(row, project, state, operators, journal, *, web_authority_unknown=False):
     """How a row counts now: ``{'state', 'role', 'author', 'id', 'owner_level', 'reason'}``. ``state`` is 'counts', or what
     it reads as; ``id`` is what an adoption pins: the sha256 of the first record of the newest run over this text;
     ``owner_level`` is what its comments ask of anyone changing it, however it reads now."""
@@ -380,6 +381,8 @@ def standing(row, project, state, operators, journal):
     found = [(role_now(record['via'], record['author'], project, state, operators), record) for record in run]
     found = sorted(((role, record) for role, record in found if role is not None), key=lambda item: RANK.index(item[0]))
     if not found:
+        if web_authority_unknown and any(record['via'] in ('session', 'agent') for record in run):
+            return reads('unknown')
         return reads('attester-not-authorised')
     return {'state': 'counts', 'role': found[0][0], 'author': found[0][1]['author'], 'id': run[-1]['sha256'],
             'owner_level': level, 'reason': None}
@@ -431,12 +434,12 @@ def check_pins(row, pinned):
                                      'Nothing was written.' % (program, decision))
 
 
-def read_answer(row, project, state, operators, journal):
+def read_answer(row, project, state, operators, journal, *, web_authority_unknown=False):
     """What the attest route's read shows: the exact text a person is asked to attest, its digest, and how it reads."""
     from reserved_comments import is_record_anchor
     if not isinstance(row, dict) or not is_decision(row) or is_record_anchor(row):
         raise AttestRefusal(404, 'No such decision in this project')
-    found = standing(row, project, state, operators, journal)
+    found = standing(row, project, state, operators, journal, web_authority_unknown=web_authority_unknown)
     return {'schema_version': 1, 'project': project, 'decision': row.get('id'), 'type': row.get('issue_type'),
             'title': row.get('title'), 'description': row.get('description') or '', 'status': row.get('status'),
             'digest': digest(row), 'attestation': found['state'], 'attested_as': found['role'],

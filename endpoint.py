@@ -1613,11 +1613,34 @@ def find_read(root, path, name, request, key_projects=None, key_principal=None):
 
         def authority_state():
             try:
-                return read_state(root / 'http-state.json')
-            except (AuthorityDenied, UnicodeError):
+                state = read_state(root / 'http-state.json')
+            except (AuthorityDenied, UnicodeError, RecursionError):
                 # A host-only installation can still have operator decisions.
                 # Missing web state never supplies web authority.
                 return None
+            views = {field: state.get(field, {}) for field in
+                     ('users', 'agents', 'memberships', 'coordinator_grants')}
+            if any(not isinstance(value, dict) for value in views.values()):
+                return None
+            members = views['memberships'].get(name, {})
+            grants = views['coordinator_grants'].get(name, {})
+            if (not isinstance(members, dict) or not isinstance(grants, dict)
+                    or any(not isinstance(value, str) for value in members.values())
+                    or any(not isinstance(value, dict) for field in ('users', 'agents')
+                           for value in views[field].values())
+                    or any(not isinstance(value, dict) for value in grants.values())):
+                return None
+            return state
+
+        def read_decision(row, state):
+            try:
+                return decision_attest.read_answer(row, name, state, operators, path,
+                                                   web_authority_unknown=state is None)
+            except (AttributeError, TypeError):
+                # A damaged member field can make a web authority check
+                # unreadable even when the outer maps have the expected shape.
+                return decision_attest.read_answer(row, name, None, operators, path,
+                                                   web_authority_unknown=True)
 
         def decision_stamp(view):
             return tuple(view.get(key) for key in ('attestation', 'attested_by', 'attestation_id'))
@@ -1627,7 +1650,7 @@ def find_read(root, path, name, request, key_projects=None, key_principal=None):
         def decision(row):
             if not decision_states:
                 decision_states.append(authority_state())
-            view = decision_attest.read_answer(row, name, decision_states[0], operators, path)
+            view = read_decision(row, decision_states[0])
             decision_stamps[row['id']] = (row, decision_stamp(view))
             return view
 
@@ -1654,17 +1677,22 @@ def find_read(root, path, name, request, key_projects=None, key_principal=None):
                 answer['coverage']['truncated'] = True
                 answer['warnings'].append('The changed source could not be checked completely within the budget.')
                 answer['cursor'] = None
-            elif checked['watermark']['generation'] != answer['watermark']['generation']:
-                answer['stale'] = 'lagging'
+            elif checked['stale'] == 'unknown' or checked['watermark']['generation'] != answer['watermark']['generation']:
+                if answer['stale'] == 'current':
+                    answer['stale'] = 'unknown' if checked['stale'] == 'unknown' else 'lagging'
                 answer['cursor'] = None
         if decision_stamps:
             fresh_state = authority_state()
-            for row, stamp in decision_stamps.values():
-                view = decision_attest.read_answer(row, name, fresh_state, operators, path)
+            visible_decisions = {item['task']: item for item in answer['items'] if item['kind'] == 'decision'}
+            for task, (row, stamp) in decision_stamps.items():
+                view = read_decision(row, fresh_state)
                 if decision_stamp(view) != stamp:
-                    answer['stale'] = 'lagging'
+                    unknown = view['attestation'] == 'unknown'
+                    if unknown and task in visible_decisions:
+                        visible_decisions[task]['state'] = 'unknown'
+                    if answer['stale'] == 'current' or unknown and answer['stale'] == 'lagging':
+                        answer['stale'] = 'unknown' if unknown else 'lagging'
                     answer['cursor'] = None
-                    break
         if scope_now() != scope:
             raise ValueError(context_find.RESTART)
         # A freshness warning may have been added after the ranked page was fit.
