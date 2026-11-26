@@ -76,6 +76,27 @@ class SearchTests(unittest.TestCase):
             self.assertEqual(before[key], after[key], key)
         self.assertEqual(before['watermark']['generation'], after['watermark']['generation'])
 
+    def test_unselected_tasks_do_not_exhaust_decision_only_rows(self):
+        ordinary = [row('sample-%d' % n) for n in range(8)]
+        decision = row('sample-9', issue_type='decision')
+        options = dict(args=['--kind', 'decision'], clock=lambda: 0,
+                       decision_reader=lambda source: dict(source, attestation='not-attested'))
+        with mock.patch.object(find, 'MAX_ROWS', 1):
+            expected = search([decision], **options)
+            observed = search(ordinary + [decision], **options)
+        self.assertEqual(1, expected['total'])
+        for field in ('items', 'total', 'coverage', 'cursor', 'stale'):
+            self.assertEqual(expected[field], observed[field], field)
+
+    def test_unselected_prose_does_not_exhaust_task_only_comments(self):
+        task = row()
+        ordinary = [comment('background', 'c%d' % n) for n in range(8)]
+        with mock.patch.object(find, 'MAX_COMMENTS', 1):
+            expected = search([task], args=['--kind', 'task'])
+            observed = search([dict(task, comments=ordinary)], args=['--kind', 'task'])
+        for field in ('items', 'total', 'coverage', 'cursor', 'stale'):
+            self.assertEqual(expected[field], observed[field], field)
+
     def test_malformed_labels_are_unknown_without_losing_visible_matches(self):
         result = search([row(), row('sample-bad', labels=[{}], malformed=True)])
         self.assertEqual(1, result['total'])
@@ -272,8 +293,18 @@ class SearchTests(unittest.TestCase):
             self.assertNotIn(char, find._bytes(answer).decode())
 
     def test_display_clipping_preserves_whole_supplementary_escape(self):
-        answer = search([row(title='a' * 195 + '\U000e0041' + 'tail')])
-        self.assertEqual('a' * 195, answer['items'][0]['title']['text'])
+        for offset in (195, 199):
+            with self.subTest(offset=offset):
+                answer = search([row(title='a' * offset + '\U000e0041' + 'tail')])
+                self.assertEqual('a' * offset, answer['items'][0]['title']['text'])
+
+    def test_title_window_contains_late_match_after_multibyte_text(self):
+        for prefix in ('\u3042' * 400, '\u202e' * 500, '\U0001f600' * 400):
+            with self.subTest(codepoint=ord(prefix[0])):
+                answer = search([row(title=prefix + ' vortaline', text='')], phrase='vortaline')
+                self.assertEqual(1, answer['total'])
+                self.assertEqual(1, answer['coverage']['text_cutoffs'])
+                self.assertEqual('partial', answer['stale'])
 
     def test_find_never_follows_paths_or_pointers(self):
         data = [row(text='orthogonal file:secret/SHA https://example.invalid /private/key')]
@@ -533,6 +564,42 @@ from test_reference_records import ReferenceCase, OPERATOR
 
 
 class ReferenceReaderTests(ReferenceCase):
+    def test_complete_sibling_is_not_selected_when_an_anchor_is_excluded(self):
+        self.propose(statement='orthogonal primary evidence')
+        self.accept(1, self.sha(1))
+        anchor = self.native.rows[0]
+        sibling = dict(copy.deepcopy(anchor), id='sample-duplicate')
+        self.propose(key='calendar.backup', operation_id='backup', statement='Backup date calculation')
+        unrelated = self.native.rows[1]
+        comments = sibling['comments']
+        fragment = dict(comments[0], body_offset=0, body_total_chars=len(comments[0]['text']) + 1)
+        sources = {
+            'rows': ([anchor, unrelated, sibling], {'MAX_ROWS': 2}),
+            'comments': ([anchor, sibling], {'MAX_COMMENTS': len(anchor['comments'])}),
+            'duplicate-id': ([anchor, sibling, dict(sibling)], {}),
+            'malformed': ([anchor, dict(sibling, malformed=True)], {}),
+            'unreadable-labels': ([anchor, dict(sibling, malformed=True, labels=[])], {}),
+            'incomplete-comments': ([anchor, dict(sibling, comments=[fragment])], {}),
+        }
+        opts = dict(operators=[OPERATOR], project_path=self.project, args=['--kind', 'ref'])
+        live = search([anchor], **opts)
+        self.assertEqual('accepted-record', live['items'][0]['trust_class'])
+        self.assertEqual([], search([anchor, sibling], **opts)['items'])
+        for path, (rows, limits) in sources.items():
+            with self.subTest(path=path), mock.patch.multiple(find, COMPUTE_SECONDS=2, **limits):
+                answer = search(rows, **opts)
+                self.assertEqual([], answer['items'])
+                self.assertEqual('partial', answer['stale'])
+                self.assertIsNone(answer['cursor'])
+
+    def test_incomplete_reference_catalog_has_partial_coverage(self):
+        self.propose(statement='orthogonal')
+        anchor = dict(self.native.rows[0], comments=[])
+        answer = search([anchor], args=['--kind', 'ref'], project_path=self.project)
+        self.assertEqual([], answer['items'])
+        self.assertEqual('partial', answer['stale'])
+        self.assertGreater(answer['coverage']['skipped_malformed'], 0)
+
     def test_duplicate_native_rows_do_not_promote_an_earlier_reference(self):
         self.propose(statement='orthogonal')
         self.accept(1, self.sha(1))
