@@ -3783,6 +3783,9 @@ Duplicate operation IDs and changed SDK operation identifiers are also unknown.
 HEAD/TRACE, bodies on methods other than POST/PUT/PATCH, interim/no-body
 response statuses, repeated slashes and dot path segments remain unknown; this
 subset does not infer ambiguous HTTP body or path normalization semantics.
+Removing an explicit response status, including a non-2xx status, is breaking
+when the old request is reachable and a bounded witness satisfies that exact old
+response schema.
 Structural removals/new statuses need a bounded reachable value witness; an empty
 or unproved domain never invents a break.
 

@@ -122,34 +122,66 @@ class CompatibilityTests(unittest.TestCase):
                 del new['paths']['/items']['get']['responses']['200']
                 self.check(old, new, expected, media_type=media)
 
+    def test_openapi_removed_response_uses_the_required_old_request_domain(self):
+        media = 'application/vnd.oai.openapi+json'
+        for old_const, expected in ((3, 'unknown'), ('reachable', 'breaking')):
+            old = api()
+            operation = old['paths']['/items']['post']
+            operation['requestBody']['required'] = True
+            operation['requestBody']['content']['application/json']['schema']['const'] = old_const
+            operation['responses']['404'] = copy.deepcopy(operation['responses']['200'])
+
+            for new_required in (False, True):
+                with self.subTest(old_const=old_const, new_required=new_required):
+                    new = copy.deepcopy(old)
+                    new_operation = new['paths']['/items']['post']
+                    new_operation['requestBody']['required'] = new_required
+                    del new_operation['requestBody']['content']['application/json']['schema']['const']
+                    del new_operation['responses']['200']
+                    self.check(old, new, expected, media_type=media)
+
     def test_object_sampling_caps_copies_and_charges_before_allocating(self):
         names = [f'field{i}' for i in range(80)]
         document = schema(required=names, additionalProperties=False,
                           properties={name: {'type': 'boolean'} for name in names})
         for limit in (c.STEP_MAX, 400):
             with self.subTest(limit=limit):
-                budget = c.Budget()
-                budget.left = limit
+                charges = []
                 copied = []
+
+                class RecordingBudget(c.Budget):
+                    def tick(self, amount=1):
+                        before = self.left
+                        super().tick(amount)
+                        charges.append((before, amount, self.left))
+
+                budget = RecordingBudget()
+                budget.left = limit
 
                 class CountingDict(dict):
                     def __init__(self, base, **changed):
-                        copied.append((len(base), limit - budget.left))
+                        before = budget.left
                         super().__init__(base, **changed)
+                        copied.append((len(base), len(charges), before, budget.left))
 
                 with patch.object(c, 'dict', CountingDict, create=True):
                     if limit == 400:
                         with self.assertRaisesRegex(c.Unsupported, 'comparison-budget'):
                             c.samples(document, budget)
-                        self.assertLessEqual(sum(size for size, _ in copied), limit)
+                        self.assertEqual([], copied)
                     else:
                         witnesses = c.samples(document, budget)
                         self.assertEqual(64, len(witnesses))
                         self.assertEqual(63, len(copied))
-                entries = 0
-                for size, charged_before_copy in copied:
-                    entries += size
-                    self.assertGreaterEqual(charged_before_copy, entries)
+                last_charge = 0
+                for size, charge_index, before_copy, after_copy in copied:
+                    self.assertGreater(charge_index, last_charge)
+                    before_charge, amount, after_charge = charges[charge_index - 1]
+                    self.assertEqual(size + 1, amount)
+                    self.assertEqual(before_charge - amount, after_charge)
+                    self.assertEqual((after_charge, after_charge), (before_copy, after_copy))
+                    last_charge = charge_index
+
     def test_openapi_unknown_context_prevents_an_additive_claim(self):
         old=api()
         for change in ({'security':[]},{'components':{}},{'openapi':'3.0.3'}):
