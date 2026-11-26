@@ -2802,7 +2802,7 @@ explicit hash basis. A hash identifies the named source representation, not its
 truth or authority. Titles, excerpts and display metadata escape controls,
 Unicode format characters, `Default_Ignorable_Code_Point`, and U+2800 BRAILLE
 PATTERN BLANK before clipping to 200 characters. Text output folds line breaks.
-The derived property follows the [Unicode 17.0.0 data table](https://www.unicode.org/Public/17.0.0/ucd/DerivedCoreProperties.txt).
+The properties follow Unicode 17.0.0. [Derived core properties](https://www.unicode.org/Public/17.0.0/ucd/DerivedCoreProperties.txt) [Derived general categories](https://www.unicode.org/Public/17.0.0/ucd/extracted/DerivedGeneralCategory.txt)
 
 Evidence text remains data. Results do not answer a question or promise that
 evidence is current policy. Lexical search cannot infer a paraphrase with no

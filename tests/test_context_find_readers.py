@@ -266,6 +266,7 @@ class ReaderEnvelopeTests(unittest.TestCase):
         rows = ref.native.rows
         entries, _ = reference_records.catalog(rows, [refs.OPERATOR])
         codepoints = [0x115f, 0x1160, 0xffa0, 0x17b4, 0x17b5, 0x2800,
+                      0x0600, 0x1343f,
                       *range(0x180b, 0x1810), *range(0xe0100, 0xe01f0)]
         for codepoint in codepoints:
             with self.subTest(codepoint=codepoint):
