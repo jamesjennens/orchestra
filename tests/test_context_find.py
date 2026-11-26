@@ -568,7 +568,14 @@ class ReferenceReaderTests(ReferenceCase):
         self.propose(statement='orthogonal primary evidence')
         self.accept(1, self.sha(1))
         anchor = self.native.rows[0]
-        sibling = dict(copy.deepcopy(anchor), id='sample-duplicate')
+        sibling_case = ReferenceCase('runTest')
+        self.addCleanup(sibling_case.doCleanups)
+        sibling_case.setUp()
+        sibling_case.native.counter = 40
+        sibling_case.native.comment_counter = 40
+        sibling_case.propose(statement='orthogonal sibling evidence')
+        sibling_case.accept(1, sibling_case.sha(1))
+        sibling = sibling_case.native.rows[0]
         self.propose(key='calendar.backup', operation_id='backup', statement='Backup date calculation')
         unrelated = self.native.rows[1]
         comments = sibling['comments']
@@ -591,6 +598,9 @@ class ReferenceReaderTests(ReferenceCase):
                 self.assertEqual([], answer['items'])
                 self.assertEqual('partial', answer['stale'])
                 self.assertIsNone(answer['cursor'])
+        only_conflicted_key = search([anchor, unrelated, dict(sibling, malformed=True)],
+                                     phrase='calendar', **opts)
+        self.assertEqual({'ref:calendar.backup'}, {item['pointer'] for item in only_conflicted_key['items']})
 
     def test_incomplete_reference_catalog_has_partial_coverage(self):
         self.propose(statement='orthogonal')

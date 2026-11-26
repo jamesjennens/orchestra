@@ -106,6 +106,34 @@ class EndpointFindTests(unittest.TestCase):
                 self.assertIsNone(body['cursor'])
                 self.assertEqual('unknown', body['items'][0]['state'])
 
+        path.write_text(json.dumps(valid))
+        search = context_find.search
+
+        def remove_authority(*args, **kwargs):
+            result = search(*args, **kwargs)
+            path.unlink()
+            return result
+
+        with mock.patch.object(context_find, 'search', side_effect=remove_authority):
+            body = json.loads(self.execute(request)['stdout'])
+        self.assertEqual('unknown', body['stale'])
+        self.assertEqual('unknown', body['items'][0]['state'])
+        self.assertIsNone(body['cursor'])
+
+    def test_host_operator_attestation_remains_current_without_web_state(self):
+        import test_decision_attest as attest
+        decision = row('pp-3', issue_type='decision')
+        journal = attest.Case('runTest')
+        journal.journal = self.case.root / 'projects' / self.project
+        journal.seq = 0
+        journal.attest(decision, attest.OPS[0], project=self.project)
+        self.rows.append(decision)
+        with mock.patch.object(self.endpoint, 'configured_operators', return_value=attest.OPS):
+            body = json.loads(self.execute(self.request(['orthogonal', '--limit', '1', '--json']))['stdout'])
+        self.assertEqual('counts', body['items'][0]['state'])
+        self.assertEqual('current', body['stale'])
+        self.assertIsNotNone(body['cursor'])
+
     def test_incomplete_projection_stays_partial_when_source_also_changes(self):
         self.rows = [row('pp-1', title='\u3042' * 400 + ' orthogonal'),
                      row('pp-2', issue_type='decision')]
