@@ -183,6 +183,13 @@ class ReaderEnvelopeTests(unittest.TestCase):
         self.assertNotIn('replaces', item)
         self.assertEqual('partial', answer['stale'])
 
+        # The fragment might be a newer record on an otherwise complete row.
+        # It must remain unknown even when the own-kind catalog sees live data.
+        incomplete = dict(old, comments=old['comments'] + [remaining_fragment])
+        answer = fixture.search([incomplete], **opts)
+        self.assertEqual([], answer['items'])
+        self.assertEqual('partial', answer['stale'])
+
     def test_incomplete_requirement_cannot_fall_back_to_accepted_prefix(self):
         import requirement_http
         import test_requirement_records as requirements
