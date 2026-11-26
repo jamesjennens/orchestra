@@ -235,21 +235,45 @@ class BlockingWaitTests(grants.Grants):
         second, second_id = self.agent_with_id('cora', 'Egret')
         self.assertEqual(200, self.grant(second_id).status)
         second_since = self.baseline(second)['fingerprint']
-        with mock.patch.multiple(http_service.ApiHandler, WAIT_GLOBAL_CAP=1):
+        slots = http_service.WaitSlots()
+        holder_admitted = threading.Event()
+        release_holder = threading.Event()
+        hold_timed_out = threading.Event()
+        take = slots.take
+
+        def observe_take(key, total_cap, key_cap):
+            admitted = take(key, total_cap, key_cap)
+            if admitted and key == self.agent_id and not holder_admitted.is_set():
+                # The slot is counted and its lock released. Keep the first
+                # holder in admission until both real competitors have answered.
+                holder_admitted.set()
+                if not release_holder.wait(10):
+                    hold_timed_out.set()
+            return admitted
+
+        with mock.patch.object(http_service.ApiHandler, '_wait_slots', slots), \
+                mock.patch.object(http_service.ApiHandler, 'WAIT_GLOBAL_CAP', 1), \
+                mock.patch.object(slots, 'take', side_effect=observe_take):
             thread, box = self.in_thread(lambda: self.wait(query='&comments=others&timeout=3&since=' + since))
-            time.sleep(0.5)
-            # Same credential again, and another credential over the global cap.
-            for token, mark in ((self.agent, since), (second, second_since)):
-                started = time.monotonic()
-                answer = self.wait(token, '&comments=others&timeout=30&since=' + mark)
-                self.assertLess(time.monotonic() - started, 2)
-                self.assertEqual(200, answer.status, answer.data)
-                self.assertEqual({'blocked': False, 'reason': 'busy'}, answer.data['wait'])
-                self.assertIs(False, answer.data['changed'])
-            thread.join(10)
-        self.assertIs(True, box['answer'].data['wait']['timed_out'])
-        # The slot is back once the wait has ended.
-        self.assertIs(True, self.wait(query='&comments=others&timeout=1&since=' + since).data['wait']['blocked'])
+            try:
+                self.assertTrue(holder_admitted.wait(6), 'the holder did not take the wait slot')
+                # Same credential again, and another credential over the global cap.
+                for token, mark in ((self.agent, since), (second, second_since)):
+                    started = time.monotonic()
+                    answer = self.wait(token, '&comments=others&timeout=30&since=' + mark)
+                    self.assertLess(time.monotonic() - started, 2)
+                    self.assertEqual(200, answer.status, answer.data)
+                    self.assertEqual({'blocked': False, 'reason': 'busy'}, answer.data['wait'])
+                    self.assertIs(False, answer.data['changed'])
+            finally:
+                release_holder.set()
+                thread.join(10)
+            self.assertFalse(thread.is_alive(), 'the holder did not release the wait slot')
+            self.assertFalse(hold_timed_out.is_set(), 'the holder ran out of time before the competitors answered')
+            self.assertIs(True, box['answer'].data['wait']['timed_out'])
+            # The same isolated slot table admits another wait and is empty afterwards.
+            self.assertIs(True, self.wait(query='&comments=others&timeout=1&since=' + since).data['wait']['blocked'])
+            self.assertEqual((0, {}), (slots._total, slots._by_key))
 
     def test_a_client_that_hangs_up_ends_the_loop_and_frees_its_slot(self):
         since = self.baseline()['fingerprint']
