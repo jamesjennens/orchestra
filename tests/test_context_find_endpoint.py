@@ -191,9 +191,25 @@ class EndpointFindTests(unittest.TestCase):
             second = page()
         self.assertIsNotNone(first['cursor'])
         self.assertEqual(first['cursor'], second['cursor'])
+        self.cache.reset_mock()
         with self.assertRaisesRegex(ValueError, 'start the search again'):
             self.execute(self.request(args + ['--cursor', first['cursor']], actor='alice/session2'),
                          key_projects={self.project})
+        self.cache.assert_not_called()
+
+    def test_partial_source_recheck_discards_an_initial_cursor_and_marks_lower_bound(self):
+        options = ['orthogonal', '--limit', '1', '--json']
+        initial = json.loads(self.execute(self.request(options))['stdout'])
+        self.assertFalse(initial['total_is_lower_bound'])
+        self.assertIsNotNone(initial['cursor'])
+        self.cache.side_effect = [{'rows': self.rows, 'generation': 'g1'},
+                                  {'rows': self.rows + [row('pp-3')], 'generation': 'g2'}]
+        with mock.patch('read_cache.project_generation', return_value='g2'), \
+                mock.patch.object(context_find, 'MAX_ROWS', len(self.rows)):
+            partial = json.loads(self.execute(self.request(options))['stdout'])
+        self.assertEqual('partial', partial['stale'])
+        self.assertTrue(partial['total_is_lower_bound'])
+        self.assertIsNone(partial['cursor'])
 
     def test_configured_help_is_json_without_a_native_read(self):
         answer = self.execute(self.request(['--help']))
