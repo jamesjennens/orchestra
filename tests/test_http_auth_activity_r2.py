@@ -508,6 +508,9 @@ class Ctime(LimitedHarness):
         data['sessions'][digest]['revoked'] = True
         changed = json.dumps(data, ensure_ascii=False, indent=2) + '\n'
         changed = changed + ' ' * (len(text.encode()) - len(changed.encode()))
+        # The kernel stamps ctime from a coarse clock (one tick is a few ms), so an in-place write in the same tick
+        # as the last save keeps its ctime: wait a tick, as any later edit by hand would.
+        time.sleep(0.05)
         with open(path, 'r+', encoding='utf-8') as handle:            # the same inode, the same size
             handle.write(changed)
         os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
