@@ -175,11 +175,14 @@ for token in data['checked']:
         alternate.state['activity_fixture_nonce'] = 1
         alternate.save()
         self.assertFalse(alternate.state['sessions'][digest]['revoked'])
-        committed = self.store.path.read_bytes()
-        self.assertEqual(503, self.session(session).status)
+        # kittrial-5bb.592 r2 (unsaved-wedge): r1 answered 503 here until a restart. The unsaved revoke is now
+        # reconciled onto the newer image: it is refused, the file holds both changes, nothing is unsaved.
+        self.assertEqual(401, self.session(session).status)
         self.assertTrue(self.store.state['sessions'][digest]['revoked'])
-        self.assertEqual(unsaved, self.store.unsaved_since)
-        self.assertEqual(committed, self.store.path.read_bytes())
+        self.assertIsNone(self.store.unsaved_since)
+        on_disk = json.loads(self.store.path.read_text())
+        self.assertTrue(on_disk['sessions'][digest]['revoked'])
+        self.assertEqual(1, on_disk['activity_fixture_nonce'])
 
     def test_generation_fence_timeout_refuses_then_reloads(self):
         alternate = http_auth.Store(self.store.path, clock=lambda: self.tick[0])

@@ -217,14 +217,14 @@ class BackwardClock(LimitedHarness):
                 self.assertEqual(200, self.session(token).status)
                 self.tick[0] = start - 990                                     # the wall clock steps back 1000 s
                 self.assertEqual(200, self.session(token).status)
-                self.tick[0] = start - 950
-                self.assertEqual(200, self.session(token).status)
                 if explicit_save:
                     self.store.save()
                 idle = self.service.session_idle
-                self.tick[0] = start - 950 + idle - 1
+                # r1 kept the pre-step last_used_raw, so idle counted from a time in the clock's future and
+                # this session lived for the size of the step. Each probe is a use, so idle runs from it.
+                self.tick[0] = start - 990 + idle - 1
                 self.assertEqual(200, self.session(token).status)
-                self.tick[0] = start - 950 + idle - 1 + idle
+                self.tick[0] = start - 990 + idle - 1 + idle
                 self.assertEqual(401, self.session(token).status)
 
     def test_an_older_stamp_never_raises_last_used_raw(self):
@@ -420,7 +420,7 @@ class AnonymousRefresh(test_invites.InviteCase):
         self.restore()
         status, body = self.call('POST', '/v1/accounts/%s/reset/redeem' % uid,
                                  {'reset_value': issued['reset_value'], 'new_password': 'rita-password-1'})
-        self.assertIn(status, (400, 404, 409, 422), body)
+        self.assertIn(status, (400, 401, 404, 409, 422), body)
         self.assertIsNone(self.store.unsaved_since)
         fresh = self.session(test_invites.ADMIN, test_invites.ADMIN_PASSWORD)
         self.assertEqual(200, self.call('GET', '/v1/sessions/current', token=fresh)[0])

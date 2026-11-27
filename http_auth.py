@@ -911,6 +911,133 @@ class _ActivityExpired(Exception):
     """A staged observation no longer has a live durable source."""
 
 
+# kittrial-5bb.592 r2 (review item unsaved-wedge, VERIFIED condition 1): what a reconcile may carry from this
+# process's unsaved memory onto a newer image another writer committed. An explicit list, never a general merge.
+#: A flag whose setting narrows: carried when set to True.
+RECONCILE_TRUE_NARROWS = frozenset({'revoked', 'disabled', 'archived', 'used', 'suspended'})
+#: A flag whose clearing narrows: carried when set to False.
+RECONCILE_FALSE_NARROWS = frozenset({'enabled'})
+#: The time and actor of a narrowing just carried, set only where the newer image has none.
+RECONCILE_NARROWING_NOTES = frozenset({'revoked_at', 'revoked_by', 'used_at', 'disabled_at', 'disabled_by',
+                                       'archived_at', 'archived_by'})
+#: A field whose removal would WIDEN (a flag, a deadline): a removal is carried only for other keys.
+RECONCILE_KEEP_ON_REMOVAL = RECONCILE_TRUE_NARROWS | RECONCILE_FALSE_NARROWS | frozenset(
+    {'expires_at', 'idle_expires', 'absolute_expires', 'expires'})
+#: A use stamp: carried only onto a record theirs still has live, and never past its own absolute deadline.
+RECONCILE_STAMPS = frozenset({'last_used', 'last_used_raw', 'idle_expires', 'last_seen_at'})
+RECONCILE_LISTED = 40
+
+
+def _reconcile_audit(base_audit, mine_audit):
+    """The audit entries this process appended after the image ``base_audit`` came from."""
+    if not base_audit:
+        return list(mine_audit)
+    last = base_audit[-1]
+    for index in range(len(mine_audit) - 1, -1, -1):
+        if mine_audit[index] == last:
+            return list(mine_audit[index + 1:])
+    seen = {json.dumps(event, sort_keys=True) for event in base_audit}
+    return [event for event in mine_audit if json.dumps(event, sort_keys=True) not in seen]
+
+
+def _reconcile_live(record):
+    return isinstance(record, dict) and record.get('revoked') is not True and record.get('disabled') is not True \
+        and record.get('enabled') is not False
+
+
+def reconcile_states(base, mine, theirs):
+    """Carry this process's unsaved narrowings and audit onto ``theirs``, a newer image. Changes ``theirs``.
+
+    ``base`` is the image this process last loaded or wrote, ``mine`` its memory. Only the kinds on the list
+    above are carried: appended audit entries; a narrowing flag; a key removed; a role lowered; an item
+    removed from a list; a use stamp on a record that is still live in ``theirs``. Anything else (an added
+    session, credential, agent, membership or invite, a raised role, a re-enabled record, a later deadline)
+    is dropped. Where both sides changed one value, the narrower one is kept. Returns (carried, dropped),
+    the paths of each.
+    """
+    carried, dropped = [], []
+    roles = http_authority.ROLES
+
+    def note(where, path):
+        where.append('/'.join(str(part) for part in path))
+
+    def leaf(key, path, old, new, record, have):
+        """Carry one changed value into ``record`` (theirs), or say it is dropped."""
+        if key in RECONCILE_TRUE_NARROWS and new is True:
+            record[key] = True
+        elif key in RECONCILE_FALSE_NARROWS and new is False:
+            record[key] = False
+        elif key in RECONCILE_NARROWING_NOTES and old is None and new is not None:
+            if record.get(key) is None:
+                record[key] = new
+        elif len(path) == 3 and path[0] == 'memberships' and old in roles and new in roles \
+                and roles.index(new) < roles.index(old) and key in record:
+            # A membership theirs removed stays removed: a lowered role never brings it back.
+            current = record.get(key)
+            if current not in roles or roles.index(new) < roles.index(current):
+                record[key] = new
+        elif isinstance(old, list) and isinstance(new, list) and isinstance(record.get(key), list) \
+                and all(isinstance(item, str) for item in old + new) and set(new) < set(old):
+            gone = set(old) - set(new)
+            record[key] = [item for item in record[key] if item not in gone]
+        elif key in RECONCILE_STAMPS and _reconcile_live(record) and isinstance(new, (int, float, str)):
+            # A use stamp never moves a deadline past theirs: a number only ever lowers theirs.
+            if isinstance(new, (int, float)):
+                if isinstance(record.get('absolute_expires'), (int, float)):
+                    new = min(new, record['absolute_expires'])
+                if isinstance(record.get(key), (int, float)):
+                    new = min(new, record[key])
+            record[key] = new
+        else:
+            return note(dropped, path)
+        note(carried, path)
+
+    def walk(old, new, theirs_here, path):
+        for key in list(old.keys() | new.keys()):
+            here = path + [key]
+            if key in old and key not in new:
+                if key in RECONCILE_KEEP_ON_REMOVAL:
+                    note(dropped, here)
+                elif isinstance(theirs_here, dict) and key in theirs_here:
+                    del theirs_here[key]
+                    note(carried, here)
+                continue
+            if key not in old:
+                if isinstance(theirs_here, dict) and theirs_here is not None and (
+                        key in RECONCILE_TRUE_NARROWS | RECONCILE_FALSE_NARROWS | RECONCILE_NARROWING_NOTES) \
+                        and len(path) >= 2:
+                    leaf(key, here, None, new[key], theirs_here, False)
+                else:
+                    note(dropped, here)
+                continue
+            if old[key] == new[key]:
+                continue
+            if isinstance(old[key], dict) and isinstance(new[key], dict):
+                inner = theirs_here.get(key) if isinstance(theirs_here, dict) else None
+                if isinstance(inner, dict):
+                    walk(old[key], new[key], inner, here)
+                # Theirs removed the record: that is already narrower; nothing of ours revives it.
+                continue
+            if isinstance(theirs_here, dict) and (key in theirs_here or len(path) >= 1):
+                leaf(key, here, old[key], new[key], theirs_here, key in theirs_here)
+            else:
+                note(dropped, here)
+
+    for key in mine.keys() | base.keys():
+        if key == 'audit':
+            continue
+        old, new = base.get(key), mine.get(key)
+        if isinstance(old, dict) and isinstance(new, dict) and isinstance(theirs.get(key), dict):
+            walk(old, new, theirs[key], [key])
+        elif old != new:
+            note(dropped, [key])
+    appended = _reconcile_audit(base.get('audit') or [], mine.get('audit') or [])
+    if appended:
+        theirs.setdefault('audit', []).extend(appended)
+        carried.append('audit (%d)' % len(appended))
+    return carried, dropped
+
+
 class Store:
     """Atomic JSON persistence and the cross-process authority snapshot."""
 
@@ -929,6 +1056,9 @@ class Store:
         self._refreshing_generation = False
         self._fold_activity = None
         self._activity_write = None
+        #: kittrial-5bb.592 r2: the bytes of the image this store last loaded or wrote, the base a reconcile
+        #: diffs this process's unsaved memory against.
+        self._durable = None
         self.state = self._load()
         if self.state['cursor_key'] is None:
             self.state['cursor_key'] = secrets.token_hex(32)
@@ -945,7 +1075,9 @@ class Store:
     def _identity(info):
         if not stat.S_ISREG(info.st_mode):
             raise ValueError('The service state must be a regular file')
-        return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
+        # kittrial-5bb.592 r2 (Opus NOTE 1): st_ctime_ns too, so an in-place overwrite that puts the mtime back
+        # is still a new generation (any write to the inode moves its ctime).
+        return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size)
 
     def _path_identity(self):
         try:
@@ -990,28 +1122,58 @@ class Store:
         if old_pin is not None:
             old_pin()
 
+    @staticmethod
+    def _parse(raw):
+        data = json.loads(raw.decode('utf-8'))
+        if not isinstance(data, dict) or data.get('schema_version') != SCHEMA_VERSION:
+            raise ValueError('Unsupported or corrupt service store schema')
+        cursor_key = data.get('cursor_key')
+        for key, default in _blank_state().items():
+            value = data.setdefault(key, default)
+            if isinstance(default, (dict, list)) and not isinstance(value, type(default)):
+                raise ValueError('Corrupt service store field: ' + key)
+        if not isinstance(cursor_key, str) or len(cursor_key) < 32:
+            data['cursor_key'] = None
+        return data
+
     def _load(self, image=None):
         generation, raw, pin = self._read_image() if image is None else image
         if raw is None:
             return _blank_state()
         try:
-            data = json.loads(raw.decode('utf-8'))
-            if not isinstance(data, dict) or data.get('schema_version') != SCHEMA_VERSION:
-                raise ValueError('Unsupported or corrupt service store schema')
-            cursor_key = data.get('cursor_key')
-            for key, default in _blank_state().items():
-                value = data.setdefault(key, default)
-                if isinstance(default, (dict, list)) and not isinstance(value, type(default)):
-                    raise ValueError('Corrupt service store field: ' + key)
-            if not isinstance(cursor_key, str) or len(cursor_key) < 32:
-                data['cursor_key'] = None
+            data = self._parse(raw)
             held = self._hold_pin(pin)
         except BaseException:
             if pin is not None:
                 self._close_pin(pin)
             raise
         self._pin_generation(generation, held)
+        self._durable = raw
         return data
+
+    def _read_unlocked(self):
+        """One bounded read without <state>.lock, where the fast path is off (Windows, macOS).
+
+        The handle is open for this one read only, so a writer's os.replace waits at most that long
+        (Store._replace retries a Windows sharing violation). Every kit writer replaces the file atomically, so
+        a read sees one whole image; a replace during the read is seen by the identity check and read again.
+        """
+        for attempt in range(3):
+            try:
+                return self._read_image()
+            except ValueError:
+                if attempt == 2:
+                    raise
+        raise ValueError('The service state could not be read')
+
+    def _adopt(self, image):
+        if image[0] is None:
+            raise busy()
+        self._refreshing_generation = True
+        try:
+            self.state = self._load(image)
+        finally:
+            self._refreshing_generation = False
 
     def _warm_generation(self):
         if self._stat_fast_path and not self._refreshing_generation:
@@ -1031,35 +1193,74 @@ class Store:
         """
         if not reload and self._warm_generation():
             return
+        timeout = self.GENERATION_WAIT if wait is None else wait
         with self.lock:
             if self._warm_generation():
                 return
             try:
-                with file_lock(str(self.path) + '.lock',
-                               timeout=self.GENERATION_WAIT if wait is None else wait, shared=True):
-                    if self._stat_fast_path:
+                if self._stat_fast_path:
+                    with file_lock(str(self.path) + '.lock', timeout=timeout, shared=True):
                         current = self._path_identity()
                         if current == self._generation:
                             return
-                        image = None
-                    else:
-                        image = self._read_image()
-                        current = image[0]
-                        if current == self._generation:
+                        if current is None or not reload:
+                            raise busy()
+                        if self.unsaved_since is None:
+                            self._adopt(self._read_image())
                             return
-                    if current is None or not reload or self.unsaved_since is not None:
+                else:
+                    # kittrial-5bb.592 r2 (windows-read-lock): msvcrt has no shared lock, so a read here takes
+                    # none and relies on the atomic replace instead, as the Linux fast path does.
+                    image = self._read_unlocked()
+                    if image[0] == self._generation:
+                        return
+                    if image[0] is None or not reload:
                         raise busy()
-                    if image is None:
-                        image = self._read_image()
-                    if image[0] is None:
-                        raise busy()
-                    self._refreshing_generation = True
-                    try:
-                        self.state = self._load(image)
-                    finally:
-                        self._refreshing_generation = False
+                    if self.unsaved_since is None:
+                        self._adopt(image)
+                        return
+                # A newer image, and memory holds what the file does not: reconcile, never refuse for good.
+                self._reconcile(timeout)
             except (OSError, ValueError, RecursionError):
                 raise busy() from None
+
+    def _reconcile(self, timeout):
+        """Carry this process's unsaved narrowings and audit onto the newer image, and write it (r2, unsaved-wedge).
+
+        Under the exclusive <state>.lock. What is carried is the explicit list of :func:`reconcile_states`;
+        everything else this process held is dropped, said in one ``state.reconcile`` audit event and on
+        stderr. A lock timeout or a failed write answers busy for this request only, and leaves memory as it
+        was, so the next request boundary tries again.
+        """
+        with file_lock(str(self.path) + '.lock', timeout=timeout):
+            generation, raw, pin = self._read_image()
+            if pin is not None:
+                self._close_pin(pin)
+            if generation is None or self._durable is None:
+                raise busy()
+            if generation == self._generation:
+                self._write()
+                return
+            theirs = self._parse(raw)
+            mine = self.state
+            carried, dropped = reconcile_states(self._parse(self._durable), mine, theirs)
+            listed = dropped[:RECONCILE_LISTED] + (['...'] if len(dropped) > RECONCILE_LISTED else [])
+            reason = 'dropped %d: %s; carried %d' % (len(dropped), ', '.join(listed) or '-', len(carried))
+            theirs['audit'].append({
+                'time': now_iso(self.clock()), 'request_id': None, 'user_id': None, 'actor': None,
+                'credential_id': None, 'project_id': None, 'action': 'state.reconcile', 'outcome': 'committed',
+                'reason': reason[:200]})
+            self.state = theirs
+            try:
+                self._write()
+            except BaseException:
+                self.state = mine
+                raise
+            try:
+                print('Another writer changed the service state while this process held unsaved changes; '
+                      'they were reconciled onto it: %s' % ascii(reason[:2000]), file=sys.stderr, flush=True)
+            except (OSError, ValueError):
+                pass
 
     def _require_write_generation(self):
         try:
@@ -1169,6 +1370,28 @@ class Store:
                     return
                 raise
 
+    #: How long a Windows sharing violation on the replace is retried (a reader holding the file for one read).
+    REPLACE_WAIT = 2.0
+
+    def _replace(self, temporary):
+        """os.replace; on Windows a reader's open handle is a sharing violation, retried in bounded time (r2).
+
+        A replace still refused then raises TimeoutError, so :meth:`save` keeps the change in memory as unsaved
+        (busy), never a lost write.
+        """
+        deadline = time.monotonic() + self.REPLACE_WAIT
+        while True:
+            try:
+                os.replace(temporary, self.path)
+                return
+            except PermissionError:
+                if os.name != 'nt':
+                    raise
+                if time.monotonic() >= deadline:
+                    raise TimeoutError('The service state file stayed open in a reader; it was not replaced') \
+                        from None
+                time.sleep(0.01)
+
     def _write(self):
         """Write the whole state to the file. The caller holds both locks."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -1187,16 +1410,17 @@ class Store:
                 handle.write(text)
                 handle.flush()
                 os.fsync(handle.fileno())
+            pinned = None
             if self._stat_fast_path:
                 pin = open_regular(temporary)
                 generation = self._identity(os.fstat(pin.fileno()))
                 held = self._hold_pin(pin)
-                pin = None
+                pinned, pin = pin, None
             else:
                 generation = hashlib.sha256(text.encode('utf-8')).digest()
             if activity is not None:
                 activity.check()
-            os.replace(temporary, self.path)
+            self._replace(temporary)
         except BaseException:
             if pin is not None:
                 self._close_pin(pin)
@@ -1207,7 +1431,14 @@ class Store:
             except OSError:
                 pass
             raise
+        if pinned is not None:
+            # The rename moves the inode's ctime: take the identity again, from the pin (r2, ctime).
+            try:
+                generation = self._identity(os.fstat(pinned.fileno()))
+            except (OSError, ValueError):
+                pass
         self._pin_generation(generation, held)
+        self._durable = text.encode('utf-8')
         # Saved. Nothing after the replace may raise (review of kittrial-5bb.487 F2): a log stream
         # that is closed or broken must not turn a written state into a failed save.
         if self.unsaved_since is not None:
@@ -1949,6 +2180,9 @@ class Service:
         _validate_password(new_password, self.password_min_length)
         digest = token_hash(reset_value)
         with self.store.lock:
+            # kittrial-5bb.592 r2 (anonymous-paths-refresh): an anonymous path reads the current image too, so a
+            # reset a restore-new revoked is refused, and its save is not made against a superseded image.
+            self.store.refresh_authority(reload=True)
             record = self.state['reset_tokens'].get(digest)
             if record is None or record['user_id'] != user_id or record['used'] or \
                     self._expired(self._expiry_now(), expires_at=record['expires_at'],
@@ -2306,6 +2540,20 @@ class Service:
         elif self._activity_due(stamp, record):
             self._flush_activity()
 
+    def discard_deferred_activity(self, principal):
+        """Forget a write request's deferred stamp: the request was refused before its route (r2, Neon N2).
+
+        A cookie write refused for its CSRF token is not a use of the session, so no later save may fold the
+        stamp in and extend the session's idle deadline.
+        """
+        stamp = getattr(principal, '_deferred_activity', None)
+        if stamp is None:
+            return
+        with self.store.lock:
+            key = (stamp.via, stamp.key)
+            if self._pending_activity.get(key) is stamp:
+                self._discard_activity(key)
+
     def complete_activity(self, principal):
         """Try a due stamp on a successful write-method reply with no route save."""
         stamp = getattr(principal, '_deferred_activity', None)
@@ -2325,9 +2573,13 @@ class Service:
             return True
         if not isinstance(previous, (int, float)) or not math.isfinite(previous):
             return False
+        raw = record.get('last_used_raw') if stamp.via == 'session' else None
+        if raw is not None and isinstance(raw, (int, float)) and stamp.raw < raw:
+            # kittrial-5bb.592 r2 (backward-clock-lengthens): the wall clock stepped back. Writing the earlier raw
+            # time only shortens the raw idle deadline, so it is due at once, in the cadence and the force rule.
+            return True
         if stamp.moment < previous:
             return False
-        raw = record.get('last_used_raw') if stamp.via == 'session' else None
         if force:
             return stamp.moment > previous or raw is not None and stamp.raw > raw or stamp.agent_id is not None
         return (stamp.moment - previous >= self.ACTIVITY_CADENCE or
@@ -2471,9 +2723,11 @@ class Service:
         due or be carried by the mutation's own save.
         """
         digest = token_hash(token)
+        # kittrial-5bb.592 r2 (expiry-inside-lock): the expiry clock is a SQLite commit, so it is read before
+        # store.lock, as base read it. A reload never swaps the record store (Store.__init__ makes it once).
+        moment = self._expiry_now()
         with self.store.lock:
             self.store.refresh_authority(reload=True)
-            moment = self._expiry_now()
             session = self.state['sessions'].get(digest)
             if session is not None:
                 if session['revoked'] or self._session_expired(session, moment):

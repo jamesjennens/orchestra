@@ -7161,6 +7161,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                     supplied = self.headers.get('X-CSRF-Token')
                     if not isinstance(supplied, str) or not secrets.compare_digest(
                             supplied, self._principal.csrf or ''):
+                        self.service.discard_deferred_activity(self._principal)
                         raise forbidden('CSRF token missing or invalid')
         return payload, auth_source
 
@@ -7244,6 +7245,12 @@ class ApiHandler(BaseHTTPRequestHandler):
         principal = getattr(self, '_principal', None)
         try:
             with self.service.store.lock:
+                # kittrial-5bb.592 r2 (unsaved-wedge, Neon's trigger): choose the current image before the audit
+                # entry, as the route refusal path does, so its save is not made against a superseded one.
+                try:
+                    self.service.store.refresh_authority(reload=True)
+                except HttpError:
+                    pass
                 self.service.audit(request_id, principal, 'authorization', 'denied',
                                    reason=error.code)
                 self.service.store.save_soon('the audit entry of a refusal')
