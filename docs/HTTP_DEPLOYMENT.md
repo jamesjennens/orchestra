@@ -1224,7 +1224,8 @@ stopped half way through is finished or removed with the same two commands
     timestamp.
   - Linux checks a stable, pinned file generation with a stat. The generation is
     the file's device, inode, mtime, ctime and size, so an in-place overwrite that
-    puts the mtime back is still seen. If the file changes, the service checks the
+    puts the mtime back is still seen (unless it lands in the same kernel clock
+    tick, a few milliseconds, as the previous write). If the file changes, the service checks the
     new generation under the state file's lock before using it. Windows and macOS
     read the file without the lock, one bounded read at a time, relying on the
     atomic replace every kit writer uses (msvcrt has no shared lock, so a locked read
