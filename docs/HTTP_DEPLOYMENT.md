@@ -1222,11 +1222,31 @@ stopped half way through is finished or removed with the same two commands
     is lost in a crash, the session can expire earlier. A clean shutdown gives any
     still-live observations one final bounded attempt and uses each observation's
     timestamp.
-  - Linux checks a stable, pinned file generation with a stat. If the file changes,
-    the service checks the new generation under the state file's lock before using
-    it. Windows performs a locked read. A saved revocation is seen by the next
-    authentication in another service process. A save based on an older generation
-    fails, and a pending audit or narrowing is kept in memory for reconciliation.
+  - Linux checks a stable, pinned file generation with a stat. The generation is
+    the file's device, inode, mtime, ctime and size, so an in-place overwrite that
+    puts the mtime back is still seen. If the file changes, the service checks the
+    new generation under the state file's lock before using it. Windows and macOS
+    read the file without the lock, one bounded read at a time, relying on the
+    atomic replace every kit writer uses (msvcrt has no shared lock, so a locked read
+    there waited on every writer). On Windows a replace that meets a reader's open
+    handle is retried for up to 2 seconds; if it is still refused the change stays in
+    memory, unsaved, and the request answers busy, so a write is never lost. A saved
+    revocation is seen by the next authentication in another service process.
+  - A save based on an older generation fails. If this process then holds unsaved
+    changes (a refusal's audit entry, or a narrowing whose save failed), the next
+    request reconciles them onto the newer file instead of answering 503 until a
+    restart (kittrial-5bb.592 r2). It carries over only appended audit entries and
+    narrowings: a flag such as revoked, disabled or archived set, enabled cleared, a
+    key removed, a role lowered, an item removed from a list. A use stamp is carried
+    only onto a record the newer file still has live, and never moves a deadline past
+    the newer file's. Anything else it held, such as a session or credential the newer
+    file does not have, is dropped. One `state.reconcile` audit event and a line on
+    stderr name what was dropped. Where both changed the same value, the narrower one
+    is kept.
+  - Under failing saves an active session now ends at its durable deadline, where
+    base kept it alive in memory. A wall clock stepped back makes the next stamp due
+    at once, so idle time counts from the real use. A cookie write refused for its
+    CSRF token does not count as a use.
     The private host notes adapter also checks the current generation before each
     operation and each wait read.
   - Authority saves and the existing audit and first-credential-write records keep
