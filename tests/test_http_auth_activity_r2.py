@@ -99,6 +99,8 @@ class Reconcile(LimitedHarness):
         # Neon's exact sequence: A commits a new generation, then ONE request without a token to B.
         self.other_writer(activity_fixture_nonce=1)
         self.assertEqual(401, self.request('GET', '/v1/projects').status)
+        # The refusal chose the current image before its audit entry, so that entry is saved at once.
+        self.assertIsNone(self.store.unsaved_since)
         self.assertEqual(200, self.session(self.token).status)
         self.assertEqual(201, self.login_with_session().status)
         self.assertIsNone(self.store.unsaved_since)
@@ -157,6 +159,54 @@ class Reconcile(LimitedHarness):
         events = [event for event in on_disk['audit'] if event['action'] == 'state.reconcile']
         self.assertEqual(1, len(events))
         self.assertIn('projects/%s/name' % project, events[0]['reason'])
+
+    def membership(self, role):
+        project = self.create_project(self.token, 'Roles')
+        member = self.request('POST', '/v1/accounts', {'username': 'rolf'}, token=self.token).data['id']
+        self.assertEqual(200, self.request('PUT', '/v1/projects/%s/members/%s' % (project, member),
+                                           {'role': role}, token=self.token).status)
+        return project, member
+
+    def test_a_lowered_role_never_revives_a_removed_membership(self):
+        project, member = self.membership('coordinator')
+        other = http_auth.Store(self.store.path, clock=lambda: self.tick[0])
+        self.store.state['memberships'][project][member] = 'viewer'
+        self.store.unsaved_since = self.tick[0]
+        del other.state['memberships'][project][member]
+        other.save()
+        self.assertEqual(200, self.session(self.token).status)
+        self.assertNotIn(member, disk(self.store)['memberships'][project])
+
+    def test_an_unsaved_stamp_never_moves_a_deadline_past_theirs(self):
+        session = self.login_with_session().data['session']['token']
+        digest = http_auth.token_hash(session)
+        other = http_auth.Store(self.store.path, clock=lambda: self.tick[0])
+        theirs = other.state['sessions'][digest]['idle_expires']
+        self.store.state['sessions'][digest]['idle_expires'] = theirs + 500
+        self.store.state['sessions'][digest]['last_used_raw'] += 500
+        self.store.unsaved_since = self.tick[0]
+        other.state['activity_fixture_nonce'] = 5
+        other.save()
+        self.assertEqual(200, self.session(self.token).status)
+        saved = disk(self.store)['sessions'][digest]
+        self.assertEqual(theirs, saved['idle_expires'])
+        self.assertEqual(other.state['sessions'][digest]['last_used_raw'], saved['last_used_raw'])
+
+    def test_removing_a_flag_or_a_deadline_is_not_carried(self):
+        session = self.login_with_session().data['session']['token']
+        digest = http_auth.token_hash(session)
+        self.service.revoke_session(digest)
+        other = http_auth.Store(self.store.path, clock=lambda: self.tick[0])
+        del self.store.state['sessions'][digest]['revoked']
+        del self.store.state['sessions'][digest]['absolute_expires']
+        self.store.unsaved_since = self.tick[0]
+        other.state['activity_fixture_nonce'] = 6
+        other.save()
+        self.assertEqual(200, self.session(self.token).status)
+        saved = disk(self.store)['sessions'][digest]
+        self.assertTrue(saved['revoked'])
+        self.assertIn('absolute_expires', saved)
+        self.assertEqual(401, self.session(session).status)
 
     def test_restore_new_drops_an_unsaved_session_and_credential(self):
         # Condition 1: an unsaved widening (here put in memory directly, as no route keeps one) is never
