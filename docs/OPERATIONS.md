@@ -3555,14 +3555,71 @@ feature does not authorize deployment or restoration of a live project.
 The program interface register uses native closed anchors and the shared record
 journal, not a second database. A configured operator may use
 `admin.py --root ROOT interface-apply PROGRAM --actor OPERATOR --file payload.json
-[--state PRIVATE_HTTP_STATE]`. Payloads are the shared `draft`
-(direct accepted first entry) or `accept` shapes, with interface content and F3
-acceptance. `--state` supplies current membership/accounts when program links were
-accepted by web owners; without it only operator-backed sides can be established.
+[--state PRIVATE_HTTP_STATE]`. Payloads are:
+
+- `draft`: direct-accepted revision 1 with interface content and F3 acceptance
+  (`acceptance_state: "accepted"` and `acceptance`). On an existing key or
+  `revision != 1`, `draft` is refused and directs the operator to `operation: "revise"`.
+- `revise`: draft revision `N+1` (`revision >= 2` and `expected_sha256` of the
+  latest stored revision, closed content shape with no F3 `acceptance`/
+  `acceptance_state` fields and no caller-supplied `author`/`attribution`). The
+  host operator writes the draft on behalf of the stored defining area; both the
+  native revision comment and the draft record record
+  `attribution: "written by host operator <OPERATOR> on behalf of area <AREA>"`,
+  visible in the register (`interface get`/`list`) and native history. The active
+  accepted revision remains visible while the newer draft is pending; accepting
+  the draft requires a separate `accept` call with F3 evidence naming the draft's
+  `revision` and `record_sha256`.
+- `accept`: accepts a reviewed draft revision with F3 acceptance evidence,
+  producing the accepted successor revision (`revision + 1`).
+
+The acting `--actor` must be on `deployment.private.json`'s strict operator
+allowlist before any native read and again inside the final mutation lock. An
+operator whose actor id has the reserved HTTP account/agent shape (`usr_*`/
+`agent_*`) must also pass the live defining-area proposer check (supply
+`--state` when memberships/grants are needed) before a draft is published and
+again at acceptance. No new web, SSH, or cross-project grant is added. Exact
+retries with the same `operation_id`, actor, and bytes reconcile idempotently;
+stuck receipts use `admin.py --root ROOT interface-reconcile`.
+
+Example host `revise` payload (followed by a separate `accept` naming the draft's
+`revision` and `sha256` as `record_sha256`):
+
+```json
+{
+  "schema_version": 1,
+  "operation": "revise",
+  "operation_id": "iface-quotes-rev2",
+  "key": "iface.quotes.v1",
+  "revision": 2,
+  "expected_sha256": "<sha256-of-revision-1>",
+  "name": "Quotes",
+  "meaning": "Additive revision on behalf of area",
+  "owner_project": "area",
+  "owner": "person:maintainer",
+  "schema": {
+    "type": "repo-path",
+    "path": "schema.json",
+    "commit": "<40-hex-commit>",
+    "anchor": null,
+    "media_type": "application/schema+json",
+    "sha256": "<64-hex-schema-sha256>"
+  },
+  "compatibility": {"rule": "additive-within-major", "change": "additive"},
+  "replaces": null,
+  "state": "accepted",
+  "review_by": "2027-06-01",
+  "tags": []
+}
+```
+
+`--state` supplies current membership/accounts when program links were
+accepted by web owners or when stored proposers have HTTP-shaped actor ids;
+without it only operator-backed sides can be established.
 An otherwise active owner-backed admission with no loaded current authority
 view makes coverage incomplete and blocks retirement; it is not an inactive side.
 An accepted side whose acceptor is no longer an enabled owner also makes coverage incomplete; only a side actually withdrawn or never accepted is outside scope. The program project itself is included in the consumer inventory.
-The defining area is immutable for an existing entry, including its first and subsequent pending drafts. Revisions authorize against that stored area. Every acceptance and retirement, including receipt retries, rechecks all stored draft proposers against live defining-area roles, enabled accounts and, for agents, their current grant and its issuer. Web writes recheck the principal's own authority; a host actor label never grants
+The defining area is immutable for an existing entry, including its first and subsequent pending drafts. Revisions authorize against that stored area. Every acceptance and retirement, including receipt retries, rechecks all stored draft proposers against live operator allowlist membership or live defining-area roles, enabled accounts and, for agents, their current grant and its issuer. Web writes recheck the principal's own authority; a host actor label never grants
 coordinator permission. The new delegation scope is `interfaces`, not an expansion
 of an older reference/capability grant. Acceptance/retirement cannot fetch a URL or
 run a schema. Compatibility remains unverified unless a current configured verifier
