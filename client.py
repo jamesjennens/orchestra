@@ -1262,7 +1262,7 @@ def _emit(code,stdout,stderr,out):
             with open(out,'w',encoding='utf-8',newline='') as capture:
                 capture.write(stdout)
         sys.stderr.write(stderr);return code
-    sys.stdout.write(stdout);sys.stderr.write(stderr);return code
+    sys.stdout.write(stdout);sys.stdout.flush();sys.stderr.write(stderr);return code
 
 def _wait_client_prefix(config_path,project,actor):
     """How this caller invokes the client, as the prefix of the printed ``next_command``.
@@ -1429,7 +1429,7 @@ def _capability(args,out):
             with open(out,'w',encoding='utf-8',newline='') as capture:
                 capture.write(stdout)
         sys.stderr.write(stderr);return code
-    sys.stdout.write(stdout);sys.stderr.write(stderr);return code
+    sys.stdout.write(stdout);sys.stdout.flush();sys.stderr.write(stderr);return code
 
 def _capability_lookup(args,config,project,actor,out):
     """`capability lookup` with --config/--project: the local .61 lookup plus the
@@ -1736,7 +1736,7 @@ CONTRIBUTOR_COMMANDS = (
     ('handoff ...', 'hand a task to another actor, and read what the endpoint reconciled'),
     ('guidance get|ack', 'the worker guidance in force, and the acknowledgement of a version'),
     ('onboard', 'what a new worker is told about this project'),
-    ('docs NAME', 'a kit document; read `docs start` and `docs worker-guide` first'),
+    ('docs [NAME] [--json]', 'a kit document (plain text by default, or JSON envelope with --json; --status is JSON); read `docs start` and `docs worker-guide` first'),
     ('feedback add|list|correct', 'Orchestra feedback - about Orchestra itself, not about the project'),
     ('requirement ...', 'requirement records (the project owns these)'),
     ('requirements ...', 'requirement reads and owner answers'),
@@ -1861,7 +1861,7 @@ _COMMAND_HELP_USAGE = {
     'checkpoint': 'checkpoint TASK --file checkpoint.json [--json] | checkpoint TASK --provenance | '
                   'checkpoint TASK --verify | checkpoint TASK --latest [--provenance] | '
                   'checkpoint TASK --directions [--offset N] [--limit N]',
-    'docs': 'docs [NAME] | docs --status',
+    'docs': 'docs [NAME] [--json] | docs --status [--json]',
     'waiting': 'waiting [--on-me | --all | --role ROLE] [--silent-hours N] [--limit N] [--offset N] [--json] | waiting --metrics [--days N] [--json]',
     'standards': 'standards show [--version N] [--effective] [--json] | standards history [--json] | '
                  'standards lint [--json] | standards draft-propose --file FILE [--reason TEXT] [--json] | '
@@ -2017,7 +2017,7 @@ def _files_command(args, config, project, actor):
     if a.verb == 'list':
         answer, _ = _frame_exchange(config, header)
         if answer['returncode'] != 0:return _files_refusal(answer)
-        sys.stdout.write(answer['stdout']);sys.stderr.write(answer.get('stderr') or '')
+        sys.stdout.write(answer['stdout']);sys.stdout.flush();sys.stderr.write(answer.get('stderr') or '')
         return 0
     if a.verb == 'put':
         status = os.stat(a.path)
@@ -2036,7 +2036,7 @@ def _files_command(args, config, project, actor):
             source.seek(0)
             answer, _ = _frame_exchange(config, header, body=(source, size))
         if answer['returncode'] != 0:return _files_refusal(answer)
-        sys.stdout.write(answer['stdout']);sys.stderr.write(answer.get('stderr') or '')
+        sys.stdout.write(answer['stdout']);sys.stdout.flush();sys.stderr.write(answer.get('stderr') or '')
         return 0
     return _files_get(a, config, header)
 
@@ -2296,7 +2296,7 @@ def main():
             with open(a.out,'w',encoding='utf-8',newline='') as capture:
                 capture.write(output)
         sys.stderr.write(result['stderr']);return result['returncode']
-    sys.stdout.write(output);sys.stderr.write(result['stderr']);return result['returncode']
+    sys.stdout.write(output);sys.stdout.flush();sys.stderr.write(result['stderr']);return result['returncode']
 
 if __name__=='__main__':
     # Keep redirected document/template output UTF-8 on Windows as well as POSIX.

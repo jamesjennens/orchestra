@@ -5296,9 +5296,9 @@ class EndpointBackend:
         # route that returns the full description and carries the link. Like the
         # canonical brief, the block is present ONLY when a field was actually cut,
         # so an uncut brief carries no pointer bytes on either route.
-        read_whole = ({'route': 'GET /v1/projects/%s/tasks/%s' % (project_id, task),
-                       'link': '/v1/projects/%s/tasks/%s' % (project_id, task),
-                       'note': 'The complete text: GET /v1/projects/%s/tasks/%s.' % (project_id, task)}
+        read_whole = ({'route': 'GET /v1/projects/%s/tasks/%s' % (project_id, task_id),
+                       'link': '/v1/projects/%s/tasks/%s' % (project_id, task_id),
+                       'note': 'The complete text: GET /v1/projects/%s/tasks/%s.' % (project_id, task_id)}
                       if data.get('read_whole') else None)
         return {**({'assignment_records':data['assignment_records']} if data.get('assignment_records') else {}),
                 # kittrial-5bb.425 part 2: the description's own req: and design: tokens, resolved by the brief.
@@ -13315,7 +13315,14 @@ class ApiHandler(BaseHTTPRequestHandler):
             result = self.backend.invoke('tasks.create-child', ctx.principal, ctx.params['pid'], payload,
                                          ctx.idempotency_key, target=ctx.route_target,
                                          authorize=ctx.authorize, capability=CAP_COORDINATE)
-            return result, result
+            if not isinstance(result, dict) or not result.get('id'):
+                raise UncertainOutcome()
+            public = dict(result)
+            # Additive (kittrial-5bb.531): include nested task identity alongside the existing flat id
+            # without inventing or echoing unverified request fields; take parent from the canonical row.
+            canonical_parent = (parent.get('id') if isinstance(parent, dict) else None) or ctx.params['tid']
+            public['task'] = {'id': result['id'], 'parent': canonical_parent}
+            return public, public
         try:
             return self._mutate(ctx, 'tasks.create-child', ctx.params['pid'], create, status=201,
                                 capability=CAP_COORDINATE, serialize=False, canonical=True,
@@ -13412,7 +13419,9 @@ class ApiHandler(BaseHTTPRequestHandler):
         payload = dict(ctx.payload or {})
         refuse_unknown_fields(payload, ('text',), 'A task comment')
         text = payload.get('text')
-        if not isinstance(text, str) or not text.strip():
+        if not isinstance(text, str):
+            raise invalid('text must be a string')
+        if not text.strip():
             raise invalid('A task comment must be nonempty text of at most 65536 UTF-8 bytes')
         try:
             text_bytes = len(text.encode('utf-8'))
