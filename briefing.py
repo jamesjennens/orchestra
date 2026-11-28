@@ -2754,16 +2754,23 @@ def format_context_pointers(item):
 
 def format_brief(result):
     def excerpt(value):return value['text']+(f' [excerpt; {value["omitted_chars"]} characters omitted — use show/history]' if value['omitted_chars'] else '')
-    lines=[f'{result["task"]}: {excerpt(result["title"])}',f'Owner: {excerpt(result["owner"])} | Status: {result["status"]}',
+    # kittrial-5bb.540 r2 (gate-fields), r3 (brief-lines): every caller field is printed through continued(), so a
+    # continuation line is indented and no caller line can start a line of the brief (and pose as the server's
+    # "Approval basis:" line); splitlines() also splits on \r, \u2028 and the other line breaks.
+    def continued(text):return '\n  '.join(str(text).splitlines())
+    lines=[f'{result["task"]}: {continued(excerpt(result["title"]))}',
+           f'Owner: {continued(excerpt(result["owner"]))} | Status: {result["status"]}',
            'Review/contribution: '+json.dumps(result['review'],ensure_ascii=False)]
     # kittrial-5bb.515: why the server let the standing approval through, on its own line apart from any
     # summary; present only when the approval record carries the field.
     basis=result['review'].get('approval_basis')
-    if isinstance(basis,dict) and isinstance(basis.get('text'),str):lines.append('Approval basis: '+basis['text'])
+    server_line=None
+    if isinstance(basis,dict) and isinstance(basis.get('text'),str):
+        server_line=len(lines);lines.append('Approval basis: '+continued(basis['text']))
     lines+=[
-           'Intent: '+excerpt(result['intent']),'Acceptance: '+excerpt(result['acceptance']),
-           'Current position: '+result['current_position'],'Next: '+result['next_action']]
-    lines.extend(item['message'] for item in (result.get('assignment_notices') or {}).get('items',[]))
+           'Intent: '+continued(excerpt(result['intent'])),'Acceptance: '+continued(excerpt(result['acceptance'])),
+           'Current position: '+continued(result['current_position']),'Next: '+continued(result['next_action'])]
+    lines.extend(continued(item['message']) for item in (result.get('assignment_notices') or {}).get('items',[]))
     guidance=result.get('guidance')
     if guidance and guidance.get('present') and guidance.get('unbound'):
         # Unbound text has no version anyone may follow (kittrial-5bb.105); the warning line below says why.
@@ -2839,14 +2846,44 @@ def format_brief(result):
     full=result.get('full_context')
     if full:
         lines += ['Full context (bounded; omission_counts are characters the compact read clipped, full_omitted_chars what this cap removed):',
-                  'Title: '+full['title'],'Owner: '+full['owner'],'Intent: '+full['intent'],
-                  'Acceptance: '+full['acceptance'],'Current position: '+full['current_position'],
-                  'Next: '+full['next_action'],
+                  'Title: '+continued(full['title']),'Owner: '+continued(full['owner']),
+                  'Intent: '+continued(full['intent']),'Acceptance: '+continued(full['acceptance']),
+                  'Current position: '+continued(full['current_position']),'Next: '+continued(full['next_action']),
                   'Omission counts: '+json.dumps(full['omission_counts'],ensure_ascii=False),
                   'Bounded full context: omitted '+json.dumps(full['full_omitted_chars'],ensure_ascii=False)
                   +('; complete' if full['complete'] else '; truncated fields: '+', '.join(full['truncated']))
                   +' — '+full['note']]
-    return '\n'.join(lines)+'\n'
+    return brief_lines_text(lines,server_line)
+
+
+#: kittrial-5bb.540 r3 (brief-lines): a physical line that starts with the label, after any markup (not whitespace:
+#: an indented line does not start a line of the brief).
+BRIEF_LABEL_START=re.compile(r'[^\w\s]*approval[\s\W_]*basis')
+
+
+def brief_lines_text(lines,server_line=None):
+    """The brief's text from ``lines``; ``server_line`` is the index in ``lines`` of the server's own "Approval
+    basis:" line, or None (r3).
+
+    A backstop behind continued(): every other physical line that starts with the label is indented, whichever field
+    a caller's text reaches the brief through, so only the server's line starts with "Approval basis:" (compared
+    after NFKD and case folding, format characters and marks dropped). The server's line is known by its position,
+    never by a mark in the text.
+    """
+    import unicodedata
+    def folded(text):
+        text=unicodedata.normalize('NFKD',unicodedata.normalize('NFKD',text).casefold())
+        return ''.join(ch for ch in text if unicodedata.category(ch)!='Cf' and unicodedata.category(ch)[0]!='M')
+    # r4 (backstop-line-breaks): a physical line ends at every line break splitlines() knows (\r, \x0b, \x0c,
+    # \x1c-\x1e, \x85, U+2028, U+2029 as well as \n), as continued() splits, so a caller's text in a field that
+    # relies on the backstop (an attention item, the review JSON, which keeps U+2028 and U+0085 literal) cannot start
+    # a line either. Only the first physical line of lines[server_line] is the server's.
+    out=[]
+    for index,line in enumerate(lines):
+        for part,physical in enumerate(str(line).splitlines() or ['']):
+            server=index==server_line and part==0
+            out.append('  '+physical if not server and BRIEF_LABEL_START.match(folded(physical)) else physical)
+    return '\n'.join(out)+'\n'
 
 def help_limits(action):
     """Documented limits for the machine-readable help of one briefing command."""

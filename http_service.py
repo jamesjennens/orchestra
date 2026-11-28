@@ -8056,12 +8056,29 @@ class ApiHandler(BaseHTTPRequestHandler):
     #: The cases approval_permission names (kittrial-5bb.518, with the worker-credential case of .519).
     APPROVAL_CASES = ('another-agent', 'worker-credential', 'own-work', 'own-person', 'own-worker-credential',
                       'independent')
-    #: Added to the summary of an approval that only this setting let through, so the record says so.
-    SAME_PERSON_APPROVAL = ('Approved by a coordinator agent of the same person as the agent that delivered it '
+    #: Added to the summary of an approval that only this setting let through, so the record says so. It names
+    #: the KIND of party on the task (kittrial-5bb.540), which is true whether the author or the assignee decided,
+    #: with the indefinite article (r2), true in every shape.
+    SAME_PERSON_APPROVAL = ('Approved by a coordinator agent of the same person as an agent on this task '
                             '(project setting agent_approval: by-agent).')
     #: The same, for work under a worker credential of the approving agent's person (kittrial-5bb.519).
-    WORKER_CREDENTIAL_APPROVAL = ('Approved by a coordinator agent of the same person as the worker credential that '
-                                  'delivered it (project setting agent_approval: by-agent).')
+    WORKER_CREDENTIAL_APPROVAL = ('Approved by a coordinator agent of the same person as a worker credential on '
+                                  'this task (project setting agent_approval: by-agent).')
+    #: The sentences before kittrial-5bb.540, then those of its r1. Records already written keep them; the text gate
+    #: still refuses them.
+    RETIRED_APPROVAL_SENTENCES = (
+        'Approved by a coordinator agent of the same person as the agent that delivered it '
+        '(project setting agent_approval: by-agent).',
+        'Approved by a coordinator agent of the same person as the worker credential that '
+        'delivered it (project setting agent_approval: by-agent).',
+        'Approved by a coordinator agent of the same person as the agent on this task '
+        '(project setting agent_approval: by-agent).',
+        'Approved by a coordinator agent of the same person as the worker credential on this task '
+        '(project setting agent_approval: by-agent).')
+    #: The brief's label for the basis line (briefing.format_brief); a caller's line starting with it is refused.
+    BASIS_LINE_LABEL = 'Approval basis:'
+    #: The field label's prefix; refused when a basis follows it (kittrial-5bb.540 r2).
+    ALLOWED_BY_TEXT = 'Allowed by:'
     #: Said under by-agent about the three own-party cases that stay refused (kittrial-5bb.519).
     SHARED_NAME_NEXT = (' Issue a credential with a name no other account has held, or set the worker up from My '
                         'agents.')
@@ -8106,44 +8123,162 @@ class ApiHandler(BaseHTTPRequestHandler):
             detail = 'ValueError: %s' % error
             raise invalid(str(error) if recommending else 'Canonical command rejected the request', detail) from None
 
-    def _basis_sentence_in(self, summary, recommending=False):
-        """The fixed approval sentence a caller's text contains (either one), or None (kittrial-5bb.519).
+    def _basis_texts(self):
+        """Every text the server or a reader writes about the basis, in the order the gate tries them (kittrial-5bb.540).
 
-        A summary over the field limit is refused first, in the canonical write's words and before any
-        normalization (:meth:`_refuse_overlong_summary`, kittrial-5bb.516), on approve and on recommend.
+        The two sentences as they are and as they were, then the two field labels as they are and as they were.
+        A label is matched without its "Allowed by: " prefix, so a copy with or without it is found.
         """
-        self._refuse_overlong_summary(summary, recommending)
+        import review_workflow
+        sentences = (self.SAME_PERSON_APPROVAL, self.WORKER_CREDENTIAL_APPROVAL) + self.RETIRED_APPROVAL_SENTENCES
+        labels = tuple(review_workflow.APPROVAL_BASES.values()) + review_workflow.RETIRED_APPROVAL_BASIS_LABELS
+        # r3 (SHOULD-1): each sentence also without its "(project setting ...)" tail, named as written.
+        shortened = [(text, text.split(' (project setting', 1)[0]) for text in sentences]
+        return [(text, text) for text in sentences] + shortened + [
+            (label, label.split(': ', 1)[1] if label.startswith('Allowed by: ') else label) for label in labels]
+
+    #: kittrial-5bb.540 r2 (gate-forms), widened by r3 (gate-separators): the label "approval basis" with a run of
+    #: separators between the words (none, spaces, one newline, markup, ".", "-", "_"), then any closing markup,
+    #: quotes or brackets, then a colon, ANYWHERE in the text; and "allowed by" in the same shape. Matched on the
+    #: folded text (:meth:`_folded_basis_text`), not on a line start.
+    BASIS_TAIL = '[\\s*_~`\'"\u2018\u2019\u201c\u201d\u00bb\u203a)\\]>}]*'
+    #: r4 (honest-prose): the run between the two words never spans a sentence end (".", "!" or "?" then whitespace)
+    #: or a blank line, so "Needs approval. Basis: all tests pass." is prose; "Approval.basis:" is still the label.
+    LINE_BREAKS = '\r\n\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029'
+    BASIS_SEP = ('(?:(?![.!?][\\s]|(?:\\r\\n|[' + LINE_BREAKS + '])[^\\S' + LINE_BREAKS + ']*(?:\\r\\n|['
+                 + LINE_BREAKS + ']))[\\s\\W_])*')
+    #: r4 (gate-parity): ONE colon set for every label: ":" and the colons that survive NFKD (U+02D0, U+02F8, U+0589,
+    #: U+05C3, U+0703, U+0704, U+16EC, U+1361, U+2236, U+2982, U+A4FD, U+A789); U+FF1A, U+FE55 and U+FE13 fold to ":".
+    BASIS_COLONS = ':\u02d0\u02f8\u0589\u05c3\u0703\u0704\u16ec\u1361\u2236\u2982\ua4fd\ua789'
+    #: r4 (gate-parity): ONE dash set for every label.
+    BASIS_DASHES = '\\-\u2010\u2011\u2012\u2013\u2014\u2015\u2212'
+    BASIS_LABEL = re.compile('(?<![^\\W_])approval' + BASIS_SEP + 'basis(?P<tail>' + BASIS_TAIL + ')[' + BASIS_COLONS + ']')
+    #: r3 (SHOULD-1): the label followed by a dash instead of a colon ("Approval basis \u2014 same-person-agent"). A
+    #: dash is ordinary prose after the two words, so this form is refused only when a basis follows it. r4
+    #: (gate-parity): what follows is the WHOLE remaining text, read from a lookahead so no later label is skipped.
+    #: r5 (contribute-bound): what is read after a label is bounded. Twice the summary limit, because every route
+    #: refuses a longer summary before the gate runs and NFKD can lengthen text; the value checks then normalise only
+    #: a short prefix of it (:meth:`_basis_value_prefix`).
+    BASIS_REST_LIMIT = 2 * TEXT_LIMITS['summary']
+    BASIS_DASH_LABEL = re.compile('(?<![^\\W_])approval' + BASIS_SEP + 'basis' + BASIS_TAIL
+                                  + '[' + BASIS_DASHES + '](?=(?P<rest>[\\s\\S]{0,%d}))' % BASIS_REST_LIMIT)
+    #: What follows "allowed by" and its colon or dash, newlines included (r3: "Allowed by:\nsame-person-agent").
+    ALLOWED_BY_LABEL = re.compile('(?<![^\\W_])allowed' + BASIS_SEP + 'by' + BASIS_TAIL
+                                  + '[' + BASIS_COLONS + BASIS_DASHES + '](?=(?P<rest>[\\s\\S]{0,%d}))' % BASIS_REST_LIMIT)
+    #: The quotes a mention of the label is written in ("'Approval basis:' was wrong ...").
+    BASIS_QUOTES = '\'"`\u2018\u2019\u201a\u201c\u201d\u201e\u00ab\u00bb\u2039\u203a'
+    #: r3: how a basis may start after a label, compared normalized (:meth:`_normalize_basis_text`): a token, the
+    #: reason's words with or without an article, the project setting, or the setting's value.
+    BASIS_VALUE_STARTS = ('coordinatoragent', 'acoordinatoragent', 'thecoordinatoragent', 'projectsetting',
+                          'agentapproval', 'byagent')
+    #: r3: words that make a quoted mention of the label a claim wherever they follow it.
+    BASIS_VALUE_WORDS = ('coordinatoragent', 'agentapprovalbyagent')
+
+    @staticmethod
+    def _folded_basis_text(text):
+        """NFKD and case folded, format characters (Cf) and marks (M*) dropped; whitespace and punctuation KEPT."""
+        # r5 (crlf-one-break): a Windows line break is ONE break, so \r\n\r\n is a blank line and \r\n is not.
+        folded = unicodedata.normalize('NFKD', unicodedata.normalize('NFKD', text.replace('\r\n', '\n')).casefold())
+        return ''.join(ch for ch in folded if unicodedata.category(ch) != 'Cf' and unicodedata.category(ch)[0] != 'M')
+
+    def _basis_tokens(self):
+        import review_workflow
+        return [self._normalize_basis_text(token) for token in review_workflow.APPROVAL_BASES]
+
+    #: r5 (contribute-bound): how much normalised text a value check reads; longer than every token and start.
+    BASIS_VALUE_PREFIX = 64
+
+    def _basis_value_prefix(self, rest):
+        """The normalised start of ``rest``, at most BASIS_VALUE_PREFIX characters, read character by character so
+        the work stops there however long ``rest`` is (r5). Equal to the start of _normalize_basis_text(rest)."""
+        out = ''
+        for ch in rest:
+            out += self._normalize_basis_text(ch)
+            if len(out) >= self.BASIS_VALUE_PREFIX:
+                break
+        return out[:self.BASIS_VALUE_PREFIX]
+
+    def _basis_value_starts(self, rest):
+        """Whether ``rest`` (what follows a label's colon, newlines included) starts with a basis (r3: a token, "a" or
+        "the coordinator agent", "coordinator agent", "project setting", "agent_approval" or "by-agent")."""
+        start = self._basis_value_prefix(rest)
+        return bool(start) and any(start.startswith(value)
+                                   for value in self._basis_tokens() + list(self.BASIS_VALUE_STARTS))
+
+    #: r4 (honest-prose): after a DASH only a token or the reason counts as a basis, not the setting's words, so
+    #: "the approval basis \u2014 by-agent mode works as documented" is prose; after a colon the setting still counts.
+    BASIS_DASH_VALUE_STARTS = ('coordinatoragent', 'acoordinatoragent', 'thecoordinatoragent')
+
+    def _basis_dash_value_starts(self, rest):
+        """Whether ``rest`` (what follows the label and a dash) starts with a token or the reason (r4)."""
+        start = self._basis_value_prefix(rest)
+        return bool(start) and any(start.startswith(value)
+                                   for value in self._basis_tokens() + list(self.BASIS_DASH_VALUE_STARTS))
+
+    def _basis_value_in(self, rest):
+        """Whether ``rest`` names a basis anywhere: :meth:`_basis_value_starts`, or a token or "coordinator agent"
+        later in it (r3: a quoted mention of the label followed by a basis in other words is a claim)."""
+        text = self._normalize_basis_text(rest[:self.BASIS_REST_LIMIT])          # r5: bounded
+        return self._basis_value_starts(rest) or any(
+            value in text for value in self._basis_tokens() + list(self.BASIS_VALUE_WORDS))
+
+    def _basis_label_in(self, summary):
+        """The label ``summary`` carries ("Approval basis:", or "Allowed by:" naming a basis), or None (r2).
+
+        Anywhere in the text, in any markup (``**Approval basis**:``, curly quotes before the colon, "Approval.basis:",
+        the two words on two lines, mid-line). A MENTION is allowed: the label quoted with its colon inside the
+        quotes and prose after them ("'Approval basis:' was wrong on the previous review."), unless what follows
+        is itself a basis. "Allowed by:" alone is ordinary English ("Allowed by: the CI run"), so it is refused only
+        when a basis token or "coordinator agent" follows. Lookalike letters of another script remain.
+        """
+        kept = self._folded_basis_text(summary)
+        for found in self.BASIS_LABEL.finditer(kept):
+            start, end = found.start(), found.end()
+            quoted = (not found.group('tail') and start > 0 and kept[start - 1] in self.BASIS_QUOTES
+                      and end < len(kept) and kept[end] in self.BASIS_QUOTES)
+            after = kept[end + 1:] if quoted else ''
+            if quoted and re.match(r'\s*[^\W\d_]', after) and not self._basis_value_in(after):
+                continue
+            return self.BASIS_LINE_LABEL
+        if any(self._basis_dash_value_starts(found.group('rest')) for found in self.BASIS_DASH_LABEL.finditer(kept)):
+            return self.BASIS_LINE_LABEL
+        if any(self._basis_value_starts(found.group('rest')) for found in self.ALLOWED_BY_LABEL.finditer(kept)):
+            return self.ALLOWED_BY_TEXT
+        return None
+
+    @staticmethod
+    def basis_refusal(field, named):
+        """The 422 sentence for a caller's text that carries a basis text (kittrial-5bb.540 r2, note 3)."""
+        return ('The %s summary may not contain %r: only the server writes the approval basis, as a field of the '
+                'approval record' % (field, named))
+
+    def _basis_text_in(self, summary):
+        """The basis text ``summary`` carries, or None; :meth:`_basis_sentence_in` without the length check."""
         if not isinstance(summary, str):
             return None
         text = self._normalize_basis_text(summary)
-        for sentence in (self.SAME_PERSON_APPROVAL, self.WORKER_CREDENTIAL_APPROVAL):
-            target = self._normalize_basis_text(sentence)
+        for named, compared in self._basis_texts():
+            target = self._normalize_basis_text(compared)
             if target and target in text:
-                return sentence
-        return None
+                return named
+        return self._basis_label_in(summary)
+
+    def _basis_sentence_in(self, summary, recommending=False):
+        """The server's basis text a caller's summary contains, or None (kittrial-5bb.519, widened by .540).
+
+        The text gate is defence in depth: the record's ``approval_basis`` field is the protection, but a
+        caller's text can sit next to the server's line on the page and in the brief. It refuses either
+        sentence as it is now or was before (kittrial-5bb.540 and its r1), either field label now or before (with
+        or without "Allowed by:"), the "Approval basis:" label in any form anywhere, and an "Allowed by:" line
+        naming a basis (:meth:`_basis_label_in`). A summary over the field limit is refused first, in the
+        canonical write's words and before any normalization (:meth:`_refuse_overlong_summary`,
+        kittrial-5bb.516), on approve and on recommend.
+        """
+        self._refuse_overlong_summary(summary, recommending)
+        return self._basis_text_in(summary)
 
     def _contains_same_person_approval(self, summary, recommending=False):
         return self._basis_sentence_in(summary, recommending) is not None
-
-    def _another_agent_only(self, agent_id, names, assignee, author, project):
-        """Whether the by-agent setting lets agent ``agent_id`` approve work of ``author`` and ``assignee`` (kittrial-5bb.438).
-
-        True when nothing of its party is there at all, or only other personal agents of the same account or
-        worker credentials of that account that the approve route lets through; False as soon as one is the
-        agent itself or a sub-label of it, the bare account id, or a shared name. It is
-        :func:`http_authority.by_agent_approval`, the one decision :meth:`_agent_approval_refusal` asks too
-        (kittrial-5bb.560), so the list and the route have one source. The caller has already asked that the
-        setting is ``by-agent`` and the agent's grant is effective; the decision asks both again.
-        """
-        _, decision = self.service.by_agent_approval(project, agent_id, author, assignee, names)
-        return decision.allowed
-
-    def _credential_work_in(self, agent_id, names, parties, project):
-        """Whether one of ``parties`` of the approver's party is a worker credential of its person (kittrial-5bb.519)."""
-        return any(isinstance(target, str) and target
-                   and not self._independent_all(names, [target], project, True)
-                   and self.service.worker_credential_of_same_person(agent_id, target, project)
-                   for target in parties)
 
     def _agent_approval_refusal(self, principal, names, assignee, author, project, setting=None):
         """``(refusal or None, setting)`` for an agent approver the party rule refused (kittrial-5bb.438).
@@ -12462,8 +12597,11 @@ class ApiHandler(BaseHTTPRequestHandler):
             if row.get('review_state') != 'awaiting-review' or row.get('status') == 'closed':
                 continue
             parties = [row.get('assignee'), row.get('contribution_author')]
-            same_person = by_agent and self._another_agent_only(agent_id, [actor], row.get('assignee'),
-                                                                row.get('contribution_author'), project_id)
+            # One decision for the list, the hint and the approve route (kittrial-5bb.540): its ``basis`` is the
+            # one the approval record would carry, the author's when the author is of this agent's party.
+            decision = (self.service.by_agent_approval(project_id, agent_id, row.get('contribution_author'),
+                                                       row.get('assignee'), [actor])[1] if by_agent else None)
+            same_person = bool(decision and decision.allowed)
             if not same_person and not self._independent([actor], parties, project_id):
                 continue
             recommended_by = [name for name in row.get('recommended_by') or [] if isinstance(name, str)]
@@ -12474,11 +12612,20 @@ class ApiHandler(BaseHTTPRequestHandler):
                 if not same_person and not self._independent([actor], parties, project_id, True):
                     continue
                 kind, count, who = 'to-review', 'to_review', 'agent'
+                # kittrial-5bb.540 r2 (hint-words): the basis is the author's when the author is of this agent's
+                # party, else the ASSIGNEE's (http_authority.by_agent_approval), so the hint names that party.
+                # Full attribution, as by_agent_approval's walk (http_authority.independent_of).
+                assignee_decided = same_person and bool(self._independent(
+                    [actor], [row.get('contribution_author')], project_id, True))
                 reason = (('A reviewer recommends approving this contribution. ' if recommended_by else
+                           'A contribution on a task assigned to a worker credential of your person awaits review. '
+                           if same_person and assignee_decided and decision.basis == 'worker-credential' else
+                           'A contribution on a task assigned to another agent of your person awaits review. '
+                           if same_person and assignee_decided and decision.basis == 'agent' else
                            'A contribution under a worker credential of your person awaits review. ' if same_person
-                           and self._credential_work_in(agent_id, [actor], parties, project_id) else
-                           'A contribution by another agent of your person awaits review. ' if same_person and
-                           not self._independent([actor], parties, project_id, True) else
+                           and decision.basis == 'worker-credential' else
+                           'A contribution by another agent of your person awaits review. ' if same_person
+                           and decision.basis == 'agent' else
                            'A contribution by another account awaits review. ')
                           + 'You hold the coordinator grant in this project: review it, then approve it or request '
                             'changes.')
@@ -16031,6 +16178,17 @@ class ApiHandler(BaseHTTPRequestHandler):
                 raise invalid('Unsupported review payload field(s) for %s: %s'
                               % (operation, unsupported_fields_text(unknown)))
 
+        if operation == 'contribute':
+            # kittrial-5bb.540 r2 (gate-fields): the contribution summary is drawn directly above the server's
+            # basis line on the task page, so a basis text in it is refused as on approve. The canonical write keeps its
+            # own limit and words for a contribution, so an overlong summary skips the gate and is refused there
+            # (r5, contribute-bound: the gate never reads more than a summary may hold).
+            summary = payload.get('summary')
+            overlong = isinstance(summary, str) and len(summary) > self.SUMMARY_MAX
+            typed = None if overlong else self._basis_text_in(summary)
+            if typed is not None:
+                raise invalid(self.basis_refusal('contribution', typed))
+
         same_person = {}                   # filled when only the agent-approval setting let it through
 
         def add():
@@ -16056,8 +16214,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                 summary = payload.get('summary')
                 typed = self._basis_sentence_in(summary)
                 if typed is not None:
-                    raise invalid('The approval summary may not contain %r; the server adds that sentence itself'
-                                  % typed)
+                    raise invalid(self.basis_refusal('approval', typed))
                 setting_basis = (setting.get('basis') or 'agent') if setting is not None else None
                 advertised = getattr(self.backend, 'approval_basis_advertised', None)
                 if setting is not None and advertised is not None and advertised(pid):
@@ -16093,8 +16250,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                                     else self.NOT_INDEPENDENT)
                 typed = self._basis_sentence_in(payload.get('summary'), True)
                 if typed is not None:
-                    raise invalid('The recommendation summary may not contain %r; the server adds that sentence itself'
-                                  % typed)
+                    raise invalid(self.basis_refusal('recommendation', typed))
                 # One standing recommendation for a contribution from each PERSON
                 # (kittrial-5bb.154): a second one, by the same actor or by another agent of
                 # the same person, is refused and nothing is stored. Read from EVERY standing
