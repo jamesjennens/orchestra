@@ -1416,7 +1416,7 @@ def interface_section(name,operators,readable,state,read_rows_of,rows,offset):
     context=interface_records.ProgramContext(name,read_rows_of,operators=operators,authority_state=held,
         memberships=held.get('memberships'),users=held.get('users'),may_read=allowed)
     entries,incomplete=interface_records.catalog(rows,operators)
-    views=[interface_records.view(entry,entries) for entry in entries]
+    views=[interface_records.view(entry,entries,operators=operators) for entry in entries]
     usage,coverage=context.usage()
     complete=bool(coverage['complete']) and not incomplete and all(
         entry['state'] not in ('malformed','unsupported','conflicted') for entry in entries)

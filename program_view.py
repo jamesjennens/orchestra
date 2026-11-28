@@ -300,8 +300,15 @@ def interfaces_section(views, usage, complete, flags, offset):
             continue
         key = view.get('key')
         found = [u for u in usage if u.get('key') == key]
+        proposed = view.get('proposed')
+        pending_draft = None
+        if isinstance(proposed, dict):
+            pending_draft = {'revision': proposed.get('revision'),
+                             'attribution': view.get('proposed_attribution', proposed.get('attribution'))}
         rows.append({'key': key, 'name': record.get('name'), 'lifecycle': view.get('lifecycle'),
                      'revision': record.get('revision'), 'replacement': view.get('replacement'),
+                     'attribution': view.get('attribution', record.get('attribution')),
+                     'pending_draft': pending_draft,
                      'flags': flags(view['record']) if view.get('record') else ['compatibility-unverified'],
                      'providers': sorted(({'area': u['project'], 'minimum': u['minimum']}
                                           for u in found if u.get('role') == 'provides'),

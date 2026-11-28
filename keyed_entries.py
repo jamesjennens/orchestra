@@ -218,6 +218,7 @@ class AnchoredKind:
             build_record=self.build_record,
             require_bound_key=self.require_bound_key,
             check_revision=self.check_revision,
+            check_revision_reconciled=True,
             check_accept_request=self.check_accept_request,
             check_acceptance=self.check_acceptance,
             acceptance_evidence=lambda bound, task, revision, record, actor: self.acceptance_evidence(
@@ -845,15 +846,32 @@ class AnchoredKind:
         if keys and keys != {payload['key']}:
             raise ValueError('%s anchor %s is keyed %s; a key swap is refused' % (self.title, task, next(iter(keys))))
 
-    def check_revision(self, payload, revision, existing, record, task):
+    def check_revision(self, payload, revision, existing, record, task, reconciled=False):
         operation = payload['operation']
         newest = max(existing) if existing else None
         if revision in existing:
-            if existing[revision] == record:
-                return   # an identical retry of a completed write
             if operation in ('accept', 'retire'):
+                reviewed = existing.get(payload['revision'])
+                if reviewed is None or reviewed['sha256'] != payload['record_sha256']:
+                    raise ValueError('record_sha256 does not match revision %d of %s'
+                                     % (payload['revision'], payload['key']))
+                if existing[revision] == record:
+                    if operation == 'accept':
+                        # check_accept_request enforces fresh-id refusal when an accept receipt
+                        # exists while preserving kittrial-5bb.424 receipt-lost / inert recovery.
+                        return
+                    if reconciled:
+                        return
+                    raise ValueError('Revision %d of %s already exists; retry the original operation_id to '
+                                     'reconcile' % (revision, payload['key']))
                 raise ValueError('Revision %d of %s is not the newest (revision %d exists); review the newest '
                                  'revision and accept that one' % (payload['revision'], payload['key'], newest))
+            if existing[revision] == record and reconciled:
+                return   # an identical retry of this operation_id's completed write
+            if existing[revision] == record:
+                raise ValueError('Revision %d of %s already exists; retry the original operation_id to reconcile, '
+                                 'or re-read with %s get and revise from revision %d'
+                                 % (revision, payload['key'], self.command, newest))
             raise ValueError('revision %d of %s already exists with different content' % (revision, payload['key']))
         if operation in ('propose', 'draft'):
             if newest is not None:

@@ -3566,21 +3566,48 @@ journal, not a second database. A configured operator may use
   host operator writes the draft on behalf of the stored defining area; both the
   native revision comment and the draft record record
   `attribution: "written by host operator <OPERATOR> on behalf of area <AREA>"`,
-  visible in the register (`interface get`/`list`) and native history. The active
-  accepted revision remains visible while the newer draft is pending; accepting
-  the draft requires a separate `accept` call with F3 evidence naming the draft's
-  `revision` and `record_sha256`.
+  visible in the register (`interface get`/`list`), the program view
+  (`interfaces` section `attribution`/`pending_draft`), and native history.
+  Unverified attribution (mismatching native author, area, or eligible host
+  operator standing) is flagged with an `unverified-attribution` warning in
+  register views and refused at acceptance. The active accepted revision remains
+  visible while the newer draft is pending; accepting the draft requires a
+  separate `accept` call with F3 evidence naming the draft's `revision` and
+  `record_sha256`.
 - `accept`: accepts a reviewed draft revision with F3 acceptance evidence,
   producing the accepted successor revision (`revision + 1`).
 
-The acting `--actor` must be on `deployment.private.json`'s strict operator
-allowlist before any native read and again inside the final mutation lock. An
-operator whose actor id has the reserved HTTP account/agent shape (`usr_*`/
-`agent_*`) must also pass the live defining-area proposer check (supply
-`--state` when memberships/grants are needed) before a draft is published and
-again at acceptance. No new web, SSH, or cross-project grant is added. Exact
-retries with the same `operation_id`, actor, and bytes reconcile idempotently;
-stuck receipts use `admin.py --root ROOT interface-reconcile`.
+The acting `--actor` must be a plain (non-HTTP-shaped) configured host operator
+on `deployment.private.json`'s strict operator allowlist before any native read
+and again inside the final mutation lock. `admin.py` refuses reserved
+HTTP-shaped (`usr_*` / `agent_*`) and HTTP-look-alike `--actor` values before
+dispatch (`reserved_comments.refuse_http_actor`); live defining-area roles and
+`--state` apply to owner-backed program links and to stored drafts in the active
+unaccepted cycle that were proposed by web coordinators (who must still hold
+defining-area coordination authority at acceptance). Within the host operator
+trust boundary, a single configured host operator may run both `revise` and
+`accept` on the host (just as `draft` writes a direct-accepted revision 1 with
+F3 evidence); unlike web acceptance, `admin.py interface-apply` does not enforce
+two-person separation between host `revise` and host `accept`. `interface-apply`
+requires an initialized project (`.beads/metadata.json` present), refuses
+duplicate JSON keys in `--file`, and when `--state` is passed requires an
+existing regular file (never a symlink). No new web, SSH, or cross-project grant
+is added. Exact retries with the same `operation_id`, actor, and bytes reconcile
+idempotently; fresh `operation_id`s targeting an already-written revision are
+refused without writing a new receipt; stuck receipts use
+`admin.py --root ROOT interface-reconcile`.
+
+**One-way record format & rollback:** `attribution` on `interface-entry-v1` is a
+one-way format addition once the first host-operator `revise` is written. An
+older (pre-`kittrial-pscp`) kit enforces a closed `ENTRY_FIELDS` set and fails
+closed on any `interface-entry-v1` record carrying `attribution` (treating that
+record as malformed/unreadable rather than silently dropping attribution). If
+you must roll back to a pre-`kittrial-pscp` kit after writing a host-operator
+`revise`, restore from the coordination backup taken before the first host
+`revise` write (if only an unaccepted host draft was written, voiding it before
+downgrade is insufficient for an older kit unless you restore the pre-upgrade
+backup or retain the current kit, because older readers still inspect raw
+records unless voided by a configured operator).
 
 Example host `revise` payload (followed by a separate `accept` naming the draft's
 `revision` and `sha256` as `record_sha256`):

@@ -568,7 +568,15 @@ def root_path(value):
         raise ValueError('Use an explicit non-root absolute Linux path without spaces')
     return p
 
-def read_json_file(path,what,encoding=None):
+def _unique_json_object(pairs):
+    result={}
+    for key,value in pairs:
+        if key in result:
+            raise ValueError('duplicate JSON key %r'%key)
+        result[key]=value
+    return result
+
+def read_json_file(path,what,encoding=None,strict_keys=False):
     """The parsed JSON of a file the kit was pointed at.
 
     A file that is not JSON (or not text) is a refusal that NAMES THE FILE: the bare
@@ -577,7 +585,8 @@ def read_json_file(path,what,encoding=None):
     cannot be opened keeps its ``OSError``, which already names the path.
     """
     try:
-        return json.loads(Path(path).read_text(encoding=encoding))
+        return json.loads(Path(path).read_text(encoding=encoding),
+                          object_pairs_hook=_unique_json_object if strict_keys else None)
     except UnicodeError as error:
         raise ValueError('%s %s is not readable text: %s'%(what,path,error)) from None
     except ValueError as error:
@@ -12246,7 +12255,7 @@ def _main():
         if not (path/'.beads/metadata.json').is_file():raise ValueError('Unknown/uninitialized project')
         authority=operators(root,strict=True)
         require_configured_operator(args.actor,authority,'apply an interface')
-        payload=read_json_file(args.file,'Payload file',encoding='utf-8-sig')
+        payload=read_json_file(args.file,'Payload file',encoding='utf-8-sig',strict_keys=True)
         if not isinstance(payload,dict):raise ValueError('interface payload must be an object')
         payload.setdefault('operation','accept')
         action='revise an interface' if payload.get('operation')=='revise' else interface_records.KIND.accept_action

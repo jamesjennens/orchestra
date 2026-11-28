@@ -221,3 +221,67 @@ class InterfaceLockTests(unittest.TestCase):
                 return 0
             with patch.object(sys,'argv',['admin.py','--root',str(root),'restore-new']),patch.object(admin,'_main',side_effect=effect):
                 self.assertEqual(0,admin.main())
+
+    @unittest.skipIf(os.name=='nt','host administration uses POSIX runtime paths')
+    def test_host_interface_apply_holds_semantic_mutex_and_project_coordination_lock(self):
+        """kittrial-pscp r2: admin.py interface-apply holds both the semantic mutex (O8b) and
+        the project .coordination.lock (O8) before calling interface_records.apply_host."""
+        import admin, contextlib, io, json, interface_records
+        from test_interfaces import payload
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            project = root / 'projects' / 'prog'
+            (project / '.beads').mkdir(parents=True)
+            (project / '.beads/metadata.json').write_text('{}')
+            (root / 'deployment.private.json').write_text(json.dumps({
+                'password': 'synthetic', 'unit': 'none', 'operators': ['ops']}))
+            body = payload(operation='revise', operation_id='lock-probe-rev2', revision=2,
+                           expected_sha256='a' * 64,
+                           compatibility={'rule': 'additive-within-major', 'change': 'additive'})
+            pfile = root / 'rev2.json'
+            pfile.write_text(json.dumps(body), encoding='utf-8')
+            observed = {}
+
+            def probe_lock(lock_path):
+                try:
+                    with file_lock(lock_path, timeout=0.02):
+                        return False
+                except TimeoutError:
+                    return True
+
+            def fake_apply_host(*args, **kwargs):
+                with ThreadPoolExecutor(2) as pool:
+                    observed['semantic_mutex'] = pool.submit(probe_lock, root / '.interface-mutations.lock').result(2)
+                    observed['coordination_lock'] = pool.submit(probe_lock, project / '.coordination.lock').result(2)
+                return {'key': body['key'], 'revision': 2, 'state': 'draft'}
+
+            argv = ['admin.py', '--root', str(root), 'interface-apply', 'prog',
+                    '--actor', 'ops', '--file', str(pfile)]
+            with patch.object(sys, 'argv', argv), \
+                 patch.object(interface_records.ProgramContext, 'prepare', lambda self, p=None: self), \
+                 patch.object(interface_records, 'apply_host', side_effect=fake_apply_host), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                admin.main()
+            self.assertTrue(observed.get('semantic_mutex'), 'interface-apply skipped interface_lock.held(root)')
+            self.assertTrue(observed.get('coordination_lock'), 'interface-apply skipped project .coordination.lock')
+
+            # Also verify external holders block interface-apply until release.
+            for label, hold in [
+                ('semantic_mutex', lambda: interface_lock.held(root)),
+                ('coordination_lock', lambda: file_lock(project / '.coordination.lock')),
+            ]:
+                with self.subTest(lock=label):
+                    entered = threading.Event()
+                    def run_cmd():
+                        with patch.object(sys, 'argv', argv), \
+                             patch.object(interface_records.ProgramContext, 'prepare', lambda self, p=None: self), \
+                             patch.object(interface_records, 'apply_host',
+                                          side_effect=lambda *a, **kw: (entered.set() or {'key': body['key'], 'revision': 2})), \
+                             contextlib.redirect_stdout(io.StringIO()):
+                            admin.main()
+                    with ThreadPoolExecutor(1) as pool:
+                        with hold():
+                            job = pool.submit(run_cmd)
+                            self.assertFalse(entered.wait(0.15), 'interface-apply bypassed ' + label)
+                        job.result(5)
+                    self.assertTrue(entered.is_set())

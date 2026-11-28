@@ -2687,12 +2687,18 @@ writes a direct-accepted revision 1 with F3 evidence, `operation: "revise"`
 writes a draft revision `N+1` (`revision >= 2`, `expected_sha256` of the newest
 stored revision, no F3 fields) attributed
 `"written by host operator <OPERATOR> on behalf of area <AREA>"` in both the
-native revision comment and the draft record (visible in the register and native
+native revision comment and the draft record (visible in the register, the
+program view `interfaces` section as `attribution`/`pending_draft`, and native
 history), and `operation: "accept"` separately accepts a reviewed draft revision
 with F3 evidence naming `revision` and `record_sha256` (rechecking all stored
-draft proposers against the current operator allowlist and defining-area
-authority). No new web, SSH, or cross-project grant is added; exact retries with
-the same `operation_id`, actor, and bytes reconcile idempotently and stuck
+draft proposers in the active unaccepted cycle against the current operator
+allowlist and defining-area authority, and requiring eligible non-HTTP host
+operator standing for any host-attributed draft). Only plain non-HTTP configured
+host operators run `admin.py interface-apply` (`usr_*`/`agent_*` actors are
+refused before dispatch). No new web, SSH, or cross-project grant is added;
+duplicate JSON keys are refused before any write, exact retries with the same
+`operation_id`, actor, and bytes reconcile idempotently while fresh operation
+IDs for an already-written revision are refused with no new receipt, and stuck
 receipts use `admin.py interface-reconcile`. The HTTP SDK provides
 `list_interfaces`, `get_interface`, `propose_interface`, `revise_interface` and
 `accept_interface`; the SSH client recognizes `interface` and its read/help forms.

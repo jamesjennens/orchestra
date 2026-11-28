@@ -749,6 +749,64 @@ console.log(JSON.stringify({text:host.textContent,made}));"""
         self.assertIn("projectSections(current).map(", source)
         self.assertIn("['program', '/p/{pid}/program']", (KIT / 'web/js/routes.js').read_text(encoding='utf-8'))
 
+    def test_program_view_and_table_show_pending_draft_and_attribution(self):
+        """kittrial-pscp r2 (Opus S5): program_view.interfaces_section and web/js/views/program.js
+        surface pending_draft (revision + attribution) and accepted attribution as plain text."""
+        import shutil
+        import test_http_web
+        pending_attr = 'written by host operator ops on behalf of area north'
+        accepted_attr = 'written by host operator ops2 on behalf of area north'
+        views = [
+            {'key': 'iface.pending.v1', 'lifecycle': 'accepted', 'replacement': None,
+             'record': {'key': 'iface.pending.v1', 'name': 'Pending Host Draft', 'revision': 1, 'state': 'accepted'},
+             'proposed': {'key': 'iface.pending.v1', 'name': 'Pending Host Draft', 'revision': 2,
+                          'state': 'accepted', 'attribution': pending_attr},
+             'proposed_attribution': pending_attr},
+            {'key': 'iface.accepted.v1', 'lifecycle': 'accepted', 'replacement': None,
+             'record': {'key': 'iface.accepted.v1', 'name': 'Accepted Host Rev', 'revision': 3,
+                        'state': 'accepted', 'attribution': accepted_attr},
+             'attribution': accepted_attr, 'proposed': None},
+            {'key': 'iface.plain.v1', 'lifecycle': 'accepted', 'replacement': None,
+             'record': {'key': 'iface.plain.v1', 'name': 'Plain', 'revision': 1, 'state': 'accepted'},
+             'proposed': None},
+        ]
+        section = program_view.interfaces_section(views, [], True, lambda r: ['compatibility-unverified'], 0)
+        by_key = {row['key']: row for row in section['items']}
+        self.assertEqual({'revision': 2, 'attribution': pending_attr}, by_key['iface.pending.v1']['pending_draft'])
+        self.assertIsNone(by_key['iface.pending.v1']['attribution'])
+        self.assertEqual(accepted_attr, by_key['iface.accepted.v1']['attribution'])
+        self.assertIsNone(by_key['iface.accepted.v1']['pending_draft'])
+        self.assertIsNone(by_key['iface.plain.v1']['attribution'])
+        self.assertIsNone(by_key['iface.plain.v1']['pending_draft'])
+        program_isolation.assert_interfaces_section_hidden(self, section, {'south'})
+
+        node = shutil.which('node')
+        if not node:
+            self.skipTest('node is not installed')
+        code = """await import(process.argv[1]);
+const view=await import(process.argv[2]);
+const section=JSON.parse(process.argv[3]);
+const host=document.createElement('div');
+host.appendChild(view.interfacesTable(section));
+const rows=Array.from(host.querySelectorAll('tr'))
+  .filter((row)=>row.attributes && row.attributes['data-interface'])
+  .map((row)=>({
+    key: row.attributes['data-interface'],
+    cells: Array.from(row.querySelectorAll('td')).map((td)=>td.textContent),
+  }));
+const made=['img','script','b','svg'].map((tag)=>Array.from(host.querySelectorAll(tag)).length).reduce((a,b)=>a+b,0);
+console.log(JSON.stringify({rows,made}));"""
+        done = test_http_web.run_node_module(self, node, code, (KIT / 'tests/web_dom_shim.mjs').as_uri(),
+                                             (KIT / 'web/js/views/program.js').as_uri(), json.dumps(section))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        out = json.loads(done.stdout.strip().splitlines()[-1])
+        self.assertEqual(0, out['made'])
+        rendered = {row['key']: row['cells'] for row in out['rows']}
+        self.assertIn('pending draft r2', rendered['iface.pending.v1'][2])
+        self.assertIn(pending_attr, rendered['iface.pending.v1'][2])
+        self.assertIn(accepted_attr, rendered['iface.accepted.v1'][2])
+        self.assertEqual('accepted r1', rendered['iface.plain.v1'][2])
+
 
 if __name__ == '__main__':
     unittest.main()
