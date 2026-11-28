@@ -693,8 +693,13 @@ class AnchoredKind:
                            'revise needs expected_sha256, the content hash of the newest revision it replaces')
             else:
                 if revision != 1:
-                    reject('revision', 'Omit revision or set it to 1; use revise for later revisions.',
-                           '%s creates revision 1; use revise for later revisions' % operation)
+                    if self.noun == 'interface' and operator and not web_coordinator and operation == 'draft':
+                        reject('revision',
+                               'Omit revision or set it to 1; use admin.py interface-apply with operation "revise" for later revisions.',
+                               'draft creates revision 1; use admin.py interface-apply with operation "revise" for later revisions')
+                    else:
+                        reject('revision', 'Omit revision or set it to 1; use revise for later revisions.',
+                               '%s creates revision 1; use revise for later revisions' % operation)
                 if payload.get('expected_sha256') is not None:
                     reject('expected_sha256', 'Omit expected_sha256 or set it to null for a new entry.',
                            '%s creates a new entry, so expected_sha256 must be null' % operation)
@@ -771,6 +776,9 @@ class AnchoredKind:
             revisions = self.existing_revisions(row)
             keys = {record['key'] for record in revisions.values()}
             if payload['key'] in keys or not keys:
+                if self.noun == 'interface' and payload.get('operation') == 'draft':
+                    raise ValueError('Interface key %s already exists (%s); use admin.py interface-apply with '
+                                     'operation "revise".' % (payload['key'], row['id']))
                 raise ValueError('%s key %s already exists (%s); use %s revise.'
                                  % (self.title, payload['key'], row['id'], self.command))
             raise ValueError('%s key %s collides with existing key %s (both use the lookup label %s); '
@@ -849,6 +857,9 @@ class AnchoredKind:
             raise ValueError('revision %d of %s already exists with different content' % (revision, payload['key']))
         if operation in ('propose', 'draft'):
             if newest is not None:
+                if self.noun == 'interface' and operation == 'draft':
+                    raise ValueError('Interface key %s already exists; use admin.py interface-apply with '
+                                     'operation "revise"' % payload['key'])
                 raise ValueError('%s key %s already exists; use %s revise' % (self.title, payload['key'], self.command))
             return
         if any(item['acceptance_state'] == 'superseded' for item in existing.values()):
