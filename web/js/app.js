@@ -95,6 +95,7 @@ export async function start(root, options = {}) {
   // is no longer current, or while another page's navigation is pending, writes nothing, so a late timer of a
   // page already left (the search box's 250 ms) never puts its filters on the next page.
   ctx.currentView = () => token;
+  ctx.isInvitePage = () => typeof rendered === 'string' && rendered.startsWith(INVITE_PREFIX);
   ctx.setQuery = (params, view) => {
     if (view !== token || !rendered) return;
     const path = rendered.split('?')[0];
@@ -150,7 +151,11 @@ export async function start(root, options = {}) {
     showLogin('Your session has ended. Sign in again to continue.');
   };
 
+  let token = 0;
+
   function showLogin(message) {
+    token += 1;
+    agents.closeSetupWizard();
     // Nothing is rendered from the route now, so opening any route (an invite link included) renders again.
     rendered = null;
     place(auth.login(ctx, message));
@@ -161,6 +166,8 @@ export async function start(root, options = {}) {
   function showInvite() {
     const route = currentRoute();
     if (!route.startsWith(INVITE_PREFIX)) return false;
+    token += 1;
+    agents.closeSetupWizard();
     rendered = route;
     place(invites.invitePage(ctx, route.slice(INVITE_PREFIX.length)));
     return true;
@@ -257,13 +264,13 @@ export async function start(root, options = {}) {
     return main;
   }
 
-  let token = 0;
   async function render() {
     if (showInvite()) return;
     if (!ctx.me) return showLogin();
     const route = currentRoute();
     rendered = route;
     const mine = ++token;
+    agents.closeSetupWizard();
     const main = buildShell(route);
     place(...(ctx.options.banner ? [ctx.options.banner(ctx), shell] : [shell]));
     // A route may carry a query, e.g. /p/{pid}/reviews?proposal=<key>: the path selects

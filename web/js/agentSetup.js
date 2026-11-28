@@ -77,20 +77,61 @@ export function headerLine(secretValue = SECRET_PLACEHOLDER) {
   return `header = "Authorization: Bearer ${secretValue}"`;
 }
 
+// Validate an optional home/profile directory passed to certificateCurlLines: rejects C0/DEL/C1
+// controls, double quotes, line/paragraph separators, bidi controls, and lone UTF-16 surrogates
+// so nothing can inject a curl config line or break quoting (kittrial-5bb.524).
+function safeHomeDir(homeDir) {
+  if (typeof homeDir !== 'string') return null;
+  const trimmed = homeDir.trim();
+  if (!trimmed || /[\x00-\x1f\x7f-\x9f"\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]/.test(trimmed)) {
+    return null;
+  }
+  for (let i = 0; i < trimmed.length; i++) {
+    const code = trimmed.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < trimmed.length ? trimmed.charCodeAt(i + 1) : 0;
+      if (next < 0xdc00 || next > 0xdfff) return null;
+      i++;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return null;
+    }
+  }
+  return trimmed;
+}
+
 // The curl option lines for the service's own certificate. curl does NOT expand %USERPROFILE% or
 // ~ inside a config file: a literal placeholder answers rc 2 (file does not exist), and a
 // Windows path with backslashes also answers rc 2. The rewrite command writes these lines with
-// the real expanded path; the Notepad body below shows a full path the person types themselves
-// (kittrial-5bb.275 rev2). ssl-no-revoke is kept as a safe option for Windows curl.exe; once
-// cacert names the real file it was NOT needed on curl.exe 8.21 (Schannel) with a certificate
-// that has no revocation point -- it is not claimed as required.
-export function certificateCurlLines(certFile, { windows = false } = {}) {
+// the real expanded path (always double-quoted so paths with spaces work on both Windows and
+// POSIX, with backslashes and double quotes escaped on POSIX); otherwise <your-name> is shown
+// (/Users/<your-name> on macOS, /home/<your-name> on Linux) and never guessed from
+// working_directory (kittrial-5bb.275 rev2, kittrial-5bb.524). ssl-no-revoke is Windows-only.
+export function certificateCurlLines(certFile, { windows = false, macos = false, homeDir = null } = {}) {
   if (!certFile) return [];
   const name = certFile.name;
+  const safeHome = safeHomeDir(homeDir);
   if (windows) {
-    return [`cacert = "C:/Users/<your-name>/${name}"`, 'ssl-no-revoke'];
+    const base = safeHome ? safeHome.replace(/\\/g, '/').replace(/\/+$/, '') : 'C:/Users/<your-name>';
+    return [`cacert = "${base}/${name}"`, 'ssl-no-revoke'];
   }
-  return [`cacert = /home/<your-name>/${name}`];
+  if (safeHome) {
+    const base = safeHome.replace(/\/+$/, '').replace(/\\/g, '\\\\');
+    return [`cacert = "${base}/${name}"`];
+  }
+  return [`cacert = ${macos ? '/Users' : '/home'}/<your-name>/${name}`];
+}
+
+// Managed (non-secret) lines of the credential file, in exact order: server/fingerprint comments,
+// optional noproxy, optional certificate curl options. Shared by both credentialFileCommand()
+// (set-up rewrite) and credentialFileLines() (secret screen) so set-up and rotation have one
+// single source of truth (kittrial-5bb.524).
+export function credentialManagedLines(comments, { certFile = null, hasCertificate = false, noproxy = false, server = null, windows = false, macos = false, homeDir = null } = {}) {
+  const lines = comments.slice();
+  if (noproxy) lines.push(noproxyLine(server));
+  if (hasCertificate && certFile) {
+    lines.push(...certificateCurlLines(certFile, { windows, macos, homeDir }));
+  }
+  return lines;
 }
 
 // What the credential file holds, in order: when the service presents its own certificate, the
@@ -98,10 +139,10 @@ export function certificateCurlLines(certFile, { windows = false } = {}) {
 // line, and AGENT.md stays `-K FILE` only), then the header line. The paths here are the
 // Notepad body: the person types their own full path (see certificateCurlLines); the rewrite
 // command writes the expanded path on their machine.
-export function credentialFileBody(secretValue, certFile, { windows = false, hasCertificate = false, noproxy = false, server = null } = {}) {
+export function credentialFileBody(secretValue, certFile, { windows = false, macos = false, hasCertificate = false, noproxy = false, server = null } = {}) {
   const lines = [];
   if (hasCertificate && certFile) {
-    lines.push(...certificateCurlLines(certFile, { windows }));
+    lines.push(...certificateCurlLines(certFile, { windows, macos }));
   }
   if (noproxy) lines.push(noproxyLine(server));
   lines.push(headerLine(secretValue == null ? SECRET_PLACEHOLDER : secretValue));
@@ -161,38 +202,40 @@ function powershellLiteral(text) {
   return text.replace(/`/g, '``').replace(/\$/g, '`$').replace(/"/g, '`"');
 }
 
+const PS_USER_PROFILE_SENTINEL = '__ORCHESTRA_PS_USERPROFILE__';
+
 export function credentialFileCommand(file, comments, { certFile = null, hasCertificate = false, noproxy = false, server = null } = {}) {
-  // POSIX rewrite: managed lines as printf arguments. `cacert = $HOME/...` is written so the
-  // shell expands $HOME; curl does not expand ~ or $HOME inside a config file.
-  const posixManaged = comments.slice();
-  if (noproxy) posixManaged.push(noproxyLine(server));
-  if (hasCertificate && certFile) {
-    posixManaged.push(`cacert = $HOME/${certFile.name}`);
-  }
+  // POSIX rewrite: managed lines built by credentialManagedLines with $h (escaped $HOME) so the
+  // shell expands $HOME and escapes \ and " inside curl's double-quoted cacert value; curl does
+  // not expand ~ or $HOME inside a config file (kittrial-5bb.275 rev2, kittrial-5bb.524).
+  const hasPosixCert = Boolean(hasCertificate && certFile);
+  const posixManaged = credentialManagedLines(comments, { certFile, hasCertificate, noproxy, server, windows: false, homeDir: '$h' });
   const quoted = posixManaged.map((line) => (line.startsWith('cacert =')
     ? `"${line.replace(/"/g, '\\"')}"`
     : shQuote(line))).join(' ');
-  // PowerShell rewrite: the cacert line is built on the person's machine so the path is real,
-  // with forward slashes inside the quotes. Built with double-quoted PowerShell strings and
-  // backtick escapes only -- a single-quoted fragment that opens with '/...' never terminates
-  // (kittrial-5bb.275 rev3). ssl-no-revoke is included as a safe option for Windows curl.exe
-  // (not claimed as required once cacert names the real file).
-  const psParts = comments.map((line) => psQuote(line) + ' + "`r`n"');
-  if (noproxy) psParts.push(psQuote(noproxyLine(server)) + ' + "`r`n"');
-  if (hasCertificate && certFile) {
-    // Emits: "cacert = `"" + ([Environment]::GetFolderPath('UserProfile') -replace '\\','/') + "/NAME.crt`"`r`n"
-    // The string must CLOSE after the escaped quote: `" is the quote character inside the
-    // string, then " ends it (kittrial-5bb.275 rev4, one character).
-    psParts.push('"cacert = `"" + ([Environment]::GetFolderPath(\'UserProfile\') -replace \'\\\\\',\'/\') + "/'
-      + certFile.name + '`"`r`n"');
-    psParts.push('"ssl-no-revoke`r`n"');
-  }
+  const posixHomeGuard = 'nl=$(printf \'\\nx\'); nl=${nl%x}; case "$HOME" in \'\'|[!/]*|*"$nl"*) echo \'HOME must be an absolute path without a newline.\' >&2; exit 1 ;; esac; ';
+  const posixHomePrefix = hasPosixCert
+    ? 'h=$(printf \'%s\\n\' "$HOME" | sed \'s/\\\\/\\\\\\\\/g; s/"/\\\\"/g\'); '
+    : '';
+  // PowerShell rewrite: managed lines built by the same credentialManagedLines helper, substituting
+  // PowerShell's live UserProfile expression (forward slashes inside double quotes, backtick
+  // escapes only -- a single-quoted fragment that opens with '/...' never terminates;
+  // kittrial-5bb.275 rev3/rev4, kittrial-5bb.524).
+  const winManaged = credentialManagedLines(comments, { certFile, hasCertificate, noproxy, server, windows: true, homeDir: PS_USER_PROFILE_SENTINEL });
+  const psParts = winManaged.map((line) => {
+    if (line.includes(PS_USER_PROFILE_SENTINEL)) {
+      const [before, after] = line.split(PS_USER_PROFILE_SENTINEL);
+      return `"${powershellLiteral(before)}" + ([Environment]::GetFolderPath('UserProfile') -replace '\\\\','/') + "${powershellLiteral(after)}\`r\`n"`;
+    }
+    if (line === 'ssl-no-revoke') return '"ssl-no-revoke`r`n"';
+    return psQuote(line) + ' + "`r`n"';
+  });
   const psPrefix = psParts.join(' + ');
   const powershell = '& { $p="' + file.powershell + '"; if (-not (Test-Path $p)) { Write-Output \'Save the header line first, then run this again.\'; return }; $c=[IO.File]::ReadAllText($p); '
     + '$c=[Text.RegularExpressions.Regex]::Replace($c,' + POWERSHELL_MANAGED_PATTERN + ",''); "
     + 'if ($c -and -not $c.EndsWith("`n")) { $c = $c + "`r`n" } '
     + '[IO.File]::WriteAllText($p, (' + psPrefix + ') + $c) }';
-  const posix = `( umask 077; [ -f ${file.posix} ] || { echo 'Save the header line first, then run this again.'; exit 0; }; rm -f ${file.posix}.new; printf '%s\\n' ${quoted} > ${file.posix}.new && `
+  const posix = `( umask 077; ${posixHomeGuard}[ -f ${file.posix} ] || { echo 'Save the header line first, then run this again.'; exit 0; }; rm -f ${file.posix}.new; ${posixHomePrefix}printf '%s\\n' ${quoted} > ${file.posix}.new && `
     + `grep -vE ${CREDENTIAL_MANAGED_PATTERN} ${file.posix} >> ${file.posix}.new && `
     + `chmod 600 ${file.posix}.new && mv ${file.posix}.new ${file.posix} || rm -f ${file.posix}.new )`;
   return Object.freeze({ powershell, posix });
@@ -285,14 +328,19 @@ export function testCommands(payload) {
   });
 }
 
-// The lines the person pastes into the credential file on the "Save your secret" screen: the
-// comment lines the extension reads (the server address and, when the service has its own
-// certificate, its fingerprint), then the header line. With the address already in the file,
-// Orchestra Bridge 0.14's Set up proposes the server and checks the fingerprint itself, so the
-// short path needs no rewrite command (kittrial-5bb.348). `secretValue` is the fresh secret, passed
-// in by the one screen that shows it; every other caller gets the placeholder.
-export function credentialFileLines(server, fingerprint, secretValue = SECRET_PLACEHOLDER, { noproxy = false } = {}) {
-  return [...credentialCommentLines(server, fingerprint), ...(noproxy ? [noproxyLine(server)] : []), headerLine(secretValue == null ? SECRET_PLACEHOLDER : secretValue)].join('\n') + '\n';
+// The lines the person pastes into the credential file on the "Save your secret" screen: built
+// by the same credentialManagedLines() helper as credentialFileCommand() (server/fingerprint
+// comments, optional noproxy, and for curl/non-Bridge agents with a custom certificate, cacert
+// and Windows-only ssl-no-revoke; kittrial-5bb.524), followed by the header line. With the
+// address already in the file, Orchestra Bridge 0.14's Set up proposes the server and checks the
+// fingerprint itself, so the short Bridge path needs no rewrite command (kittrial-5bb.348).
+// `secretValue` is the fresh secret, passed in by the one screen that shows it; every other
+// caller gets the placeholder.
+export function credentialFileLines(server, fingerprint, secretValue = SECRET_PLACEHOLDER,
+  { noproxy = false, certFile = null, hasCertificate = false, windows = false, macos = false, homeDir = null } = {}) {
+  const comments = credentialCommentLines(server, fingerprint);
+  const managed = credentialManagedLines(comments, { certFile, hasCertificate, noproxy, server, windows, macos, homeDir });
+  return [...managed, headerLine(secretValue == null ? SECRET_PLACEHOLDER : secretValue)].join('\n') + '\n';
 }
 
 // kittrial-5bb.550 Part 2: long text goes in a file, never inside one long command line, for every agent. The
@@ -315,11 +363,14 @@ export const RUNS_IN = Object.freeze(['bridge', 'older', 'none']);
 // An older stored wizard state has only the boolean `bridge`.
 export function runsFromStored(stored) {
   if (stored && RUNS_IN.includes(stored.runs)) return stored.runs;
-  return stored && stored.bridge === false ? 'older' : 'bridge';
+  return stored && stored.runs == null && stored.bridge === false ? 'older' : 'bridge';
 }
-export function screenPlan({ bridge = true, os = 'windows', hasCertificate = false, vscode = true, noproxy = false } = {}) {
+export function screenPlan({ bridge = true, os = 'windows', hasCertificate = false, vscode = true, noproxy = false, certAfterSecret = false } = {}) {
   const posix = osKind(os) === 'posix';
   if (bridge) return ['system', 'role', 'secret', ...(posix ? ['restrict'] : []), 'vscode', 'resume'];
+  if (hasCertificate && certAfterSecret) {
+    return ['system', 'role', 'secret', 'cert-save', 'cert-move', 'rewrite', 'test', 'files', ...(vscode ? ['vscode'] : []), 'resume'];
+  }
   return ['system', 'role', ...(hasCertificate ? ['cert-save', 'cert-move'] : []), 'secret',
     ...(posix && !hasCertificate && !noproxy ? ['restrict'] : []), 'rewrite', 'test', 'files', ...(vscode ? ['vscode'] : []), 'resume'];
 }
