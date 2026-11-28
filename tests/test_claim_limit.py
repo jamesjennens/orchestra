@@ -139,7 +139,107 @@ class ClaimLimitUnitTests(unittest.TestCase):
         self.assertNotIn('page raises it', sentence)
 
 
-class ClaimLimitTests(test_http_agents.AgentHarness):
+class HeldTargetClaimCases:
+    """A claim-limit decision is separate from the tracker's claim decision (.584)."""
+
+    def claim_held_target(self, path, token, label=None):
+        body = {} if label is None else {'actor': label}
+        return self.request('POST', path + '/claim', body, token=token)
+
+    def assert_no_claim_limit_refusal(self, answer):
+        self.assertIn(answer.status, (200, 409), answer.data)
+        detail = answer.data.get('error', {}).get('detail') or {}
+        self.assertNotIn('claim_limit', detail, answer.data)
+
+    def test_exact_holder_can_claim_its_only_assigned_open_task(self):
+        actor, token, _, (path,) = self.held_target_fixture(1)
+        self.seed_held_target(path, actor)
+        answer = self.claim_held_target(path, token)
+        self.assertEqual(200, answer.status, answer.data)
+        self.assertEqual(actor, self.request('GET', path, token=token).data['assignee'])
+
+    def test_an_assigned_open_target_is_excluded_for_the_same_agent_sub_label(self):
+        actor, token, _, (path,) = self.held_target_fixture(1)
+        self.seed_held_target(path, actor)
+        self.assert_no_claim_limit_refusal(self.claim_held_target(path, token, actor + '/lane'))
+
+    def test_an_in_progress_sub_label_target_is_excluded_for_its_agent(self):
+        actor, token, _, (path,) = self.held_target_fixture(1)
+        self.seed_held_target(path, actor + '/lane', status='in_progress')
+        self.assert_no_claim_limit_refusal(self.claim_held_target(path, token))
+
+    def test_a_returned_target_is_excluded_for_its_agent(self):
+        actor, token, owner, (path,) = self.held_target_fixture(1)
+        self.seed_held_target(path, actor)
+        delivered = self.request('POST', path + '/reviews', dict(
+            fixes.CONTRIBUTION, operation='contribute', schema_version=1,
+            operation_id='claim-limit-held-deliver', previous=None), token=token,
+            key='claim-limit-held-deliver')
+        self.assertEqual(201, delivered.status, delivered.data)
+        record = delivered.data.get('contribution') or {}
+        contribution = delivered.data.get('comment_id') or record.get('comment_id') or record.get('id')
+        self.assertTrue(contribution, delivered.data)
+        returned = self.request('POST', path + '/reviews', {
+            'operation': 'request-changes', 'schema_version': 1,
+            'operation_id': 'claim-limit-held-return',
+            'previous': contribution,
+            'contribution': contribution,
+            'items': [{'id': 'fix-one', 'text': 'Fix the one thing'}],
+        }, token=owner, key='claim-limit-held-return')
+        self.assertEqual(201, returned.status, returned.data)
+        self.assert_no_claim_limit_refusal(self.claim_held_target(path, token, actor + '/lane'))
+
+    def test_the_refusal_names_only_the_other_held_task(self):
+        actor, token, _, (target, other) = self.held_target_fixture(2)
+        self.seed_held_target(target, actor)
+        self.seed_held_target(other, actor)
+        answer = self.claim_held_target(target, token, actor + '/lane')
+        self.assertEqual(409, answer.status, answer.data)
+        error = answer.data['error']
+        other_id = other.rsplit('/', 1)[1]
+        self.assertIn(other_id, error['message'])
+        self.assertEqual([other_id], error['detail']['held'], answer.data)
+
+    def test_a_closed_target_stays_closed_and_does_not_count(self):
+        actor, token, _, (path, free) = self.held_target_fixture(2)
+        self.seed_held_target(path, actor, status='closed')
+        answer = self.claim_held_target(path, token, actor + '/lane')
+        self.assertEqual(409, answer.status, answer.data)
+        self.assert_no_claim_limit_refusal(answer)
+        row = self.request('GET', path, token=token).data
+        self.assertEqual(('closed', actor), (row['status'], row['assignee']))
+        answer = self.claim_held_target(free, token)
+        self.assertEqual(200, answer.status, answer.data)
+
+    def test_a_target_blocked_by_a_checkpoint_is_excluded_from_the_hard_cap(self):
+        actor, token, _, paths = self.held_target_fixture(4)
+        for path in paths:
+            self.seed_held_target(path, actor)
+            brief = self.request('GET', path + '/brief', token=token)
+            self.assertEqual(200, brief.status, brief.data)
+            checkpoint = self.request('POST', path + '/checkpoints', {
+                'schema_version': 1, 'previous': None,
+                'activity_cursor': brief.data.get('activity_cursor'),
+                'source_commit': '', 'branch': '',
+                'intent': 'Prepare the blocked task', 'acceptance': 'The dependency is resolved',
+                'summary': 'Waiting on a dependency', 'next_action': 'Wait for the dependency',
+                'open_items': [{'id': 'fixture', 'kind': 'blocker', 'source': 'test',
+                                'text': 'Waiting for the fixture'}],
+                'resolved': [],
+            }, token=token)
+            self.assertIn(checkpoint.status, (200, 201), checkpoint.data)
+        self.assert_no_claim_limit_refusal(
+            self.claim_held_target(paths[0], token, actor + '/lane'))
+
+    def test_http_status_update_does_not_accept_in_progress(self):
+        actor, token, _, (path,) = self.held_target_fixture(1)
+        self.seed_held_target(path, actor)
+        answer = self.request('PATCH', path, {'status': 'in_progress'}, token=token)
+        self.assertEqual(422, answer.status, answer.data)
+        self.assertEqual('Task status must be open or closed', answer.data['error']['message'])
+
+
+class ClaimLimitTests(HeldTargetClaimCases, test_http_agents.AgentHarness):
     """The gate over the real HTTP claim route, per role."""
 
     def setUp(self):
@@ -160,6 +260,14 @@ class ClaimLimitTests(test_http_agents.AgentHarness):
 
     def base(self, task):
         return '/v1/projects/%s/tasks/%s' % (self.project, task)
+
+    def held_target_fixture(self, count):
+        actor, token, _ = self.new_agent()
+        return actor, token, self.alex, [self.base(task) for task in self.tasks[:count]]
+
+    def seed_held_target(self, path, actor, status='open'):
+        row = self.backend._task(self.project, path.rsplit('/', 1)[1])
+        row.update(assignee=actor, status=status)
 
     def claim(self, task, token, actor=None):
         body = {'actor': actor} if actor is not None else {}
@@ -705,7 +813,7 @@ class ClaimLimitTests(test_http_agents.AgentHarness):
 
 @unittest.skipIf(held_stack.rb.endpoint is None, 'endpoint imports fcntl (POSIX-only)')
 @unittest.skipIf(held_stack.rb.BD is None, 'no real bd binary (set ORCHESTRA_BD_BIN or put bd on PATH)')
-class RealStackClaimLimitTests(held_stack.RealStackTests):
+class RealStackClaimLimitTests(HeldTargetClaimCases, held_stack.RealStackTests):
     """The gate on the real web service, the real endpoint and a real bd.
 
     The delivery's own tests ran the in-process backend only, which is how a 500 on
@@ -722,6 +830,56 @@ class RealStackClaimLimitTests(held_stack.RealStackTests):
         made = self.request('POST', '/v1/agents', body, token=token or self.tokens['alex'])
         self.assertEqual(201, made.status, made.data)
         return made.data['agent']['id'], made.data['credential']['secret']
+
+    def held_target_fixture(self, count):
+        actor, token = self.new_agent('Held target')
+        paths = [self.tasks + '/' + self.new('held target %s' % n) for n in range(count)]
+        return actor, token, self.tokens['alex'], paths
+
+    def seed_held_target(self, path, actor, status='open'):
+        answer = self.bd('update', path.rsplit('/', 1)[1], '--assignee', actor,
+                         '--status', status, '--json')
+        self.assertEqual(0, answer.returncode, answer)
+
+    def test_self_assignment_excludes_the_target_held_by_its_sub_label(self):
+        actor, token, owner, (path,) = self.held_target_fixture(1)
+        granted = self.request('PUT', '/v1/projects/pp/agents/%s/coordinator' % actor,
+                               {}, token=owner)
+        self.assertIn(granted.status, (200, 201), granted.data)
+        label = actor + '/lane'
+        self.seed_held_target(path, label)
+        answer = self.request('POST', path + '/assign', {
+            'expected_assignee': label,
+            'assignee': actor,
+            'reason': 'Use the root actor for this held task',
+            'allow_pending_review': False,
+            'allow_held_slot': False,
+        }, token=token, key='claim-limit-held-assign')
+        self.assertIn(answer.status, (200, 201), answer.data)
+        self.assertEqual(actor, self.bd_row(path.rsplit('/', 1)[1])[1])
+
+    def test_native_host_and_bound_ssh_start_an_assigned_task_with_bd_update(self):
+        """Both native routes take the bd update path under their own session actors."""
+        endpoint = held_stack.rb.endpoint
+        bound = {'key_principal': 'lane:fixture', 'key_projects': {'pp'}}
+        registered = endpoint.execute(self.root, {
+            'project': 'pp', 'action': 'session', 'actor': 'fixture',
+            'args': ['register', '--name', 'claim-limit-fixture',
+                     '--request-id', '00000000-0000-4000-8000-000000000584'],
+        }, **bound)
+        self.assertEqual(0, registered['returncode'], registered)
+        session = json.loads(registered['stdout'])['session']['actor']
+        for route, actor, scope in (('host', 'session-fixture', {}), ('ssh', session, bound)):
+            with self.subTest(route=route):
+                first, target = self.new(route + ' in flight'), self.new(route + ' to start')
+                self.seed_held_target(self.tasks + '/' + first, actor, status='in_progress')
+                self.seed_held_target(self.tasks + '/' + target, actor)
+                result = endpoint.execute(self.root, {
+                    'project': 'pp', 'actor': actor, 'action': 'bd', 'attachments': {},
+                    'args': ['update', target, '--status', 'in_progress', '--json'],
+                }, **scope)
+                self.assertEqual(0, result['returncode'], result)
+                self.assertEqual(('in_progress', actor), self.bd_row(target))
 
     def test_one_lock_serializes_two_concurrent_claims_by_one_agent(self):
         """Kills L1, L3 via the [200, 409] race itself."""
