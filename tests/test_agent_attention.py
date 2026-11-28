@@ -6,6 +6,7 @@ there was nothing to do. These tests drive the trial's sequence over the strict 
 stub (the real ``work.queue``, ``review_workflow`` and ``briefing``) and, in a shorter
 form, over the in-process backend.
 """
+import http.client
 import json
 import os
 import secrets
@@ -610,6 +611,95 @@ class EndpointAttentionTests(fixes.EndpointCase):
         # The single-agent read and the list agree.
         self.assertEqual(self.next()['attention']['counts'],
                          next(item for item in listing.data['items'] if item['name'] == 'Kestrel')['attention']['counts'])
+
+    def _keep_alive_agent_list(self):
+        client = http.client.HTTPConnection('127.0.0.1', self.port, timeout=60)
+        self.addCleanup(client.close)
+        client.connect()
+        connection = client.sock
+
+        def read_agent():
+            client.request('GET', '/v1/agents?limit=20',
+                           headers={'Authorization': 'Bearer ' + self.people['alex']})
+            response = client.getresponse()
+            data = json.loads(response.read())
+            self.assertEqual(response.status, 200, data)
+            self.assertIs(client.sock, connection)
+            return next(item for item in data['items'] if item['id'] == self.agent_id)
+
+        return read_agent
+
+    def test_keep_alive_list_sees_claim_committed_between_requests(self):
+        read_agent = self._keep_alive_agent_list()
+        self.assertEqual(read_agent()['attention']['counts']['claimed'], 0)
+
+        # The write runs on a different connection while the original socket stays open.
+        self.claim(self.tasks[0])
+        self.assertEqual(read_agent()['attention']['counts']['claimed'], 1)
+
+    def test_keep_alive_list_respects_removed_grant_and_reads_fresh_on_restore(self):
+        self.claim(self.tasks[0])
+        read_agent = self._keep_alive_agent_list()
+        self.assertEqual(read_agent()['attention']['counts']['claimed'], 1)
+
+        route = '/v1/agents/' + self.agent_id
+        for projects in ([], [self.project]):
+            changed = self.request('PATCH', route, {'projects': projects}, token=self.people['alex'])
+            self.assertEqual(changed.status, 200, changed.data)
+            if not projects:
+                agent = read_agent()
+                self.assertEqual(agent['projects'], [])
+                self.assertEqual(agent['attention']['counts']['claimed'], 0)
+                self.assertNotIn(self.tasks[0], agent['resume_prompt'])
+
+        self.claim(self.tasks[1])
+        self.assertEqual(read_agent()['attention']['counts']['claimed'], 2)
+
+    def test_agents_page_bounds_roster_scans_and_project_reads(self):
+        second = self.create_project(self.people['alex'], 'Beta')
+        projects = [self.project, second]
+        # Worker agents skip review recommendations, which have separate authority checks.
+        changed = self.request('PATCH', '/v1/agents/' + self.agent_id,
+                               {'projects': projects, 'role': 'worker'}, token=self.people['alex'])
+        self.assertEqual(changed.status, 200, changed.data)
+        for name in ('Merlin', 'Osprey'):
+            made = self.request('POST', '/v1/agents',
+                                {'name': name, 'working_directory': '/home/alex/' + name,
+                                 'projects': projects, 'role': 'worker'}, token=self.people['alex'])
+            self.assertEqual(made.status, 201, made.data)
+
+        class CredentialStore(dict):
+            scans = 0
+
+            def values(self):
+                self.scans += 1
+                return super().values()
+
+        credentials = CredentialStore(self.service.state['credentials'])
+        with patch.dict(self.service.state, {'credentials': credentials}), \
+                patch.object(self.service, '_visible_project_ids',
+                             wraps=self.service._visible_project_ids) as visible, \
+                patch.object(self.backend, 'claiming_state',
+                             wraps=self.backend.claiming_state) as claiming, \
+                patch.object(http_service.ApiHandler, '_agent_may_read', autospec=True,
+                             side_effect=http_service.ApiHandler._agent_may_read) as authority:
+            reply = self.request('GET', '/v1/agents?limit=20', token=self.people['alex'])
+
+        self.assertEqual((reply.status, reply.data['total']), (200, 3), reply.data)
+        for agent in reply.data['items']:
+            self.assertEqual(agent['owner_grantable_projects'], sorted(projects))
+            self.assertEqual(len(agent['credentials']), 1)
+            self.assertEqual(agent['scopes_differ'], [])
+            self.assertGreater(agent['attention']['counts']['claimable'], 0)
+            self.assertEqual(agent['attention']['counts']['read_errors'], 0)
+        for phase, calls, budget in (
+            ('caller project visibility', visible.call_count, 1),
+            ('credential store scans', credentials.scans, 1),
+            ('claiming file reads', claiming.call_count, len(projects)),
+            ('project authority checks on successful reads', authority.call_count, len(projects)),
+        ):
+            with self.subTest(phase=phase):
+                self.assertLessEqual(calls, budget)
 
     def test_a_task_the_agent_was_only_named_to_review_is_not_its_own(self):
         # `work --owner X` also lists tasks X was named to review; those rows belong to
