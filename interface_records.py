@@ -149,6 +149,29 @@ def parse_attribution(value, area=None):
     return match[1], match[2]
 
 
+def _eligible_host_operator(actor, operators):
+    from http_authority import http_actor_id
+    from reserved_comments import http_actor_like
+    return (isinstance(actor, str) and bool(actor)
+            and http_actor_id(actor) is None and not http_actor_like(actor)
+            and actor in (operators or ()))
+
+
+def _attribution_verified(record, author, operators):
+    from http_authority import http_actor_id
+    from reserved_comments import http_actor_like
+    try:
+        named_actor, named_area = parse_attribution(record['attribution'], record.get('owner_project'))
+    except ValueError:
+        return False
+    if (author != named_actor or named_area != record.get('owner_project')
+            or http_actor_id(named_actor) is not None or http_actor_like(named_actor)):
+        return False
+    if operators is not None and named_actor not in operators:
+        return False
+    return True
+
+
 def validate_entry(record):
     if (not isinstance(record, dict)
             or not set(ENTRY_FIELDS) <= set(record) <= set(ENTRY_FIELDS) | set(OPTIONAL_ENTRY_FIELDS)
@@ -245,23 +268,37 @@ def catalog(rows, operators=None):
     return KIND.catalog(rows, operators or ())
 
 
-def view(entry, entries=()):
+def view(entry, entries=(), operators=None):
     record = entry.get('record') or entry.get('proposed')
     replacement=next((e['key'] for e in entries if e.get('state')=='accepted'
                       and e.get('record',{}).get('replaces')==entry.get('key')),None)
     proposed = entry.get('proposed')
     extra = {}
+    warnings = list(entry.get('warnings') or [])
     if isinstance(record, dict) and 'attribution' in record:
         extra['attribution'] = record['attribution']
+        author = entry.get('accepted_proposer') if entry.get('record') else entry.get('proposed_by')
+        verified = _attribution_verified(record, author, operators)
+        extra['attribution_verified'] = verified
+        if not verified and entry.get('record') is not None:
+            warnings.append({'code': 'unverified-attribution',
+                             'detail': 'accepted record attribution does not match a verified eligible host operator author'})
     if isinstance(proposed, dict) and 'attribution' in proposed:
         extra['proposed_attribution'] = proposed['attribution']
+        verified = _attribution_verified(proposed, entry.get('proposed_by'), operators)
+        extra['proposed_attribution_verified'] = verified
+        if not verified:
+            warnings.append({'code': 'unverified-attribution',
+                             'detail': 'pending draft attribution does not match a verified eligible host operator author'})
+    if 'warnings' in entry or warnings:
+        extra['warnings'] = warnings
     return dict(entry, replacement=replacement, lifecycle=(record['state'] if entry.get('record') else 'draft') if record else None,
                 compatibility='compatibility-unverified', trust='data', **extra)
 
 
 def get(rows, key, operators=None):
     entries,_=catalog(rows,operators)
-    return view(KIND.find_entry(rows, key, operators or ()),entries)
+    return view(KIND.find_entry(rows, key, operators or ()),entries,operators=operators)
 
 
 def read(args, run, operators=None):
@@ -282,7 +319,7 @@ def read(args, run, operators=None):
     entries, incomplete = catalog(KIND.read_rows(run), operators)
     entries = sorted(entries, key=lambda e: e.get('key') or '')
     page = entries[opts['offset']:opts['offset'] + opts['limit']]
-    return {'schema_version': 1, 'items': [view(e,entries) for e in page], 'total': len(entries),
+    return {'schema_version': 1, 'items': [view(e,entries,operators=operators) for e in page], 'total': len(entries),
             'next_offset': opts['offset'] + len(page) if opts['offset'] + len(page) < len(entries) else None,
             'coverage': {'complete': not incomplete and all(e['state'] not in ('malformed', 'unsupported', 'conflicted') for e in entries),
                          'incomplete': incomplete}, 'compatibility': 'compatibility-unverified'}
@@ -637,14 +674,18 @@ class ProgramContext:
             accepted_before = [rev for rev, rec in existing.items()
                                if rec.get('acceptance_state') in ('accepted', 'superseded') and rev < target_rev]
             floor = max(accepted_before) if accepted_before else 0
+            attributed = []
             for rev, rec in sorted(existing.items()):
                 if floor < rev <= target_rev and rec.get('acceptance_state') == 'draft' and 'attribution' in rec:
                     named_actor, named_area = parse_attribution(rec['attribution'], rec['owner_project'])
                     if rev_authors.get(rev) != named_actor or named_area != record['owner_project']:
                         raise Refusal('Stored draft attribution does not match its native author and defining area')
+                    attributed.append(named_actor)
             authors = KIND.draft_authors_for(row, target_rev, existing)
             if not authors or any(not self.proposer_holds(a, record['owner_project']) for a in authors):
                 raise Refusal('The stored draft proposer no longer coordinates its defining area')
+            if any(not _eligible_host_operator(named_actor, self.operators) for named_actor in attributed):
+                raise Refusal('Stored draft attribution requires an eligible configured host operator')
 
     def reconcile_deprecation(self, first, predecessor, actor):
         """A listed operator explicitly proposes the stored state-only recovery leg.
@@ -670,8 +711,8 @@ class ProgramContext:
                 raise Refusal('Unknown interface key %s; use interface list to see the catalog, or '
                               'admin.py interface-apply with operation "draft" to create revision 1.'
                               % payload['key'])
-            if not self.proposer_holds(self.host_operator, area):
-                raise Refusal('Host operator %s cannot satisfy the stored proposer check for defining area %s'
+            if not _eligible_host_operator(self.host_operator, self.operators) or not self.proposer_holds(self.host_operator, area):
+                raise Refusal('Host operator %s must be an eligible configured host operator and satisfy the stored proposer check for defining area %s'
                               % (self.host_operator, area))
         if self.may_propose is not None and not self.may_propose(area):
             raise Refusal('Proposing an interface needs coordination in its defining area')
@@ -878,6 +919,9 @@ def validate_host_payload(payload):
         raise ValueError('interface payload must be an object')
     operation=payload.get('operation')
     if operation=='revise':
+        revision=payload.get('revision')
+        if type(revision) is int and revision==1:
+            raise ValueError('revise writes revision 2 or later; use admin.py interface-apply with operation "draft" for revision 1')
         return KIND.validate_payload(payload,operator=False)
     if operation in keyed_entries.OPERATOR_OPERATIONS:
         return KIND.validate_payload(payload,operator=True)
@@ -893,10 +937,17 @@ def apply_host(payload,actor,run,project,operators=None):
     """
     if not isinstance(payload,dict):
         raise ValueError('interface payload must be an object')
+    if operators is None:
+        raise ValueError('apply_host requires an explicit server-side operator allowlist')
     operation=payload.get('operation')
     action='revise an interface' if operation=='revise' else KIND.accept_action
     core.require_configured_operator(actor,operators,action)
+    if not _eligible_host_operator(actor,operators):
+        raise Refusal('Host interface-apply requires a non-HTTP configured host operator')
     if operation=='revise':
+        revision=payload.get('revision')
+        if type(revision) is int and revision==1:
+            raise ValueError('revise writes revision 2 or later; use admin.py interface-apply with operation "draft" for revision 1')
         ctx=_CONTEXT.get()
         if ctx is None or ctx.host_operator!=actor:
             raise Refusal('Host interface revise needs an authorized host operator context')
