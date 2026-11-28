@@ -2640,7 +2640,18 @@ person owner's live `record-acceptance` delegation scoped to **interfaces**;
 reference/capability delegations do not grant it. Both authority checks run again
 at the endpoint under its canonical write guard. A self-declared host actor is
 not proof of coordinator standing: SSH interface writes are refused. A configured
-operator uses `admin.py interface-apply` instead. The HTTP SDK provides
+host operator uses `admin.py interface-apply` instead: `operation: "draft"`
+writes a direct-accepted revision 1 with F3 evidence, `operation: "revise"`
+writes a draft revision `N+1` (`revision >= 2`, `expected_sha256` of the newest
+stored revision, no F3 fields) attributed
+`"written by host operator <OPERATOR> on behalf of area <AREA>"` in both the
+native revision comment and the draft record (visible in the register and native
+history), and `operation: "accept"` separately accepts a reviewed draft revision
+with F3 evidence naming `revision` and `record_sha256` (rechecking all stored
+draft proposers against the current operator allowlist and defining-area
+authority). No new web, SSH, or cross-project grant is added; exact retries with
+the same `operation_id`, actor, and bytes reconcile idempotently and stuck
+receipts use `admin.py interface-reconcile`. The HTTP SDK provides
 `list_interfaces`, `get_interface`, `propose_interface`, `revise_interface` and
 `accept_interface`; the SSH client recognizes `interface` and its read/help forms.
 
