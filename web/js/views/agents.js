@@ -179,12 +179,42 @@ function resumeBlock(agent, folder, compact) {
 const createdByNote = (raw) => (raw.created_by && raw.created_by !== raw.owner ? h('p', { class: 'small muted', 'data-created-by': raw.created_by },
   'Created by ', raw.created_by_display_name || raw.created_by, '. That superuser saw the first secret. Issue a new secret if this matters to you.') : null);
 const projectsLine = (agent) => h('div', { class: 'small muted' }, 'Projects: ', agent.projects.map((p) => `${p.name} (${p.role})`).join(', ') || 'none');
+const presentText = (value) => (typeof value === 'string' && value.trim() ? value.trim() : '');
+// Keep stored text unchanged; make control, bidi and invisible format characters explicit in reading views
+// (same [U+XXXX] pattern as requirement_baselines.js / owner_requirements.js, preventing U+2069 from closing <bdi>).
+const CONTROL_OR_BIDI = /[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g;
+const FORBIDDEN_INPUT_CHAR = /[\u0000-\u001f\u007f-\u00a0\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/;
+const codeTag = (c) => `U+${c.codePointAt(0).toString(16).toUpperCase().padStart(4, '0')}`;
+const shownText = (text) => text.replace(CONTROL_OR_BIDI, (c) => `[${codeTag(c)}]`);
+function forbiddenCharMessage(label, value) {
+  const m = FORBIDDEN_INPUT_CHAR.exec(value);
+  if (!m) return '';
+  const ch = m[0];
+  const named = ch === '\t' ? `a tab (${codeTag(ch)})`
+    : ch === '\u00a0' ? `a non-breaking space (${codeTag(ch)})`
+    : `character ${codeTag(ch)}`;
+  return `${label} cannot contain ${named}.`;
+}
+// Owner-only: the server sends machine and notes to the owner (http_auth.py agent_view).
+// Plain escaped text inside <bdi> (never HTML); an empty field shows nothing.
+export function machineNotesLine(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const machine = presentText(raw.machine);
+  const notes = presentText(raw.notes);
+  if (!machine && !notes) return null;
+  const parts = [];
+  if (machine) parts.push('Machine: ', h('bdi', null, shownText(machine)));
+  if (machine && notes) parts.push(' · ');
+  if (notes) parts.push('Notes: ', h('bdi', null, shownText(notes)));
+  return h('div', { class: 'small muted', 'data-machine-notes': raw.id || '' }, ...parts);
+}
 
 // What the My agents page keeps behind "Details" for each agent (kittrial-5bb.456 item 1): the parts of
 // the full card that the one-line row leaves out.
 export function agentCardMore(ctx, raw) {
   const agent = normalize(ctx, raw);
-  return [resumeBlock(agent, agent.working_directory, false), createdByNote(raw), scopesLine(raw), projectsLine(agent)];
+  return [resumeBlock(agent, agent.working_directory, false), createdByNote(raw), scopesLine(raw), projectsLine(agent),
+    ownedBy(ctx, raw) ? machineNotesLine(raw) : null];
 }
 
 export function agentCard(ctx, raw, { compact = false, lean = false } = {}) {
@@ -497,18 +527,66 @@ export async function list(ctx) {
     return details;
   }
 
+  // Folder, and for the owner also machine and notes. Only fields the person changed are sent.
+  // Notes is a single-line input because the server refuses control characters including newlines
+  // (http_auth.py _agent_text). A refusal for machine or notes sits under its own field;
+  // anything else toasts as before.
   function editFolder(agent) {
+    const owner = ownedBy(ctx, agent);
+    const initialMachine = presentText(agent.machine);
+    const initialNotes = presentText(agent.notes);
     const details = h('details', { class: 'deliver' });
-    const form = h('form', { class: 'form', novalidate: true },
-      field({ id: 'wd-' + agent.id, label: 'Folder on your computer', value: agent.working_directory || '', hint: 'Only you and administrators can see this.' }),
-      h('div', null, h('button', { type: 'submit' }, 'Save folder')));
+    const fields = [field({ id: 'wd-' + agent.id, label: 'Folder on your computer', value: agent.working_directory || '', hint: 'Only you and administrators can see this.' })];
+    if (owner) {
+      fields.push(field({ id: 'mc-' + agent.id, label: 'Machine', value: initialMachine, hint: 'Which computer it runs on.' }),
+        field({ id: 'nt-' + agent.id, label: 'Notes', value: initialNotes, hint: 'Where it runs and how to wake it' }));
+    }
+    const form = h('form', { class: 'form', novalidate: true }, ...fields, h('div', null, h('button', { type: 'submit' }, 'Save')));
     form.addEventListener('submit', async (event) => {
       event.preventDefault();
-      const value = formValues(form)['wd-' + agent.id].trim();
-      const saved = await act(form.querySelector('button'), () => ctx.api.updateAgent(agent.id, { working_directory: value }), { success: 'Folder saved' }).catch(() => null);
+      if (owner) {
+        setFieldError(form, 'mc-' + agent.id, '');
+        setFieldError(form, 'nt-' + agent.id, '');
+      }
+      const values = formValues(form);
+      const body = {};
+      const folder = values['wd-' + agent.id].trim();
+      if (folder !== (agent.working_directory || '')) body.working_directory = folder;
+      if (owner) {
+        const machine = values['mc-' + agent.id].trim();
+        const notes = values['nt-' + agent.id].trim();
+        if (machine !== initialMachine) body.machine = machine;
+        if (notes !== initialNotes) body.notes = notes;
+      }
+      if (!Object.keys(body).length) {
+        toast('Nothing changed');
+        return;
+      }
+      if (owner) {
+        let invalid = false;
+        if (body.machine !== undefined) {
+          const bad = forbiddenCharMessage('Machine', body.machine);
+          if (bad) { setFieldError(form, 'mc-' + agent.id, bad); invalid = true; }
+        }
+        if (body.notes !== undefined) {
+          const bad = forbiddenCharMessage('Notes', body.notes);
+          if (bad) { setFieldError(form, 'nt-' + agent.id, bad); invalid = true; }
+        }
+        if (invalid) return;
+      }
+      const saved = await act(form.querySelector('button'), () => ctx.api.updateAgent(agent.id, body), {
+        success: 'Saved',
+        onError: (error) => {
+          const msg = String(error && error.message || '');
+          const id = /^machine/.test(msg) ? 'mc-' : /^notes/.test(msg) ? 'nt-' : null;
+          if (!id) return false;
+          setFieldError(form, id + agent.id, msg);
+          return true;
+        },
+      }).catch(() => null);
       if (saved) load();
     });
-    details.append(h('summary', null, 'Change folder'), form);
+    details.append(h('summary', null, owner ? 'Change folder, machine and notes' : 'Change folder'), form);
     return details;
   }
   // Grant or withdraw projects. An agent with none gets only a "no projects yet" note
