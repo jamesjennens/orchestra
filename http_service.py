@@ -12792,16 +12792,15 @@ class ApiHandler(BaseHTTPRequestHandler):
         The limit is the claimed agent's own setting (``claim_limit`` on its record),
         default one undelivered claim; the hard cap over all undelivered claims
         (active plus blocked) is :func:`claim_limit.hard_cap` (``claim_limit + 3``).
-        A person is not limited. Re-claiming the task the agent already holds changes
-        nothing and is not counted again.
+        A person is not limited. Exclude the target the agent already holds in the
+        current project, including when its assignee uses a different sub-label.
 
         The held set comes from the same bounded ``work`` snapshot the agent's own
         attention reads, across EVERY project the agent is granted, so the gate and
-        ``GET /v1/agents/me/next`` count the same rows. It fails CLOSED: if any of
-        those reads is incomplete, or the review state or blocking count of a held
-        row is not known, the claim is refused with a distinct sentence instead of
-        being let through, because an unreadable count must never read as "no
-        limit". A row whose latest checkpoint left a blocker or a dependency does
+        ``GET /v1/agents/me/next`` apply the same held-row rules. A failed read
+        refuses the claim. An incomplete read still contributes an unknown row,
+        even when the visible target row can be excluded. A row whose latest
+        checkpoint left a blocker or a dependency does
         not count toward ``claim_limit`` itself, while still counting toward
         :func:`claim_limit.hard_cap`: see :func:`claim_limit.blocked`.
         """
@@ -12831,12 +12830,11 @@ class ApiHandler(BaseHTTPRequestHandler):
         if limit is None:
             return
         cap = hard_cap(limit)
-        # The task being claimed is already this agent's own row when the backend
-        # would treat the claim as a no-op; only a NEW row counts.
-        if isinstance(task, dict) and task.get('assignee') == claimant:
-            return
         agent_actor = self.service.agent_actor(owner)
         project_id = ctx.params['pid']
+        target_id = None
+        if isinstance(task, dict) and actor_holds(task.get('assignee'), agent_actor):
+            target_id = task.get('id')
         # Every project the agent is granted is read, not only the one being claimed
         # (kittrial-5bb.276 revision, review item 2b). Reading this project alone and
         # treating "the agent has another project" as an incomplete set made a phantom
@@ -12862,6 +12860,12 @@ class ApiHandler(BaseHTTPRequestHandler):
             if not read.get('complete'):
                 complete = False
             rows = read.get('tasks') or []
+            if pid == project_id and target_id:
+                for index, row in enumerate(rows):
+                    if (isinstance(row, dict) and row.get('id') == target_id
+                            and actor_holds(row.get('assignee'), agent_actor)):
+                        rows = rows[:index] + rows[index + 1:]
+                        break
             held.extend(held_against_limit(rows))
             blocked_tasks.extend(held_blocked(rows))
         sentence = check(limit, held, more=0 if complete else 1, blocked=blocked_tasks)

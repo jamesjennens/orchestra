@@ -3857,10 +3857,19 @@ line separately and unconfined.
   in its detail, and it carries the
   same bounded `candidates` fall-through an ordinary held refusal carries. Claims made
   under a `<agent>/<label>` sub-label resolve to the owning `<agent>` record and count
-  together with `<agent>`'s own claims against its `claim_limit` and `hard_cap`. A
-  delivered
-  task (awaiting review or beyond) does not count, and the agent's own re-claim of a task
-  it already holds is not counted again. A person's own session actor is not limited.
+  together with `<agent>`'s own claims against its `claim_limit` and `hard_cap`. For a
+  claim or self-assignment, the gate excludes the current project's canonical target
+  from both counts when the agent already holds it, including under a different
+  sub-label. Capacity refusals name the other held rows. The completeness of the
+  held read still comes from the backend. Excluding a visible target with unavailable
+  review information leaves the unknown-row allowance at zero on a complete read
+  and at one on an incomplete read. Delivered work (awaiting review or beyond)
+  stays outside the count. A person's own session actor is exempt from the limit.
+  The per-agent limit applies on HTTP. A host session or principal-bound SSH session
+  starts work through the native bd update ([`bd_dispatch`](../endpoint.py#L3707-L3708)).
+  The SSH wrapper prepares the endpoint launch with project and principal bindings
+  ([`endpoint_argv`](../ssh_forced_command.py#L325-L334)). HTTP PATCH accepts the statuses
+  `open` and `closed`, and HTTP clients claim through the claim route.
   A task whose latest checkpoint left an open blocker or dependency does not count
   against `claim_limit` itself: the documented order sends a lane the checkpoint left
   stuck on to other work, and that order has to be possible to follow. Blocked tasks DO

@@ -20,6 +20,7 @@ import sys
 import threading
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -268,6 +269,50 @@ class ClaimLimitTests(HeldTargetClaimCases, test_http_agents.AgentHarness):
     def seed_held_target(self, path, actor, status='open'):
         row = self.backend._task(self.project, path.rsplit('/', 1)[1])
         row.update(assignee=actor, status=status)
+
+    def test_claim_excludes_the_canonical_id_only_in_the_target_project(self):
+        other = self.create_project(self.alex, 'Second project')
+        actor, token, _ = self.new_agent(projects=[self.project, other])
+        target = self.tasks[0]
+        self.seed_held_target(self.base(target), actor)
+        task = self.backend.get_task(self.project, target)
+        held = {'id': target, 'assignee': actor, 'status': 'open'}
+        # Model two project-scoped backends that return the same ID for different rows.
+        with patch.object(self.backend, 'get_task', return_value=task), \
+                patch.object(self.backend, 'agent_tasks',
+                             return_value={'tasks': [held], 'complete': True}):
+            answer = self.claim_held_target(self.base('target-alias'), token)
+        self.assertEqual(409, answer.status, answer.data)
+        self.assertEqual([target], answer.data['error']['detail']['held'], answer.data)
+
+    def test_the_held_read_cannot_override_the_targets_assignee(self):
+        actor, token, _, (path,) = self.held_target_fixture(1)
+        self.seed_held_target(path, 'another-actor')
+        target = path.rsplit('/', 1)[1]
+        stale = {'id': target, 'assignee': actor, 'status': 'open'}
+        with patch.object(self.backend, 'agent_tasks',
+                          return_value={'tasks': [stale], 'complete': True}):
+            answer = self.claim_held_target(path, token)
+        self.assertEqual(409, answer.status, answer.data)
+        self.assertEqual([target], (answer.data['error'].get('detail') or {}).get('held'), answer.data)
+
+    def test_excluding_the_only_uncharacterized_target_preserves_read_completeness(self):
+        actor, token, _, (path,) = self.held_target_fixture(1)
+        self.seed_held_target(path, actor)
+        held = {'id': path.rsplit('/', 1)[1], 'assignee': actor,
+                'status': 'open', 'review_state': None, 'blocking_items': None}
+        for complete in (True, False):
+            with self.subTest(complete=complete):
+                with patch.object(self.backend, 'agent_tasks',
+                                  return_value={'tasks': [held], 'complete': complete}), \
+                        patch.object(claim_limit, 'check', wraps=claim_limit.check) as check:
+                    answer = self.claim_held_target(path, token)
+                check.assert_called_once_with(1, [], more=0 if complete else 1, blocked=[])
+                if complete:
+                    self.assertEqual(200, answer.status, answer.data)
+                else:
+                    self.assertEqual(409, answer.status, answer.data)
+                    self.assertFalse(answer.data['error']['detail']['held_readable'], answer.data)
 
     def claim(self, task, token, actor=None):
         body = {'actor': actor} if actor is not None else {}
