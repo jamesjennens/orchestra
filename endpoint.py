@@ -1651,7 +1651,9 @@ def find_read(root, path, name, request, key_projects=None, key_principal=None):
             if not decision_states:
                 decision_states.append(authority_state())
             view = read_decision(row, decision_states[0])
-            decision_stamps[row['id']] = (row, decision_stamp(view))
+            # A source recheck can read this ID again. The returned page still
+            # holds the original row, so keep its stamp for the authority check.
+            decision_stamps.setdefault(row['id'], (row, decision_stamp(view)))
             return view
 
         deadline = time.monotonic() + context_find.COMPUTE_SECONDS
@@ -1659,7 +1661,8 @@ def find_read(root, path, name, request, key_projects=None, key_principal=None):
                                      project_path=path, requirement_reader=requirements,
                                      decision_reader=decision, deadline=deadline)
         current = read_cache.project_generation(root, name)
-        if snapshot['generation'] is None or current is None:
+        generation_known = snapshot['generation'] is not None and current is not None
+        if not generation_known:
             answer['stale'] = 'unknown'
             answer['cursor'] = None
         elif current != snapshot['generation']:
@@ -1686,13 +1689,15 @@ def find_read(root, path, name, request, key_projects=None, key_principal=None):
             visible_decisions = {item['task']: item for item in answer['items'] if item['kind'] == 'decision'}
             for task, (row, stamp) in decision_stamps.items():
                 view = read_decision(row, fresh_state)
-                if decision_stamp(view) != stamp:
-                    unknown = view['attestation'] == 'unknown'
-                    if unknown and task in visible_decisions:
-                        visible_decisions[task]['state'] = 'unknown'
-                    if answer['stale'] == 'current' or unknown and answer['stale'] == 'lagging':
-                        answer['stale'] = 'unknown' if unknown else 'lagging'
-                    answer['cursor'] = None
+                if decision_stamp(view) == stamp:
+                    continue
+                # Neither side of a race alone can establish that a decision
+                # counts. If both deny standing, use the newer reason.
+                if view['attestation'] != 'counts' and task in visible_decisions:
+                    visible_decisions[task]['state'] = view['attestation']
+                if generation_known and answer['stale'] != 'partial':
+                    answer['stale'] = 'lagging'
+                answer['cursor'] = None
         if scope_now() != scope:
             raise ValueError(context_find.RESTART)
         # A freshness warning may have been added after the ranked page was fit.

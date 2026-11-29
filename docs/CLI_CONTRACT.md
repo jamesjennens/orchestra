@@ -2859,13 +2859,20 @@ An answer-byte page cutoff is separately flagged and keeps the first unreturned
 hit for the next page without making a complete corpus total a lower bound.
 Excluded documents do not contribute to scoring or the visible watermark. The
 endpoint gives project members a shared eight-kind corpus. Kind selection skips
-classifiable unrelated records before charging rows or comments. Classifying the
-shared export still takes wall time and can reduce the time left for selected
-documents. Separate per-kind permissions would need their own isolated corpus
-budget before this route could offer independent recall or response timing.
+classifiable unrelated records before charging rows or comments. An unselected
+decision can still supply independently selected prose, checkpoint or review
+comments. When damage leaves a row's kind or comment attribution ambiguous, it
+can still affect coverage and the shared budget. Classifying the shared export
+takes wall time and can reduce the time left for selected documents. Separate
+per-kind permissions would need their own isolated corpus budget before this
+route could offer independent recall or response timing.
 When an excluded anchor may conflict with a protected record, find withholds the
-matching keys. If those keys or the affected rows cannot be determined, it
-withholds the affected record kinds and reports partial coverage.
+matching keys, including keys carried by event or gate rows. If the keys cannot
+be determined, find withholds the affected record kinds and reports partial
+coverage. A malformed row that cannot be attributed to a kind can conservatively
+withhold every selected protected kind in the project. On readable rows, a bare
+`reference` label with neither a key label nor a readable record comment is
+insufficient to identify an anchor in find and in the reference catalog.
 Rooms, file contents, baseline documents, unsupported decision-record
 families, other projects and semantic answers are explicitly not searched.
 
@@ -2877,7 +2884,10 @@ old cursor with a restart message. A write racing a read is rechecked against th
 permitted projection; visible change is `lagging`, incomplete recheck takes
 precedence as `partial`, and unprovable generation is `unknown`. When live web
 authority is unavailable for a web attestation, the decision's standing is
-`unknown`. Such answers do not paginate.
+`unknown`. If standing changes across two authority reads, the decision counts
+only when both reads support it. A newer non-counting reason replaces the
+previous standing. The answer is `lagging` with a known generation and
+preserves `partial` coverage where applicable. Such answers do not paginate.
 A hidden source-only change does not expose its HEAD or invalidate an otherwise
 identical permitted projection. `current` describes the checked snapshot, not a
 transactional promise against a later write.
