@@ -114,6 +114,62 @@ class WriterIdentityTests(R2Case):
         self.assertTrue(self.suspended_in(store))
         self.assert_refused(store)
 
+    def test_a_suspending_load_never_records_the_foreign_file_even_unconfirmed(self):
+        # Item 1c (Opus R1): the save a suspending load makes names its own new file; with its confirm failing,
+        # the pending record shows what it carried, and the foreign file is not in it.
+        path = self.path()
+        stored = json.loads(path.read_text(encoding='utf-8'))
+        stored['users'][self.ids['carl']]['last_login'] = 'f'
+        foreign = (json.dumps(stored, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
+        replaced_with(path, foreign)
+        foreign_entry = http_authority.writer_entry(foreign, os.stat(str(path)))
+        real = http_auth.write_writer_record
+
+        def write(target, entries):
+            if len(entries) == 1 and entries[0]['sha256'] != foreign_entry['sha256'] and write.pending_seen:
+                raise OSError('stopped before the confirm')
+            write.pending_seen = True
+            return real(target, entries)
+        write.pending_seen = False
+        with mock.patch('http_auth.write_writer_record', side_effect=write):
+            self.assertTrue(self.suspended_in(Store(path)))
+        self.assertNotIn(foreign_entry, record_of(path)['entries'])
+        self.assertNotIn(foreign_entry['sha256'], [e['sha256'] for e in record_of(path)['entries']])
+
+    def test_the_pending_entry_is_stated_after_the_handle_is_closed(self):
+        # Condition 1, on Linux: a close that moves the mtime (as NTFS's LastWriteTime may), with the confirm
+        # failing, leaves only the pending entry; it must name the closed file, so the restart trusts it.
+        path = self.path()
+        real_open = open
+
+        class Closing:
+            def __init__(self, name, *args, **kwargs):
+                self.name = name
+                self.handle = real_open(name, *args, **kwargs)
+
+            def __enter__(self):
+                return self.handle
+
+            def __exit__(self, *exc):
+                self.handle.close()
+                info = os.stat(self.name)
+                os.utime(self.name, ns=(info.st_atime_ns, info.st_mtime_ns + 3_000_000_000))
+                return False
+        real = http_auth.write_writer_record
+        calls = []
+
+        def write(target, entries):
+            calls.append(len(entries))
+            if len(calls) == 2:
+                raise OSError('stopped before the confirm')
+            return real(target, entries)
+        self.service.state['users'][self.ids['carl']]['last_login'] = 'c'
+        with mock.patch('http_auth.open', Closing, create=True), \
+                mock.patch('http_auth.write_writer_record', side_effect=write):
+            with self.service.store.lock:
+                self.service.store._write()
+        self.assertFalse(self.suspended_in(Store(path)))
+
     def test_a_stop_between_the_pending_record_and_the_replace_is_trusted(self):
         path = self.path()
         self.service.state['users'][self.ids['carl']]['last_login'] = 'y'
