@@ -159,17 +159,17 @@ class HeldTargetClaimCases:
         self.assertEqual(200, answer.status, answer.data)
         self.assertEqual(actor, self.request('GET', path, token=token).data['assignee'])
 
-    def test_an_assigned_open_target_is_excluded_for_the_same_agent_sub_label(self):
+    def test_an_assigned_open_target_reaches_the_tracker_for_the_same_agent_sub_label(self):
         actor, token, _, (path,) = self.held_target_fixture(1)
         self.seed_held_target(path, actor)
         self.assert_no_claim_limit_refusal(self.claim_held_target(path, token, actor + '/lane'))
 
-    def test_an_in_progress_sub_label_target_is_excluded_for_its_agent(self):
+    def test_an_in_progress_sub_label_target_reaches_the_tracker_for_its_agent(self):
         actor, token, _, (path,) = self.held_target_fixture(1)
         self.seed_held_target(path, actor + '/lane', status='in_progress')
         self.assert_no_claim_limit_refusal(self.claim_held_target(path, token))
 
-    def test_a_returned_target_is_excluded_for_its_agent(self):
+    def test_a_returned_target_reaches_the_tracker_for_its_agent(self):
         actor, token, owner, (path,) = self.held_target_fixture(1)
         self.seed_held_target(path, actor)
         delivered = self.request('POST', path + '/reviews', dict(
@@ -190,16 +190,13 @@ class HeldTargetClaimCases:
         self.assertEqual(201, returned.status, returned.data)
         self.assert_no_claim_limit_refusal(self.claim_held_target(path, token, actor + '/lane'))
 
-    def test_the_refusal_names_only_the_other_held_task(self):
+    def test_a_reclaim_at_capacity_reaches_the_tracker_for_the_same_agent_sub_label(self):
         actor, token, _, (target, other) = self.held_target_fixture(2)
         self.seed_held_target(target, actor)
         self.seed_held_target(other, actor)
         answer = self.claim_held_target(target, token, actor + '/lane')
-        self.assertEqual(409, answer.status, answer.data)
-        error = answer.data['error']
-        other_id = other.rsplit('/', 1)[1]
-        self.assertIn(other_id, error['message'])
-        self.assertEqual([other_id], error['detail']['held'], answer.data)
+        self.assert_no_claim_limit_refusal(answer)
+        self.assertEqual(actor, self.request('GET', target, token=token).data['assignee'])
 
     def test_a_closed_target_stays_closed_and_does_not_count(self):
         actor, token, _, (path, free) = self.held_target_fixture(2)
@@ -212,7 +209,7 @@ class HeldTargetClaimCases:
         answer = self.claim_held_target(free, token)
         self.assertEqual(200, answer.status, answer.data)
 
-    def test_a_target_blocked_by_a_checkpoint_is_excluded_from_the_hard_cap(self):
+    def test_a_reclaim_of_a_blocked_target_reaches_the_tracker_at_the_hard_cap(self):
         actor, token, _, paths = self.held_target_fixture(4)
         for path in paths:
             self.seed_held_target(path, actor)
@@ -270,20 +267,28 @@ class ClaimLimitTests(HeldTargetClaimCases, test_http_agents.AgentHarness):
         row = self.backend._task(self.project, path.rsplit('/', 1)[1])
         row.update(assignee=actor, status=status)
 
-    def test_claim_excludes_the_canonical_id_only_in_the_target_project(self):
-        other = self.create_project(self.alex, 'Second project')
-        actor, token, _ = self.new_agent(projects=[self.project, other])
-        target = self.tasks[0]
-        self.seed_held_target(self.base(target), actor)
-        task = self.backend.get_task(self.project, target)
-        held = {'id': target, 'assignee': actor, 'status': 'open'}
-        # Model two project-scoped backends that return the same ID for different rows.
-        with patch.object(self.backend, 'get_task', return_value=task), \
-                patch.object(self.backend, 'agent_tasks',
-                             return_value={'tasks': [held], 'complete': True}):
-            answer = self.claim_held_target(self.base('target-alias'), token)
-        self.assertEqual(409, answer.status, answer.data)
-        self.assertEqual([target], answer.data['error']['detail']['held'], answer.data)
+    def test_an_exact_reclaim_at_capacity_keeps_the_existing_assignment(self):
+        actor, token, _, (target, other) = self.held_target_fixture(2)
+        self.seed_held_target(target, actor)
+        self.seed_held_target(other, actor)
+        before = self.request('GET', target, token=token)
+        self.assertEqual(200, before.status, before.data)
+        with patch.object(self.backend, 'agent_tasks', wraps=self.backend.agent_tasks) as held_read:
+            answer = self.claim_held_target(target, token)
+        self.assertEqual(200, answer.status, answer.data)
+        held_read.assert_not_called()
+        after = self.request('GET', target, token=token)
+        self.assertEqual((200, before.data), (after.status, after.data))
+
+    def test_an_exact_reclaim_passes_when_the_held_read_is_unavailable(self):
+        actor, token, _, (target,) = self.held_target_fixture(1)
+        self.seed_held_target(target, actor)
+        with patch.object(self.backend, 'agent_tasks',
+                          side_effect=RuntimeError('the held set could not be read')) as held_read:
+            answer = self.claim_held_target(target, token)
+        self.assertEqual(200, answer.status, answer.data)
+        held_read.assert_not_called()
+        self.assertEqual(actor, self.request('GET', target, token=token).data['assignee'])
 
     def test_the_held_read_cannot_override_the_targets_assignee(self):
         actor, token, _, (path,) = self.held_target_fixture(1)
@@ -296,15 +301,12 @@ class ClaimLimitTests(HeldTargetClaimCases, test_http_agents.AgentHarness):
         self.assertEqual(409, answer.status, answer.data)
         self.assertEqual([target], (answer.data['error'].get('detail') or {}).get('held'), answer.data)
 
-    def test_excluding_the_only_uncharacterized_target_preserves_read_completeness(self):
+    def test_an_incomplete_held_read_counts_an_unknown_row_for_a_new_claim(self):
         actor, token, _, (path,) = self.held_target_fixture(1)
-        self.seed_held_target(path, actor)
-        held = {'id': path.rsplit('/', 1)[1], 'assignee': actor,
-                'status': 'open', 'review_state': None, 'blocking_items': None}
-        for complete in (True, False):
+        for complete in (False, True):
             with self.subTest(complete=complete):
                 with patch.object(self.backend, 'agent_tasks',
-                                  return_value={'tasks': [held], 'complete': complete}), \
+                                  return_value={'tasks': [], 'complete': complete}), \
                         patch.object(claim_limit, 'check', wraps=claim_limit.check) as check:
                     answer = self.claim_held_target(path, token)
                 check.assert_called_once_with(1, [], more=0 if complete else 1, blocked=[])
@@ -886,13 +888,14 @@ class RealStackClaimLimitTests(HeldTargetClaimCases, held_stack.RealStackTests):
                          '--status', status, '--json')
         self.assertEqual(0, answer.returncode, answer)
 
-    def test_self_assignment_excludes_the_target_held_by_its_sub_label(self):
-        actor, token, owner, (path,) = self.held_target_fixture(1)
+    def test_self_assignment_at_capacity_accepts_the_target_held_by_its_sub_label(self):
+        actor, token, owner, (path, other) = self.held_target_fixture(2)
         granted = self.request('PUT', '/v1/projects/pp/agents/%s/coordinator' % actor,
                                {}, token=owner)
         self.assertIn(granted.status, (200, 201), granted.data)
         label = actor + '/lane'
         self.seed_held_target(path, label)
+        self.seed_held_target(other, actor)
         answer = self.request('POST', path + '/assign', {
             'expected_assignee': label,
             'assignee': actor,
