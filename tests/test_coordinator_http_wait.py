@@ -188,10 +188,12 @@ class NativeCoordinatorWaitTests(native.RealStackTests):
     def test_comment_scope_ignores_own_writes_on_native_review_and_lane_triggers(self):
         self.assertEqual(200, self.grant().status)
         task, _ = self.deliver('drew')
-        base = self.tasks + '/' + task
+        lane_task = self.new('Worker needs a coordinator decision')
+        self.assertEqual(200, self.claim('casey', lane_task).status)
         owner = self.tokens['drew']
 
-        def checkpoint(token, *, lane=False):
+        def checkpoint(target, token, *, lane=False):
+            base = self.tasks + '/' + target
             brief = self.request('GET', base + '/brief', token=token)
             self.assertEqual(200, brief.status, brief.data)
             payload = dict(schema_version=1, previous=(brief.data['checkpoint'] or {}).get('id'),
@@ -199,38 +201,43 @@ class NativeCoordinatorWaitTests(native.RealStackTests):
                            intent='Implement', acceptance='Checks pass', summary='Await review',
                            next_action='Wait for the decision', open_items=[], resolved=[])
             if lane:
-                payload['lane_state'] = dict(schema_version=1, task=task, state='waiting-on-coordinator',
+                payload['lane_state'] = dict(schema_version=1, task=target, state='waiting-on-coordinator',
                                              waiting_on='coordinator')
             reply = self.request('POST', base + '/checkpoints', payload, token=token)
             self.assertEqual(201, reply.status, reply.data)
 
-        def comment(token, body):
+        def comment(target, token, body):
+            base = self.tasks + '/' + target
             reply = self.request('POST', base + '/comments', {'text': body}, token=token)
             self.assertEqual(201, reply.status, reply.data)
 
         def observation(name, result):
             row = next(r for r in result['triggers']['awaiting-review'] if r['task'] == task)
-            lane = next(r for r in result['triggers']['checkpoint-to-coordinator'] if r['task'] == task)
+            lane = next((r for r in result['triggers']['checkpoint-to-coordinator']
+                         if r['task'] == lane_task), {})
             keys = ('whose_move', 'next_actor', 'checkpoint_at', 'newer_activity_by_others', 'newer_activity_marker')
             data = {key: row.get(key) for key in keys}
-            data.update(fingerprint=result['fingerprint'], lane_move=lane['whose_move'],
-                        lane_next_actor=lane['next_actor'], pointers=[
+            data.update(fingerprint=result['fingerprint'], lane_move=lane.get('whose_move'),
+                        lane_next_actor=lane.get('next_actor'), pointers=[
                             r['comment'] for r in result['comments'] if r['task'] == task])
             print('NATIVE_COORDINATOR_SCOPE ' + json.dumps(dict(phase=name, **data), sort_keys=True), flush=True)
             return data
 
-        checkpoint(owner, lane=True)
+        checkpoint(task, owner)
+        checkpoint(lane_task, self.tokens['casey'], lane=True)
         before = observation('before', self.same_cli_fact(comments=True))
+        self.assertIsNotNone(before['lane_move'])
         default_before = self.same_cli_fact()
-        comment(self.agent, 'A note from this waiting coordinator')
+        for target in (task, lane_task):
+            comment(target, self.agent, 'A note from this waiting coordinator')
         own = observation('own-comment', self.wait(before['fingerprint'], comments=True))
         default_own = self.same_cli_fact()
-        checkpoint(self.agent)
+        checkpoint(task, self.agent)
         own_checkpoint = observation('own-checkpoint', self.same_cli_fact(comments=True))
         # A different actor on the same account is still another author.
-        comment(self.tokens['cora'], 'The coordinator account speaks separately')
+        comment(task, self.tokens['cora'], 'The coordinator account speaks separately')
         other = observation('other-comment', self.same_cli_fact(comments=True))
-        comment(self.agent, 'Another own note after the other comment')
+        comment(task, self.agent, 'Another own note after the other comment')
         own_again = observation('own-after-other', self.same_cli_fact(comments=True))
 
         self.assertNotEqual(default_before['fingerprint'], default_own['fingerprint'])
