@@ -66,11 +66,11 @@ class CoordinatorWaitTests(grants.Grants):
         self.service._now = lambda: clock[0]
 
         def checkpoint(token, blockers=()):
-            history = self.request('GET', base + '/history', token=token).data
-            records = self.backend.state.get('checkpoints', {}).get(task) or []
+            brief = self.request('GET', base + '/brief', token=token)
+            self.assertEqual(200, brief.status, brief.data)
             saved = self.request('POST', base + '/checkpoints', {
-                'schema_version': 1, 'previous': records[-1]['id'] if records else None,
-                'activity_cursor': history['activity_cursor'], 'source_commit': '', 'branch': '',
+                'schema_version': 1, 'previous': (brief.data['checkpoint'] or {}).get('id'),
+                'activity_cursor': brief.data.get('activity_cursor'), 'source_commit': '', 'branch': '',
                 'intent': 'Implement', 'acceptance': 'Ready', 'summary': 'Waiting for review',
                 'next_action': 'Read the review', 'open_items': list(blockers), 'resolved': [],
             }, token=token)
@@ -79,7 +79,7 @@ class CoordinatorWaitTests(grants.Grants):
         def message(token, body):
             reply = self.request('POST', base + '/comments', {'text': body}, token=token)
             self.assertEqual(201, reply.status, reply.data)
-            return reply.data['id']
+            return reply.data['comment']['id']
 
         def fact(extra=''):
             answer = self.wait(query='&comments=others' + extra)
@@ -87,6 +87,9 @@ class CoordinatorWaitTests(grants.Grants):
             row = next(row for row in answer.data['triggers']['awaiting-review'] if row['task'] == task)
             return answer.data, row
 
+        without_checkpoint, _ = fact()
+        checkpoint(self.agent)
+        self.assertEqual(without_checkpoint['fingerprint'], fact()[0]['fingerprint'])
         checkpoint(self.tokens['carl'])
         quiet, initial = fact()
         self.assertEqual((0, 'reviewer'), (initial['newer_activity_by_others'], initial['next_actor']))
@@ -98,14 +101,15 @@ class CoordinatorWaitTests(grants.Grants):
         # Each is written by both the caller and an otherwise authorized, different actor.
         with self.service.store.lock:
             task_row = self.backend.state['tasks'][task]
-            for index, (author, body) in enumerate(
-                    (author, body) for author in (self.agent_id, self.ids['cora'])
-                    for body in (lane_state.PREFIX + '{}', DELEGATION_PREFIX + '{}')):
-                entry_id = 'stored-record-%s' % index
-                task_row['comments'].append({'id': entry_id, 'author': author, 'text': body,
-                                             'created_at': task_row['updated_at']})
-                self.backend.state['events'].append({'entry_id': entry_id, 'task': task, 'action': 'comment',
-                                                     'actor': author, 'detail': body, 'time': task_row['updated_at']})
+            caller = self.service.authenticate(self.agent).actor
+            for author in (caller, self.ids['cora']):
+                for index, prefix in enumerate((lane_state.PREFIX, DELEGATION_PREFIX)):
+                    entry_id = 'stored-record-%s-%s' % (author, index)
+                    stamp = task_row['updated_at']
+                    body = prefix + '{}'
+                    task_row['comments'].append({'id': entry_id, 'author': author, 'text': body, 'created_at': stamp})
+                    self.backend.state['events'].append({'entry_id': entry_id, 'task': task, 'action': 'comment',
+                                                         'actor': author, 'detail': body, 'time': stamp})
         same, scoped = fact('&timeout=1&since=' + quiet['fingerprint'])
         self.assertFalse(same['changed'])
         self.assertTrue(same['wait']['timed_out'])
@@ -209,7 +213,7 @@ class CoordinatorWaitTests(grants.Grants):
         def comment(path, token):
             reply = self.request('POST', path, {'text': 'A plain comment'}, token=token)
             self.assertEqual(201, reply.status, reply.data)
-            return reply.data['id']
+            return reply.data['comment']['id']
 
         baseline = fact()
         hidden_id = comment(hidden_path, self.tokens['cora'])

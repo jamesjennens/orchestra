@@ -1243,7 +1243,10 @@ def assignee_comment_pending(row, state=None, response=None, full=None, authorit
         acknowledged = None
         if isinstance(response, dict) and same_activity_actor(response.get('author'), owner):
             acknowledged = row['id'] + '-c' + str(response['comment_id'])
-        return pending_other_comments(full['entries'], owner, selected, acknowledged, authority=authority,
+        entries = full['entries']
+        if comment_caller is not None:
+            entries = [entry for entry in entries if entry.get('issue_id') == row['id']]
+        return pending_other_comments(entries, owner, selected, acknowledged, authority=authority,
                                       comment_caller=comment_caller)
     except (ValueError, TypeError, KeyError, StopIteration):
         return False

@@ -66,9 +66,9 @@ eligible checkpoint it counts the whole task's matching comments. Unreadable act
 unknown coverage. The same comment filter applies to the review queue and lane board's move
 decisions. Only an author authorized to direct the assignee can change who moves next.
 
-A plain comment from the caller or a checkpoint that changes no trigger facts leaves the
-opt-in fingerprint unchanged. A review decision, a change in blockers, a lane wait becoming
-due, or another change to the coordinator's work can still wake the caller. Settling a note,
+A caller's comment or checkpoint leaves the opt-in fingerprint unchanged when the trigger
+facts stay the same. A review decision, a verdict that ends a declared lane wait, a change in
+the blocker count, or a lane wait becoming due can still wake the caller. Settling a note,
 including when the caller marks it noted, changes the unsettled notes and wakes the wait.
 The default wait keeps its existing fingerprint. On one project the HTTP and CLI task views
 share the same fingerprint, with HTTP also folding in any unsettled notes.
