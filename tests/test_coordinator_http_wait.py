@@ -312,11 +312,25 @@ class NativeCoordinatorWaitTests(native.RealStackTests):
         standalone.mkdir(exist_ok=True)
         shipped = standalone / 'client.py'
         shutil.copyfile(KIT / 'client.py', shipped)
-        shutil.copy2(self.backend.authority_store, self.root / 'http-state.json')
-        self.addCleanup((self.root / 'http-state.json').unlink, missing_ok=True)
+        # A local host invocation cannot claim a web actor. Give this read-only
+        # fixture the same live credential descriptor the HTTP service supplies.
+        authority = authority_request(self.service.authenticate(self.agent), 'pp', CAP_COORDINATE,
+                                      now=self.service._expiry_now())
+        canonical = [sys.executable, str(KIT / 'endpoint.py'), '--root', str(self.root),
+                     '--authority-store', str(self.backend.authority_store),
+                     '--authority-lock', str(self.backend.authority_lock),
+                     '--service-namespace', self.backend.actor_namespace]
+        binding = self.tmp / 'bind_wait.py'
+        binding.write_text(
+            'import json, subprocess, sys\n'
+            'request = json.load(sys.stdin)\n'
+            f"assert (request['action'], request['project'], request['actor']) == {('wait', 'pp', self.agent_actor)!r}\n"
+            f"request['authority'] = {authority!r}\n"
+            f'raise SystemExit(subprocess.run({canonical!r}, input=json.dumps(request), encoding="utf-8").returncode)\n',
+            encoding='utf-8')
         config = standalone / 'config.json'
         config.write_text(json.dumps({'transport': 'local', 'python': sys.executable,
-                                      'endpoint': str(KIT / 'endpoint.py'), 'root': str(self.root)}),
+                                      'endpoint': str(binding), 'root': str(self.root)}),
                           encoding='utf-8')
         args = ['wait', '--coordinator', '--timeout', '0', '--fresh']
         if comments:
@@ -326,7 +340,7 @@ class NativeCoordinatorWaitTests(native.RealStackTests):
         reply = subprocess.run([sys.executable, '-B', str(shipped), '--config', str(config),
                                 '--project', 'pp', '--actor', self.agent_actor, '--', *args],
                                capture_output=True, text=True, encoding='utf-8', env=env, timeout=120)
-        self.assertEqual(0, reply.returncode, reply.stderr)
+        self.assertEqual(0, reply.returncode, reply.stderr or reply.stdout)
         actual = json.loads(reply.stdout)
         for name in ('fingerprint', 'triggers', 'comments'):
             self.assertEqual(expected.get(name), actual.get(name), name)
