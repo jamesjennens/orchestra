@@ -302,6 +302,17 @@ def _comment_read_kind(body):
     return None
 
 
+def _may_have_selected_comments(row, kinds):
+    """A decision outside the query can still carry an independently selected comment."""
+    comments = row.get('comments')
+    if not kinds or comments is None:
+        return False
+    if not isinstance(comments, (list, tuple)):
+        return True
+    return any(not isinstance(comment, dict) or 'body_offset' in comment
+               or _comment_read_kind(comment.get('text')) in kinds for comment in comments)
+
+
 def _comments(row, coverage, budget, allowed, record_kind=None):
     """Classify a complete native identity before charging its visible corpus.
 
@@ -510,6 +521,9 @@ def search(rows, project, actor, options, scope, *, operators=(), project_path=N
     protected = selected & PROTECTED_KINDS
     withheld_kinds = set()
     withheld_keys = {kind: set() for kind in KEY_LABEL_PREFIX}
+    decision_comments = selected & {'comment', 'checkpoint', 'review'}
+    if 'review' in decision_comments:
+        decision_comments.add('shared-void')
     comment_kinds = selected - {'task'}
     if 'task' in selected:
         comment_kinds |= allowed & {'checkpoint', 'review'}
@@ -643,11 +657,33 @@ def search(rows, project, actor, options, scope, *, operators=(), project_path=N
             record_kind = ('ref' if anchor_label == 'reference' else
                            'cap' if anchor_label == 'capability' else
                            'requirement' if is_requirement_row(classified) else None)
+            if is_merge_slot(original):
+                continue
+            if original.get('issue_type') in ('event', 'gate'):
+                # The own readers can see a labelled or record-bearing event.
+                # Excluding its body cannot establish that another anchor wins.
+                kinds = {record_kind}
+                for kind, label in (('ref', 'reference'), ('cap', 'capability')):
+                    if label in labels and any(value.startswith(KEY_LABEL_PREFIX[kind]) for value in labels):
+                        kinds.add(kind)
+                if is_requirement_row(classified):
+                    kinds.add('requirement')
+                comments = original.get('comments')
+                if isinstance(comments, (list, tuple)):
+                    kinds.update(_comment_read_kind(comment.get('text')) for comment in comments
+                                 if isinstance(comment, dict))
+                excluded = kinds & protected & {'ref', 'cap', 'requirement'}
+                if excluded:
+                    budget.check()
+                    for kind in excluded:
+                        withhold(kind, classified, labels_known=valid_labels)
+                    coverage['skipped_malformed'] += 1
+                continue
             decision = not anchor and record_kind is None and decision_attest.is_decision(classified)
             protected_kind = 'decision' if decision else record_kind
-            if original.get('issue_type') in ('event', 'gate') or is_merge_slot(original):
-                continue
             if record_kind is not None and record_kind not in allowed:
+                continue
+            if decision and 'decision' not in selected and not _may_have_selected_comments(original, decision_comments):
                 continue
             valid_id = isinstance(original.get('id'), str) and TASK.fullmatch(original['id'])
             malformed = original.get('malformed') or not valid_labels or not valid_id
@@ -685,7 +721,10 @@ def search(rows, project, actor, options, scope, *, operators=(), project_path=N
                 continue
             row = dict(original)
             row['_find_record_kind'] = protected_kind
-            accepted_comments = comment_kinds if decision else comment_kinds - {'decision'}
+            if decision:
+                accepted_comments = comment_kinds if 'decision' in selected else decision_comments
+            else:
+                accepted_comments = comment_kinds - {'decision'}
             row['comments'] = _comments(original, coverage, budget, accepted_comments, record_kind)
             row['_find_comments_complete'] = row['comments'].complete
             if not row['_find_comments_complete'] or row['id'] in ambiguous_ids:
