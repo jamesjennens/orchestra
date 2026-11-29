@@ -941,7 +941,7 @@ export function claimingPanel(ctx, project) {
   // GET /v1/projects/PID answers can_coordinate from the same live CAP_COORDINATE check
   // the PUT route uses, so the control appears exactly when the save would be allowed
   // (a superuser who is neither a member nor a granted agent is the case that differed).
-  const canSet = Boolean(project.can_coordinate) && !project.archived && project.usable !== false;
+  const canSet = canSetClaiming(project);
   function draw(value) {
     const chosen = value || block.claiming || 'open';
     const warned = block.source === 'damaged' ? block.warning : null;
@@ -1248,15 +1248,22 @@ export async function projectAgents(ctx, { pid }) {
     unusableBanner(project),
     handoverLink(ctx, pid),
     owner ? projectAgentsPanel(ctx, project, coordination)
-      : h('p', { 'data-note': 'agents-owner-only' }, 'Only this project’s owners see its agents here. Your own agents are under ', h('a', { href: ctx.href('/agents') }, 'My agents'), '.'),
+      : h('p', { 'data-note': 'agents-owner-only' }, 'Only this project’s owners see its agents here. Your own agents are under ', h('a', { href: ctx.href('/agents') }, 'Agents'), '.'),
     coordination.node);
+}
+
+// Who may save how work is claimed here (kittrial-5bb.522 slice 3, R7): the claiming panel and the Settings lede
+// ask this one condition, so the lede never offers a Save the panel does not show. The server's can_coordinate
+// (the live CAP_COORDINATE check), and the project is neither archived nor unusable.
+export function canSetClaiming(project) {
+  return Boolean(project && project.can_coordinate) && !project.archived && project.usable !== false;
 }
 
 // The Settings lede, true for each role (kittrial-5bb.522 slice 2 r2, Should 3): a coordinator who is not an
 // owner can save how work is handed out (the claiming PUT needs coordinate), and nothing else on the page.
 export function settingsLede(project, owner) {
   if (owner) return 'How work is claimed and approved, credentials, activity and archiving.';
-  if (project.can_coordinate) return 'You can change how work is handed out; only project owners can change the rest.';
+  if (canSetClaiming(project)) return 'You can change how work is handed out; only project owners can change the rest.';
   return 'Only project owners can change these.';
 }
 
