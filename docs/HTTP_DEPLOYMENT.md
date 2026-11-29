@@ -3858,15 +3858,16 @@ line separately and unconfined.
   same bounded `candidates` fall-through an ordinary held refusal carries. Claims made
   under a `<agent>/<label>` sub-label resolve to the owning `<agent>` record and count
   together with `<agent>`'s own claims against its `claim_limit` and `hard_cap`. For a
-  claim or self-assignment, the gate excludes the current project's canonical target
-  from both counts when the agent already holds it, including under a different
-  sub-label. Capacity refusals name the other held rows. The completeness of the
-  held read still comes from the backend. Excluding a visible target with unavailable
-  review information leaves the unknown-row allowance at zero on a complete read
-  and at one on an incomplete read. Delivered work (awaiting review or beyond)
-  stays outside the count. A person's own session actor is exempt from the limit.
-  The per-agent limit applies on HTTP. A host session or principal-bound SSH session
-  starts work through the native bd update ([`bd_dispatch`](../endpoint.py#L3707-L3708)).
+  claim or self-assignment of a task already assigned to the agent or its sub-label,
+  the stored assignment establishes that the request adds no held task. The gate
+  passes without reading the held set, and the tracker still decides whether the
+  operation is valid. For a new claim, a failed held read refuses it. If any
+  project's held read reports an incomplete result, one unknown row is added to
+  the active and total counts. Delivered work (awaiting review or beyond) stays
+  outside the count. A person's own session actor is exempt from the limit.
+  The per-agent gate applies only to HTTP claims and agent self-assignments. Host
+  and principal-bound SSH starts use the native bd update
+  ([`bd_dispatch`](../endpoint.py#L3707-L3708)).
   The SSH wrapper prepares the endpoint launch with project and principal bindings
   ([`endpoint_argv`](../ssh_forced_command.py#L325-L334)). HTTP PATCH accepts the statuses
   `open` and `closed`, and HTTP clients claim through the claim route.
