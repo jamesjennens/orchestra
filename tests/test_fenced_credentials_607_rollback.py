@@ -123,14 +123,60 @@ class RehearsalScript(unittest.TestCase):
         self.assertIn('is not empty', done.stderr)
         self.assertEqual(['something'], [p.name for p in scratch.iterdir()])
 
-    @unittest.skipUnless(older_kit_present(), 'b1f2356c is not in this repository (a shallow clone)')
-    def test_the_script_passes(self):
+    def refused(self, *arguments):
+        done = subprocess.run([sys.executable, str(KIT / 'tools' / 'fenced_rollback_rehearsal.py')] + list(arguments),
+                              capture_output=True, text=True, timeout=300)
+        self.assertNotEqual(0, done.returncode)
+        self.assertIn('nothing was changed', done.stderr)
+        return done.stderr
+
+    def test_the_trust_rules_refuse_before_anything_is_made(self):
+        # kittrial-5bb.607 r2, item 5 (codexrev's SHOULD): an absolute folder, no symlink on its way, outside the
+        # checkout, new or empty; --older a full commit id git knows, never a ref or an option.
         parent = Path(tempfile.mkdtemp(prefix='rehearsal-'))
         self.addCleanup(shutil.rmtree, parent, ignore_errors=True)
-        done = subprocess.run([sys.executable, str(KIT / 'tools' / 'fenced_rollback_rehearsal.py'),
+        self.assertIn('absolute', self.refused('--scratch', 'relative/run'))
+        (parent / 'real').mkdir()
+        (parent / 'link').symlink_to(parent / 'real')
+        self.assertIn('symlink', self.refused('--scratch', str(parent / 'link' / 'run')))
+        self.assertIn('outside', self.refused('--scratch', str(KIT / 'rehearsal-run')))
+        self.assertFalse((KIT / 'rehearsal-run').exists())
+        for older in ('HEAD', '--help', 'b1f2356c', '0' * 40):
+            with self.subTest(older=older):
+                self.assertIn('--older', self.refused('--scratch', str(parent / 'run'), '--older=' + older))
+        self.assertFalse((parent / 'run').exists())
+
+    @unittest.skipUnless(older_kit_present(), 'b1f2356c is not in this repository (a shallow clone)')
+    def test_the_script_passes_and_touches_nothing_outside_its_folder(self):
+        parent = Path(tempfile.mkdtemp(prefix='rehearsal-'))
+        self.addCleanup(shutil.rmtree, parent, ignore_errors=True)
+        source = parent / 'source'                      # a separate folder beside it, listed as the kit is
+        source.mkdir()
+        (source / 'kept.txt').write_text('kept', encoding='utf-8')
+        before = (listing(KIT), listing(source), sorted(p.name for p in parent.iterdir()))
+        done = subprocess.run([sys.executable, '-B', str(KIT / 'tools' / 'fenced_rollback_rehearsal.py'),
                                '--scratch', str(parent / 'run')], capture_output=True, text=True, timeout=1800)
         self.assertEqual(0, done.returncode, done.stdout[-3000:] + done.stderr[-3000:])
         self.assertIn('REHEARSAL PASSED', done.stdout)
+        self.assertEqual(before, (listing(KIT), listing(source), sorted(p.name for p in parent.iterdir() if p.name != 'run')))
+        self.assertEqual([], [p for p in (parent / 'run' / 'jobs').iterdir()])     # every job file deleted
+        # No secret on a command line: a step's argv is the interpreter, the code, the kit and the job file.
+        script = (KIT / 'tools' / 'fenced_rollback_rehearsal.py').read_text(encoding='utf-8')
+        self.assertIn("[sys.executable, '-I', '-B', '-c', code, str(kit), str(path)]", script)
+
+
+def listing(root):
+    """(path, size, mtime_ns, sha256) of every file under ``root``, .git aside."""
+    import hashlib
+    rows = []
+    for folder, names, files in os.walk(str(root)):
+        names[:] = sorted(n for n in names if n != '.git')
+        for name in sorted(files):
+            path = os.path.join(folder, name)
+            info = os.lstat(path)
+            digest = hashlib.sha256(open(path, 'rb').read()).hexdigest() if os.path.isfile(path) else None
+            rows.append((os.path.relpath(path, str(root)), info.st_size, info.st_mtime_ns, digest))
+    return rows
 
 
 if __name__ == '__main__':
