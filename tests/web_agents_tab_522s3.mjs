@@ -101,6 +101,7 @@ const reads = () => calls.filter(([m]) => m === 'GET').map(([m, p]) => m + ' ' +
 await section('s1', async () => {
   const { page } = await open();
   out.title = title(page);
+  out.lede = (page.all((e) => e.tagName === 'P' && /One line per agent/.test(e.textContent))[0] || { textContent: null }).textContent;
   out.defaultNames = names(page);
   out.defaultShowing = showing(page);
   out.defaultReads = reads();

@@ -62,6 +62,11 @@ class R1TheTabIsCalledAgents(unittest.TestCase):
         self.assertEqual('Agents', out.get('appTitle'))
         self.assertEqual('Agents', out.get('title'))
 
+    def test_the_old_name_stays_findable_for_the_servers_sentences(self):
+        # Condition 4: server text still says "My agents" (claim_limit.py, agent_prompts.py, handover_steps.py,
+        # http_auth.py, http_service.py, invites.py); the page says it was called that.
+        self.assertIn('This page was called My agents.', observations(self).get('lede') or '')
+
     def test_the_page_prints_no_null(self):
         # The base page printed "null" where the Mine/All choice and the audit note were absent (replaceChildren
         # inserts a null argument as text); seen in the slice 3 browser shots.

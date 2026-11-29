@@ -540,7 +540,9 @@ export async function list(ctx) {
   // The header (kittrial-5bb.525 slice b): the key is the server's total of the agents this list
   // reads (data.total), filled when the read returns; the next action takes the reader to the
   // "Add an agent" form further down this page.
-  const head = pageHead({ title: 'Agents', lede: 'One line per agent: see which has something to do, then open its folder and start it. Nothing checks in automatically.',
+  // kittrial-5bb.522 slice 3, condition 4: the server's own sentences (claim limits, prompts, the hand-over
+  // walkthrough, approval reasons) still send people to "My agents"; the lede keeps that name findable.
+  const head = pageHead({ title: 'Agents', lede: 'One line per agent: see which has something to do, then open its folder and start it. Nothing checks in automatically. This page was called My agents.',
     key: 'pending', actions: h('button', { type: 'button', class: 'primary', 'data-next-action': 'add-agent', onclick: () => {
       const input = document.getElementById('a-name');
       if (!input) return;
