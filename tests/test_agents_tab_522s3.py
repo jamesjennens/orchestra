@@ -62,6 +62,11 @@ class R1TheTabIsCalledAgents(unittest.TestCase):
         self.assertEqual('Agents', out.get('appTitle'))
         self.assertEqual('Agents', out.get('title'))
 
+    def test_the_page_prints_no_null(self):
+        # The base page printed "null" where the Mine/All choice and the audit note were absent (replaceChildren
+        # inserts a null argument as text); seen in the slice 3 browser shots.
+        self.assertEqual([0, 0, 0], observations(self).get('nullTexts'))
+
     def test_the_agents_route_still_opens_the_list(self):
         out = observations(self)
         self.assertEqual('agents', out.get('routeName'))
@@ -168,6 +173,11 @@ class OnlineIsOneNamedConstant(unittest.TestCase):
         self.assertEqual(1, len(re.findall(r'export const ONLINE_MINUTES = 15;', text)))
         self.assertNotRegex(text, r'15 \* 60|900000|\b900\b')
         self.assertIn('Seen in the last ${ONLINE_MINUTES} minutes', text)
+
+    def test_online_is_seen_within_fifteen_minutes_and_no_stamp_is_not_online(self):
+        out = observations(self)
+        self.assertEqual(15, out.get('onlineMinutes'))
+        self.assertEqual([True, False, False, False], out.get('onlineEdges'))
 
 
 class R5NotInProject(unittest.TestCase):

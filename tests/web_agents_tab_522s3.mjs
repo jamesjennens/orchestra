@@ -104,7 +104,13 @@ await section('s1', async () => {
   out.defaultNames = names(page);
   out.defaultShowing = showing(page);
   out.defaultReads = reads();
+  // A browser inserts a null argument of replaceChildren/append as the text "null" (the shim does the same).
+  const nullText = async (opts) => { const { page: p } = await open(opts); return p.all((e) => e._childNodes.some((c) => !(c.tagName) && c.data === 'null')).length; };
+  out.nullTexts = [await nullText(), await nullText({ query: 'project=alpha&notin=1' }), await nullText({ su: true, query: 'project=alpha' })];
   out.routeName = (routes.matchRoute('/agents') || {}).name;
+  // Online's edge: inside and just outside ONLINE_MINUTES, never seen, and an unreadable stamp.
+  out.onlineEdges = [ago(14), ago(16), null, 'not a time'].map((t) => view.isOnline({ last_seen_at: t }, NOW));
+  out.onlineMinutes = view.ONLINE_MINUTES;
 });
 
 // -- R2: each filter narrows, is written to the query, and is read back from it ---------------------------------
