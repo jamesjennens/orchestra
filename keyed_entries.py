@@ -870,9 +870,9 @@ class AnchoredKind:
             if existing[revision] == record and reconciled:
                 return   # an identical retry of this operation_id's completed write
             if existing[revision] == record:
-                raise ValueError('Revision %d of %s already exists; retry the original operation_id to reconcile, '
-                                 'or re-read with %s get and revise from revision %d'
-                                 % (revision, payload['key'], self.command, newest))
+                raise ValueError('Revision %d of %s already exists; inspect it with %s get %s, retry the '
+                                 'original operation_id if its receipt is still present, or revise from revision %d'
+                                 % (revision, payload['key'], self.command, payload['key'], newest))
             raise ValueError('revision %d of %s already exists with different content' % (revision, payload['key']))
         if operation in ('propose', 'draft'):
             if newest is not None:

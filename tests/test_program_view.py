@@ -749,12 +749,7 @@ console.log(JSON.stringify({text:host.textContent,made}));"""
         self.assertIn("projectSections(current).map(", source)
         self.assertIn("['program', '/p/{pid}/program']", (KIT / 'web/js/routes.js').read_text(encoding='utf-8'))
 
-    def test_program_view_and_table_show_pending_draft_and_attribution(self):
-        """kittrial-pscp r2/r3 (Opus S5 + codexrev SHOULD 2): program_view.interfaces_section and
-        web/js/views/program.js surface pending_draft, attribution, and their verification status,
-        distinguishing verified vs removed/unverified operator attributions."""
-        import shutil
-        import test_http_web
+    def _attribution_sections(self):
         pending_attr = 'written by host operator ops on behalf of area north'
         accepted_attr = 'written by host operator ops2 on behalf of area north'
         views_verified = [
@@ -778,6 +773,12 @@ console.log(JSON.stringify({text:host.textContent,made}));"""
         ]
         section = program_view.interfaces_section(views_verified, [], True, lambda r: ['compatibility-unverified'], 0)
         section_removed = program_view.interfaces_section(views_removed, [], True, lambda r: ['compatibility-unverified'], 0)
+        return pending_attr, accepted_attr, section, section_removed
+
+    def test_program_view_shows_pending_draft_and_attribution_verified(self):
+        """kittrial-pscp r2/r3/r4 (Opus S5 + codexrev SHOULD 2): pure-Python program_view
+        interfaces_section surfaces pending_draft, attribution, and verification status (never skips)."""
+        pending_attr, accepted_attr, section, section_removed = self._attribution_sections()
         by_key = {row['key']: row for row in section['items']}
         by_key_removed = {row['key']: row for row in section_removed['items']}
         self.assertEqual({'revision': 2, 'attribution': pending_attr, 'attribution_verified': True},
@@ -797,6 +798,12 @@ console.log(JSON.stringify({text:host.textContent,made}));"""
         program_isolation.assert_interfaces_section_hidden(self, section, {'south'})
         program_isolation.assert_interfaces_section_hidden(self, section_removed, {'south'})
 
+    def test_program_view_and_table_show_pending_draft_and_attribution(self):
+        """kittrial-pscp r2/r3/r4 (Opus S5 + codexrev SHOULD 2): web/js/views/program.js renders
+        pending_draft, attribution, and [unverified] qualifiers as DOM text nodes."""
+        import shutil
+        import test_http_web
+        pending_attr, accepted_attr, section, section_removed = self._attribution_sections()
         node = shutil.which('node')
         if not node:
             self.skipTest('node is not installed')

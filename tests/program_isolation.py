@@ -136,6 +136,7 @@ def assert_adoptions_hidden(test, request, program, area, missing, callers):
 #: other area a count would name it.
 INTERFACES_KEYS = {'state', 'items', 'total', 'next_offset', 'complete', 'scope', 'note'}
 INTERFACE_ROW_KEYS = {'key', 'name', 'lifecycle', 'revision', 'replacement', 'attribution', 'attribution_verified', 'pending_draft', 'flags', 'providers', 'consumers'}
+PENDING_DRAFT_KEYS = {'revision', 'attribution', 'attribution_verified'}
 
 
 def assert_interfaces_section_hidden(test, section, hidden, label=''):
@@ -145,6 +146,8 @@ def assert_interfaces_section_hidden(test, section, hidden, label=''):
     test.assertLessEqual(set(section), INTERFACES_KEYS, label)
     for row in section.get('items') or []:
         test.assertEqual(INTERFACE_ROW_KEYS, set(row), label)
+        if row['pending_draft'] is not None:
+            test.assertEqual(PENDING_DRAFT_KEYS, set(row['pending_draft']), (label, row['key']))
         for side in ('providers', 'consumers'):
             for use in row[side]:
                 test.assertNotIn(use['area'], hidden, (label, row['key']))
