@@ -6804,7 +6804,39 @@ def prepare_http_state_restore(root,credentials):
     if not isinstance(tokens,dict) or not all(isinstance(k,str) and isinstance(v,str) for k,v in tokens.items()):
         raise ValueError('The HTTP state in %s cannot be restored: its fenced_credential_tokens are not a map of '
                          'token digests to credential ids; nothing was changed'%source_json)
+    fenced_restore_fault=restore_fenced_fault(document)
+    if fenced_restore_fault:
+        raise ValueError('The HTTP state in %s cannot be restored: %s; nothing was changed'
+                         %(source_json,fenced_restore_fault))
     return document
+
+def restore_fenced_fault(document):
+    """Why the fenced partition of a backed-up state document cannot be restored, or None (kittrial-5bb.607 r2,
+    item 6 and condition 3). The same merge the service's load runs, on a copy, then the partition's own rules:
+    each side holds only its own kind of credential, and a fenced credential is an agent's."""
+    import copy
+    from http_authority import is_fenced,merge_fenced
+    trial=copy.deepcopy(document)
+    trial.setdefault('credentials',{});trial.setdefault('credential_tokens',{})
+    if not isinstance(trial['credential_tokens'],dict):
+        return 'its credential_tokens are not a map of token digests to credential ids'
+    try:
+        merge_fenced(trial)
+    except ValueError as error:
+        return str(error).rstrip('.').replace('; nothing was loaded','')
+    fenced=document.get('fenced_credentials') or {}
+    for key,record in (document.get('credentials') or {}).items():
+        if is_fenced(record):
+            return 'credential %s carries a fenced scope but is not under fenced_credentials'%ascii(key)[:80]
+    for key,record in fenced.items():
+        if not is_fenced(record):
+            return 'credential %s is under fenced_credentials but carries no fenced scope'%ascii(key)[:80]
+        if not record.get('agent_id'):
+            return 'fenced credential %s belongs to no agent; a fenced credential is an agent\'s alone'%ascii(key)[:80]
+    for digest,key in (document.get('fenced_credential_tokens') or {}).items():
+        if key not in fenced:
+            return 'a fenced credential token names no fenced credential'
+    return None
 
 def restore_http_state(root, named=None, credentials='keep', now=None):
     """Restore the backed-up HTTP state pair to the live path; the text to print.
@@ -6895,25 +6927,26 @@ def _write_restored_http_state(root,live,records,records_live,document,aside,cha
                                when,how,disagreement,now,sessions,stored,revoked_before,unused,credentials):
     import shutil
     import tempfile
-    handle,temp=tempfile.mkstemp(dir=str(live.parent),prefix='.http-state-restore-')
+    from http_auth import write_state_bytes
+    from http_authority import writer_entry,writer_trusted_entry
+    data=(json.dumps(document,ensure_ascii=False,indent=2)+'\n').encode('utf-8')
+    # kittrial-5bb.607 r2: the same writer as the service's Store (http_auth.write_state_bytes): exact bytes (no
+    # newline translation), the pending record (the live file's entry, only when the record already trusted it,
+    # and the restored one) before the replace, and the restored file's identity alone after it.
+    trusted=None
     try:
-        text=json.dumps(document,ensure_ascii=False,indent=2)+'\n'
-        with os.fdopen(handle,'w',encoding='utf-8') as stream:
-            stream.write(text)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.chmod(temp,0o600)
+        seen=[]
+        current=read_regular_text(live,raw=True,validate=seen.append)
+        if seen:trusted=writer_trusted_entry(live,writer_entry(current,seen[0]))
+    except (OSError,ValueError):
+        trusted=None
+    def replace(temporary):
+        os.chmod(str(temporary),0o600)
         # Review R1: a plain http_service started while the project restored (it takes no lock) is
         # looked for again here, immediately before the replace, while the office lock is still held.
         refuse_running_http_service(root,live,tail='The live HTTP state was not changed.',again='')
-        if document.get('fenced_credentials'):
-            # kittrial-5bb.607 condition 2: this kit's own restore is not taken for another kit's. The record names
-            # the restored text (and the live one, should the replace below not happen).
-            from http_auth import read_writer_record,state_digest,write_writer_record
-            write_writer_record(live,sorted(read_writer_record(live) or ())+[state_digest(text)])
-        os.replace(temp,str(live))
-    finally:
-        if os.path.exists(temp):os.unlink(temp)
+        os.replace(str(temporary),str(live))
+    write_state_bytes(live,data,trusted,bool(document.get('fenced_credentials')),replace=replace)
     restored=[HTTP_STATE_JSON]
     if records.is_file():
         handle,temp=tempfile.mkstemp(dir=str(live.parent),prefix='.http-state-records-restore-')
@@ -6954,6 +6987,12 @@ def _write_restored_http_state(root,live,records,records_live,document,aside,cha
         lines.append('Worker and agent credentials revoked since %s UTC are live again (%d of the %d in it were '
                      'revoked in the backup and stay revoked); credentials issued after that time are not in it.'
                      %(stamp,revoked_before,len(stored)))
+        fenced=document.get('fenced_credentials') or {}
+        if fenced:
+            # kittrial-5bb.607 r2 (Neon NOTE-1c): the fenced ones are counted on their own line.
+            lines.append('Fenced credentials in it: %d (%d revoked in the backup and stay revoked); this kit wrote '
+                         'the restored file, so they are not suspended.'
+                         %(len(fenced),sum(1 for record in fenced.values() if record.get('revoked'))))
     if unused:lines.append('Unused password-reset values in it were revoked (%d).'%len(unused))
     lines.append('Passwords changed since %s UTC are back to their values at that time.'%stamp)
     lines.extend(changes)
@@ -6973,9 +7012,10 @@ def http_state_changes(live,document):
                 %(live,(' The live records file %s WAS there and is replaced (a copy is kept, below).'%records_live)
                        if records_live.is_file() else '')]
     try:
-        current=record_json.loads(read_regular_text(live))
-        if not isinstance(current,dict):raise ValueError('not a state document')
-    except (OSError,ValueError) as error:
+        # kittrial-5bb.607 r2 (condition 5): the same read-only loader as the service and the endpoint.
+        from http_authority import load_state_document
+        current,_info=load_state_document(live)
+    except (OSError,ValueError,RecursionError) as error:
         return ['The live HTTP state at %s could not be read to compare with the backup (%s): what it held that '
                 'the backup does not is not listed here; the copy kept beside it holds it.'%(live,str(error)[:120])]
     def table(doc,key):
@@ -7049,7 +7089,7 @@ def keep_live_http_state(live,records_live):
             if os.path.exists(temp):os.unlink(temp)
     return kept
 
-def office_service_lock(root):
+def office_service_lock(root,command='--restore-http-state',again='run restore-new again'):
     """The office lock ``<root>/office-service.lock``, held exclusively and without waiting; the fd.
 
     The same file and the same flock the supervisor (``office_service.py run``) holds for its whole life
@@ -7059,18 +7099,18 @@ def office_service_lock(root):
     try:
         import fcntl
     except ImportError:
-        raise ValueError('--restore-http-state needs the runtime lock to know no web service is running, and '
-                         'this host has no fcntl; run restore-new on the POSIX host that runs the service. '
-                         'Nothing was changed.') from None
+        raise ValueError('%s needs the runtime lock to know no web service is running, and '
+                         'this host has no fcntl; run it on the POSIX host that runs the service. '
+                         'Nothing was changed.'%command) from None
     fd=os.open(str(root/'office-service.lock'),os.O_CREAT|os.O_RDWR,0o600)
     try:
         fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
     except OSError:
         os.close(fd)
-        raise ValueError('Refusing --restore-http-state: a web service is running for this runtime (it holds %s). '
-                         'Stop the service first, then run restore-new again: a running service keeps the state in '
-                         'memory and writes it back over the restored file, so the restore would be silently undone. '
-                         'Nothing was changed.'%(root/'office-service.lock')) from None
+        raise ValueError('Refusing %s: a web service is running for this runtime (it holds %s). '
+                         'Stop the service first, then %s: a running service keeps the state in '
+                         'memory and writes it back over the file, so the change would be silently undone. '
+                         'Nothing was changed.'%(command,root/'office-service.lock',again)) from None
     return fd
 
 #: What ``http_service_processes`` looks for in a process's arguments: the script, or the module of ``-m``.
@@ -7086,27 +7126,35 @@ def fenced_credentials(path,action):
     running service would write its own copy back. Returns the text to print."""
     if action not in FENCED_CREDENTIAL_ACTIONS:
         raise ValueError('fenced-credentials takes confirm or revoke')
-    from http_auth import Store,is_fenced
+    from http_auth import Store,is_fenced,now_iso
     store=Store(path)
     with store.lock:
         held=[record for record in store.state['credentials'].values() if is_fenced(record) and record.get('suspended')]
+        # kittrial-5bb.607 r2 (item 7): nothing suspended, nothing written; otherwise one audit event per action.
+        if not held:
+            return 'No fenced credential is suspended in %s; nothing was changed.'%path
         for record in held:
             record.pop('suspended',None)
             if action=='revoke':record['revoked']=True
+        ids=sorted(str(record.get('id')) for record in held)
+        store.state['audit'].append({'time':now_iso(store.clock()),'request_id':None,'user_id':None,'actor':'admin.py',
+                                     'credential_id':None,'project_id':None,'action':'credential.fenced_'+action,
+                                     'outcome':'committed','reason':('%d: %s'%(len(ids),', '.join(ids[:10])+
+                                                                            (' ...' if len(ids)>10 else '')))[:200]})
         store.save()
-    if not held:
-        return 'No fenced credential is suspended in %s; nothing was changed.'%path
     return '%d fenced credential(s) %s in %s.'%(len(held),'confirmed: they work again' if action=='confirm'
                                                 else 'revoked: issue new ones',path)
 
-def refuse_running_http_service(root,live,tail='Nothing was changed.',again=', then run restore-new again'):
-    """Raise the refusal of ``--restore-http-state`` when an http_service process serves ``live``."""
+def refuse_running_http_service(root,live,tail='Nothing was changed.',again=', then run restore-new again',
+                                command='--restore-http-state'):
+    """Raise the refusal of ``command`` (``--restore-http-state`` unless named) when an http_service process serves
+    ``live``."""
     pids=http_service_processes(root,live)
     if pids:
-        raise ValueError('Refusing --restore-http-state: an http_service.py process (pid %s) is serving this '
+        raise ValueError('Refusing %s: an http_service.py process (pid %s) is serving this '
                          'runtime\'s HTTP state. Stop the service first%s: a running '
-                         'service keeps the state in memory and writes it back over the restored file, so the '
-                         'restore would be silently undone. %s'%(', '.join(map(str,pids)),again,tail))
+                         'service keeps the state in memory and writes it back over the file, so the '
+                         'change would be silently undone. %s'%(command,', '.join(map(str,pids)),again,tail))
 
 def http_service_processes(root,live):
     """Pids of other ``http_service.py`` processes serving this runtime's HTTP state (Linux ``/proc``).
@@ -11794,8 +11842,13 @@ def _main():
     elif args.command=='fenced-credentials':
         live,_origin=resolve_http_state_path(root,args.state)
         if live is None:raise SystemExit('No web service state file was found; nothing was changed.')
-        refuse_running_http_service(root,live,again='')
-        print(fenced_credentials(live,args.action))
+        # kittrial-5bb.607 r2 (item 7): the office lock as restore-new takes it, and a refusal that names this command.
+        fd=office_service_lock(root,command='fenced-credentials',again='run fenced-credentials again')
+        try:
+            refuse_running_http_service(root,live,again=', then run fenced-credentials again',command='fenced-credentials')
+            print(fenced_credentials(live,args.action))
+        finally:
+            os.close(fd)
     elif args.command=='finish-project':
         import project_creation
         result=project_creation.finish(root,args.project)
