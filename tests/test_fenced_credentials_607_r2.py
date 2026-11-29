@@ -39,7 +39,7 @@ from http_auth import Service, Store, token_hash
 import test_fenced_credentials_607 as fenced
 from test_fenced_credentials_607_rollback import OLDER, older_kit_present
 
-SUFFIX = http_authority.WRITER_SUFFIX
+SUFFIX = getattr(http_authority, 'WRITER_SUFFIX', None) or http_auth.WRITER_SUFFIX   # r1 kept it in http_auth
 
 
 def record_of(path):
