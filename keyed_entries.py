@@ -862,8 +862,9 @@ class AnchoredKind:
                         return
                     if reconciled:
                         return
-                    raise ValueError('Revision %d of %s already exists; retry the original operation_id to '
-                                     'reconcile' % (revision, payload['key']))
+                    raise ValueError('Revision %d of %s is already retired and recorded; inspect it with '
+                                     '%s get %s to confirm the recorded retirement'
+                                     % (revision, payload['key'], self.command, payload['key']))
                 raise ValueError('Revision %d of %s is not the newest (revision %d exists); review the newest '
                                  'revision and accept that one' % (payload['revision'], payload['key'], newest))
             if existing[revision] == record and reconciled:

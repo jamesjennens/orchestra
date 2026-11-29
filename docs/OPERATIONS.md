@@ -3594,20 +3594,44 @@ duplicate JSON keys in `--file`, and when `--state` is passed requires an
 existing regular file (never a symlink). No new web, SSH, or cross-project grant
 is added. Exact retries with the same `operation_id`, actor, and bytes reconcile
 idempotently; fresh `operation_id`s targeting an already-written revision are
-refused without writing a new receipt; stuck receipts use
-`admin.py --root ROOT interface-reconcile`.
+refused without writing a new receipt, **except** for `accept` when no prior
+accept receipt survives or the earlier acceptance evidence is inert
+(`kittrial-5bb.424` recovery: a fresh `accept` with matching `record_sha256`
+completes as a native-identical no-op and writes a replacement receipt). By
+contrast, `retire` has no receipt-lost recovery exception: a fresh
+`operation_id`, a stale `record_sha256`, or a receipt-lost retry of an
+already-recorded retirement is refused, and the operator confirms the recorded
+retirement via `get`. Stuck receipts use
+`admin.py --root ROOT interface-reconcile`. Register views and the program
+view carry `attribution_verified` / `proposed_attribution_verified` (and
+`[unverified]` in the web table), which reflect whether the already-named
+attribution author is currently on the host operator allowlist without exposing
+the allowlist itself.
 
-**One-way record format & rollback:** `attribution` on `interface-entry-v1` is a
-one-way format addition once the first host-operator `revise` is written. An
-older (pre-`kittrial-pscp`) kit enforces a closed `ENTRY_FIELDS` set and fails
-closed on any `interface-entry-v1` record carrying `attribution` (treating that
-record as malformed/unreadable rather than silently dropping attribution). If
-you must roll back to a pre-`kittrial-pscp` kit after writing a host-operator
-`revise`, restore from the coordination backup taken before the first host
-`revise` write (if only an unaccepted host draft was written, voiding it before
-downgrade is insufficient for an older kit unless you restore the pre-upgrade
-backup or retain the current kit, because older readers still inspect raw
-records unless voided by a configured operator).
+### Interface attribution: one-way format, upgrade and rollback
+
+`attribution` on `interface-entry-v1` is a **one-way format addition** once the
+first host-operator `revise` is written in a program:
+
+1. **What breaks on downgrade:** A pre-`kittrial-pscp` kit enforces a closed
+   `ENTRY_FIELDS` set and fails closed on any anchor carrying `attribution`. It
+   classifies that anchor as `malformed`, drops the key from `interface list`,
+   and **refuses EVERY interface write in that program, including writes on
+   unrelated interface keys** (`stored_owner`/`accept` fail closed whenever any
+   anchor in the catalog is malformed).
+2. **Rollback choices:** Once an attributed revision exists in a program, an
+   operator has exactly two options:
+   - **Option A (keep this kit):** Stay on this kit (or upgrade back to it).
+   - **Option B (restore pre-write backup):** Restore the coordinated backup
+     taken before the first host-operator `revise` write (`admin.py --root ROOT
+     backup PROGRAM` taken pre-upgrade, restored with `admin.py --root ROOT
+     restore-new ...`). **Restoring that backup loses every coordination write
+     — including every interface write — recorded in that program after that
+     backup.**
+3. **No `void-record` workaround:** `admin.py void-record` covers
+   contribution-review, reference, and capability records only; it does **not**
+   cover interface records and cannot strip an attributed interface revision for
+   downgrade.
 
 Example host `revise` payload (followed by a separate `accept` naming the draft's
 `revision` and `sha256` as `record_sha256`):

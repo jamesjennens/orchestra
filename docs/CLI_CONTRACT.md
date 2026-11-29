@@ -2698,7 +2698,11 @@ host operators run `admin.py interface-apply` (`usr_*`/`agent_*` actors are
 refused before dispatch). No new web, SSH, or cross-project grant is added;
 duplicate JSON keys are refused before any write, exact retries with the same
 `operation_id`, actor, and bytes reconcile idempotently while fresh operation
-IDs for an already-written revision are refused with no new receipt, and stuck
+IDs for an already-written revision are refused with no new receipt (except for
+`accept` under `kittrial-5bb.424` when no prior accept receipt survives or the
+earlier evidence is inert, where a fresh `accept` with matching `record_sha256`
+completes as a native-identical no-op and writes a replacement receipt; `retire`
+has no receipt-lost exception and refuses with a pointer to `get`), and stuck
 receipts use `admin.py interface-reconcile`. The HTTP SDK provides
 `list_interfaces`, `get_interface`, `propose_interface`, `revise_interface` and
 `accept_interface`; the SSH client recognizes `interface` and its read/help forms.

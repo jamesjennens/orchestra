@@ -492,7 +492,7 @@ class NativeHostOperatorInterfaceReviseTests(NativeInterfaceTests):
 
         def receipt_files():
             jdir = self.root / 'projects' / 'pp' / '.interface-requests'
-            return sorted(p.name for p in jdir.glob('*.json')) if jdir.is_dir() else []
+            return {p.name: p.read_bytes() for p in sorted(jdir.glob('*.json'))} if jdir.is_dir() else {}
 
         # 1. Create direct-accepted rev 1 via admin.py interface-apply.
         decision1 = json.loads(self.r.bd('create', 'Host rev 1 decision', '--type', 'decision', '--json').stdout)['id']
@@ -687,12 +687,13 @@ class NativeHostOperatorInterfaceReviseTests(NativeInterfaceTests):
         self.assertEqual(1, len(rev6_comments))
         self.assertEqual(1, sum(1 for r in pp_rows() if 'interface-key:iface-hostops-v1' in (r.get('labels') or [])))
 
-        # 8. kittrial-pscp r2: program view surfaces pending_draft and attribution over real HTTP.
+        # 8. kittrial-pscp r2/r3: program view surfaces pending_draft, attribution, and verification over real HTTP.
         prog_pending = h.request('GET', '/v1/projects/pp/program', token=self.owner)
         self.assertEqual(200, prog_pending.status, prog_pending.data)
         prog_item = next(i for i in prog_pending.data['interfaces']['items'] if i['key'] == 'iface.hostops.v1')
         self.assertEqual(6, prog_item['pending_draft']['revision'])
         self.assertIn('written by host operator ', prog_item['pending_draft']['attribution'])
+        self.assertTrue(prog_item['pending_draft']['attribution_verified'])
 
         # 9. kittrial-pscp r2 (duplicate-json-keys MUST): top-level and nested duplicate JSON keys refused
         # for draft, revise, and accept with zero native or receipt changes.
@@ -787,9 +788,13 @@ class NativeHostOperatorInterfaceReviseTests(NativeInterfaceTests):
                 self.assertNotEqual(0, res.returncode, res.stdout)
                 self.assertIn('configured operator', res.stderr)
 
-        # 12. kittrial-pscp r2 (kills Opus O2): deterministic in-lock operator allowlist recheck.
-        # Hold LOCK_SH on pp/.coordination.lock so prepare() finishes and admin.py blocks on LOCK_EX;
-        # remove 'ops' from deployment.private.json before releasing LOCK_SH -> refused inside lock.
+        # 12. kittrial-pscp r2/r3 (kills Opus O2 + codexrev SHOULD 1): explicit synchronization on the
+        # final exclusive lock acquisition at admin.py:12250 (http_authority.file_lock uses non-blocking
+        # LOCK_EX|LOCK_NB retry, so /proc/locks never sees a kernel-blocked waiter). Wrap
+        # http_authority.file_lock in the child so ONLY the final exclusive (shared=False) acquisition
+        # of pp/.coordination.lock signals a pipe BEFORE entering the real file_lock; hold LOCK_SH in
+        # the parent so prepare()'s shared lock succeeds while the final exclusive lock genuinely blocks,
+        # then remove 'ops' from deployment.private.json and release LOCK_SH.
         import fcntl
         rev8_rec = ir.get(pp_rows(), 'iface.hostops.v1', ['ops', 'ops2'])['proposed']
         o2_body = payload(operation='revise', operation_id='pscp-o2-rev9', key='iface.hostops.v1',
@@ -799,68 +804,64 @@ class NativeHostOperatorInterfaceReviseTests(NativeInterfaceTests):
         o2_file = self.root / 'o2-rev9.json'
         o2_file.write_text(json.dumps(o2_body), encoding='utf-8')
         before_o2_rows = self.r.bd('export', '--all').stdout
-        before_o2_receipts = receipt_files()
+        before_o2_receipts = {p.name: p.read_bytes() for p in (self.root / 'projects' / 'pp' / '.interface-requests').glob('*.json')}
         lock_path = self.root / 'projects' / 'pp' / '.coordination.lock'
-        lock_resolved = os.path.realpath(str(lock_path))
-
-        def blocked_on_lock(pid):
-            fd_dir = Path('/proc/%d/fd' % pid)
-            if not fd_dir.is_dir():
-                return False
-            has_lock = False
-            for entry in fd_dir.iterdir():
-                try:
-                    if os.path.realpath(os.readlink(str(entry))) == lock_resolved:
-                        has_lock = True
-                        break
-                except OSError:
-                    continue
-            if not has_lock:
-                return False
-            task_dir = Path('/proc/%d/task' % pid)
-            for tid in task_dir.iterdir():
-                try:
-                    if (tid / 'children').read_text().strip():
-                        return False
-                except OSError:
-                    continue
-            wchan_path = Path('/proc/%d/wchan' % pid)
-            try:
-                wchan = wchan_path.read_text().strip()
-                if 'lock' in wchan:
-                    return True
-            except OSError:
-                pass
-            return True
+        lock_path.touch(exist_ok=True)
+        signal_file = self.root / 'o2-entering-final-lock.flag'
+        if signal_file.exists():
+            signal_file.unlink()
+        wrapper_code = (
+            'import contextlib, os, sys\n'
+            'from pathlib import Path\n'
+            'sys.path.insert(0, %r)\n'
+            'import http_authority, admin\n'
+            'real_lock = http_authority.file_lock\n'
+            'target = os.path.abspath(%r)\n'
+            'sig = Path(%r)\n'
+            '@contextlib.contextmanager\n'
+            'def signaled_lock(path, timeout=60.0, poll=0.02, shared=False):\n'
+            '    if not shared and os.path.abspath(str(path)) == target:\n'
+            '        tmp = sig.with_suffix(".tmp")\n'
+            '        tmp.write_text(str(os.getpid()), encoding="utf-8")\n'
+            '        tmp.replace(sig)\n'
+            '    with real_lock(path, timeout=timeout, poll=poll, shared=shared):\n'
+            '        yield\n'
+            'http_authority.file_lock = signaled_lock\n'
+            'sys.argv = %r\n'
+            'admin.run_main()\n'
+        ) % (
+            str(Path(admin_py).resolve().parent),
+            str(lock_path),
+            str(signal_file),
+            [admin_py, '--root', str(self.root), 'interface-apply', 'pp',
+             '--actor', 'ops', '--file', str(o2_file), '--state', state_file],
+        )
 
         with lock_path.open('a') as holder:
             fcntl.flock(holder.fileno(), fcntl.LOCK_SH)
             proc = subprocess.Popen(
-                [sys.executable, admin_py, '--root', str(self.root),
-                 'interface-apply', 'pp', '--actor', 'ops', '--file', str(o2_file), '--state', state_file],
-                env=native_fixture.admin.environment(self.root), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                [sys.executable, '-c', wrapper_code],
+                env=native_fixture.admin.environment(self.root),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             try:
-                deadline = time.monotonic() + 20.0
-                consecutive = 0
+                deadline = time.monotonic() + 60.0
                 while time.monotonic() < deadline:
-                    if proc.poll() is not None:
+                    if proc.poll() is not None or signal_file.is_file():
                         break
-                    if blocked_on_lock(proc.pid):
-                        consecutive += 1
-                        if consecutive >= 3:
-                            break
-                    else:
-                        consecutive = 0
-                    time.sleep(0.05)
-                self.assertIsNone(proc.poll(), 'admin.py exited before blocking on .coordination.lock')
-                self.assertGreaterEqual(consecutive, 3, 'admin.py did not reach .coordination.lock wait')
+                    time.sleep(0.02)
+                self.assertTrue(signal_file.is_file(), 'admin.py did not signal entry to final exclusive .coordination.lock')
+                self.assertEqual(str(proc.pid), signal_file.read_text(encoding='utf-8').strip())
+                # Confirm the real exclusive lock is genuinely blocked while LOCK_SH is held.
+                time.sleep(0.15)
+                self.assertIsNone(proc.poll(), 'admin.py did not block on final exclusive .coordination.lock while LOCK_SH was held')
                 self.deployment(operators=['ops2'], coordinator_writes=True, independent_approval=False)
             finally:
                 fcntl.flock(holder.fileno(), fcntl.LOCK_UN)
-            out_o2, err_o2 = proc.communicate(timeout=20)
+            out_o2, err_o2 = proc.communicate(timeout=60)
         self.deployment(operators=['ops', 'ops2'], coordinator_writes=True, independent_approval=False)
         self.assertNotEqual(0, proc.returncode, out_o2)
         self.assertIn('configured operator', err_o2)
         self.assertEqual(before_o2_rows, self.r.bd('export', '--all').stdout)
-        self.assertEqual(before_o2_receipts, receipt_files())
+        after_o2_receipts = {p.name: p.read_bytes() for p in (self.root / 'projects' / 'pp' / '.interface-requests').glob('*.json')}
+        self.assertEqual(before_o2_receipts, after_o2_receipts)
 

@@ -589,7 +589,7 @@ def read_json_file(path,what,encoding=None,strict_keys=False):
                           object_pairs_hook=_unique_json_object if strict_keys else None)
     except UnicodeError as error:
         raise ValueError('%s %s is not readable text: %s'%(what,path,error)) from None
-    except ValueError as error:
+    except (ValueError,RecursionError) as error:
         raise ValueError('%s %s is not valid JSON: %s'%(what,path,error)) from None
 
 class ConfigurationUnreadable(ValueError):
