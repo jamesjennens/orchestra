@@ -243,7 +243,12 @@ class DetectionTests(FencedCase):
     """Condition 2: a state file this kit did not write suspends every fenced credential."""
 
     def written_by_another_kit(self, change):
-        self.service.store.save()
+        try:
+            self.service.store.save()
+        except TimeoutError:
+            # kittrial-5bb.607 r2 (condition 6): a suspending load saved since, so this store is superseded; the
+            # other kit's change is made to the file as it is now.
+            pass
         path = Path(self.service.store.path)
         stored = on_disk(path)
         change(stored)
