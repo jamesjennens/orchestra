@@ -31,8 +31,8 @@ def _iso(dt):
     return dt.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace('+00:00', 'Z')
 
 
-class WaitingHttpRouteTests(ServerHarness):
-    """HTTP route tests with owner (olive), coordinator (cora), reviewer (rory), contributor (carl), outsider (otto)."""
+class _WaitingHttpBase(ServerHarness):
+    """Shared HTTP waiting fixture (owner olive, coordinator cora, contributor rory/carl, outsider otto)."""
 
     SECRET_TITLE = 'TOP-SECRET-PROJECT-ALPHA-TITLE-99182'
 
@@ -100,6 +100,10 @@ class WaitingHttpRouteTests(ServerHarness):
         row['created_at'] = old
         row['updated_at'] = old
         row['comments'] = []
+
+
+class WaitingHttpRouteTests(_WaitingHttpBase):
+    """HTTP route tests with owner (olive), coordinator (cora), reviewer (rory), contributor (carl), outsider (otto)."""
 
     def test_non_member_refused_with_no_task_text(self):
         """Matrix #16: outsider gets 403/404 across all 3 /waiting* routes with zero task text."""
@@ -345,12 +349,15 @@ class WaitingWebPageNodeTests(unittest.TestCase):
         self.assertEqual(1, obs['antiSuppressCount'])
         self.assertEqual(0, obs['scriptTagCount'])
 
-        # Filter + snooze form 422 / 409 / 201
+        # Filter + snooze form 422 / 409 / 503-retry / 201
         self.assertTrue(obs['onMeCalled'])
         self.assertIn('until', obs['err422'].lower())
         self.assertIn('2 times', obs['err409'])
+        self.assertIn('c-sn-503', obs['err503'])
+        self.assertTrue(obs['ridBeforeRetry'])
+        self.assertEqual(obs['ridBeforeRetry'], obs['ridAfterRetry'])
         self.assertEqual('', obs['errAfterOk'])
-        self.assertEqual(3, len(obs['snoozePayloads']))
+        self.assertEqual(4, len(obs['snoozePayloads']))
 
         # Metrics tab lazily loads /waiting/metrics?days=14
         self.assertTrue(obs['metricsCalledOnTab'])
@@ -368,8 +375,19 @@ class WaitingWebPageNodeTests(unittest.TestCase):
         self.assertIn('2 overdue wait(s)', obs['overviewBannerText'])
         self.assertIn('1 owner NOT reached', obs['overviewBannerText'])
 
+        # r9 MUST 3, 4, 5 UI checks: unavailable project banner, unavailable My work panel/key,
+        # damaged snooze journal banner on Waiting page, and silent-lane pager.
+        self.assertEqual('true', obs['overviewUnavailAttr'])
+        self.assertIn('unavailable', obs['overviewUnavailBannerText'].lower())
+        self.assertTrue(obs['homeUnavailHasPanel'])
+        self.assertIn('alpha', obs['homeUnavailBannerText'])
+        self.assertNotIn('0waitonyou', obs['homeUnavailText'].replace(' ', ''))
+        self.assertIn('unreadable or damaged', obs['journalWarnText'].lower())
+        self.assertTrue(obs['hasSilentPager'])
+        self.assertIn('1 of 3', obs['silentPagerText'])
 
-class Slice2R8HttpCounterexampleTests(WaitingHttpRouteTests):
+
+class Slice2R8HttpCounterexampleTests(_WaitingHttpBase):
     """Counterexamples for items 1 (fail-visible summaries), 2 (one-lock authorize+write),
     and 5 (/me/work cache role promotion & demotion)."""
 
@@ -466,6 +484,232 @@ class Slice2R8HttpCounterexampleTests(WaitingHttpRouteTests):
             self.assertEqual([], after_dem.data['waiting_on_you']['items'])
         finally:
             self.backend.READ_CACHE_SECONDS = prev_ttl
+
+
+class Slice2R9HttpCounterexampleTests(_WaitingHttpBase):
+    """Fail-on-r8 HTTP counterexamples for r9 MUST 2, 4, 5, SHOULD O8, and NOTE non-string episode_id."""
+
+    def _seed_coord_wait(self):
+        self._plant_wait(self.task_coord, self.ids['carl'], waiting_on='coordinator', hours_ago=6, expect_hours=2)
+        listed = self.request('GET', f'/v1/projects/{self.project}/waiting', token=self.cora)
+        self.assertEqual(200, listed.status, listed.data)
+        return listed.data['items'][0]['episode_id']
+
+    def test_r9_item2_http_503_keeps_comment_id_and_retry_reconciles_without_double_cap(self):
+        """MUST 2 (http-retry-audit, MemoryBackend): 503 includes comment_id; retrying with the
+        same Idempotency-Key (and no body request_id) reconciles without writing a 2nd audit
+        comment, keeping snooze_count=1 and allowing a genuine 2nd renewal."""
+        import tempfile
+        from unittest import mock
+        ep = self._seed_coord_wait()
+        until1 = _iso(self._now_dt() + timedelta(hours=6))
+        until2 = _iso(self._now_dt() + timedelta(hours=12))
+        until3 = _iso(self._now_dt() + timedelta(hours=18))
+        with tempfile.TemporaryDirectory() as tmp:
+            pdir = Path(tmp) / 'projects' / self.project
+            pdir.mkdir(parents=True)
+            prev_root = getattr(self.backend, 'root', None)
+            self.backend.root = Path(tmp)
+            try:
+                import wait_snooze
+                with mock.patch.object(
+                    wait_snooze, 'write_journal_entry',
+                    side_effect=OSError('simulated disk full'),
+                ):
+                    r503 = self.request(
+                        'POST', f'/v1/projects/{self.project}/waiting/snooze',
+                        {'task': self.task_coord, 'episode_id': ep, 'reason': 'Transient hold', 'until': until1},
+                        token=self.cora, key='http-idem-503-retry-1',
+                    )
+                self.assertEqual(503, r503.status, r503.data)
+                err = r503.data.get('error') or {}
+                detail = err.get('detail') or {}
+                cid = detail.get('comment_id')
+                self.assertTrue(cid, f'503 response dropped comment_id: {r503.data}')
+                task_row = self.backend.state['tasks'][self.task_coord]
+                snooze_comments_after_503 = [
+                    c for c in task_row.get('comments') or []
+                    if isinstance(c.get('text'), str) and c['text'].startswith('Kind: wait-snooze-v1\n')
+                ]
+                self.assertEqual(1, len(snooze_comments_after_503))
+
+                # Retry with the EXACT SAME Idempotency-Key (still no body request_id) -> 201 reconciled!
+                r_ok = self.request(
+                    'POST', f'/v1/projects/{self.project}/waiting/snooze',
+                    {'task': self.task_coord, 'episode_id': ep, 'reason': 'Transient hold', 'until': until1},
+                    token=self.cora, key='http-idem-503-retry-1',
+                )
+                self.assertEqual(201, r_ok.status, r_ok.data)
+                self.assertTrue(r_ok.data.get('reconciled'), r_ok.data)
+                self.assertEqual(cid, r_ok.data.get('comment_id'))
+                self.assertEqual(1, r_ok.data.get('snooze_count'))
+                snooze_comments_after_retry = [
+                    c for c in task_row.get('comments') or []
+                    if isinstance(c.get('text'), str) and c['text'].startswith('Kind: wait-snooze-v1\n')
+                ]
+                self.assertEqual(1, len(snooze_comments_after_retry),
+                                 'retry appended a duplicate audit comment')
+
+                # Read agrees: snooze_count == 1
+                listed = self.request('GET', f'/v1/projects/{self.project}/waiting', token=self.cora)
+                self.assertEqual(200, listed.status, listed.data)
+                self.assertEqual(1, listed.data['items'][0]['snooze_count'])
+
+                # Genuine 2nd renewal succeeds (cap not burned by the 503!)
+                r2 = self.request(
+                    'POST', f'/v1/projects/{self.project}/waiting/snooze',
+                    {'task': self.task_coord, 'episode_id': ep, 'reason': 'Second hold', 'until': until2},
+                    token=self.cora, key='http-idem-503-retry-2',
+                )
+                self.assertEqual(201, r2.status, r2.data)
+                self.assertEqual(2, r2.data.get('snooze_count'))
+
+                # 3rd renewal refused 409
+                r3 = self.request(
+                    'POST', f'/v1/projects/{self.project}/waiting/snooze',
+                    {'task': self.task_coord, 'episode_id': ep, 'reason': 'Third hold', 'until': until3},
+                    token=self.cora, key='http-idem-503-retry-3',
+                )
+                self.assertEqual(409, r3.status, r3.data)
+            finally:
+                if prev_root is None:
+                    if hasattr(self.backend, 'root'):
+                        delattr(self.backend, 'root')
+                else:
+                    self.backend.root = prev_root
+
+    def test_r9_item4_disk_backed_memory_and_waits_read_match_on_damaged_journal_and_summaries(self):
+        """MUST 4 (journal-integrity): disk-backed MemoryBackend and shared waits.read report
+        matching damage on one directory, redact filenames for own scope, and propagate partial
+        integrity status into project overdue_escalations and /me/work waiting_on_you."""
+        import tempfile
+        import wait_snooze
+        import waits as waits_mod
+        self._seed_coord_wait()
+        with tempfile.TemporaryDirectory() as tmp:
+            pdir = Path(tmp) / 'projects' / self.project
+            jdir = pdir / wait_snooze.JOURNAL_DIR
+            jdir.mkdir(parents=True)
+            (jdir / 'damaged-secret-01.json').write_text('{bad json', encoding='utf-8')
+            prev_root = getattr(self.backend, 'root', None)
+            self.backend.root = Path(tmp)
+            try:
+                rows, reg, ops, _ = self.backend._memory_wait_inputs(self.project)
+                shared = waits_mod.read(
+                    rows, self.ids['cora'], reg, ['--all'], now=self._now_dt(),
+                    operators=ops, journal=pdir, scope='all', project=self.project,
+                    authority_state=self.service.state,
+                )
+                http_all = self.request('GET', f'/v1/projects/{self.project}/waiting', token=self.cora)
+                self.assertEqual(200, http_all.status, http_all.data)
+                self.assertEqual(shared.get('snooze_journal_damaged'), http_all.data.get('snooze_journal_damaged'))
+                self.assertEqual(shared.get('snooze_journal_damaged_count'), http_all.data.get('snooze_journal_damaged_count'))
+                self.assertEqual(shared.get('snooze_journal_warnings'), http_all.data.get('snooze_journal_warnings'))
+
+                # Restricted contributor (scope='own') sees damage count/warning without filenames
+                http_own = self.request('GET', f'/v1/projects/{self.project}/waiting', token=self.rory)
+                self.assertEqual(200, http_own.status, http_own.data)
+                self.assertEqual('own', http_own.data['scope'])
+                self.assertNotIn('snooze_journal_damaged', http_own.data)
+                self.assertEqual(1, http_own.data.get('snooze_journal_damaged_count'))
+                for wmsg in http_own.data.get('snooze_journal_warnings') or []:
+                    self.assertNotIn('damaged-secret-01.json', wmsg)
+
+                # Project summary and /me/work propagate partial + warnings
+                proj = self.request('GET', f'/v1/projects/{self.project}', token=self.cora)
+                self.assertEqual(200, proj.status, proj.data)
+                oe = proj.data['overdue_escalations']
+                self.assertTrue(oe.get('partial'), oe)
+                self.assertEqual(1, oe.get('snooze_journal_damaged_count'))
+                self.assertTrue(oe.get('snooze_journal_warnings'))
+
+                me = self.request('GET', '/v1/me/work', token=self.cora)
+                self.assertEqual(200, me.status, me.data)
+                woy = me.data['waiting_on_you']
+                self.assertTrue(woy.get('partial'), woy)
+                self.assertEqual(1, woy.get('snooze_journal_damaged_count'))
+                self.assertTrue(woy.get('snooze_journal_warnings'))
+            finally:
+                if prev_root is None:
+                    if hasattr(self.backend, 'root'):
+                        delattr(self.backend, 'root')
+                else:
+                    self.backend.root = prev_root
+
+    def test_r9_item5_http_silent_only_project_pages_with_limit_1_and_silent_next_cursor(self):
+        """MUST 5 (silent-lane-paging): a silent-only project returns 1 silent lane per page on
+        limit=1 with honest silent_count and walks all pages via silent_next_cursor."""
+        old_ts = _iso(self._now_dt() - timedelta(hours=12))
+        for tid, row in self.backend.state['tasks'].items():
+            if row.get('project_id') == self.project:
+                row['status'] = 'closed'
+        for idx in range(3):
+            tid = f'{self.project}-silent-{idx + 1}'
+            self.backend.state['tasks'][tid] = {
+                'id': tid, 'project_id': self.project, 'title': f'Silent task {idx + 1}',
+                'status': 'in_progress', 'assignee': f'lane-s{idx + 1}',
+                'created_at': _iso(self._now_dt() - timedelta(hours=12 - idx)),
+                'updated_at': _iso(self._now_dt() - timedelta(hours=12 - idx)),
+                'comments': [], 'version': 1,
+            }
+        seen = []
+        cursor = None
+        for _ in range(5):
+            path = f'/v1/projects/{self.project}/waiting?limit=1'
+            if cursor:
+                path += f'&silent_cursor={cursor}'
+            resp = self.request('GET', path, token=self.cora)
+            self.assertEqual(200, resp.status, resp.data)
+            self.assertEqual(0, resp.data['total'])
+            self.assertEqual([], resp.data['items'])
+            self.assertEqual(3, resp.data['silent_count'])
+            self.assertEqual(1, len(resp.data['silent']), f'expected 1 silent lane on limit=1: {resp.data["silent"]}')
+            seen.append(resp.data['silent'][0]['task'])
+            cursor = resp.data.get('silent_next_cursor')
+            if cursor is None:
+                break
+        self.assertEqual(3, len(seen))
+        self.assertEqual(3, len(set(seen)))
+
+    def test_r9_item7_o8_hidden_rows_excluded_from_me_work_waiting_on_you(self):
+        """SHOULD O8: hidden rows (merge slots, record anchors, event/gate) are excluded from
+        both /waiting and /me/work waiting_on_you counts."""
+        import reserved_comments
+        for tid, row in self.backend.state['tasks'].items():
+            if row.get('project_id') == self.project:
+                row['status'] = 'closed'
+        hidden_specs = [
+            ('alpha-merge-slot', {'labels': ['gt:slot']}, []),
+            (f'{self.project}-hidden-anchor', {'labels': ['capability']}, [{
+                'id': 'c-cap-anc', 'author': self.ids['cora'],
+                'created_at': _iso(self._now_dt() - timedelta(hours=9)),
+                'text': reserved_comments.CAPABILITY_ENTRY_PREFIX + '{"key":"k1"}',
+            }]),
+            (f'{self.project}-hidden-event', {'issue_type': 'event'}, []),
+        ]
+        for tid, extra, extra_comments in hidden_specs:
+            self.backend.state['tasks'][tid] = dict({
+                'id': tid, 'project_id': self.project, 'title': f'Hidden {tid}',
+                'status': 'in_progress', 'assignee': self.ids['carl'],
+                'created_at': _iso(self._now_dt() - timedelta(hours=10)),
+                'updated_at': _iso(self._now_dt() - timedelta(hours=10)),
+                'comments': list(extra_comments), 'version': 1,
+            }, **extra)
+            self._plant_wait(tid, self.ids['carl'], waiting_on='coordinator', hours_ago=6, expect_hours=2)
+        me = self.request('GET', '/v1/me/work', token=self.cora)
+        self.assertEqual(200, me.status, me.data)
+        self.assertEqual(0, me.data['waiting_on_you']['total'], me.data['waiting_on_you'])
+        self.assertEqual([], me.data['waiting_on_you']['items'])
+
+    def test_r9_item8_non_string_episode_id_returns_422_not_500(self):
+        """NOTE (Opus): non-string episode_id (e.g. list) on MemoryBackend returns 422, not 500."""
+        until = _iso(self._now_dt() + timedelta(hours=6))
+        resp = self.request(
+            'POST', f'/v1/projects/{self.project}/waiting/snooze',
+            {'task': self.task_coord, 'episode_id': ['not-a-string'], 'reason': 'Bad ep', 'until': until},
+            token=self.cora, key='bad-ep-list-1',
+        )
+        self.assertIn(resp.status, (400, 422), resp.data)
 
 
 if __name__ == '__main__':

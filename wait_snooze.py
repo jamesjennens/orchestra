@@ -212,31 +212,64 @@ def _owns_lane(candidate, lane_actor, *, resolver=None, authority_state=None):
     return False
 
 
+def _principal_matches(actor, caller_principal, other_actor, resolver):
+    """True when caller (via ``actor`` or ``caller_principal``) shares a session principal with ``other_actor``."""
+    if not other_actor or resolver is None:
+        return False
+    owners = getattr(resolver, 'owners', None)
+    if not isinstance(owners, dict):
+        return False
+    other_principal = owners.get(other_actor)
+    if isinstance(caller_principal, str) and caller_principal:
+        if caller_principal == other_actor or (other_principal and caller_principal == other_principal):
+            return True
+    if isinstance(actor, str) and actor and other_principal:
+        actor_principal = owners.get(actor)
+        if actor_principal and actor_principal == other_principal:
+            return True
+    return False
+
+
 def is_waited_on_party(actor, wait_record, *, resolver=None, caller_user_id=None,
-                       authority_state=None, project=None):
+                       caller_principal=None, authority_state=None, project=None):
     """True when ``actor`` belongs to the party being waited on (SHOULD-1 anti-self-suppression).
 
-    - The waiting lane itself (``wait_record['actor']``) is ALWAYS treated as a party for
-      every wait kind (prevents a lane from suppressing owner escalation on its own wait).
-    - For a silent lane (``waiting_on is None``): True when ``actor`` / ``caller_user_id``
-      is the silent lane itself OR owns the silent lane (same ownership relation as
-      ``waits._AuthorityResolver.caller_owns_lane``).
+    - The waiting lane itself (``wait_record['actor']``) — including another registered session
+      of the same bound ``caller_principal`` — is ALWAYS treated as a party for every wait kind
+      (prevents a lane from suppressing owner escalation on its own wait).
+    - For a silent lane (``waiting_on is None``): True when ``actor`` / ``caller_user_id`` /
+      ``caller_principal`` is the silent lane itself OR owns the silent lane (same ownership
+      relation as ``waits._AuthorityResolver.caller_owns_lane``).
     - For a role wait (``coordinator``, ``reviewer``, ``user``): True when ``actor`` (or
-      ``caller_user_id``) holds that role in the project (and for ``user``, owns the lane).
-    - For a named actor wait: True when ``actor`` / ``caller_user_id`` matches ``waiting_on``
-      or shares the same owning principal/party.
+      ``caller_user_id`` / ``caller_principal``) holds that role in the project (and for ``user``,
+      owns the lane).
+    - For a named actor wait: True when ``actor`` / ``caller_user_id`` / ``caller_principal``
+      matches ``waiting_on`` or shares the same owning principal/party.
     """
     from briefing import same_activity_actor
     target = wait_record.get('waiting_on') if isinstance(wait_record, dict) else None
     lane_actor = wait_record.get('actor') if isinstance(wait_record, dict) else None
-    candidates = [c for c in (actor, caller_user_id) if isinstance(c, str) and c]
-    if lane_actor and any(same_activity_actor(c, lane_actor) for c in candidates):
+    candidates = [c for c in (actor, caller_user_id, caller_principal) if isinstance(c, str) and c]
+    if lane_actor and (
+        any(same_activity_actor(c, lane_actor) for c in candidates)
+        or _principal_matches(actor, caller_principal, lane_actor, resolver)
+    ):
         return True
     if not target:
-        return any(
+        if any(
             _owns_lane(c, lane_actor, resolver=resolver, authority_state=authority_state)
             for c in candidates
-        )
+        ):
+            return True
+        if caller_principal and resolver is not None and lane_actor:
+            from waits import resolve_ssh_lane_owner
+            mapped, fell_back = resolve_ssh_lane_owner(
+                lane_actor, getattr(resolver, 'owners', {}),
+                getattr(resolver, 'lane_owners', {}), getattr(resolver, 'operators', ()),
+            )
+            if not fell_back and caller_principal in mapped:
+                return True
+        return False
     target_l = str(target).lower()
     if target_l in ('coordinator', 'reviewer', 'user'):
         if resolver is not None:
@@ -247,6 +280,14 @@ def is_waited_on_party(actor, wait_record, *, resolver=None, caller_user_id=None
             if any(_owns_lane(c, lane_actor, resolver=resolver, authority_state=authority_state)
                    for c in candidates):
                 return True
+            if caller_principal and resolver is not None and lane_actor:
+                from waits import resolve_ssh_lane_owner
+                mapped, fell_back = resolve_ssh_lane_owner(
+                    lane_actor, getattr(resolver, 'owners', {}),
+                    getattr(resolver, 'lane_owners', {}), getattr(resolver, 'operators', ()),
+                )
+                if not fell_back and caller_principal in mapped:
+                    return True
         if isinstance(authority_state, dict) and project:
             members = (authority_state.get('memberships') or {}).get(project) or {}
             for cand in candidates:
@@ -260,6 +301,8 @@ def is_waited_on_party(actor, wait_record, *, resolver=None, caller_user_id=None
     for cand in candidates:
         if same_activity_actor(cand, target):
             return True
+    if _principal_matches(actor, caller_principal, target, resolver):
+        return True
     if isinstance(authority_state, dict):
         agents = authority_state.get('agents') or {}
         target_agent = agents.get(str(target).split('/', 1)[0])
@@ -303,6 +346,23 @@ def check_renewal_allowed(prior_entries, *, until_dt, now, waited_on_party,
                 )
 
 
+def _valid_suppression_flags(payload):
+    """True when ``waited_on_party`` / ``suppresses_owner_notice`` are exact, consistent bools."""
+    if not isinstance(payload, dict):
+        return False
+    waited_on = payload.get('waited_on_party')
+    suppresses = payload.get('suppresses_owner_notice')
+    if type(waited_on) is not bool or type(suppresses) is not bool:
+        return False
+    if suppresses != (not waited_on):
+        return False
+    if 'owner_override' in payload:
+        ov = payload['owner_override']
+        if type(ov) is not bool or (ov and waited_on):
+            return False
+    return True
+
+
 def _validate_journal_entry(data):
     if not isinstance(data, dict):
         return None
@@ -326,13 +386,16 @@ def _validate_journal_entry(data):
     except ValueError:
         return None
     created = payload.get('created_at')
-    if isinstance(created, str) and created.strip():
-        try:
-            created_dt = lane_state.parse_moment(created, 'created_at')
-        except ValueError:
-            return None
-        if until_dt > created_dt + timedelta(days=SNOOZE_MAX_AHEAD_DAYS):
-            return None
+    if not isinstance(created, str) or not created.strip():
+        return None
+    try:
+        created_dt = lane_state.parse_moment(created, 'created_at')
+    except ValueError:
+        return None
+    if until_dt > created_dt + timedelta(days=SNOOZE_MAX_AHEAD_DAYS):
+        return None
+    if not _valid_suppression_flags(payload):
+        return None
     if data.get('sha256') != content_hash(payload):
         return None
     return payload
@@ -467,7 +530,8 @@ def load_snoozes_with_status(journal, *, max_files=None):
             raw_bytes = None
             if dfd is not None:
                 try:
-                    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
+                    open_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_NONBLOCK', 0)
+                    fd = os.open(name, open_flags, dir_fd=dfd)
                 except OSError:
                     damaged.append(name)
                     continue
@@ -560,6 +624,8 @@ def active_snooze(entries, *, now):
     ordered = sorted(entries, key=_entry_sort_key)
     latest = None
     for p in reversed(ordered):
+        if not _valid_suppression_flags(p):
+            continue
         try:
             until_dt = lane_state.parse_moment(p['until'], 'until')
         except (ValueError, KeyError, TypeError):
@@ -576,8 +642,8 @@ def active_snooze(entries, *, now):
         'until': _iso_utc(until_dt),
         'actor': p.get('actor'),
         'actor_display': p.get('actor_display') or p.get('actor'),
-        'waited_on_party': bool(p.get('waited_on_party')),
-        'suppresses_owner_notice': bool(p.get('suppresses_owner_notice')),
+        'waited_on_party': p['waited_on_party'],
+        'suppresses_owner_notice': p['suppresses_owner_notice'],
         'created_at': p.get('created_at'),
     }
     return active, len(ordered)
@@ -695,6 +761,12 @@ def _audit_snooze_comments(task_comments, task, episode_id):
             continue
         if payload.get('task') != task or payload.get('episode_id') != episode_id:
             continue
+        if not _valid_suppression_flags(payload):
+            continue
+        native_author = c.get('author')
+        embedded_actor = payload.get('actor')
+        if not isinstance(native_author, str) or not native_author or native_author != embedded_actor:
+            continue
         found.append((str(c['id']) if c.get('id') is not None else None, payload))
     return found
 
@@ -747,8 +819,8 @@ def build_snooze_payload(validated, *, actor, actor_display, waited_on_party, no
 
 
 def apply(body, *, actor, wait_record, now=None, actor_display=None, caller_user_id=None,
-          journal=None, existing_entries=None, resolver=None, authority_state=None,
-          project=None, is_human_project_owner=False, write_comment=None,
+          caller_principal=None, journal=None, existing_entries=None, resolver=None,
+          authority_state=None, project=None, is_human_project_owner=False, write_comment=None,
           task_comments=None):
     """Validate, enforce renewal/anti-self-suppression rules, and persist one wait snooze.
 
@@ -768,7 +840,7 @@ def apply(body, *, actor, wait_record, now=None, actor_display=None, caller_user
         raise _refuse(404, 'No matching open wait or silent lane for that task and episode_id.')
     waited_on = is_waited_on_party(
         actor, wait_record, resolver=resolver, caller_user_id=caller_user_id,
-        authority_state=authority_state, project=project,
+        caller_principal=caller_principal, authority_state=authority_state, project=project,
     )
     override = bool(is_human_project_owner and not waited_on)
 

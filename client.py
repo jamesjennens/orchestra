@@ -1977,7 +1977,7 @@ VALUE_OPTIONS = {'--owner', '--state', '--limit', '--offset', '--handoff-limit',
                  '--handoff-offset', '--file', '-f', '--items-offset', '--items-limit',
                  '--since', '--cursor', '--body-budget', '--ref-limit', '--ref-offset',
                  '--proposal-limit', '--proposal-offset', '--capability-limit', '--capability-offset',
-                 '--recent', '--last', '--kind', '--role', '--silent-hours', '--days',
+                 '--recent', '--last', '--kind', '--role', '--silent-hours', '--silent-limit', '--silent-offset', '--days',
                  '--until', '--reason', '--episode', '--request-id'}
 
 
@@ -2004,7 +2004,7 @@ _COMMAND_HELP_USAGE = {
                   'checkpoint TASK --verify | checkpoint TASK --latest [--provenance] | '
                   'checkpoint TASK --directions [--offset N] [--limit N]',
     'docs': 'docs [NAME] [--json] | docs --status [--json]',
-    'waiting': 'waiting [--on-me | --all | --role ROLE] [--silent-hours N] [--limit N] [--offset N] [--json] | waiting --metrics [--days N] [--json] | waiting snooze TASK --until ISO8601 --reason TEXT [--episode ID] [--request-id ID] [--json]',
+    'waiting': 'waiting [--on-me | --all | --role ROLE] [--silent-hours N] [--limit N] [--offset N] [--silent-limit N] [--silent-offset N] [--json] | waiting --metrics [--days N] [--json] | waiting snooze TASK --until ISO8601 --reason TEXT [--episode ID] [--request-id ID] [--json]',
     'standards': 'standards show [--version N] [--effective] [--json] | standards history [--json] | '
                  'standards lint [--json] | standards draft-propose --file FILE [--reason TEXT] [--json] | '
                  'standards draft-list [--status pending|accepted|rejected] [--json] | '

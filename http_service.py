@@ -335,7 +335,7 @@ def cursor_scope(query):
     Hashing the whole query would bind the cursor to itself and make every second
     page fail as stale.
     """
-    return {key: value for key, value in query.items() if key != 'cursor'}
+    return {key: value for key, value in query.items() if key not in ('cursor', 'silent_cursor')}
 
 
 def cursor_binding(principal, project_id, query):
@@ -532,6 +532,11 @@ def _redact_agent_secret(result):
 # ------------------------------------------------------------------ backend seam
 class UncertainOutcome(Exception):
     """A canonical mutation may have committed but its result was not observed."""
+
+    def __init__(self, message=None, *, detail=None):
+        super().__init__(message or '')
+        self.message = message
+        self.detail = detail
 
 
 # The canonical Beads project name rule, as admin.validate_name enforces it on the host
@@ -3013,16 +3018,25 @@ class InProcessBackend:
                 pass
         return rows, registry, operators, pdir
 
-    def _memory_snoozes(self, project_id, pdir=None):
+    def _memory_snooze_status(self, project_id, pdir=None):
         import wait_snooze
-        combined = {}
         if pdir is not None:
-            for eid, items in wait_snooze.load_snoozes(pdir).items():
-                combined.setdefault(eid, []).extend(items)
+            status = wait_snooze.load_snoozes_with_status(pdir)
+            combined = {eid: list(items) for eid, items in (status.get('entries') or {}).items()}
+        else:
+            status = {
+                'entries': {}, 'comment_ids': {}, 'incomplete': False,
+                'skipped_files': 0, 'damaged_files': [], 'warnings': [],
+            }
+            combined = {}
         mem = (self.state.get('wait_snoozes') or {}).get(project_id) or {}
         for eid, items in mem.items():
             combined.setdefault(eid, []).extend(items)
-        return combined
+        status = dict(status, entries=combined)
+        return status
+
+    def _memory_snoozes(self, project_id, pdir=None):
+        return self._memory_snooze_status(project_id, pdir=pdir)['entries']
 
     def waiting_read(self, project_id, principal, args, actor, scope='own'):
         """One page of open waits, silent lanes, or daily metrics from waits.py (kittrial-5bb.598 Slice 2)."""
@@ -3030,11 +3044,12 @@ class InProcessBackend:
         import waits as waits_mod
         rows, registry, operators, pdir = self._memory_wait_inputs(project_id)
         now = datetime.fromtimestamp(self.service._now(), tz=timezone.utc)
-        snoozes = self._memory_snoozes(project_id, pdir=pdir)
+        snooze_status = self._memory_snooze_status(project_id, pdir=pdir)
         return waits_mod.read(
             rows, actor, registry, list(args), now=now, operators=operators,
             journal=pdir, scope=scope, project=project_id,
-            authority_state=self.service.state, snoozes=snoozes,
+            authority_state=self.service.state,
+            snoozes=snooze_status['entries'], snooze_status=snooze_status,
         )
 
     def waiting_snooze(self, project_id, principal, body, actor, actor_display=None):
@@ -3045,15 +3060,18 @@ class InProcessBackend:
         with self.service.store.lock:
             rows, registry, operators, pdir = self._memory_wait_inputs(project_id)
             now = datetime.fromtimestamp(self.service._now(), tz=timezone.utc)
-            snoozes = self._memory_snoozes(project_id, pdir=pdir)
+            snooze_status = self._memory_snooze_status(project_id, pdir=pdir)
+            snoozes = snooze_status['entries']
             computed = waits_mod.compute_waits(
                 rows, now=now, project=project_id, registry=registry, operators=operators,
-                authority_state=self.service.state, journal=pdir, snoozes=snoozes,
+                authority_state=self.service.state, journal=pdir,
+                snoozes=snoozes, snooze_status=snooze_status,
             )
             target_task = body.get('task') if isinstance(body, dict) else None
             target_ep = body.get('episode_id') if isinstance(body, dict) else None
             found = next((w for w in computed['waits'] + computed['silent']
-                          if w.get('task') == target_task and w.get('episode_id') == target_ep), None)
+                          if isinstance(target_task, str) and isinstance(target_ep, str)
+                          and w.get('task') == target_task and w.get('episode_id') == target_ep), None)
             members = (self.service.state.get('memberships') or {}).get(project_id) or {}
             is_human_owner = bool(
                 principal is not None and principal.via == 'session'
@@ -3069,20 +3087,28 @@ class InProcessBackend:
                     'id': cid, 'issue_id': tid, 'author': actor, 'text': text, 'created_at': stamp,
                 })
                 return cid
-            task_row_for_comments = self.state.get('tasks', {}).get(target_task)
+            task_row_for_comments = self.state.get('tasks', {}).get(target_task) if isinstance(target_task, str) else None
             task_comments = list(task_row_for_comments.get('comments') or ()) if isinstance(task_row_for_comments, dict) else None
+            existing_for_ep = (
+                snoozes.get(target_ep, ()) if isinstance(target_ep, str) else ()
+            ) if pdir is None else None
             try:
                 result = wait_snooze.apply(
                     body, actor=actor, actor_display=actor_display or actor,
                     caller_user_id=principal.user_id if principal is not None else None,
                     wait_record=found, now=now, journal=pdir,
-                    existing_entries=snoozes.get(target_ep, ()) if pdir is None else None,
+                    existing_entries=existing_for_ep,
                     resolver=computed['resolver'], authority_state=self.service.state,
                     project=project_id, is_human_project_owner=is_human_owner,
                     write_comment=write_comment, task_comments=task_comments,
                 )
-            except wait_snooze.SnoozeUncertain:
-                raise UncertainOutcome() from None
+            except wait_snooze.SnoozeUncertain as exc:
+                detail = {}
+                if exc.comment_id is not None:
+                    detail['comment_id'] = exc.comment_id
+                if isinstance(body, dict) and isinstance(body.get('request_id'), str):
+                    detail['request_id'] = body['request_id']
+                raise UncertainOutcome(str(exc), detail=detail or None) from None
             except wait_snooze.SnoozeRefusal as exc:
                 code = {403: 'forbidden', 404: 'not_found', 409: 'conflict', 422: 'invalid'}.get(exc.status, 'invalid')
                 raise HttpError(exc.status, code, str(exc)) from None
@@ -3098,6 +3124,7 @@ class InProcessBackend:
                 'snooze_count': result['snooze_count'],
                 'waited_on_party': result['waited_on_party'],
                 'suppresses_owner_notice': result['suppresses_owner_notice'],
+                'reconciled': bool(result.get('reconciled')),
             }
 
     def coordinator_wait(self, project_id, principal, idle_minutes, comments=False):
@@ -4841,7 +4868,13 @@ class EndpointBackend:
                                extra={'payload': dict(body), 'actor_display': actor_display or actor})
         snooze_status = (reply.get('snooze_status') or reply.get('records_status')) if isinstance(reply, dict) else None
         if isinstance(reply, dict) and reply.get('returncode') == 2 and snooze_status == 503:
-            raise UncertainOutcome()
+            detail = {}
+            if reply.get('comment_id') is not None:
+                detail['comment_id'] = reply['comment_id']
+            if isinstance(body, dict) and isinstance(body.get('request_id'), str):
+                detail['request_id'] = body['request_id']
+            msg = (reply.get('stderr') or '').strip() or None
+            raise UncertainOutcome(msg, detail=detail or None)
         if isinstance(reply, dict) and reply.get('returncode') == 2 and snooze_status in (403, 404, 409, 422):
             status = int(snooze_status)
             code = {403: 'forbidden', 404: 'not_found', 409: 'conflict', 422: 'invalid'}.get(status, 'invalid')
@@ -4857,6 +4890,7 @@ class EndpointBackend:
             'snooze_count': payload.get('snooze_count'),
             'waited_on_party': payload.get('waited_on_party'),
             'suppresses_owner_notice': payload.get('suppresses_owner_notice'),
+            'reconciled': bool(payload.get('reconciled')),
         }
 
     def wake_project_dir(self, project_id):
@@ -7496,7 +7530,7 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     def _mutate_unlocked(self, ctx, route_name, project_id, fn, *, capability, allow_self_user=None,
                 status=200, idempotent=True, replay_status=None, serialize=True,
-                canonical=False, reason=None, refused_reason=None,
+                canonical=False, reconcile_on_unknown=False, reason=None, refused_reason=None,
                 audit_success=True, state_saved=None, audit_metadata=None, replay_check=None):
         """Run one authorized, idempotent mutation.
 
@@ -7535,7 +7569,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         if key is not None:
             kind, value, response = self.service.idempotency_reserve(
                 ctx.principal, project_id, idem_route, key, ctx.body_hash,
-                canonical=canonical and serialize is False)
+                canonical=(canonical and serialize is False) or reconcile_on_unknown)
             if kind == 'replay':
                 if replay_check is not None:
                     ctx.authorize()
@@ -7557,7 +7591,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             else:
                 ctx.authorize()
                 public, stored = fn()
-        except UncertainOutcome:
+        except UncertainOutcome as error:
             self.service.idempotency_unknown(digest)
             event = self.service.audit(ctx.request_id, ctx.principal, route_name, 'unknown',
                                        project_id=project_id, reason=reason or 'uncertain')
@@ -7567,8 +7601,14 @@ class ApiHandler(BaseHTTPRequestHandler):
             # (kittrial-5bb.383). Other routes carry no such metadata.
             if audit_metadata:
                 event.update(audit_metadata)
+            err_detail = getattr(error, 'detail', None)
+            if isinstance(err_detail, dict) and err_detail.get('comment_id') is not None:
+                event['comment_id'] = err_detail['comment_id']
             self.service.store.save()
-            raise uncertain(self.UNCERTAIN if ctx.idempotency_key is not None else self.UNCERTAIN_NO_KEY)
+            msg = getattr(error, 'message', None) or (
+                self.UNCERTAIN if ctx.idempotency_key is not None else self.UNCERTAIN_NO_KEY
+            )
+            raise HttpError(503, 'uncertain', msg, detail=err_detail)
         except HttpError as error:
             self.service.idempotency_release(digest)
             # ``refused_reason`` lets a route whose target is not a registered project (a
@@ -10936,7 +10976,14 @@ class ApiHandler(BaseHTTPRequestHandler):
             return {**empty, 'unavailable': True, 'error': error.code}
         if not isinstance(read, dict):
             return {**empty, 'unavailable': True, 'error': 'unexpected_shape'}
-        return {
+        incomplete = bool(read.get('snooze_journal_incomplete'))
+        damaged_count = int(
+            read.get('snooze_journal_damaged_count')
+            or len(read.get('snooze_journal_damaged') or ())
+        )
+        warnings = list(read.get('snooze_journal_warnings') or ())
+        partial = bool(incomplete or damaged_count > 0 or warnings)
+        out = {
             'total': int(read.get('total') or 0),
             'overdue_count': int(read.get('overdue_count') or 0),
             'unreached_count': int(read.get('unreached_count') or 0),
@@ -10944,7 +10991,15 @@ class ApiHandler(BaseHTTPRequestHandler):
             'silent_count': int(read.get('silent_count') or 0),
             'snoozed_count': int(read.get('snoozed_count') or 0),
             'unavailable': False,
+            'partial': partial,
         }
+        if incomplete:
+            out['snooze_journal_incomplete'] = True
+        if damaged_count:
+            out['snooze_journal_damaged_count'] = damaged_count
+        if warnings:
+            out['snooze_journal_warnings'] = warnings
+        return out
 
     def _may_set_agent_approval(self, ctx):
         if ctx.principal is None or ctx.principal.via == 'credential':
@@ -17249,8 +17304,12 @@ class ApiHandler(BaseHTTPRequestHandler):
         """
         from waits import DEFAULT_SILENT_HOURS, SILENT_HOURS_MIN, SILENT_HOURS_MAX
         self._project(ctx, CAP_READ)
-        refuse_ambiguous_query(urlsplit(self.path).query, ('filter', 'role', 'silent_hours'))
+        refuse_ambiguous_query(urlsplit(self.path).query, ('filter', 'role', 'silent_hours', 'silent_cursor'))
         limit, state = self._page(ctx, ctx.query)
+        silent_state = read_cursor(
+            ctx.principal, ctx.params['pid'], ctx.query, ctx.query.get('silent_cursor'),
+            key=self.service.cursor_key(),
+        )
         flt = ctx.query.get('filter') or 'all'
         if flt not in ('all', 'on-me'):
             raise HttpError(400, 'invalid_request', "filter must be 'all' or 'on-me'")
@@ -17267,7 +17326,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         )
         scope, basis, scope_role = self._lanes_scope(ctx.principal, ctx.params['pid'])
         cli_args = (['--on-me'] if flt == 'on-me' else (['--role', role] if role else ['--all'])) + [
-            '--silent-hours', str(silent_hours), '--limit', str(limit), '--offset', str(state['o']),
+            '--silent-hours', str(silent_hours), '--limit', str(limit),
+            '--offset', str(state['o']), '--silent-offset', str(silent_state['o']),
         ]
         read = self.backend.waiting_read(
             ctx.params['pid'], ctx.principal, cli_args,
@@ -17282,6 +17342,12 @@ class ApiHandler(BaseHTTPRequestHandler):
             make_cursor(ctx.principal, ctx.params['pid'], ctx.query, continuation,
                         key=self.service.cursor_key())
             if type(continuation) is int and continuation > state['o'] else None
+        )
+        silent_continuation = body.get('silent_next_offset')
+        body['silent_next_cursor'] = (
+            make_cursor(ctx.principal, ctx.params['pid'], ctx.query, silent_continuation,
+                        key=self.service.cursor_key())
+            if type(silent_continuation) is int and silent_continuation > silent_state['o'] else None
         )
         try:
             self.service.check_authority(ctx.principal, ctx.params['pid'], CAP_COORDINATE)
@@ -17306,6 +17372,9 @@ class ApiHandler(BaseHTTPRequestHandler):
         task_label = raw_task[:80] if (raw_task and SAFE_ID.fullmatch(raw_task)) else '?'
         actor = self._lanes_actor(ctx.principal)
         actor_display = ctx.principal.display_name or actor
+        if 'request_id' not in payload and ctx.idempotency_key:
+            seed = '%s|%s|%s|%s' % (pid, ctx.principal.user_id, actor, ctx.idempotency_key)
+            payload['request_id'] = 'http-' + hashlib.sha256(seed.encode('utf-8')).hexdigest()[:32]
 
         def write():
             result = self.backend.waiting_snooze(
@@ -17316,6 +17385,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         return self._mutate(
             ctx, 'waiting.snooze', pid, write, capability=CAP_COORDINATE,
             status=201, serialize=not isinstance(self.backend, EndpointBackend),
+            canonical=isinstance(self.backend, EndpointBackend),
+            reconcile_on_unknown=True,
             reason='task %s' % task_label,
         )
 
@@ -17653,7 +17724,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                     if not p.get('archived') and principal.user_id in (p.get('members') or [])]
         truncated = len(projects) > ME_WORK_MAX_PROJECTS
         assigned, to_review, unavailable, classified = [], [], [], []
-        waiting_items, waiting_silent, waiting_unavailable = [], [], []
+        waiting_items, waiting_silent, waiting_unavailable, waiting_warnings = [], [], [], []
         waiting_totals = {'total': 0, 'overdue_count': 0, 'unreached_count': 0,
                           'snoozed_count': 0, 'silent_lanes_count': 0}
         generated_at = now_iso(self.service._now())
@@ -17698,6 +17769,17 @@ class ApiHandler(BaseHTTPRequestHandler):
                     waiting_totals['unreached_count'] += int(wbody.get('unreached_count') or 0)
                     waiting_totals['snoozed_count'] += int(wbody.get('snoozed_count') or 0)
                     waiting_totals['silent_lanes_count'] += int(wbody.get('silent_count') or 0)
+                    if wbody.get('snooze_journal_incomplete'):
+                        waiting_totals['journal_incomplete'] = True
+                    dmg_cnt = int(
+                        wbody.get('snooze_journal_damaged_count')
+                        or len(wbody.get('snooze_journal_damaged') or ())
+                    )
+                    if dmg_cnt:
+                        waiting_totals['journal_damaged_count'] = waiting_totals.get('journal_damaged_count', 0) + dmg_cnt
+                    for wmsg in wbody.get('snooze_journal_warnings') or []:
+                        if isinstance(wmsg, str) and wmsg and len(waiting_warnings) < 20:
+                            waiting_warnings.append('%s: %s' % (project['id'], wmsg))
                     for wrow in wbody.get('items') or []:
                         if isinstance(wrow, dict):
                             waiting_items.append(dict(wrow, project=project['id'], project_name=project['name']))
@@ -17775,6 +17857,12 @@ class ApiHandler(BaseHTTPRequestHandler):
             for agent in agents if agent.get('owner') == principal.user_id]
         waiting_items.sort(key=lambda w: (w.get('started_at') or '', w.get('project') or '', w.get('task') or '', w.get('episode_id') or ''))
         waiting_silent.sort(key=lambda s: (s.get('started_at') or '', s.get('project') or '', s.get('task') or '', s.get('episode_id') or ''))
+        waiting_partial = bool(
+            waiting_unavailable
+            or waiting_totals.get('journal_incomplete')
+            or waiting_totals.get('journal_damaged_count')
+            or waiting_warnings
+        )
         waiting_on_you = {
             'total': waiting_totals['total'],
             'overdue_count': waiting_totals['overdue_count'],
@@ -17784,7 +17872,14 @@ class ApiHandler(BaseHTTPRequestHandler):
             'items': waiting_items[:MAX_PAGE],
             'silent': waiting_silent[:MAX_PAGE],
             'unavailable': waiting_unavailable,
+            'partial': waiting_partial,
         }
+        if waiting_totals.get('journal_incomplete'):
+            waiting_on_you['snooze_journal_incomplete'] = True
+        if waiting_totals.get('journal_damaged_count'):
+            waiting_on_you['snooze_journal_damaged_count'] = waiting_totals['journal_damaged_count']
+        if waiting_warnings:
+            waiting_on_you['snooze_journal_warnings'] = waiting_warnings
         return 200, {'assigned': self._task_views(assigned[:MAX_PAGE]),
                      'to_review': self._task_views(to_review[:MAX_PAGE]),
                      'to_review_note': (self.ME_WORK_PARTY_NOTE

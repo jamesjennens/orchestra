@@ -155,11 +155,14 @@ const METRICS_PAYLOAD = {
 const calls = [];
 const snoozePayloads = [];
 let snoozeMode = 'ok';
+let projectOverride = null;
+let myWorkOverride = null;
+let waitingExtra = null;
 
 function transport(method, path, _headers, body) {
   calls.push(method + ' ' + path);
   if (method === 'GET' && path === '/v1/projects/alpha') {
-    return Promise.resolve({ status: 200, data: PROJECT });
+    return Promise.resolve({ status: 200, data: projectOverride || PROJECT });
   }
   if (method === 'GET' && path.startsWith('/v1/projects/alpha/waiting/metrics')) {
     const query = new URLSearchParams(path.split('?')[1] || '');
@@ -172,7 +175,7 @@ function transport(method, path, _headers, body) {
     const silentHours = Number(query.get('silent_hours') || 4);
     return Promise.resolve({
       status: 200,
-      data: {
+      data: Object.assign({
         schema_version: 1,
         project: 'alpha',
         scope: 'all',
@@ -188,12 +191,19 @@ function transport(method, path, _headers, body) {
         items: flt === 'on-me' ? [WAIT_ITEMS[0]] : WAIT_ITEMS,
         silent: SILENT_ITEMS,
         next_cursor: null,
-      },
+        silent_next_cursor: null,
+      }, waitingExtra || {}),
     });
   }
   if (method === 'POST' && path === '/v1/projects/alpha/waiting/snooze') {
     const parsed = body ? JSON.parse(body) : {};
     snoozePayloads.push(parsed);
+    if (snoozeMode === '503') {
+      return Promise.resolve({
+        status: 503,
+        data: { error: { code: 'uncertain', message: 'Audit comment c-sn-503 recorded; outcome uncertain.', detail: { comment_id: 'c-sn-503' } } },
+      });
+    }
     if (snoozeMode === '422' || !parsed.until) {
       return Promise.resolve({
         status: 422,
@@ -220,6 +230,7 @@ function transport(method, path, _headers, body) {
     });
   }
   if (method === 'GET' && path === '/v1/me/work') {
+    if (myWorkOverride) return Promise.resolve({ status: 200, data: myWorkOverride });
     return Promise.resolve({
       status: 200,
       data: {
@@ -322,12 +333,18 @@ reasonIn.value = 'Third renewal';
 await form.dispatch('submit');
 const err409 = errEl.textContent;
 
-snoozeMode = 'ok';
+snoozeMode = '503';
 untilIn.value = '2026-11-25T12:00:00Z';
 reasonIn.value = 'Wait for release window';
 await form.dispatch('submit');
+const err503 = errEl.textContent;
+const ridBeforeRetry = snoozePayloads[snoozePayloads.length - 1].request_id;
+
+snoozeMode = 'ok';
+await form.dispatch('submit');
 await settle();
 const errAfterOk = errEl.textContent;
+const ridAfterRetry = snoozePayloads[snoozePayloads.length - 1].request_id;
 
 // 5. Metrics tab lazy-load
 const metricsBtn = byAttr(page, 'button', 'data-tab', 'metrics')[0];
@@ -349,6 +366,51 @@ await settle();
 const waitTimesNode = byAttr(overviewNode, 'section', 'data-panel', 'wait-times');
 const overdueBannerNode = byAttr(overviewNode, 'div', 'data-banner', 'overdue-escalations');
 
+// 8. r9 MUST 3 & 4 & 5 UI checks: failed-read unavailable states, journal warnings, and silent pager
+projectOverride = Object.assign({}, PROJECT, {
+  overdue_escalations: {
+    total: 0, overdue_count: 0, unreached_count: 0, project_visible_count: 0,
+    silent_count: 0, snoozed_count: 0, unavailable: true, error: 'forbidden',
+  },
+});
+const overviewUnavailNode = await projectView.overview(ctx, { pid: 'alpha' });
+await settle();
+const overviewUnavailBanners = byAttr(overviewUnavailNode, 'div', 'data-banner', 'overdue-escalations');
+projectOverride = null;
+
+myWorkOverride = {
+  assigned: [],
+  to_review: [],
+  waiting_on_you: {
+    total: 0, overdue_count: 0, unreached_count: 0, snoozed_count: 0, silent_lanes_count: 0,
+    items: [], silent: [], unavailable: [{ project: 'alpha', reason: 'forbidden' }], partial: true,
+  },
+  agents: [],
+  agent_prompts: [],
+  truncated: false,
+  unavailable: [],
+  generated_at: '2026-11-24T16:00:00Z',
+};
+const homeUnavailNode = await workView.home(ctx);
+await settle();
+const homeUnavailPanel = byAttr(homeUnavailNode, 'section', 'data-panel', 'waiting-on-you');
+const homeUnavailBanner = byAttr(homeUnavailNode, 'div', 'data-waiting-unavailable', 'true');
+const homeUnavailText = homeUnavailNode.textContent;
+myWorkOverride = null;
+
+waitingExtra = {
+  snooze_journal_incomplete: true,
+  snooze_journal_damaged_count: 2,
+  snooze_journal_warnings: ['Snooze journal .wait-snoozes has 2 unreadable or damaged file(s).'],
+  silent_count: 3,
+  silent_next_cursor: 'cur-silent-2',
+};
+const damagedPage = await waitingView.waitingPage(ctx, { pid: 'alpha' });
+await settle();
+const journalWarnBanners = byAttr(damagedPage, 'div', 'data-banner', 'snooze-journal-warning');
+const silentPagers = byAttr(damagedPage, 'div', 'data-pager', 'silent-lanes');
+waitingExtra = null;
+
 console.log(JSON.stringify({
   matched,
   sectionLabel: routes.SECTION_LABELS.waiting,
@@ -363,6 +425,9 @@ console.log(JSON.stringify({
   snoozePayloads,
   err422,
   err409,
+  err503,
+  ridBeforeRetry,
+  ridAfterRetry,
   errAfterOk,
   metricsCalledOnTab: callsAfterMetrics.some((c) => c.includes('/waiting/metrics?days=14')),
   targetTableText,
@@ -372,4 +437,12 @@ console.log(JSON.stringify({
   myWorkKeyText: homeText,
   overviewWaitTimesText: waitTimesNode.length ? waitTimesNode[0].textContent : '',
   overviewBannerText: overdueBannerNode.length ? overdueBannerNode[0].textContent : '',
+  overviewUnavailBannerText: overviewUnavailBanners.length ? overviewUnavailBanners[0].textContent : '',
+  overviewUnavailAttr: overviewUnavailBanners.length ? overviewUnavailBanners[0].getAttribute('data-unavailable') : null,
+  homeUnavailHasPanel: homeUnavailPanel.length === 1,
+  homeUnavailBannerText: homeUnavailBanner.length ? homeUnavailBanner[0].textContent : '',
+  homeUnavailText,
+  journalWarnText: journalWarnBanners.length ? journalWarnBanners[0].textContent : '',
+  hasSilentPager: silentPagers.length === 1,
+  silentPagerText: silentPagers.length ? silentPagers[0].textContent : '',
 }));
