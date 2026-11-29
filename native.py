@@ -103,7 +103,7 @@ def argv(root, path, actor, command, scoped=True):
     return [*prefix, *command]
 
 
-_GIT_VERSION_RE = re.compile(r'\b(\d+)\.(\d+)(?:\.\d+)?\b')
+_GIT_VERSION_RE = re.compile(r'^git version (\d+)\.(\d+)', re.M)
 _GIT_VERSION_TIMEOUT = 2.0
 _GIT_MIN_CONFIG_COUNT = (2, 31)
 _GIT_VERSION_LOCK = threading.Lock()
@@ -112,7 +112,7 @@ _GIT_VERSION_WARNED = set()
 
 
 def _parse_git_version(text):
-    """Return numeric ``(major, minor)`` from ``git --version`` text, or ``'unknown'``."""
+    """Return numeric ``(major, minor)`` from a ``git version ...`` line, or ``'unknown'``."""
     if not isinstance(text, str):
         return 'unknown'
     match = _GIT_VERSION_RE.search(text)
@@ -142,11 +142,11 @@ def _probe_git_version(git_bin):
 
 
 def _warn_if_old_git(env):
-    """Log once per process to ``sys.stderr`` when resolved ``git`` is older than 2.31.
+    """Log once per resolved ``git`` path per process to ``sys.stderr`` when ``git < 2.31``.
 
     ``GIT_CONFIG_COUNT`` requires ``git >= 2.31``; older git silently ignores it.
-    Never fails or stalls ``bd``: missing git, timeout, OSError, or unparseable
-    output caches ``'unknown'`` for that binary and stays silent.
+    Never fails or stalls ``bd``: missing git, timeout, OSError, unparseable
+    output, or an unusable/closed ``sys.stderr`` never raises.
     """
     git_bin = shutil.which('git', path=env.get('PATH'))
     cache_key = git_bin or ''
@@ -156,10 +156,13 @@ def _warn_if_old_git(env):
         version = _GIT_VERSION_CACHE[cache_key]
         if isinstance(version, tuple) and version < _GIT_MIN_CONFIG_COUNT and cache_key not in _GIT_VERSION_WARNED:
             _GIT_VERSION_WARNED.add(cache_key)
-            sys.stderr.write(
-                'warning: git %d.%d is older than 2.31 and ignores GIT_CONFIG_COUNT; '
-                'upgrade git or set beads.role=maintainer in the runtime git config\n' % version
-            )
+            try:
+                sys.stderr.write(
+                    'warning: git %d.%d is older than 2.31 and ignores GIT_CONFIG_COUNT; '
+                    'upgrade git or set beads.role=maintainer in the runtime git config\n' % version
+                )
+            except (OSError, ValueError, AttributeError):
+                pass
 
 
 def bd_env(env):

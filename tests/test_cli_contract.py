@@ -1337,6 +1337,105 @@ else:
                 self.assertEqual(mock_run.call_count, 0)
                 self.assertEqual(err.getvalue(), '')
 
+    def test_bd_env_git_version_stderr_none_or_closed_never_raises(self):
+        """kittrial-5bb.614 r2 (MUST 1): unusable sys.stderr (None or closed) never fails bd_env."""
+        import io
+        from unittest import mock
+
+        expected_dict = {
+            'PATH': '/synthetic/bin',
+            'GIT_CONFIG_KEY_0': 'beads.role',
+            'GIT_CONFIG_VALUE_0': 'maintainer',
+            'GIT_CONFIG_COUNT': '1',
+        }
+        closed_err = io.StringIO()
+        closed_err.close()
+        fake_proc = subprocess.CompletedProcess(
+            ['/synthetic/bin/git', '--version'], 0, 'git version 2.4.0\n', ''
+        )
+        for label, bad_stderr in [('none', None), ('closed', closed_err)]:
+            with self.subTest(stderr=label):
+                self._reset_git_version_cache()
+                with mock.patch.object(native.shutil, 'which', return_value='/synthetic/bin/git'), \
+                     mock.patch.object(native.subprocess, 'run', return_value=fake_proc), \
+                     mock.patch.object(native.sys, 'stderr', bad_stderr):
+                    try:
+                        out = native.bd_env({'PATH': '/synthetic/bin'})
+                    except (OSError, ValueError, AttributeError) as exc:
+                        self.fail(f'bd_env raised {type(exc).__name__} with stderr={label}: {exc}')
+                self.assertEqual(out, expected_dict)
+
+    def test_bd_env_git_version_anchored_banner_and_concurrent_barrier_lock(self):
+        """kittrial-5bb.614 r2 (Opus SHOULD 1 & 2): anchor regex to ^git version and verify
+        _GIT_VERSION_LOCK serializes concurrent first-probe callers to 1 probe and 1 warning."""
+        import io
+        import threading
+        import time
+        from unittest import mock
+
+        expected_dict = {
+            'PATH': '/synthetic/bin',
+            'GIT_CONFIG_KEY_0': 'beads.role',
+            'GIT_CONFIG_VALUE_0': 'maintainer',
+            'GIT_CONFIG_COUNT': '1',
+        }
+        # 1. Anchored banner regex (SHOULD 2)
+        banner_cases = [
+            ('hub-wrapper-new-git', 'hub version 2.14.2\ngit version 2.40.0\n', False),
+            ('warning-prefix-new-git', 'warning: config 1.2 deprecated\ngit version 2.45.0\n', False),
+            ('no-git-banner', 'hub version 2.14.2\n', False),
+            ('warning-prefix-old-git', 'warning: config 1.2 deprecated\ngit version 2.30.9\n', True),
+        ]
+        for label, stdout_text, should_warn in banner_cases:
+            with self.subTest(banner=label):
+                self._reset_git_version_cache()
+                fake_proc = subprocess.CompletedProcess(['/synthetic/bin/git', '--version'], 0, stdout_text, '')
+                err = io.StringIO()
+                with mock.patch.object(native.shutil, 'which', return_value='/synthetic/bin/git'), \
+                     mock.patch.object(native.subprocess, 'run', return_value=fake_proc), \
+                     mock.patch.object(native.sys, 'stderr', err):
+                    out = native.bd_env({'PATH': '/synthetic/bin'})
+                self.assertEqual(out, expected_dict)
+                lines = [ln for ln in err.getvalue().splitlines() if ln.strip()]
+                if should_warn:
+                    self.assertEqual(len(lines), 1, lines)
+                    self.assertIn('git 2.30', lines[0])
+                else:
+                    self.assertEqual(lines, [], f'unexpected warning for {label}: {lines!r}')
+
+        # 2. Barrier concurrency test (SHOULD 1): N threads enter bd_env at once -> 1 probe, 1 warning
+        self._reset_git_version_cache()
+        n_threads = 8
+        barrier = threading.Barrier(n_threads)
+        calls = []
+        call_lock = threading.Lock()
+        err = io.StringIO()
+        results = []
+
+        def slow_git(*args, **kwargs):
+            with call_lock:
+                calls.append(1)
+            time.sleep(0.05)
+            return subprocess.CompletedProcess(['/synthetic/bin/git', '--version'], 0, 'git version 2.4.0\n', '')
+
+        def worker():
+            barrier.wait()
+            results.append(native.bd_env({'PATH': '/synthetic/bin'}))
+
+        with mock.patch.object(native.shutil, 'which', return_value='/synthetic/bin/git'), \
+             mock.patch.object(native.subprocess, 'run', side_effect=slow_git), \
+             mock.patch.object(native.sys, 'stderr', err):
+            threads = [threading.Thread(target=worker) for _ in range(n_threads)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=10)
+        self.assertEqual(len(results), n_threads)
+        self.assertTrue(all(r == expected_dict for r in results))
+        self.assertEqual(len(calls), 1, f'expected exactly 1 git probe across {n_threads} threads, got {len(calls)}')
+        lines = [ln for ln in err.getvalue().splitlines() if ln.strip()]
+        self.assertEqual(len(lines), 1, f'expected exactly 1 warning line across {n_threads} threads, got {lines!r}')
+
 
 if __name__ == '__main__':
     unittest.main()
