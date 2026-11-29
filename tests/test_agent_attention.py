@@ -696,10 +696,104 @@ class EndpointAttentionTests(fixes.EndpointCase):
             ('caller project visibility', visible.call_count, 1),
             ('credential store scans', credentials.scans, 1),
             ('claiming file reads', claiming.call_count, len(projects)),
-            ('project authority checks on successful reads', authority.call_count, len(projects)),
+            # One check admits each project's read; one rechecks the result
+            # before the response. Neither is repeated for each agent.
+            ('project authority checks on successful reads', authority.call_count, 2 * len(projects)),
         ):
             with self.subTest(phase=phase):
                 self.assertLessEqual(calls, budget)
+
+    def test_paged_roster_resolves_grouped_credential_ids_again_after_revoke(self):
+        owner = self.service.authenticate(self.people['alex'])
+        route = '/v1/agents/' + self.agent_id
+        issued = self.request('POST', route + '/credentials', {'scopes': ['read']},
+                              token=self.people['alex'])
+        self.assertEqual(201, issued.status, issued.data)
+        credential = issued.data['credential']['id']
+        path = '/v1/agents?limit=1'
+        before = self.request('GET', path, token=self.people['alex'])
+        self.assertEqual(200, before.status, before.data)
+        self.assertEqual(2, len(before.data['items'][0]['scopes_differ']))
+        grouped = getattr(self.service, '_roster_credential_ids', None)
+
+        def revoke_after_grouping(agents):
+            by_agent = grouped(agents)
+            self.assertIn(credential, by_agent[self.agent_id])
+            self.service.revoke_agent_credential(owner, self.agent_id, credential)
+            return by_agent
+
+        with patch.object(self.service, '_roster_credential_ids', create=True,
+                          side_effect=revoke_after_grouping) as grouping:
+            answer = self.request('GET', path, token=self.people['alex'])
+        self.assertEqual(200, answer.status, answer.data)
+        grouping.assert_called_once()
+        card = answer.data['items'][0]
+        credentials = {row['id']: row['working'] for row in card['credentials']}
+        self.assertIs(credentials[credential], False)
+        self.assertEqual(1, sum(credentials.values()))
+        self.assertEqual([], card['scopes_differ'])
+
+    def test_paged_success_discards_work_if_membership_ends_during_read(self):
+        self.claim(self.tasks[0])
+        user = self.service.authenticate(self.people['alex']).user_id
+        read = self.backend.agent_tasks
+
+        def drop_membership_after_read(*args, **kwargs):
+            result = read(*args, **kwargs)
+            with self.service.store.lock:
+                self.service.state['memberships'][self.project].pop(user)
+            return result
+
+        with patch.object(self.backend, 'agent_tasks', side_effect=drop_membership_after_read) as own:
+            answer = self.request('GET', '/v1/agents?limit=1', token=self.people['alex'])
+        self.assertEqual(200, answer.status, answer.data)
+        own.assert_called_once()
+        card = answer.data['items'][0]
+        self.assertEqual(0, card['attention']['counts']['claimed'])
+        self.assertEqual(0, card['attention']['counts']['read_errors'])
+        self.assertNotIn(self.tasks[0], json.dumps(card))
+        self.assertEqual('claiming;dur=0.000, work;dur=0.000, own;dur=0.000, agents;desc="1", projects;desc="0"',
+                         answer.headers.get('server-timing'))
+
+    def test_agents_timing_is_only_on_authorized_successful_paged_reads(self):
+        client = http.client.HTTPConnection('127.0.0.1', self.port, timeout=60)
+        self.addCleanup(client.close)
+        client.connect()
+        connection = client.sock
+
+        def request(path, token):
+            client.request('GET', path, headers=({'Authorization': 'Bearer ' + token} if token else {}))
+            response = client.getresponse()
+            response.read()
+            self.assertIs(connection, client.sock)
+            return response.status, response.getheader('Server-Timing')
+
+        status, timing = request('/v1/agents?limit=1', self.people['alex'])
+        self.assertEqual(200, status)
+        self.assertRegex(timing or '', r'^claiming;dur=\d+\.\d{3}, work;dur=\d+\.\d{3}, '
+                         r'own;dur=\d+\.\d{3}, agents;desc="1", projects;desc="1"$')
+        self.assertNotIn(self.project, timing)
+        for path, token, expected in (
+            ('/v1/agents', self.people['alex'], 200),
+            ('/v1/agents?unconfirmed=invalid', self.people['alex'], 422),
+            ('/v1/agents?limit=1', None, 401),
+            ('/v1/agents?limit=1', self.secret, 403),
+        ):
+            with self.subTest(path=path, expected=expected):
+                self.assertEqual((expected, None), request(path, token))
+
+    def test_paged_multiple_owner_decision_uses_the_whole_visible_roster(self):
+        made = self.request('POST', '/v1/agents',
+                            {'name': 'Another owner agent', 'working_directory': '/home/blair/agent'},
+                            token=self.people['blair'])
+        self.assertEqual(201, made.status, made.data)
+        for token, count, multiple in ((self.admin, 2, True), (self.people['alex'], 1, False)):
+            with self.subTest(multiple=multiple):
+                answer = self.request('GET', '/v1/agents?limit=1', token=token)
+                self.assertEqual(200, answer.status, answer.data)
+                self.assertEqual(1, len(answer.data['items']))
+                self.assertEqual(count, answer.data['total'])
+                self.assertIs(answer.data.get('multiple_owners'), multiple)
 
     def test_a_task_the_agent_was_only_named_to_review_is_not_its_own(self):
         # `work --owner X` also lists tasks X was named to review; those rows belong to
