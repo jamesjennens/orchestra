@@ -2769,7 +2769,7 @@ class InProcessBackend:
                          **self._agent_fields(task, review)})
         return {'tasks': rows, 'complete': True}
 
-    def _agent_fields(self, task, review):
+    def _agent_fields(self, task, review, comment_caller=None):
         saved=(self.state.get('checkpoints') or {}).get(task['id'])
         last=saved[-1] if isinstance(saved,list) and saved and isinstance(saved[-1],dict) else None
         unreadable=saved is not None and (not isinstance(saved,list) or
@@ -2790,7 +2790,11 @@ class InProcessBackend:
         # checkpoint; the position fields (open items, checkpoint_at) stay the newest record's.
         base=self._own_baseline_checkpoint(task,saved,last) if last and not unreadable else None
         activity=self._agent_activity_summary(task,base) if base else None
-        return {'assignee_comment_pending':self._assignee_comment_pending(task) if not unreadable else False,
+        if comment_caller is None:
+            pending = self._assignee_comment_pending(task) if not unreadable else False
+        else:
+            pending = self._assignee_comment_pending(task, comment_caller) if not unreadable else False
+        fields = {'assignee_comment_pending':pending,
                 'pending_change_requests':[r['id'] for r in review['requests'] if r['status']=='open'][:20],
                 'open_items':None if unreadable else (len(last.get('open_items') or []) if last else 0),
                 'blocking_items':None if unreadable else sum(item.get('kind') in ('blocker','dependency')
@@ -2814,8 +2818,31 @@ class InProcessBackend:
                 # kittrial-5bb.588 T4: the same one sentence the canonical rows carry.
                 'wake_summary':(self._agent_wake_summary(task,base,activity) if base else
                                 WAKE_NO_CHECKPOINT if not unreadable else None)}
+        if comment_caller is not None:
+            fields.update(self._coordinator_comment_fields(task, saved, unreadable, comment_caller))
+        return fields
 
-    def _assignee_comment_pending(self, task):
+    @staticmethod
+    def _coordinator_comment_fields(task, saved, unreadable, caller):
+        from activity import build_entries
+        from briefing import coordinator_comment_baseline, coordinator_comment_fields, newer_selection
+        if unreadable:
+            return coordinator_comment_fields(task, caller)
+        try:
+            baseline = coordinator_comment_baseline(
+                ((record, record.get('actor')) for record in saved or []), task.get('assignee'), caller)
+            entries = build_entries([task])
+            for entry in entries:
+                entry.pop('issue_title', None)
+            if baseline is None:
+                return coordinator_comment_fields(task, caller, coverage='snapshot', entries=entries)
+            at = baseline.get('created_at')
+            coverage, selected, *_ = newer_selection({'entries': entries}, None, at)
+            return coordinator_comment_fields(task, caller, at, coverage, selected)
+        except (ValueError, TypeError, KeyError):
+            return coordinator_comment_fields(task, caller)
+
+    def _assignee_comment_pending(self, task, comment_caller=None):
         from briefing import pending_other_comments, same_activity_actor, comment_author_allowed
         from review_workflow import EXTRA
         owner = task.get('assignee')
@@ -2833,10 +2860,14 @@ class InProcessBackend:
             entries.append(dict(entry_id=identity, kind='comment' if action == 'comment' else 'event',
                                 body=event.get('detail'), author=event.get('actor')))
             if action in ('checkpoint-added', 'respond') and same_activity_actor(event.get('actor'), owner):
+                if action == 'checkpoint-added' and comment_caller is not None and same_activity_actor(
+                        event.get('actor'), comment_caller):
+                    continue
                 acknowledged = identity
         return pending_other_comments(entries, owner, acknowledged=acknowledged,
             authority=lambda author: comment_author_allowed(author, operators=(), authority=self.service.state,
-                                                           project=task.get('project_id')))
+                                                           project=task.get('project_id')),
+            comment_caller=comment_caller)
 
     def _wait_activity_marker(self, task):
         """The stable wait marker of one in-process task (kittrial-5bb.369).
@@ -2930,7 +2961,7 @@ class InProcessBackend:
                 'omitted': max(0, len(remaining) - NEWER_MAX),
                 'note': 'Event history has no per-entry digests. Reading clears nothing; reconcile with task history.'}
 
-    def lanes_read(self, project_id, principal, args, actor, scope='own'):
+    def lanes_read(self, project_id, principal, args, actor, scope='own', comment_caller=None):
         """One page of the lanes board over this backend's own rows (kittrial-5bb.263).
 
         The board's aging and its three flags live in ``lanes.py`` only, so this backend
@@ -2977,7 +3008,7 @@ class InProcessBackend:
                           now=datetime.fromtimestamp(self.service._now(), tz=timezone.utc),
                           operators=operators, journal=None, scope=scope,
                           project=project_id, authority_state=self.service.state,
-                          extra_live_sessions=extra_live_sessions)
+                          extra_live_sessions=extra_live_sessions, comment_caller=comment_caller)
 
     def coordinator_wait(self, project_id, principal, idle_minutes, comments=False):
         """The disposable model's queue and board at one locked state."""
@@ -2986,8 +3017,9 @@ class InProcessBackend:
         from work import move_decision
         with self.service.store.lock:
             actor = self.service.bind_actor(principal, None)
+            queue = self.review_queue(project_id, comment_caller=actor) if comments else self.review_queue(project_id)
             rows = []
-            for item in self.review_queue(project_id)['items']:
+            for item in queue['items']:
                 row = waiting.normalize_item(dict(item, task=item['id']))
                 row['whose_move'], _text, row['next_actor'] = move_decision(
                     row['review_state'], row['task'], claim_limit.actor_holds(row['owner'], actor),
@@ -2996,8 +3028,11 @@ class InProcessBackend:
                     comment_pending=attention_field(item, 'assignee_comment_pending') is True)
                 rows.append(row)
             pointers = waiting.comment_pointers(self._project_rows(project_id), actor) if comments else None
+            board_kwargs = {'scope': 'all'}
+            if comments:
+                board_kwargs['comment_caller'] = actor
             board = self.lanes_read(project_id, principal, ['--idle-minutes', str(idle_minutes),
-                                    '--limit', str(LANES_LIMIT_MAX)], actor, scope='all')
+                                    '--limit', str(LANES_LIMIT_MAX)], actor, **board_kwargs)
             filtered = self.service.filter_coordinator_wait_lanes(project_id, board)
             view = waiting.coordinator_view(rows, filtered, pointers)
             nudge_by_actor = {
@@ -3017,7 +3052,7 @@ class InProcessBackend:
                             row['nudge'] = dict(nudge_by_actor[key])
             return view
 
-    def review_queue(self, project_id):
+    def review_queue(self, project_id, comment_caller=None):
         """Every task with current work, highest-attention review states first.
 
         Mirrors ``work.queue``: a closed task stays listed only while its review is
@@ -3038,7 +3073,8 @@ class InProcessBackend:
                 review['open_requests'],
                 pending_request_ids=[r['id'] for r in review['requests'] if r['status'] == 'open'],
                 waiting_since=review['latest_at'],
-                attention=self._agent_fields(task, review),
+                attention=(self._agent_fields(task, review) if comment_caller is None
+                           else self._agent_fields(task, review, comment_caller)),
                 recommended_by=[r['author'] for r in review['recommendations']],
                 contribution_author=(review['contribution'] or {}).get('author'),
                 claimable=claimable_task(task, review,
