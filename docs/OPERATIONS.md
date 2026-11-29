@@ -3644,3 +3644,8 @@ state. No schema cache, interface verifier or runtime registry is introduced her
 - **Sidecar backup and restore (`backups/<pid>.standards.json`):** `admin.py backup` writes `<project>/.standards/` into `backups/<pid>.standards.json` (keeping `.coordination.json`'s frozen path allowlist rollback-compatible), and `admin.py restore-new` restores it unless `--without-standards` is supplied.
 - **Host operator trust boundary:** `admin.py standards ...` (`put`, `rule-edit`, `draft-decide`, `set-gate`, `record-commit`, `waive`, `owner-departed`) trusts the host shell and checks `--actor` against configured operators. Agent worker lanes must never run as the kit user on the coordination host; connect agents only via the confined SSH `endpoint.py` or HTTP credentials.
 
+## Waiting list unreadable-task handling (`waits-unreadable`)
+
+- **Shared fail-visible reporting across `work lanes` and `waiting` (kittrial-5bb.613):** When a single task holds a comment with an unparseable `created_at` or a missing comment `id`, neither `work lanes` nor `waiting` / `waiting --metrics` fails the whole project read. Both surfaces use the same flag (`waits-unreadable`) and sanitized reason (`<task> comment <cid>: created_at is not ISO-8601` or `<task>: waits could not be read`, one printable line <=240 chars, never emitting the raw malformed timestamp). On `waiting` and `waiting --metrics`, unreadable tasks appear in the additive top-level `unreadable` list (`unreadable_count`) outside `items`, `total`, `silent`, and metrics buckets; `own` scope sees only its own tasks, `--on-me` surfaces them to coordinators, the lane's owner, and the holder, `--all`/`--metrics` show all in scope, and `--role coordinator` shows them while other roles return `[]`.
+
+
