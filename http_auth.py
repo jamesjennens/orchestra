@@ -158,34 +158,11 @@ RECORD_STORE_SUFFIX = '.records.sqlite3'
 #: keys, never under ``credentials`` / ``credential_tokens``, so an older kit's one lookup cannot find it. In memory
 #: the store merges them back, so every reader of the credentials sees one set.
 FENCED_KEYS = ('fenced_credentials', 'fenced_credential_tokens')
-#: Beside the state file while it holds fenced credentials: the sha256 of the last state text this kit wrote, and
-#: of the one it is about to write (condition 2 of kittrial-5bb.607). A state file with any other text was written
-#: by another kit or restored by one, so every fenced credential is suspended until an operator decides.
-WRITER_SUFFIX = '.writer.json'
-CREDENTIAL_SUSPENDED_MESSAGE = (
-    'This credential is suspended: the web service state was written or restored by another kit since it was '
-    'issued. An operator confirms or revokes it with admin.py fenced-credentials.')
-
-
-def is_fenced(credential):
-    """Whether a credential record carries a fenced scope (kittrial-5bb.607)."""
-    return isinstance(credential, dict) and bool(FENCED_SCOPES.intersection(credential.get('scopes') or []))
-
-
-def merge_fenced(data):
-    """Move a state document's fenced collections into its credentials, in place. Returns their ids."""
-    fenced = data.pop('fenced_credentials', None)
-    tokens = data.pop('fenced_credential_tokens', None)
-    fenced = {} if fenced is None else fenced
-    tokens = {} if tokens is None else tokens
-    if not isinstance(fenced, dict) or not isinstance(tokens, dict) or \
-            not all(isinstance(record, dict) for record in fenced.values()):
-        raise ValueError('Unsupported or corrupt service store schema: the fenced credentials are damaged')
-    if set(fenced) & set(data['credentials']) or set(tokens) & set(data['credential_tokens']):
-        raise ValueError('A credential is recorded both fenced and unfenced in the service store; nothing was loaded')
-    data['credentials'].update(fenced)
-    data['credential_tokens'].update(tokens)
-    return set(fenced)
+# kittrial-5bb.607 r2: the writer record and the one read-only state loader live in http_authority, which the
+# endpoint shares; the Store adds the writes (the record before and after each replace) and saves a suspension.
+from http_authority import (CREDENTIAL_SUSPENDED_MESSAGE, WRITER_KIT, WRITER_SCHEMA, WRITER_SUFFIX,  # noqa: E402
+                            is_fenced, mark_suspended, merge_fenced, parse_state_document, read_writer_record,
+                            writer_entry, writer_trusted_entry)
 
 
 def split_fenced(state):
@@ -203,31 +180,15 @@ def split_fenced(state):
     return document, True
 
 
-def state_digest(text):
-    return hashlib.sha256(text.encode('utf-8')).hexdigest()
-
-
-def read_writer_record(path):
-    """The digests the writer record beside ``path`` accepts, or None when there is none or it is unreadable."""
-    try:
-        record = json.loads(Path(str(path) + WRITER_SUFFIX).read_text(encoding='utf-8'))
-    except (OSError, ValueError):
-        return None
-    digests = record.get('digests') if isinstance(record, dict) else None
-    if not isinstance(digests, list) or not all(isinstance(item, str) for item in digests):
-        return None
-    return set(digests)
-
-
-def write_writer_record(path, digests):
-    """Write the writer record beside ``path`` atomically, mode 0600, before the state file is replaced."""
+def write_writer_record(path, entries):
+    """Write the schema-2 writer record beside ``path`` atomically, mode 0600 (kittrial-5bb.607 r2)."""
     target = Path(str(path) + WRITER_SUFFIX)
     temporary = target.with_name('%s.%d.%s.tmp' % (target.name, os.getpid(), secrets.token_hex(4)))
-    text = json.dumps({'schema_version': 1, 'kit': 'kittrial-5bb.607',
-                       'digests': [item for item in digests if item]}) + '\n'
+    text = json.dumps({'schema_version': WRITER_SCHEMA, 'kit': WRITER_KIT,
+                       'entries': [dict(entry) for entry in entries if entry]}) + '\n'
     try:
         descriptor = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(descriptor, 'w', encoding='utf-8') as handle:
+        with os.fdopen(descriptor, 'w', encoding='utf-8', newline='\n') as handle:
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
@@ -240,15 +201,59 @@ def write_writer_record(path, digests):
         raise
 
 
-def suspend_fenced(credentials, ids, moment):
-    """Suspend each named fenced credential that is not revoked. Returns how many it suspended."""
-    count = 0
-    for key in sorted(ids):
-        record = credentials.get(key)
-        if isinstance(record, dict) and not record.get('revoked') and not record.get('suspended'):
-            record['suspended'] = {'at': now_iso(moment), 'reason': 'written or restored by another kit'}
-            count += 1
-    return count
+def settled_entry(path, data):
+    """The writer entry of the file at ``path`` holding ``data``, stat'ed now: after its handle is closed and,
+    for the confirm, after the replace (VERIFIED condition 1: NTFS may move LastWriteTime at close)."""
+    return writer_entry(data, os.stat(str(path)))
+
+
+def write_state_bytes(path, data, trusted, fenced, replace=None):
+    """Replace the state file at ``path`` with ``data`` the way every kit writer of this kit does (r2, items 1-2).
+
+    1. write a unique temporary and fsync it, and close it; 2. stat it (its identity survives the rename);
+    3. while there are fenced credentials, write the pending record: ``trusted`` (the current file's entry when
+    the caller trusted it) and the new entry, so a stop anywhere is no alarm; 4. replace; 5. confirm the record
+    to the new entry alone, stat'ed after the replace. Nothing after the replace raises: a failed confirm keeps
+    the pending record, which still names the new file. Returns the new entry (None when no record is kept).
+    """
+    path = Path(path)
+    temporary = path.with_name('%s.%d.%s.tmp' % (path.name, os.getpid(), secrets.token_hex(4)))
+    replace = replace or (lambda source: os.replace(str(source), str(path)))
+    try:
+        descriptor = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, 'wb') as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        pending = settled_entry(temporary, data) if fenced else None
+        if fenced:
+            write_writer_record(path, [trusted, pending] if trusted and trusted != pending else [pending])
+        replace(temporary)
+    except BaseException:
+        try:
+            os.unlink(str(temporary))
+        except OSError:
+            pass
+        raise
+    if not fenced:
+        return None
+    return confirm_writer_record(path, data, pending)
+
+
+def confirm_writer_record(path, data, pending):
+    """Step 5: the record names the replaced file alone. Never raises; returns the entry the record now trusts."""
+    try:
+        written = settled_entry(path, data)
+        write_writer_record(path, [written])
+        return written
+    except Exception as error:                     # the pending pair stays; it names this file too
+        try:
+            print('The writer record of %s was not confirmed (%s); the pending record names the new file.'
+                  % (ascii(str(path)), ascii(str(error)[:200])), file=sys.stderr, flush=True)
+        except (OSError, ValueError):
+            pass
+        return pending
+
 
 # Personal-agent bounds and defaults (kittrial-5bb.22). An agent is a personal
 # identity owned by one user, not a project role; every field is a bounded,
@@ -1154,12 +1159,16 @@ class Store:
         #: kittrial-5bb.592 r2: the bytes of the image this store last loaded or wrote, the base a reconcile
         #: diffs this process's unsaved memory against.
         self._durable = None
-        #: The sha256 of the state text this store last read or wrote (kittrial-5bb.607).
-        self.written_digest = None
+        #: kittrial-5bb.607 r2: the writer-record entry of the file this store last loaded and trusted, or wrote;
+        #: None after a load it did not trust (a suspending load never carries the foreign entry forward).
+        self._trusted_entry = None
+        #: The fenced credentials a load just suspended, to be saved at once (VERIFIED condition 6).
+        self._suspended_unsaved = []
         self.state = self._load()
         if self.state['cursor_key'] is None:
             self.state['cursor_key'] = secrets.token_hex(32)
             self.save()
+        self._save_suspension()
         self.records = RecordStore(
             self.path.with_name(self.path.name + RECORD_STORE_SUFFIX),
             clock=lambda: self.clock())
@@ -1188,16 +1197,19 @@ class Store:
         except FileNotFoundError:
             if self._path_identity() is not None:
                 raise ValueError('The service state changed while opening') from None
-            return None, None, None
+            return None, None, None, None
         try:
-            identity = self._identity(os.fstat(handle.fileno()))
+            info = os.fstat(handle.fileno())
+            identity = self._identity(info)
             raw = handle.read()
             if identity != self._path_identity() or len(raw) != identity[-1]:
                 raise ValueError('The service state changed while reading')
+            # kittrial-5bb.607 r2: the file's bytes and identity, from the descriptor the bytes were read from.
+            entry = writer_entry(raw, info)
             if self._stat_fast_path:
                 pin, handle = handle, None
-                return identity, raw, pin
-            return hashlib.sha256(raw).digest(), raw, None
+                return identity, raw, pin, entry
+            return hashlib.sha256(raw).digest(), raw, None, entry
         finally:
             if handle is not None:
                 handle.close()
@@ -1236,8 +1248,9 @@ class Store:
         return data
 
     def _load(self, image=None):
-        generation, raw, pin = self._read_image() if image is None else image
+        generation, raw, pin, entry = self._read_image() if image is None else image
         if raw is None:
+            self._trusted_entry = None
             return _blank_state()
         try:
             data = self._parse(raw)
@@ -1248,7 +1261,53 @@ class Store:
             raise
         self._pin_generation(generation, held)
         self._durable = raw
+        self._check_writer(data, entry)
         return data
+
+    def _check_writer(self, data, entry):
+        """kittrial-5bb.607 r2: trust the loaded file only when the writer record names its bytes AND identity.
+
+        Otherwise every live fenced credential is suspended, with one ``credential.suspend`` audit event, and the
+        store saves it at once (:meth:`_save_suspension`), so the suspension and its audit are durable. A load
+        that suspends trusts nothing, so its own save records only its own new file, never the foreign one.
+        """
+        trusted = writer_trusted_entry(self.path, entry)
+        fenced = {key for key, record in data['credentials'].items() if is_fenced(record)}
+        self._trusted_entry = trusted
+        if not fenced or trusted is not None:
+            return []
+        marked = mark_suspended(data['credentials'], fenced, now_iso(self.clock()))
+        if marked:
+            data['audit'].append({
+                'time': now_iso(self.clock()), 'request_id': None, 'user_id': None, 'actor': None,
+                'credential_id': None, 'project_id': None, 'action': 'credential.suspend', 'outcome': 'committed',
+                'reason': ('%d fenced: %s; %s' % (len(marked), ', '.join(marked[:10]) + (' ...' if len(marked) > 10
+                                                                                       else ''),
+                                                    'the state file was written or restored by another kit'))[:200]})
+            self._suspended_unsaved = marked
+            try:
+                print('The service state was written or restored by another kit: %d fenced credential(s) are '
+                      'suspended until an operator confirms or revokes them (admin.py fenced-credentials).'
+                      % len(marked), file=sys.stderr, flush=True)
+            except (OSError, ValueError):
+                pass
+        return marked
+
+    def _save_suspension(self):
+        """Save a suspension a load just made (condition 6). A save that cannot run now leaves it in memory, unsaved,
+        and refused all the same; the next save writes it."""
+        if not self._suspended_unsaved:
+            return
+        try:
+            self.save()
+        except (TimeoutError, OSError) as error:
+            try:
+                print('busy: the suspension was not saved yet (%s); it holds in memory.' % ascii(str(error)[:200]),
+                      file=sys.stderr, flush=True)
+            except (OSError, ValueError):
+                pass
+            return
+        self._suspended_unsaved = []
 
     def _read_unlocked(self):
         """One bounded read without <state>.lock, where the fast path is off (Windows, macOS).
@@ -1297,31 +1356,40 @@ class Store:
             if self._warm_generation():
                 return
             try:
-                if self._stat_fast_path:
-                    with file_lock(str(self.path) + '.lock', timeout=timeout, shared=True):
-                        current = self._path_identity()
-                        if current == self._generation:
-                            return
-                        if current is None or not reload:
-                            raise busy()
-                        if self.unsaved_since is None:
-                            self._adopt(self._read_image())
-                            return
-                else:
-                    # kittrial-5bb.592 r2 (windows-read-lock): msvcrt has no shared lock, so a read here takes
-                    # none and relies on the atomic replace instead, as the Linux fast path does.
-                    image = self._read_unlocked()
-                    if image[0] == self._generation:
-                        return
-                    if image[0] is None or not reload:
-                        raise busy()
-                    if self.unsaved_since is None:
-                        self._adopt(image)
-                        return
-                # A newer image, and memory holds what the file does not: reconcile, never refuse for good.
-                self._reconcile(timeout)
+                self._refresh_locked(reload, timeout)
             except (OSError, ValueError, RecursionError):
                 raise busy() from None
+            finally:
+                # kittrial-5bb.607 r2 (condition 6): a reload that suspended saves it at once, after the shared
+                # file lock above is released.
+                if self._suspended_unsaved:
+                    self._save_suspension()
+
+    def _refresh_locked(self, reload, timeout):
+        """The body of :meth:`refresh_authority`, under ``self.lock``."""
+        if self._stat_fast_path:
+            with file_lock(str(self.path) + '.lock', timeout=timeout, shared=True):
+                current = self._path_identity()
+                if current == self._generation:
+                    return
+                if current is None or not reload:
+                    raise busy()
+                if self.unsaved_since is None:
+                    self._adopt(self._read_image())
+                    return
+        else:
+            # kittrial-5bb.592 r2 (windows-read-lock): msvcrt has no shared lock, so a read here takes
+            # none and relies on the atomic replace instead, as the Linux fast path does.
+            image = self._read_unlocked()
+            if image[0] == self._generation:
+                return
+            if image[0] is None or not reload:
+                raise busy()
+            if self.unsaved_since is None:
+                self._adopt(image)
+                return
+        # A newer image, and memory holds what the file does not: reconcile, never refuse for good.
+        self._reconcile(timeout)
 
     def _reconcile(self, timeout):
         """Carry this process's unsaved narrowings and audit onto the newer image, and write it (r2, unsaved-wedge).
@@ -1332,7 +1400,7 @@ class Store:
         was, so the next request boundary tries again.
         """
         with file_lock(str(self.path) + '.lock', timeout=timeout):
-            generation, raw, pin = self._read_image()
+            generation, raw, pin, entry = self._read_image()
             if pin is not None:
                 self._close_pin(pin)
             if generation is None or self._durable is None:
@@ -1342,6 +1410,9 @@ class Store:
                 return
             theirs = self._parse(raw)
             mine = self.state
+            trusted_before = self._trusted_entry
+            # kittrial-5bb.607 r2: another kit's file is checked here too; a suspension rides on this write.
+            self._check_writer(theirs, entry)
             carried, dropped = reconcile_states(self._parse(self._durable), mine, theirs)
             listed = dropped[:RECONCILE_LISTED] + (['...'] if len(dropped) > RECONCILE_LISTED else [])
             reason = 'dropped %d: %s; carried %d' % (len(dropped), ', '.join(listed) or '-', len(carried))
@@ -1354,7 +1425,9 @@ class Store:
                 self._write()
             except BaseException:
                 self.state = mine
+                self._trusted_entry = trusted_before
                 raise
+            self._suspended_unsaved = []
             try:
                 print('Another writer changed the service state while this process held unsaved changes; '
                       'they were reconciled onto it: %s' % ascii(reason[:2000]), file=sys.stderr, flush=True)
@@ -1502,16 +1575,22 @@ class Store:
         state = self.state if activity is None else activity.state
         if len(state['audit']) > AUDIT_LIMIT:
             state = dict(state, audit=state['audit'][-AUDIT_LIMIT:])
-        # kittrial-5bb.607: fenced credentials go under their own keys, and while there are any the writer record
-        # names this text before the replace, beside the text already there, so a stop between the two is no alarm.
+        # kittrial-5bb.607: fenced credentials go under their own keys. While there are any, the writer record names
+        # the file this store trusted and the new one before the replace, and the new one alone after it (r2): the
+        # bytes are hashed exactly as written, and each identity is stat'ed after its handle is closed.
         state, fenced = split_fenced(state)
-        text = json.dumps(state, ensure_ascii=False, indent=2) + '\n'
+        data = (json.dumps(state, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
         pin = held = None
+        pending = None
         try:
-            with open(temporary, 'w', encoding='utf-8', newline='\n') as handle:
-                handle.write(text)
+            with open(temporary, 'wb') as handle:
+                handle.write(data)
                 handle.flush()
                 os.fsync(handle.fileno())
+            if fenced:
+                pending = settled_entry(temporary, data)
+                trusted = self._trusted_entry
+                write_writer_record(self.path, [trusted, pending] if trusted and trusted != pending else [pending])
             pinned = None
             if self._stat_fast_path:
                 pin = open_regular(temporary)
@@ -1519,7 +1598,7 @@ class Store:
                 held = self._hold_pin(pin)
                 pinned, pin = pin, None
             else:
-                generation = hashlib.sha256(text.encode('utf-8')).digest()
+                generation = hashlib.sha256(data).digest()
             if activity is not None:
                 activity.check()
             self._replace(temporary)
@@ -1540,7 +1619,9 @@ class Store:
             except (OSError, ValueError):
                 pass
         self._pin_generation(generation, held)
-        self._durable = text.encode('utf-8')
+        self._durable = data
+        # The record names the replaced file alone (confirm_writer_record never raises).
+        self._trusted_entry = confirm_writer_record(self.path, data, pending) if fenced else None
         # Saved. Nothing after the replace may raise (review of kittrial-5bb.487 F2): a log stream
         # that is closed or broken must not turn a written state into a failed save.
         if self.unsaved_since is not None:
@@ -2920,6 +3001,9 @@ class Service:
                 raise unauthenticated(CREDENTIAL_EXPIRED_MESSAGE)
             if credential['revoked']:
                 raise unauthenticated(CREDENTIAL_REVOKED_MESSAGE)
+            if credential.get('suspended'):
+                # kittrial-5bb.607 r2 (item 3d): the same refusal as authenticate, at every request boundary.
+                raise unauthenticated(CREDENTIAL_SUSPENDED_MESSAGE)
             if self._credential_expired(credential, moment):
                 raise unauthenticated(CREDENTIAL_EXPIRED_MESSAGE)
             user = self.state['users'].get(credential['user_id'])
@@ -3568,10 +3652,14 @@ class Service:
             if isinstance(raw, (int, float)) and not isinstance(raw, bool):
                 raw_remaining = raw - self._raw_now()
                 remaining = raw_remaining if remaining is None else min(remaining, raw_remaining)
-        return {'id': credential['id'],
+        view = {'id': credential['id'],
                 'expires_at': now_iso(deadline) if deadline is not None else None,
                 'working': bool(working), 'revoked': bool(credential.get('revoked')),
                 'expires_soon': bool(working and remaining is not None and remaining <= 7 * 86400)}
+        # kittrial-5bb.607 r2 (item 3b): suspended is its own state, never shown as expired.
+        if isinstance(credential.get('suspended'), dict):
+            view['suspended'] = {'at': credential['suspended'].get('at'), 'reason': credential['suspended'].get('reason')}
+        return view
 
     def credential_view(self, credential, moment=None):
         stamp = self._pending_activity.get(('credential', credential['id']))
@@ -4131,9 +4219,12 @@ class Service:
                 if c.get('agent_id') == agent['id']]
 
     def _credential_live(self, credential, moment=None):
-        """Whether a credential still works: not revoked, and not expired on either clock."""
+        """Whether a credential still works: not revoked, not suspended (kittrial-5bb.607 r2), and not expired on
+        either clock. A suspended one is therefore not extended, not counted toward AGENT_MAX_CREDENTIALS and not
+        read for an agent's inferred scopes, until an operator confirms it."""
         moment = self._expiry_now() if moment is None else moment
-        return not credential.get('revoked') and not self._credential_expired(credential, moment)
+        return not credential.get('revoked') and not credential.get('suspended') and \
+            not self._credential_expired(credential, moment)
 
     def _scope_names(self, scopes):
         """A caller's list of scopes as a tuple in the order given, or None when none was sent.
@@ -4203,6 +4294,11 @@ class Service:
         return (credential.get('agent_issued_raw', credential.get('issued_raw')) or 0,
                 credential.get('created_at') or '', credential.get('id') or '')
 
+    @staticmethod
+    def _suspended_kept(credential):
+        """A suspended credential that is not revoked: it waits for an operator (kittrial-5bb.607 r2)."""
+        return isinstance(credential.get('suspended'), dict) and not credential.get('revoked')
+
     def _prune_agent_credentials(self, agent, moment=None):
         """Delete all but the newest few credentials of the agent that no longer work.
 
@@ -4213,7 +4309,9 @@ class Service:
         fixed AUDIT_LIMIT retention evicts it.
         """
         moment = self._expiry_now() if moment is None else moment
-        dead = sorted((c for c in self._agent_credentials(agent) if not self._credential_live(c, moment)),
+        # A suspended credential is kept, however old, until an operator confirms or revokes it (r2, item 3c).
+        dead = sorted((c for c in self._agent_credentials(agent)
+                       if not self._credential_live(c, moment) and not self._suspended_kept(c)),
                       key=self._credential_age)
         for credential in dead[:max(0, len(dead) - AGENT_DEAD_CREDENTIALS_KEPT)]:
             self.state['credentials'].pop(credential['id'], None)
@@ -4225,8 +4323,10 @@ class Service:
         moment = self._expiry_now() if moment is None else moment
         rows = sorted(self._agent_credentials(agent), key=self._credential_age)
         live = [c for c in rows if self._credential_live(c, moment)]
-        dead = [c for c in rows if not self._credential_live(c, moment)][-AGENT_DEAD_CREDENTIALS_KEPT:]
-        shown = sorted(live + dead, key=self._credential_age)
+        # kittrial-5bb.607 r2 (condition 4): a suspended credential is always shown, never cut by the dead tail.
+        held = [c for c in rows if self._suspended_kept(c)]
+        dead = [c for c in rows if not self._credential_live(c, moment) and not self._suspended_kept(c)]
+        shown = sorted(live + held + dead[-AGENT_DEAD_CREDENTIALS_KEPT:], key=self._credential_age)
         return [dict(self.credential_view(c, moment=moment), working=self._credential_live(c, moment)) for c in shown]
 
     # -- an agent's history (kittrial-5bb.365) ---------------------------------------
@@ -6804,6 +6904,8 @@ class Service:
             if not isinstance(credential, dict) or credential.get('agent_id') != agent['id'] or \
                     credential.get('user_id') != agent['owner'] or credential.get('project_id') is not None:
                 raise not_found('Credential not found')
+            if credential.get('suspended') and not credential.get('revoked'):
+                raise conflict(CREDENTIAL_SUSPENDED_MESSAGE)
             if not self._credential_live(credential):
                 raise conflict('An expired or revoked credential cannot be extended; issue a new secret')
             return agent, credential
@@ -7040,5 +7142,9 @@ class Service:
 
     # -- HTTP-facing copies (never expose secrets) -----------------------------
     def export_state(self):
-        """A backup-safe snapshot with no plaintext secret is ever stored anyway."""
-        return json.loads(json.dumps(self.state))
+        """A backup-safe snapshot (no plaintext secret is ever stored anyway), in the document shape the Store
+        writes (kittrial-5bb.607 r2, item 4): fenced credentials under their own keys, so an older kit that
+        restores this export still cannot find them."""
+        with self.store.lock:
+            document, _fenced = split_fenced(self.state)
+            return json.loads(json.dumps(document))

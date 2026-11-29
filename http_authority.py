@@ -1230,7 +1230,7 @@ def decide(state, request, *, now=None, allow_self_user=None):
             raise deny(401, 'unauthenticated', CREDENTIAL_REVOKED_MESSAGE)
         if credential.get('suspended'):
             # kittrial-5bb.607 condition 2: a fenced credential suspended after another kit wrote the state.
-            raise deny(401, 'unauthenticated', 'This credential is suspended until an operator confirms or revokes it')
+            raise deny(401, 'unauthenticated', CREDENTIAL_SUSPENDED_MESSAGE)
         if credential_stored_expired(credential, moment) or \
                 credential_age_expired(credential, moment):
             raise deny(401, 'unauthenticated', CREDENTIAL_EXPIRED_MESSAGE)
@@ -1408,23 +1408,198 @@ def file_lock(path, timeout=60.0, poll=0.02, shared=False):
         handle.close()
 
 
-def read_state(path):
-    """Read the durable authority/state document, or raise :class:`AuthorityDenied`."""
+# ------------------------------------------------------- fenced credentials and the writer record
+#: kittrial-5bb.607 r2. Beside the state file while it holds fenced credentials: what this kit last wrote, as the
+#: file's bytes AND its identity on disk. Every kit writer replaces the state file atomically, so even an older
+#: kit's restore of byte-equal content gives a new inode and mtime, which an older kit cannot reproduce. A loaded
+#: file is trusted only when one entry matches its sha256, device, size, mtime and inode (st_ino 0, which some
+#: filesystems report, compares sha256, device, size and mtime only). Unkeyed: it stops an unaware older kit, not a
+#: person who can already write the state file.
+WRITER_SUFFIX = '.writer.json'
+WRITER_SCHEMA = 2
+WRITER_KIT = 'kittrial-5bb.607'
+WRITER_MAX_ENTRIES = 2
+WRITER_RECORD_LIMIT = 4096
+_WRITER_ENTRY_KEYS = frozenset({'sha256', 'dev', 'ino', 'mtime_ns', 'size'})
+_SHA256_HEX = re.compile(r'[0-9a-f]{64}')
+CREDENTIAL_SUSPENDED_MESSAGE = (
+    'This credential is suspended: the web service state was written or restored by another kit since it was '
+    'issued. An operator confirms or revokes it with admin.py fenced-credentials.')
+SUSPEND_REASON = 'written or restored by another kit'
+
+
+def is_fenced(credential):
+    """Whether a credential record carries a fenced scope (kittrial-5bb.607)."""
+    return isinstance(credential, dict) and bool(FENCED_SCOPES.intersection(credential.get('scopes') or []))
+
+
+def writer_entry(raw, info):
+    """The writer-record entry for file bytes ``raw`` whose ``os.stat``/``os.fstat`` result is ``info``."""
+    return {'sha256': hashlib.sha256(raw).hexdigest(), 'dev': int(info.st_dev), 'ino': int(info.st_ino),
+            'mtime_ns': int(info.st_mtime_ns), 'size': int(info.st_size)}
+
+
+def _writer_int(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def parse_writer_record(text):
+    """The entries of a writer record, or None for anything but exactly the schema-2 shape (None suspends)."""
     try:
-        from admin import read_regular_text
-        text = read_regular_text(Path(os.path.realpath(str(path))))
+        record = json.loads(text)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    if not isinstance(record, dict) or set(record) != {'schema_version', 'kit', 'entries'} or \
+            record['schema_version'] != WRITER_SCHEMA or isinstance(record['schema_version'], bool) or \
+            not isinstance(record['kit'], str):
+        return None
+    entries = record['entries']
+    if not isinstance(entries, list) or not 1 <= len(entries) <= WRITER_MAX_ENTRIES:
+        return None
+    for entry in entries:
+        if not isinstance(entry, dict) or set(entry) != _WRITER_ENTRY_KEYS or \
+                not isinstance(entry['sha256'], str) or not _SHA256_HEX.fullmatch(entry['sha256']) or \
+                not all(_writer_int(entry[key]) for key in ('dev', 'ino', 'mtime_ns', 'size')):
+            return None
+    return entries
+
+
+def read_writer_record(path):
+    """The entries of the writer record beside ``path``, or None when there is none or it is not exactly valid."""
+    try:
+        from regular_file import read_regular_text as read
+        text = read(Path(str(path) + WRITER_SUFFIX), limit=WRITER_RECORD_LIMIT)
+    except (OSError, ValueError):
+        return None
+    return parse_writer_record(text)
+
+
+def writer_entries_match(entry, recorded):
+    """Whether a loaded file's entry is the recorded one: bytes and identity, never the bytes alone."""
+    if entry is None or recorded is None:
+        return False
+    if any(entry[key] != recorded[key] for key in ('sha256', 'dev', 'mtime_ns', 'size')):
+        return False
+    # Some filesystems report st_ino 0 for every file; there the identity is device, size and mtime. That accepts a
+    # copy that preserves the mtime on a filesystem whose mtime is coarse (docs/OPERATIONS.md, "Fenced credentials").
+    return entry['ino'] == recorded['ino'] or (entry['ino'] == 0 and recorded['ino'] == 0)
+
+
+def writer_trusted_entry(path, entry):
+    """The record's entry that ``entry`` matches, or None (no record, a damaged one, or no match)."""
+    for recorded in read_writer_record(path) or ():
+        if writer_entries_match(entry, recorded):
+            return recorded
+    return None
+
+
+def merge_fenced(data):
+    """Move a state document's fenced collections into its credentials, in place. Returns their ids.
+
+    Refuses (ValueError, never TypeError) anything but a map of id to record and a map of token to id whose
+    every token targets a record on its own side, and an id or token on both sides.
+    """
+    credentials, tokens_ordinary = data.get('credentials'), data.get('credential_tokens')
+    if not isinstance(credentials, dict) or not isinstance(tokens_ordinary, dict):
+        raise ValueError('Unsupported or corrupt service store schema: the credentials are damaged')
+    fenced = data.pop('fenced_credentials', None)
+    tokens = data.pop('fenced_credential_tokens', None)
+    fenced = {} if fenced is None else fenced
+    tokens = {} if tokens is None else tokens
+    damaged = ValueError('Unsupported or corrupt service store schema: the fenced credentials are damaged')
+    if not isinstance(fenced, dict) or not isinstance(tokens, dict):
+        raise damaged
+    for key, record in fenced.items():
+        if not isinstance(key, str) or not isinstance(record, dict):
+            raise damaged
+    for digest, key in tokens.items():
+        if not isinstance(digest, str) or not isinstance(key, str) or key not in fenced:
+            raise damaged
+    if set(fenced) & set(credentials) or set(tokens) & set(tokens_ordinary):
+        raise ValueError('A credential is recorded both fenced and unfenced in the service store; nothing was loaded')
+    for digest, key in tokens_ordinary.items():
+        if isinstance(key, str) and key in fenced:
+            raise ValueError('An ordinary credential token names a fenced credential in the service store; '
+                             'nothing was loaded')
+    credentials.update(fenced)
+    tokens_ordinary.update(tokens)
+    return set(fenced)
+
+
+def mark_suspended(credentials, ids, at):
+    """Suspend each named fenced credential that is not revoked, in memory. Returns the ids it suspended."""
+    marked = []
+    for key in sorted(ids):
+        record = credentials.get(key)
+        if isinstance(record, dict) and not record.get('revoked') and not record.get('suspended'):
+            record['suspended'] = {'at': at, 'reason': SUSPEND_REASON}
+            marked.append(key)
+    return marked
+
+
+def load_state_document(path, at=None):
+    """Read the state file read-only, the one way every reader of the authority does (kittrial-5bb.607 r2, item 7).
+
+    Returns ``(state, info)``. ``state`` holds one set of credentials (the fenced partition merged in); when the
+    file holds fenced credentials and the writer record does not name its bytes and identity, each live one is
+    marked suspended IN MEMORY (``at`` is the time written into the mark). Nothing is written: the service's
+    Store saves a suspension; an endpoint or an admin read only refuses. ``info`` has ``entry`` (the file's
+    writer entry), ``trusted`` (the matched recorded entry or None), ``fenced`` (ids) and ``suspended`` (ids).
+    Raises OSError when the file cannot be read and ValueError when it is not a state document.
+    """
+    from regular_file import read_regular_text as read
+    seen = []
+    raw = read(Path(os.path.realpath(str(path))), raw=True, validate=seen.append)
+    if not seen or len(raw) != seen[0].st_size:
+        raise ValueError('The service state changed while reading')
+    return parse_state_document(path, raw, seen[0], at=at)
+
+
+class StateUnsupported(ValueError):
+    """The state file is JSON but not this kit's state document (another schema, or not an object)."""
+
+
+def parse_state_document(path, raw, info, at=None):
+    """:func:`load_state_document` for bytes already read through a descriptor whose fstat is ``info``."""
+    state = json.loads(raw.decode('utf-8'))
+    if not isinstance(state, dict) or state.get('schema_version') != SCHEMA_VERSION:
+        raise StateUnsupported('Unsupported or corrupt service store schema')
+    state.setdefault('credentials', {})
+    state.setdefault('credential_tokens', {})
+    fenced = merge_fenced(state)
+    entry = writer_entry(raw, info)
+    trusted = writer_trusted_entry(path, entry)
+    suspended = []
+    if fenced and trusted is None:
+        stamp = at if at is not None else time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+        suspended = mark_suspended(state['credentials'], fenced, stamp)
+    return state, {'entry': entry, 'trusted': trusted, 'fenced': fenced, 'suspended': suspended}
+
+
+def read_state(path):
+    """Read the durable authority/state document, or raise :class:`AuthorityDenied`.
+
+    Through :func:`load_state_document` (kittrial-5bb.607 r2, item 7): the same credentials the service sees, the
+    fenced partition merged in, and a file another kit wrote leaves its fenced credentials suspended (refused).
+    """
+    from regular_file import read_regular_text as read
+    seen = []
+    try:
+        raw = read(Path(os.path.realpath(str(path))), raw=True, validate=seen.append)
     except OSError:
         raise deny(401, 'unauthenticated', 'Service authority state is unavailable')
-    except ValueError as error:
-        if isinstance(error, UnicodeError):
-            raise
+    except ValueError:
+        raise deny(401, 'unauthenticated', 'Service authority state is unavailable')
+    if not seen or len(raw) != seen[0].st_size:
         raise deny(401, 'unauthenticated', 'Service authority state is unavailable')
     try:
-        state = json.loads(text)
-    except ValueError:
-        raise deny(401, 'unauthenticated', 'Service authority state is unreadable')
-    if not isinstance(state, dict) or state.get('schema_version') != SCHEMA_VERSION:
+        state, _info = parse_state_document(path, raw, seen[0])
+    except UnicodeError:
+        raise                                   # as before (kittrial-5bb.426): not a denial
+    except StateUnsupported:
         raise deny(401, 'unauthenticated', 'Service authority state is unsupported')
+    except (ValueError, RecursionError):
+        raise deny(401, 'unauthenticated', 'Service authority state is unreadable')
     return state
 
 
