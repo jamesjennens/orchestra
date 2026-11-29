@@ -1199,6 +1199,74 @@ class WaitsUnreadable613Tests(unittest.TestCase):
                 self.assertEqual(u['flags'], ['waits-unreadable'])
                 self.assertEqual(u['waits_unreadable_reason'], held[0]['waits_unreadable_reason'])
 
+    def test_plan_shapes_4a_4c_4d_and_board_parity(self):
+        """kittrial-5bb.613 r2 (Opus SHOULD 1): pin the exact plan shapes 4A, 4C, and 4D
+        from 01a21101 §4 beside healthy siblings, with 4A (with holder checkpoint chain),
+        4C, and 4D all failing on main 4e3e4c79 and matching lanes.read on r2."""
+        reg = default_reg()
+        healthy = self._healthy_waiting_task('t-healthy-plan', LANE_A)
+
+        # Plan 4A (delivery without checkpoint chain): contribution + malformed plain comment
+        # does not call checkpoint_snapshot, so reads as normal delivery-awaiting-review wait.
+        with self.subTest(case='plan-4a-delivery-no-checkpoint'):
+            t4a_plain = make_task('t-plan-4a-nocp', LANE_B)
+            add_contribution(t4a_plain, 'c-4a-nc-contrib', BASE_NOW - timedelta(hours=3), author=LANE_B)
+            t4a_plain['comments'].append(make_comment('c-4a-nc-bad', 'malformed plain note', OTHER, '2026-13-45'))
+            for mode in (['--all'], ['--on-me'], ['--metrics', '--days=7']):
+                res = waits.read([healthy, t4a_plain], COORD, reg, mode, now=BASE_NOW, operators=[COORD], project=PROJECT)
+                self.assertEqual(res['unreadable'], [], mode)
+                self.assertEqual(res['unreadable_count'], 0, mode)
+                if '--metrics' not in mode:
+                    by_task = {item['task']: item for item in res['items']}
+                    self.assertIn('t-healthy-plan', by_task)
+                    self.assertIn('t-plan-4a-nocp', by_task)
+                    self.assertEqual(by_task['t-plan-4a-nocp']['source'], 'delivery-awaiting-review')
+
+        # Plan 4A (delivery with holder checkpoint chain + malformed plain comment),
+        # Plan 4C (waiting-on-coordinator + overdue expect_by + naive checkpoint created_at),
+        # Plan 4D (waiting-on-coordinator + overdue expect_by + garbage checkpoint created_at).
+        overdue_by = iso(BASE_NOW - timedelta(hours=1))
+        t4a_cp = make_task('t-plan-4a', LANE_B)
+        add_contribution(t4a_cp, 'c-4a-contrib', BASE_NOW - timedelta(hours=3), author=LANE_B)
+        add_checkpoint(t4a_cp, 'cp-4a', BASE_NOW - timedelta(hours=2), author=LANE_B)
+        add_lane_state(t4a_cp, 'ls-4a', 'cp-4a', BASE_NOW - timedelta(hours=2), author=LANE_B,
+                       state='working', waiting_on=None)
+        t4a_cp['comments'].append(make_comment('c-4a-bad', 'malformed plain note', OTHER, '2026-13-45'))
+
+        t4c = make_task('t-plan-4c', LANE_B)
+        add_checkpoint(t4c, 'cp-4c', '2026-11-21T10:00:00', author=LANE_B)
+        add_lane_state(t4c, 'ls-4c', 'cp-4c', BASE_NOW - timedelta(hours=2), author=LANE_B,
+                       state='waiting-on-coordinator', waiting_on='coordinator', expect_by=overdue_by)
+
+        t4d = make_task('t-plan-4d', LANE_B)
+        add_checkpoint(t4d, 'cp-4d', 'yesterday', author=LANE_B)
+        add_lane_state(t4d, 'ls-4d', 'cp-4d', BASE_NOW - timedelta(hours=2), author=LANE_B,
+                       state='waiting-on-coordinator', waiting_on='coordinator', expect_by=overdue_by)
+
+        for label, bad, bad_cid, bad_ts in [
+            ('plan-4a-delivery-with-checkpoint', t4a_cp, 'c-4a-bad', '2026-13-45'),
+            ('plan-4c-naive-checkpoint', t4c, 'cp-4c', '2026-11-21T10:00:00'),
+            ('plan-4d-garbage-checkpoint', t4d, 'cp-4d', 'yesterday'),
+        ]:
+            with self.subTest(case=label):
+                tid = bad['id']
+                board = lanes.read([healthy, bad], COORD, reg, [], now=BASE_NOW, operators=[COORD], project=PROJECT)
+                held = [h for item in board['items'] for h in item['held'] if h['task'] == tid]
+                self.assertEqual(len(held), 1)
+                expected_reason = f'{tid} comment {bad_cid}: created_at is not ISO-8601'
+                self.assertEqual(held[0]['waits_unreadable_reason'], expected_reason)
+                for mode in (['--all'], ['--on-me'], ['--metrics', '--days=7']):
+                    res = waits.read([healthy, bad], COORD, reg, mode, now=BASE_NOW, operators=[COORD], project=PROJECT)
+                    self.assertEqual(res['unreadable_count'], 1, mode)
+                    u = res['unreadable'][0]
+                    self.assertEqual(set(u.keys()), {'task', 'title', 'status', 'lane', 'actor', 'flags', 'waits_unreadable_reason'})
+                    self.assertEqual(u['task'], tid)
+                    self.assertEqual(u['flags'], ['waits-unreadable'])
+                    self.assertEqual(u['waits_unreadable_reason'], expected_reason)
+                    self.assertNotIn(bad_ts, u['waits_unreadable_reason'])
+                    if '--metrics' not in mode:
+                        self.assertEqual([item['task'] for item in res['items']], ['t-healthy-plan'])
+
 
 if __name__ == '__main__':
     unittest.main()
