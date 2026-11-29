@@ -168,9 +168,9 @@ def _attribution_verified(record, author, operators):
     if (author != named_actor or named_area != record.get('owner_project')
             or http_actor_id(named_actor) is not None or http_actor_like(named_actor)):
         return False
-    if operators is not None and named_actor not in operators:
-        return False
-    return True
+    if operators is None:
+        return None
+    return named_actor in operators
 
 
 def validate_entry(record):
@@ -283,14 +283,14 @@ def view(entry, entries=(), verification=None, operators=None):
         author = entry.get('accepted_proposer') if entry.get('record') else entry.get('proposed_by')
         verified = _attribution_verified(record, author, operators)
         extra['attribution_verified'] = verified
-        if not verified and entry.get('record') is not None:
+        if verified is not True and entry.get('record') is not None:
             warnings.append({'code': 'unverified-attribution',
                              'detail': 'accepted record attribution does not match a verified eligible host operator author'})
     if isinstance(proposed, dict) and 'attribution' in proposed:
         extra['proposed_attribution'] = proposed['attribution']
         verified = _attribution_verified(proposed, entry.get('proposed_by'), operators)
         extra['proposed_attribution_verified'] = verified
-        if not verified:
+        if verified is not True:
             warnings.append({'code': 'unverified-attribution',
                              'detail': 'pending draft attribution does not match a verified eligible host operator author'})
     if 'warnings' in entry or warnings:

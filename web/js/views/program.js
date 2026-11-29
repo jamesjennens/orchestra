@@ -120,15 +120,21 @@ export function suggestionsTable(suggestions) {
 // sentence says so); every cell is a text node, so a name or meaning with markup or bidi controls shows as written.
 const roles = (list) => (list || []).map((u) => `${u.area}@${u.minimum}`).join(', ');
 
+function attributionText(text, verified) {
+  if (!text) return '';
+  return verified === true ? text : `${text} [unverified]`;
+}
+
 function interfaceState(row) {
   const parts = [`${row.lifecycle || ''} r${row.revision}`];
   if (row.attribution) {
-    parts.push(`(${row.attribution})`);
+    parts.push(`(${attributionText(row.attribution, row.attribution_verified)})`);
   }
   const pending = row.pending_draft;
   if (pending && pending.revision !== undefined && pending.revision !== null
       && (pending.revision !== row.revision || row.lifecycle !== 'draft')) {
-    parts.push(`(pending draft r${pending.revision}${pending.attribution ? `: ${pending.attribution}` : ''})`);
+    const attr = attributionText(pending.attribution, pending.attribution_verified);
+    parts.push(`(pending draft r${pending.revision}${attr ? `: ${attr}` : ''})`);
   }
   return parts.join(' ');
 }
