@@ -2,7 +2,7 @@
 // owner opens this page they see which agent has something to do and which folder to
 // open in VS Code to resume it. Agents themselves read work over the REST API.
 import { h, time, toast, copyText, copyButton, confirmDialog } from '../dom.js';
-import { pageHead, setPageKey, empty, field, setFieldError, formValues, act, errorState, describe, loading } from '../ui.js';
+import { pageHead, setPageKey, empty, field, setFieldError, formValues, act, errorState, describe, loading, idBadge, matchesEntityFilter } from '../ui.js';
 import * as setupText from '../agentSetup.js';
 import { expiryLine, extensionButton } from '../credentialLifetime.js';
 import { SESSION_IDLE_WARNING_EVENT } from '../api.js';
@@ -92,9 +92,17 @@ function ownerLine(agent) {
   // carries owner/owner_display_name, so the shared card never prints 'unknown owner · no id'
   // from a real My work payload; the fallback stays for payloads that lack them
   // (the demo mock agentView uses owner_id/owner_name only).
+  // kittrial-5bb.583: show both owner account id and agent id as monospace copyable text.
   const name = agent.owner_display_name || agent.owner_name || ownerId(agent) || 'unknown owner';
-  const id = ownerId(agent);
-  return id && id !== name ? `${name} (${id}) · ${agent.id || 'no id'}` : `${name} · ${agent.id || 'no id'}`;
+  const oid = ownerId(agent);
+  const parts = [name];
+  if (oid && oid !== name) {
+    parts.push(' (', idBadge(oid, { what: 'Account ID' }), ')');
+  } else if (oid) {
+    parts.splice(0, 1, idBadge(oid, { what: 'Account ID' }));
+  }
+  parts.push(' · ', agent.id ? idBadge(agent.id, { what: 'Agent ID' }) : 'no id');
+  return parts;
 }
 
 function hasActed(raw) {
@@ -171,12 +179,42 @@ function resumeBlock(agent, folder, compact) {
 const createdByNote = (raw) => (raw.created_by && raw.created_by !== raw.owner ? h('p', { class: 'small muted', 'data-created-by': raw.created_by },
   'Created by ', raw.created_by_display_name || raw.created_by, '. That superuser saw the first secret. Issue a new secret if this matters to you.') : null);
 const projectsLine = (agent) => h('div', { class: 'small muted' }, 'Projects: ', agent.projects.map((p) => `${p.name} (${p.role})`).join(', ') || 'none');
+const presentText = (value) => (typeof value === 'string' && value.trim() ? value.trim() : '');
+// Keep stored text unchanged; make control, bidi and invisible format characters explicit in reading views
+// (same [U+XXXX] pattern as requirement_baselines.js / owner_requirements.js, preventing U+2069 from closing <bdi>).
+const CONTROL_OR_BIDI = /[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g;
+const FORBIDDEN_INPUT_CHAR = /[\u0000-\u001f\u007f-\u00a0\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/;
+const codeTag = (c) => `U+${c.codePointAt(0).toString(16).toUpperCase().padStart(4, '0')}`;
+const shownText = (text) => text.replace(CONTROL_OR_BIDI, (c) => `[${codeTag(c)}]`);
+function forbiddenCharMessage(label, value) {
+  const m = FORBIDDEN_INPUT_CHAR.exec(value);
+  if (!m) return '';
+  const ch = m[0];
+  const named = ch === '\t' ? `a tab (${codeTag(ch)})`
+    : ch === '\u00a0' ? `a non-breaking space (${codeTag(ch)})`
+    : `character ${codeTag(ch)}`;
+  return `${label} cannot contain ${named}.`;
+}
+// Owner-only: the server sends machine and notes to the owner (http_auth.py agent_view).
+// Plain escaped text inside <bdi> (never HTML); an empty field shows nothing.
+export function machineNotesLine(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const machine = presentText(raw.machine);
+  const notes = presentText(raw.notes);
+  if (!machine && !notes) return null;
+  const parts = [];
+  if (machine) parts.push('Machine: ', h('bdi', null, shownText(machine)));
+  if (machine && notes) parts.push(' · ');
+  if (notes) parts.push('Notes: ', h('bdi', null, shownText(notes)));
+  return h('div', { class: 'small muted', 'data-machine-notes': raw.id || '' }, ...parts);
+}
 
 // What the My agents page keeps behind "Details" for each agent (kittrial-5bb.456 item 1): the parts of
 // the full card that the one-line row leaves out.
 export function agentCardMore(ctx, raw) {
   const agent = normalize(ctx, raw);
-  return [resumeBlock(agent, agent.working_directory, false), createdByNote(raw), scopesLine(raw), projectsLine(agent)];
+  return [resumeBlock(agent, agent.working_directory, false), createdByNote(raw), scopesLine(raw), projectsLine(agent),
+    ownedBy(ctx, raw) ? machineNotesLine(raw) : null];
 }
 
 export function agentCard(ctx, raw, { compact = false, lean = false } = {}) {
@@ -255,6 +293,8 @@ export async function list(ctx) {
   let unconfirmedOnly = false;
   let cursor = null;
   let mineOnly = true;
+  let searchText = '';
+  let lastData = null;
   const previous = [];
   const pendingReleases = new Map();
   const loaded = { items: [], total: 0, owners: [], probed: false };
@@ -271,9 +311,15 @@ export async function list(ctx) {
     // Mine is a caller-level view, not a page-level one (kittrial-5bb.561 r2): an audit view
     // (superuser + inferred/unknown-scopes box ticked) shows every loaded row, and Mine
     // itself is stable across pages (decided from all owners the caller may see, not the page).
-    if (unconfirmedOnly && ctx.me && ctx.me.superuser) return loaded.items;
-    return mineOnly && mineShown() && ctx.me
-      ? loaded.items.filter((a) => ownerId(a) === ctx.me.id) : loaded.items;
+    const base = (unconfirmedOnly && ctx.me && ctx.me.superuser)
+      ? loaded.items
+      : (mineOnly && mineShown() && ctx.me
+        ? loaded.items.filter((a) => ownerId(a) === ctx.me.id) : loaded.items);
+    if (!searchText.trim()) return base;
+    return base.filter((a) => matchesEntityFilter(searchText, {
+      names: [a.display_name, a.name, a.owner_display_name, a.owner_name],
+      ids: [a.id, ownerId(a)],
+    }));
   }
   function mineShown() {
     if (!ctx.me || !loaded.items.length) return false;
@@ -302,7 +348,18 @@ export async function list(ctx) {
       input.scrollIntoView({ block: 'center' });
       input.focus({ preventScroll: true });
     } }, 'Add an agent') });
+  const searchInput = h('input', {
+    type: 'search',
+    placeholder: 'Filter agents by name, account, or ID',
+    'aria-label': 'Filter agents',
+    'data-filter': 'agents',
+  });
+  searchInput.addEventListener('input', () => {
+    searchText = searchInput.value;
+    if (lastData) renderLoaded(lastData);
+  });
   const filter = h('div', { class: 'stack' },
+    h('div', { class: 'filters' }, searchInput),
     ctx.me && ctx.me.superuser ? h('label', { class: 'check' },
       h('input', { type: 'checkbox', 'data-filter': 'unconfirmed-scopes', onchange: (event) => {
       unconfirmedOnly = event.target.checked;
@@ -310,20 +367,7 @@ export async function list(ctx) {
       previous.length = 0;
       load();
     } }), 'Show agents with inferred or unknown scopes') : null);
-  async function load() {
-    let data;
-    // The agents' region is busy while it is read, every time (kittrial-5bb.525 e r2), and not after a failure.
-    host.setAttribute('aria-busy', 'true');
-    try { data = await ctx.api.agents({ limit: 20, cursor, unconfirmed: unconfirmedOnly ? 'true' : 'false' }); } catch (error) { setPageKey(head, null); host.replaceChildren(errorState(error, load)); return; } finally { host.removeAttribute('aria-busy'); }
-    const items = data.items;
-    loaded.items = items;
-    loaded.total = data.total || items.length;
-    // The filter is caller-level: keep every owner the caller may see, across pages, so the
-    // Mine/All choice never appears on one page and vanishes on the next (kittrial-5bb.561 r2).
-    for (const owner of ownersOf(items)) if (!loaded.owners.includes(owner)) loaded.owners.push(owner);
-    setPageKey(head, typeof data.total === 'number' ? { num: data.total,
-      label: unconfirmedOnly ? 'with inferred or unknown scopes' : data.total === 1 ? 'agent' : 'agents', source: 'agents.total' } : null);
-    host.removeAttribute('aria-busy');
+  function renderLoaded(data) {
     const showFilter = mineShown();
     const shown = visibleItems();
     const scopeNote = (ctx.me && ctx.me.superuser && unconfirmedOnly)
@@ -334,11 +378,30 @@ export async function list(ctx) {
         h('div', { class: 'stack' }, ...agentCardMore(ctx, a), manages(ctx, a) ? editClaimLimit(a) : null, editFolder(a), manages(ctx, a) ? editProjects(a) : null, manages(ctx, a) ? editScopes(a) : null,
           ownedBy(ctx, a) ? disableAndReleaseBlock(a) : null,
           manages(ctx, a) ? historyPanel(() => ctx.api.agentHistory(a.id)) : null))))) :
-      h('div', { class: 'panel' }, empty('No agents yet', 'Add an agent for each assistant you run — for example a GitHub Copilot chat working in its own folder.')));
+      h('div', { class: 'panel' }, searchText.trim()
+        ? empty('No matching agents', 'No loaded agent matches this filter.')
+        : empty('No agents yet', 'Add an agent for each assistant you run — for example a GitHub Copilot chat working in its own folder.')));
     host.append(h('div', { class: 'copy-row', 'data-agent-pages': '' },
       h('span', { class: 'small muted' }, mineOnly && showFilter && !(ctx.me && ctx.me.superuser && unconfirmedOnly) ? `${shown.length} shown on this page of ${data.total} agents` : `${shown.length} shown of ${data.total} agents`),
       previous.length ? h('button', { type: 'button', onclick: () => { cursor = previous.pop(); load(); } }, 'Previous agents') : null,
       data.next_cursor ? h('button', { type: 'button', onclick: () => { previous.push(cursor); cursor = data.next_cursor; load(); } }, 'Next agents') : null));
+  }
+  async function load() {
+    let data;
+    // The agents' region is busy while it is read, every time (kittrial-5bb.525 e r2), and not after a failure.
+    host.setAttribute('aria-busy', 'true');
+    try { data = await ctx.api.agents({ limit: 20, cursor, unconfirmed: unconfirmedOnly ? 'true' : 'false' }); } catch (error) { setPageKey(head, null); host.replaceChildren(errorState(error, load)); return; } finally { host.removeAttribute('aria-busy'); }
+    const items = data.items;
+    lastData = data;
+    loaded.items = items;
+    loaded.total = data.total || items.length;
+    // The filter is caller-level: keep every owner the caller may see, across pages, so the
+    // Mine/All choice never appears on one page and vanishes on the next (kittrial-5bb.561 r2).
+    for (const owner of ownersOf(items)) if (!loaded.owners.includes(owner)) loaded.owners.push(owner);
+    setPageKey(head, typeof data.total === 'number' ? { num: data.total,
+      label: unconfirmedOnly ? 'with inferred or unknown scopes' : data.total === 1 ? 'agent' : 'agents', source: 'agents.total' } : null);
+    host.removeAttribute('aria-busy');
+    renderLoaded(data);
   }
   // Disabling an agent and optionally releasing its held, undelivered claims (kittrial-5bb.510).
   // Owner-only: the disable completes first; the dry run shows what it would release, and the
@@ -464,18 +527,66 @@ export async function list(ctx) {
     return details;
   }
 
+  // Folder, and for the owner also machine and notes. Only fields the person changed are sent.
+  // Notes is a single-line input because the server refuses control characters including newlines
+  // (http_auth.py _agent_text). A refusal for machine or notes sits under its own field;
+  // anything else toasts as before.
   function editFolder(agent) {
+    const owner = ownedBy(ctx, agent);
+    const initialMachine = presentText(agent.machine);
+    const initialNotes = presentText(agent.notes);
     const details = h('details', { class: 'deliver' });
-    const form = h('form', { class: 'form', novalidate: true },
-      field({ id: 'wd-' + agent.id, label: 'Folder on your computer', value: agent.working_directory || '', hint: 'Only you and administrators can see this.' }),
-      h('div', null, h('button', { type: 'submit' }, 'Save folder')));
+    const fields = [field({ id: 'wd-' + agent.id, label: 'Folder on your computer', value: agent.working_directory || '', hint: 'Only you and administrators can see this.' })];
+    if (owner) {
+      fields.push(field({ id: 'mc-' + agent.id, label: 'Machine', value: initialMachine, hint: 'Which computer it runs on.' }),
+        field({ id: 'nt-' + agent.id, label: 'Notes', value: initialNotes, hint: 'Where it runs and how to wake it' }));
+    }
+    const form = h('form', { class: 'form', novalidate: true }, ...fields, h('div', null, h('button', { type: 'submit' }, 'Save')));
     form.addEventListener('submit', async (event) => {
       event.preventDefault();
-      const value = formValues(form)['wd-' + agent.id].trim();
-      const saved = await act(form.querySelector('button'), () => ctx.api.updateAgent(agent.id, { working_directory: value }), { success: 'Folder saved' }).catch(() => null);
+      if (owner) {
+        setFieldError(form, 'mc-' + agent.id, '');
+        setFieldError(form, 'nt-' + agent.id, '');
+      }
+      const values = formValues(form);
+      const body = {};
+      const folder = values['wd-' + agent.id].trim();
+      if (folder !== (agent.working_directory || '')) body.working_directory = folder;
+      if (owner) {
+        const machine = values['mc-' + agent.id].trim();
+        const notes = values['nt-' + agent.id].trim();
+        if (machine !== initialMachine) body.machine = machine;
+        if (notes !== initialNotes) body.notes = notes;
+      }
+      if (!Object.keys(body).length) {
+        toast('Nothing changed');
+        return;
+      }
+      if (owner) {
+        let invalid = false;
+        if (body.machine !== undefined) {
+          const bad = forbiddenCharMessage('Machine', body.machine);
+          if (bad) { setFieldError(form, 'mc-' + agent.id, bad); invalid = true; }
+        }
+        if (body.notes !== undefined) {
+          const bad = forbiddenCharMessage('Notes', body.notes);
+          if (bad) { setFieldError(form, 'nt-' + agent.id, bad); invalid = true; }
+        }
+        if (invalid) return;
+      }
+      const saved = await act(form.querySelector('button'), () => ctx.api.updateAgent(agent.id, body), {
+        success: 'Saved',
+        onError: (error) => {
+          const msg = String(error && error.message || '');
+          const id = /^machine/.test(msg) ? 'mc-' : /^notes/.test(msg) ? 'nt-' : null;
+          if (!id) return false;
+          setFieldError(form, id + agent.id, msg);
+          return true;
+        },
+      }).catch(() => null);
       if (saved) load();
     });
-    details.append(h('summary', null, 'Change folder'), form);
+    details.append(h('summary', null, owner ? 'Change folder, machine and notes' : 'Change folder'), form);
     return details;
   }
   // Grant or withdraw projects. An agent with none gets only a "no projects yet" note
@@ -563,12 +674,24 @@ export async function list(ctx) {
       problem.hidden = chosen.length > 0;
       problem.textContent = chosen.length ? '' : 'Tick at least one.';
       if (!chosen.length) return;
+      const owner = routeOwner(ctx);
       if (!(await confirmDialog({ title: 'Set what it may do and issue a new secret?',
-        body: inferredWarning + `${agent.name} will have: ${chosen.join(', ')}. A new credential with exactly these is created and its secret is shown once.`, confirmLabel: 'Issue new secret' }))) return;
+        body: inferredWarning + `${agent.name} will have: ${chosen.join(', ')}. A new credential with exactly these is created and its secret is shown once.`, confirmLabel: 'Issue new secret', owner }))) return;
+      if (!owner.isCurrent()) return;
       let result;
-      try { result = await act(form.querySelector('button'), () => ctx.api.issueAgentCredential(agent.id, chosen), { success: 'New secret issued' }); } catch { return; }
+      try { result = await act(form.querySelector('button'), () => ctx.api.issueAgentCredential(agent.id, chosen), { success: null }); } catch { return; }
+      if (!owner.isCurrent()) {
+        notifyLeftBeforeSecret(ctx, 'rotation', agent.display_name || agent.name);
+        return;
+      }
       const fresh = await ctx.api.agent(agent.id).catch(() => agent);
-      setupDialog(ctx, { agent: fresh, setup: result && result.setup }, { secret: result && result.credential && result.credential.secret, certificate: await agentCertificate(ctx),
+      const certificate = await agentCertificate(ctx);
+      if (!owner.isCurrent()) {
+        notifyLeftBeforeSecret(ctx, 'rotation', fresh.display_name || fresh.name);
+        return;
+      }
+      toast('New secret issued');
+      setupDialog(ctx, { agent: fresh, setup: result && result.setup }, { secret: result && result.credential && result.credential.secret, certificate,
         issued: result && result.credential ? { credential: result.credential, agent } : null });
       load();
     });
@@ -607,6 +730,7 @@ export async function list(ctx) {
     const name = v['a-name'].trim();
     if (name.length < 2) return setFieldError(form, 'a-name', 'Give the agent a name of at least 2 characters.');
     setFieldError(form, 'a-name', '');
+    const owner = routeOwner(ctx);
     const chosen = [...form.querySelectorAll('input[name=project]:checked')].map((i) => i.value);
     // The duplicate-name check sees every name the new agent's account already uses
     // (kittrial-5bb.561 r2): the new agent's owner is the chosen account for a superuser,
@@ -621,20 +745,33 @@ export async function list(ctx) {
         poolNote = 'among every agent name that account uses';
       }
     } catch { pool = loaded.items; }
+    if (!owner.isCurrent()) return;
     const dup = duplicateNamed(pool, name);
     if (dup) {
-      const warned = await confirmDialog({ title: 'An agent already has this name', body: duplicateWarning(dup) + ` (checked ${poolNote}).`, confirmLabel: 'Create anyway' });
-      if (!warned) return;
+      const warned = await confirmDialog({ title: 'An agent already has this name', body: duplicateWarning(dup) + ` (checked ${poolNote}).`, confirmLabel: 'Create anyway', owner });
+      if (!warned || !owner.isCurrent()) return;
     }
+    if (!owner.isCurrent()) return;
     // A name whose secret file would clash with another of your agents (409), or an
     // invalid name (422), is explained next to the name field in the server's words.
     const created = await act(form.querySelector('button[type=submit]'), () => ctx.api.createAgent({ name, tool: v['a-tool'].trim(), working_directory: v['a-dir'].trim(), projects: chosen, ...(ownerField ? { owner: v['a-owner'] } : {}) }), {
-      success: 'Agent added',
+      success: null,
       onError: (e) => { if (e.status === 409 || e.status === 422) { setFieldError(form, 'a-name', e.message); return true; } return false; },
     }).catch(() => null);
     if (!created) return;
     form.reset();
-    setupDialog(ctx, created, { secret: created.credential && created.credential.secret, certificate: await agentCertificate(ctx), created: true });
+    const createdName = (created.agent && (created.agent.display_name || created.agent.name)) || name;
+    if (!owner.isCurrent()) {
+      notifyLeftBeforeSecret(ctx, 'create', createdName);
+      return;
+    }
+    const certificate = await agentCertificate(ctx);
+    if (!owner.isCurrent()) {
+      notifyLeftBeforeSecret(ctx, 'create', createdName);
+      return;
+    }
+    toast('Agent added');
+    setupDialog(ctx, created, { secret: created.credential && created.credential.secret, certificate, created: true });
     load();
   });
 
@@ -798,7 +935,8 @@ export async function inviteSetupBlock(ctx, created, secret) {
     } catch (error) { saveStatus.textContent = 'Could not save the files: ' + ((error && error.message) || 'unknown error'); saveStatus.hidden = false; }
   } }, 'Save .orchestra files to the agent folder…') : null;
   return h('section', { class: 'stack', 'data-invite-setup': 'true' },
-    h('h2', { class: 'small' }, `Your agent ${payload.name}`),
+    h('div', { class: 'copy-row' }, h('h2', { class: 'small' }, `Your agent ${payload.name}`),
+      payload.agentId ? idBadge(payload.agentId, { what: 'Agent ID' }) : null),
     secretNotice(false),
     secretLinesBlock(payload, secret, os),
     h('div', { class: 'copy-row' },
@@ -816,13 +954,29 @@ export async function inviteSetupBlock(ctx, created, secret) {
       fileBlock(setupText.GUIDE_PATH, files[1][1], null, setupText.GUIDE_PATH)));
 }
 
-// One line per curl error the person may see when the test fails (kittrial-5bb.275 & .328).
+export const SCREEN_TITLES = Object.freeze({
+  system: 'Your computer',
+  role: 'What this agent does',
+  'cert-save': 'Save the certificate',
+  'cert-move': 'Move the certificate',
+  secret: 'Save your secret',
+  restrict: 'Restrict the file',
+  rewrite: 'Update the credential options',
+  test: 'Test it',
+  files: 'Save the agent’s files',
+  vscode: 'Set up in VS Code',
+  resume: 'Start the agent',
+});
+
+// One line per curl error the person may see when the test fails (kittrial-5bb.275, .328 & .524).
 export const CURL_ERROR_LINES = Object.freeze({
-  2: 'curl exit 2 / cacert does not exist: either <your-name> was left in the credential file (run the command on “Add the certificate path”) or the certificate is still in Downloads without its leading dot (run the command on “Move the certificate”).',
+  2: 'curl exit 2 / cacert does not exist: either <your-name> was left in the credential file (run the command on “' + SCREEN_TITLES.rewrite + '”) or the certificate is still in Downloads without its leading dot (run the command on “' + SCREEN_TITLES['cert-move'] + '”).',
+  77: 'curl exit 77: curl could not read the cacert file — run the command on “' + SCREEN_TITLES['cert-move'] + '”, then run “' + SCREEN_TITLES.rewrite + '” so cacert points to your real user folder.',
   60: 'curl exit 60: the certificate is not in this machine’s trust store — save the service’s certificate and keep the cacert line in the credential file.',
   35: 'curl exit 35: the TLS handshake failed (wrong address or a proxy speaking plain HTTP to the https port).',
   26: 'curl exit 26: cannot read the config file — the file name is wrong or Notepad added .txt.',
   401: 'HTTP 401: the secret or the header line is wrong.',
+  'connect-to': 'Different address (NAT, forward or proxy): if an agent machine reaches the server only through another address, the set-up test fails because the commands use the server’s public_url; a connect-to line in the .curlrc file fixes it.',
 });
 
 // ": read, tasks" for a list of scopes, or "" when the server sent none (an older service).
@@ -889,11 +1043,57 @@ function olderCredentials(ctx, agent, newId) {
   return wrap;
 }
 
+const activeRouteLeaveCallbacks = new Set();
+
+function currentRouteKey() {
+  try { return (location.hash || '').replace(/^#/, ''); } catch { return ''; }
+}
+
+function routeOwner(ctx) {
+  const view = ctx && typeof ctx.currentView === 'function' ? ctx.currentView() : null;
+  const route = currentRouteKey();
+  return {
+    isCurrent() {
+      if (view !== null && ctx.currentView() !== view) return false;
+      return currentRouteKey() === route;
+    },
+    onLeave(fn) {
+      activeRouteLeaveCallbacks.add(fn);
+      return () => activeRouteLeaveCallbacks.delete(fn);
+    },
+  };
+}
+
+// When an already-started credential write finishes after leaving My agents, never mount the
+// secret over another page and never drop it silently: tell the person how to recover.
+// On Sign in (no active session), show an anonymous notice with no agent name or secret;
+// invite routes stay excluded.
+function notifyLeftBeforeSecret(ctx, kind, name) {
+  if (!ctx || (typeof ctx.isInvitePage === 'function' && ctx.isInvitePage()) || currentRouteKey().startsWith('/invite/')) return;
+  if (!ctx.me) {
+    if (kind === 'rotation') {
+      toast("A new secret was issued before your session ended. Sign in, issue another from the agent's card and revoke the unused credential.", 'crit');
+      return;
+    }
+    toast('An agent was created before your session ended. Sign in, open its card in My agents and issue a new secret.', 'crit');
+    return;
+  }
+  const label = name || 'your agent';
+  if (kind === 'rotation') {
+    toast(`New secret issued for ${label}, but you left My agents before it was shown. Return to My agents to issue another secret and revoke the unused credential.`, 'crit');
+    return;
+  }
+  toast(`Agent ${label} was created, but you left My agents before its secret was shown. Return to My agents to open setup and issue a new secret.`, 'crit');
+}
+
 // Reopens the setup dialog from the card, from the agent's CURRENT secretless record.
 async function reopenSetup(ctx, agentId, button) {
+  const owner = routeOwner(ctx);
   let agent;
   try { agent = await act(button, () => ctx.api.agent(agentId)); } catch { return; }
-  setupDialog(ctx, { agent }, { secret: null, certificate: await agentCertificate(ctx) });
+  const certificate = await agentCertificate(ctx);
+  if (!owner.isCurrent()) return;
+  setupDialog(ctx, { agent }, { secret: null, certificate });
 }
 
 function readWizardStorage() {
@@ -904,15 +1104,25 @@ function readWizardStorage() {
   } catch { return null; }
 }
 
+const activeSetupWizards = new Set();
+
+export function closeSetupWizard() {
+  for (const dispose of [...activeSetupWizards]) dispose();
+  for (const notify of [...activeRouteLeaveCallbacks]) notify();
+}
+
 function writeWizardStorage(state) {
   try {
     if (typeof sessionStorage === 'undefined') return;
-    // Secretless: the agent, the path (Bridge 0.14+ or not), the screen, the system and the role.
+    const chosen = state.routeChosen === true;
+    // Secretless: the agent, the path (Bridge 0.14+ or not), pending create order, the screen, the system and the role.
     sessionStorage.setItem(WIZARD_STORAGE_KEY, JSON.stringify({
       agentId: state.agentId,
       screen: state.screen,
-      bridge: state.bridge !== false,
-      runs: state.runs,
+      bridge: chosen ? state.bridge !== false : true,
+      runs: chosen ? state.runs : null,
+      routeChosen: chosen,
+      createOrder: state.createOrder === true,
       os: state.os,
       role: state.role || 'worker',
       noproxy: state.noproxy === true,
@@ -949,20 +1159,6 @@ const RUNS_CHOICES = Object.freeze([
   ['no', 'older', 'VS Code with an older Bridge, or none yet'],
   ['none', 'none', 'No Bridge: Claude Code, Codex, a command-line agent'],
 ]);
-
-const SCREEN_TITLES = Object.freeze({
-  system: 'Your computer',
-  role: 'What this agent does',
-  'cert-save': 'Save the certificate',
-  'cert-move': 'Move the certificate',
-  secret: 'Save your secret',
-  restrict: 'Restrict the file',
-  rewrite: 'Update the credential options',
-  test: 'Test it',
-  files: 'Save the agent’s files',
-  vscode: 'Set up in VS Code',
-  resume: 'Start the agent',
-});
 //: The numbered step of the released three-step wizard, mapped to a screen of the new one, so a
 //: wizard left open across the upgrade resumes near where it was.
 function oldStepScreen(step, bridge) {
@@ -1022,19 +1218,44 @@ function secretNotice(justCreated) {
       'You do not need to save this now. “Set up folder” on the agent’s card can issue a new secret later. If this agent will coordinate, give it the coordinator grant on the project’s Agents page first.') : null);
 }
 
-function secretLinesBlock(payload, secretValue, os, noproxy = false) {
+function secretLinesBlock(payload, secretValue, os, { noproxy = false, bridge = true, certFirst = false } = {}) {
   const meta = PAYLOAD_META.get(payload) || {};
   const address = meta.bridgeServer || payload.server;
   const fingerprint = (meta.certificate && meta.certificate.sha256) || null;
-  const lines = setupText.credentialFileLines(address, fingerprint, secretValue, { noproxy });
-  const file = setupText.osSecretFile(payload.secretFile, os);
   const posix = setupText.osKind(os) === 'posix';
+  const includeCert = Boolean(meta.certificate) && !bridge;
+  // Never derive cacert from working_directory (an agent can edit working_directory via
+  // PATCH /v1/agents/me): emit the <your-name> placeholder here and direct the person to click
+  // Next for "Update the credential options" (preceded by Save/Move the certificate on a new
+  // agent), which expands the real profile path on their machine (and sets mode 600 on POSIX)
+  // without touching the secret (kittrial-5bb.524).
+  const lines = setupText.credentialFileLines(address, fingerprint, secretValue, {
+    noproxy,
+    certFile: includeCert ? payload.certificateFile : null,
+    hasCertificate: includeCert,
+    windows: !posix,
+    macos: os === 'macos',
+    homeDir: null,
+  });
+  const file = setupText.osSecretFile(payload.secretFile, os);
+  const nextRewriteNotice = certFirst
+    ? (posix
+      ? 'Click Next to walk through “' + SCREEN_TITLES['cert-save'] + '”, “' + SCREEN_TITLES['cert-move'] + '”, and “' + SCREEN_TITLES.rewrite + '” to save the certificate, replace <your-name> with your real $HOME path, and set mode 600 automatically.'
+      : 'Click Next to walk through “' + SCREEN_TITLES['cert-save'] + '”, “' + SCREEN_TITLES['cert-move'] + '”, and “' + SCREEN_TITLES.rewrite + '” to save the certificate and replace <your-name> with your real profile path automatically.')
+    : (posix
+      ? 'Click Next for “' + SCREEN_TITLES.rewrite + '” to replace <your-name> with your real $HOME path and set mode 600 automatically.'
+      : 'Click Next for “' + SCREEN_TITLES.rewrite + '” to replace <your-name> with your real profile path automatically.');
   return h('div', { class: 'stack', 'data-secret-lines': 'true' },
     h('p', { class: 'small' }, `Open ${osWords(os).editor}, paste these lines, and save them as the file below${posix ? '' : ' (Save as type: All files)'}. They are shown only now.`),
     h('div', { class: 'copy-row' }, h('pre', { class: 'json secret', 'data-secret-file-text': 'true' }, lines),
       copyButton('Copy', lines, { ariaLabel: 'Copy the credential file text with the secret', what: 'Credential file text' })),
     commandLine(file, 'file name'),
-    more(h('p', { class: 'small muted' }, 'The first lines tell Orchestra Bridge which server to use (and which certificate to expect); the last line is the secret. Keep the file name exactly, with no .txt at the end. Never put the secret in the agent’s folder, a commit or a command line.')));
+    includeCert ? h('p', { class: 'small', 'data-cert-rewrite-next': 'true' }, nextRewriteNotice) : null,
+    more(h('p', { class: 'small muted' }, includeCert
+      ? (posix
+        ? 'The first lines name this server and its certificate path for curl; the last line is the secret. Keep the file name exactly, with no .txt at the end. Never put the secret in the agent’s folder, a commit or a command line.'
+        : 'The first lines name this server, its certificate path for curl, and ssl-no-revoke; the last line is the secret. Keep the file name exactly, with no .txt at the end. Never put the secret in the agent’s folder, a commit or a command line.')
+      : 'The first lines tell Orchestra Bridge which server to use (and which certificate to expect); the last line is the secret. Keep the file name exactly, with no .txt at the end. Never put the secret in the agent’s folder, a commit or a command line.')));
 }
 
 // The "Save your secret" screen without a secret in hand: one line saying why, and the issue
@@ -1074,6 +1295,7 @@ function issueBlock(ctx, agent, payload, wizard) {
 }
 
 function setupDialog(ctx, source, { secret = null, certificate = null, created = false, issued = null } = {}) {
+  closeSetupWizard();
   let payload = setupText.secretlessPayload(source, location.origin);
   const hasCertificate = Boolean(certificate);
   const files = () => [['agent.json', setupText.agentJson(payload)], ['AGENT.md', setupText.agentGuide(payload, { hasCertificate, bridge: state.runs !== 'none', noproxy: state.noproxy })]];
@@ -1085,10 +1307,19 @@ function setupDialog(ctx, source, { secret = null, certificate = null, created =
   const agent = (source && source.agent) || {};
   const saved = readWizardStorage();
   const same = saved && saved.agentId === payload.agentId ? saved : null;
+  const hasKnownStoredRuns = Boolean(same && setupText.RUNS_IN.includes(same.runs));
+  const legacyNonBridge = Boolean(same && same.runs == null && same.bridge === false);
+  const storedRuns = setupText.runsFromStored(same);
+  const routeKnown = hasKnownStoredRuns
+    ? (storedRuns !== 'bridge' || same.routeChosen === true)
+    : legacyNonBridge;
+  const pastCertSteps = Boolean(same && ['rewrite', 'test', 'files', 'vscode', 'resume'].includes(same.screen));
   const state = {
     os: (same && same.os) || setupText.detectOs(),
-    runs: setupText.runsFromStored(same),
-    bridge: setupText.runsFromStored(same) === 'bridge',
+    runs: storedRuns,
+    bridge: storedRuns === 'bridge',
+    routeKnown,
+    createOrder: Boolean(created || (same && same.createOrder === true)),
     noproxy: Boolean(same && same.noproxy),
     role: (same && setupText.BRIDGE_ROLES.includes(same.role) && same.role) || (agent.role === 'reviewer' ? 'reviewer' : 'worker'),
     coordinatorProject: null,
@@ -1103,8 +1334,10 @@ function setupDialog(ctx, source, { secret = null, certificate = null, created =
   };
   if (!setupText.OS_CHOICES.some(([v]) => v === state.os)) state.os = 'windows';
   const prompt = setupText.setupPrompt(payload, { role: state.role, certificate, bridgeServer, bridge: state.runs !== 'none', noproxy: state.noproxy });
-  const plan = () => setupText.screenPlan({ bridge: state.bridge, vscode: state.runs !== 'none', os: state.os, hasCertificate, noproxy: state.noproxy });
+  const plan = () => setupText.screenPlan({ bridge: state.bridge, vscode: state.runs !== 'none', os: state.os, hasCertificate, noproxy: state.noproxy, certAfterSecret: state.createOrder });
+  const needsRouteChoice = () => hasCertificate && Boolean(state.secretValue) && !state.routeKnown;
   if (state.secretValue) {
+    if (!created && pastCertSteps) state.createOrder = false;
     // A fresh secret exists only while this dialog is open: open where it is saved (Back reaches the
     // system and role screens), never two clicks away from it.
     state.screen = 'secret';
@@ -1148,7 +1381,7 @@ function setupDialog(ctx, source, { secret = null, certificate = null, created =
 
   dialog.append(
     h('div', { class: 'dialog-body' },
-      h('div', { class: 'copy-row' }, progress), title, idleWarningBanner,
+      h('div', { class: 'copy-row' }, progress, payload.agentId ? idBadge(payload.agentId, { what: 'Agent ID' }) : null), title, idleWarningBanner,
       // kittrial-5bb.360: an address that may not go into a command is never used in one.
       payload.serverRefused ? h('p', { class: 'small error-text', role: 'alert', 'data-server-refused': 'true' },
         'This server’s address cannot be used in a command, so the commands show <ORCHESTRA_SERVER_URL>: ask whoever runs the server to correct its public_url.') : null,
@@ -1195,7 +1428,7 @@ function setupDialog(ctx, source, { secret = null, certificate = null, created =
         choice('setup-os', value, label, state.os === value, () => { state.os = value; persist(); showProgress(); }))),
       h('div', { class: 'copy-row', 'data-bridge-choice': 'true' },
         ...RUNS_CHOICES.map(([value, runs, label]) => choice('setup-bridge', value, label, state.runs === runs, () => {
-          state.runs = runs; state.bridge = runs === 'bridge'; persist(); showProgress(); }))),
+          state.runs = runs; state.bridge = runs === 'bridge'; state.routeKnown = true; persist(); showProgress(); }))),
       h('label', { class: 'small' }, h('input', { type: 'checkbox', 'data-noproxy-choice': 'true', checked: state.noproxy,
         onchange: (event) => { state.noproxy = event.target.checked; persist(); showProgress(); } }),
       ' Bypass a command-line proxy for this Orchestra server only (optional).'),
@@ -1242,15 +1475,40 @@ function setupDialog(ctx, source, { secret = null, certificate = null, created =
         more(h('p', { class: 'small muted' }, move.note)),
       ];
     },
-    secret: () => [
-      state.secretValue ? secretNotice(state.createdHere && !state.issued) : null,
-      state.secretValue
-        ? secretLinesBlock(payload, state.secretValue, state.os, state.noproxy)
-        : issueBlock(ctx, agent, payload, wizard),
-      state.issued ? more(h('p', { class: 'small', 'data-scopes': ((state.issued.credential && state.issued.credential.scopes) || []).join(' ') },
-        'This credential carries' + (scopeList(state.issued.credential && state.issued.credential.scopes) || ': nothing beyond reading') + '.')) : null,
-      state.issued ? olderCredentials(ctx, state.issued.agent, state.issued.credential && state.issued.credential.id) : null,
-    ],
+    secret: () => {
+      const secretBlock = () => secretLinesBlock(payload, state.secretValue, state.os, { noproxy: state.noproxy, bridge: state.bridge, certFirst: state.createOrder });
+      const secretBody = h('div', { class: 'stack', 'data-secret-body': 'true' });
+      return [
+        state.secretValue ? secretNotice(state.createdHere && !state.issued) : null,
+        needsRouteChoice()
+          ? h('div', { class: 'stack' },
+              h('div', { class: 'stack', 'data-connection-choice': 'true' },
+                h('p', { class: 'small' }, 'How does this agent connect?'),
+                h('div', { class: 'copy-row' },
+                  ...RUNS_CHOICES.map(([, runs, label]) => choice('secret-connect', runs, label, false, () => {
+                    state.runs = runs;
+                    state.bridge = runs === 'bridge';
+                    state.routeKnown = true;
+                    checkStatus.hidden = true;
+                    checkStatus.textContent = '';
+                    persist();
+                    const list = plan();
+                    const index = list.indexOf(state.screen);
+                    showProgress();
+                    backBtn.hidden = index === 0;
+                    nextBtn.hidden = index === list.length - 1;
+                    doneBtn.className = index === list.length - 1 ? 'primary' : '';
+                    secretBody.replaceChildren(secretBlock());
+                  })))),
+              secretBody)
+          : (state.secretValue
+            ? secretBlock()
+            : issueBlock(ctx, agent, payload, wizard)),
+        state.issued ? more(h('p', { class: 'small', 'data-scopes': ((state.issued.credential && state.issued.credential.scopes) || []).join(' ') },
+          'This credential carries' + (scopeList(state.issued.credential && state.issued.credential.scopes) || ': nothing beyond reading') + '.')) : null,
+        state.issued ? olderCredentials(ctx, state.issued.agent, state.issued.credential && state.issued.credential.id) : null,
+      ];
+    },
     restrict: () => [
       h('p', { class: 'small' }, 'Run this in a terminal, so that only you can read the file.'),
       commandLine(setupText.testCommands(payload).posixChmod, 'chmod command'),
@@ -1263,7 +1521,7 @@ function setupDialog(ctx, source, { secret = null, certificate = null, created =
         const options = { hasCertificate, noproxy: state.noproxy, server };
         const rewrite = setupText.credentialFileCommand(payload.secretFile, comments, { ...options, certFile: payload.certificateFile });
         const posix = setupText.osKind(state.os) === 'posix';
-        const body = setupText.credentialFileBody(null, payload.certificateFile, { ...options, windows: !posix }).trimEnd();
+        const body = setupText.credentialFileBody(null, payload.certificateFile, { ...options, windows: !posix, macos: state.os === 'macos' }).trimEnd();
         return [
           h('p', { class: 'small' }, `Run this in ${osWords(state.os).shell}. It rewrites the managed options in your credential file for the choices you made.`),
           h('p', { class: 'small', 'data-noproxy-rewrite-notice': 'true' }, setupText.NOPROXY_REWRITE_NOTICE),
@@ -1346,9 +1604,12 @@ function setupDialog(ctx, source, { secret = null, certificate = null, created =
       } finally { button.disabled = false; }
     } }, 'Save to agent folder…');
     return h('div', { class: 'stack' },
-      h('div', { class: 'copy-row', 'data-folder-beside': 'true' }, button,
+      h('div', { class: 'copy-row', 'data-folder-beside': 'true' },
+        folder ? h('span', { class: 'small muted', 'data-step-label': 'copy-folder' }, '1. Copy the folder path') : null,
         folder ? h('code', { class: 'path', 'data-folder-path': folder }, folder) : h('span', { class: 'small muted' }, 'the agent’s folder'),
-        folder ? copyButton('Copy', folder, { ariaLabel: 'Copy the agent folder path', what: 'Folder path' }) : null),
+        folder ? copyButton('Copy', folder, { ariaLabel: 'Copy the agent folder path', what: 'Folder path' }) : null,
+        folder ? h('span', { class: 'small muted', 'data-step-label': 'save-folder' }, '2.') : null,
+        button),
       saveStatus);
   }
 
@@ -1439,7 +1700,7 @@ function setupDialog(ctx, source, { secret = null, certificate = null, created =
   // ---- moving between screens ----------------------------------------------------------------
   function persist() {
     touchKeepAlive();
-    writeWizardStorage({ agentId: payload.agentId, screen: state.screen, bridge: state.bridge, runs: state.runs, os: state.os, role: state.role, noproxy: state.noproxy });
+    writeWizardStorage({ agentId: payload.agentId, screen: state.screen, bridge: state.bridge, runs: state.runs, routeChosen: state.routeKnown, createOrder: state.createOrder, os: state.os, role: state.role, noproxy: state.noproxy });
   }
 
   // The badge counts the screens of the chosen path; the heading below it is the screen's one title
@@ -1482,6 +1743,13 @@ function setupDialog(ctx, source, { secret = null, certificate = null, created =
   }
 
   async function next() {
+    if (state.screen === 'secret' && needsRouteChoice()) {
+      checkStatus.setAttribute('data-check-state', 'failed');
+      checkStatus.textContent = 'Choose how this agent connects first.';
+      checkStatus.hidden = false;
+      skipBtn.hidden = true;
+      return false;
+    }
     if (state.screen === 'role' && state.coordinatorProject && !setupText.coordinating(payload)) {
       checkStatus.setAttribute('data-check-state', 'failed');
       checkStatus.textContent = state.rereadFailedProject === state.coordinatorProject
@@ -1498,11 +1766,36 @@ function setupDialog(ctx, source, { secret = null, certificate = null, created =
     return true;
   }
 
-  function finish() {
+  const owner = routeOwner(ctx);
+  let disposed = false;
+  const onHashChange = () => {
+    if (!owner.isCurrent()) dispose();
+  };
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    activeSetupWizards.delete(dispose);
+    state.secretValue = null;
     stopPoll();
     stopKeepAlive();
-    if (dialog.pageMode && ctx && typeof ctx.go === 'function') ctx.go('/agents');
-    else { dialog.close(); dialog.remove(); }
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('hashchange', onHashChange);
+    }
+    screenNode.replaceChildren();
+    if (dialog.open) {
+      try { dialog.close(); } catch { /* ignore */ }
+    }
+    dialog.remove();
+  }
+
+  function finish() {
+    if (state.screen === 'resume' && state.createOrder) {
+      state.createOrder = false;
+      persist();
+    }
+    const goAgents = dialog.pageMode && ctx && typeof ctx.go === 'function';
+    dispose();
+    if (goAgents) ctx.go('/agents');
   }
 
   // ---- the check before Next (.329): the agent reached Orchestra during this screen ----------
@@ -1601,17 +1894,22 @@ function setupDialog(ctx, source, { secret = null, certificate = null, created =
     }
   }
 
-  dialog.addEventListener('close', () => { stopPoll(); stopKeepAlive(); dialog.remove(); });
+  activeSetupWizards.add(dispose);
+  dialog.addEventListener('close', () => { dispose(); });
   document.body.appendChild(dialog);
   dialog.showModal();
   if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
     document.addEventListener(SESSION_IDLE_WARNING_EVENT, onIdleWarningEvent);
     document.addEventListener('visibilitychange', onVisibilityChange);
   }
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('hashchange', onHashChange);
+  }
   if (ctx && ctx.api && typeof ctx.api.keepAliveWhileVisible === 'function') {
     keepAliveHandle = ctx.api.keepAliveWhileVisible({ ...((ctx && ctx.keepAliveOptions) || {}), onWarning: showIdleWarning });
   }
-  persist();
+  if (!needsRouteChoice()) persist();
+  else touchKeepAlive();
   render();
   dialog.wizard = {
     screen: () => state.screen,
@@ -1628,18 +1926,22 @@ function setupDialog(ctx, source, { secret = null, certificate = null, created =
 // When no agent is specified in the URL or sessionStorage, asks which agent to set up
 // without opening a modal on its own.
 export async function setupWizardPage(ctx) {
+  closeSetupWizard();
+  const owner = routeOwner(ctx);
   const saved = readWizardStorage();
   const requestedId = (ctx.query && typeof ctx.query.get === 'function' && ctx.query.get('agent')) || (saved && saved.agentId) || null;
   let agent = null;
   if (requestedId) {
     try { agent = await ctx.api.agent(requestedId); } catch { agent = null; }
   }
+  if (!owner.isCurrent()) return h('div', { class: 'stack' });
   if (!agent) {
     let items = [];
     try {
       const listed = ctx.api && typeof ctx.api.agents === 'function' ? await ctx.api.agents({ limit: 20 }) : null;
       items = (listed && listed.items) || [];
     } catch { items = []; }
+    if (!owner.isCurrent()) return h('div', { class: 'stack' });
     if (items.length) {
       return h('div', { class: 'stack', 'data-view': 'agent-setup-chooser', 'data-agent-chooser': 'true' },
         pageHead({ title: 'Set up an agent', lede: 'Choose which agent to set up.' }),
@@ -1648,6 +1950,7 @@ export async function setupWizardPage(ctx) {
             h('p', { class: 'small' }, 'Which agent do you want to set up?'),
             h('ul', { class: 'open-items' }, items.map((a) => h('li', { class: 'copy-row', 'data-choose-agent': a.id },
               h('strong', null, a.display_name || a.name),
+              a.id ? idBadge(a.id, { what: 'Agent ID' }) : null,
               h('button', {
                 type: 'button',
                 class: 'primary',
@@ -1665,13 +1968,15 @@ export async function setupWizardPage(ctx) {
         h('div', { class: 'panel-body' }, h('a', { class: 'btn primary', href: ctx.href('/agents') }, 'Go to My agents'))));
   }
   const certificate = await agentCertificate(ctx);
+  if (!owner.isCurrent()) return h('div', { class: 'stack' });
   // The dialog itself resumes the stored screen for this agent (kittrial-5bb.348).
   setupDialog(ctx, { agent }, { secret: null, certificate });
   return h('div', { class: 'stack', 'data-view': 'agent-setup-wizard' },
     pageHead({ title: `Set up ${agent.display_name || agent.name}`, lede: 'Step-by-step agent setup wizard.' }),
     h('div', { class: 'panel' },
       h('div', { class: 'panel-body' },
-        h('p', { class: 'small' }, 'The step-by-step setup wizard is open for ', h('strong', null, agent.display_name || agent.name), '.'),
+        h('p', { class: 'small' }, 'The step-by-step setup wizard is open for ', h('strong', null, agent.display_name || agent.name), '.',
+          agent.id ? [' ', idBadge(agent.id, { what: 'Agent ID' })] : null),
         h('div', { class: 'copy-row' },
           h('button', { type: 'button', class: 'primary', onclick: (e) => reopenSetup(ctx, agent.id, e.currentTarget) }, 'Reopen setup wizard'),
           h('a', { class: 'btn', href: ctx.href('/agents') }, 'Back to My agents')))));

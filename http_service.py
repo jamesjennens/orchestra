@@ -73,6 +73,7 @@ from reserved_comments import (ANCHOR_READ_IDS_MAX, carries_record_label, hide_r
                                is_record_anchor)
 from http_auth import (Principal, AGENT_ROLES, AGENT_SECRET_ENV, agent_secret_file, CAP_ACCOUNTS_ADMIN, CAP_AGENT_SELF, CAP_AGENTS,
                        CAP_NUDGE_CARRY, NUDGES_SCOPE,
+                       CAP_STANDARDS_VERIFY, VERIFY_SCOPE,
                        CAP_APPROVE,
                        CAP_CHECKPOINTS, CAP_FEEDBACK, CAP_PROPOSALS, CAP_ROOMS_POST, CAP_COORDINATE,
                        CAP_RELEASE,
@@ -660,7 +661,10 @@ class InProcessBackend:
               'reviews.add', 'feedback.add', 'projects.create', 'projects.archive',
               'members.set', 'members.remove', 'credentials.issue', 'credentials.revoke',
               'proposals.submit', 'proposals.dispose', 'lifecycle.scope', 'lifecycle.fact',
-              'files.record', 'files.withdraw')
+              'files.record', 'files.withdraw',
+              'standards.put', 'standards.rule-edit', 'standards.draft-propose',
+              'standards.draft-decide', 'standards.gate-set', 'standards.commit-record',
+              'standards.waiver-grant')
     #: Where this service-local backend keeps task files (kittrial-5bb.370): one folder per
     #: project under it. None (the default) means it has no store and the routes answer 501;
     #: a test or a local trial sets it.
@@ -682,7 +686,8 @@ class InProcessBackend:
     #: no deployment configuration, so a test or a local trial sets it; nothing else does.
     invites_enabled = False
 
-    def __init__(self, service, actor_namespace=None, *, delivery_roots=(), delivery_serve_max_bytes=None):
+    def __init__(self, service, actor_namespace=None, *, delivery_roots=(), delivery_serve_max_bytes=None,
+                 serving_repos=None, serving_target_ref=None):
         import actor_names
         from review_workflow import DELIVERY_SERVE_MAX_BYTES
         self.service = service
@@ -691,6 +696,39 @@ class InProcessBackend:
         self.delivery_roots = tuple(delivery_roots or ())
         self.delivery_serve_max_bytes = (
             DELIVERY_SERVE_MAX_BYTES if delivery_serve_max_bytes is None else int(delivery_serve_max_bytes)
+        )
+        self.serving_repos = dict(serving_repos or {})
+        self.serving_target_ref = dict(serving_target_ref or {})
+
+    @staticmethod
+    def _standards_error(err):
+        status = getattr(err, 'status', 422) or 422
+        code = {
+            403: 'forbidden',
+            404: 'not_found',
+            409: 'conflict',
+            422: 'invalid',
+            503: 'unavailable',
+        }.get(status, 'invalid')
+        failure = HttpError(status, code, str(err), 'StandardsRefusal: ' + str(err))
+        failure.nothing_done = True
+        return failure
+
+    def _standards_store(self, project_id, *, writable=False):
+        import review_standards
+        if writable:
+            root_dict = self.state.setdefault('standards', {})
+        else:
+            root_dict = self.state.get('standards')
+            if not isinstance(root_dict, dict):
+                root_dict = {}
+        return review_standards.DictStandardsStore(
+            root_dict,
+            project_id,
+            shared_loader=review_standards.dict_shared_loader_for(
+                root_dict,
+                project_exists=lambda pid: pid in self.service.state.get('projects', {}),
+            ),
         )
 
     def wake_project_dir(self, project_id):
@@ -787,6 +825,59 @@ class InProcessBackend:
         if route not in self.ROUTES:
             raise ValueError('Unknown canonical route %r' % (route,))
         result_key = self._result_key(principal, project_id, route, key, target) if key else None
+        prelock_git = None
+        if route == 'reviews.add' and isinstance(payload, dict) \
+                and payload.get('operation') in ('approve', 'request-changes', 'recommend'):
+            pre_contrib = None
+            needed_paths = ()
+            skip_prelock_git = False
+            with self.service.store.lock:
+                if authorize is not None:
+                    authorize()
+                if result_key is not None and self.service.has_result(result_key):
+                    WRITTEN.at = self.service.result_written_at(result_key) or False
+                    return self.service.result_get(result_key)
+                std_ro = self._standards_store(project_id, writable=False)
+                if std_ro.inspect_register_raw()[0] == 'active':
+                    import review_standards
+                    if isinstance(payload.get('checks'), list) and len(payload['checks']) > review_standards.CHECKS_MAX:
+                        skip_prelock_git = True
+                    else:
+                        records = self.state.get('contributions', {}).get(payload.get('task_id')) or []
+                        contribs = [r for r in records if r.get('kind') == 'contribution']
+                        if contribs:
+                            last_c = contribs[-1]
+                            pre_contrib = {
+                                'comment_id': last_c['id'],
+                                'commit': last_c['commit'],
+                                'delivery': dict(last_c.get('delivery') or {}),
+                            }
+                            needed_checks = []
+                            if isinstance(payload.get('checks'), list):
+                                needed_checks.extend(payload['checks'])
+                            adopt_id = payload.get('adopt_recommendation')
+                            if isinstance(adopt_id, str) and adopt_id:
+                                chk_st, rec_b = std_ro.read_recommendation_checks(adopt_id)
+                                if chk_st == 'ok' and isinstance(rec_b, dict) and isinstance(rec_b.get('checks'), list):
+                                    needed_checks.extend(rec_b['checks'])
+                            needed_paths = review_standards.collect_citation_paths_from_checks(needed_checks)
+                            if payload.get('operation') in ('request-changes', 'recommend') and not needed_paths:
+                                skip_prelock_git = True
+            if not skip_prelock_git and pre_contrib is not None and (
+                pre_contrib['delivery'].get('kind') != 'bundle'
+                or self.get_delivery_roots()
+                or self.serving_repos.get(project_id)
+            ):
+                import review_standards
+                obs = review_standards.inspect_delivery_git(
+                    pre_contrib,
+                    delivery_roots=self.get_delivery_roots(),
+                    max_bundle_bytes=self.get_delivery_serve_max_bytes(),
+                    serving_repo=self.serving_repos.get(project_id),
+                    target_ref=self.serving_target_ref.get(project_id, 'refs/heads/main'),
+                    needed_paths=needed_paths,
+                )
+                prelock_git = dict(obs, contribution_id=pre_contrib['comment_id'], commit=pre_contrib['commit'])
         # The authority re-check, the canonical write and the durable result share one
         # critical section. A concurrent revocation therefore either commits before
         # this section (and is observed by ``authorize``) or after it (and is
@@ -813,7 +904,13 @@ class InProcessBackend:
                 if reason is not None:
                     raise forbidden(actor_names.refusal(namespace, reason))
             result = (self._lifecycle_write(route, principal, project_id, payload, result_key)
-                      if route.startswith('lifecycle.') else self._dispatch(route, principal, project_id, payload))
+                      if route.startswith('lifecycle.')
+                      else self._standards_write(route, principal, project_id, payload, result_key)
+                      if route.startswith('standards.')
+                      else self._review_add(principal, project_id, payload,
+                                            prelock_git=prelock_git, operation_key=result_key)
+                      if route == 'reviews.add'
+                      else self._dispatch(route, principal, project_id, payload))
             from http_authority import server_time
             WRITTEN.at = server_time(self.service._now())
             if result_key is not None:
@@ -999,8 +1096,8 @@ class InProcessBackend:
             'tasks.update': self._task_update,
             'tasks.claim': self._task_claim,
             'tasks.comment': self._task_comment,
-            'checkpoints.add': self._checkpoint_add,
             'reviews.add': self._review_add,
+            'checkpoints.add': self._checkpoint_add,
             'feedback.add': self._feedback_add,
             'files.record': self._files_write,
             'files.withdraw': self._files_write,
@@ -1008,6 +1105,279 @@ class InProcessBackend:
         if handler is None:
             raise invalid('Backend route is not implemented for HTTP mapping')
         return handler(principal, project_id, payload)
+
+    def _standards_write(self, route, principal, project_id, payload, operation_id):
+        import http_authority as authority
+        import review_standards
+        store = self._standards_store(project_id, writable=True)
+        state = self.service.state
+        user_id = principal.user_id
+        actor = payload.get('actor') or principal.actor or user_id
+        user_rec = (state.get('users') or {}).get(user_id) or {}
+        role = (state.get('memberships') or {}).get(project_id, {}).get(user_id)
+        is_coord_or_owner = bool(user_rec.get('superuser') or role in ('coordinator', 'owner'))
+        is_person_sess = (
+            principal.via == 'session'
+            and principal.credential_id is None
+            and bool(getattr(principal, 'session_hash', None))
+        )
+        known_person, active_person, same_party_pair = review_standards._build_state_person_helpers(
+            state, project_id
+        )
+        body = payload.get('payload') if isinstance(payload.get('payload'), dict) else {}
+
+        def _can_read_other(other_pid):
+            try:
+                self.service.check_authority(principal, other_pid, CAP_READ)
+                return True
+            except HttpError:
+                return False
+
+        try:
+            if route == 'standards.draft-propose':
+                return review_standards.propose_draft(
+                    store, body, actor=actor, author_person=user_id,
+                    known_person_checker=known_person, now=self.service._now(),
+                )
+            if route == 'standards.put':
+                return review_standards.put_register(
+                    store, body, actor=actor, author_person=user_id,
+                    is_person_session=is_person_sess, is_coordinator_or_owner=is_coord_or_owner,
+                    via='web', can_read_project=_can_read_other,
+                    known_person_checker=known_person, active_person_checker=active_person,
+                    now=self.service._now(),
+                )
+            if route == 'standards.rule-edit':
+                return review_standards.edit_rule(
+                    store, str(payload.get('rule_id') or ''), body,
+                    actor=actor, author_person=user_id,
+                    is_person_session=is_person_sess, is_coordinator_or_owner=is_coord_or_owner,
+                    via='web', known_person_checker=known_person,
+                    active_person_checker=active_person, now=self.service._now(),
+                )
+            if route == 'standards.draft-decide':
+                return review_standards.decide_draft(
+                    store, str(payload.get('draft_id') or ''), body,
+                    actor=actor, author_person=user_id,
+                    is_person_session=is_person_sess, is_coordinator_or_owner=is_coord_or_owner,
+                    via='web', known_person_checker=known_person,
+                    active_person_checker=active_person, now=self.service._now(),
+                )
+            if route == 'standards.gate-set':
+                return review_standards.set_gate_mode(
+                    store, body.get('mode'), body.get('reason'),
+                    actor=actor, author_person=user_id,
+                    is_person_session=is_person_sess, is_coordinator_or_owner=is_coord_or_owner,
+                    via='web', now=self.service._now(),
+                )
+            if route == 'standards.waiver-grant':
+                task_id = str(payload.get('task_id') or '')
+                task = self._task(project_id, task_id)
+                self._refuse_record_anchor_row(task)
+                records = self.state.get('contributions', {}).get(task_id) or []
+                contribs = [r for r in records if r.get('kind') == 'contribution']
+                contrib = (
+                    {
+                        'comment_id': contribs[-1]['id'],
+                        'commit': contribs[-1]['commit'],
+                        'author': contribs[-1]['actor'],
+                    }
+                    if contribs
+                    else None
+                )
+                pinned_ver, _, _ = review_standards.resolve_pinned_version(store, contrib)
+                return review_standards.grant_waiver(
+                    store, body, task_id=task_id, contribution=contrib,
+                    task_assignee=task.get('assignee'), actor=actor, author_person=user_id,
+                    is_person_session=is_person_sess, is_coordinator_or_owner=is_coord_or_owner,
+                    same_party_checker=lambda other: (
+                        same_party_pair(actor, other)
+                        or (bool(user_id) and same_party_pair(user_id, other))
+                    ),
+                    active_person_checker=active_person, pinned_version=pinned_ver,
+                    now=self.service._now(),
+                )
+            if route == 'standards.commit-record':
+                commit_sha = str(payload.get('commit') or '')
+                op_mode = payload.get('operation')
+                if op_mode == 'record-commit-verifier':
+                    cred = (state.get('credentials') or {}).get(principal.credential_id) or {}
+                    if (
+                        principal.via != 'credential'
+                        or list(cred.get('scopes') or []) != [authority.VERIFY_SCOPE]
+                        or cred.get('agent_id')
+                    ):
+                        raise review_standards.StandardsRefusal(
+                            review_standards.refusal_commit_observation_authority(commit_sha),
+                            status=403,
+                        )
+                else:
+                    if not (is_person_sess and is_coord_or_owner):
+                        raise review_standards.StandardsRefusal(
+                            review_standards.refusal_commit_observation_authority(commit_sha),
+                            status=403,
+                        )
+                rows_for_commit = [
+                    self._standards_issue_view(t)
+                    for t in self._project_rows(project_id)
+                ]
+                return review_standards.record_commit_observation(
+                    store, commit_sha, body, actor=actor,
+                    recorded_by_user_id=user_id, recorded_by_principal=user_id,
+                    is_authorized_recorder=True,
+                    same_party_checker=lambda other: (
+                        same_party_pair(actor, other)
+                        or (bool(user_id) and same_party_pair(user_id, other))
+                    ),
+                    rows_or_tasks=rows_for_commit, now=self.service._now(),
+                )
+        except review_standards.StandardsRefusal as err:
+            raise self._standards_error(err) from None
+        raise invalid('Backend route is not implemented for HTTP mapping')
+
+    def _standards_issue_view(self, task, contributions=None):
+        tid = task['id']
+        return dict(
+            task,
+            review_records=list(
+                contributions
+                if contributions is not None
+                else (self.state.get('contributions', {}).get(tid) or [])
+            ),
+            recommendations=list(self.state.get('recommendations', {}).get(tid) or []),
+            checkpoints=list(self.state.get('checkpoints', {}).get(tid) or []),
+        )
+
+    @staticmethod
+    def _refuse_record_anchor_row(task):
+        if isinstance(task, dict) and (is_record_anchor(task) or is_merge_slot(task)):
+            raise not_found('Task not found')
+
+    def standards_gate_state(self, project_id):
+        import review_standards
+        with self.service.store.lock:
+            store = self._standards_store(project_id, writable=False)
+            try:
+                if store.inspect_register_raw()[0] == 'none':
+                    return None
+                return review_standards.get_gate_view(store)
+            except (review_standards.StandardsDamagedError, OSError) as exc:
+                return {
+                    'mode': 'unavailable',
+                    'source': 'unavailable',
+                    'status': 'unavailable',
+                    'error': review_standards._safe_store_exception_reason(exc, '.standards'),
+                }
+
+    def standards_read(self, project_id, principal, version=None):
+        import review_standards
+        with self.service.store.lock:
+            self.service.check_authority(principal, project_id, CAP_READ)
+            store = self._standards_store(project_id, writable=False)
+            _, active_person, _ = review_standards._build_state_person_helpers(self.service.state, project_id)
+            try:
+                reg = review_standards.resolve_effective_register(
+                    store, version=version, active_person_checker=active_person
+                )
+                reg['gate'] = review_standards.get_gate_view(store)
+                return reg
+            except review_standards.StandardsRefusal as err:
+                raise self._standards_error(err) from None
+
+    def standards_versions(self, project_id, principal):
+        import review_standards
+        with self.service.store.lock:
+            self.service.check_authority(principal, project_id, CAP_READ)
+            store = self._standards_store(project_id, writable=False)
+            try:
+                return review_standards.list_versions(store)
+            except review_standards.StandardsRefusal as err:
+                raise self._standards_error(err) from None
+
+    def standards_drafts(self, project_id, principal, status_filter=None):
+        import review_standards
+        with self.service.store.lock:
+            self.service.check_authority(principal, project_id, CAP_READ)
+            store = self._standards_store(project_id, writable=False)
+            try:
+                return review_standards.list_drafts_view(store, status_filter=status_filter)
+            except review_standards.StandardsRefusal as err:
+                raise self._standards_error(err) from None
+
+    def standards_commit_read(self, project_id, principal, commit):
+        import review_standards
+        with self.service.store.lock:
+            self.service.check_authority(principal, project_id, CAP_READ)
+            store = self._standards_store(project_id, writable=False)
+            try:
+                obs = store.read_commit_observation(str(commit).lower())
+                if obs is None:
+                    raise review_standards.StandardsRefusal(
+                        'No commit standards observation recorded for %s.' % str(commit).lower(),
+                        status=404,
+                    )
+                return obs
+            except review_standards.StandardsRefusal as err:
+                raise self._standards_error(err) from None
+
+    def standards_task_waivers(self, project_id, principal, task_id):
+        import review_standards
+        with self.service.store.lock:
+            self.service.check_authority(principal, project_id, CAP_READ)
+            task = self._task(project_id, task_id)
+            self._refuse_record_anchor_row(task)
+            store = self._standards_store(project_id, writable=False)
+            records = self.state.get('contributions', {}).get(task_id) or []
+            contribs = [r for r in records if r.get('kind') == 'contribution']
+            contrib = (
+                {'comment_id': contribs[-1]['id'], 'commit': contribs[-1]['commit']}
+                if contribs
+                else None
+            )
+            try:
+                return review_standards.list_waivers_view(
+                    store, task_id, current_contribution=contrib, now=self.service._now()
+                )
+            except review_standards.StandardsRefusal as err:
+                raise self._standards_error(err) from None
+
+    def standards_task_signoff(self, project_id, principal, task_id, markdown=False, contribution_id=None):
+        import review_standards
+        with self.service.store.lock:
+            self.service.check_authority(principal, project_id, CAP_READ)
+            task = self._task(project_id, task_id)
+            self._refuse_record_anchor_row(task)
+            store = self._standards_store(project_id, writable=False)
+            records = self.state.get('contributions', {}).get(task_id) or []
+            contribs = [r for r in records if r.get('kind') == 'contribution']
+            if contribution_id is not None:
+                cid = str(contribution_id)
+                ccommit = contribs[-1]['commit'] if contribs and contribs[-1]['id'] == cid else None
+            else:
+                if not contribs:
+                    raise not_found('Task %s has no delivery sign-off.' % task_id)
+                cid = contribs[-1]['id']
+                ccommit = contribs[-1]['commit']
+            app_op_id = None
+            for rec in records:
+                if rec.get('kind') == 'approve' and rec.get('contribution_id') == cid and rec.get('operation_id'):
+                    app_op_id = rec['operation_id']
+            issue_view = self._standards_issue_view(task, records)
+            try:
+                so = review_standards.read_signoff_for_contribution(
+                    store, cid, expected_commit=ccommit, approve_operation_id=app_op_id,
+                    issue=issue_view,
+                )
+                if so is None:
+                    raise review_standards.StandardsRefusal(
+                        'Task %s has no delivery sign-off for its current contribution.' % task_id,
+                        status=404,
+                    )
+                if markdown:
+                    return {'sign_off': so, 'markdown': review_standards.render_signoff_markdown(so)}
+                return so
+            except review_standards.StandardsRefusal as err:
+                raise self._standards_error(err) from None
 
     # -- task files (kittrial-5bb.370) ---------------------------------------------------------
     def files_project(self, project_id):
@@ -1193,8 +1563,13 @@ class InProcessBackend:
                 # is read as one), and a wake time is the HOLDER's only: the same two
                 # rules the native checkpoint writer (briefing.save_checkpoint) enforces.
                 from datetime import datetime as _dt, timezone as _tz
-                lane_state.validate(declared, task['id'],
-                                    now=_dt.fromtimestamp(self.service._now(), _tz.utc))
+                moment = _dt.fromtimestamp(self.service._now(), _tz.utc)
+                # kittrial-5bb.588 r4 (should 1): the own-job cap is measured from the start of the
+                # wait this record continues, as the native writer and the board measure it.
+                history = [(item.get('actor'), item['lane_state'].get('state'), item.get('created_at'))
+                           for item in checkpoints if isinstance(item.get('lane_state'), dict)]
+                lane_state.validate(declared, task['id'], now=moment,
+                                    began=lane_state.own_job_write_began(history, record['actor'], moment))
             except ValueError as error:
                 raise invalid(str(error)) from None
             if (isinstance(declared, dict) and 'not_before' in declared
@@ -1216,15 +1591,21 @@ class InProcessBackend:
         import work
         return approval_basis_listed(work.help_payload('review'))
 
-    def _review_add(self, principal, project_id, payload):
+    def _review_add(self, principal, project_id, payload, *, prelock_git=None, operation_key=None):
+        import review_standards
+        payload, std_extracted = review_standards.strip_standards_fields(payload)
         task = self._task(project_id, payload.get('task_id'))
         operation = payload.get('operation')
         if operation not in ('contribute', 'request-changes', 'respond', 'approve', 'recommend'):
             raise invalid('Review operation must be contribute, request-changes, respond, '
                           'approve or recommend')
+        std_ro = self._standards_store(project_id, writable=False)
+        reg_status, _, _ = std_ro.inspect_register_raw()
         contributions = self.state.setdefault('contributions', {}).setdefault(task['id'], [])
         if operation == 'recommend':
-            return self._recommend(principal, project_id, task, contributions, payload)
+            return self._recommend(principal, project_id, task, contributions, payload,
+                                   std_extracted=std_extracted, reg_status=reg_status,
+                                   prelock_git=prelock_git, operation_key=operation_key)
         if operation == 'contribute':
             commit = payload.get('commit')
             base_commit = payload.get('base_commit')
@@ -1254,6 +1635,13 @@ class InProcessBackend:
                 raise invalid('bundle_sha256 must be a 64-character lowercase hex digest')
             if not isinstance(summary, str) or not summary.strip() or len(summary) > 1200:
                 raise invalid('Contribution summary must be 1-1200 characters')
+            if reg_status == 'active':
+                try:
+                    review_standards.validate_declared_tool_model(
+                        std_extracted.get('declared_tool'), std_extracted.get('declared_model')
+                    )
+                except review_standards.StandardsRefusal as err:
+                    raise self._standards_error(err) from None
             repository = payload.get('repository')
             repository = repository.strip() if isinstance(repository, str) else ''
             if isinstance(delivery, dict) and delivery.get('kind') == 'remote':
@@ -1299,7 +1687,19 @@ class InProcessBackend:
                     from review_workflow import same_commit_refusal_message
                     raise conflict(same_commit_refusal_message(review_id, answered=answered),
                                    {'review_id': review_id})
-            record = {'id': 'con_' + secrets.token_hex(6), 'task_id': task['id'],
+            con_id = 'con_' + secrets.token_hex(6)
+            if reg_status == 'active':
+                try:
+                    std_w = self._standards_store(project_id, writable=True)
+                    review_standards.record_contribution_pin(
+                        std_w, con_id, commit,
+                        declared_tool=std_extracted.get('declared_tool'),
+                        declared_model=std_extracted.get('declared_model'),
+                        now=self.service._now(),
+                    )
+                except review_standards.StandardsRefusal as err:
+                    raise self._standards_error(err) from None
+            record = {'id': con_id, 'task_id': task['id'],
                       'kind': 'contribution', 'commit': commit, 'base_commit': base_commit,
                       'repository': repository, 'delivery': delivery_block,
                       'bundle_sha256': digest, 'branch': branch, 'summary': summary.strip(),
@@ -1330,12 +1730,6 @@ class InProcessBackend:
         current = [r for r in contributions if r['kind'] == 'contribution']
         if not current:
             raise conflict('There is no contribution to review')
-        # A review names the revision it judges (canonical ``contribution``); a stale
-        # reviewer who read an older revision is refused instead of judging new work.
-        named = payload.get('contribution')
-        if named is not None and named != current[-1]['id']:
-            raise conflict('A newer contribution arrived; reread the task before reviewing',
-                           {'current_contribution': current[-1]['id']})
         actor = payload.get('actor') or principal.actor
         if operation == 'approve':
             # kittrial-5bb.516: an approve summary is checked as the canonical write checks it
@@ -1353,7 +1747,50 @@ class InProcessBackend:
                 raise invalid('Canonical command rejected the request', 'ValueError: %s' % error) from None
         summary = (payload.get('summary') or '')[:1200]
         operation_id = payload.get('operation_id')
+        named = payload.get('contribution')
+        if operation == 'approve' and isinstance(operation_id, str) and operation_id and reg_status != 'none':
+            for stored in contributions:
+                if stored.get('kind') != 'approve' or stored.get('operation_id') != operation_id:
+                    continue
+                if (
+                    stored.get('actor') == actor
+                    and (named is None or stored.get('contribution_id') == named)
+                    and stored.get('summary') == summary
+                ):
+                    ans = {'review': stored, 'task_version': task['version']}
+                    std_w = self._standards_store(project_id, writable=True)
+                    so = review_standards.read_signoff_for_contribution(
+                        std_w,
+                        stored['contribution_id'],
+                        approve_operation_id=operation_id,
+                        strict_operation_id=True,
+                    )
+                    if so is not None:
+                        if so.get('status') == 'staged':
+                            so = dict(so, status='committed', approval_comment_id=stored['id'])
+                            try:
+                                std_w.commit_signoff(stored['contribution_id'], operation_id, so)
+                            except (review_standards.SignoffCommitError, review_standards.StandardsDamagedError, OSError) as err:
+                                raise UncertainOutcome(
+                                    'Approval committed, but sign-off could not be finalized: %s'
+                                    % review_standards._safe_store_exception_reason(err, 'signoffs')
+                                ) from None
+                        ans['sign_off'] = so
+                        if so.get('would_have_refused'):
+                            ans['warnings'] = [
+                                'Standards gate (warn mode) would have refused in block mode: '
+                                + '; '.join(so['would_have_refused'])
+                            ]
+                    return ans
+                raise invalid('Operation ID already used with different payload or actor')
+        # A review names the revision it judges (canonical ``contribution``); a stale
+        # reviewer who read an older revision is refused instead of judging new work.
+        if named is not None and named != current[-1]['id']:
+            raise conflict('A newer contribution arrived; reread the task before reviewing',
+                           {'current_contribution': current[-1]['id']})
         items, resolutions = [], []
+        staged_signoff = None
+        eff_op_id = operation_id or operation_key or ('inproc-' + secrets.token_hex(8))
         if operation == 'request-changes':
             items = self._review_items(payload.get('items'), allow_severity=True)
             if isinstance(operation_id, str) and operation_id:
@@ -1369,6 +1806,71 @@ class InProcessBackend:
                 [{'id': 'item-1', 'text': summary}] if summary else [])
             if len(self._requests(contributions, True)) + len(blocking) > 20:
                 raise invalid('At most 20 unresolved review items are allowed')
+            if reg_status == 'active':
+                try:
+                    std_w = self._standards_store(project_id, writable=True)
+                    _, active_person, same_party_pair = review_standards._build_state_person_helpers(
+                        self.service.state, project_id
+                    )
+                    cid = current[-1]['id']
+                    ccommit = current[-1]['commit']
+                    contrib_view = {
+                        'comment_id': cid,
+                        'commit': ccommit,
+                        'author': current[-1]['actor'],
+                    }
+                    issue_view = self._standards_issue_view(task, contributions)
+                    raw_commit_obs = std_w.read_commit_observation(ccommit)
+                    commit_obs = review_standards.filter_commit_observation_for_evaluation(
+                        raw_commit_obs,
+                        issue=issue_view,
+                        contribution=contrib_view,
+                        extra_actors=(actor, principal.user_id),
+                        same_party_with_actor=lambda cand: (
+                            same_party_pair(actor, cand)
+                            or (bool(principal.user_id) and same_party_pair(principal.user_id, cand))
+                        ),
+                        same_party_pair=same_party_pair,
+                    )
+                    review_standards.validate_declared_tool_model(
+                        std_extracted.get('declared_tool'), std_extracted.get('declared_model')
+                    )
+                    if std_extracted.get('checks') is not None:
+                        pinned_ver, pinned_shared, _ = review_standards.resolve_pinned_version(
+                            std_w, {'comment_id': cid, 'commit': ccommit}
+                        )
+                        reg = review_standards.resolve_effective_register(
+                            std_w, version=pinned_ver, shared_version_override=pinned_shared,
+                            active_person_checker=active_person,
+                            include_signoff_warnings=False,
+                        )
+                        if reg['status'] == 'active':
+                            eff_git = (
+                                prelock_git if isinstance(prelock_git, dict)
+                                and prelock_git.get('contribution_id') == cid
+                                and prelock_git.get('commit') == ccommit else {}
+                            )
+                            git_tree_avail = bool(eff_git.get('tree_available'))
+                            git_timed_out = bool(eff_git.get('inspect_timed_out') or eff_git.get('lock_timed_out'))
+                            tree_avail = git_tree_avail
+                            tree_files = dict(eff_git.get('tree_files') or {})
+                            tree_recorders = None
+                            if not tree_avail and commit_obs and isinstance(commit_obs.get('tree_files'), dict):
+                                tree_avail = True
+                                tree_files = dict(commit_obs['tree_files'])
+                                tree_recorders = dict(commit_obs.get('tree_files_recorders') or {})
+                            valid_ids = review_standards.collect_valid_item_ids_for_contribution(
+                                issue_view, cid, {'items': items if items else blocking}
+                            )
+                            review_standards.validate_reviewer_checks(
+                                std_extracted['checks'], effective_rules=reg['effective_rules'],
+                                commit=ccommit, contribution_id=cid, valid_item_ids=frozenset(valid_ids),
+                                tree_available=tree_avail, tree_files=tree_files,
+                                commit_obs=commit_obs, tree_recorders=tree_recorders,
+                                git_timed_out=git_timed_out and not git_tree_avail,
+                            )
+                except review_standards.StandardsRefusal as err:
+                    raise self._standards_error(err) from None
         elif operation == 'respond':
             # Canonical rule (review_workflow.execute): only the current assignee may
             # respond, and every resolution must name a still-open request item.
@@ -1379,6 +1881,68 @@ class InProcessBackend:
         elif operation == 'approve' and self._requests(contributions, True):
             from review_workflow import unresolved_changes_approval_refusal
             raise conflict(unresolved_changes_approval_refusal(task.get('assignee')))
+        if operation == 'approve' and reg_status != 'none':
+            try:
+                std_w = self._standards_store(project_id, writable=True)
+                _, active_person, same_party_pair = review_standards._build_state_person_helpers(
+                    self.service.state, project_id
+                )
+                cid = current[-1]['id']
+                ccommit = current[-1]['commit']
+                contrib_view = {
+                    'comment_id': cid,
+                    'commit': ccommit,
+                    'author': current[-1]['actor'],
+                }
+                issue_view = self._standards_issue_view(task, contributions)
+                eff_git = (
+                    prelock_git if isinstance(prelock_git, dict)
+                    and prelock_git.get('contribution_id') == cid
+                    and prelock_git.get('commit') == ccommit else None
+                )
+                standing_recs = []
+                for srec in self._standing_recommendations(task, contributions):
+                    if same_party_pair(srec['actor'], current[-1]['actor']):
+                        continue
+                    if task.get('assignee') and same_party_pair(srec['actor'], task.get('assignee')):
+                        continue
+                    standing_recs.append({
+                        'comment_id': srec['id'],
+                        'author': srec['actor'],
+                        'contribution': srec['contribution_id'],
+                        'commit': srec['commit'],
+                        'operation_id': srec.get('operation_id'),
+                    })
+                valid_ids = frozenset(
+                    review_standards.collect_valid_item_ids_for_contribution(issue_view, cid)
+                )
+                staged_signoff = review_standards.evaluate_approval_signoff(
+                    std_w,
+                    task_id=task['id'],
+                    issue=issue_view,
+                    contribution=contrib_view,
+                    operation_id=eff_op_id,
+                    actor=actor,
+                    actor_user_id=principal.user_id,
+                    actor_owner_person=principal.user_id,
+                    actor_via=principal.via,
+                    extracted_fields=std_extracted,
+                    valid_item_ids=valid_ids,
+                    standing_recommendations=standing_recs,
+                    same_party_with_actor=lambda cand: (
+                        same_party_pair(actor, cand)
+                        or (bool(principal.user_id) and same_party_pair(principal.user_id, cand))
+                    ),
+                    same_party_with_recommender=same_party_pair,
+                    same_party_pair=same_party_pair,
+                    git_observation=eff_git,
+                    active_person_checker=active_person,
+                    now=self.service._now(),
+                )
+                if staged_signoff is not None:
+                    std_w.stage_signoff(cid, eff_op_id, staged_signoff)
+            except review_standards.StandardsRefusal as err:
+                raise self._standards_error(err) from None
         record = {'id': 'rev_' + secrets.token_hex(6), 'task_id': task['id'], 'kind': operation,
                   'contribution_id': current[-1]['id'],
                   'summary': summary,
@@ -1401,6 +1965,8 @@ class InProcessBackend:
             record['needs_respond'] = True
             if isinstance(operation_id, str) and operation_id:
                 record['operation_id'] = operation_id
+        if operation == 'approve' and isinstance(eff_op_id, str) and eff_op_id and reg_status != 'none':
+            record['operation_id'] = eff_op_id
         if operation == 'respond':
             record['resolutions'] = resolutions
         contributions.append(record)
@@ -1411,9 +1977,27 @@ class InProcessBackend:
                                     else 'awaiting-review')
         task['version'] += 1
         self._event(project_id, task['id'], operation, principal, record['actor'])
-        return {'review': record, 'task_version': task['version']}
+        answer = {'review': record, 'task_version': task['version']}
+        if staged_signoff is not None:
+            std_w = self._standards_store(project_id, writable=True)
+            final_so = dict(staged_signoff, status='committed', approval_comment_id=record['id'])
+            try:
+                std_w.commit_signoff(current[-1]['id'], eff_op_id, final_so)
+            except (review_standards.SignoffCommitError, review_standards.StandardsDamagedError, OSError) as err:
+                raise UncertainOutcome(
+                    'Approval committed, but sign-off could not be finalized: %s'
+                    % review_standards._safe_store_exception_reason(err, 'signoffs')
+                ) from None
+            answer['sign_off'] = final_so
+            if final_so.get('would_have_refused'):
+                answer['warnings'] = [
+                    'Standards gate (warn mode) would have refused in block mode: '
+                    + '; '.join(final_so['would_have_refused'])
+                ]
+        return answer
 
-    def _recommend(self, principal, project_id, task, records, payload):
+    def _recommend(self, principal, project_id, task, records, payload, *,
+                   std_extracted=None, reg_status='none', prelock_git=None, operation_key=None):
         """A reviewer's recommendation (kittrial-5bb.115), with the canonical rules.
 
         Kept in its own list, beside the review records, so it never becomes the
@@ -1422,6 +2006,7 @@ class InProcessBackend:
         only while it awaits review, never by its author or the task's assignee.
         """
         import review_recommendations as rec
+        import review_standards
         from review_workflow import author_key, plain_text
         current = [r for r in records if r['kind'] == 'contribution']
         if not current:
@@ -1457,7 +2042,7 @@ class InProcessBackend:
                         and stored.get('commit') == payload.get('commit') \
                         and stored.get('verdict') == payload.get('verdict') \
                         and stored.get('summary') == summary.strip() and stored.get('items') == items:
-                    return {'recommendation': self._recommendation_view(stored), 'reconciled': True,
+                    return {'recommendation': self._recommendation_view(stored, project_id), 'reconciled': True,
                             'comment_id': stored['id'], 'task_version': task['version']}
                 # The canonical writer's own sentence, and its 422: the operation id is the
                 # record's identity, so it may not carry other content.
@@ -1472,23 +2057,81 @@ class InProcessBackend:
             raise forbidden('Nobody recommends their own contribution')
         if author_key(actor) in {author_key(record['actor']) for record in self._standing_recommendations(task, records)}:
             raise conflict(rec.ALREADY_RECOMMENDED % actor)
+        staged_rec = None
+        eff_op_id = operation_id or operation_key or ('inproc-rec-' + secrets.token_hex(8))
+        if reg_status == 'active':
+            try:
+                std_w = self._standards_store(project_id, writable=True)
+                _, active_person, same_party_pair = review_standards._build_state_person_helpers(
+                    self.service.state, project_id
+                )
+                eff_git = (
+                    prelock_git if isinstance(prelock_git, dict)
+                    and prelock_git.get('contribution_id') == contribution['id']
+                    and prelock_git.get('commit') == contribution['commit'] else None
+                )
+                issue_view = self._standards_issue_view(task, records)
+                valid_ids = review_standards.collect_valid_item_ids_for_contribution(
+                    issue_view, contribution['id'], {'items': items}
+                )
+                staged_rec = review_standards.validate_and_stage_recommendation_checks(
+                    std_w,
+                    contribution={
+                        'comment_id': contribution['id'],
+                        'commit': contribution['commit'],
+                        'author': contribution['actor'],
+                    },
+                    operation_id=eff_op_id,
+                    actor=actor,
+                    actor_user_id=principal.user_id,
+                    issue=issue_view,
+                    extracted_fields=std_extracted,
+                    valid_item_ids=frozenset(valid_ids),
+                    same_party_with_actor=lambda cand: (
+                        same_party_pair(actor, cand)
+                        or (bool(principal.user_id) and same_party_pair(principal.user_id, cand))
+                    ),
+                    same_party_pair=same_party_pair,
+                    git_observation=eff_git,
+                    active_person_checker=active_person,
+                    now=self.service._now(),
+                )
+            except review_standards.StandardsRefusal as err:
+                raise self._standards_error(err) from None
         record = {'id': 'rec_' + secrets.token_hex(6), 'task_id': task['id'], 'kind': 'recommendation',
                   'contribution_id': contribution['id'], 'commit': contribution['commit'],
                   'verdict': payload['verdict'], 'summary': summary.strip(), 'items': items, 'actor': actor,
-                  'operation_id': operation_id,
+                  'operation_id': operation_id or (eff_op_id if staged_rec is not None else None),
                   'created_at': now_iso(self.service._now()),
                   # Its place among the review records, so a later decision makes it lapse.
                   'after': len(records)}
+        if staged_rec is not None:
+            std_w = self._standards_store(project_id, writable=True)
+            committed_rec = dict(staged_rec, status='committed', recommendation_id=record['id'])
+            std_w.commit_recommendation(eff_op_id, record['id'], committed_rec)
         self.state.setdefault('recommendations', {}).setdefault(task['id'], []).append(record)
         self._event(project_id, task['id'], 'recommend', principal, actor)
-        return {'recommendation': self._recommendation_view(record), 'task_version': task['version']}
+        return {'recommendation': self._recommendation_view(record, project_id), 'task_version': task['version']}
 
-    @staticmethod
-    def _recommendation_view(record):
-        return {'id': record['id'], 'author': record['actor'], 'at': record['created_at'],
+    def _recommendation_view(self, record, project_id=None):
+        view = {'id': record['id'], 'author': record['actor'], 'at': record['created_at'],
                 'contribution': record['contribution_id'], 'commit': record['commit'],
                 'verdict': record['verdict'], 'summary': record['summary'],
                 'items': [dict(item) for item in record['items']]}
+        if project_id is not None:
+            std_ro = self._standards_store(project_id, writable=False)
+            if std_ro.inspect_register_raw()[0] != 'none':
+                chk_st, bundle = std_ro.read_recommendation_checks(record['id'], record.get('operation_id'))
+                if chk_st == 'ok' and isinstance(bundle, dict):
+                    if bundle.get('checks') is not None:
+                        view['checks'] = [dict(c) for c in bundle['checks']]
+                    if bundle.get('register_version') is not None:
+                        view['register_version'] = bundle['register_version']
+                    if bundle.get('declared_tool') is not None:
+                        view['declared_tool'] = bundle['declared_tool']
+                    if bundle.get('declared_model') is not None:
+                        view['declared_model'] = bundle['declared_model']
+        return view
 
     def _standing_recommendations(self, task, records):
         """The recommendation RECORDS that stand for the current contribution, newest first.
@@ -1897,6 +2540,7 @@ class InProcessBackend:
         it, as canonically; a newer revision alone does not (``_requests`` keeps the
         old revision-resolves rule only for requests recorded before the respond step).
         """
+        project_id = task.get('project_id')
         records = self.state.get('contributions', {}).get(task['id'], [])
         contributions = [r for r in records if r['kind'] == 'contribution']
         requests = self._requests(records)
@@ -1908,13 +2552,13 @@ class InProcessBackend:
                             'branch': current.get('branch'), 'summary': current['summary'],
                             'author': current['actor'], 'at': current['created_at']}
         records_standing = self._standing_recommendations(task, records)
-        standing = [self._recommendation_view(record) for record in records_standing]
+        standing = [self._recommendation_view(record, project_id) for record in records_standing]
         import review_recommendations as rec
         approved = ([r for r in records if r['kind'] == 'approve'][-1:]
                     if task.get('review_state') == 'approved' else [])
         basis = approved[0].get('approval_basis') if approved else None
         import review_workflow
-        return {'state': task.get('review_state') or 'none', 'contribution': contribution,
+        view = {'state': task.get('review_state') or 'none', 'contribution': contribution,
                 # Additive (kittrial-5bb.515): why the server let the standing approval through, only when it
                 # carries the field (an approval written before it has none).
                 **({'approval_basis': {'basis': basis, 'text': review_workflow.APPROVAL_BASES.get(basis, basis),
@@ -1933,6 +2577,22 @@ class InProcessBackend:
                 'latest_id': records[-1]['id'] if records else None,
                 'latest_at': records[-1]['created_at'] if records else None,
                 'revisions': len(contributions)}
+        if project_id is not None and contribution is not None:
+            std_ro = self._standards_store(project_id, writable=False)
+            if std_ro.inspect_register_raw()[0] != 'none':
+                import review_standards
+                app_op_id = None
+                for r in records:
+                    if r.get('kind') == 'approve' and r.get('contribution_id') == contribution['id'] and r.get('operation_id'):
+                        app_op_id = r['operation_id']
+                so = review_standards.read_signoff_for_contribution(
+                    std_ro, contribution['id'], expected_commit=contribution['commit'],
+                    approve_operation_id=app_op_id,
+                    issue=self._standards_issue_view(task, records),
+                )
+                if so is not None:
+                    view['sign_off'] = so
+        return view
 
     def task_summaries(self, principal, project_id, tasks):
         from work_summary import read, clipped, NEXT_ACTION_MAX, comment_identity
@@ -1963,7 +2623,7 @@ class InProcessBackend:
                 item.update(checkpoint=None, coverage='unknown')
         return result
 
-    def task_brief(self, project_id, task_id):
+    def task_brief(self, project_id, task_id, *, include_standards=True):
         """Everything the task page shows, from one read of the in-process state."""
         task = self._task(project_id, task_id)
         from briefing import ContextPointers
@@ -1976,6 +2636,7 @@ class InProcessBackend:
         description = ({'description_pointers': pointers.item_pointers(
             [{'id': 'description', 'text': ' '.join(described)}], 'text')['description']} if described else {})
         checkpoints = self.state.get('checkpoints', {}).get(task_id) or []
+        baseline = self._own_baseline_checkpoint(task, checkpoints, checkpoints[-1]) if checkpoints else None
         checkpoint = None
         if checkpoints:
             last = checkpoints[-1]
@@ -1985,6 +2646,7 @@ class InProcessBackend:
                      for item in last.get('open_items') or []]
             checkpoint = {'id': last['id'], 'at': last['created_at'], 'author': last['actor'],
                           'summary': last['summary'], 'next_action': last.get('next_action'),
+                          **({'local_fact': last['lane_state']['local_fact']} if isinstance((last.get('lane_state') or {}).get('local_fact'), dict) else {}),
                           'open_items': items,
                           'pointer_items': pointers.item_pointers(items,'source'),
                           'resolved': [dict(item) for item in last.get('resolved') or []],
@@ -1992,7 +2654,29 @@ class InProcessBackend:
                           # This backend holds the checkpoint in memory and always reads
                           # every item, so the shown list is the whole list, with no note.
                           'open_items_shown': len(items), 'open_items_total': len(items)}
-        return {**description, 'task': dict(task), 'checkpoint': checkpoint, 'review': self._review_view(task),
+        review_block = self._review_view(task)
+        std_extra = {}
+        std_ro = self._standards_store(project_id, writable=False) if include_standards else None
+        if std_ro is not None and std_ro.inspect_register_raw()[0] != 'none':
+            import review_standards
+            _, active_person, same_party_pair = review_standards._build_state_person_helpers(
+                self.service.state, project_id
+            )
+            try:
+                std_block = review_standards.brief_standards_block(
+                    std_ro,
+                    self._standards_issue_view(task),
+                    review_block,
+                    full=False,
+                    active_person_checker=active_person,
+                    same_party_pair=same_party_pair,
+                    now=self.service._now(),
+                )
+            except review_standards.StandardsRefusal as err:
+                raise self._standards_error(err) from None
+            if std_block is not None:
+                std_extra['standards'] = std_block
+        return {**description, 'task': dict(task), 'checkpoint': checkpoint, 'review': review_block,
                 'carry_open_items': [dict(item) for item in checkpoints[-1].get('open_items') or []
                                      if isinstance(item, dict)] if checkpoints else [],
                 # The disposable backend records no lifecycle evidence, so every fact is
@@ -2000,8 +2684,11 @@ class InProcessBackend:
                 'lifecycle': {}, 'depends_on': [],
                 # This backend keeps no activity cursor; its checkpoints need none.
                 'activity_cursor': None,
-                'newer': self._agent_activity_summary(task, checkpoints[-1]) if checkpoints else None,
-                **self._activity_blocks(task, checkpoints[-1] if checkpoints else None)}
+                # kittrial-5bb.588 r2 (m4): newer, activity and changes_since_checkpoint are all
+                # measured from ONE baseline, the assignee's own newest checkpoint (as the agent rows).
+                'newer': self._agent_activity_summary(task, baseline) if baseline else None,
+                **std_extra,
+                **self._activity_blocks(task, baseline)}
 
     def _activity_blocks(self, task, checkpoint):
         """The task read's ``activity`` and ``changes_since_checkpoint`` (kittrial-5bb.354).
@@ -2024,7 +2711,7 @@ class InProcessBackend:
             'newer_activity', 'newer_activity_marker', 'newer_activity_fields',
             'wait_newer_activity_marker',
             'newer_activity_by_others', 'newer_activity_own',
-            'newer_activity_coverage', 'unresolved_directions')}
+            'newer_activity_coverage', 'unresolved_directions', 'wake_summary')}
         events = [e for e in self.state.get('events') or [] if e.get('task') == task['id']]
         anchors = [i for i, e in enumerate(events) if e.get('action') == 'checkpoint-added'
                    and e.get('actor') == checkpoint.get('actor')
@@ -2094,12 +2781,15 @@ class InProcessBackend:
         contribution_id=(review['contribution'] or {}).get('id')
         # The one rule from work.py, not a copy (kittrial-5bb.264 item 4).
         from work import is_redelivery
-        from briefing import MARKER_DIGEST, fields_digest
+        from briefing import MARKER_DIGEST, WAKE_NO_CHECKPOINT, fields_digest
         redelivered=is_redelivery(contribution_id, open_requests)
         # This disposable model keeps no per-entry checkpoint digests, so its coverage
         # is unknown and the stable marker is honestly null (kittrial-5bb.351); the
         # counts are the same summary its brief route already answers with.
-        activity=self._agent_activity_summary(task,last) if last and not unreadable else None
+        # kittrial-5bb.588 T1: newer activity is measured from the assignee's OWN newest
+        # checkpoint; the position fields (open items, checkpoint_at) stay the newest record's.
+        base=self._own_baseline_checkpoint(task,saved,last) if last and not unreadable else None
+        activity=self._agent_activity_summary(task,base) if base else None
         return {'assignee_comment_pending':self._assignee_comment_pending(task) if not unreadable else False,
                 'pending_change_requests':[r['id'] for r in review['requests'] if r['status']=='open'][:20],
                 'open_items':None if unreadable else (len(last.get('open_items') or []) if last else 0),
@@ -2107,7 +2797,7 @@ class InProcessBackend:
                                                             for item in (last.get('open_items') or []) if isinstance(item,dict)) if last else 0,
                 'redelivered':redelivered,
                 'checkpoint_at':at,
-                'newer_activity':self._other_agent_activity(task,last) if last and not unreadable else None,
+                'newer_activity':self._other_agent_activity(task,base) if base else None,
                 'newer_activity_marker':None,
                 # The current title/description/acceptance digest (kittrial-5bb.367 F2b):
                 # this model carries the fields even though it records no per-entry digests.
@@ -2120,7 +2810,10 @@ class InProcessBackend:
                 'newer_activity_by_others':(activity or {}).get('other_count'),
                 'newer_activity_own':(activity or {}).get('own_count'),
                 'newer_activity_coverage':(activity or {}).get('coverage'),
-                'unresolved_directions':None}
+                'unresolved_directions':None,
+                # kittrial-5bb.588 T4: the same one sentence the canonical rows carry.
+                'wake_summary':(self._agent_wake_summary(task,base,activity) if base else
+                                WAKE_NO_CHECKPOINT if not unreadable else None)}
 
     def _assignee_comment_pending(self, task):
         from briefing import pending_other_comments, same_activity_actor, comment_author_allowed
@@ -2181,6 +2874,33 @@ class InProcessBackend:
         at=checkpoint.get('created_at')
         return bool(at and any(r.get('created_at','')>at and not same_activity_actor(r.get('actor'),task.get('assignee'))
                                for r in self.state.get('contributions',{}).get(task['id'],[])))
+
+    @staticmethod
+    def _own_baseline_checkpoint(task, saved, last):
+        """The assignee's own newest checkpoint, else the newest (kittrial-5bb.588 T1)."""
+        from briefing import same_activity_actor
+        owner = task.get('assignee')
+        if not owner:
+            return last
+        own = [entry for entry in saved if isinstance(entry, dict)
+               and same_activity_actor(entry.get('actor'), owner)]
+        return own[-1] if own else last
+
+    def _agent_wake_summary(self, task, checkpoint, activity):
+        """The canonical one sentence (briefing.wake_summary_text) for this backend's events."""
+        from briefing import same_activity_actor, wake_summary_text
+        events = [e for e in self.state.get('events') or [] if e.get('task') == task['id']]
+        anchors = [i for i, e in enumerate(events) if e.get('action') == 'checkpoint-added'
+                   and e.get('actor') == checkpoint.get('actor')
+                   and e.get('time', '') >= checkpoint.get('created_at', '')]
+        remaining = events[anchors[-1] + 1:] if anchors else []
+        others = [e for e in remaining if not same_activity_actor(e.get('actor'), task.get('assignee'))]
+        later = [e for e in others if e.get('action') == 'checkpoint-added']
+        newest = others[-1] if others else None
+        return wake_summary_text(checkpoint.get('created_at'), (activity or {}).get('other_count'),
+                                 (newest.get('actor'), newest.get('time')) if newest else None,
+                                 (later[-1].get('actor'), later[-1].get('time')) if later else None,
+                                 (activity or {}).get('coverage'))
 
     def _agent_activity_summary(self, task, checkpoint):
         """Bounded event references for the disposable backend, without digest claims.
@@ -2596,7 +3316,8 @@ def own_queue_tasks(queue, actor=None):
                       'newer_activity_by_others':fields.get('newer_activity_by_others'),
                       'newer_activity_own':fields.get('newer_activity_own'),
                       'newer_activity_coverage':fields.get('newer_activity_coverage'),
-                      'unresolved_directions':fields.get('unresolved_directions')})
+                      'unresolved_directions':fields.get('unresolved_directions'),
+                      'wake_summary':fields.get('wake_summary')})
         if row.get('lifecycle_reasons'):
             tasks[-1]['lifecycle_reasons'] = dict(row['lifecycle_reasons'])
     return {'tasks':tasks,'complete':bool(queue.get('complete'))}
@@ -2943,15 +3664,16 @@ class EndpointBackend:
             argv.append('--require-authority')
         if action == 'owner-requirements':
             argv.extend(['--terminal-endpoint-timeout', str(timeout or self.timeout)])
+        env = dict(os.environ, PYTHONUTF8='1')
         try:
             if action == 'owner-requirements':
                 import endpoint_process
                 completed = endpoint_process.run(argv, input=json.dumps(payload),
-                                                 timeout=timeout or self.timeout)
+                                                 timeout=timeout or self.timeout, env=env)
             else:
                 completed = subprocess.run(argv,
                                            input=json.dumps(payload), text=True, encoding='utf-8',
-                                           capture_output=True, timeout=timeout or self.timeout)
+                                           env=env, capture_output=True, timeout=timeout or self.timeout)
         except subprocess.TimeoutExpired:
             raise uncertain('Canonical endpoint timed out; outcome may be unknown')
         if completed.returncode:
@@ -3039,6 +3761,19 @@ class EndpointBackend:
             status = reply['records_status']
             text = (reply.get('stderr') or 'Record operation refused').strip().split('\n')[-1]
             for prefix in ('ValueError: ', 'RecordsRefusal: '):
+                if text.startswith(prefix):
+                    text = text[len(prefix):]
+                    break
+            error = HttpError(status, {403: 'forbidden', 404: 'not_found', 409: 'conflict',
+                                      422: 'invalid'}.get(status, 'unavailable'),
+                              text)
+            error.nothing_done = True
+            raise error
+        if action in ('web-standards', 'standards') and isinstance(reply, dict) and (
+                reply.get('standards_status') or reply.get('records_status')):
+            status = reply.get('standards_status') or reply.get('records_status')
+            text = (reply.get('stderr') or 'Standards operation refused').strip().split('\n')[-1]
+            for prefix in ('ValueError: ', 'StandardsRefusal: '):
                 if text.startswith(prefix):
                     text = text[len(prefix):]
                     break
@@ -3177,10 +3912,30 @@ class EndpointBackend:
         if code:
             said = stderr.strip().split('\n')[-1] if stderr.strip() else None
             detail = said[:cls._detail_limit(action, said, reply.get('refused'))] if said else None
+            detail = cls._sanitize_os_error_detail(
+                action, said, detail, is_os_error=(reply.get('fault') == 'os-error')
+            )
             if code == 2:
-                if reply.get('refused') == 'coordinator-rule' and isinstance(detail, str) \
-                        and detail.startswith('ValueError: '):
-                    raise invalid(detail[len('ValueError: '):], detail)
+                if reply.get('refused') == 'coordinator-rule' and isinstance(detail, str):
+                    std_status = reply.get('standards_status')
+                    if std_status in (403, 404, 409, 422, 503):
+                        clean = detail
+                        for prefix in ('StandardsRefusal: ', 'ValueError: '):
+                            if clean.startswith(prefix):
+                                clean = clean[len(prefix):]
+                                break
+                        err_code = {
+                            403: 'forbidden',
+                            404: 'not_found',
+                            409: 'conflict',
+                            422: 'invalid',
+                            503: 'unavailable',
+                        }[std_status]
+                        failure = HttpError(std_status, err_code, clean, detail)
+                        failure.nothing_done = True
+                        raise failure
+                    if detail.startswith('ValueError: '):
+                        raise invalid(detail[len('ValueError: '):], detail)
                 if action in ('ref', 'capability', 'interface') and isinstance(detail, str):
                     clean = detail
                     for prefix in ('ValueError: ', 'RecordsRefusal: '):
@@ -3283,6 +4038,30 @@ class EndpointBackend:
         said = (stderr or '').strip().split('\n')
         print('busy: the endpoint answered return code 75 for %s: %s'
               % (action or 'a request', ascii(said[-1][:400]) if said else '(nothing)'), file=sys.stderr, flush=True)
+
+    @classmethod
+    def _sanitize_os_error_detail(cls, action, said, detail, *, is_os_error=False):
+        """Never forward an OSError line (which may carry a host path) to HTTP clients; log it for the operator.
+
+        Decides strictly by the endpoint's explicit ``fault == 'os-error'`` mark so member
+        payloads (e.g. a rule id containing '[Errno 13]') keep their own text and never log.
+        """
+        if not is_os_error:
+            return detail
+        if not isinstance(said, str) or not said:
+            return 'filesystem error'
+        print('os-error: the endpoint answered with an OS error for %s: %s'
+              % (action or 'a request', ascii(said[:400])), file=sys.stderr, flush=True)
+        low = said.lower()
+        if 'permission denied' in low or 'permissionerror' in low or 'errno 13' in low or 'errno 1]' in low:
+            return 'filesystem error: permission denied'
+        if 'no such file' in low or 'filenotfounderror' in low or 'errno 2]' in low:
+            return 'filesystem error: file not found'
+        if 'is a directory' in low or 'isadirectoryerror' in low:
+            return 'filesystem error: is a directory'
+        if 'not a directory' in low or 'notadirectoryerror' in low:
+            return 'filesystem error: not a directory'
+        return 'filesystem error'
 
     def _settle_actor_rows(self, principal, project_id):
         """Judge an unmarked credential's name by the tracker once and keep the outcome.
@@ -3463,8 +4242,10 @@ class EndpointBackend:
     #: request-review summary and the withdrawn/resolve dispositions are the same kind
     #: of additive field (kittrial-5bb.94 items 3 and 5).
     REVIEW_OPTIONAL_FIELDS = {
-        'contribute': ('follows',),
-        'request-changes': ('summary',),
+        'contribute': ('follows', 'declared_tool', 'declared_model'),
+        'request-changes': ('summary', 'checks', 'declared_tool', 'declared_model'),
+        'approve': ('checks', 'adopt_recommendation', 'declared_tool', 'declared_model'),
+        'recommend': ('checks', 'declared_tool', 'declared_model'),
         'request-review': ('summary',),
         'withdraw': ('disposition',),
         'resolve-item': ('disposition',),
@@ -3730,6 +4511,30 @@ class EndpointBackend:
                 args.append('@attachment:1')
                 attachments['1'] = {'flag': '--document', 'text': document}
             return (action_name, project_id, args, attachments)
+        if route.startswith('standards.'):
+            op_map = {
+                'standards.put': 'put',
+                'standards.rule-edit': 'rule-edit',
+                'standards.draft-propose': 'draft-propose',
+                'standards.draft-decide': 'draft-decide',
+                'standards.gate-set': 'set-gate',
+                'standards.waiver-grant': 'waive',
+            }
+            op_name = (
+                payload.get('operation')
+                if route in ('standards.commit-record', 'standards.draft-propose') and payload.get('operation')
+                else op_map.get(route)
+            )
+            if not op_name:
+                raise invalid('Unknown standards mutation route')
+            body = {
+                'operation': op_name,
+                'payload': payload.get('payload') if isinstance(payload.get('payload'), dict) else {},
+            }
+            for extra_key in ('rule_id', 'draft_id', 'task_id', 'commit'):
+                if payload.get(extra_key) is not None:
+                    body[extra_key] = payload[extra_key]
+            return ('web-standards', project_id, [json.dumps(body, ensure_ascii=False)], {})
         raise invalid('Backend route is not implemented for the canonical endpoint: %s' % route)
 
     # -- reads (no canonical mutation) ----------------------------------------
@@ -4422,7 +5227,7 @@ class EndpointBackend:
             raise uncertain('The canonical task summary returned an unexpected shape')
         return payload
 
-    def task_brief(self, project_id, task_id):
+    def task_brief(self, project_id, task_id, *, include_standards=True):
         """Map the canonical ``brief --json`` read onto the task page's shape.
 
         Two canonical reads: ``bd show`` for the editable task row (title,
@@ -4430,8 +5235,10 @@ class EndpointBackend:
         lifecycle facts and dependencies. Nothing is inferred beyond what they say.
         """
         task = self.get_task(project_id, task_id)
-        data = self._run('brief', project_id, self.actor_namespace + '/read',
-                         [str(task_id), '--json', '--items-limit', str(self.BRIEF_ITEMS)])
+        brief_args = [str(task_id), '--json', '--items-limit', str(self.BRIEF_ITEMS)]
+        if not include_standards:
+            brief_args.append('--no-standards')
+        data = self._run('brief', project_id, self.actor_namespace + '/read', brief_args)
         if not isinstance(data, dict):
             raise uncertain('Canonical brief returned an unexpected shape')
         checkpoint = None
@@ -4462,6 +5269,7 @@ class EndpointBackend:
             checkpoint = {'id': point.get('comment_id'), 'at': point.get('timestamp'),
                           'author': point.get('author'), 'summary': data.get('current_position'),
                           'next_action': data.get('next_action'),
+                          **({'local_fact': point['local_fact']} if isinstance(point.get('local_fact'), dict) else {}),
                           'branch': point.get('branch'), 'source_commit': point.get('source_commit'),
                           'intent': (data.get('intent') or {}).get('text'),
                           'acceptance': (data.get('acceptance') or {}).get('text'),
@@ -4546,14 +5354,16 @@ class EndpointBackend:
         # route that returns the full description and carries the link. Like the
         # canonical brief, the block is present ONLY when a field was actually cut,
         # so an uncut brief carries no pointer bytes on either route.
-        read_whole = ({'route': 'GET /v1/projects/%s/tasks/%s' % (project_id, task),
-                       'link': '/v1/projects/%s/tasks/%s' % (project_id, task),
-                       'note': 'The complete text: GET /v1/projects/%s/tasks/%s.' % (project_id, task)}
+        read_whole = ({'route': 'GET /v1/projects/%s/tasks/%s' % (project_id, task_id),
+                       'link': '/v1/projects/%s/tasks/%s' % (project_id, task_id),
+                       'note': 'The complete text: GET /v1/projects/%s/tasks/%s.' % (project_id, task_id)}
                       if data.get('read_whole') else None)
         return {**({'assignment_records':data['assignment_records']} if data.get('assignment_records') else {}),
                 # kittrial-5bb.425 part 2: the description's own req: and design: tokens, resolved by the brief.
                 **({'description_pointers': data['description_pointers']}
                    if isinstance(data.get('description_pointers'), dict) else {}),
+                **({'standards': data['standards']}
+                   if isinstance(data.get('standards'), dict) else {}),
                 'task': task, 'checkpoint': checkpoint, 'carry_open_items': carry,
                 'review': {'state': review.get('review_state') or 'none',
                            'waiting_for_approval':review.get('waiting_for_approval'),
@@ -4561,6 +5371,8 @@ class EndpointBackend:
                            'contribution': contribution, 'requests': requests,
                            'open_requests': review.get('pending_total', len(requests)),
                            'latest_id': review.get('latest_comment_id'),
+                           **({'sign_off': review['sign_off']}
+                              if isinstance(review.get('sign_off'), dict) else {}),
                            # Additive (kittrial-5bb.94): the new states travel with every
                            # brief read, exactly as `review TASK` reports them.
                            'note_requests': note_requests,
@@ -4701,10 +5513,83 @@ class EndpointBackend:
         """The canonical recommendation view in the shape the in-process backend returns."""
         if not isinstance(value, dict):
             return None
-        return {'id': value.get('comment_id'), 'author': value.get('author'), 'at': value.get('timestamp'),
+        view = {'id': value.get('comment_id'), 'author': value.get('author'), 'at': value.get('timestamp'),
                 'contribution': value.get('contribution'), 'commit': value.get('commit'),
                 'verdict': value.get('verdict'), 'summary': value.get('summary'),
                 'items': [dict(item) for item in value.get('items') or [] if isinstance(item, dict)]}
+        for key in ('checks', 'register_version', 'declared_tool', 'declared_model'):
+            if key in value and value[key] is not None:
+                view[key] = [dict(c) for c in value[key]] if key == 'checks' and isinstance(value[key], list) else value[key]
+        return view
+
+    def _standards_read_call(self, project_id, principal, body):
+        reply = self._endpoint(
+            'web-standards',
+            project_id,
+            self.service.bind_actor(principal, None),
+            [json.dumps(body, ensure_ascii=False)],
+            authority=authority_request(principal, project_id, CAP_READ, now=self.service._expiry_now()),
+            require_authority=True,
+        )
+        payload = self._checked(reply, 'web-standards', reading=True)
+        if not isinstance(payload, dict):
+            raise uncertain('Canonical standards read returned an unexpected shape')
+        return payload
+
+    def standards_gate_state(self, project_id):
+        import admin
+        import review_standards
+        try:
+            project = admin.project_dir(Path(self.root), project_id)
+        except ValueError:
+            return None
+        if not project.is_dir():
+            return None
+        store = review_standards.HostStandardsStore(project, project_id)
+        try:
+            if store.inspect_register_raw()[0] == 'none':
+                return None
+            return review_standards.get_gate_view(store)
+        except (review_standards.StandardsDamagedError, OSError) as exc:
+            return {
+                'mode': 'unavailable',
+                'source': 'unavailable',
+                'status': 'unavailable',
+                'error': review_standards._safe_store_exception_reason(exc, '.standards'),
+            }
+
+    def standards_read(self, project_id, principal, version=None):
+        body = {'operation': 'read'}
+        if version is not None:
+            body['version'] = version
+        return self._standards_read_call(project_id, principal, body)
+
+    def standards_versions(self, project_id, principal):
+        return self._standards_read_call(project_id, principal, {'operation': 'versions'})
+
+    def standards_drafts(self, project_id, principal, status_filter=None):
+        body = {'operation': 'draft-list'}
+        if status_filter is not None:
+            body['status'] = status_filter
+        return self._standards_read_call(project_id, principal, body)
+
+    def standards_commit_read(self, project_id, principal, commit):
+        return self._standards_read_call(
+            project_id, principal, {'operation': 'commit-read', 'commit': str(commit).lower()}
+        )
+
+    def standards_task_waivers(self, project_id, principal, task_id):
+        return self._standards_read_call(
+            project_id, principal, {'operation': 'waivers-read', 'task_id': str(task_id)}
+        )
+
+    def standards_task_signoff(self, project_id, principal, task_id, markdown=False, contribution_id=None):
+        body = {'operation': 'sign-off', 'task_id': str(task_id)}
+        if markdown:
+            body['format'] = 'markdown'
+        if contribution_id is not None:
+            body['contribution_id'] = str(contribution_id)
+        return self._standards_read_call(project_id, principal, body)
 
     #: ``GET /v1/me/work`` may reuse one principal's queue read of a project for this
     #: long, so a burst of page loads does not re-export every project each time.
@@ -5068,7 +5953,10 @@ class EndpointBackend:
                 'newer_activity_coverage': row.get('newer_activity_coverage')
                 if isinstance(row.get('newer_activity_coverage'), str) else None,
                 'unresolved_directions': row.get('unresolved_directions')
-                if type(row.get('unresolved_directions')) is int and row.get('unresolved_directions') >= 0 else None}
+                if type(row.get('unresolved_directions')) is int and row.get('unresolved_directions') >= 0 else None,
+                # kittrial-5bb.588 T4: the one sentence a wake prints.
+                'wake_summary': row.get('wake_summary')
+                if isinstance(row.get('wake_summary'), str) else None}
 
     def agent_tasks(self, project_id, actor=None, queue=None):
         """The tasks one actor holds, from the canonical ``work --owner ACTOR`` view.
@@ -5123,7 +6011,8 @@ class EndpointBackend:
                              'newer_activity_by_others': attention.get('newer_activity_by_others'),
                              'newer_activity_own': attention.get('newer_activity_own'),
                              'newer_activity_coverage': attention.get('newer_activity_coverage'),
-                             'unresolved_directions': attention.get('unresolved_directions')})
+                             'unresolved_directions': attention.get('unresolved_directions'),
+                             'wake_summary': attention.get('wake_summary')})
                 if item.get('lifecycle_reasons'):
                     rows[-1]['lifecycle_reasons'] = dict(item['lifecycle_reasons'])
             return {'tasks': rows, 'complete': bool(queue.get('complete'))}
@@ -5610,19 +6499,24 @@ STREAMED = set()
 #: dispatcher refuses it everywhere else before the route runs, so a route written later is closed to it
 #: by default; ``tests/test_lane_nudge_carrier.py`` sweeps every route to prove it.
 CARRIER_ROUTES = set()
+#: The only route a dedicated standards verifier credential (scope ``verify``) may call
+#: (kittrial-5bb.570): ``standards_commit_record``. Every other route is closed to it at dispatch.
+VERIFY_ROUTES = set()
 #: kittrial-5bb.418: the routes whose JSON body is read by the route itself, after its own
 #: authority checks, so the larger DESIGN_BODY_BYTES is never read for a caller who may not use it:
 #: the reference propose and revise (a design.<scope> revision carries its document).
 DEFERRED_BODY = {'references_propose', 'references_revise'}
 
 
-def route(method, pattern, *, anonymous=False, csrf=True, stream=False, carrier=False):
+def route(method, pattern, *, anonymous=False, csrf=True, stream=False, carrier=False, verify=False):
     compiled = re.compile('^' + pattern + '$')
 
     def register(handler):
         ROUTES.append((method, compiled, handler.__name__, anonymous, csrf))
         if carrier:
             CARRIER_ROUTES.add(handler.__name__)
+        if verify:
+            VERIFY_ROUTES.add(handler.__name__)
         if stream:
             STREAMED.add(handler.__name__)
         return handler
@@ -5959,6 +6853,9 @@ class ApiHandler(BaseHTTPRequestHandler):
             begun = (name, ctx.idempotency_key is not None)
             if self._principal is not None and self._principal.via == 'credential' \
                     and NUDGES_SCOPE in self._principal.scopes and name not in CARRIER_ROUTES:
+                raise forbidden('Credential scope does not permit this operation')
+            if self._principal is not None and self._principal.via == 'credential' \
+                    and VERIFY_SCOPE in self._principal.scopes and name not in VERIFY_ROUTES:
                 raise forbidden('Credential scope does not permit this operation')
             status, response = getattr(self, name)(ctx)
             if status is not None:              # None: the route sent its own answer (a file download)
@@ -7221,12 +8118,29 @@ class ApiHandler(BaseHTTPRequestHandler):
     #: The cases approval_permission names (kittrial-5bb.518, with the worker-credential case of .519).
     APPROVAL_CASES = ('another-agent', 'worker-credential', 'own-work', 'own-person', 'own-worker-credential',
                       'independent')
-    #: Added to the summary of an approval that only this setting let through, so the record says so.
-    SAME_PERSON_APPROVAL = ('Approved by a coordinator agent of the same person as the agent that delivered it '
+    #: Added to the summary of an approval that only this setting let through, so the record says so. It names
+    #: the KIND of party on the task (kittrial-5bb.540), which is true whether the author or the assignee decided,
+    #: with the indefinite article (r2), true in every shape.
+    SAME_PERSON_APPROVAL = ('Approved by a coordinator agent of the same person as an agent on this task '
                             '(project setting agent_approval: by-agent).')
     #: The same, for work under a worker credential of the approving agent's person (kittrial-5bb.519).
-    WORKER_CREDENTIAL_APPROVAL = ('Approved by a coordinator agent of the same person as the worker credential that '
-                                  'delivered it (project setting agent_approval: by-agent).')
+    WORKER_CREDENTIAL_APPROVAL = ('Approved by a coordinator agent of the same person as a worker credential on '
+                                  'this task (project setting agent_approval: by-agent).')
+    #: The sentences before kittrial-5bb.540, then those of its r1. Records already written keep them; the text gate
+    #: still refuses them.
+    RETIRED_APPROVAL_SENTENCES = (
+        'Approved by a coordinator agent of the same person as the agent that delivered it '
+        '(project setting agent_approval: by-agent).',
+        'Approved by a coordinator agent of the same person as the worker credential that '
+        'delivered it (project setting agent_approval: by-agent).',
+        'Approved by a coordinator agent of the same person as the agent on this task '
+        '(project setting agent_approval: by-agent).',
+        'Approved by a coordinator agent of the same person as the worker credential on this task '
+        '(project setting agent_approval: by-agent).')
+    #: The brief's label for the basis line (briefing.format_brief); a caller's line starting with it is refused.
+    BASIS_LINE_LABEL = 'Approval basis:'
+    #: The field label's prefix; refused when a basis follows it (kittrial-5bb.540 r2).
+    ALLOWED_BY_TEXT = 'Allowed by:'
     #: Said under by-agent about the three own-party cases that stay refused (kittrial-5bb.519).
     SHARED_NAME_NEXT = (' Issue a credential with a name no other account has held, or set the worker up from My '
                         'agents.')
@@ -7271,44 +8185,162 @@ class ApiHandler(BaseHTTPRequestHandler):
             detail = 'ValueError: %s' % error
             raise invalid(str(error) if recommending else 'Canonical command rejected the request', detail) from None
 
-    def _basis_sentence_in(self, summary, recommending=False):
-        """The fixed approval sentence a caller's text contains (either one), or None (kittrial-5bb.519).
+    def _basis_texts(self):
+        """Every text the server or a reader writes about the basis, in the order the gate tries them (kittrial-5bb.540).
 
-        A summary over the field limit is refused first, in the canonical write's words and before any
-        normalization (:meth:`_refuse_overlong_summary`, kittrial-5bb.516), on approve and on recommend.
+        The two sentences as they are and as they were, then the two field labels as they are and as they were.
+        A label is matched without its "Allowed by: " prefix, so a copy with or without it is found.
         """
-        self._refuse_overlong_summary(summary, recommending)
+        import review_workflow
+        sentences = (self.SAME_PERSON_APPROVAL, self.WORKER_CREDENTIAL_APPROVAL) + self.RETIRED_APPROVAL_SENTENCES
+        labels = tuple(review_workflow.APPROVAL_BASES.values()) + review_workflow.RETIRED_APPROVAL_BASIS_LABELS
+        # r3 (SHOULD-1): each sentence also without its "(project setting ...)" tail, named as written.
+        shortened = [(text, text.split(' (project setting', 1)[0]) for text in sentences]
+        return [(text, text) for text in sentences] + shortened + [
+            (label, label.split(': ', 1)[1] if label.startswith('Allowed by: ') else label) for label in labels]
+
+    #: kittrial-5bb.540 r2 (gate-forms), widened by r3 (gate-separators): the label "approval basis" with a run of
+    #: separators between the words (none, spaces, one newline, markup, ".", "-", "_"), then any closing markup,
+    #: quotes or brackets, then a colon, ANYWHERE in the text; and "allowed by" in the same shape. Matched on the
+    #: folded text (:meth:`_folded_basis_text`), not on a line start.
+    BASIS_TAIL = '[\\s*_~`\'"\u2018\u2019\u201c\u201d\u00bb\u203a)\\]>}]*'
+    #: r4 (honest-prose): the run between the two words never spans a sentence end (".", "!" or "?" then whitespace)
+    #: or a blank line, so "Needs approval. Basis: all tests pass." is prose; "Approval.basis:" is still the label.
+    LINE_BREAKS = '\r\n\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029'
+    BASIS_SEP = ('(?:(?![.!?][\\s]|(?:\\r\\n|[' + LINE_BREAKS + '])[^\\S' + LINE_BREAKS + ']*(?:\\r\\n|['
+                 + LINE_BREAKS + ']))[\\s\\W_])*')
+    #: r4 (gate-parity): ONE colon set for every label: ":" and the colons that survive NFKD (U+02D0, U+02F8, U+0589,
+    #: U+05C3, U+0703, U+0704, U+16EC, U+1361, U+2236, U+2982, U+A4FD, U+A789); U+FF1A, U+FE55 and U+FE13 fold to ":".
+    BASIS_COLONS = ':\u02d0\u02f8\u0589\u05c3\u0703\u0704\u16ec\u1361\u2236\u2982\ua4fd\ua789'
+    #: r4 (gate-parity): ONE dash set for every label.
+    BASIS_DASHES = '\\-\u2010\u2011\u2012\u2013\u2014\u2015\u2212'
+    BASIS_LABEL = re.compile('(?<![^\\W_])approval' + BASIS_SEP + 'basis(?P<tail>' + BASIS_TAIL + ')[' + BASIS_COLONS + ']')
+    #: r3 (SHOULD-1): the label followed by a dash instead of a colon ("Approval basis \u2014 same-person-agent"). A
+    #: dash is ordinary prose after the two words, so this form is refused only when a basis follows it. r4
+    #: (gate-parity): what follows is the WHOLE remaining text, read from a lookahead so no later label is skipped.
+    #: r5 (contribute-bound): what is read after a label is bounded. Twice the summary limit, because every route
+    #: refuses a longer summary before the gate runs and NFKD can lengthen text; the value checks then normalise only
+    #: a short prefix of it (:meth:`_basis_value_prefix`).
+    BASIS_REST_LIMIT = 2 * TEXT_LIMITS['summary']
+    BASIS_DASH_LABEL = re.compile('(?<![^\\W_])approval' + BASIS_SEP + 'basis' + BASIS_TAIL
+                                  + '[' + BASIS_DASHES + '](?=(?P<rest>[\\s\\S]{0,%d}))' % BASIS_REST_LIMIT)
+    #: What follows "allowed by" and its colon or dash, newlines included (r3: "Allowed by:\nsame-person-agent").
+    ALLOWED_BY_LABEL = re.compile('(?<![^\\W_])allowed' + BASIS_SEP + 'by' + BASIS_TAIL
+                                  + '[' + BASIS_COLONS + BASIS_DASHES + '](?=(?P<rest>[\\s\\S]{0,%d}))' % BASIS_REST_LIMIT)
+    #: The quotes a mention of the label is written in ("'Approval basis:' was wrong ...").
+    BASIS_QUOTES = '\'"`\u2018\u2019\u201a\u201c\u201d\u201e\u00ab\u00bb\u2039\u203a'
+    #: r3: how a basis may start after a label, compared normalized (:meth:`_normalize_basis_text`): a token, the
+    #: reason's words with or without an article, the project setting, or the setting's value.
+    BASIS_VALUE_STARTS = ('coordinatoragent', 'acoordinatoragent', 'thecoordinatoragent', 'projectsetting',
+                          'agentapproval', 'byagent')
+    #: r3: words that make a quoted mention of the label a claim wherever they follow it.
+    BASIS_VALUE_WORDS = ('coordinatoragent', 'agentapprovalbyagent')
+
+    @staticmethod
+    def _folded_basis_text(text):
+        """NFKD and case folded, format characters (Cf) and marks (M*) dropped; whitespace and punctuation KEPT."""
+        # r5 (crlf-one-break): a Windows line break is ONE break, so \r\n\r\n is a blank line and \r\n is not.
+        folded = unicodedata.normalize('NFKD', unicodedata.normalize('NFKD', text.replace('\r\n', '\n')).casefold())
+        return ''.join(ch for ch in folded if unicodedata.category(ch) != 'Cf' and unicodedata.category(ch)[0] != 'M')
+
+    def _basis_tokens(self):
+        import review_workflow
+        return [self._normalize_basis_text(token) for token in review_workflow.APPROVAL_BASES]
+
+    #: r5 (contribute-bound): how much normalised text a value check reads; longer than every token and start.
+    BASIS_VALUE_PREFIX = 64
+
+    def _basis_value_prefix(self, rest):
+        """The normalised start of ``rest``, at most BASIS_VALUE_PREFIX characters, read character by character so
+        the work stops there however long ``rest`` is (r5). Equal to the start of _normalize_basis_text(rest)."""
+        out = ''
+        for ch in rest:
+            out += self._normalize_basis_text(ch)
+            if len(out) >= self.BASIS_VALUE_PREFIX:
+                break
+        return out[:self.BASIS_VALUE_PREFIX]
+
+    def _basis_value_starts(self, rest):
+        """Whether ``rest`` (what follows a label's colon, newlines included) starts with a basis (r3: a token, "a" or
+        "the coordinator agent", "coordinator agent", "project setting", "agent_approval" or "by-agent")."""
+        start = self._basis_value_prefix(rest)
+        return bool(start) and any(start.startswith(value)
+                                   for value in self._basis_tokens() + list(self.BASIS_VALUE_STARTS))
+
+    #: r4 (honest-prose): after a DASH only a token or the reason counts as a basis, not the setting's words, so
+    #: "the approval basis \u2014 by-agent mode works as documented" is prose; after a colon the setting still counts.
+    BASIS_DASH_VALUE_STARTS = ('coordinatoragent', 'acoordinatoragent', 'thecoordinatoragent')
+
+    def _basis_dash_value_starts(self, rest):
+        """Whether ``rest`` (what follows the label and a dash) starts with a token or the reason (r4)."""
+        start = self._basis_value_prefix(rest)
+        return bool(start) and any(start.startswith(value)
+                                   for value in self._basis_tokens() + list(self.BASIS_DASH_VALUE_STARTS))
+
+    def _basis_value_in(self, rest):
+        """Whether ``rest`` names a basis anywhere: :meth:`_basis_value_starts`, or a token or "coordinator agent"
+        later in it (r3: a quoted mention of the label followed by a basis in other words is a claim)."""
+        text = self._normalize_basis_text(rest[:self.BASIS_REST_LIMIT])          # r5: bounded
+        return self._basis_value_starts(rest) or any(
+            value in text for value in self._basis_tokens() + list(self.BASIS_VALUE_WORDS))
+
+    def _basis_label_in(self, summary):
+        """The label ``summary`` carries ("Approval basis:", or "Allowed by:" naming a basis), or None (r2).
+
+        Anywhere in the text, in any markup (``**Approval basis**:``, curly quotes before the colon, "Approval.basis:",
+        the two words on two lines, mid-line). A MENTION is allowed: the label quoted with its colon inside the
+        quotes and prose after them ("'Approval basis:' was wrong on the previous review."), unless what follows
+        is itself a basis. "Allowed by:" alone is ordinary English ("Allowed by: the CI run"), so it is refused only
+        when a basis token or "coordinator agent" follows. Lookalike letters of another script remain.
+        """
+        kept = self._folded_basis_text(summary)
+        for found in self.BASIS_LABEL.finditer(kept):
+            start, end = found.start(), found.end()
+            quoted = (not found.group('tail') and start > 0 and kept[start - 1] in self.BASIS_QUOTES
+                      and end < len(kept) and kept[end] in self.BASIS_QUOTES)
+            after = kept[end + 1:] if quoted else ''
+            if quoted and re.match(r'\s*[^\W\d_]', after) and not self._basis_value_in(after):
+                continue
+            return self.BASIS_LINE_LABEL
+        if any(self._basis_dash_value_starts(found.group('rest')) for found in self.BASIS_DASH_LABEL.finditer(kept)):
+            return self.BASIS_LINE_LABEL
+        if any(self._basis_value_starts(found.group('rest')) for found in self.ALLOWED_BY_LABEL.finditer(kept)):
+            return self.ALLOWED_BY_TEXT
+        return None
+
+    @staticmethod
+    def basis_refusal(field, named):
+        """The 422 sentence for a caller's text that carries a basis text (kittrial-5bb.540 r2, note 3)."""
+        return ('The %s summary may not contain %r: only the server writes the approval basis, as a field of the '
+                'approval record' % (field, named))
+
+    def _basis_text_in(self, summary):
+        """The basis text ``summary`` carries, or None; :meth:`_basis_sentence_in` without the length check."""
         if not isinstance(summary, str):
             return None
         text = self._normalize_basis_text(summary)
-        for sentence in (self.SAME_PERSON_APPROVAL, self.WORKER_CREDENTIAL_APPROVAL):
-            target = self._normalize_basis_text(sentence)
+        for named, compared in self._basis_texts():
+            target = self._normalize_basis_text(compared)
             if target and target in text:
-                return sentence
-        return None
+                return named
+        return self._basis_label_in(summary)
+
+    def _basis_sentence_in(self, summary, recommending=False):
+        """The server's basis text a caller's summary contains, or None (kittrial-5bb.519, widened by .540).
+
+        The text gate is defence in depth: the record's ``approval_basis`` field is the protection, but a
+        caller's text can sit next to the server's line on the page and in the brief. It refuses either
+        sentence as it is now or was before (kittrial-5bb.540 and its r1), either field label now or before (with
+        or without "Allowed by:"), the "Approval basis:" label in any form anywhere, and an "Allowed by:" line
+        naming a basis (:meth:`_basis_label_in`). A summary over the field limit is refused first, in the
+        canonical write's words and before any normalization (:meth:`_refuse_overlong_summary`,
+        kittrial-5bb.516), on approve and on recommend.
+        """
+        self._refuse_overlong_summary(summary, recommending)
+        return self._basis_text_in(summary)
 
     def _contains_same_person_approval(self, summary, recommending=False):
         return self._basis_sentence_in(summary, recommending) is not None
-
-    def _another_agent_only(self, agent_id, names, assignee, author, project):
-        """Whether the by-agent setting lets agent ``agent_id`` approve work of ``author`` and ``assignee`` (kittrial-5bb.438).
-
-        True when nothing of its party is there at all, or only other personal agents of the same account or
-        worker credentials of that account that the approve route lets through; False as soon as one is the
-        agent itself or a sub-label of it, the bare account id, or a shared name. It is
-        :func:`http_authority.by_agent_approval`, the one decision :meth:`_agent_approval_refusal` asks too
-        (kittrial-5bb.560), so the list and the route have one source. The caller has already asked that the
-        setting is ``by-agent`` and the agent's grant is effective; the decision asks both again.
-        """
-        _, decision = self.service.by_agent_approval(project, agent_id, author, assignee, names)
-        return decision.allowed
-
-    def _credential_work_in(self, agent_id, names, parties, project):
-        """Whether one of ``parties`` of the approver's party is a worker credential of its person (kittrial-5bb.519)."""
-        return any(isinstance(target, str) and target
-                   and not self._independent_all(names, [target], project, True)
-                   and self.service.worker_credential_of_same_person(agent_id, target, project)
-                   for target in parties)
 
     def _agent_approval_refusal(self, principal, names, assignee, author, project, setting=None):
         """``(refusal or None, setting)`` for an agent approver the party rule refused (kittrial-5bb.438).
@@ -9728,6 +10760,11 @@ class ApiHandler(BaseHTTPRequestHandler):
         result['can_set_agent_approval'] = self._may_set_agent_approval(ctx)
         result['auto_nudge'] = self.service.auto_nudge(ctx.params['pid'])
         result['can_set_auto_nudge'] = self._may_set_agent_approval(ctx)
+        gate_read = getattr(self.backend, 'standards_gate_state', None)
+        if gate_read is not None:
+            gate_val = gate_read(ctx.params['pid'])
+            if gate_val is not None:
+                result['standards_gate'] = gate_val
         return 200, result
 
     def _may_set_agent_approval(self, ctx):
@@ -10210,9 +11247,13 @@ class ApiHandler(BaseHTTPRequestHandler):
     @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/worker-credentials')
     def credential_issue(self, ctx):
         payload = ctx.payload or {}
+        is_verify = isinstance(payload, dict) and payload.get('scopes') == [VERIFY_SCOPE]
+        req_cap = CAP_COORDINATE if is_verify else CAP_PROJECT_ADMIN
         # Only who may issue one is told whether a name is taken: the answer says that a name
         # is an operator's or a session's, which is not for every member to probe.
-        self._project(ctx, CAP_PROJECT_ADMIN)
+        self._project(ctx, req_cap)
+        if is_verify and ctx.principal.via != 'session':
+            raise forbidden('Only a signed-in person coordinator or owner may issue a verifier credential')
         named = payload.get('actor')
         # An operator's allowance for a name the project's tracker already holds (kittrial-5bb.188
         # item 1): a superuser only, and only for the row rule -- never for a session, an
@@ -10285,7 +11326,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         audit_reason = None if waived_mark is None else \
             'waiver used for worker credential actor %s: %s' % (named, waived_mark['reason'])
         return self._mutate(ctx, 'credentials.issue', ctx.params['pid'], issue, status=201,
-                            capability=CAP_PROJECT_ADMIN, replay_status=200, reason=audit_reason)
+                            capability=req_cap, replay_status=200, reason=audit_reason)
 
     @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/worker-credentials/'
                   r'(?P<cid>' + ID + r')/revoke')
@@ -10305,7 +11346,7 @@ class ApiHandler(BaseHTTPRequestHandler):
     # screens are the separate task kittrial-5bb.20 and are not built here.
     #: The version of the AGENT.md text the set-up page writes (web/js/agentSetup.js; its first line says it too),
     #: and what an agent with an older copy is told (kittrial-5bb.518). The server never touches the agent's file.
-    AGENT_MD_VERSION = 2
+    AGENT_MD_VERSION = 4
     AGENT_MD_NOTE = ('If your .orchestra/AGENT.md has no version line or an older one, it predates current guidance. '
                      'The server\'s reads are authoritative over it: the brief\'s approval_permission decides whether '
                      'you may approve. Ask your owner to re-run set-up from My agents to refresh the file.')
@@ -10579,6 +11620,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                            newer_activity_own=attention_field(task, 'newer_activity_own'),
                            newer_activity_coverage=attention_field(task, 'newer_activity_coverage'),
                            unresolved_directions=attention_field(task, 'unresolved_directions'),
+                           wake_summary=attention_field(task, 'wake_summary'),
                            # The holder's wake time rides the row (kittrial-5bb.509) so the
                            # wait's worker_view reads the same timer the CLI read does.
                            lane_not_before=attention_field(task, 'lane_not_before'))
@@ -11618,8 +12660,11 @@ class ApiHandler(BaseHTTPRequestHandler):
             if row.get('review_state') != 'awaiting-review' or row.get('status') == 'closed':
                 continue
             parties = [row.get('assignee'), row.get('contribution_author')]
-            same_person = by_agent and self._another_agent_only(agent_id, [actor], row.get('assignee'),
-                                                                row.get('contribution_author'), project_id)
+            # One decision for the list, the hint and the approve route (kittrial-5bb.540): its ``basis`` is the
+            # one the approval record would carry, the author's when the author is of this agent's party.
+            decision = (self.service.by_agent_approval(project_id, agent_id, row.get('contribution_author'),
+                                                       row.get('assignee'), [actor])[1] if by_agent else None)
+            same_person = bool(decision and decision.allowed)
             if not same_person and not self._independent([actor], parties, project_id):
                 continue
             recommended_by = [name for name in row.get('recommended_by') or [] if isinstance(name, str)]
@@ -11630,11 +12675,20 @@ class ApiHandler(BaseHTTPRequestHandler):
                 if not same_person and not self._independent([actor], parties, project_id, True):
                     continue
                 kind, count, who = 'to-review', 'to_review', 'agent'
+                # kittrial-5bb.540 r2 (hint-words): the basis is the author's when the author is of this agent's
+                # party, else the ASSIGNEE's (http_authority.by_agent_approval), so the hint names that party.
+                # Full attribution, as by_agent_approval's walk (http_authority.independent_of).
+                assignee_decided = same_person and bool(self._independent(
+                    [actor], [row.get('contribution_author')], project_id, True))
                 reason = (('A reviewer recommends approving this contribution. ' if recommended_by else
+                           'A contribution on a task assigned to a worker credential of your person awaits review. '
+                           if same_person and assignee_decided and decision.basis == 'worker-credential' else
+                           'A contribution on a task assigned to another agent of your person awaits review. '
+                           if same_person and assignee_decided and decision.basis == 'agent' else
                            'A contribution under a worker credential of your person awaits review. ' if same_person
-                           and self._credential_work_in(agent_id, [actor], parties, project_id) else
-                           'A contribution by another agent of your person awaits review. ' if same_person and
-                           not self._independent([actor], parties, project_id, True) else
+                           and decision.basis == 'worker-credential' else
+                           'A contribution by another agent of your person awaits review. ' if same_person
+                           and decision.basis == 'agent' else
                            'A contribution by another account awaits review. ')
                           + 'You hold the coordinator grant in this project: review it, then approve it or request '
                             'changes.')
@@ -12027,6 +13081,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                            'newer_activity_coverage': task.get('newer_activity_coverage')
                            if blocked or in_progress or comment_pending else None,
                            'unresolved_directions': task.get('unresolved_directions')
+                           if blocked or in_progress or comment_pending else None,
+                           'wake_summary': task.get('wake_summary')
                            if blocked or in_progress or comment_pending else None}
                 # Whose move it is, in the same words as the canonical `work --mine` row
                 # (kittrial-5bb.249): one helper, so the two answers cannot disagree about the
@@ -12471,7 +13527,14 @@ class ApiHandler(BaseHTTPRequestHandler):
             result = self.backend.invoke('tasks.create-child', ctx.principal, ctx.params['pid'], payload,
                                          ctx.idempotency_key, target=ctx.route_target,
                                          authorize=ctx.authorize, capability=CAP_COORDINATE)
-            return result, result
+            if not isinstance(result, dict) or not result.get('id'):
+                raise UncertainOutcome()
+            public = dict(result)
+            # Additive (kittrial-5bb.531): include nested task identity alongside the existing flat id
+            # without inventing or echoing unverified request fields; take parent from the canonical row.
+            canonical_parent = (parent.get('id') if isinstance(parent, dict) else None) or ctx.params['tid']
+            public['task'] = {'id': result['id'], 'parent': canonical_parent}
+            return public, public
         try:
             return self._mutate(ctx, 'tasks.create-child', ctx.params['pid'], create, status=201,
                                 capability=CAP_COORDINATE, serialize=False, canonical=True,
@@ -12568,7 +13631,9 @@ class ApiHandler(BaseHTTPRequestHandler):
         payload = dict(ctx.payload or {})
         refuse_unknown_fields(payload, ('text',), 'A task comment')
         text = payload.get('text')
-        if not isinstance(text, str) or not text.strip():
+        if not isinstance(text, str):
+            raise invalid('text must be a string')
+        if not text.strip():
             raise invalid('A task comment must be nonempty text of at most 65536 UTF-8 bytes')
         try:
             text_bytes = len(text.encode('utf-8'))
@@ -14875,8 +15940,17 @@ class ApiHandler(BaseHTTPRequestHandler):
         if not (newest and newest.get('author') in kept):
             newest = next((dict(entry) for entry in shown if 'summary' in entry), None)
         review['recommendation'] = newest
-        review['recommendations'] = [{'id': entry.get('id'), 'author': entry.get('author'), 'at': entry.get('at')}
-                                     for entry in shown]
+        review['recommendations'] = [
+            {
+                **{'id': entry.get('id'), 'author': entry.get('author'), 'at': entry.get('at')},
+                **{
+                    k: entry[k]
+                    for k in ('checks', 'register_version', 'declared_tool', 'declared_model')
+                    if k in entry and entry[k] is not None
+                },
+            }
+            for entry in shown
+        ]
         # The uncapped (author, operation id) list is for THIS SERVICE's write check
         # (kittrial-5bb.164), not for the page: it names records by the author's own person,
         # which the two lines above leave out of every read. It never leaves the service.
@@ -15142,8 +16216,10 @@ class ApiHandler(BaseHTTPRequestHandler):
         if recommending or judged:
             # A field this kit does not know is refused, not dropped, by the one rule for
             # every review operation below (kittrial-5bb.110): at most five plain names.
-            # One read serves the record-anchor check and the person rule below.
-            current = self.backend.task_brief(ctx.params['pid'], ctx.params['tid'])
+            # One read serves the record-anchor check and the person rule below; skip the
+            # standards block here so a warn-mode approve under a waivers fault is not
+            # refused 503 before reaching the gate (kittrial-5bb.570 r8).
+            current = self.backend.task_brief(ctx.params['pid'], ctx.params['tid'], include_standards=False)
             self._refuse_record_anchor(current.get('task'), write=True)
         else:
             self._refuse_record_anchor(self.backend.get_task(ctx.params['pid'], ctx.params['tid']), write=True)
@@ -15182,6 +16258,17 @@ class ApiHandler(BaseHTTPRequestHandler):
                 raise invalid('Unsupported review payload field(s) for %s: %s'
                               % (operation, unsupported_fields_text(unknown)))
 
+        if operation == 'contribute':
+            # kittrial-5bb.540 r2 (gate-fields): the contribution summary is drawn directly above the server's
+            # basis line on the task page, so a basis text in it is refused as on approve. The canonical write keeps its
+            # own limit and words for a contribution, so an overlong summary skips the gate and is refused there
+            # (r5, contribute-bound: the gate never reads more than a summary may hold).
+            summary = payload.get('summary')
+            overlong = isinstance(summary, str) and len(summary) > self.SUMMARY_MAX
+            typed = None if overlong else self._basis_text_in(summary)
+            if typed is not None:
+                raise invalid(self.basis_refusal('contribution', typed))
+
         same_person = {}                   # filled when only the agent-approval setting let it through
 
         def add():
@@ -15207,8 +16294,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                 summary = payload.get('summary')
                 typed = self._basis_sentence_in(summary)
                 if typed is not None:
-                    raise invalid('The approval summary may not contain %r; the server adds that sentence itself'
-                                  % typed)
+                    raise invalid(self.basis_refusal('approval', typed))
                 setting_basis = (setting.get('basis') or 'agent') if setting is not None else None
                 advertised = getattr(self.backend, 'approval_basis_advertised', None)
                 if setting is not None and advertised is not None and advertised(pid):
@@ -15244,8 +16330,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                                     else self.NOT_INDEPENDENT)
                 typed = self._basis_sentence_in(payload.get('summary'), True)
                 if typed is not None:
-                    raise invalid('The recommendation summary may not contain %r; the server adds that sentence itself'
-                                  % typed)
+                    raise invalid(self.basis_refusal('recommendation', typed))
                 # One standing recommendation for a contribution from each PERSON
                 # (kittrial-5bb.154): a second one, by the same actor or by another agent of
                 # the same person, is refused and nothing is stored. Read from EVERY standing
@@ -16487,6 +17572,301 @@ class ApiHandler(BaseHTTPRequestHandler):
             raise not_found('No such operation')
         return 200, {'certificate': certificate,
                      'sha256': certificate_fingerprint(certificate)}
+
+    # -- review standards and accountable sign-off (kittrial-5bb.570) ---------
+
+    def _standards_require_person_session(self, ctx, message):
+        if (
+            ctx.principal is None
+            or ctx.principal.via != 'session'
+            or ctx.principal.credential_id is not None
+        ):
+            raise forbidden(message)
+
+    def _standards_emit_coordinator_note(self, ctx, pid, result):
+        if not isinstance(result, dict):
+            return result
+        out = dict(result)
+        notif_text = out.pop('coordinator_notification_text', None)
+        if notif_text and not out.get('coordinator_note_id'):
+            try:
+                note, _ = self.service.write_member_note(
+                    ctx.principal, pid, notif_text, None, 'coordinators',
+                    throttle=False, allow_any_member=True,
+                )
+                if isinstance(note, dict) and note.get('id'):
+                    out['coordinator_note_id'] = note['id']
+            except HttpError:
+                pass
+        if 'notified_coordinator' in out:
+            out['notified_coordinator'] = bool(out.get('coordinator_note_id'))
+        return out
+
+    @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/standards')
+    def standards_get(self, ctx):
+        self._project(ctx, CAP_READ)
+        refuse_ambiguous_query(urlsplit(self.path).query, ('version',))
+        version = None
+        if 'version' in ctx.query:
+            raw_ver = ctx.query.get('version')
+            if not isinstance(raw_ver, str) or not re.fullmatch(r'[1-9][0-9]{0,8}', raw_ver.strip()):
+                raise invalid('version must be a positive integer')
+            version = int(raw_ver.strip())
+        return 200, self.backend.standards_read(ctx.params['pid'], ctx.principal, version=version)
+
+    @route('PUT', r'/v1/projects/(?P<pid>' + ID + r')/standards')
+    def standards_put(self, ctx):
+        import review_standards
+        pid = ctx.params['pid']
+        self._project(ctx, CAP_READ)
+        self._standards_require_person_session(ctx, review_standards.refusal_agent_register_edit())
+        body = dict(ctx.payload or {})
+        key = ctx.idempotency_key or ctx.request_id
+
+        def write():
+            res = self.backend.invoke(
+                'standards.put', ctx.principal, pid, {'payload': body}, key=key, capability=CAP_READ
+            )
+            return res, res
+
+        return self._mutate(
+            ctx, 'standards.put', pid, write, status=200,
+            capability=CAP_READ, serialize=False, canonical=True,
+        )
+
+    @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/standards/versions')
+    def standards_versions(self, ctx):
+        self._project(ctx, CAP_READ)
+        refuse_ambiguous_query(urlsplit(self.path).query, ())
+        return 200, self.backend.standards_versions(ctx.params['pid'], ctx.principal)
+
+    @route('PATCH', r'/v1/projects/(?P<pid>' + ID + r')/standards/rules/(?P<rid>' + ID + r')')
+    def standards_rule_patch(self, ctx):
+        import review_standards
+        pid = ctx.params['pid']
+        rid = ctx.params['rid']
+        self._project(ctx, CAP_READ)
+        self._standards_require_person_session(ctx, review_standards.refusal_agent_register_edit())
+        body = dict(ctx.payload or {})
+        key = ctx.idempotency_key or ctx.request_id
+
+        def write():
+            res = self.backend.invoke(
+                'standards.rule-edit', ctx.principal, pid,
+                {'rule_id': rid, 'payload': body}, key=key, capability=CAP_READ,
+            )
+            res = self._standards_emit_coordinator_note(ctx, pid, res)
+            return res, res
+
+        return self._mutate(
+            ctx, 'standards.rule-edit', pid, write, status=200,
+            capability=CAP_READ, serialize=False, canonical=True, reason='rule %s' % rid,
+        )
+
+    @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/standards/drafts')
+    def standards_drafts_list(self, ctx):
+        self._project(ctx, CAP_READ)
+        refuse_ambiguous_query(urlsplit(self.path).query, ('status',))
+        status_filter = ctx.query.get('status')
+        return 200, self.backend.standards_drafts(ctx.params['pid'], ctx.principal, status_filter=status_filter)
+
+    @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/standards/drafts')
+    def standards_draft_propose(self, ctx):
+        pid = ctx.params['pid']
+        try:
+            self._project(ctx, CAP_REVIEWS)
+            cap = CAP_REVIEWS
+            op_name = 'draft-propose'
+        except HttpError as err:
+            if err.status != 403:
+                raise
+            self._project(ctx, CAP_TASKS)
+            cap = CAP_TASKS
+            op_name = 'draft-propose-tasks'
+        body = dict(ctx.payload or {})
+        key = ctx.idempotency_key or ctx.request_id
+
+        def write():
+            res = self.backend.invoke(
+                'standards.draft-propose', ctx.principal, pid,
+                {'operation': op_name, 'payload': body}, key=key, capability=cap,
+            )
+            return res, res
+
+        return self._mutate(
+            ctx, 'standards.draft-propose', pid, write, status=201, replay_status=200,
+            capability=cap, serialize=False, canonical=True,
+        )
+
+    @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/standards/drafts/(?P<did>' + ID + r')/decision')
+    def standards_draft_decide(self, ctx):
+        import review_standards
+        pid = ctx.params['pid']
+        did = ctx.params['did']
+        self._project(ctx, CAP_READ)
+        self._standards_require_person_session(ctx, review_standards.refusal_agent_register_edit())
+        body = dict(ctx.payload or {})
+        key = ctx.idempotency_key or ctx.request_id
+
+        def write():
+            res = self.backend.invoke(
+                'standards.draft-decide', ctx.principal, pid,
+                {'draft_id': did, 'payload': body}, key=key, capability=CAP_READ,
+            )
+            res = self._standards_emit_coordinator_note(ctx, pid, res)
+            return res, res
+
+        return self._mutate(
+            ctx, 'standards.draft-decide', pid, write, status=200,
+            capability=CAP_READ, serialize=False, canonical=True, reason='draft %s' % did,
+        )
+
+    @route('PUT', r'/v1/projects/(?P<pid>' + ID + r')/standards/gate')
+    def standards_gate_put(self, ctx):
+        import review_standards
+        pid = ctx.params['pid']
+        self._project(ctx, CAP_READ)
+        self._standards_require_person_session(ctx, review_standards.refusal_gate_switch_authority())
+        try:
+            self._project(ctx, CAP_COORDINATE)
+        except HttpError as err:
+            if err.status == 403:
+                raise forbidden(review_standards.refusal_gate_switch_authority()) from None
+            raise
+        body = dict(ctx.payload or {})
+        refuse_unknown_fields(body, ('mode', 'reason'), 'A standards gate change')
+        key = ctx.idempotency_key or ctx.request_id
+
+        def write():
+            res = self.backend.invoke(
+                'standards.gate-set', ctx.principal, pid,
+                {'payload': body}, key=key, capability=CAP_COORDINATE,
+            )
+            return res, res
+
+        return self._mutate(
+            ctx, 'standards.gate-set', pid, write, status=200,
+            capability=CAP_COORDINATE, serialize=False, canonical=True,
+            audit_metadata={'mode': body.get('mode')},
+        )
+
+    @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/standards/commits/(?P<commit>[0-9a-f]{40}(?:[0-9a-f]{24})?)')
+    def standards_commit_get(self, ctx):
+        self._project(ctx, CAP_READ)
+        refuse_ambiguous_query(urlsplit(self.path).query, ())
+        return 200, self.backend.standards_commit_read(ctx.params['pid'], ctx.principal, ctx.params['commit'])
+
+    @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/standards/commits/(?P<commit>[0-9a-f]{40}(?:[0-9a-f]{24})?)', verify=True)
+    def standards_commit_record(self, ctx):
+        import review_standards
+        pid = ctx.params['pid']
+        commit = ctx.params['commit']
+        if (
+            ctx.principal is not None
+            and ctx.principal.via == 'credential'
+            and VERIFY_SCOPE in ctx.principal.scopes
+        ):
+            self._project(ctx, CAP_STANDARDS_VERIFY)
+            op_mode = 'record-commit-verifier'
+            cap = CAP_STANDARDS_VERIFY
+        else:
+            self._project(ctx, CAP_READ)
+            self._standards_require_person_session(
+                ctx, review_standards.refusal_commit_observation_authority(commit)
+            )
+            try:
+                self._project(ctx, CAP_COORDINATE)
+            except HttpError as err:
+                if err.status == 403:
+                    raise forbidden(review_standards.refusal_commit_observation_authority(commit)) from None
+                raise
+            op_mode = 'record-commit-coordinator'
+            cap = CAP_COORDINATE
+        body = dict(ctx.payload or {})
+        key = ctx.idempotency_key or ctx.request_id
+
+        def write():
+            res = self.backend.invoke(
+                'standards.commit-record', ctx.principal, pid,
+                {'operation': op_mode, 'commit': commit, 'payload': body},
+                key=key, capability=cap,
+            )
+            return res, res
+
+        return self._mutate(
+            ctx, 'standards.commit-record', pid, write, status=201, replay_status=200,
+            capability=cap, serialize=False, canonical=True, reason='commit %s' % commit[:12],
+        )
+
+    @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/tasks/(?P<tid>' + ID + r')/waivers')
+    def task_waivers_list(self, ctx):
+        self._project(ctx, CAP_READ)
+        refuse_ambiguous_query(urlsplit(self.path).query, ())
+        return 200, self.backend.standards_task_waivers(ctx.params['pid'], ctx.principal, ctx.params['tid'])
+
+    @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/tasks/(?P<tid>' + ID + r')/waivers')
+    def task_waiver_grant(self, ctx):
+        import review_standards
+        pid = ctx.params['pid']
+        tid = ctx.params['tid']
+        self._project(ctx, CAP_READ)
+        self._standards_require_person_session(ctx, review_standards.refusal_waiver_agent())
+        self._refuse_record_anchor(self.backend.get_task(pid, tid), write=True)
+        body = dict(ctx.payload or {})
+        key = ctx.idempotency_key or ctx.request_id
+
+        def write():
+            res = self.backend.invoke(
+                'standards.waiver-grant', ctx.principal, pid,
+                {'task_id': tid, 'payload': body}, key=key, capability=CAP_READ,
+            )
+            return res, res
+
+        return self._mutate(
+            ctx, 'standards.waiver-grant', pid, write, status=201, replay_status=200,
+            capability=CAP_READ, serialize=False, canonical=True, reason='task %s' % tid,
+        )
+
+    @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/tasks/(?P<tid>' + ID + r')/sign-off')
+    def task_sign_off_get(self, ctx):
+        self._project(ctx, CAP_READ)
+        refuse_unknown_fields(ctx.query, ('contribution',), 'Sign-off query')
+        refuse_ambiguous_query(urlsplit(self.path).query, ('contribution',))
+        cid = ctx.query.get('contribution') or None
+        return 200, self.backend.standards_task_signoff(
+            ctx.params['pid'], ctx.principal, ctx.params['tid'], markdown=False, contribution_id=cid
+        )
+
+    @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/tasks/(?P<tid>' + ID + r')/sign-off.md')
+    def task_sign_off_markdown(self, ctx):
+        if not urlsplit(self.path).path.endswith('/sign-off.md'):
+            raise HttpError(404, 'route not found', code='not_found')
+        self._project(ctx, CAP_READ)
+        refuse_unknown_fields(ctx.query, ('contribution',), 'Sign-off query')
+        refuse_ambiguous_query(urlsplit(self.path).query, ('contribution',))
+        cid = ctx.query.get('contribution') or None
+        res = self.backend.standards_task_signoff(
+            ctx.params['pid'], ctx.principal, ctx.params['tid'], markdown=True, contribution_id=cid
+        )
+        so = res.get('sign_off') if isinstance(res, dict) else {}
+        md_text = res.get('markdown', '') if isinstance(res, dict) else ''
+        safe_tid = re.sub(r'[^A-Za-z0-9_.-]+', '_', str(ctx.params['tid']))
+        safe_cid = re.sub(r'[^A-Za-z0-9_.-]+', '_', str((so or {}).get('contribution_id') or 'latest'))
+        filename = '%s-%s-sign-off.md' % (safe_tid, safe_cid)
+        encoded = md_text.encode('utf-8')
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/markdown; charset=utf-8')
+        self.send_header('Content-Disposition', 'attachment; filename="%s"' % filename)
+        self.send_header('Content-Length', str(len(encoded)))
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header('Referrer-Policy', 'no-referrer')
+        self._send_hsts()
+        self.send_header('X-Request-Id', getattr(self, '_current_request_id', '') or '')
+        self.end_headers()
+        if self.command != 'HEAD':
+            self.wfile.write(encoded)
+        return None, None
 
     def _page(self, ctx, query, project_id=None):
         limit_raw = query.get('limit', str(DEFAULT_PAGE))

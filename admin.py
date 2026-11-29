@@ -81,6 +81,8 @@ LAST_COMPLETE_SUFFIX='.coordination.last-complete.json'
 #: every digest before it writes one byte.
 ROOMS_SUFFIX='.rooms.json'
 ROOMS_LAST_COMPLETE_SUFFIX='.rooms.last-complete.json'
+STANDARDS_SUFFIX='.standards.json'
+STANDARDS_LAST_COMPLETE_SUFFIX='.standards.last-complete.json'
 
 #: Additive key in a COMPLETE coordination sidecar that records a manifest of the native
 #: backup directory at the moment that generation completed. ``restore-new`` recomputes it
@@ -840,6 +842,64 @@ def invites_enabled(root, doc=None, warnings=None):
         % (audit_field(json.dumps(value)), type(value).__name__),
     )
     return False
+
+
+def serving_repos(root, doc=None, warnings=None):
+    """Configured per-project local bare/serving git repositories from ``deployment.private.json``."""
+    if doc is None:
+        marker = Path(root) / 'deployment.private.json'
+        if not marker.is_file():
+            return {}
+        doc = deployment_document(marker)
+    if not isinstance(doc, dict):
+        return {}
+    value = doc.get('serving_repos')
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        _warn_deployment_setting(
+            warnings,
+            'deployment serving_repos is %r, not a mapping of project -> absolute path; reading it as empty' % (value,),
+        )
+        return {}
+    result = {}
+    for pid, item in value.items():
+        if not isinstance(pid, str) or not pid.strip():
+            continue
+        normalized, problem = _normalize_delivery_root_entry(item)
+        if problem is not None:
+            _warn_deployment_setting(
+                warnings,
+                'deployment serving_repos[%r] is %r (%s); skipping entry' % (pid, item, problem),
+            )
+            continue
+        result[pid] = normalized
+    return result
+
+
+def serving_target_ref(root, doc=None, warnings=None):
+    """Configured per-project target ref (default ``refs/heads/main``) from ``deployment.private.json``."""
+    if doc is None:
+        marker = Path(root) / 'deployment.private.json'
+        if not marker.is_file():
+            return {}
+        doc = deployment_document(marker)
+    if not isinstance(doc, dict):
+        return {}
+    value = doc.get('serving_target_ref')
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        _warn_deployment_setting(
+            warnings,
+            'deployment serving_target_ref is %r, not a mapping of project -> ref; reading it as empty' % (value,),
+        )
+        return {}
+    result = {}
+    for pid, ref_val in value.items():
+        if isinstance(pid, str) and pid.strip() and isinstance(ref_val, str) and ref_val.strip():
+            result[pid] = ref_val.strip()
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -2394,9 +2454,10 @@ def project_dir(root,name):
     return path
 
 def run_bd(root,name,args):
+    import native
     path=project_dir(root,name)
     location=[] if args and args[0]=='init' else ['--directory',path]
-    return checked([root/'bin/bd',*location,'--sandbox',*args],env=environment(root),cwd=path).stdout
+    return checked([root/'bin/bd',*location,'--sandbox',*args],env=native.bd_env(environment(root)),cwd=path).stdout
 
 def read_regular_text(path,limit=None,raw=False,validate=None,prefix=None):
     """Read a regular file through the shared nonblocking, no-follow primitive."""
@@ -3025,7 +3086,8 @@ def install(root,port,unit):
     checked([root/'bin/dolt','config','--global','--add','metrics.disabled','true'],env=env)
     checked([root/'bin/dolt','config','--global','--add','user.name','Beads team service'],env=env)
     checked([root/'bin/dolt','config','--global','--add','user.email','beads@localhost'],env=env)
-    checked([root/'bin/bd','metrics','off'],env=env)
+    import native
+    checked([root/'bin/bd','metrics','off'],env=native.bd_env(env))
     server={'log_level':'warning','behavior':{'autocommit':True,'auto_gc_behavior':{'enable':False}},
             'listener':{'host':'127.0.0.1','port':port,'socket':str(root/'mysql.sock')},
             'data_dir':str(root/'data'),'cfg_dir':str(root/'data/.doltcfg'),'metrics':{'port':-1}}
@@ -5130,6 +5192,10 @@ def backup_project(root,name):
                 rooms_record=rooms.backup_record(path)
                 if rooms_record is not None:
                     atomic(root/'backups'/(name+ROOMS_SUFFIX),rooms_record)
+                import review_standards
+                standards_record=review_standards.backup_record(path)
+                if standards_record is not None:
+                    atomic(root/'backups'/(name+STANDARDS_SUFFIX),standards_record)
                 # The new generation is now native + complete sidecar + promoted journal;
                 # from here the guard must not put the previous sidecar back. SIGTERM is
                 # held across the promotion and the flag together: a stop landing between
@@ -5146,6 +5212,8 @@ def backup_project(root,name):
                 _atomic_copy(bundle,last_complete)
                 if rooms_record is not None:
                     _atomic_copy(root/'backups'/(name+ROOMS_SUFFIX),last_complete_rooms_path(root,name))
+                if standards_record is not None:
+                    _atomic_copy(root/'backups'/(name+STANDARDS_SUFFIX),last_complete_standards_path(root,name))
             finally:
                 # On ANY path that is not a normally-finished client - SIGTERM/SIGINT, the
                 # explicit ceiling, an exception - stop the whole process group here, while
@@ -5525,6 +5593,8 @@ def backup_status_record(results,scope,generated_at,http_state=None):
                            'coordination':'backups/'+item['name']+'.coordination.json'}
             if item.get('rooms') is not None:
                 entry['rooms']=item['rooms']
+            if item.get('standards') is not None:
+                entry['standards']=item['standards']
         else:
             entry['reason']=item['reason']
         projects.append(entry)
@@ -5601,6 +5671,24 @@ def validate_backup_status(record):
                             name,name,ROOMS_LAST_COMPLETE_SUFFIX))
                     if not re.fullmatch(r'[0-9a-f]{64}',last.get('sha256') or ''):
                         raise ValueError('Rooms last_complete status for %s needs its sha256'%name)
+            standards=entry.get('standards')
+            if standards is not None:
+                if not isinstance(standards,dict) or set(standards)!={'file','sha256','last_complete'} \
+                        and set(standards)!={'file','sha256'}:
+                    raise ValueError('Standards backup status for %s must name file, sha256 and optionally last_complete'%name)
+                if standards['file']!='backups/'+name+STANDARDS_SUFFIX:
+                    raise ValueError('Standards backup status for %s must name backups/%s%s'%(name,name,STANDARDS_SUFFIX))
+                if not re.fullmatch(r'[0-9a-f]{64}',standards.get('sha256') or ''):
+                    raise ValueError('Standards backup status for %s needs the standards file sha256'%name)
+                slast=standards.get('last_complete')
+                if slast is not None:
+                    if not isinstance(slast,dict) or set(slast)!={'file','sha256'}:
+                        raise ValueError('Standards last_complete status for %s must name file and sha256'%name)
+                    if slast['file']!='backups/'+name+STANDARDS_LAST_COMPLETE_SUFFIX:
+                        raise ValueError('Standards last_complete status for %s must name backups/%s%s'%(
+                            name,name,STANDARDS_LAST_COMPLETE_SUFFIX))
+                    if not re.fullmatch(r'[0-9a-f]{64}',slast.get('sha256') or ''):
+                        raise ValueError('Standards last_complete status for %s needs its sha256'%name)
         else:
             reason=entry.get('reason')
             if not isinstance(reason,str) or not reason.strip():
@@ -5611,6 +5699,8 @@ def validate_backup_status(record):
                 raise ValueError('Incomplete backup status for %s must not carry a degraded message'%name)
             if 'rooms' in entry:
                 raise ValueError('Incomplete backup status for %s must not carry a rooms backup'%name)
+            if 'standards' in entry:
+                raise ValueError('Incomplete backup status for %s must not carry a standards backup'%name)
     expected='complete' if complete==len(projects) else 'incomplete'
     http_state=record.get('http_state')
     if http_state is not None:
@@ -5954,7 +6044,8 @@ def backup_copy_skips(root,record):
             add(name,'the last run recorded %s, not complete'%entry['status'])
     return sorted(reasons.items())
 
-def backup_copy_generation(entry,sidecar_bytes,rooms_bytes=None,rooms_last_bytes=None):
+def backup_copy_generation(entry,sidecar_bytes,rooms_bytes=None,rooms_last_bytes=None,
+                           standards_bytes=None,standards_last_bytes=None):
     """The generation of the pair a copy run wrote, named from what the destination holds.
 
     Native directory, complete sidecar, operation-journal snapshot and—when the project
@@ -5970,6 +6061,10 @@ def backup_copy_generation(entry,sidecar_bytes,rooms_bytes=None,rooms_last_bytes
         generation['rooms_sha256']=hashlib.sha256(rooms_bytes).hexdigest()
     if rooms_last_bytes is not None:
         generation['rooms_last_complete_sha256']=hashlib.sha256(rooms_last_bytes).hexdigest()
+    if standards_bytes is not None:
+        generation['standards_sha256']=hashlib.sha256(standards_bytes).hexdigest()
+    if standards_last_bytes is not None:
+        generation['standards_last_complete_sha256']=hashlib.sha256(standards_last_bytes).hexdigest()
     # Through the record guard, not a bare json.loads: a sidecar an older kit or an
     # operator wrote is still text this kit did not just create, and a deeply nested one
     # must read as "no manifest to name", never as a RecursionError out of a copy run.
@@ -6251,13 +6346,19 @@ def backup_copy(root,destination,require_clean=False,all_or_nothing=False):
             sidecar=backups/(name+'.coordination.json')
             rooms_file=backups/(name+ROOMS_SUFFIX)
             rooms_last=backups/(name+ROOMS_LAST_COMPLETE_SUFFIX)
+            standards_file=backups/(name+STANDARDS_SUFFIX)
+            standards_last=backups/(name+STANDARDS_LAST_COMPLETE_SUFFIX)
             journal=journal_snapshot_path(root,name)
             if native.is_symlink() or sidecar.is_symlink() or rooms_file.is_symlink() \
-                    or rooms_last.is_symlink() or journal.is_symlink():
+                    or rooms_last.is_symlink() or standards_file.is_symlink() \
+                    or standards_last.is_symlink() or journal.is_symlink():
                 raise ValueError('Backup pair paths must not be symlinks')
             for rooms_path in (rooms_file,rooms_last):
                 if rooms_path.exists() and not rooms_path.is_file():
                     raise ValueError('The rooms backup %s must be a regular file or absent'%rooms_path.name)
+            for std_path in (standards_file,standards_last):
+                if std_path.exists() and not std_path.is_file():
+                    raise ValueError('The standards backup %s must be a regular file or absent'%std_path.name)
             project=root/'projects'/name
             # This project's backup lock is held for its whole staging; it is the same lock
             # ``backup_project`` takes, so no concurrent backup can rewrite the native
@@ -6312,6 +6413,13 @@ def backup_copy(root,destination,require_clean=False,all_or_nothing=False):
                     if rooms_last.is_file():
                         staged_rooms_last=staging/(name+ROOMS_LAST_COMPLETE_SUFFIX)
                         _atomic_copy(rooms_last,staged_rooms_last)
+                    staged_standards=staged_standards_last=None
+                    if standards_file.is_file():
+                        staged_standards=staging/(name+STANDARDS_SUFFIX)
+                        _atomic_copy(standards_file,staged_standards)
+                    if standards_last.is_file():
+                        staged_standards_last=staging/(name+STANDARDS_LAST_COMPLETE_SUFFIX)
+                        _atomic_copy(standards_last,staged_standards_last)
                     if journal.is_file():
                         staged_journal=staging/journal.name
                         _atomic_copy(journal,staged_journal)
@@ -6337,11 +6445,13 @@ def backup_copy(root,destination,require_clean=False,all_or_nothing=False):
             staged.append((name,staging/name,staging/(name+'.coordination.json'),staged_journal,
                            backup_copy_generation(entry,read_regular_text(staging/(name+'.coordination.json'),raw=True),
                                                   read_regular_text(staged_rooms,raw=True) if staged_rooms is not None else None,
-                                                  read_regular_text(staged_rooms_last,raw=True) if staged_rooms_last is not None else None),
-                           staged_rooms,staged_rooms_last))
+                                                  read_regular_text(staged_rooms_last,raw=True) if staged_rooms_last is not None else None,
+                                                  read_regular_text(staged_standards,raw=True) if staged_standards is not None else None,
+                                                  read_regular_text(staged_standards_last,raw=True) if staged_standards_last is not None else None),
+                           staged_rooms,staged_rooms_last,staged_standards,staged_standards_last))
         # Every project staged: move each pair into place, replacing (not merging) the
         # destination, then publish the completeness record last.
-        for name,native_staged,sidecar_staged,journal_staged,generation,rooms_staged,rooms_last_staged in staged:
+        for name,native_staged,sidecar_staged,journal_staged,generation,rooms_staged,rooms_last_staged,std_staged,std_last_staged in staged:
             _replace_with(native_staged,destination/name)
             _replace_with(sidecar_staged,destination/(name+'.coordination.json'))
             if journal_staged is not None:
@@ -6355,6 +6465,15 @@ def backup_copy(root,destination,require_clean=False,all_or_nothing=False):
                 print('Copied %s rooms last-complete: %s -> %s'%(
                     name,backups/(name+ROOMS_LAST_COMPLETE_SUFFIX),
                     destination/(name+ROOMS_LAST_COMPLETE_SUFFIX)))
+            if std_staged is not None:
+                _replace_with(std_staged,destination/(name+STANDARDS_SUFFIX))
+                print('Copied %s standards: %s -> %s'%(name,backups/(name+STANDARDS_SUFFIX),
+                                                       destination/(name+STANDARDS_SUFFIX)))
+            if std_last_staged is not None:
+                _replace_with(std_last_staged,destination/(name+STANDARDS_LAST_COMPLETE_SUFFIX))
+                print('Copied %s standards last-complete: %s -> %s'%(
+                    name,backups/(name+STANDARDS_LAST_COMPLETE_SUFFIX),
+                    destination/(name+STANDARDS_LAST_COMPLETE_SUFFIX)))
             copied.append(name)
             copied_meta.append({'name':name,'generation':generation})
             print('Copied %s: %s -> %s'%(name,backups/name,destination/name))
@@ -7009,6 +7128,188 @@ def http_restore_hold(root,args):
         finally:os.close(fd)
 
 
+def _temporary_dolt_lock(root):
+    """Acquire ``<root>/office-service.lock`` non-blocking when plain restore-new starts a temporary Dolt."""
+    try:
+        import fcntl
+    except ImportError:
+        raise ValueError(
+            'Starting a temporary Dolt for restore-new needs the runtime lock, and this host has no fcntl. '
+            'Nothing was changed.'
+        ) from None
+    fd=os.open(str(root/'office-service.lock'),os.O_CREAT|os.O_RDWR,0o600)
+    try:
+        fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        raise ValueError(
+            'Refusing restore-new: the office service lock %s is held, yet Dolt did not answer SELECT 1. '
+            'Wait for the service to finish starting or stop it cleanly, then run restore-new again. '
+            'Nothing was changed.'%(root/'office-service.lock')
+        ) from None
+    return fd
+
+
+def _check_existing_dolt(root,cfg,env):
+    """Return True if Dolt answers SELECT 1, False if the port is free, or raise ValueError to refuse."""
+    import office_dolt
+    ready,detail=office_dolt.probe_database(root,cfg,env)
+    if ready:
+        return True
+    port=cfg['port']
+    if office_dolt.port_listening(port):
+        if office_dolt.is_auth_refusal(detail):
+            raise ValueError(
+                'Refusing restore-new: Dolt on 127.0.0.1:%s refused the root connection (%s). '
+                'Check that the running Dolt belongs to this runtime and that deployment.private.json '
+                'has the matching root password; restore never sets or resets database credentials. '
+                'Nothing was changed.'%(port,office_dolt.bounded_diagnostic(detail=detail,max_chars=240))
+            )
+        raise ValueError(
+            'Refusing restore-new: 127.0.0.1:%s is already in use, but Dolt did not answer SELECT 1 (%s); '
+            'a second Dolt server was not started. Stop whatever holds port %s, then run restore-new again. '
+            'Nothing was changed.'%(port,office_dolt.bounded_diagnostic(detail=detail,max_chars=240),port)
+        )
+    return False
+
+
+@contextmanager
+def temporary_office_dolt(root,holds_office_lock=False):
+    """Run a temporary loopback Dolt for ``restore-new`` on a stopped ``office-foreground`` runtime (kittrial-5bb.520).
+
+    Reuses ``office_dolt`` so spawn, PDEATHSIG, shutdown, credential stripping, startup wait
+    configuration, and ``SELECT 1`` probing follow the same rules as ``office_service.py``.
+    Never bootstraps credentials; refuses a non-Dolt listener on the database port; always
+    stops the temporary Dolt and removes its temp log before returning.
+    """
+    if os.name!='posix' or not (root/'deployment.private.json').is_file():
+        yield
+        return
+    cfg=config(root)
+    if cfg.get('unit')!='office-foreground':
+        yield
+        return
+    if not (root/'server.json').is_file() or not os.access(str(root/'bin'/'dolt'),os.X_OK):
+        yield
+        return
+    import office_dolt
+    import tempfile
+    startup_seconds=office_dolt.dolt_startup_seconds(cfg)
+    env=environment(root)
+    if _check_existing_dolt(root,cfg,env):
+        yield
+        return
+    lock_fd=None
+    if not holds_office_lock:
+        lock_fd=_temporary_dolt_lock(root)
+    child=None
+    log_path=None
+    try:
+        if lock_fd is not None and _check_existing_dolt(root,cfg,env):
+            yield
+            return
+        priv_path=office_dolt.privileges_db_path(root)
+        if not priv_path.is_file():
+            raise ValueError(
+                'Refusing restore-new: this office runtime has not been initialized yet (%s is missing). '
+                'Restore runs only against an initialized runtime and never sets or resets database '
+                'credentials. Start the office service once, stop it, then run restore-new again. '
+                'Nothing was changed.'%priv_path
+            )
+        # Clean up leftovers from a prior SIGKILL/SIGHUP now that we hold office-service.lock
+        # and confirmed no Dolt is listening on this runtime's port.
+        office_dolt.cleanup_stale_restore_logs(root)
+        office_dolt.cleanup_stale_socket(root)
+        fd,temp_log=tempfile.mkstemp(dir=str(root),prefix='.restore-dolt-',suffix='.log')
+        os.close(fd)
+        os.chmod(temp_log,0o600)
+        log_path=Path(temp_log)
+        db_env=office_dolt.db_server_env(env)
+        with signal_termination_guard():
+            try:
+                child=office_dolt.spawn_process(office_dolt.dolt_command(root),root,log_path,db_env)
+            except (OSError,subprocess.SubprocessError) as exc:
+                detail=office_dolt.format_error_detail(exc,max_chars=240)
+                if isinstance(exc,subprocess.SubprocessError) or 'PR_SET_PDEATHSIG' in str(exc):
+                    raise ValueError(
+                        'Refusing restore-new: could not start temporary Dolt with parent-death protection '
+                        '(PR_SET_PDEATHSIG): %s. Nothing was changed.'%detail
+                    ) from None
+                raise ValueError(
+                    'Refusing restore-new: could not start the temporary Dolt: %s. Nothing was changed.'%detail
+                ) from None
+            until=time.monotonic()+startup_seconds
+            ready=False
+            last_detail=''
+            auth_refusals=0
+            while time.monotonic()<until:
+                if child.poll() is not None:
+                    diag=office_dolt.bounded_diagnostic(log_path,last_detail)
+                    raise ValueError(
+                        'Refusing restore-new: temporary Dolt exited with status %d during startup (%s). '
+                        'Nothing was changed.'%(child.returncode,diag)
+                    )
+                remaining=until-time.monotonic()
+                probe_timeout=max(0.25,min(float(office_dolt.SQL_PROBE_TIMEOUT),remaining))
+                ok,detail=office_dolt.probe_database(root,cfg,env,timeout=probe_timeout)
+                if ok:
+                    ready=True
+                    break
+                last_detail=detail
+                if office_dolt.is_auth_refusal(detail):
+                    auth_refusals+=1
+                    if auth_refusals>=2:
+                        office_dolt.stop_process(child,time.monotonic()+office_dolt.DOLT_STOP_SECONDS)
+                        diag=office_dolt.bounded_diagnostic(log_path,detail)
+                        raise ValueError(
+                            'Refusing restore-new: temporary Dolt refused the root connection (%s). '
+                            'Check that deployment.private.json has the root password for this runtime\'s '
+                            'Dolt data directory; restore never sets or resets database credentials. '
+                            'Nothing was changed.'%diag
+                        )
+                else:
+                    auth_refusals=0
+                remaining=until-time.monotonic()
+                if remaining>0:
+                    time.sleep(min(0.2,remaining))
+            if not ready:
+                office_dolt.stop_process(child,time.monotonic()+office_dolt.DOLT_STOP_SECONDS)
+                diag=office_dolt.bounded_diagnostic(log_path,last_detail)
+                if office_dolt.is_auth_refusal(last_detail):
+                    raise ValueError(
+                        'Refusing restore-new: temporary Dolt refused the root connection (%s). '
+                        'Check that deployment.private.json has the root password for this runtime\'s '
+                        'Dolt data directory; restore never sets or resets database credentials. '
+                        'Nothing was changed.'%diag
+                    )
+                raise ValueError(
+                    'Refusing restore-new: temporary Dolt did not become ready within %d seconds (%s). '
+                    'Nothing was changed.'%(startup_seconds,diag)
+                )
+        yield
+    finally:
+        stop_error=None
+        try:
+            if child is not None:
+                stop_deadline=time.monotonic()+office_dolt.DOLT_STOP_SECONDS
+                with signal_termination_guard():
+                    try:
+                        office_dolt.stop_process(child,stop_deadline)
+                    except BaseException as exc:
+                        stop_error=exc
+                        office_dolt.stop_process(child,stop_deadline)
+        finally:
+            if log_path is not None:
+                try:os.unlink(str(log_path))
+                except OSError:pass
+            if lock_fd is not None:
+                import fcntl
+                try:fcntl.flock(lock_fd,fcntl.LOCK_UN)
+                finally:os.close(lock_fd)
+        if stop_error is not None:
+            raise stop_error
+
+
 def task_files_backup_path(root,name):
     """Where a project's task files are backed up: ``backups/<name>.task-files`` (kittrial-5bb.380)."""
     return root/'backups'/(name+'.task-files')
@@ -7106,6 +7407,8 @@ def backup_projects(root,names,all_projects=False,named_http_state=None):
             if degraded_fault:entry['degraded']=degraded_fault
             rooms_entry=rooms_status_entry(root,name)
             if rooms_entry is not None:entry['rooms']=rooms_entry
+            standards_entry=standards_status_entry(root,name)
+            if standards_entry is not None:entry['standards']=standards_entry
             results.append(entry)
             print(native)
             # kittrial-5bb.380: the task files beside the backup, and their size in the report. A failure
@@ -7353,6 +7656,79 @@ def restore_rooms(root,source,destination,without_rooms=False):
         raise ValueError('Cannot restore the rooms backup %s: %s'
                          %(path.relative_to(root).as_posix(),error)) from None
     return ('Restored %d rooms files from %s.'%(count,path.relative_to(root).as_posix()))
+
+def last_complete_standards_path(root,name):
+    validate_name(name)
+    return root/'backups'/(name+STANDARDS_LAST_COMPLETE_SUFFIX)
+
+def standards_status_entry(root,name):
+    canonical=root/'backups'/(name+STANDARDS_SUFFIX)
+    if canonical.is_symlink() or not canonical.is_file():
+        return None
+    entry={'file':canonical.relative_to(root).as_posix(),
+           'sha256':hashlib.sha256(read_regular_text(canonical,raw=True)).hexdigest()}
+    last=last_complete_standards_path(root,name)
+    if last.is_file() and not last.is_symlink():
+        entry['last_complete']={'file':last.relative_to(root).as_posix(),
+                                'sha256':hashlib.sha256(read_regular_text(last,raw=True)).hexdigest()}
+    return entry
+
+def complete_standards_backup(path):
+    path=Path(path)
+    if path.is_symlink():return None,'it is a symlink'
+    if not path.is_file():return None,None
+    try:
+        import review_standards
+        from export_requirements import parse_json as _parse_json
+        data=_parse_json(read_regular_text(path))
+        review_standards.validate_backup(data)
+        return data,None
+    except (OSError,ValueError,UnicodeDecodeError) as error:
+        return None,str(error) or 'it cannot be read'
+
+def standards_backup_outcome(root,source):
+    validate_name(source)
+    canonical=root/'backups'/(source+STANDARDS_SUFFIX)
+    fallback=last_complete_standards_path(root,source)
+    problems=[]
+    for path in (canonical,fallback):
+        data,problem=complete_standards_backup(path)
+        if data is not None:return 'answer',path,data,None
+        if problem is not None:problems.append((path,problem))
+    if problems:
+        return 'refuse',None,None,'; '.join('%s: %s'%(path.relative_to(root).as_posix(),problem)
+                                            for path,problem in problems)
+    return 'absent',None,None,None
+
+def unusable_standards_message(root,source,problem):
+    return ('The standards backup of %s cannot be used (%s). Nothing was changed: repair or remove '
+            'backups/%s and backups/%s, or restore without standards using '
+            '`restore-new %s DEST --without-standards`.'
+            %(source,problem,source+STANDARDS_SUFFIX,source+STANDARDS_LAST_COMPLETE_SUFFIX,source))
+
+def restore_standards(root,source,destination,without_standards=False):
+    outcome,path,data,problem=standards_backup_outcome(root,source)
+    if without_standards:
+        if outcome=='absent':
+            return None
+        if outcome=='answer':
+            return ('NOT restored (--without-standards): the standards backup %s and its last-complete copy; '
+                    'the tracker and coordination data restored without standards.'
+                    %path.relative_to(root).as_posix())
+        return ('NOT restored (--without-standards): the standards backup of %s (%s); the tracker and '
+                'coordination data restored without standards.'%(source,problem))
+    if outcome=='absent':
+        return None
+    if outcome=='refuse':
+        raise ValueError(unusable_standards_message(root,source,problem))
+    import review_standards
+    destination_path=project_dir(root,destination)
+    try:
+        count=review_standards.restore_files(destination_path,data)
+    except ValueError as error:
+        raise ValueError('Cannot restore the standards backup %s: %s'
+                         %(path.relative_to(root).as_posix(),error)) from None
+    return ('Restored %d standards files from %s.'%(count,path.relative_to(root).as_posix()))
 
 def coordination_backup(root,source):
     # None only for a truly legacy backup (no sidecar copy at all). A copy that exists but
@@ -11288,6 +11664,10 @@ def _main():
                    help='do not restore this backup set\'s separate rooms file (backups/PROJECT.rooms.json); '
                         'the tracker, coordination sidecar and journals restore as usual, without rooms. '
                         'A damaged rooms file otherwise refuses the restore before anything is created')
+    a.add_argument('--without-standards',action='store_true',dest='without_standards',
+                   help='do not restore this backup set\'s separate standards file (backups/PROJECT.standards.json); '
+                        'the tracker, coordination sidecar and journals restore as usual, without standards. '
+                        'A damaged standards file otherwise refuses the restore before anything is created')
     a.add_argument('--restore-http-state',action='store_true',dest='restore_http_state',
                    help='ALSO restore the runtime HTTP state pair this backup set carries (accounts, agents, '
                         'memberships; mode 0600). The ONLY way it comes back: without the flag a restore never '
@@ -11340,6 +11720,26 @@ def _main():
                    help='set the high-water mark to the current clock and clear clock suspicion (after a clock correction)')
     a.add_argument('--stats',action='store_true',
                    help='report the journal size (rows by state, bytes on disk, bounds); this is the default inspection')
+    a=sub.add_parser('standards',allow_abbrev=False,
+                     help='manage project review standards, warn/block gate, waivers, commit observations, and departed owners')
+    a.add_argument('standards_op',choices=['show','history','lint','draft-list','waivers','sign-off','notifications','put','rule-edit','set-gate','waive','draft-decide','record-commit','owner-departed'])
+    a.add_argument('--project',required=True,action=_OnceFlag)
+    a.add_argument('--actor',default=None,action=_OnceFlag)
+    a.add_argument('--file',default=None,action=_OnceFlag)
+    a.add_argument('--reason',default=None,action=_OnceFlag)
+    a.add_argument('--mode',choices=['warn','block'],default=None,action=_OnceFlag)
+    a.add_argument('--rule',default=None,action=_OnceFlag)
+    a.add_argument('--task',default=None,action=_OnceFlag)
+    a.add_argument('--contribution',default=None,action=_OnceFlag)
+    a.add_argument('--commit',default=None,action=_OnceFlag)
+    a.add_argument('--until',default=None,action=_OnceFlag)
+    a.add_argument('--draft',default=None,action=_OnceFlag)
+    a.add_argument('--decision',choices=['accept','reject'],default=None,action=_OnceFlag)
+    a.add_argument('--status',choices=['pending','accepted','rejected'],default=None,action=_OnceFlag)
+    a.add_argument('--format',choices=['json','text','markdown'],default=None,dest='std_format',action=_OnceFlag)
+    a.add_argument('--owner',default=None,action=_OnceFlag)
+    a.add_argument('--version',type=int,default=None,action=_OnceFlag)
+    a.add_argument('--expected-version',type=int,default=None,dest='expected_version',action=_OnceFlag)
     args=p.parse_args()
     # kittrial-5bb.454 (the trust boundary): no host command acts under an HTTP-shaped actor or a look-alike. Asked
     # first, before the root or anything else is looked at, of the value of the command's own --actor option however
@@ -11437,6 +11837,18 @@ def _main():
             print('Project claiming setting set to %s; back up the project after changes.'
                   %result['claiming'])
             print(json.dumps(result,sort_keys=True))
+    elif args.command=='standards':
+        import review_standards
+        path=project_dir(root,args.project)
+        if not (path/'.beads/metadata.json').is_file():raise ValueError('Unknown/uninitialized project')
+        ops_list=operators(root,strict=(args.standards_op not in ('show','history','lint','draft-list','waivers','sign-off','notifications')))
+        vers_list=verifiers(root)
+        result=review_standards.admin_standards_command(
+            root,path,args.project,args,run_bd,ops_list,vers_list)
+        if isinstance(result,str):
+            print(result,end='' if result.endswith('\n') else '\n')
+        else:
+            print(json.dumps(result,sort_keys=True,indent=2,ensure_ascii=False))
     elif args.command=='set-guidance':
         import fcntl
         from guidance import write_guidance
@@ -12621,6 +13033,11 @@ def _main():
                 raise ValueError(unusable_rooms_message(root,args.project,rooms_problem))
             if args.without_rooms and rooms_outcome=='answer':
                 args.rooms_skipped=rooms_path
+            standards_outcome,standards_path,standards_data,standards_problem=standards_backup_outcome(root,args.project)
+            if standards_outcome=='refuse' and not getattr(args,'without_standards',False):
+                raise ValueError(unusable_standards_message(root,args.project,standards_problem))
+            if getattr(args,'without_standards',False) and standards_outcome=='answer':
+                args.standards_skipped=standards_path
             # Validate the journal snapshot BEFORE creating anything: a corrupt snapshot
             # must fail the restore with no destination project, Dolt restore or
             # coordination files left behind.
@@ -12639,62 +13056,114 @@ def _main():
             # kittrial-5bb.500 F1: the HTTP state pair is read and checked here too, so a missing or unusable
             # one refuses the restore before the destination exists, not after the native restore.
             if args.restore_http_state:prepare_http_state_restore(root,args.credentials)
-            # From here the destination starts to exist. Hold its restore lock to the end,
-            # so retire-project cannot pull it away mid-restore, and print the notice for
-            # every way the rest can stop (kittrial-5bb.85 review 01a10219): a failure, a
-            # stop or Ctrl-C in add-project, in the native restore, or in what follows it.
-            import fcntl
-            (root/'backups').mkdir(exist_ok=True)
-            restoring=restore_lock_path(root,args.destination).open('a')
-            fcntl.flock(restoring,fcntl.LOCK_EX)
-            # ``step`` is a one-word holder: ``finish_restore`` names the provisioning step
-            # inside itself, so a failure there prints the provisioning notice and not the
-            # re-point's (kittrial-5bb.202 review item 4, review F8).
-            step=['add-project']
+            # kittrial-5bb.520: on a stopped foreground-office runtime (unit == 'office-foreground'),
+            # start a temporary Dolt for the database restore and stop it again before restoring HTTP state.
+            # One termination guard spans startup, the restore body, AND temporary Dolt shutdown so a
+            # SIGTERM during shutdown cannot end restore-new silently without printing the notice.
+            project_restored=False
+            warning=None
             try:
-                # SIGTERM is an exception for the whole of what follows, not only inside
-                # the native restore: a stop during add-project (or the re-point) used to
-                # end the process with no notice at all (review 01a1026a).
                 with signal_termination_guard():
-                    add_project(root,args.destination,requirements_default=False)
-                    # kittrial-5bb.500 F4: from here until finish_restore has succeeded the project is a
-                    # leftover if anything stops: backup_project refuses it (see RESTORE_INCOMPLETE_MARKER).
-                    write_restore_marker(root,args.destination,args.project)
-                    # The native restore runs through the Dolt SQL client (no bd ~10 s read
-                    # timeout), in its own process group, and adopts the restored project
-                    # identity; a destination without server metadata keeps `bd backup restore`.
-                    step[0]='native restore'
-                    print(native_restore(root,args.project,args.destination))
-                    step[0]='re-point and coordination'
-                    warning=finish_restore(root,args,snapshot,step)
-                    step[0]='restore marker'
-                    clear_restore_marker(root,args.destination)
+                    with temporary_office_dolt(root,holds_office_lock=bool(args.restore_http_state)):
+                        # From here the destination starts to exist. Hold its restore lock to the end,
+                        # so retire-project cannot pull it away mid-restore, and print the notice for
+                        # every way the rest can stop (kittrial-5bb.85 review 01a10219): a failure, a
+                        # stop or Ctrl-C in add-project, in the native restore, or in what follows it.
+                        import fcntl
+                        (root/'backups').mkdir(exist_ok=True)
+                        restoring=restore_lock_path(root,args.destination).open('a')
+                        fcntl.flock(restoring,fcntl.LOCK_EX)
+                        # ``step`` is a one-word holder: ``finish_restore`` names the provisioning step
+                        # inside itself, so a failure there prints the provisioning notice and not the
+                        # re-point's (kittrial-5bb.202 review item 4, review F8).
+                        step=['add-project']
+                        try:
+                            add_project(root,args.destination,requirements_default=False)
+                            # kittrial-5bb.500 F4: from here until finish_restore has succeeded the project is a
+                            # leftover if anything stops: backup_project refuses it (see RESTORE_INCOMPLETE_MARKER).
+                            write_restore_marker(root,args.destination,args.project)
+                            # The native restore runs through the Dolt SQL client (no bd ~10 s read
+                            # timeout), in its own process group, and adopts the restored project
+                            # identity; a destination without server metadata keeps `bd backup restore`.
+                            step[0]='native restore'
+                            print(native_restore(root,args.project,args.destination))
+                            step[0]='re-point and coordination'
+                            warning=finish_restore(root,args,snapshot,step)
+                            step[0]='restore marker'
+                            clear_restore_marker(root,args.destination)
+                            project_restored=True
+                        except BaseException as error:
+                            # add-project's own refusals (a populated or retired destination) are raised
+                            # before it creates anything: they need no notice about a leftover project.
+                            if not (step[0]=='add-project' and isinstance(error,ValueError)):
+                                destination_state=restore_destination_state(root,args.destination)
+                                # The provisioning notice says what the clone now holds, so read the slot
+                                # from the clone itself (read-only) instead of assuming the step's failure
+                                # means a missing slot (kittrial-5bb.202 rev-3 item 1, review F1). Its
+                                # "empty, working project" shape is included: a clone from an empty slotless
+                                # source reads that way, and it still needs the provisioning notice.
+                                slot=(project_merge_slot_state(root,args.destination)
+                                      if step[0]==MERGE_SLOT_STEP and destination_state in ('partial','empty') else None)
+                                # The deployment-authority step did not run when this one failed, and the
+                                # provisioning notice must not leave that unsaid (kittrial-5bb.240 F1). The
+                                # comparison it makes is read-only; the re-grant is never run from here.
+                                authority=(restore_authority_not_run(root,args.project,args)
+                                           if step[0]==MERGE_SLOT_STEP else None)
+                                print(restore_failure_notice(args.destination,error,destination_state,step=step[0],
+                                                             merge_slot=slot,
+                                                             journals_restored=getattr(args,'journal_restored',None),
+                                                             authority_note=authority),
+                                      file=sys.stderr)
+                            raise
+                        finally:
+                            restoring.close()
             except BaseException as error:
-                # add-project's own refusals (a populated or retired destination) are raised
-                # before it creates anything: they need no notice about a leftover project.
-                if not (step[0]=='add-project' and isinstance(error,ValueError)):
-                    destination_state=restore_destination_state(root,args.destination)
-                    # The provisioning notice says what the clone now holds, so read the slot
-                    # from the clone itself (read-only) instead of assuming the step's failure
-                    # means a missing slot (kittrial-5bb.202 rev-3 item 1, review F1). Its
-                    # "empty, working project" shape is included: a clone from an empty slotless
-                    # source reads that way, and it still needs the provisioning notice.
-                    slot=(project_merge_slot_state(root,args.destination)
-                          if step[0]==MERGE_SLOT_STEP and destination_state in ('partial','empty') else None)
-                    # The deployment-authority step did not run when this one failed, and the
-                    # provisioning notice must not leave that unsaid (kittrial-5bb.240 F1). The
-                    # comparison it makes is read-only; the re-grant is never run from here.
-                    authority=(restore_authority_not_run(root,args.project,args)
-                               if step[0]==MERGE_SLOT_STEP else None)
-                    print(restore_failure_notice(args.destination,error,destination_state,step=step[0],
-                                                 merge_slot=slot,
-                                                 journals_restored=getattr(args,'journal_restored',None),
-                                                 authority_note=authority),
-                          file=sys.stderr)
+                if project_restored:
+                    stop_reason=(str(error).strip().rstrip('.')
+                                 or ('SIGINT' if isinstance(error,KeyboardInterrupt) else type(error).__name__))
+                    if args.restore_http_state:
+                        print('The project %s was restored, but restore-new was stopped while its temporary Dolt '
+                              'was being stopped (%s): the HTTP state was NOT restored. To restore it, run '
+                              'restore-new %s NEWNAME --restore-http-state --credentials %s into a NEW name; '
+                              'the clone %s can then be retired (admin.py retire-project %s --actor OPERATOR '
+                              '--reason REASON, with --force when it holds issues), and its name stays reserved: '
+                              'a retired name is never reused.'
+                              %(args.destination,stop_reason,args.project,args.credentials,
+                                args.destination,args.destination),
+                              file=sys.stderr)
+                    else:
+                        print('The project %s was restored, but restore-new was stopped while its temporary Dolt '
+                              'was being stopped (%s).'
+                              %(args.destination,stop_reason),
+                              file=sys.stderr)
+                    end_notes=[]
+                    noted=restore_degraded_note(root,args.project,args.destination)
+                    if noted:
+                        end_notes.append(noted)
+                    if getattr(args,'native_only',None) is not None:
+                        end_notes.append(native_only_note(root,args,args.native_only))
+                    elif getattr(args,'flag_had_nothing',False):
+                        end_notes.append(
+                            '--without-coordination: this backup has no coordination sidecar at all, so there was '
+                            'nothing to leave out; it was restored as a legacy backup, exactly as without the flag.'
+                        )
+                    if warning:
+                        stop_warning=warning
+                        if stop_warning.startswith('WARNING: the restore is complete, '):
+                            stop_warning='WARNING: the project was restored, '+stop_warning[len('WARNING: the restore is complete, '):]
+                        exit_tail=('restore-new exits %d: the restore is complete, but the authority above was NOT re-granted.'
+                                   %RESTORE_AUTHORITY_NOT_REGRANTED)
+                        if stop_warning.endswith(exit_tail):
+                            stop_warning=stop_warning[:-len(exit_tail)]+'restore-new was stopped; the authority above was NOT re-granted.'
+                        end_notes.append(stop_warning)
+                    files_warning=getattr(args,'task_files_warning',None)
+                    if files_warning:
+                        end_notes.append(files_warning)
+                    for text in end_notes:
+                        print(text,file=sys.stderr)
                 raise
-            finally:
-                restoring.close()
-            # Still under the office lock (F3): the state is written once the project has restored.
+            # Still under the office lock (F3): the state is written once the project has restored
+            # and any temporary Dolt has already been stopped.
             http_text=None
             if args.restore_http_state:
                 try:
@@ -12839,6 +13308,9 @@ def finish_restore(root,args,snapshot,step=None):
     rooms_line=restore_rooms(root,args.project,args.destination,
                              without_rooms=getattr(args,'without_rooms',False))
     if rooms_line:print(rooms_line)
+    standards_line=restore_standards(root,args.project,args.destination,
+                                     without_standards=getattr(args,'without_standards',False))
+    if standards_line:print(standards_line)
     # What the deployment-authority step at the END of this function needed: it does not run when
     # the merge-slot step below fails, so the notice must say what was not compared and not
     # re-granted, and it can only say that knowing this (kittrial-5bb.240 F1).

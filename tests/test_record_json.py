@@ -226,7 +226,7 @@ class NoUnguardedParseTests(unittest.TestCase):
     # Files that parse text somebody else wrote, and have no bare json.loads at all.
     GUARDED_ONLY = ('artifacts.py', 'capability_records.py', 'capability_verification.py', 'feedback.py', 'guidance.py',
                     'keyed_entries.py', 'project_creation.py', 'recovery.py', 'requirement_baseline_records.py',
-                    'requirement_baselines.py', 'reserved_comments.py', 'rooms.py', 'task_assignment.py',
+                    'requirement_baselines.py', 'reserved_comments.py', 'review_standards.py', 'rooms.py', 'task_assignment.py',
                     'decision_attest.py', 'delegations.py', 'host_notes.py', 'work.py')
 
     def bare(self, path):
@@ -329,6 +329,9 @@ class NoUnguardedParseTests(unittest.TestCase):
             # set, and the guard bounds its nesting before it is parsed.
             # endpoint.py (kittrial-5bb.384): the framed task-file header line, and the request text read
             # whole (the same guarded parse the old reader made, now in two places: a pipe and a text stream).
+            # kittrial-5bb.520 r2: office_dolt.py reads server.json for cfg_dir/data_dir (privileges.db)
+            # and listener.socket (stale Unix socket cleanup) through the guard.
+            'office_dolt.py': 1,
             'task_files.py': 9,
             'artifacts.py': 1, 'briefing.py': 4, 'coordination.py': 4, 'endpoint.py': 17,
             'export_requirements.py': 1, 'feedback.py': 3, 'guidance.py': 3,
@@ -356,7 +359,9 @@ class NoUnguardedParseTests(unittest.TestCase):
             # endpoint.py's seventeenth is the same action's request body. r6: the time a comment no journal
             # honours states, which is text nobody has validated.
             'decision_attest.py': 4,
-            'review_recommendations.py': 2, 'review_workflow.py': 5, 'work.py': 1, 'worker_gate.py': 1})
+            'review_recommendations.py': 2, 'review_workflow.py': 5,
+            'waits.py': 3,  # kittrial-5bb.598 Slice 1: review comment payload, .escalation-config.json, .wait-escalations ledger
+            'work.py': 1, 'worker_gate.py': 1})
 
     def test_the_parsers_that_do_not_call_it_directly_reach_it(self):
         # Review of 7c14f6a: the capability and proposal record parsers, and load_json.

@@ -205,7 +205,7 @@ def _native_labels(root,path,actor,task):
     the returned rows are matched against the token and an unresolved or
     ambiguous read raises rather than reporting "no labels".
     """
-    p=subprocess.run([str(root/'bin/bd'),'--directory',str(path),'--sandbox','--actor',actor,'show',task,'--json'],env=environment(root),capture_output=True,text=True,encoding='utf-8',timeout=60)
+    p=subprocess.run([str(root/'bin/bd'),'--directory',str(path),'--sandbox','--actor',actor,'show',task,'--json'],env=native.bd_env(environment(root)),capture_output=True,text=True,encoding='utf-8',timeout=60)
     if p.returncode:raise ValueError('Could not read the current labels of %s before the label write, so the reserved-label guard cannot verify it: %s'%(task,(p.stderr or p.stdout).strip()))
     try:rows=json.loads(p.stdout)
     except (ValueError, RecursionError):raise ValueError('Could not parse the current labels of %s before the label write; refusing.'%(task,))
@@ -225,7 +225,7 @@ def _native_labels(root,path,actor,task):
 
 def _native_comments(root,path,actor,task):
     """The comments of one canonical issue, for the record-anchor check."""
-    p=subprocess.run([str(root/'bin/bd'),'--directory',str(path),'--sandbox','--actor',actor,'comments',task,'--json'],env=environment(root),capture_output=True,text=True,encoding='utf-8',timeout=60)
+    p=subprocess.run([str(root/'bin/bd'),'--directory',str(path),'--sandbox','--actor',actor,'comments',task,'--json'],env=native.bd_env(environment(root)),capture_output=True,text=True,encoding='utf-8',timeout=60)
     if p.returncode:raise ValueError('Could not read the comments of %s before the label write, so the record-anchor guard cannot verify it; refusing.'%(task,))
     try:rows=json.loads(p.stdout)
     except (ValueError, RecursionError):raise ValueError('Could not parse the comments of %s before the label write; refusing.'%(task,))
@@ -279,7 +279,7 @@ def _native_anchor_rows(root,path,actor,tokens):
     as `_native_labels` does for one token.
     """
     p=subprocess.run([str(root/'bin/bd'),'--directory',str(path),'--sandbox','--actor',actor,
-                      'show',*tokens,'--json','--include-comments'],env=environment(root),
+                      'show',*tokens,'--json','--include-comments'],env=native.bd_env(environment(root)),
                      capture_output=True,text=True,encoding='utf-8',timeout=60)
     if p.returncode:raise ValueError('Could not read %s before the status write, so the record-anchor guard cannot verify it: %s'%(', '.join(tokens),(p.stderr or p.stdout).strip()))
     try:rows=json.loads(p.stdout)
@@ -407,7 +407,7 @@ def _guard_open_dependency_on_claim(root,path,actor,row):
     if not deps:return
     # Fail CLOSED: read the other ends in ONE native read; a missing one is open.
     completed=subprocess.run([str(root/'bin/bd'),'--directory',str(path),'--sandbox','--actor',actor,
-                             'show',*ids,'--json'],env=environment(root),
+                             'show',*ids,'--json'],env=native.bd_env(environment(root)),
                             capture_output=True,text=True,encoding='utf-8',timeout=60)
     try:
         others=json.loads(completed.stdout or '[]')
@@ -564,7 +564,7 @@ def _bd_read(root,path,actor,argv,resolver_absence=False,strict=False):
     items ``rc0`` and ``absence-pins``).
     """
     try:
-        p=subprocess.run([str(root/'bin/bd'),'--directory',str(path),'--sandbox','--actor',actor,*argv],env=environment(root),capture_output=True,text=True,encoding='utf-8',timeout=60)
+        p=subprocess.run([str(root/'bin/bd'),'--directory',str(path),'--sandbox','--actor',actor,*argv],env=native.bd_env(environment(root)),capture_output=True,text=True,encoding='utf-8',timeout=60)
     except subprocess.TimeoutExpired:
         return None,'the read of the tasks timed out'
     said=(p.stderr or '').strip()
@@ -1031,7 +1031,7 @@ def _resolved_bd_assignee(root,path,actor,authority_config,args):
 #: read the HTTP route serves under CAP_COORDINATE; it checks no capability itself, so no bound key
 #: may name it.
 SERVICE_ONLY_ACTIONS=('create-project','project-creations','creation-standing','web-merge-slot','web-lifecycle','web-release','web-guidance',
-                      'assignee-followon','host-coordination','host-projects','assignment-roster','task-assign','task-release',
+                      'web-standards','assignee-followon','host-coordination','host-projects','assignment-roster','task-assign','task-release',
                       'task-file','room-decision','delegation','decision-attest','web-switches')
 
 def key_project_refusal(request,key_projects):
@@ -1285,6 +1285,8 @@ READ_ONLY_ACTIONS={
     # kittrial-5bb.285: the blocking wait's per-poll read. It is one work read (one export)
     # and nothing is written, so it takes the project lock SHARED like the work read itself.
     'wait':_read_only_always,
+    # kittrial-5bb.598 Slice 1: server-computed open waits, silent lanes, and daily metrics (read-only).
+    'waiting':_read_only_always,
     'bd':lambda args,operation:not is_mutating_invocation(args),
     # The integration check (kittrial-5bb.374) is a read with no identity: it must never
     # take the project lock exclusively or write.
@@ -1294,6 +1296,8 @@ READ_ONLY_ACTIONS={
     # operation identity and stays exclusive.
     'web-release':lambda args,operation:operation=='query',
     'web-guidance':_web_guidance_read_only,
+    'standards':lambda args,operation:__import__('review_standards').endpoint_standards_read_only(args,operation),
+    'web-standards':lambda args,operation:__import__('review_standards').web_standards_read_only(args,operation),
     # kittrial-5bb.291 item 1: the roster read takes the project lock shared through
     # the one table, not a hand-coded LOCK_SH at its own call site. task-assign is
     # deliberately absent: it is a write and stays exclusive.
@@ -1591,7 +1595,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
     # Host notes repeat registry ownership at the private service before any read/effect.
     # Slot requests bind the block before project, tracker, or authority reads.
     # The shared table is the sole endpoint action/operation capability mapping.
-    if request.get('action') in ('coordinate','web-merge-slot','web-lifecycle','web-release','web-guidance','assignee-followon','task-assign','assignment-roster','task-release','task-file','room-decision','delegation','decision-attest'):
+    if request.get('action') in ('coordinate','web-merge-slot','web-lifecycle','web-release','web-guidance','web-standards','standards','assignee-followon','task-assign','assignment-roster','task-release','task-file','room-decision','delegation','decision-attest'):
         denied=block_mismatch_denial(request,authority_config)
         if denied is not None:return denied
     # Two actions exist only for the web service and name no existing project
@@ -1663,7 +1667,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         if frame is None or authority_config is not None:
             raise ValueError('%s is a framed request: use the client\'s files command over SSH'%action)
         return framed_files(root,path,actor,request,frame)
-    if action in ('handoff','review','work','wait'):
+    if action in ('handoff','review','work','wait','waiting'):
         from work import execute as work_execute
         args=request.get('args',[])
         if not isinstance(args,list) or any(not isinstance(x,str) or '\0' in x for x in args):raise ValueError('Expected argument list')
@@ -1730,17 +1734,48 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         # scope this endpoint computed for its own callers stays authoritative for them.
         lanes_scope=lanes_scope_requested(
             lanes_scope,request.get('lanes_scope') if isinstance(request,dict) else None)
+        git_obs=None
+        if action=='review':
+            import review_standards
+            def _show_single_prelock(tid):
+                out,_=native.split(native.run(native.argv(root,path,actor,['show',tid,'--json','--include-comments']),environment(root)))
+                return out
+            git_obs=review_standards.inspect_review_git_prelock(
+                root,path,name,args,request.get('attachments',{}),_show_single_prelock,
+                actor=actor,operators=operators,
+                coordinator_writes=rules['coordinator_writes'],owners=owners,
+                verified_web_authority=verified_web_authority(request,authority_config,CAP_APPROVE,name))
         def work_effect():
             read_context = {}
-            if action in ('work', 'wait') and args[:1] != ['summary']:
+            if action in ('work', 'wait', 'waiting') and args[:1] != ['summary']:
                 read_context['comment_authority'] = comment_contact_authority(root,path,operators,authority_config)
-                if (action == 'wait' and '--coordinator' in args) or (action == 'work' and args[:1] == ['lanes']):
+                if (action == 'wait' and '--coordinator' in args) or (action == 'work' and args[:1] == ['lanes']) or action == 'waiting':
                     store = authority_config.store if authority_config is not None else (root / 'http-state.json')
                     try:
                         import http_authority
                         read_context['authority_state'] = http_authority.read_state(store)
                     except Exception:
                         read_context['authority_state'] = None
+            if action=='review' and authority_config is not None:
+                try:
+                    import http_authority
+                    import review_standards
+                    st=http_authority.read_state(authority_config.store)
+                    _,active_person,same_party_pair=review_standards._build_state_person_helpers(st,name)
+                    auth_desc=request.get('authority') if isinstance(request.get('authority'),dict) else {}
+                    uid=auth_desc.get('user_id') if isinstance(auth_desc.get('user_id'),str) else None
+                    read_context['standards_context']={
+                        'actor_user_id':uid,
+                        'actor_owner_person':uid,
+                        'actor_via':auth_desc.get('via','web'),
+                        'active_person_checker':active_person,
+                        'same_party_pair':same_party_pair,
+                        'same_party_with_actor':lambda cand:(same_party_pair(actor,cand) or (bool(uid) and same_party_pair(uid,cand))),
+                    }
+                except Exception:
+                    pass
+            if git_obs is not None:
+                read_context['git_observation']=git_obs
             result=work_execute(path,actor,action,args,request.get('attachments',{}),runner,
                                 operators=operators,
                                 verifiers=configured_verifiers(root),
@@ -1876,6 +1911,42 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         operation=request_operation(request)
         with held_coordination_lock(path,shared=coordination_lock_shared(request,action,args,operation)):
             return web_action(path,name,request,authority_config,configured_operators(root))
+    if action=='web-standards':
+        from review_standards import web_standards_action, web_standards_request_operation
+        args=request.get('args',[])
+        operation=web_standards_request_operation(request)
+        run_warnings=[]
+        def run_std_web(argv):
+            stdout,warnings=native.split(native.run(native.argv(root,path,actor,argv),environment(root)))
+            if warnings:run_warnings.append(warnings)
+            return stdout
+        with held_coordination_lock(path,shared=coordination_lock_shared(request,action,args,operation)):
+            return web_standards_action(root,path,name,request,authority_config,configured_operators(root),run_std_web)
+    if action=='standards':
+        import review_standards
+        args=request.get('args',[])
+        run_warnings=[]
+        def run_std(argv):
+            stdout,warnings=native.split(native.run(native.argv(root,path,actor,argv),environment(root)))
+            if warnings:run_warnings.append(warnings)
+            return stdout
+        if review_standards.endpoint_standards_read_only(args):
+            with held_coordination_lock(path,shared=True):
+                result,_=review_standards.endpoint_standards_action(
+                    root,path,name,actor,args,request.get('attachments',{}),run_std,configured_operators(root))
+            rendered = result if isinstance(result, str) else json.dumps(result,ensure_ascii=False,indent=2)+'\n'
+            if not rendered.endswith('\n'):rendered += '\n'
+            return {'returncode':0,'stdout':rendered,'stderr':warning_text(run_warnings)}
+        tracker=review_standards._StandardsFileEffect()
+        def std_effect():
+            result,wrote=review_standards.endpoint_standards_action(
+                root,path,name,actor,args,request.get('attachments',{}),run_std,configured_operators(root))
+            if wrote:tracker.mark_write()
+            return {'returncode':0,'stdout':json.dumps(result,ensure_ascii=False,indent=2)+'\n','stderr':warning_text(run_warnings)}
+        with held_coordination_lock(path,shared=False):
+            return guarded_write(root,request,journal_path(path),std_effect,
+                                 authority_config=authority_config,
+                                 require_authority=require_authority,runner=tracker)
     if action=='guidance':
         # The standing guidance channel (kittrial-5bb.99 slice 1, revised). The
         # host/SSH guidance action is read-only except for the caller's acknowledgement.
@@ -2730,15 +2801,37 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
             if warnings:run_warnings.append(warnings)
             return stdout
         runner=NativeRunner(run, project=path, bounded=bounded)
+        brief_git_obs=None
+        if action=='brief' and '--no-standards' not in args:
+            import review_standards
+            def _show_single_brief_prelock(tid):
+                out,_=native.split(native.run(native.argv(root,path,actor,['show',tid,'--json','--include-comments']),environment(root)))
+                return out
+            brief_git_obs=review_standards.inspect_brief_git_prelock(root,path,name,args,_show_single_brief_prelock)
         def briefing_effect():
             rules=configured_coordinator_rules(root,warnings=run_warnings)
+            std_pair=None
+            std_active=None
+            if action=='brief' and '--no-standards' not in args and authority_config is not None:
+                import review_standards
+                if review_standards.HostStandardsStore(path,name).inspect_register_raw()[0]!='none':
+                    from http_authority import read_state as _read_auth_state
+                    try:
+                        _astate=_read_auth_state(authority_config.store)
+                        _,std_active,std_pair=review_standards._build_state_person_helpers(_astate,name)
+                    except Exception:
+                        std_pair=None
+                        std_active=None
             return {'returncode':0,'stdout':briefing_execute(root,path,name,actor,action,args,request.get('attachments',{}),runner,
                                                              operators=configured_operators(root),
                                                              verifiers=configured_verifiers(root),
                                                              independent_approval=rules['independent_approval'],
                                                              owners=owner_loader(path,'independent_approval')
                                                              if rules['independent_approval'] else None,
-                                                             identity_names=assignee_display_names(root,path,authority_config)),'stderr':''.join(run_warnings)}
+                                                             identity_names=assignee_display_names(root,path,authority_config),
+                                                             git_observation=brief_git_obs,
+                                                             standards_same_party_pair=std_pair,
+                                                             standards_active_person=std_active),'stderr':''.join(run_warnings)}
         with held_coordination_lock(path,shared=coordination_lock_shared(request,action,args)):
             return guarded_write(root,request,journal_path(path),briefing_effect,
                                authority_config=authority_config,
@@ -3548,7 +3641,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
     if action=='refresh':
         with (path/'.refresh.lock').open('a') as lock:
             fcntl.flock(lock,fcntl.LOCK_EX)
-            p=subprocess.run([str(root/'bin/bd'),'--directory',str(path),'--sandbox','export','--all'],env=environment(root),capture_output=True,text=True,encoding='utf-8',timeout=120)
+            p=subprocess.run([str(root/'bin/bd'),'--directory',str(path),'--sandbox','export','--all'],env=native.bd_env(environment(root)),capture_output=True,text=True,encoding='utf-8',timeout=120)
             if p.returncode:return {'returncode':p.returncode,'stdout':p.stdout,'stderr':p.stderr}
             rows=record_json.loads_rows(p.stdout)
             from reserved_comments import RECORD_ANCHOR_LABELS
@@ -3677,7 +3770,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
             if denied is not None:return denied
             _guard_reserved_labels(root,path,args,actor,attachments=attachments)
             def bd_dispatch(argv):
-                p=subprocess.run([str(root/'bin/bd'),'--directory',str(path),'--sandbox','--actor',actor,*argv],env=environment(root),capture_output=True,text=True,encoding='utf-8',timeout=120)
+                p=subprocess.run([str(root/'bin/bd'),'--directory',str(path),'--sandbox','--actor',actor,*argv],env=native.bd_env(environment(root)),capture_output=True,text=True,encoding='utf-8',timeout=120)
                 # When bd itself says no, before it writes, that is a refusal and not an outcome
                 # nobody knows (kittrial-5bb.185): the identity is released and the caller is told
                 # bd's sentence. Only what bd_refusals recognises; anything else is handed on as it came.
@@ -3740,6 +3833,7 @@ CONTRIBUTOR_COMMANDS = (
     ('checkpoint TASK --file FILE', 'record where you are on a task, for the next run'),
     ('work', 'the tasks whose move is yours, and the ones you may claim'),
     ('wait', 'block until something is your move, then print it and its fingerprint'),
+    ('waiting ...', 'open waits, silent lanes and wait metrics, oldest first (--on-me, --all, --role, --metrics)'),
     ('ready', 'the tasks nobody holds that you may claim'),
     ('files list|get|put ...', "a task's files over SSH: list them, get one by its sha256 into a folder, put one"),
     ('session register|resume|end', 'the actor session the endpoint keeps for you'),
@@ -3748,7 +3842,7 @@ CONTRIBUTOR_COMMANDS = (
     ('handoff ...', 'hand a task to another actor, and read what the endpoint reconciled'),
     ('guidance get|ack', 'the worker guidance in force, and the acknowledgement of a version'),
     ('onboard', 'what a new worker is told about this project'),
-    ('docs NAME', 'a kit document; read `docs start` and `docs worker-guide` first'),
+    ('docs [NAME] [--json]', 'a kit document (plain text by default, or JSON envelope with --json; --status is JSON); read `docs start` and `docs worker-guide` first'),
     ('feedback add|list|correct', 'Orchestra feedback - about Orchestra itself, not about the project'),
     ('requirement ...', 'requirement records (the project owns these)'),
     ('requirements ...', 'requirement reads and owner answers'),
@@ -3762,6 +3856,7 @@ CONTRIBUTOR_COMMANDS = (
      "the program view of a program project: its areas, interfaces and requirements' coverage"),
     ('capability ...', 'capability records: find, get, list, validate, propose, revise, verify'),
     ('proposal ...', 'proposal records and their review'),
+    ('standards ...', 'review standards register, drafts, waivers, and delivery sign-offs'),
     ('coordinator ...', 'the coordinator reads for this project'),
     ('refresh', 'refresh the cached export the reads are answered from'),
     ('view [NAME]', 'render one of the project views'),
@@ -3797,8 +3892,8 @@ NEAREST_COMMANDS = {'briefing': 'brief TASK', 'workerguide': 'docs worker-guide'
 #: endpoint. The dispatch in main() is written in terms of this tuple, and a test holds every one of
 #: its names to a line of the table, so the help cannot fall behind the commands (kittrial-5bb.283).
 CLIENT_ACTIONS = ('brief','history','checkpoint','onboard','docs','session','handoff','review','delivery','work',
-                  'wait','feedback','requirement','requirements','ref','capability','interface','proposal','guidance',
-                  'coordinator')
+                  'wait','waiting','feedback','requirement','requirements','ref','capability','interface','proposal','guidance',
+                  'standards','coordinator')
 
 
 def contributor_command_names():
@@ -4093,6 +4188,11 @@ def read_request(fd):
     return record_json.loads(text),None,None
 
 def main():
+    # Keep stdin/stdout/stderr UTF-8 regardless of host locale or Windows legacy codepage:
+    # the JSON envelope uses ensure_ascii=False and callers decode it as UTF-8 (kittrial-5bb.603).
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        if hasattr(stream, 'reconfigure'):
+            stream.reconfigure(encoding='utf-8')
     # No prefix matching: the wrapper passes these flags exactly, and an abbreviation must
     # not silently select a different option (kittrial-5bb.223, finding 7).
     p=argparse.ArgumentParser(allow_abbrev=False);p.add_argument('--root',required=True)
@@ -4159,6 +4259,10 @@ def main():
         answer={'returncode':75,'stdout':'','stderr':'Busy: %s. Nothing was done; try again shortly.\n'%waited}
     except Exception as e:
         answer={'returncode':2,'stdout':'','stderr':f'{type(e).__name__}: {e}\n'}
+        if isinstance(e,OSError):
+            # Mark OS errors explicitly so HTTP redacts host paths only on real OS errors
+            # and never on user payloads that happen to contain '[Errno ...]' (kittrial-5bb.570 r8).
+            answer['fault']='os-error'
         import raw_lifecycle
         if isinstance(e,raw_lifecycle.Refusal):
             answer['stderr']=f'ValueError: {e}\n'
@@ -4168,6 +4272,8 @@ def main():
             # refusal explicitly. HTTP never decides this from words in stderr.
             answer['stderr']=f'ValueError: {e}\n'
             answer['refused']='coordinator-rule'
+            if type(getattr(e,'status',None)) is int:
+                answer['standards_status']=e.status
         if isinstance(e,SameCommitChangesRequested):
             answer['stderr']=f'ValueError: {e}\n'
             answer['review_status']=409

@@ -807,6 +807,11 @@ def service_action(root, request, arguments):
 
 
 def main():
+    # Mirror endpoint.py: keep stdin/stdout/stderr UTF-8 regardless of host locale or
+    # Windows legacy codepage so ensure_ascii=False JSON envelopes never hit cp1252.
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        if hasattr(stream, 'reconfigure'):
+            stream.reconfigure(encoding='utf-8')
     parser = argparse.ArgumentParser()
     parser.add_argument('--root', required=True)
     parser.add_argument('--authority-store')
@@ -981,6 +986,8 @@ def main():
             answer = dispatch(canonical, request, tmp, run_callable)
     except Exception as error:  # noqa: BLE001 - report, never traceback
         answer = envelope(2, stderr='%s: %s\n' % (type(error).__name__, error))
+        if isinstance(error, OSError):
+            answer['fault'] = 'os-error'
         try:
             from review_workflow import SameCommitChangesRequested
         except ImportError:

@@ -21,6 +21,12 @@ globalThis.sessionStorage = {
   setItem: (k, v) => store.set(k, String(v)),
   removeItem: (k) => store.delete(k),
 };
+const localStore = new Map();
+globalThis.localStorage = {
+  getItem: (k) => (localStore.has(k) ? localStore.get(k) : null),
+  setItem: (k, v) => localStore.set(k, String(v)),
+  removeItem: (k) => localStore.delete(k),
+};
 let copiedText = null;
 Object.defineProperty(globalThis, 'navigator', {
   value: {
@@ -31,6 +37,7 @@ Object.defineProperty(globalThis, 'navigator', {
   configurable: true,
 });
 const body = globalThis.document.body;
+globalThis.document.title = 'Orchestra';
 const listeners = new Map();
 Object.assign(globalThis.document, {
   visibilityState: 'visible',
@@ -49,9 +56,15 @@ const cleared = [];
 globalThis.setInterval = () => nextInterval++;
 globalThis.clearInterval = (id) => { cleared.push(id); };
 const pickerCalls = [];
+const windowListeners = new Map();
+globalThis.history = { replaceState(_s, _t, url) { if (typeof url === 'string') globalThis.location.hash = url; } };
 globalThis.window = {
   location: globalThis.location,
   isSecureContext: true,
+  scrollTo() {},
+  addEventListener(type, fn) { if (!windowListeners.has(type)) windowListeners.set(type, new Set()); windowListeners.get(type).add(fn); },
+  removeEventListener(type, fn) { if (windowListeners.has(type)) windowListeners.get(type).delete(fn); },
+  dispatchEvent(event) { for (const fn of [...(windowListeners.get(event.type) || [])]) fn(event); return true; },
   showDirectoryPicker: async (opts) => {
     pickerCalls.push(opts);
     const missing = () => { const e = new Error('missing'); e.name = 'NotFoundError'; throw e; };
@@ -64,10 +77,10 @@ globalThis.window = {
 };
 
 const { createApi } = await import(apiUrl);
-const { setupWizardPage, WIZARD_STORAGE_KEY, clearWizardStorage, list: agentsList } = await import(agentsUrl);
+const { setupWizardPage, WIZARD_STORAGE_KEY, clearWizardStorage, list: agentsList, SCREEN_TITLES, CURL_ERROR_LINES } = await import(agentsUrl);
 const setupText = await import(new URL('../agentSetup.js', agentsUrl).href);
 const { SESSION_IDLE_WARNING_EVENT } = await import(apiUrl);
-const { toast } = await import(domUrl);
+const { toast, confirmDialog } = await import(domUrl);
 
 const SECRET = 'orc_TESTSECRET_348_value';
 const server = {
@@ -115,7 +128,7 @@ const api = createApi(async (method, path, _headers, text) => {
       ? server.coordinateGrantableProjects.filter((pid) => ownerMemberships.includes(pid))
       : server.coordinateGrantableProjects;
     return { status: 200, data: { id: 'agent_1', name: 'Kestrel', owner: 'u1', role: 'worker', scopes: server.scopes, scopes_source: 'stored',
-      working_directory: 'C:\\Users\\olive\\kestrel', projects: server.agentProjects || ['p1'], last_seen_at: server.lastSeen, credentials: server.credentials,
+      working_directory: server.workingDirectory || 'C:\\Users\\olive\\kestrel', projects: server.agentProjects || ['p1'], last_seen_at: server.lastSeen, credentials: server.credentials,
       ...(coordinates !== undefined ? { coordinates } : {}),
       ...(grantable !== undefined ? { coordinate_grantable_projects: grantable } : {}) } };
   }
@@ -979,6 +992,1613 @@ out.pastedSecretRuleInTheGuideAndPrompt = setupText.agentGuide(rulePayload, {}).
     && !line[0].textContent.includes('orchestra.public.example');
   for (const open of openDialogs()) await open.close();
   store.clear();
+}
+
+// ---- kittrial-5bb.524: rotating a curl agent's secret keeps cacert and Windows ssl-no-revoke ----
+{
+  const consoleMessages = [];
+  const origConsole = {};
+  for (const level of ['log', 'warn', 'error', 'info', 'debug']) {
+    origConsole[level] = console[level];
+    console[level] = (...args) => { consoleMessages.push(args.map((a) => String(a)).join(' ')); };
+  }
+  // Strict containment scan (kittrial-5bb.524 r3 / SHOULD-2): allows the secret ONLY as text
+  // inside the single <pre data-secret-file-text="true"> (when expectPre is true), and scans
+  // every text node outside it plus attributes, dataset, value, className, document.title,
+  // sessionStorage, localStorage, location, and console output.
+  const secretContainmentOk = (secret, { expectPre = true } = {}) => {
+    const pres = body.all((e) => e.tagName === 'PRE' && e.getAttribute('data-secret-file-text') === 'true');
+    if (expectPre ? pres.length !== 1 : pres.length !== 0) return false;
+    const allowedPre = expectPre ? pres[0] : null;
+    for (const el of body.all(() => true)) {
+      if (el.attributes) {
+        for (const [k, v] of Object.entries(el.attributes)) {
+          if (String(k).includes(secret) || String(v).includes(secret)) return false;
+        }
+      }
+      if (el.dataset) {
+        for (const [k, v] of Object.entries(el.dataset)) {
+          if (String(k).includes(secret) || String(v).includes(secret)) return false;
+        }
+      }
+      if (typeof el.className === 'string' && el.className.includes(secret)) return false;
+      if (typeof el.value === 'string' && el.value.includes(secret)) return false;
+      if (el !== allowedPre) {
+        for (const child of el.childNodes || []) {
+          if (!child.tagName && String(child.textContent || '').includes(secret)) return false;
+        }
+      }
+    }
+    if (String(globalThis.document.title || '').includes(secret)) return false;
+    for (const [k, v] of store.entries()) {
+      if (String(k).includes(secret) || String(v).includes(secret)) return false;
+    }
+    for (const [k, v] of localStore.entries()) {
+      if (String(k).includes(secret) || String(v).includes(secret)) return false;
+    }
+    const urlStr = [location.origin, location.pathname, location.search, location.hash, location.href].filter(Boolean).join(' ');
+    if (urlStr.includes(secret)) return false;
+    if (consoleMessages.some((m) => m.includes(secret))) return false;
+    return true;
+  };
+  const clickBothCopyButtonsAndScan = async (dialog, secret) => {
+    const pre = attr(dialog, 'data-secret-file-text', 'true')[0];
+    if (!pre) return false;
+    const mainCopy = dialog.all((e) => e.tagName === 'BUTTON'
+      && String(e.getAttribute('aria-label') || '').includes('credential file text'))[0];
+    const fileBlock = dialog.all((e) => e.getAttribute('data-command') === 'file name')[0];
+    const fileCopy = fileBlock ? fileBlock.all((e) => e.tagName === 'BUTTON')[0] : null;
+    if (!mainCopy || !fileCopy) return false;
+    copiedText = null;
+    await mainCopy.dispatch('click');
+    await tick();
+    if (copiedText !== pre.textContent) return false;
+    if (!secretContainmentOk(secret, { expectPre: true })) return false;
+    copiedText = null;
+    await fileCopy.dispatch('click');
+    await tick();
+    if (!copiedText || copiedText.includes(secret)) return false;
+    if (!secretContainmentOk(secret, { expectPre: true })) return false;
+    return true;
+  };
+  const nonSecretLines = (text) => text.split(/\r?\n/).filter((l) => l.length > 0 && !l.startsWith('header = '));
+  const evalPsRewriteNonSecret = (cmd, userProfile) => {
+    const unixProfile = userProfile.replace(/\\/g, '/');
+    const m = /\[IO\.File\]::WriteAllText\(\$p, \(([\s\S]*?)\) \+ \$c\)/.exec(cmd);
+    if (!m) return null;
+    const expr = m[1].replace(/\(\[Environment\]::GetFolderPath\('UserProfile'\) -replace '\\\\','\/'\)/g, JSON.stringify(unixProfile));
+    const parts = expr.split(/\s*\+\s*/);
+    let outStr = '';
+    for (const part of parts) {
+      if (part.startsWith("'") && part.endsWith("'")) {
+        outStr += part.slice(1, -1).replace(/''/g, "'");
+      } else if (part.startsWith('"') && part.endsWith('"')) {
+        outStr += part.slice(1, -1)
+          .replace(/`r/g, '\r').replace(/`n/g, '\n')
+          .replace(/`"/g, '"').replace(/`\$/g, '$').replace(/``/g, '`');
+      } else {
+        return null;
+      }
+    }
+    return nonSecretLines(outStr);
+  };
+
+  try {
+    // (1) Windows curl agent keeps cacert (placeholder, NEVER guessed from working_directory)
+    // + ssl-no-revoke on rotation, shows visible instruction for Add the certificate path,
+    // passes strict Copy + containment scan, and Next advances to rewrite whose non-secret lines
+    // match credentialFileLines for the machine's real UserProfile.
+    for (const open of openDialogs()) await open.close();
+    store.clear();
+    localStore.clear();
+    consoleMessages.length = 0;
+    document.title = 'Orchestra';
+    server.certificate = { sha256: 'AB:CD:EF', certificate: '-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n' };
+    // Hostile/shared working_directory must NEVER influence cacert (SHOULD-1 security).
+    server.workingDirectory = 'C:\\Users\\Public\\agents\\kestrel';
+    server.credentials = [];
+    d = await openWizard();
+    await windowsChoice(d, 'setup-bridge', 'none').dispatch('change');
+    await windowsChoice(d, 'setup-os', 'windows').dispatch('change');
+    d.wizard.show('secret');
+    let issueNew524 = button(d, 'issue-secret').dispatch('click');
+    await tick();
+    let confirm524 = openDialogs().find((x) => x !== d);
+    await confirm524.all((e) => e.tagName === 'BUTTON' && e.textContent === 'Issue new secret')[0].dispatch('click');
+    await issueNew524; await tick(); await tick();
+    // F12: assert choice block absent and secret text present before dereferencing so mutant F12
+    // fails as a clean false fact instead of throwing TypeError.
+    const winCurlSecretEl = attr(d, 'data-secret-file-text', 'true')[0];
+    const winCurlSecretText = winCurlSecretEl ? winCurlSecretEl.textContent : '';
+    const expectedWinCurlText = [
+      '# server = https://127.0.0.1:8765',
+      '# server certificate sha256 = AB:CD:EF',
+      'cacert = "C:/Users/<your-name>/.orchestra-agent-kestrel.crt"',
+      'ssl-no-revoke',
+      'header = "Authorization: Bearer ' + SECRET + '"',
+    ].join('\n') + '\n';
+    const winRewriteNotice = attr(d, 'data-cert-rewrite-next', 'true')[0];
+    out.rotationCurlWindowsKeepsCacertAndSslNoRevoke = attr(d, 'data-connection-choice', 'true').length === 0
+      && Boolean(winCurlSecretEl)
+      && winCurlSecretText === expectedWinCurlText
+      && !winCurlSecretText.includes('Public')
+      && Boolean(winRewriteNotice && winRewriteNotice.textContent.includes(SCREEN_TITLES.rewrite) && !winRewriteNotice.textContent.includes('Add the certificate path'));
+    out.rotationWindowsSpacePathExactQuoting = setupText.credentialFileLines(
+      'https://127.0.0.1:8765', 'AB:CD:EF', SECRET,
+      { certFile: setupText.certificateFile('Kestrel'), hasCertificate: true, windows: true, homeDir: 'C:\\Users\\Jane Doe' },
+    ).includes('cacert = "C:/Users/Jane Doe/.orchestra-agent-kestrel.crt"\nssl-no-revoke\n');
+    out.rotationWizardSecretOnlyInsideSecretBlock = secretContainmentOk(SECRET, { expectPre: true })
+      && await clickBothCopyButtonsAndScan(d, SECRET);
+    // Next from secret goes to rewrite (Update the credential options) and secret does not linger.
+    await d.wizard.next();
+    const winSetupRewriteCmd = screenOf(d) === 'rewrite' ? commandText(d, 'rewrite command') : '';
+    const winSetupNonSecret = evalPsRewriteNonSecret(winSetupRewriteCmd, 'C:\\Users\\Jane Doe');
+    const winLinesForProfile = setupText.credentialFileLines(
+      'https://127.0.0.1:8765', 'AB:CD:EF', SECRET,
+      { certFile: setupText.certificateFile('Kestrel'), hasCertificate: true, windows: true, homeDir: 'C:\\Users\\Jane Doe' },
+    );
+    out.rotationAndSetupProduceIdenticalNonSecretLinesWindows = screenOf(d) === 'rewrite'
+      && JSON.stringify(winSetupNonSecret) === JSON.stringify(nonSecretLines(winLinesForProfile))
+      && secretContainmentOk(SECRET, { expectPre: false });
+    // Test screen lists curl exit 2 and exit 77 naming the real SCREEN_TITLES.rewrite heading.
+    d.wizard.show('test');
+    const err2 = attr(d, 'data-curl-error', '2')[0];
+    const err77 = attr(d, 'data-curl-error', '77')[0];
+    out.curlExit77ErrorLinePresent = Boolean(err2 && err77)
+      && SCREEN_TITLES.rewrite === 'Update the credential options'
+      && err2.textContent.includes(SCREEN_TITLES.rewrite)
+      && !err2.textContent.includes('Add the certificate path')
+      && err77.textContent.includes('77')
+      && err77.textContent.includes(SCREEN_TITLES['cert-move'])
+      && err77.textContent.includes(SCREEN_TITLES.rewrite)
+      && !err77.textContent.includes('Add the certificate path')
+      && CURL_ERROR_LINES[2].includes(SCREEN_TITLES.rewrite)
+      && CURL_ERROR_LINES[77].includes(SCREEN_TITLES.rewrite)
+      && secretContainmentOk(SECRET, { expectPre: false });
+
+    // (2) With proxy bypass on, noproxy + cacert + ssl-no-revoke stay in exact set-up order.
+    d.wizard.show('system');
+    const proxyOn524 = attr(d, 'data-noproxy-choice', 'true')[0];
+    proxyOn524.checked = true;
+    await proxyOn524.dispatch('change');
+    d.wizard.show('secret');
+    const winCurlNoProxyText = attr(d, 'data-secret-file-text', 'true')[0]?.textContent || '';
+    d.wizard.show('rewrite');
+    const winSetupNoProxyNonSecret = evalPsRewriteNonSecret(commandText(d, 'rewrite command'), 'C:\\Users\\Jane Doe');
+    const winLinesNoProxy = setupText.credentialFileLines(
+      'https://127.0.0.1:8765', 'AB:CD:EF', SECRET,
+      { certFile: setupText.certificateFile('Kestrel'), hasCertificate: true, noproxy: true, windows: true, homeDir: 'C:\\Users\\Jane Doe' },
+    );
+    out.rotationCurlWindowsWithNoProxyMatchesSetup = winCurlNoProxyText.includes('noproxy = "127.0.0.1"\ncacert = "C:/Users/<your-name>/.orchestra-agent-kestrel.crt"\nssl-no-revoke\n')
+      && JSON.stringify(winSetupNoProxyNonSecret) === JSON.stringify(nonSecretLines(winLinesNoProxy));
+
+    // (3) POSIX (Linux & macOS) curl agent keeps cacert (/home/<your-name> on Linux,
+    // /Users/<your-name> on macOS, NEVER /Users/Shared or working_directory), NEVER includes
+    // ssl-no-revoke, and tells the user Next runs Update the credential options (chmod 600).
+    for (const open of openDialogs()) await open.close();
+    store.clear();
+    server.workingDirectory = '/Users/Shared/agents/kestrel';
+    d = await openWizard();
+    await windowsChoice(d, 'setup-bridge', 'none').dispatch('change');
+    await windowsChoice(d, 'setup-os', 'linux').dispatch('change');
+    d.wizard.show('secret');
+    issueNew524 = button(d, 'issue-secret').dispatch('click');
+    await tick();
+    confirm524 = openDialogs().find((x) => x !== d);
+    await confirm524.all((e) => e.tagName === 'BUTTON' && e.textContent === 'Issue new secret')[0].dispatch('click');
+    await issueNew524; await tick(); await tick();
+    const linuxCurlSecretEl = attr(d, 'data-secret-file-text', 'true')[0];
+    const linuxCurlSecretText = linuxCurlSecretEl ? linuxCurlSecretEl.textContent : '';
+    const expectedLinuxCurlText = [
+      '# server = https://127.0.0.1:8765',
+      '# server certificate sha256 = AB:CD:EF',
+      'cacert = /home/<your-name>/.orchestra-agent-kestrel.crt',
+      'header = "Authorization: Bearer ' + SECRET + '"',
+    ].join('\n') + '\n';
+    const posixRewriteNotice = attr(d, 'data-cert-rewrite-next', 'true')[0];
+    out.rotationCurlPosixKeepsCacertAndOmitsSslNoRevoke = attr(d, 'data-connection-choice', 'true').length === 0
+      && Boolean(linuxCurlSecretEl)
+      && linuxCurlSecretText === expectedLinuxCurlText
+      && !linuxCurlSecretText.includes('ssl-no-revoke')
+      && !linuxCurlSecretText.includes('/Users/Shared')
+      && Boolean(posixRewriteNotice && posixRewriteNotice.textContent.includes(SCREEN_TITLES.rewrite) && posixRewriteNotice.textContent.includes('600'))
+      && await clickBothCopyButtonsAndScan(d, SECRET);
+
+    // (3b) N2: macOS curl agent uses /Users/<your-name> (both on secret screen and rewrite fallback).
+    d.wizard.show('system');
+    await windowsChoice(d, 'setup-os', 'macos').dispatch('change');
+    d.wizard.show('secret');
+    const macCurlSecretText = attr(d, 'data-secret-file-text', 'true')[0]?.textContent || '';
+    const expectedMacCurlText = [
+      '# server = https://127.0.0.1:8765',
+      '# server certificate sha256 = AB:CD:EF',
+      'cacert = /Users/<your-name>/.orchestra-agent-kestrel.crt',
+      'header = "Authorization: Bearer ' + SECRET + '"',
+    ].join('\n') + '\n';
+    d.wizard.show('rewrite');
+    const macRewriteBody = d.all((e) => e.tagName === 'PRE')[0]?.textContent || '';
+    out.rotationCurlMacosUsesUsersPlaceholder = macCurlSecretText === expectedMacCurlText
+      && !macCurlSecretText.includes('ssl-no-revoke')
+      && !macCurlSecretText.includes('/home/<your-name>')
+      && macRewriteBody.includes('cacert = /Users/<your-name>/.orchestra-agent-kestrel.crt');
+
+    // (4) Bridge agent credential text is byte-identical to b1f2356c (even with a certificate).
+    for (const open of openDialogs()) await open.close();
+    store.clear();
+    server.workingDirectory = 'C:\\Users\\Jane Doe\\agents\\kestrel';
+    d = await openWizard();
+    await windowsChoice(d, 'setup-bridge', 'yes').dispatch('change');
+    await windowsChoice(d, 'setup-os', 'windows').dispatch('change');
+    d.wizard.show('secret');
+    issueNew524 = button(d, 'issue-secret').dispatch('click');
+    await tick();
+    confirm524 = openDialogs().find((x) => x !== d);
+    await confirm524.all((e) => e.tagName === 'BUTTON' && e.textContent === 'Issue new secret')[0].dispatch('click');
+    await issueNew524; await tick(); await tick();
+    const bridgeSecretEl = attr(d, 'data-secret-file-text', 'true')[0];
+    const bridgeSecretText = bridgeSecretEl ? bridgeSecretEl.textContent : '';
+    const expectedBridgeB1f2356c = [
+      '# server = https://127.0.0.1:8765',
+      '# server certificate sha256 = AB:CD:EF',
+      'header = "Authorization: Bearer ' + SECRET + '"',
+    ].join('\n') + '\n';
+    out.rotationBridgeAgentByteIdentical = attr(d, 'data-connection-choice', 'true').length === 0
+      && Boolean(bridgeSecretEl)
+      && bridgeSecretText === expectedBridgeB1f2356c
+      && !bridgeSecretText.includes('cacert')
+      && !bridgeSecretText.includes('ssl-no-revoke')
+      && await clickBothCopyButtonsAndScan(d, SECRET);
+
+    // (5) Agent card's "Save and issue a new secret" path (editScopes) + create-agent path:
+    for (const open of openDialogs()) await open.close();
+    store.clear();
+    localStore.clear();
+    consoleMessages.length = 0;
+    const cardAgent = {
+      id: 'agent_1', name: 'Kestrel', owner: 'u1', owner_display_name: 'Olive', role: 'worker',
+      enabled: true, projects: ['p1'], working_directory: '/Users/Shared/agents/kestrel',
+      scopes: ['read', 'tasks'], scopes_source: 'stored', credentials: [],
+    };
+    const newAgent = { ...cardAgent, id: 'agent_new_524', name: 'Heron', display_name: 'Heron' };
+    let includeNewInList = false;
+    const cardOverrides = {
+      agents: async () => ({ items: includeNewInList ? [cardAgent, newAgent] : [cardAgent], total: includeNewInList ? 2 : 1, next_cursor: null }),
+      accounts: async () => ({ items: [] }),
+      agentHistory: async () => ({ items: [] }),
+      agent: async (aid) => (aid === 'agent_new_524' ? newAgent : cardAgent),
+      certificate: async () => server.certificate,
+      createAgent: async (body) => {
+        newAgent.name = body.name || 'Heron';
+        return {
+          agent: { ...newAgent },
+          credential: { id: 'cred_new_524', secret: SECRET, scopes: ['read', 'tasks'] },
+          setup: { config: { agent_id: 'agent_new_524', name: newAgent.name, server_url: 'https://127.0.0.1:8765', projects: ['p1'] } },
+        };
+      },
+      issueAgentCredential: async (aid, scopes) => ({
+        credential: { id: 'cred_card_1', secret: SECRET, scopes },
+        setup: { config: { agent_id: aid || 'agent_1', name: aid === 'agent_new_524' ? newAgent.name : 'Kestrel', server_url: 'https://127.0.0.1:8765', projects: ['p1'] } },
+      }),
+    };
+    const cardApi = new Proxy(api, { get: (target, key) => (key in cardOverrides ? cardOverrides[key] : target[key]) });
+    const origQA = Element.prototype.querySelectorAll;
+    const origQ = Element.prototype.querySelector;
+    Element.prototype.querySelectorAll = function (selector) {
+      if (selector === 'input') return this.all((e) => e.tagName === 'INPUT');
+      if (selector === 'input[name=project]:checked') return this.all((e) => e.tagName === 'INPUT' && e.getAttribute('name') === 'project' && e.checked);
+      if (selector === 'input, textarea, select') return this.all((e) => ['INPUT', 'TEXTAREA', 'SELECT'].includes(e.tagName));
+      return origQA.call(this, selector);
+    };
+    Element.prototype.querySelector = function (selector) {
+      if (selector === 'button[type=submit]') return this.all((e) => e.tagName === 'BUTTON' && e.getAttribute('type') === 'submit')[0] || null;
+      if (selector === '#a-owner') return this.all((e) => e.getAttribute('id') === 'a-owner')[0] || null;
+      return origQ.call(this, selector);
+    };
+    const openCardSecretDialog = async () => {
+      const cardPage = await agentsList({ ...ctx, api: cardApi, render() {}, refreshProjects: async () => {} });
+      await new Promise((r) => setTimeout(r, 50));
+      const scopeForm = cardPage.all((e) => e.tagName === 'FORM' && e.all((b) => b.tagName === 'BUTTON' && b.textContent === 'Save and issue a new secret').length > 0)[0];
+      const cardSubmit = scopeForm.dispatch('submit');
+      await tick();
+      const cardConfirm = openDialogs().at(-1);
+      await cardConfirm.all((e) => e.tagName === 'BUTTON' && e.textContent === 'Issue new secret')[0].dispatch('click');
+      await cardSubmit; await new Promise((r) => setTimeout(r, 50));
+      return openDialogs().filter((x) => x.getAttribute('data-setup-wizard') === 'true').at(-1);
+    };
+    const openCreateAgentDialog = async (name = 'Heron') => {
+      const createCtx = {
+        ...ctx,
+        projects: [{ id: 'p1', name: 'Alpha', role: 'owner', archived: false }],
+        api: cardApi,
+        render() {},
+        refreshProjects: async () => {},
+      };
+      const cardPage = await agentsList(createCtx);
+      await new Promise((r) => setTimeout(r, 50));
+      const createForm = cardPage.all((e) => e.tagName === 'FORM' && e.all((i) => i.getAttribute('id') === 'a-name').length > 0)[0];
+      createForm.reset = () => {};
+      createForm.all((i) => i.getAttribute('id') === 'a-name')[0].value = name;
+      const projCb = createForm.all((i) => i.tagName === 'INPUT' && i.getAttribute('name') === 'project')[0];
+      if (projCb) projCb.checked = true;
+      await createForm.dispatch('submit');
+      await new Promise((r) => setTimeout(r, 50));
+      return openDialogs().filter((x) => x.getAttribute('data-setup-wizard') === 'true').at(-1);
+    };
+
+    // (5a) Stored curl route in sessionStorage (even without routeChosen flag) -> opens on secret
+    // with placeholder cacert + ssl-no-revoke, never poisoned by working_directory.
+    store.set(WIZARD_STORAGE_KEY, JSON.stringify({ agentId: 'agent_1', screen: 'resume', runs: 'none', bridge: false, os: 'windows', role: 'worker', noproxy: false }));
+    let cardWizard = await openCardSecretDialog();
+    const cardStoredCurlText = cardWizard ? attr(cardWizard, 'data-secret-file-text', 'true')[0]?.textContent : '';
+    const cardStoredCopyOk = cardWizard ? await clickBothCopyButtonsAndScan(cardWizard, SECRET) : false;
+    out.cardNewSecretPathKeepsCacert = Boolean(cardWizard)
+      && screenOf(cardWizard) === 'secret'
+      && attr(cardWizard, 'data-connection-choice', 'true').length === 0
+      && cardStoredCurlText === expectedWinCurlText
+      && !cardStoredCurlText.includes('/Users/Shared')
+      && attr(cardWizard, 'data-include-cert', 'true').length === 0
+      && cardStoredCopyOk;
+    for (const open of openDialogs()) await open.close();
+
+    // (5b) Reversed A1 + SHOULD-2 + N4 + F06 + F13 (fresh tab, empty sessionStorage):
+    // Offers all THREE routes (Bridge 0.14+, older Bridge, No Bridge) with NO preselected default,
+    // hides secret text until answered, refuses Next with checkStatus while unanswered, clears and
+    // hides checkStatus upon choice (F13), keeps the clicked radio mounted in place (N4) so a
+    // mis-click can switch routes in one click, and 'none' keeps cacert + omits vscode (F06).
+    store.clear();
+    localStore.clear();
+    consoleMessages.length = 0;
+    cardWizard = await openCardSecretDialog();
+    const choiceBlock = cardWizard ? attr(cardWizard, 'data-connection-choice', 'true')[0] : null;
+    const bridgeRadio = cardWizard ? windowsChoice(cardWizard, 'secret-connect', 'bridge') : null;
+    const olderRadio = cardWizard ? windowsChoice(cardWizard, 'secret-connect', 'older') : null;
+    const noneRadio = cardWizard ? windowsChoice(cardWizard, 'secret-connect', 'none') : null;
+    const allThreeUncheckedBefore = Boolean(
+      bridgeRadio && !bridgeRadio.checked
+      && olderRadio && !olderRadio.checked
+      && noneRadio && !noneRadio.checked
+      && choiceBlock && choiceBlock.textContent.includes('VS Code with Orchestra Bridge 0.14 or later')
+      && choiceBlock.textContent.includes('VS Code with an older Bridge, or none yet')
+      && choiceBlock.textContent.includes('No Bridge: Claude Code, Codex, a command-line agent')
+    );
+    const preBeforeChoice = cardWizard ? attr(cardWizard, 'data-secret-file-text', 'true').length : -1;
+    const storedBeforeChoice = store.has(WIZARD_STORAGE_KEY);
+    const containedBeforeChoice = secretContainmentOk(SECRET, { expectPre: false });
+    const nextBlockedBeforeChoice = cardWizard ? (await cardWizard.wizard.next()) === false && screenOf(cardWizard) === 'secret' : false;
+    const checkStatusEl = cardWizard ? attr(cardWizard, 'data-wizard-check-status', 'true')[0] : null;
+    const checkShownOnRefusal = Boolean(checkStatusEl && !checkStatusEl.hidden && checkStatusEl.textContent.includes('Choose how this agent connects first.'));
+    let checkClearedAfterChoice = false;
+    let radioKeptMountedForFocus = false;
+    let misClickRecoveredInPlace = false;
+    let cardFreshCurlText = '';
+    let cardFreshCurlCopyOk = false;
+    let cardFreshCurlNoVscode = false;
+    let cardFreshCurlNextScreen = '';
+    let cardFreshCurlAfterNextContained = false;
+    if (bridgeRadio && noneRadio) {
+      // Simulate mis-clicking Bridge first: checkStatus clears (F13), radio stays in DOM (N4),
+      // Bridge text appears, then one click on 'none' switches straight to curl lines with cacert.
+      bridgeRadio.checked = true;
+      await bridgeRadio.dispatch('change');
+      await tick();
+      checkClearedAfterChoice = Boolean(checkStatusEl && checkStatusEl.hidden && checkStatusEl.textContent === '');
+      radioKeptMountedForFocus = cardWizard.all((e) => e === bridgeRadio).length === 1;
+      const misClickText = attr(cardWizard, 'data-secret-file-text', 'true')[0]?.textContent || '';
+      bridgeRadio.checked = false;
+      noneRadio.checked = true;
+      await noneRadio.dispatch('change');
+      await tick();
+      cardFreshCurlText = attr(cardWizard, 'data-secret-file-text', 'true')[0]?.textContent || '';
+      misClickRecoveredInPlace = misClickText === expectedBridgeB1f2356c
+        && cardWizard.all((e) => e === noneRadio).length === 1
+        && cardFreshCurlText === expectedWinCurlText;
+      const storedAfterNone = JSON.parse(store.get(WIZARD_STORAGE_KEY) || '{}');
+      cardFreshCurlNoVscode = !cardWizard.wizard.plan().includes('vscode')
+        && storedAfterNone.runs === 'none'
+        && storedAfterNone.routeChosen === true;
+      cardFreshCurlCopyOk = await clickBothCopyButtonsAndScan(cardWizard, SECRET);
+      await cardWizard.wizard.next();
+      cardFreshCurlNextScreen = screenOf(cardWizard);
+      cardFreshCurlAfterNextContained = secretContainmentOk(SECRET, { expectPre: false });
+    }
+    out.cardNewSecretFreshTabAsksAndCurlKeepsCacert = Boolean(cardWizard && choiceBlock)
+      && choiceBlock.textContent.includes('How does this agent connect?')
+      && allThreeUncheckedBefore
+      && preBeforeChoice === 0
+      && !storedBeforeChoice
+      && containedBeforeChoice
+      && nextBlockedBeforeChoice
+      && checkShownOnRefusal
+      && checkClearedAfterChoice
+      && radioKeptMountedForFocus
+      && misClickRecoveredInPlace
+      && cardFreshCurlText === expectedWinCurlText
+      && cardFreshCurlNoVscode
+      && cardFreshCurlCopyOk
+      && cardFreshCurlNextScreen === 'rewrite'
+      && cardFreshCurlAfterNextContained;
+    for (const open of openDialogs()) await open.close();
+
+    // (5b-older) SHOULD-2: choosing "VS Code with an older Bridge, or none yet" keeps cacert +
+    // ssl-no-revoke, includes 'vscode' in plan, and advances to 'rewrite'.
+    store.clear();
+    localStore.clear();
+    consoleMessages.length = 0;
+    cardWizard = await openCardSecretDialog();
+    const olderRadio2 = cardWizard ? windowsChoice(cardWizard, 'secret-connect', 'older') : null;
+    let cardOlderText = '';
+    let cardOlderHasVscode = false;
+    let cardOlderNextScreen = '';
+    let cardOlderCopyOk = false;
+    if (olderRadio2) {
+      olderRadio2.checked = true;
+      await olderRadio2.dispatch('change');
+      await tick();
+      cardOlderText = attr(cardWizard, 'data-secret-file-text', 'true')[0]?.textContent || '';
+      const storedOlder = JSON.parse(store.get(WIZARD_STORAGE_KEY) || '{}');
+      cardOlderHasVscode = cardWizard.wizard.plan().includes('vscode')
+        && storedOlder.runs === 'older'
+        && storedOlder.routeChosen === true;
+      cardOlderCopyOk = await clickBothCopyButtonsAndScan(cardWizard, SECRET);
+      await cardWizard.wizard.next();
+      cardOlderNextScreen = screenOf(cardWizard);
+    }
+    out.cardNewSecretFreshTabOlderBridgeKeepsCacert = Boolean(cardWizard && olderRadio2)
+      && cardOlderText === expectedWinCurlText
+      && cardOlderHasVscode
+      && cardOlderCopyOk
+      && cardOlderNextScreen === 'rewrite';
+    for (const open of openDialogs()) await open.close();
+
+    // (5c) Fresh tab choosing "VS Code with Orchestra Bridge 0.14 or later" keeps condition 4's
+    // byte-identical Bridge text, persists routeChosen: true, and a subsequent rotation remembers it.
+    store.clear();
+    localStore.clear();
+    consoleMessages.length = 0;
+    cardWizard = await openCardSecretDialog();
+    const bridgeRadio2 = cardWizard ? windowsChoice(cardWizard, 'secret-connect', 'bridge') : null;
+    let cardFreshBridgeChosenText = '';
+    let cardFreshBridgeCopyOk = false;
+    let cardFreshBridgeNextScreen = '';
+    let cardSecondBridgeRemembers = false;
+    if (bridgeRadio2) {
+      bridgeRadio2.checked = true;
+      await bridgeRadio2.dispatch('change');
+      await tick();
+      cardFreshBridgeChosenText = attr(cardWizard, 'data-secret-file-text', 'true')[0]?.textContent || '';
+      cardFreshBridgeCopyOk = await clickBothCopyButtonsAndScan(cardWizard, SECRET);
+      await cardWizard.wizard.next();
+      cardFreshBridgeNextScreen = screenOf(cardWizard);
+    }
+    for (const open of openDialogs()) await open.close();
+    cardWizard = await openCardSecretDialog();
+    cardSecondBridgeRemembers = Boolean(cardWizard)
+      && attr(cardWizard, 'data-connection-choice', 'true').length === 0
+      && (attr(cardWizard, 'data-secret-file-text', 'true')[0]?.textContent || '') === expectedBridgeB1f2356c;
+    out.cardNewSecretFreshTabBridgeChoiceByteIdentical = Boolean(bridgeRadio2)
+      && cardFreshBridgeChosenText === expectedBridgeB1f2356c
+      && cardFreshBridgeCopyOk
+      && cardFreshBridgeNextScreen === 'vscode'
+      && cardSecondBridgeRemembers;
+    for (const open of openDialogs()) await open.close();
+
+    // (5d) B2 (sessionStorage holds ANOTHER agent's explicitly chosen Bridge route): still asks!
+    store.clear();
+    store.set(WIZARD_STORAGE_KEY, JSON.stringify({ agentId: 'agent_other', screen: 'resume', runs: 'bridge', bridge: true, routeChosen: true, os: 'windows', role: 'worker', noproxy: false }));
+    cardWizard = await openCardSecretDialog();
+    out.cardNewSecretOtherAgentStoredStillAsks = Boolean(cardWizard)
+      && attr(cardWizard, 'data-connection-choice', 'true').length === 1
+      && attr(cardWizard, 'data-secret-file-text', 'true').length === 0
+      && secretContainmentOk(SECRET, { expectPre: false });
+    for (const open of openDialogs()) await open.close();
+
+    // (5e) MUST-1 (FT6, FT7/F10, FT8, FT10, legacy stored Bridge): an untouched default Bridge
+    // persisted to sessionStorage NEVER suppresses the connection question!
+    // FT6: Back from unanswered question -> second rotation still asks.
+    store.clear();
+    cardWizard = await openCardSecretDialog();
+    cardWizard.wizard.back();
+    const storedAfterBack = JSON.parse(store.get(WIZARD_STORAGE_KEY) || '{}');
+    for (const open of openDialogs()) await open.close();
+    cardWizard = await openCardSecretDialog();
+    const ft6StillAsks = storedAfterBack.routeChosen === false
+      && Boolean(cardWizard)
+      && attr(cardWizard, 'data-connection-choice', 'true').length === 1
+      && attr(cardWizard, 'data-secret-file-text', 'true').length === 0;
+    // FT7 / F10: Back twice to 'system', Next twice without clicking a route radio -> still asks!
+    cardWizard.wizard.back(); // role
+    cardWizard.wizard.back(); // system
+    const atSystem = screenOf(cardWizard) === 'system';
+    await cardWizard.wizard.next(); // role
+    await cardWizard.wizard.next(); // secret
+    const ft7StillAsks = atSystem
+      && screenOf(cardWizard) === 'secret'
+      && attr(cardWizard, 'data-connection-choice', 'true').length === 1
+      && attr(cardWizard, 'data-secret-file-text', 'true').length === 0;
+    for (const open of openDialogs()) await open.close();
+    // FT8: Opening "Set up folder" (which saves default Bridge with routeChosen: false) and
+    // closing without picking a route -> rotation still asks!
+    store.clear();
+    d = await openWizard();
+    for (const open of openDialogs()) await open.close();
+    cardWizard = await openCardSecretDialog();
+    const ft8StillAsks = Boolean(cardWizard)
+      && attr(cardWizard, 'data-connection-choice', 'true').length === 1
+      && attr(cardWizard, 'data-secret-file-text', 'true').length === 0;
+    // FT10: Back from unanswered question -> close -> resume wizard on role -> Next -> Issue new
+    // secret -> STILL asks!
+    cardWizard.wizard.back(); // role (persists routeChosen: false)
+    for (const open of openDialogs()) await open.close();
+    d = await openWizard(); // resumes on role
+    const resumedOnRole = screenOf(d) === 'role';
+    await d.wizard.next(); // secret (no secret yet -> issueBlock)
+    let issueFt10 = button(d, 'issue-secret').dispatch('click');
+    await tick();
+    let confirmFt10 = openDialogs().find((x) => x !== d);
+    await confirmFt10.all((e) => e.tagName === 'BUTTON' && e.textContent === 'Issue new secret')[0].dispatch('click');
+    await issueFt10; await tick(); await tick();
+    const ft10StillAsks = resumedOnRole
+      && screenOf(d) === 'secret'
+      && attr(d, 'data-connection-choice', 'true').length === 1
+      && attr(d, 'data-secret-file-text', 'true').length === 0;
+    for (const open of openDialogs()) await open.close();
+    // Legacy Bridge stored state (no routeChosen field) asks once.
+    store.clear();
+    store.set(WIZARD_STORAGE_KEY, JSON.stringify({ agentId: 'agent_1', screen: 'resume', runs: 'bridge', bridge: true, os: 'windows', role: 'worker', noproxy: false }));
+    cardWizard = await openCardSecretDialog();
+    const legacyBridgeStillAsks = Boolean(cardWizard)
+      && attr(cardWizard, 'data-connection-choice', 'true').length === 1
+      && attr(cardWizard, 'data-secret-file-text', 'true').length === 0;
+    for (const open of openDialogs()) await open.close();
+    out.storedDefaultBridgeNeverSuppressesQuestion = ft6StillAsks
+      && ft7StillAsks
+      && ft8StillAsks
+      && ft10StillAsks
+      && legacyBridgeStillAsks;
+
+    // (5f) SHOULD-3 (create-path): newly created agent (created: true) choosing curl ('none') on
+    // the secret screen walks through cert-save -> cert-move -> rewrite -> test without skipping
+    // certificate setup or looping, and Back from cert-save returns to secret.
+    store.clear();
+    localStore.clear();
+    consoleMessages.length = 0;
+    const createWizard = await openCreateAgentDialog('Heron');
+    const createChoiceBlock = createWizard ? attr(createWizard, 'data-connection-choice', 'true')[0] : null;
+    const createNoneRadio = createWizard ? windowsChoice(createWizard, 'secret-connect', 'none') : null;
+    let createFlowOk = false;
+    if (createWizard && createChoiceBlock && createNoneRadio) {
+      createNoneRadio.checked = true;
+      await createNoneRadio.dispatch('change');
+      await tick();
+      const createSecretText = attr(createWizard, 'data-secret-file-text', 'true')[0]?.textContent || '';
+      const createNotice = attr(createWizard, 'data-cert-rewrite-next', 'true')[0]?.textContent || '';
+      const createCopyOk = await clickBothCopyButtonsAndScan(createWizard, SECRET);
+      await createWizard.wizard.next();
+      const step1 = screenOf(createWizard);
+      const step1Contained = secretContainmentOk(SECRET, { expectPre: false });
+      createWizard.wizard.back();
+      const backToSecret = screenOf(createWizard);
+      await createWizard.wizard.next();
+      const step1Again = screenOf(createWizard);
+      await createWizard.wizard.next();
+      const step2 = screenOf(createWizard);
+      await createWizard.wizard.next();
+      const step3 = screenOf(createWizard);
+      await createWizard.wizard.next();
+      const step4 = screenOf(createWizard);
+      createFlowOk = createSecretText.includes('cacert = "C:/Users/<your-name>/.orchestra-agent-heron.crt"\nssl-no-revoke\n')
+        && createNotice.includes(SCREEN_TITLES['cert-save'])
+        && createNotice.includes(SCREEN_TITLES['cert-move'])
+        && createNotice.includes(SCREEN_TITLES.rewrite)
+        && createCopyOk
+        && step1 === 'cert-save'
+        && step1Contained
+        && backToSecret === 'secret'
+        && step1Again === 'cert-save'
+        && step2 === 'cert-move'
+        && step3 === 'rewrite'
+        && step4 === 'test'
+        && !createWizard.wizard.plan().includes('vscode');
+    }
+    out.createAgentCurlVisitsCertSaveBeforeRewrite = createFlowOk;
+    for (const open of openDialogs()) await open.close();
+
+    // (5f-reopen) MUST-1 (reopen-create-order, field reproduction): create the agent (certificate
+    // present), choose No Bridge, save/copy the secret, close the dialog, then reopen setup for
+    // that agent. It must still run cert-save, then cert-move, before rewrite. Also pin
+    // close-then-reopen at cert-save, and that a later rotation after completing setup on resume
+    // returns to secret -> rewrite.
+    store.clear();
+    localStore.clear();
+    consoleMessages.length = 0;
+    const reopenNewCtx = {
+      ...ctx,
+      api: cardApi,
+      query: { get: (k) => (k === 'agent' ? 'agent_new_524' : null) },
+      go: () => {},
+    };
+    const reopenCreate = await openCreateAgentDialog('Heron');
+    const reopenNone = reopenCreate ? windowsChoice(reopenCreate, 'secret-connect', 'none') : null;
+    let reopenAfterSecretOk = false;
+    let reopenAtCertSaveOk = false;
+    let rotateAfterFinishOk = false;
+    if (reopenCreate && reopenNone) {
+      reopenNone.checked = true;
+      await reopenNone.dispatch('change');
+      await tick();
+      const copiedSecretOk = await clickBothCopyButtonsAndScan(reopenCreate, SECRET);
+      const storedAfterChoice = JSON.parse(store.get(WIZARD_STORAGE_KEY) || '{}');
+      const storedNoSecret = !(store.get(WIZARD_STORAGE_KEY) || '').includes(SECRET);
+      // Close the dialog on the secret screen after saving the secret (field reproduction).
+      await button(reopenCreate, 'wizard-done').dispatch('click');
+      await tick();
+      // Reopen setup for that agent via the card's "Set up folder" button (reopenSetup, created=false, secret=null).
+      includeNewInList = true;
+      const listAfterCreate = await agentsList({ ...ctx, api: cardApi, render() {}, refreshProjects: async () => {} });
+      await new Promise((r) => setTimeout(r, 50));
+      includeNewInList = false;
+      const setupFolderBtn = listAfterCreate.all((e) => e.tagName === 'BUTTON' && e.getAttribute('aria-label') === 'Set up the folder for Heron')[0];
+      if (setupFolderBtn) {
+        await setupFolderBtn.dispatch('click');
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      const reopened = openDialogs().filter((x) => x.getAttribute('data-setup-wizard') === 'true').at(-1);
+      if (reopened) {
+        const reopenedPlan = reopened.wizard.plan();
+        const startScreen = screenOf(reopened);
+        const startNoSecret = secretContainmentOk(SECRET, { expectPre: false });
+        await reopened.wizard.next();
+        const s1 = screenOf(reopened);
+        await reopened.wizard.next();
+        const s2 = screenOf(reopened);
+        await reopened.wizard.next();
+        const s3 = screenOf(reopened);
+        await reopened.wizard.next();
+        const s4 = screenOf(reopened);
+        reopenAfterSecretOk = copiedSecretOk
+          && storedNoSecret
+          && storedAfterChoice.agentId === 'agent_new_524'
+          && storedAfterChoice.createOrder === true
+          && startScreen === 'secret'
+          && startNoSecret
+          && reopenedPlan.indexOf('cert-save') > reopenedPlan.indexOf('secret')
+          && reopenedPlan.indexOf('cert-move') > reopenedPlan.indexOf('cert-save')
+          && reopenedPlan.indexOf('rewrite') > reopenedPlan.indexOf('cert-move')
+          && s1 === 'cert-save'
+          && s2 === 'cert-move'
+          && s3 === 'rewrite'
+          && s4 === 'test';
+        // Close-then-reopen at cert-save:
+        reopened.wizard.show('cert-save');
+        await button(reopened, 'wizard-done').dispatch('click');
+        await tick();
+        await setupWizardPage(reopenNewCtx);
+        await tick();
+        const reopenedAtCert = openDialogs().filter((x) => x.getAttribute('data-setup-wizard') === 'true').at(-1);
+        if (reopenedAtCert) {
+          const atCertScreen = screenOf(reopenedAtCert);
+          reopenedAtCert.wizard.back();
+          const backFromCert = screenOf(reopenedAtCert);
+          await reopenedAtCert.wizard.next();
+          const forwardCertSave = screenOf(reopenedAtCert);
+          await reopenedAtCert.wizard.next();
+          const forwardCertMove = screenOf(reopenedAtCert);
+          await reopenedAtCert.wizard.next();
+          const forwardRewrite = screenOf(reopenedAtCert);
+          reopenAtCertSaveOk = atCertScreen === 'cert-save'
+            && backFromCert === 'secret'
+            && forwardCertSave === 'cert-save'
+            && forwardCertMove === 'cert-move'
+            && forwardRewrite === 'rewrite';
+          // Finish setup on resume, then verify createOrder clears so a later rotation skips cert-save.
+          reopenedAtCert.wizard.show('resume');
+          await button(reopenedAtCert, 'wizard-done').dispatch('click');
+          await tick();
+          const storedAfterFinish = JSON.parse(store.get(WIZARD_STORAGE_KEY) || '{}');
+          await setupWizardPage(reopenNewCtx);
+          await tick();
+          const postFinish = openDialogs().filter((x) => x.getAttribute('data-setup-wizard') === 'true').at(-1);
+          rotateAfterFinishOk = storedAfterFinish.createOrder === false
+            && Boolean(postFinish)
+            && postFinish.wizard.plan().indexOf('cert-save') < postFinish.wizard.plan().indexOf('secret');
+        }
+      }
+    }
+    out.createAgentCloseAfterSecretReopenRunsCertBeforeRewrite = reopenAfterSecretOk
+      && reopenAtCertSaveOk
+      && rotateAfterFinishOk;
+    for (const open of openDialogs()) await open.close();
+
+    // (5f-rot-order) Coordinator ruling on rotation-order: create a new non-Bridge agent, leave at
+    // cert-move, then issue a new secret from the card -> Next MUST still reach cert-save (before
+    // rewrite), whereas rotating after reaching rewrite goes straight to rewrite.
+    store.clear();
+    const rotNewW = await openCreateAgentDialog('Heron');
+    let cardRotBeforeCertOk = false;
+    let cardRotAfterRewriteOk = false;
+    if (rotNewW) {
+      const rNoBridge = windowsChoice(rotNewW, 'secret-connect', 'none');
+      if (rNoBridge) { rNoBridge.checked = true; await rNoBridge.dispatch('change'); await tick(); }
+      await rotNewW.wizard.next(); // cert-save
+      const atCertSave = screenOf(rotNewW) === 'cert-save';
+      await rotNewW.wizard.next(); // cert-move
+      const atCertMove = screenOf(rotNewW) === 'cert-move';
+      await rotNewW.close();
+      await tick();
+      // Issue a new secret from the card for this same newly created agent (agent_new_524):
+      const rotCardAgent = {
+        id: 'agent_new_524',
+        name: 'Heron',
+        display_name: 'Heron',
+        owner: 'u1',
+        role: 'worker',
+        enabled: true,
+        scopes: ['read', 'tasks'],
+        scopes_source: 'stored',
+        credentials: [{ id: 'cred_new_524', label: 'initial', created_at: '2026-11-21T00:00:00Z', scopes: ['read', 'tasks'] }],
+        projects: [],
+        attention: { state: 'idle', summary: 'Idle', counts: {} },
+      };
+      const rotCardCtx = {
+        me: { id: 'u1', username: 'olive', display_name: 'Olive', superuser: false },
+        projects: [{ id: 'p1', name: 'Alpha', role: 'owner', usable: true, archived: false }],
+        href: (p) => '#' + p,
+        go: () => {},
+        api: {
+          ...api,
+          agents: async () => ({ items: [rotCardAgent], total: 1, next_cursor: null }),
+          agent: async () => rotCardAgent,
+          agentHistory: async () => ({ items: [] }),
+          certificate: async () => server.certificate,
+          issueAgentCredential: async () => ({
+            credential: { id: 'cred_new_524_rot', secret: SECRET, scopes: ['read', 'tasks'] },
+            setup: { config: { agent_id: 'agent_new_524', name: 'Heron', server_url: 'https://127.0.0.1:8765', projects: ['p1'] } },
+          }),
+        },
+      };
+      const openRotCardIssue = async () => {
+        const p = await agentsList(rotCardCtx);
+        body.appendChild(p);
+        await tick(); await tick(); await tick();
+        const sForm = p.all((e) => e.tagName === 'FORM' && e.all((b) => b.tagName === 'BUTTON' && b.textContent === 'Save and issue a new secret').length > 0)[0];
+        if (sForm) {
+          const sub = sForm.dispatch('submit');
+          await tick();
+          const conf = openDialogs().at(-1);
+          await conf.all((e) => e.tagName === 'BUTTON' && e.textContent === 'Issue new secret')[0].dispatch('click');
+          await sub; await tick(); await tick();
+        }
+        p.remove();
+        return openDialogs().filter((x) => x.getAttribute('data-setup-wizard') === 'true').at(-1) || null;
+      };
+      const rotAfterCertMove = await openRotCardIssue();
+      if (rotAfterCertMove) {
+        const startsAtSecret = screenOf(rotAfterCertMove) === 'secret';
+        await rotAfterCertMove.wizard.next();
+        const nextIsCertSave = screenOf(rotAfterCertMove) === 'cert-save';
+        await rotAfterCertMove.wizard.next();
+        const nextIsCertMove = screenOf(rotAfterCertMove) === 'cert-move';
+        await rotAfterCertMove.wizard.next();
+        const nextIsRewrite = screenOf(rotAfterCertMove) === 'rewrite';
+        cardRotBeforeCertOk = atCertSave && atCertMove && startsAtSecret && nextIsCertSave && nextIsCertMove && nextIsRewrite;
+        // Close on rewrite, then rotate again -> Next must now go straight to rewrite.
+        await rotAfterCertMove.close();
+        await tick();
+        const rotAfterRewrite = await openRotCardIssue();
+        if (rotAfterRewrite) {
+          const startsSecret2 = screenOf(rotAfterRewrite) === 'secret';
+          await rotAfterRewrite.wizard.next();
+          cardRotAfterRewriteOk = startsSecret2 && screenOf(rotAfterRewrite) === 'rewrite';
+          await rotAfterRewrite.close();
+        }
+      }
+    }
+    out.cardRotationBeforeCertCompleteKeepsCertSave = cardRotBeforeCertOk && cardRotAfterRewriteOk;
+    for (const open of openDialogs()) await open.close();
+
+    // (5f-stored) SHOULD-3 (stored-route) & r6 MUST (malformed-route): routeChosen: true with
+    // missing or unknown runs MUST ask on both card rotation and Add agent; malformed runs ('' or
+    // unknown) with bridge: false MUST NOT persist a fallback runs value across Back/Next/close so
+    // the second open still asks; genuine legacy bridge: false (missing or null runs) still keeps curl.
+    const badStoredRecords = [
+      { agentId: 'agent_1', screen: 'resume', routeChosen: true, os: 'windows', role: 'worker', noproxy: false },
+      { agentId: 'agent_1', screen: 'resume', bridge: true, routeChosen: true, os: 'windows', role: 'worker', noproxy: false },
+      { agentId: 'agent_1', screen: 'resume', runs: 'bogus', routeChosen: true, os: 'windows', role: 'worker', noproxy: false },
+      { agentId: 'agent_1', screen: 'resume', runs: 'bogus', bridge: false, routeChosen: true, os: 'windows', role: 'worker', noproxy: false },
+      { agentId: 'agent_1', screen: 'resume', runs: '', bridge: false, routeChosen: true, os: 'windows', role: 'worker', noproxy: false },
+      { agentId: 'agent_1', screen: 'resume', runs: 'bridge', bridge: true, routeChosen: 'true', os: 'windows', role: 'worker', noproxy: false },
+      { agentId: 'agent_1', screen: 'resume', runs: 'bridge', bridge: true, routeChosen: 1, os: 'windows', role: 'worker', noproxy: false },
+    ];
+    let badCardAllAsk = true;
+    for (const rec of badStoredRecords) {
+      store.clear();
+      store.set(WIZARD_STORAGE_KEY, JSON.stringify(rec));
+      const w = await openCardSecretDialog();
+      const asks = Boolean(w)
+        && attr(w, 'data-connection-choice', 'true').length === 1
+        && attr(w, 'data-secret-file-text', 'true').length === 0;
+      if (!asks) badCardAllAsk = false;
+      for (const open of openDialogs()) await open.close();
+    }
+    let badCreateAllAsk = true;
+    for (const rec of [
+      { agentId: 'agent_new_524', screen: 'resume', routeChosen: true, os: 'windows', role: 'worker', noproxy: false },
+      { agentId: 'agent_new_524', screen: 'resume', runs: 'bogus', routeChosen: true, os: 'windows', role: 'worker', noproxy: false },
+      { agentId: 'agent_new_524', screen: 'resume', runs: '', bridge: false, routeChosen: true, os: 'windows', role: 'worker', noproxy: false },
+      { agentId: 'agent_new_524', screen: 'resume', runs: 'bogus', bridge: false, routeChosen: true, os: 'windows', role: 'worker', noproxy: false },
+    ]) {
+      store.clear();
+      store.set(WIZARD_STORAGE_KEY, JSON.stringify(rec));
+      const w = await openCreateAgentDialog('Heron');
+      const asks = Boolean(w)
+        && attr(w, 'data-connection-choice', 'true').length === 1
+        && attr(w, 'data-secret-file-text', 'true').length === 0;
+      if (!asks) badCreateAllAsk = false;
+      for (const open of openDialogs()) await open.close();
+    }
+    // Second-open pin for malformed runs ('' and 'bogus') with bridge: false on BOTH rotate and create:
+    let malformedSecondOpenAllAsk = true;
+    for (const badRuns of ['', 'bogus']) {
+      // Rotate: open -> Back -> Next -> Back -> close -> reopen MUST still ask without persisting fallback runs.
+      store.clear();
+      store.set(WIZARD_STORAGE_KEY, JSON.stringify({ agentId: 'agent_1', screen: 'resume', runs: badRuns, bridge: false, routeChosen: true, os: 'windows', role: 'worker', noproxy: false }));
+      const w1 = await openCardSecretDialog();
+      const firstAsks = Boolean(w1) && attr(w1, 'data-connection-choice', 'true').length === 1 && attr(w1, 'data-secret-file-text', 'true').length === 0;
+      if (w1) {
+        w1.wizard.back();
+        await w1.wizard.next();
+        w1.wizard.back();
+        await w1.close();
+      }
+      const savedMid = JSON.parse(store.get(WIZARD_STORAGE_KEY) || '{}');
+      const midClean = savedMid.routeChosen === false && savedMid.runs == null && savedMid.bridge !== false;
+      const w2 = await openCardSecretDialog();
+      const secondAsks = Boolean(w2) && attr(w2, 'data-connection-choice', 'true').length === 1 && attr(w2, 'data-secret-file-text', 'true').length === 0;
+      for (const open of openDialogs()) await open.close();
+      // Create: open -> Back -> Next -> Back -> close -> reopen MUST still ask.
+      store.clear();
+      store.set(WIZARD_STORAGE_KEY, JSON.stringify({ agentId: 'agent_new_524', screen: 'resume', runs: badRuns, bridge: false, routeChosen: true, os: 'windows', role: 'worker', noproxy: false }));
+      const c1 = await openCreateAgentDialog('Heron');
+      const cFirstAsks = Boolean(c1) && attr(c1, 'data-connection-choice', 'true').length === 1 && attr(c1, 'data-secret-file-text', 'true').length === 0;
+      if (c1) {
+        c1.wizard.back();
+        await c1.wizard.next();
+        c1.wizard.back();
+        await c1.close();
+      }
+      const cSavedMid = JSON.parse(store.get(WIZARD_STORAGE_KEY) || '{}');
+      const cMidClean = cSavedMid.routeChosen === false && cSavedMid.runs == null && cSavedMid.bridge !== false;
+      const c2 = await openCreateAgentDialog('Heron');
+      const cSecondAsks = Boolean(c2) && attr(c2, 'data-connection-choice', 'true').length === 1 && attr(c2, 'data-secret-file-text', 'true').length === 0;
+      for (const open of openDialogs()) await open.close();
+      if (!(firstAsks && midClean && secondAsks && cFirstAsks && cMidClean && cSecondAsks)) malformedSecondOpenAllAsk = false;
+    }
+    // Genuine legacy bridge: false (missing runs OR explicit null runs) still renders curl without asking.
+    let legacyFalseKeepsCurl = true;
+    for (const legacyRec of [
+      { agentId: 'agent_1', screen: 'resume', bridge: false, os: 'windows', role: 'worker', noproxy: false },
+      { agentId: 'agent_1', screen: 'resume', runs: null, bridge: false, os: 'windows', role: 'worker', noproxy: false },
+    ]) {
+      store.clear();
+      store.set(WIZARD_STORAGE_KEY, JSON.stringify(legacyRec));
+      const legacyFalseW = await openCardSecretDialog();
+      const ok = Boolean(legacyFalseW)
+        && attr(legacyFalseW, 'data-connection-choice', 'true').length === 0
+        && (attr(legacyFalseW, 'data-secret-file-text', 'true')[0]?.textContent || '').includes('cacert = "C:/Users/<your-name>/.orchestra-agent-kestrel.crt"');
+      if (!ok) legacyFalseKeepsCurl = false;
+      for (const open of openDialogs()) await open.close();
+    }
+    // Direct runsFromStored pin: malformed runs ('' / 'bogus') with bridge: false never falls back
+    // to 'older', while genuine legacy records (missing or null runs with bridge: false) still do.
+    const runsFromStoredOk = setupText.runsFromStored({ runs: '', bridge: false }) === 'bridge'
+      && setupText.runsFromStored({ runs: 'bogus', bridge: false }) === 'bridge'
+      && setupText.runsFromStored({ bridge: false }) === 'older'
+      && setupText.runsFromStored({ runs: null, bridge: false }) === 'older';
+    out.storedRouteRequiresKnownRunsValue = badCardAllAsk && badCreateAllAsk && legacyFalseKeepsCurl;
+    out.malformedStoredRouteStaysUnansweredOnSecondOpen = malformedSecondOpenAllAsk && legacyFalseKeepsCurl && runsFromStoredOk;
+
+    // (5f-stale) MUST-2 (stale-wizard): opening #/setup or changing hash while a setup wizard is
+    // showing a secret MUST close and remove the previous wizard and its listeners WITHOUT any
+    // harness close-all, leaving at most one wizard and zero secret text in the whole document.
+    store.clear();
+    localStore.clear();
+    consoleMessages.length = 0;
+    const listenerCount = () => (listeners.get('visibilitychange')?.size || 0)
+      + (listeners.get('orchestra:session-idle-warning')?.size || 0)
+      + (windowListeners.get('hashchange')?.size || 0);
+    const baseListeners = listenerCount();
+    // (a) Direct setupWizardPage without harness close-all after card rotation secret is shown:
+    const staleCard = await openCardSecretDialog();
+    const staleNone = staleCard ? windowsChoice(staleCard, 'secret-connect', 'none') : null;
+    if (staleNone) { staleNone.checked = true; await staleNone.dispatch('change'); await tick(); }
+    const cardHadSecretBeforeNav = body.textContent.includes(SECRET);
+    const listenersWithOneWizard = listenerCount();
+    await setupWizardPage(ctx);
+    await tick();
+    const afterDirectSetupDialogs = openDialogs().filter((x) => x.getAttribute('data-setup-wizard') === 'true');
+    const directNavOk = cardHadSecretBeforeNav
+      && listenersWithOneWizard > baseListeners
+      && afterDirectSetupDialogs.length === 1
+      && afterDirectSetupDialogs[0] !== staleCard
+      && staleCard.open === false
+      && staleCard.parentNode === null
+      && !body.textContent.includes(SECRET)
+      && secretContainmentOk(SECRET, { expectPre: false })
+      && listenerCount() === listenersWithOneWizard;
+    // (a2) Direct setupWizardPage without harness close-all after Add agent secret is shown:
+    store.clear();
+    const staleCreate = await openCreateAgentDialog('Heron');
+    const staleCreateNone = staleCreate ? windowsChoice(staleCreate, 'secret-connect', 'none') : null;
+    if (staleCreateNone) { staleCreateNone.checked = true; await staleCreateNone.dispatch('change'); await tick(); }
+    const createHadSecretBeforeNav = body.textContent.includes(SECRET);
+    await setupWizardPage(reopenNewCtx);
+    await tick();
+    const afterCreateSetupDialogs = openDialogs().filter((x) => x.getAttribute('data-setup-wizard') === 'true');
+    const directCreateNavOk = createHadSecretBeforeNav
+      && afterCreateSetupDialogs.length === 1
+      && afterCreateSetupDialogs[0] !== staleCreate
+      && staleCreate.open === false
+      && staleCreate.parentNode === null
+      && !body.textContent.includes(SECRET)
+      && secretContainmentOk(SECRET, { expectPre: false })
+      && listenerCount() === listenersWithOneWizard;
+    // (a3) Opening a second setupDialog directly while one is already open replaces the earlier one:
+    const prevSetupWizard = afterCreateSetupDialogs[0];
+    const secondDirectWizard = await openCardSecretDialog();
+    const afterSecondDirect = openDialogs().filter((x) => x.getAttribute('data-setup-wizard') === 'true');
+    const directReplaceOk = Boolean(secondDirectWizard)
+      && afterSecondDirect.length === 1
+      && afterSecondDirect[0] === secondDirectWizard
+      && prevSetupWizard.open === false
+      && prevSetupWizard.parentNode === null
+      && listenerCount() === listenersWithOneWizard;
+    for (const open of openDialogs()) await open.close();
+    const listenersBackToBase = listenerCount() === baseListeners;
+
+    // (b) Real app.js router hashchange from #/agents (with secret showing) -> #/setup -> #/:
+    const appMod = await import(new URL('../app.js', agentsUrl).href);
+    const appRoot = document.createElement('div');
+    body.appendChild(appRoot);
+    const savedHash = location.hash;
+    let routerNavOk = false;
+    let routeOwnsDialogOk = false;
+    try {
+      location.hash = '#/agents';
+      let delayAgentGet = null;
+      let onAgentGetStarted = null;
+      let delayCertGet = null;
+      let onCertGetStarted = null;
+      let delayAgentsList = null;
+      let onAgentsListStarted = null;
+      let delayCreatePost = null;
+      let onCreatePostStarted = null;
+      let delayIssuePost = null;
+      let onIssuePostStarted = null;
+      let createAgentCalls = 0;
+      let issueCredentialCalls = 0;
+      const appTransport = async (method, path, bodyData) => {
+        const clean = path.split('?')[0];
+        if (clean === '/v1/sessions/current') return { status: 200, data: { user: { id: 'u1', username: 'olive', display_name: 'Olive', superuser: true }, csrf_token: 'tok' } };
+        if (clean === '/v1/projects') return { status: 200, data: { items: [{ id: 'p1', name: 'Alpha', role: 'owner', usable: true, archived: false }] } };
+        if (clean === '/v1/agents' && method === 'GET') {
+          if (onAgentsListStarted) { const fn = onAgentsListStarted; onAgentsListStarted = null; fn(); }
+          if (delayAgentsList) await delayAgentsList;
+          return { status: 200, data: { items: [cardAgent], total: 1, next_cursor: null } };
+        }
+        if (clean === '/v1/agents' && method === 'POST') {
+          createAgentCalls += 1;
+          if (onCreatePostStarted) { const fn = onCreatePostStarted; onCreatePostStarted = null; fn(); }
+          if (delayCreatePost) await delayCreatePost;
+          const createdName = (bodyData && bodyData.name) || 'Osprey';
+          const createdAgent = { ...cardAgent, id: 'agent_2', name: createdName, display_name: createdName };
+          return { status: 201, data: { agent: createdAgent, credential: { id: 'cred_new', secret: SECRET, scopes: ['read', 'tasks'] }, setup: { config: { agent_id: 'agent_2', name: createdName, server_url: 'https://127.0.0.1:8765', projects: ['p1'] } } } };
+        }
+        if (clean === '/v1/agents/agent_1' && method === 'GET') {
+          if (onAgentGetStarted) { const fn = onAgentGetStarted; onAgentGetStarted = null; fn(); }
+          if (delayAgentGet) await delayAgentGet;
+          return { status: 200, data: cardAgent };
+        }
+        if (clean === '/v1/agents/agent_1/history') return { status: 200, data: { items: [] } };
+        if (clean === '/v1/agents/agent_1/credentials' && method === 'POST') {
+          issueCredentialCalls += 1;
+          if (onIssuePostStarted) { const fn = onIssuePostStarted; onIssuePostStarted = null; fn(); }
+          if (delayIssuePost) await delayIssuePost;
+          return { status: 200, data: { credential: { id: 'cred_r5', secret: SECRET, scopes: ['read', 'tasks'] }, setup: { config: { agent_id: 'agent_1', name: 'Kestrel', server_url: 'https://127.0.0.1:8765', projects: ['p1'] } } } };
+        }
+        if (clean === '/v1/service/certificate') {
+          if (onCertGetStarted) { const fn = onCertGetStarted; onCertGetStarted = null; fn(); }
+          if (delayCertGet) await delayCertGet;
+          return { status: 200, data: server.certificate };
+        }
+        if (clean === '/v1/accounts') return { status: 200, data: { items: [] } };
+        if (clean === '/v1/work' || clean === '/v1/tasks') return { status: 200, data: { items: [], next_cursor: null } };
+        return { status: 200, data: { items: [] } };
+      };
+      const origQForApp = Element.prototype.querySelector;
+      const origQAForApp = Element.prototype.querySelectorAll;
+      Element.prototype.querySelector = function (sel) {
+        if (sel === 'h1') return this.all((e) => e.tagName === 'H1')[0] || null;
+        if (sel === '[data-account-error]') return this.all((e) => e.getAttribute('data-account-error') !== null)[0] || null;
+        return origQForApp.call(this, sel);
+      };
+      const appCtx = await appMod.start(appRoot, { transport: appTransport, storage: localStore });
+      await new Promise((r) => setTimeout(r, 50));
+      const appBaseListeners = listenerCount();
+      // Open wizard with secret showing on #/agents:
+      store.clear();
+      const scopeFormApp = appRoot.all((e) => e.tagName === 'FORM' && e.all((b) => b.tagName === 'BUTTON' && b.textContent === 'Save and issue a new secret').length > 0)[0];
+      if (scopeFormApp) {
+        const sub = scopeFormApp.dispatch('submit');
+        await tick();
+        const conf = openDialogs().at(-1);
+        await conf.all((e) => e.tagName === 'BUTTON' && e.textContent === 'Issue new secret')[0].dispatch('click');
+        await sub; await new Promise((r) => setTimeout(r, 50));
+      }
+      const wBeforeHash = openDialogs().filter((x) => x.getAttribute('data-setup-wizard') === 'true').at(-1);
+      const rNone = wBeforeHash ? windowsChoice(wBeforeHash, 'secret-connect', 'none') : null;
+      if (rNone) { rNone.checked = true; await rNone.dispatch('change'); await tick(); }
+      const secretShownBeforeHash = Boolean(wBeforeHash) && body.textContent.includes(SECRET);
+      const appListenersWithOneWizard = listenerCount();
+      // Navigate via hashchange to #/setup WITHOUT closing any dialogs:
+      location.hash = '#/setup';
+      window.dispatchEvent({ type: 'hashchange' });
+      await new Promise((r) => setTimeout(r, 60));
+      const wizardsAtSetup = openDialogs().filter((x) => x.getAttribute('data-setup-wizard') === 'true');
+      const oneWizardNoSecretAtSetup = wizardsAtSetup.length === 1
+        && wizardsAtSetup[0] !== wBeforeHash
+        && wBeforeHash.open === false
+        && wBeforeHash.parentNode === null
+        && !body.textContent.includes(SECRET)
+        && secretContainmentOk(SECRET, { expectPre: false })
+        && listenerCount() === appListenersWithOneWizard;
+      // Navigate via hashchange away from #/setup to #/:
+      location.hash = '#/';
+      window.dispatchEvent({ type: 'hashchange' });
+      await new Promise((r) => setTimeout(r, 60));
+      const wizardsAtHome = openDialogs().filter((x) => x.getAttribute('data-setup-wizard') === 'true');
+      routerNavOk = secretShownBeforeHash
+        && appListenersWithOneWizard > appBaseListeners
+        && oneWizardNoSecretAtSetup
+        && wizardsAtHome.length === 0
+        && listenerCount() === appBaseListeners
+        && !body.textContent.includes(SECRET);
+
+      // (c) r6 MUST (route-owns-dialog) Order 1: setup -> agents fast while GET /v1/agents/agent_1
+      // is still in flight MUST end on "My agents" with 0 wizards, baseline listeners, and no secret.
+      store.set(WIZARD_STORAGE_KEY, JSON.stringify({ agentId: 'agent_1', screen: 'role', runs: 'none', bridge: false, routeChosen: true, os: 'windows', role: 'worker', noproxy: false }));
+      let releaseSlowAgent = null;
+      const agentStarted = new Promise((resolve) => { onAgentGetStarted = resolve; });
+      delayAgentGet = new Promise((resolve) => { releaseSlowAgent = resolve; });
+      location.hash = '#/setup';
+      window.dispatchEvent({ type: 'hashchange' });
+      await agentStarted;
+      location.hash = '#/agents';
+      window.dispatchEvent({ type: 'hashchange' });
+      await new Promise((r) => setTimeout(r, 50));
+      delayAgentGet = null;
+      if (releaseSlowAgent) releaseSlowAgent();
+      await new Promise((r) => setTimeout(r, 60));
+      const headingAfterFastBack = (appRoot.querySelector('h1')?.textContent || '').trim();
+      const wizardsAfterFastBack = openDialogs().filter((x) => x.getAttribute('data-setup-wizard') === 'true');
+      let releaseSlowCert = null;
+      const certStarted = new Promise((resolve) => { onCertGetStarted = resolve; });
+      delayCertGet = new Promise((resolve) => { releaseSlowCert = resolve; });
+      location.hash = '#/setup';
+      window.dispatchEvent({ type: 'hashchange' });
+      await certStarted;
+      location.hash = '#/agents';
+      window.dispatchEvent({ type: 'hashchange' });
+      await new Promise((r) => setTimeout(r, 50));
+      delayCertGet = null;
+      if (releaseSlowCert) releaseSlowCert();
+      await new Promise((r) => setTimeout(r, 60));
+      const headingAfterSlowCertBack = (appRoot.querySelector('h1')?.textContent || '').trim();
+      const wizardsAfterSlowCertBack = openDialogs().filter((x) => x.getAttribute('data-setup-wizard') === 'true');
+      const fastBackOk = headingAfterFastBack === 'My agents'
+        && wizardsAfterFastBack.length === 0
+        && headingAfterSlowCertBack === 'My agents'
+        && wizardsAfterSlowCertBack.length === 0
+        && listenerCount() === appBaseListeners
+        && !body.textContent.includes(SECRET)
+        && secretContainmentOk(SECRET, { expectPre: false });
+
+      // (d) r6 MUST (route-owns-dialog) Order 2: chooser click calls ctx.go('/setup?agent=agent_1')
+      // with a fast answer, wizard opens, then queued hashchange arrives -> wizard MUST stay open
+      // on "Set up Kestrel" with 1 wizard, single-wizard listener count, and no secret; leaving to
+      // #/agents then closes it cleanly back to baseline listeners.
+      store.clear();
+      location.hash = '#/setup';
+      window.dispatchEvent({ type: 'hashchange' });
+      await new Promise((r) => setTimeout(r, 60));
+      const chooserBtn = appRoot.all((e) => e.tagName === 'BUTTON' && (e.textContent || '').includes('Set up Kestrel'))[0];
+      let chooserFastOk = false;
+      if (chooserBtn) {
+        await chooserBtn.dispatch('click');
+        await new Promise((r) => setTimeout(r, 60));
+        // Dispatch the queued browser hashchange for that same route:
+        window.dispatchEvent({ type: 'hashchange' });
+        await new Promise((r) => setTimeout(r, 60));
+        const headingChooser = (appRoot.querySelector('h1')?.textContent || '').trim();
+        const wizardsChooser = openDialogs().filter((x) => x.getAttribute('data-setup-wizard') === 'true');
+        const staysOpen = headingChooser === 'Set up Kestrel'
+          && wizardsChooser.length === 1
+          && listenerCount() === appListenersWithOneWizard
+          && !body.textContent.includes(SECRET)
+          && secretContainmentOk(SECRET, { expectPre: false });
+        // Now leave #/setup?agent=agent_1 for #/agents -> wizard closes cleanly:
+        location.hash = '#/agents';
+        window.dispatchEvent({ type: 'hashchange' });
+        await new Promise((r) => setTimeout(r, 60));
+        const headingLeft = (appRoot.querySelector('h1')?.textContent || '').trim();
+        const wizardsLeft = openDialogs().filter((x) => x.getAttribute('data-setup-wizard') === 'true');
+        chooserFastOk = staysOpen
+          && headingLeft === 'My agents'
+          && wizardsLeft.length === 0
+          && listenerCount() === appBaseListeners
+          && !body.textContent.includes(SECRET);
+      }
+      routeOwnsDialogOk = fastBackOk && chooserFastOk;
+
+      // (e) r7 MUST (write-after-leaving + pins): leaving during Add agent list read or while
+      // Add agent / card rotation confirmation is open must end on Projects with 0 open dialogs
+      // total, 0 create/issue calls, baseline listeners, and no secret. Leaving while an already
+      // started create/issue write is in flight must not show a wizard or drop the secret
+      // silently: it stays on Projects with 0 open dialogs, 0 secret in DOM, baseline listeners,
+      // and a secretless crit toast explaining recovery.
+      const clearToasts = () => {
+        for (const layer of body.all((e) => e.className === 'toasts')) layer.remove();
+      };
+      const goTo = async (hash) => {
+        location.hash = hash;
+        window.dispatchEvent({ type: 'hashchange' });
+        await new Promise((r) => setTimeout(r, 60));
+      };
+      const addAgentForm = () => appRoot.all((e) => e.tagName === 'FORM' && e.querySelector('#a-name'))[0];
+      const rotationForm = () => appRoot.all((e) => e.tagName === 'FORM' && e.all((b) => b.tagName === 'BUTTON' && b.textContent === 'Save and issue a new secret').length > 0)[0];
+      const clearAnyOpenDialogs = async () => {
+        for (const open of openDialogs()) {
+          const cancelBtn = open.all((b) => b.tagName === 'BUTTON' && b.textContent === 'Cancel')[0];
+          if (cancelBtn) await cancelBtn.dispatch('click');
+          else await open.close();
+        }
+        await new Promise((r) => setTimeout(r, 30));
+      };
+
+      // (e1) Add agent with duplicate name, leaving during held GET /v1/agents list read:
+      await goTo('#/agents');
+      createAgentCalls = 0;
+      let releaseListDup = null;
+      const listDupStarted = new Promise((resolve) => { onAgentsListStarted = resolve; });
+      delayAgentsList = new Promise((resolve) => { releaseListDup = resolve; });
+      const fDupList = addAgentForm();
+      fDupList.querySelector('#a-name').value = 'Kestrel';
+      const subDupList = fDupList.dispatch('submit');
+      await listDupStarted;
+      await goTo('#/projects');
+      delayAgentsList = null;
+      if (releaseListDup) releaseListDup();
+      await new Promise((r) => setTimeout(r, 60));
+      const dupListDialogs = openDialogs();
+      out.leaveAddAgentDuplicateDuringListReadCancelsCleanly = (appRoot.querySelector('h1')?.textContent || '').trim() === 'Projects'
+        && dupListDialogs.length === 0
+        && createAgentCalls === 0
+        && listenerCount() === appBaseListeners
+        && !body.textContent.includes(SECRET)
+        && secretContainmentOk(SECRET, { expectPre: false });
+      await clearAnyOpenDialogs();
+      await subDupList.catch(() => {});
+
+      // (e2) Add agent with unique name, leaving during held GET /v1/agents list read:
+      await goTo('#/agents');
+      createAgentCalls = 0;
+      let releaseListUniq = null;
+      const listUniqStarted = new Promise((resolve) => { onAgentsListStarted = resolve; });
+      delayAgentsList = new Promise((resolve) => { releaseListUniq = resolve; });
+      const fUniqList = addAgentForm();
+      fUniqList.querySelector('#a-name').value = 'Osprey';
+      const subUniqList = fUniqList.dispatch('submit');
+      await listUniqStarted;
+      await goTo('#/projects');
+      delayAgentsList = null;
+      if (releaseListUniq) releaseListUniq();
+      await new Promise((r) => setTimeout(r, 60));
+      const uniqListDialogs = openDialogs();
+      out.leaveAddAgentUniqueDuringListReadCancelsCleanly = (appRoot.querySelector('h1')?.textContent || '').trim() === 'Projects'
+        && uniqListDialogs.length === 0
+        && createAgentCalls === 0
+        && listenerCount() === appBaseListeners
+        && !body.textContent.includes(SECRET)
+        && secretContainmentOk(SECRET, { expectPre: false });
+      await clearAnyOpenDialogs();
+      await subUniqList.catch(() => {});
+
+      // (e3) Add agent leaving while 'An agent already has this name' confirmDialog is open:
+      await goTo('#/agents');
+      createAgentCalls = 0;
+      const fDupConf = addAgentForm();
+      fDupConf.querySelector('#a-name').value = 'Kestrel';
+      const subDupConf = fDupConf.dispatch('submit');
+      await new Promise((r) => setTimeout(r, 40));
+      const dupConfirmShown = openDialogs().length === 1 && openDialogs()[0].textContent.includes('An agent already has this name');
+      await goTo('#/projects');
+      await new Promise((r) => setTimeout(r, 40));
+      const dupConfDialogs = openDialogs();
+      out.leaveAddAgentDuplicateConfirmCancelsCleanly = dupConfirmShown
+        && (appRoot.querySelector('h1')?.textContent || '').trim() === 'Projects'
+        && dupConfDialogs.length === 0
+        && createAgentCalls === 0
+        && listenerCount() === appBaseListeners
+        && !body.textContent.includes(SECRET)
+        && secretContainmentOk(SECRET, { expectPre: false });
+      await clearAnyOpenDialogs();
+      await subDupConf.catch(() => {});
+
+      // (e4) Card rotation leaving while 'Set what it may do and issue a new secret?' confirmDialog is open:
+      await goTo('#/agents');
+      issueCredentialCalls = 0;
+      const fRotConf = rotationForm();
+      const subRotConf = fRotConf.dispatch('submit');
+      await new Promise((r) => setTimeout(r, 40));
+      const rotConfirmShown = openDialogs().length === 1 && openDialogs()[0].textContent.includes('Set what it may do and issue a new secret?');
+      await goTo('#/projects');
+      await new Promise((r) => setTimeout(r, 40));
+      const rotConfDialogs = openDialogs();
+      out.leaveCardRotationConfirmCancelsCleanly = rotConfirmShown
+        && (appRoot.querySelector('h1')?.textContent || '').trim() === 'Projects'
+        && rotConfDialogs.length === 0
+        && issueCredentialCalls === 0
+        && listenerCount() === appBaseListeners
+        && !body.textContent.includes(SECRET)
+        && secretContainmentOk(SECRET, { expectPre: false });
+      await clearAnyOpenDialogs();
+      await subRotConf.catch(() => {});
+
+      const storageSecretAbsent = () => secretContainmentOk(SECRET, { expectPre: false })
+        && !JSON.stringify([...localStore.entries()]).includes(SECRET);
+      const EXPECTED_PROJECTS_ROTATION_NOTICE = 'New secret issued for Kestrel, but you left My agents before it was shown. Return to My agents to issue another secret and revoke the unused credential.';
+      const EXPECTED_PROJECTS_CREATE_NOTICE = 'Agent Osprey was created, but you left My agents before its secret was shown. Return to My agents to open setup and issue a new secret.';
+      const EXPECTED_SIGNIN_ROTATION_NOTICE = "A new secret was issued before your session ended. Sign in, issue another from the agent's card and revoke the unused credential.";
+      const EXPECTED_SIGNIN_CREATE_NOTICE = 'An agent was created before your session ended. Sign in, open its card in My agents and issue a new secret.';
+      const ME_USER = { id: 'u1', username: 'olive', display_name: 'Olive', superuser: true };
+
+      // (e5) In-flight card rotation write finishes after leaving #/agents -> #/projects
+      // (both while POST /credentials is held AND while follow-up GET /service/certificate is held):
+      // must NOT open a dialog or expose the secret, and MUST raise the exact secretless crit toast.
+      const checkRotFlight = async (holdPost) => {
+        await goTo('#/agents');
+        clearToasts();
+        createAgentCalls = 0;
+        issueCredentialCalls = 0;
+        let release = null;
+        const started = new Promise((resolve) => {
+          if (holdPost) onIssuePostStarted = resolve;
+          else onCertGetStarted = resolve;
+        });
+        if (holdPost) delayIssuePost = new Promise((resolve) => { release = resolve; });
+        else delayCertGet = new Promise((resolve) => { release = resolve; });
+        const fRotFlight = rotationForm();
+        const subRotFlight = fRotFlight.dispatch('submit');
+        await new Promise((r) => setTimeout(r, 30));
+        const rotFlightConfirm = openDialogs().at(-1);
+        await rotFlightConfirm.all((b) => b.tagName === 'BUTTON' && b.textContent === 'Issue new secret')[0].dispatch('click');
+        await started;
+        await goTo('#/projects');
+        delayIssuePost = null;
+        delayCertGet = null;
+        if (release) release();
+        await subRotFlight;
+        await new Promise((r) => setTimeout(r, 40));
+        const toasts = body.all((e) => e.className === 'toast' || e.className === 'toast crit');
+        const crit = toasts.filter((e) => e.className === 'toast crit').map((e) => e.textContent);
+        const plain = toasts.filter((e) => e.className === 'toast').map((e) => e.textContent);
+        return issueCredentialCalls === 1
+          && createAgentCalls === 0
+          && (appRoot.querySelector('h1')?.textContent || '').trim() === 'Projects'
+          && openDialogs().length === 0
+          && listenerCount() === appBaseListeners
+          && !body.textContent.includes(SECRET)
+          && storageSecretAbsent()
+          && plain.length === 0
+          && crit.length === 1
+          && crit[0] === EXPECTED_PROJECTS_ROTATION_NOTICE
+          && !crit[0].includes(SECRET);
+      };
+      out.inFlightCardRotationAfterLeaveNotifiesWithoutSecret = (await checkRotFlight(true)) && (await checkRotFlight(false));
+
+      // (e6) In-flight Add agent write finishes after leaving #/agents -> #/projects
+      // (both while POST /agents is held AND while follow-up GET /service/certificate is held):
+      // must NOT open a dialog or expose the secret, and MUST raise the exact secretless crit toast.
+      const checkCreateFlight = async (holdPost) => {
+        await goTo('#/agents');
+        clearToasts();
+        createAgentCalls = 0;
+        issueCredentialCalls = 0;
+        let release = null;
+        const started = new Promise((resolve) => {
+          if (holdPost) onCreatePostStarted = resolve;
+          else onCertGetStarted = resolve;
+        });
+        if (holdPost) delayCreatePost = new Promise((resolve) => { release = resolve; });
+        else delayCertGet = new Promise((resolve) => { release = resolve; });
+        const fCreateFlight = addAgentForm();
+        fCreateFlight.querySelector('#a-name').value = 'Osprey';
+        const subCreateFlight = fCreateFlight.dispatch('submit');
+        await started;
+        await goTo('#/projects');
+        delayCreatePost = null;
+        delayCertGet = null;
+        if (release) release();
+        await subCreateFlight;
+        await new Promise((r) => setTimeout(r, 40));
+        const toasts = body.all((e) => e.className === 'toast' || e.className === 'toast crit');
+        const crit = toasts.filter((e) => e.className === 'toast crit').map((e) => e.textContent);
+        const plain = toasts.filter((e) => e.className === 'toast').map((e) => e.textContent);
+        return createAgentCalls === 1
+          && issueCredentialCalls === 0
+          && (appRoot.querySelector('h1')?.textContent || '').trim() === 'Projects'
+          && openDialogs().length === 0
+          && listenerCount() === appBaseListeners
+          && !body.textContent.includes(SECRET)
+          && storageSecretAbsent()
+          && plain.length === 0
+          && crit.length === 1
+          && crit[0] === EXPECTED_PROJECTS_CREATE_NOTICE
+          && !crit[0].includes(SECRET);
+      };
+      out.inFlightAddAgentAfterLeaveNotifiesWithoutSecret = (await checkCreateFlight(true)) && (await checkCreateFlight(false));
+
+      // (e7) r8 MUST (signed-out-notice + pins): session loss mid-write (POST held or certificate
+      // read held) for both Add agent and card rotation MUST leave Sign in with exactly one
+      // anonymous critical recovery notice, zero dialogs, one write, and no secret in DOM/storage.
+      const checkCreateSessionLost = async (holdPost) => {
+        await goTo('#/agents');
+        clearToasts();
+        createAgentCalls = 0;
+        issueCredentialCalls = 0;
+        let release = null;
+        const started = new Promise((resolve) => {
+          if (holdPost) onCreatePostStarted = resolve;
+          else onCertGetStarted = resolve;
+        });
+        if (holdPost) delayCreatePost = new Promise((resolve) => { release = resolve; });
+        else delayCertGet = new Promise((resolve) => { release = resolve; });
+        const fCreateLost = addAgentForm();
+        fCreateLost.querySelector('#a-name').value = 'Osprey';
+        const subCreateLost = fCreateLost.dispatch('submit');
+        await started;
+        appCtx.sessionLost();
+        delayCreatePost = null;
+        delayCertGet = null;
+        if (release) release();
+        await subCreateLost;
+        await new Promise((r) => setTimeout(r, 40));
+        const toasts = body.all((e) => e.className === 'toast' || e.className === 'toast crit');
+        const crit = toasts.filter((e) => e.className === 'toast crit').map((e) => e.textContent);
+        const plain = toasts.filter((e) => e.className === 'toast').map((e) => e.textContent);
+        const ok = createAgentCalls === 1
+          && issueCredentialCalls === 0
+          && (appRoot.querySelector('h1')?.textContent || '').trim() === 'Sign in'
+          && openDialogs().length === 0
+          && listenerCount() === appBaseListeners
+          && !body.textContent.includes(SECRET)
+          && storageSecretAbsent()
+          && plain.length === 0
+          && crit.length === 1
+          && crit[0] === EXPECTED_SIGNIN_CREATE_NOTICE
+          && !crit[0].includes('Osprey')
+          && !crit[0].includes(SECRET);
+        clearToasts();
+        await appCtx.signedIn(ME_USER);
+        await new Promise((r) => setTimeout(r, 60));
+        return ok;
+      };
+      const checkRotSessionLost = async (holdPost) => {
+        await goTo('#/agents');
+        clearToasts();
+        createAgentCalls = 0;
+        issueCredentialCalls = 0;
+        let release = null;
+        const started = new Promise((resolve) => {
+          if (holdPost) onIssuePostStarted = resolve;
+          else onCertGetStarted = resolve;
+        });
+        if (holdPost) delayIssuePost = new Promise((resolve) => { release = resolve; });
+        else delayCertGet = new Promise((resolve) => { release = resolve; });
+        const fRotLost = rotationForm();
+        const subRotLost = fRotLost.dispatch('submit');
+        await new Promise((r) => setTimeout(r, 30));
+        const rotLostConfirm = openDialogs().at(-1);
+        await rotLostConfirm.all((b) => b.tagName === 'BUTTON' && b.textContent === 'Issue new secret')[0].dispatch('click');
+        await started;
+        appCtx.sessionLost();
+        delayIssuePost = null;
+        delayCertGet = null;
+        if (release) release();
+        await subRotLost;
+        await new Promise((r) => setTimeout(r, 40));
+        const toasts = body.all((e) => e.className === 'toast' || e.className === 'toast crit');
+        const crit = toasts.filter((e) => e.className === 'toast crit').map((e) => e.textContent);
+        const plain = toasts.filter((e) => e.className === 'toast').map((e) => e.textContent);
+        const ok = issueCredentialCalls === 1
+          && createAgentCalls === 0
+          && (appRoot.querySelector('h1')?.textContent || '').trim() === 'Sign in'
+          && openDialogs().length === 0
+          && listenerCount() === appBaseListeners
+          && !body.textContent.includes(SECRET)
+          && storageSecretAbsent()
+          && plain.length === 0
+          && crit.length === 1
+          && crit[0] === EXPECTED_SIGNIN_ROTATION_NOTICE
+          && !crit[0].includes('Kestrel')
+          && !crit[0].includes(SECRET);
+        clearToasts();
+        await appCtx.signedIn(ME_USER);
+        await new Promise((r) => setTimeout(r, 60));
+        return ok;
+      };
+      out.inFlightCreatePostSessionLostNotifiesSignIn = await checkCreateSessionLost(true);
+      out.inFlightCreateCertSessionLostNotifiesSignIn = await checkCreateSessionLost(false);
+      out.inFlightRotationPostSessionLostNotifiesSignIn = await checkRotSessionLost(true);
+      out.inFlightRotationCertSessionLostNotifiesSignIn = await checkRotSessionLost(false);
+
+      // Invite route stays excluded from late write notices (both signed-in and signed-out).
+      {
+        await goTo('#/agents');
+        clearToasts();
+        createAgentCalls = 0;
+        let release = null;
+        const started = new Promise((resolve) => { onCreatePostStarted = resolve; });
+        delayCreatePost = new Promise((resolve) => { release = resolve; });
+        const fInv = addAgentForm();
+        fInv.querySelector('#a-name').value = 'Osprey';
+        const subInv = fInv.dispatch('submit');
+        await started;
+        await goTo('#/invite/tok-r8');
+        delayCreatePost = null;
+        if (release) release();
+        await subInv;
+        await new Promise((r) => setTimeout(r, 40));
+        const toasts = body.all((e) => e.className === 'toast' || e.className === 'toast crit');
+        out.inFlightInviteRouteStaysExcluded = createAgentCalls === 1
+          && openDialogs().length === 0
+          && toasts.length === 0
+          && !body.textContent.includes(SECRET)
+          && storageSecretAbsent();
+        await goTo('#/agents');
+      }
+      clearToasts();
+
+      // (e8) r8 MUST (pins): direct confirmDialog unit checks for (1) already-stale owner at
+      // entry (resolves false at once without mounting or registering listeners) and (2) repeated
+      // dismissal across leave/hashchange/Escape/Cancel (resolves once and removes once).
+      {
+        const baseL = listenerCount();
+        let mounted = 0;
+        let onLeaveRegistered = false;
+        const origAppend = body.appendChild.bind(body);
+        body.appendChild = (node) => { if (node && node.tagName === 'DIALOG') mounted += 1; return origAppend(node); };
+        let staleResult;
+        try {
+          const pStale = confirmDialog({
+            title: 'Stale confirm?',
+            body: 'Already left before opening.',
+            owner: { isCurrent: () => false, onLeave: () => { onLeaveRegistered = true; return () => {}; } },
+          });
+          staleResult = await Promise.race([pStale, new Promise((r) => setTimeout(() => r('TIMED_OUT'), 50))]);
+        } finally {
+          body.appendChild = origAppend;
+        }
+        out.confirmDialogStaleOwnerResolvesFalseWithoutMounting = staleResult === false
+          && mounted === 0
+          && !onLeaveRegistered
+          && openDialogs().length === 0
+          && listenerCount() === baseL;
+        await clearAnyOpenDialogs();
+      }
+      {
+        const baseL = listenerCount();
+        let current = true;
+        let leaveCb = null;
+        let unsubCalls = 0;
+        const pRace = confirmDialog({
+          title: 'Repeated dismissal?',
+          body: 'Leave, hashchange, Escape and Cancel race.',
+          owner: {
+            isCurrent: () => current,
+            onLeave: (fn) => { leaveCb = fn; return () => { unsubCalls += 1; }; },
+          },
+        });
+        let resolveCount = 0;
+        let resolvedValue = null;
+        pRace.then((v) => { resolveCount += 1; resolvedValue = v; });
+        const dlg = openDialogs().at(-1);
+        let removeCalls = 0;
+        let closeCalls = 0;
+        const origRemove = dlg.remove.bind(dlg);
+        const origClose = dlg.close.bind(dlg);
+        dlg.remove = (...args) => { removeCalls += 1; return origRemove(...args); };
+        dlg.close = (...args) => { closeCalls += 1; return origClose(...args); };
+        const cancelBtn = dlg.all((b) => b.tagName === 'BUTTON' && b.textContent === 'Cancel')[0];
+        current = false;
+        if (leaveCb) leaveCb();
+        window.dispatchEvent({ type: 'hashchange' });
+        await dlg.dispatch('cancel');
+        if (cancelBtn) await cancelBtn.dispatch('click');
+        if (leaveCb) leaveCb();
+        await pRace;
+        await tick();
+        out.confirmDialogRepeatedDismissalResolvesAndRemovesOnce = resolvedValue === false
+          && resolveCount === 1
+          && removeCalls === 1
+          && closeCalls === 1
+          && unsubCalls === 1
+          && openDialogs().length === 0
+          && listenerCount() === baseL;
+        await clearAnyOpenDialogs();
+      }
+
+      Element.prototype.querySelector = origQForApp;
+      Element.prototype.querySelectorAll = origQAForApp;
+    } finally {
+      location.hash = savedHash;
+      for (const open of openDialogs()) await open.close();
+      appRoot.remove();
+    }
+    out.navigationClosesStaleWizardAndRemovesSecret = directNavOk && directCreateNavOk && directReplaceOk && listenersBackToBase && routerNavOk;
+    out.routeOwnsDialogBothAsyncAndChooserOrders = routeOwnsDialogOk;
+
+    // (5g) F11 behaviour pin: fresh rotation on a server WITHOUT a certificate shows secret lines
+    // directly and never asks the connection question.
+    const savedCert = server.certificate;
+    server.certificate = null;
+    store.clear();
+    cardWizard = await openCardSecretDialog();
+    server.certificate = savedCert;
+    Element.prototype.querySelectorAll = origQA;
+    Element.prototype.querySelector = origQ;
+    out.cardNewSecretWithoutCertificateSkipsQuestion = Boolean(cardWizard)
+      && attr(cardWizard, 'data-connection-choice', 'true').length === 0
+      && attr(cardWizard, 'data-secret-file-text', 'true').length === 1
+      && !(attr(cardWizard, 'data-secret-file-text', 'true')[0]?.textContent || '').includes('cacert');
+    for (const open of openDialogs()) await open.close();
+
+    // (6) NOTE-1, NOTE-2, N2 & C06/C07 Node pins: userHomeFromWorkingDirectory removed;
+    // certificateCurlLines rejects controls/C1/bidi (incl. LRM/RLM/isolates)/separators/quotes/
+    // surrogates, converts Windows backslashes, escapes POSIX backslashes, quotes POSIX $HOME /
+    // space paths without ssl-no-revoke, and emits /Users/<your-name> for macOS.
+    const cert524 = setupText.certificateFile('Kestrel');
+    const badHomes = [
+      'C:\\Users\\Jane"Doe',
+      'C:\\Users\\Jane\noutput = pwn',
+      'C:\\Users\\Jane\x7fDoe',
+      '/home/olive\x85evil',
+      '/home/olive\u200eevil',
+      '/home/olive\u200fevil',
+      '/home/olive\u202eevil',
+      '/home/olive\u2066evil',
+      '/home/olive\u2069evil',
+      '/home/olive\u2028evil',
+      '/home/olive\ud800evil',
+    ];
+    out.certificateCurlLinesPathSafetyPinned = setupText.userHomeFromWorkingDirectory === undefined
+      && badHomes.every((h) => setupText.certificateCurlLines(cert524, { windows: true, homeDir: h })[0] === 'cacert = "C:/Users/<your-name>/.orchestra-agent-kestrel.crt"')
+      && badHomes.every((h) => setupText.certificateCurlLines(cert524, { windows: false, homeDir: h })[0] === 'cacert = /home/<your-name>/.orchestra-agent-kestrel.crt')
+      && setupText.certificateCurlLines(cert524, { windows: false, macos: true, homeDir: null }).join('\n') === 'cacert = /Users/<your-name>/.orchestra-agent-kestrel.crt'
+      && setupText.certificateCurlLines(cert524, { windows: true, homeDir: 'C:\\Users\\Jane Doe' }).join('\n') === 'cacert = "C:/Users/Jane Doe/.orchestra-agent-kestrel.crt"\nssl-no-revoke'
+      && setupText.certificateCurlLines(cert524, { windows: false, homeDir: '$HOME' }).join('\n') === 'cacert = "$HOME/.orchestra-agent-kestrel.crt"'
+      && setupText.certificateCurlLines(cert524, { windows: false, homeDir: '/home/jane doe' }).join('\n') === 'cacert = "/home/jane doe/.orchestra-agent-kestrel.crt"'
+      && setupText.certificateCurlLines(cert524, { windows: false, homeDir: '/tmp/back\\slash' }).join('\n') === 'cacert = "/tmp/back\\\\slash/.orchestra-agent-kestrel.crt"'
+      && setupText.certificateCurlLines(cert524, { windows: false, homeDir: null }).join('\n') === 'cacert = /home/<your-name>/.orchestra-agent-kestrel.crt';
+  } finally {
+    for (const level of ['log', 'warn', 'error', 'info', 'debug']) {
+      console[level] = origConsole[level];
+    }
+    document.title = 'Orchestra';
+    server.certificate = null;
+    server.workingDirectory = undefined;
+    store.clear();
+    localStore.clear();
+  }
 }
 
 for (const open of openDialogs()) await open.close();

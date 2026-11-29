@@ -118,7 +118,8 @@ class RowTests(unittest.TestCase):
         self.assertEqual(entry['work_state'], 'none')
         self.assertEqual(entry['state'], 'waiting-on-coordinator')
         self.assertEqual(entry['waiting_on'], 'coordinator')
-        self.assertEqual(entry['expect_by'], '2026-09-20T00:00:00+00:00')
+        # 2026-09-20T00:00:00+00:00 is >72 h after cp1 (2026-09-15T09:30:00Z), so waits.py clamps to 72 h.
+        self.assertEqual(entry['expect_by'], '2026-09-18T09:30:00Z')
         self.assertEqual(entry['checkpoint'], 'cp1')
         self.assertTrue(entry['declared'])
         self.assertFalse(entry['inferred'])
@@ -229,7 +230,8 @@ class FlagTests(unittest.TestCase):
         result = board([waiting, owing])
         # Both holders owe their OWN move (no contribution has been delivered on either),
         # so your_move_idle counts both; the waiting and expect_by flags name lane A only.
-        self.assertEqual(result['flags'], {'waiting_too_long': 1, 'expect_by_passed': 1, 'your_move_idle': 2, 'holder_retired': 0, 'needs_investigation': 0})
+        # kittrial-5bb.588 r7: the summary also counts 'waits-unreadable' (a task waits.py could not read).
+        self.assertEqual(result['flags'], {'waiting_too_long': 1, 'expect_by_passed': 1, 'your_move_idle': 2, 'holder_retired': 0, 'waits-unreadable': 0, 'needs_investigation': 0})
         row_a = next(item for item in result['items'] if item['actor'] == A)
         self.assertEqual(row_a['flag_tasks']['expect_by_passed'], ['t1'])
         row_b = next(item for item in result['items'] if item['actor'] == B)

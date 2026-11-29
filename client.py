@@ -551,7 +551,7 @@ class _InlineWait:
     TIMER_WAKE_EPSILON = 1.0
     TIMER_REPOLL_SECONDS = 5.0
     EMPTY_WAKE_TRIGGER = 3
-    LANE_FLAGS = ('your_move_idle', 'waiting_too_long', 'expect_by_passed')
+    LANE_FLAGS = ('your_move_idle', 'waiting_too_long', 'expect_by_passed', 'waits-unreadable')
     AWAITING_REVIEW_STATES = ('awaiting-review', 'legacy-review-ready')
     AWAITING_INTEGRATION_STATES = ('awaiting-integration', 'approved')
     FINGERPRINT = 'wait1:'
@@ -615,7 +615,8 @@ class _InlineWait:
             if isinstance(contribution, dict) and contribution.get('id') is not None:
                 row['contribution_id'] = _InlineWait._scalar(contribution.get('id'))
         for name in ('newer_activity_by_others', 'newer_activity_own',
-                     'newer_activity_fields', 'newer_activity_coverage', 'unresolved_directions'):
+                     'newer_activity_fields', 'newer_activity_coverage', 'unresolved_directions',
+                     'wake_summary'):
             if row.get(name) is None:
                 value = item.get(name)
                 if value is None and isinstance(attention, dict):
@@ -1262,7 +1263,7 @@ def _emit(code,stdout,stderr,out):
             with open(out,'w',encoding='utf-8',newline='') as capture:
                 capture.write(stdout)
         sys.stderr.write(stderr);return code
-    sys.stdout.write(stdout);sys.stderr.write(stderr);return code
+    sys.stdout.write(stdout);sys.stdout.flush();sys.stderr.write(stderr);return code
 
 def _wait_client_prefix(config_path,project,actor):
     """How this caller invokes the client, as the prefix of the printed ``next_command``.
@@ -1298,10 +1299,103 @@ def _wait_parser(add_help=False):
     parser.add_argument('--give-up-after', type=float,
                         default=_InlineWait.DEFAULT_GIVE_UP_AFTER, dest='give_up_after')
     parser.add_argument('--json', action='store_true')
+    # Local-only wake options (kittrial-5bb.588): checked on this machine between polls, they
+    # never reach the server and add no request. _wait_command strips them before the shared wait
+    # parser sees the arguments; they are declared here so --help lists them.
+    parser.add_argument('--recheck-in', dest='recheck_in', metavar='DURATION',
+                        help='return after DURATION (30s, 30m, 2h, 1d; at most 14d) as a local wake')
+    parser.add_argument('--until-file', dest='until_file', metavar='PATH',
+                        help='return when PATH exists (os.path.exists only; at most 1024 characters)')
+    parser.add_argument('--until-exit', dest='until_exit', metavar='PID',
+                        help='return when process PID no longer exists (checked, never signalled)')
     return parser
 
 
-def _wait_command(args,config,project,actor,out,config_path=None):
+#: Local wake options of ``wait`` (kittrial-5bb.588).
+LOCAL_RECHECK_MAX_SECONDS = 14 * 86400
+LOCAL_PATH_MAX = 1024
+LOCAL_SLICE_SECONDS = 1.0
+_LOCAL_UNITS = {'s': 1, 'm': 60, 'h': 3600, 'd': 86400}
+
+
+def _local_duration(text):
+    match = re.fullmatch(r'([0-9]{1,9})([smhd])', text or '')
+    seconds = int(match.group(1)) * _LOCAL_UNITS[match.group(2)] if match else 0
+    if not match or seconds <= 0 or seconds > LOCAL_RECHECK_MAX_SECONDS:
+        raise ValueError('Invalid wait: --recheck-in takes a duration such as 30s, 30m, 2h or 1d, '
+                         'more than zero and at most 14 days')
+    return seconds
+
+
+def _escape_path(text):
+    """``text`` with every non-printable character shown as an escape (the path is untrusted)."""
+    return ''.join(c if c.isprintable() else c.encode('unicode_escape').decode('ascii')
+                   for c in text)
+
+
+def _local_options(args):
+    """Split the local wake options off ``args``: ``(rest, recheck, path, pid)``; ValueError refuses."""
+    parser = _InlineWait.Parser(prog='wait', add_help=False, allow_abbrev=False)
+    parser.add_argument('--recheck-in', dest='recheck_in')
+    parser.add_argument('--until-file', dest='until_file')
+    parser.add_argument('--until-exit', dest='until_exit')
+    parsed, rest = parser.parse_known_args(args)
+    recheck = None if parsed.recheck_in is None else (parsed.recheck_in, _local_duration(parsed.recheck_in))
+    path = parsed.until_file
+    if path is not None and (not path or len(path) > LOCAL_PATH_MAX or '\x00' in path):
+        raise ValueError('Invalid wait: --until-file takes a path of 1 to %d characters' % LOCAL_PATH_MAX)
+    pid = None
+    if parsed.until_exit is not None:
+        if not re.fullmatch(r'[0-9]{1,10}', parsed.until_exit) or int(parsed.until_exit) <= 0:
+            raise ValueError('Invalid wait: --until-exit takes a process id, a positive whole number')
+        pid = int(parsed.until_exit)
+    return rest, recheck, path, pid
+
+
+def _process_alive(pid, platform=None, _kill=os.kill, _ctypes=None):
+    """Whether process ``pid`` still exists. It only checks; it never signals or ends anything.
+
+    POSIX: ``kill(pid, 0)`` and nothing else (no such process: gone; not permitted: alive).
+    Windows: OpenProcess + WaitForSingleObject(handle, 0) + CloseHandle; ``os.kill`` is never
+    used there because on Windows it terminates the process.
+    """
+    if (sys.platform if platform is None else platform) != 'win32':
+        try:
+            _kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        return True
+    if _ctypes is None:
+        import ctypes as _ctypes
+    kernel = _ctypes.windll.kernel32
+    open_process = kernel.OpenProcess
+    try:
+        open_process.restype = _ctypes.c_void_p   # a 64-bit handle must not be cut to 32 bits
+    except (AttributeError, TypeError):
+        pass                                     # a test's fake kernel
+    handle = open_process(0x00100000 | 0x1000, False, pid)  # SYNCHRONIZE | QUERY_LIMITED
+    if not handle:
+        # Only ERROR_INVALID_PARAMETER (87) means there is no such process. Anything else
+        # (5, access denied: a process this account may not open) means it exists, or that
+        # we cannot tell: keep waiting rather than report an exit that did not happen.
+        return kernel.GetLastError() != 87
+    try:
+        return kernel.WaitForSingleObject(handle, 0) != 0  # WAIT_OBJECT_0: it has exited
+    finally:
+        kernel.CloseHandle(handle)
+
+
+class _LocalWake(Exception):
+    def __init__(self, kind, what):
+        Exception.__init__(self, kind)
+        self.kind = kind
+        self.what = what
+
+
+def _wait_command(args,config,project,actor,out,config_path=None,clock=None,sleep=None,
+                  wall=None,exists=os.path.exists,alive=None):
     """``client.py wait``: block until something is the caller's move (kittrial-5bb.285).
 
     The blocking is HERE, in the client, because the harness that wakes a model holds the
@@ -1321,7 +1415,11 @@ def _wait_command(args,config,project,actor,out,config_path=None):
     saw, so a restart whose read has not changed blocks instead of returning it again.
     """
     wait = _waiting_module() or _InlineWait
+    clock = time.monotonic if clock is None else clock
+    sleep = time.sleep if sleep is None else sleep
+    alive = _process_alive if alive is None else alive
     try:
+        args, recheck, until_path, until_pid = _local_options(args)
         options = wait.parse_client_args(args)
     except ValueError as error:
         sys.stderr.write('ValueError: %s\n' % error)
@@ -1366,8 +1464,38 @@ def _wait_command(args,config,project,actor,out,config_path=None):
         except (ValueError,TypeError) as error:
             raise wait.WaitUnreachable('Invalid wait response: %s' % str(error)[:200]) from None
 
-    code,view = wait.run_wait(read,since=options.since,timeout=options.timeout,
+    reads = {'n': 0}
+    counted_read = read
+    def read():
+        reads['n'] += 1
+        return counted_read()
+    local = recheck is not None or until_path is not None or until_pid is not None
+    started = clock()
+    wall_start = time.time() if wall is None else wall
+
+    def local_check():
+        if recheck is not None and clock() - started >= recheck[1]:
+            raise _LocalWake('time-reached', recheck[0])
+        if until_path is not None and exists(until_path):
+            raise _LocalWake('file-seen', _escape_path(until_path))
+        if until_pid is not None and not alive(until_pid):
+            raise _LocalWake('process-exited', str(until_pid))
+
+    def local_sleep(seconds):
+        # The poll's nap in slices of at most a second; the local conditions are looked at
+        # between slices and cost no server request.
+        local_check()
+        left = float(seconds)
+        while left > 0:
+            step = min(LOCAL_SLICE_SECONDS, left)
+            sleep(step)
+            left -= step
+            local_check()
+
+    try:
+        code,view = wait.run_wait(read,since=options.since,timeout=options.timeout,
                               interval=options.interval,
+                              clock=clock,sleep=local_sleep if local else sleep,
                               form=form,
                               idle_since=options.idle_since,
                               max_timeout=options.max_timeout,
@@ -1377,6 +1505,19 @@ def _wait_command(args,config,project,actor,out,config_path=None):
                               state_file=state_file,
                               fresh=options.fresh,
                               comments=options.comments)
+        if local and code == wait.EXIT_TIMEOUT:
+            # kittrial-5bb.588 r2 (S3): the server answered first and had nothing; a local
+            # condition already true still wakes, even with --timeout 0 (no sleep ran).
+            local_check()
+    except _LocalWake as woke:
+        moment = datetime.datetime.fromtimestamp(wall_start + (clock() - started),
+                                                 datetime.timezone.utc)
+        # The caller's own fingerprint goes back unchanged: a local wake is not news.
+        view = {'schema': wait.WAIT_SCHEMA, 'form': form, 'fingerprint': resumed,
+                'items': [], 'timed_out': False, 'polls': reads['n'],
+                'local_wake': {'kind': woke.kind, 'what': woke.what,
+                               'at': moment.strftime('%Y-%m-%dT%H:%M:%SZ')}}
+        code = 0
     text = json.dumps(view,ensure_ascii=True,indent=2)+'\n'
     if out:
         # The wait result is a result at every exit code, so --out writes it too; a
@@ -1429,7 +1570,7 @@ def _capability(args,out):
             with open(out,'w',encoding='utf-8',newline='') as capture:
                 capture.write(stdout)
         sys.stderr.write(stderr);return code
-    sys.stdout.write(stdout);sys.stderr.write(stderr);return code
+    sys.stdout.write(stdout);sys.stdout.flush();sys.stderr.write(stderr);return code
 
 def _capability_lookup(args,config,project,actor,out):
     """`capability lookup` with --config/--project: the local .61 lookup plus the
@@ -1727,6 +1868,7 @@ CONTRIBUTOR_COMMANDS = (
     ('checkpoint TASK --file FILE', 'record where you are on a task, for the next run'),
     ('work', 'the tasks whose move is yours, and the ones you may claim'),
     ('wait', 'block until something is your move, then print it and its fingerprint'),
+    ('waiting ...', 'open waits, silent lanes and wait metrics, oldest first (--on-me, --all, --role, --metrics)'),
     ('ready', 'the tasks nobody holds that you may claim'),
     ('files list|get|put ...', "a task's files over SSH: list them, get one by its sha256 into a folder, put one"),
     ('session register|resume|end', 'the actor session the endpoint keeps for you'),
@@ -1735,7 +1877,7 @@ CONTRIBUTOR_COMMANDS = (
     ('handoff ...', 'hand a task to another actor, and read what the endpoint reconciled'),
     ('guidance get|ack', 'the worker guidance in force, and the acknowledgement of a version'),
     ('onboard', 'what a new worker is told about this project'),
-    ('docs NAME', 'a kit document; read `docs start` and `docs worker-guide` first'),
+    ('docs [NAME] [--json]', 'a kit document (plain text by default, or JSON envelope with --json; --status is JSON); read `docs start` and `docs worker-guide` first'),
     ('feedback add|list|correct', 'Orchestra feedback - about Orchestra itself, not about the project'),
     ('requirement ...', 'requirement records (the project owns these)'),
     ('requirements ...', 'requirement reads and owner answers'),
@@ -1749,6 +1891,7 @@ CONTRIBUTOR_COMMANDS = (
      "the program view of a program project: its areas, interfaces and requirements' coverage"),
     ('capability ...', 'capability records: find, get, list, validate, propose, revise, verify'),
     ('proposal ...', 'proposal records and their review'),
+    ('standards ...', 'review standards register, drafts, waivers, and delivery sign-offs'),
     ('coordinator ...', 'the coordinator reads for this project'),
     ('refresh', 'refresh the cached export the reads are answered from'),
     ('view [NAME]', 'render one of the project views'),
@@ -1784,8 +1927,8 @@ NEAREST_COMMANDS = {'briefing': 'brief TASK', 'workerguide': 'docs worker-guide'
 #: endpoint. The dispatch in main() is written in terms of this tuple, and a test holds every one of
 #: its names to a line of the table, so the help cannot fall behind the commands (kittrial-5bb.283).
 CLIENT_ACTIONS = ('brief','history','checkpoint','onboard','docs','session','handoff','review','delivery','work',
-                  'wait','feedback','requirement','requirements','ref','capability','interface','proposal','guidance',
-                  'coordinator')
+                  'wait','waiting','feedback','requirement','requirements','ref','capability','interface','proposal','guidance',
+                  'standards','coordinator')
 
 
 def contributor_command_names():
@@ -1834,7 +1977,7 @@ VALUE_OPTIONS = {'--owner', '--state', '--limit', '--offset', '--handoff-limit',
                  '--handoff-offset', '--file', '-f', '--items-offset', '--items-limit',
                  '--since', '--cursor', '--body-budget', '--ref-limit', '--ref-offset',
                  '--proposal-limit', '--proposal-offset', '--capability-limit', '--capability-offset',
-                 '--recent', '--last', '--kind'}
+                 '--recent', '--last', '--kind', '--role', '--silent-hours', '--days'}
 
 
 def help_requested(args):
@@ -1859,7 +2002,15 @@ _COMMAND_HELP_USAGE = {
     'checkpoint': 'checkpoint TASK --file checkpoint.json [--json] | checkpoint TASK --provenance | '
                   'checkpoint TASK --verify | checkpoint TASK --latest [--provenance] | '
                   'checkpoint TASK --directions [--offset N] [--limit N]',
-    'docs': 'docs [NAME] | docs --status',
+    'docs': 'docs [NAME] [--json] | docs --status [--json]',
+    'waiting': 'waiting [--on-me | --all | --role ROLE] [--silent-hours N] [--limit N] [--offset N] [--json] | waiting --metrics [--days N] [--json]',
+    'standards': 'standards show [--version N] [--effective] [--json] | standards history [--json] | '
+                 'standards lint [--json] | standards draft-propose --file FILE [--reason TEXT] [--json] | '
+                 'standards draft-list [--status pending|accepted|rejected] [--json] | '
+                 'standards waivers TASK [--json] | '
+                 'standards sign-off TASK [--contribution ID] [--format text|json|markdown] [--out PATH] | '
+                 'standards notifications [--json] | '
+                 'standards inspect-commit --repo DIR --commit SHA [--target-ref REF]',
 }
 
 
@@ -2007,7 +2158,7 @@ def _files_command(args, config, project, actor):
     if a.verb == 'list':
         answer, _ = _frame_exchange(config, header)
         if answer['returncode'] != 0:return _files_refusal(answer)
-        sys.stdout.write(answer['stdout']);sys.stderr.write(answer.get('stderr') or '')
+        sys.stdout.write(answer['stdout']);sys.stdout.flush();sys.stderr.write(answer.get('stderr') or '')
         return 0
     if a.verb == 'put':
         status = os.stat(a.path)
@@ -2026,7 +2177,7 @@ def _files_command(args, config, project, actor):
             source.seek(0)
             answer, _ = _frame_exchange(config, header, body=(source, size))
         if answer['returncode'] != 0:return _files_refusal(answer)
-        sys.stdout.write(answer['stdout']);sys.stderr.write(answer.get('stderr') or '')
+        sys.stdout.write(answer['stdout']);sys.stdout.flush();sys.stderr.write(answer.get('stderr') or '')
         return 0
     return _files_get(a, config, header)
 
@@ -2085,6 +2236,67 @@ def _files_get(a, config, header):
             except OSError:
                 pass
 
+def _standards_inspect_commit(args, out_path=None):
+    parser = argparse.ArgumentParser(prog='standards inspect-commit', add_help=True)
+    parser.add_argument('--repo', default='.')
+    parser.add_argument('--commit', required=True)
+    parser.add_argument('--target-ref', dest='target_ref', default='refs/heads/main')
+    parser.add_argument('--out', dest='sub_out')
+    parsed = parser.parse_args(args)
+    commit = parsed.commit.strip().lower()
+    if not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', commit):
+        raise ValueError('commit must be a 40- or 64-character hex SHA')
+    repo = parsed.repo
+
+    def git_cmd(*gargs):
+        done = subprocess.run(
+            ['git', '--no-optional-locks', '-c', 'protocol.allow=never', '-C', repo, *gargs],
+            capture_output=True, timeout=60, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+        )
+        if done.returncode:
+            err = (done.stderr or b'').decode('utf-8', 'replace').strip()
+            raise ValueError('git %s failed: %s' % (' '.join(gargs[:2]), err or done.returncode))
+        return done.stdout
+
+    resolved = git_cmd('rev-parse', '--verify', commit + '^{commit}').decode('ascii', 'replace').strip().lower()
+    target_sha = git_cmd('rev-parse', '--verify', parsed.target_ref + '^{commit}').decode('ascii', 'replace').strip().lower()
+    merge_base = git_cmd('merge-base', target_sha, resolved).decode('ascii', 'replace').strip().lower()
+    raw_diff = git_cmd('diff', '--name-only', '-z', '--no-renames', merge_base, resolved)
+    changed = sorted({p.decode('utf-8', 'replace') for p in raw_diff.split(b'\0') if p})
+    tree_files = {}
+    for rel in changed:
+        listing = git_cmd('ls-tree', '-z', '--full-tree', resolved, '--', rel)
+        for entry in listing.split(b'\0'):
+            meta, _, name = entry.partition(b'\t')
+            parts = meta.split()
+            if entry and name.decode('utf-8', 'replace') == rel and len(parts) == 3:
+                mode, kind, obj = (x.decode('ascii', 'replace') for x in parts)
+                if kind == 'blob' and mode in ('100644', '100755'):
+                    blob = git_cmd('cat-file', 'blob', obj)
+                    is_text = len(blob) <= 10_485_760 and b'\x00' not in blob[:8192]
+                    lines = (0 if not blob else blob.count(b'\n') + (0 if blob.endswith(b'\n') else 1)) if is_text else None
+                    tree_files[rel] = {'regular_text': is_text, 'line_count': lines}
+                else:
+                    tree_files[rel] = {'regular_text': False, 'line_count': None}
+    payload = {
+        'schema_version': 1,
+        'commit': resolved,
+        'target_ref': parsed.target_ref,
+        'merge_base': merge_base,
+        'changed_files': changed,
+        'tree_files': tree_files,
+        'ci_checks': [],
+    }
+    text = json.dumps(payload, indent=2, ensure_ascii=False) + '\n'
+    dest = parsed.sub_out or out_path
+    if dest:
+        with open(dest, 'w', encoding='utf-8', newline='') as fh:
+            fh.write(text)
+    else:
+        sys.stdout.write(text)
+    return 0
+
+
 def main():
     p=argparse.ArgumentParser(epilog=contributor_help_text(),
                               formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -2121,6 +2333,8 @@ def main():
                 return _capability_validate(args[2:],local_config,a.project,a.actor,a.out)
             return _capability_check(args[2:],local_config,a.project,a.actor,a.out)
         return _capability(args[1:],a.out)
+    if args[:2]==['standards','inspect-commit']:
+        return _standards_inspect_commit(args[2:],a.out)
     if ((not a.config or not a.project) and args[0] in contributor_command_names()
             and help_requested(args[1:])):
         sys.stdout.write(contributor_command_help(args[0]))
@@ -2152,6 +2366,11 @@ def main():
     elif args[:1]==['view']:
         action='view';path=args[1] if len(args)>1 else 'CURRENT.md';args=[]
     elif args[0] in CLIENT_ACTIONS:action=args.pop(0)
+    if action=='standards' and '--out' in args:
+        idx=args.index('--out')
+        if idx+1>=len(args):raise ValueError('--out requires a path')
+        a.out=args[idx+1]
+        args=args[:idx]+args[idx+2:]
     document=temporary=None
     if action=='ref':
         args,document,temporary=_design_document_args(args)
@@ -2218,7 +2437,7 @@ def main():
             with open(a.out,'w',encoding='utf-8',newline='') as capture:
                 capture.write(output)
         sys.stderr.write(result['stderr']);return result['returncode']
-    sys.stdout.write(output);sys.stderr.write(result['stderr']);return result['returncode']
+    sys.stdout.write(output);sys.stdout.flush();sys.stderr.write(result['stderr']);return result['returncode']
 
 if __name__=='__main__':
     # Keep redirected document/template output UTF-8 on Windows as well as POSIX.

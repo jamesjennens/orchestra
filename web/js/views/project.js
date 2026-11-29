@@ -1,5 +1,5 @@
-import { h, time, confirmDialog, secretDialog, toast, shortSha } from '../dom.js';
-import { pageHead, setPageKey, reviewChip, statusChip, priority, empty, field, setFieldError, formValues, act, errorState, describe, actorWords, isAccountId, ownerStepAsks, isDescriptive } from '../ui.js';
+import { h, time, confirmDialog, secretDialog, toast, shortSha, copyButton } from '../dom.js';
+import { pageHead, setPageKey, reviewChip, statusChip, priority, empty, field, setFieldError, formValues, act, errorState, describe, actorWords, isAccountId, ownerStepAsks, isDescriptive, idBadge, matchesEntityFilter, extractAgentIds } from '../ui.js';
 import { queuePanel, detailPanel, proposeForm, myStrip } from './proposals.js';
 import { proposeSection } from './proposals.js';
 export { proposeSection } from './proposals.js';
@@ -106,7 +106,7 @@ function tasksKeyLabel(state, n) {
   return state.status === 'active' ? 'open ' + item : state.status === 'closed' ? 'closed ' + item : item + ' in all';
 }
 
-function crumbs(ctx, project, extra) {
+export function crumbs(ctx, project, extra) {
   return [{ label: 'Projects', href: ctx.href('/projects') }, { label: project.name, href: extra ? ctx.href('/p/' + project.id) : null }].concat(extra ? [{ label: extra }] : []);
 }
 
@@ -174,7 +174,7 @@ export const NUDGE_REASONS = [
   ['other', 'Other'],
 ];
 export const NUDGE_NOTE_MAX = 200;
-export const NUDGE_WAIT_STATES = ['waiting-on-coordinator', 'waiting-on-review', 'waiting-on-user'];
+export const NUDGE_WAIT_STATES = ['waiting-on-coordinator', 'waiting-on-review', 'waiting-on-user', 'waiting-on-own-job'];
 export const NO_CARRIER_SENTENCE = 'No supervisor is running for this lane\u2019s owner, so a nudge cannot be delivered.';
 
 const NUDGE_DETAIL_WORDS = {
@@ -198,11 +198,44 @@ export function hasCarrier(lane) {
   return Boolean(lane && lane.carrier_seen === true);
 }
 
+// kittrial-5bb.588: "waiting on own job: <job>, since <t>, expected by <t>". The job and the fact are the
+// worker's untrusted text: clipped to their limits and control/direction characters written as escapes here
+// too, and only ever placed as text nodes (h() sets text, never markup).
+const UNSAFE_CHARS = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2066-\u2069]/g;
+function safeText(value, limit) {
+  return String(value == null ? '' : value).slice(0, limit)
+    .replace(UNSAFE_CHARS, (ch) => '\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0'));
+}
+export function ownJobParts(entry, fmt) {
+  const expected = entry.expect_by_effective || entry.expect_by;
+  return ['waiting on own job: ', safeText(entry.job, 120),
+    entry.state_since ? [', since ', fmt(entry.state_since)] : null,
+    expected ? [', expected by ', fmt(expected)] : null];
+}
+export function ownJobLabelText(entry) {
+  return ownJobParts(entry, String).flat(Infinity).filter((part) => part !== null).join('');
+}
+function ownJobLabel(entry) {
+  return ownJobParts(entry, time);
+}
+
+// kittrial-5bb.588: what the worker saw locally, in its own words. Never a state: it moves no flag.
+export function localFactText(fact) {
+  if (!fact || typeof fact !== 'object') return null;
+  return `Observed locally: ${safeText(fact.what, 160)} (${safeText(fact.kind, 24)}) at ${safeText(fact.at, 40)}`;
+}
+function localFactLine(fact) {
+  const text = localFactText(fact);
+  return text ? h('div', { class: 'small muted', 'data-local-fact': 'true' }, text) : null;
+}
+
 // The lane's own declared wait on a lanes row, matching nudges.declared_wait (nudges.py:101-118):
 // only a declared waiting-on-* state counts (never an inferred/guessed wait or working).
 export function declaredWait(lane) {
   const found = ((lane && lane.held) || []).filter((entry) =>
-    entry && entry.declared === true && NUDGE_WAIT_STATES.includes(entry.state));
+    entry && entry.declared === true && NUDGE_WAIT_STATES.includes(entry.state)
+    // kittrial-5bb.588: an own-job wait stops counting once its (effective) expect_by passed, as nudges.counts_as_wait.
+    && !(entry.state === 'waiting-on-own-job' && (entry.flags || []).includes('expect_by_passed')));
   if (!found.length) return null;
   found.sort((a, b) => {
     const sa = String(a.state_since || ''), sb = String(b.state_since || '');
@@ -296,6 +329,7 @@ export function lanesPanel(ctx, project) {
     'waiting-on-coordinator': 'Waiting for the coordinator',
     'waiting-on-review': 'Waiting for a review',
     'waiting-on-user': 'Waiting for you: an answer',
+    'waiting-on-own-job': 'Waiting on its own job',
     'idle': 'Free',
     'needs-investigation': 'Needs investigation',
   };
@@ -329,12 +363,17 @@ export function lanesPanel(ctx, project) {
       // move sentence, the expect-by in local time, and the server's ages as spans.
       // Waiting for / Late (kittrial-5bb.416 r3): the mock-up's Late chip plus the
       // plain sentence it explains (expect-by in local time, how long waited).
-      h('div', { class: 'small' }, laneStateWords(entry),
+      entry.state === 'waiting-on-own-job'
+        // kittrial-5bb.588: the coordinator-facing label; the job text is the worker's, set as text only.
+        ? h('div', { class: 'small', 'data-own-job': 'true' }, ownJobLabel(entry))
+        : null,
+      entry.state === 'waiting-on-own-job' ? null : h('div', { class: 'small' }, laneStateWords(entry),
         waited ? [' · waiting for ', h('span', { class: 'who-acts' }, waited)] : null,
         entry.next ? [' — ', entry.next] : null),
+      localFactLine(entry.local_fact),
       h('div', { class: 'small muted' },
         'In that state ', ageText(entry.state_age_seconds),
-        entry.expect_by ? [' · expected ', time(entry.expect_by)] : null,
+        (entry.expect_by_effective || entry.expect_by) ? [' · expected ', time(entry.expect_by_effective || entry.expect_by)] : null,
         // The holder's own wake time (kittrial-5bb.509): the SERVER says whether it has
         // come due (not_before_due); this page never reads a clock of its own.
         entry.not_before ? (entry.not_before_due
@@ -344,7 +383,7 @@ export function lanesPanel(ctx, project) {
       // A late wait says so in words: the Late chip plus the plain sentence it
       // explains (mock-up lanes.html:60 'Late / expected today 20:00, 2 hours ago').
       late ? h('div', { class: 'small' }, h('span', { class: 'chip warn', 'data-flag': 'late' }, 'Late'), ' ',
-        'expected ', entry.expect_by ? time(entry.expect_by) : h('span', { class: 'muted' }, 'no date was given'),
+        'expected ', (entry.expect_by_effective || entry.expect_by) ? time(entry.expect_by_effective || entry.expect_by) : h('span', { class: 'muted' }, 'no date was given'),
         entry.state_age_seconds != null ? [', waited ', ageText(entry.state_age_seconds)] : null) : null,
       // A row the read could not declare is GUESSED from the checkpoint text, and says so.
       entry.inferred ? h('div', { class: 'small', 'data-inferred': 'true' },
@@ -449,12 +488,17 @@ export function lanesPanel(ctx, project) {
   function laneBlock(ctx, project, lane, data) {
     const held = lane.held || [];
     const raised = LANE_FLAGS.filter(([key]) => lane[key]);
+    const laneCopyBtn = isAccountId(lane.lane) ? null : copyButton('Copy', lane.lane, { ariaLabel: 'Copy Agent ID ' + lane.lane, what: 'Agent ID' });
+    if (laneCopyBtn) laneCopyBtn.setAttribute('data-copy-id', lane.lane);
     return h('div', { class: 'lane', 'data-lane': lane.lane, 'data-actor': lane.actor,
       'data-inferred': lane.inferred ? 'true' : null },
       h('div', { class: 'event-head' },
         // Display only (kittrial-5bb.416): the server's display_name text, never decided here.
+        // Account ids (usr_...) stay hidden as text (kittrial-5bb.504); non-account lanes show id + Copy button (kittrial-5bb.583).
         h('strong', { title: isAccountId(lane.lane) ? lane.lane : null }, lane.display_name || (isAccountId(lane.lane) ? 'Someone' : lane.lane)), ' ',
-        isAccountId(lane.lane) ? null : h('span', { class: 'mono small muted' }, lane.lane),
+        isAccountId(lane.lane) ? null : h('span', { class: 'id-chip', 'data-id-chip': lane.lane },
+          isAccountId(lane.lane) ? null : h('span', { class: 'mono small muted' }, lane.lane),
+          laneCopyBtn),
         ' ',
         lane.idle ? h('span', { class: 'chip', 'data-idle': 'true', title: 'This lane holds nothing' }, 'Free')
           : h('span', { class: 'chip plain' }, held.length === 1 ? '1 task held' : held.length + ' tasks held'),
@@ -505,13 +549,32 @@ export function lanesPanel(ctx, project) {
     } finally { panel.removeAttribute('aria-busy'); }
     const lanes = data.items || [];
     const counts = data.flags || {};
+    const listHost = h('div', { class: 'stack', 'data-lanes-list': 'true' });
+    const renderLanes = () => {
+      const shown = lanes.filter((lane) => matchesEntityFilter(state.q, {
+        names: [lane.display_name],
+        ids: [lane.lane, lane.actor],
+      }));
+      listHost.replaceChildren(...(shown.length ? shown.map((lane) => laneBlock(ctx, project, lane, data))
+        : [empty(lanes.length ? 'No matching lanes' : 'No lanes to show',
+          lanes.length ? 'No lane on this page matches that filter.' : 'No session holds work in this project right now.')]));
+    };
+    const filterInput = lanes.length ? h('input', {
+      type: 'search',
+      value: state.q || '',
+      placeholder: 'Filter lanes by name or ID',
+      'aria-label': 'Filter lanes',
+      'data-filter': 'lanes',
+    }) : null;
+    if (filterInput) filterInput.addEventListener('input', () => { state.q = filterInput.value; renderLanes(); });
+    renderLanes();
     panel.replaceChildren(head(), threshold(),
+      filterInput ? h('div', { class: 'filters' }, filterInput) : null,
       h('p', { class: 'small muted', role: 'note' },
         'Reading with ', String(data.idle_minutes), ' idle minutes: ',
         LANE_FLAGS.map(([key, label]) => `${counts[key] || 0} ${label.toLowerCase()}`).join(' · '),
         '. ', scopeSentence(data)),
-      lanes.length ? h('div', { class: 'stack' }, lanes.map((lane) => laneBlock(ctx, project, lane, data)))
-        : empty('No lanes to show', 'No session holds work in this project right now.'),
+      listHost,
       pager(data));
   }
   draw();
@@ -1066,6 +1129,7 @@ function projectAgentsPanel(ctx, project, coordination) {
   const pid = project.id;
   const owner = isOwner(project);
   const agentsHost = h('div');
+  let filterText = '';
 
   // The agents that work in this project, and which of them coordinate it (kittrial-5bb.209). An owner
   // gives and removes the grant here; the server says why when a grant cannot be given.
@@ -1074,47 +1138,69 @@ function projectAgentsPanel(ctx, project, coordination) {
     let data;
     try { data = await ctx.api.projectAgents(pid); } catch (error) { agentsHost.replaceChildren(errorState(error, drawAgents)); return; }
     const rows = (data.items || []).slice().sort((a, b) => a.name.localeCompare(b.name));
+    const tbody = h('tbody');
+    const rowOf = (a) => {
+      const grant = a.coordinator;
+      const release = a.release;
+      const change = async (e, call, done) => {
+        try { await act(e.currentTarget, call, { success: done }); } catch { /* the refusal is shown */ }
+        drawAgents(); coordination.draw();
+      };
+      return h('tr', { 'data-agent': a.id, 'data-coordinator': grant ? String(grant.effective) : 'none',
+        'data-release': release ? String(release.effective) : 'none' },
+        h('td', null, a.name,
+          a.id ? h('div', { class: 'sub' }, idBadge(a.id, { what: 'Agent ID' })) : null,
+          a.enabled ? null : h('div', { class: 'sub' }, 'Disabled'),
+          historyPanel(() => ctx.api.projectAgentHistory(pid, a.id))),
+        h('td', { 'data-account-cell': a.owner || '' }, a.owner_display_name || a.owner,
+          a.owner ? h('div', { class: 'sub' }, idBadge(a.owner, { what: 'Account ID' })) : null),
+        h('td', null, !grant ? h('span', { class: 'muted' }, 'No') :
+          [h('span', { class: 'chip ' + (grant.effective ? 'ok' : 'plain') }, grant.effective ? 'Coordinates' : 'Granted, no effect'),
+            h('div', { class: 'sub' }, 'by ', grant.granted_by_display_name || grant.granted_by, ' ', time(grant.granted_at),
+              grant.effective ? null : (NO_EFFECT[grant.no_effect_because] || NO_EFFECT['account-role']))]),
+        h('td', null, !release ? h('span', { class: 'muted' }, 'No') :
+          [h('span', { class: 'chip ' + (release.effective ? 'ok' : 'plain') }, release.effective ? 'May release' : 'Granted, no effect'),
+            h('div', { class: 'sub' }, 'by ', release.granted_by_display_name || release.granted_by, ' ', time(release.granted_at),
+              release.effective ? null : (RELEASE_NO_EFFECT[release.no_effect_because] || RELEASE_NO_EFFECT['account-role']))]),
+        h('td', null, (a.credentials || []).map((c) => h('div', { class: 'stack', 'data-credential': c.id },
+          h('code', { class: 'small' }, c.id), expiryLine(c),
+          !project.archived && a.enabled && c.working ? extensionButton(a, c,
+            () => ctx.api.extendProjectAgentCredential(pid, a.id, c.id), drawAgents) : null))),
+        h('td', null, project.archived ? null : h('div', { class: 'stack' },
+          grant ?
+            h('button', { type: 'button', class: 'danger', 'aria-label': 'Remove the coordinator grant from ' + a.name,
+              onclick: (e) => change(e, () => ctx.api.revokeCoordinator(pid, a.id), `${a.name} no longer coordinates`) }, 'Remove grant') :
+            h('button', { type: 'button', 'aria-label': 'Let ' + a.name + ' coordinate this project',
+              onclick: (e) => change(e, () => ctx.api.grantCoordinator(pid, a.id), `${a.name} coordinates this project`) }, 'Make coordinator'),
+          release ?
+            h('button', { type: 'button', class: 'danger', 'aria-label': 'Remove the release grant from ' + a.name,
+              onclick: (e) => change(e, () => ctx.api.revokeRelease(pid, a.id), `${a.name} may no longer record releases`) }, 'Remove release grant') :
+            h('button', { type: 'button', 'aria-label': 'Let ' + a.name + ' record releases in this project',
+              onclick: (e) => change(e, () => ctx.api.grantRelease(pid, a.id), `${a.name} may record releases`) }, 'Allow releases'))));
+    };
+    const renderRows = () => {
+      const shown = rows.filter((a) => matchesEntityFilter(filterText, {
+        names: [a.name, a.owner_display_name],
+        ids: [a.id, a.owner],
+      }));
+      tbody.replaceChildren(...(shown.length ? shown.map(rowOf) : [h('tr', null, h('td', { colspan: '6', class: 'small muted' }, 'No agents match this filter.'))]));
+    };
+    const filterInput = rows.length ? h('input', {
+      type: 'search',
+      value: filterText,
+      placeholder: 'Filter by agent or account name or ID',
+      'aria-label': 'Filter project agents',
+      'data-filter': 'project-agents',
+    }) : null;
+    if (filterInput) filterInput.addEventListener('input', () => { filterText = filterInput.value; renderRows(); });
+    if (rows.length) renderRows();
     agentsHost.replaceChildren(h('section', { class: 'panel', 'data-panel': 'project-agents' },
       h('div', { class: 'panel-head' }, h('h2', { class: 'small' }, 'Agents in this project ', h('span', { class: 'nav-count' }, rows.length)),
         h('span', { class: 'small muted hide-narrow' }, 'A coordinating agent may approve other accounts’ work here; never its own account’s. A release grant only lets it record release facts')),
+      filterInput ? h('div', { class: 'panel-body' }, h('div', { class: 'filters' }, filterInput)) : null,
       rows.length ? h('div', { class: 'table-wrap' }, h('table', null,
         h('thead', null, h('tr', null, h('th', { scope: 'col' }, 'Agent'), h('th', { scope: 'col' }, 'Account'), h('th', { scope: 'col' }, 'Coordinator'), h('th', { scope: 'col' }, 'Release'), h('th', { scope: 'col' }, 'Agent credentials'), h('th', { scope: 'col' }, h('span', { class: 'visually-hidden' }, 'Actions')))),
-        h('tbody', null, rows.map((a) => {
-          const grant = a.coordinator;
-          const release = a.release;
-          const change = async (e, call, done) => {
-            try { await act(e.currentTarget, call, { success: done }); } catch { /* the refusal is shown */ }
-            drawAgents(); coordination.draw();
-          };
-          return h('tr', { 'data-agent': a.id, 'data-coordinator': grant ? String(grant.effective) : 'none',
-            'data-release': release ? String(release.effective) : 'none' },
-            h('td', null, a.name, a.enabled ? null : h('div', { class: 'sub' }, 'Disabled'),
-              historyPanel(() => ctx.api.projectAgentHistory(pid, a.id))),
-            h('td', null, a.owner_display_name || a.owner),
-            h('td', null, !grant ? h('span', { class: 'muted' }, 'No') :
-              [h('span', { class: 'chip ' + (grant.effective ? 'ok' : 'plain') }, grant.effective ? 'Coordinates' : 'Granted, no effect'),
-                h('div', { class: 'sub' }, 'by ', grant.granted_by_display_name || grant.granted_by, ' ', time(grant.granted_at),
-                  grant.effective ? null : (NO_EFFECT[grant.no_effect_because] || NO_EFFECT['account-role']))]),
-            h('td', null, !release ? h('span', { class: 'muted' }, 'No') :
-              [h('span', { class: 'chip ' + (release.effective ? 'ok' : 'plain') }, release.effective ? 'May release' : 'Granted, no effect'),
-                h('div', { class: 'sub' }, 'by ', release.granted_by_display_name || release.granted_by, ' ', time(release.granted_at),
-                  release.effective ? null : (RELEASE_NO_EFFECT[release.no_effect_because] || RELEASE_NO_EFFECT['account-role']))]),
-            h('td', null, (a.credentials || []).map((c) => h('div', { class: 'stack', 'data-credential': c.id },
-              h('code', { class: 'small' }, c.id), expiryLine(c),
-              !project.archived && a.enabled && c.working ? extensionButton(a, c,
-                () => ctx.api.extendProjectAgentCredential(pid, a.id, c.id), drawAgents) : null))),
-            h('td', null, project.archived ? null : h('div', { class: 'stack' },
-              grant ?
-                h('button', { type: 'button', class: 'danger', 'aria-label': 'Remove the coordinator grant from ' + a.name,
-                  onclick: (e) => change(e, () => ctx.api.revokeCoordinator(pid, a.id), `${a.name} no longer coordinates`) }, 'Remove grant') :
-                h('button', { type: 'button', 'aria-label': 'Let ' + a.name + ' coordinate this project',
-                  onclick: (e) => change(e, () => ctx.api.grantCoordinator(pid, a.id), `${a.name} coordinates this project`) }, 'Make coordinator'),
-              release ?
-                h('button', { type: 'button', class: 'danger', 'aria-label': 'Remove the release grant from ' + a.name,
-                  onclick: (e) => change(e, () => ctx.api.revokeRelease(pid, a.id), `${a.name} may no longer record releases`) }, 'Remove release grant') :
-                h('button', { type: 'button', 'aria-label': 'Let ' + a.name + ' record releases in this project',
-                  onclick: (e) => change(e, () => ctx.api.grantRelease(pid, a.id), `${a.name} may record releases`) }, 'Allow releases'))));
-        })))) : h('div', { class: 'panel-body' }, empty('No agents here yet', 'A member grants their own agent this project on the Agents page.'))));
+        tbody)) : h('div', { class: 'panel-body' }, empty('No agents here yet', 'A member grants their own agent this project on the Agents page.'))));
   }
 
   drawAgents();
@@ -1183,7 +1269,20 @@ export async function settings(ctx, { pid }) {
   const delegated = delegationsPanel(ctx, project, { owner: project.role === 'owner' });
 
   async function drawCreds() {
-    if (!owner) { credsHost.replaceChildren(); return; }
+    const canCoord = canApprove(project);
+    if (!owner && !canCoord) { credsHost.replaceChildren(); return; }
+    const issueVerifier = h('button', { type: 'button', disabled: project.archived, onclick: async (e) => {
+      const result = await act(e.currentTarget, () => ctx.api.issueCredential(pid, ['verify'], 'Verifier credential')).catch(() => null);
+      if (!result) return;
+      secretDialog({ title: 'Verifier credential issued', body: 'Give this to the independent CI or verifier runner that records commit and CI observations for this project. It is shown once and never again, holds only the verify scope, and cannot read tasks or approve.', secret: result.credential.secret });
+      if (owner) drawCreds();
+    } }, 'Issue verifier credential');
+    if (!owner) {
+      credsHost.replaceChildren(h('section', { class: 'panel' },
+        h('div', { class: 'panel-head' }, h('h2', { class: 'small' }, 'Standards verifier credential'), issueVerifier),
+        h('div', { class: 'panel-body' }, h('p', { class: 'small muted' }, 'Coordinators and owners can issue a dedicated verify-only credential for recording commit diffs and CI observations.'))));
+      return;
+    }
     let data;
     try { data = await ctx.api.credentials(pid); } catch (error) { credsHost.replaceChildren(errorState(error, drawCreds)); return; }
     const issue = h('button', { type: 'button', disabled: project.archived, onclick: async (e) => {
@@ -1193,7 +1292,7 @@ export async function settings(ctx, { pid }) {
       drawCreds();
     } }, 'Issue credential');
     credsHost.replaceChildren(h('section', { class: 'panel' },
-      h('div', { class: 'panel-head' }, h('h2', { class: 'small' }, 'Worker credentials'), issue),
+      h('div', { class: 'panel-head' }, h('h2', { class: 'small' }, 'Worker credentials'), h('div', { class: 'actions' }, issue, issueVerifier)),
       data.items.length ? h('div', { class: 'table-wrap' }, h('table', null,
         h('thead', null, h('tr', null, h('th', { scope: 'col' }, 'Label'), h('th', { scope: 'col' }, 'Issued by'), h('th', { scope: 'col', class: 'hide-narrow' }, 'Scopes'), h('th', { scope: 'col', class: 'hide-narrow' }, 'Expires'), h('th', { scope: 'col' }, h('span', { class: 'visually-hidden' }, 'Actions')))),
         h('tbody', null, data.items.map((c) => h('tr', null,
@@ -1209,15 +1308,54 @@ export async function settings(ctx, { pid }) {
         empty('No worker credentials', 'Agents and scripts use a credential instead of a password. Issue one per worker.')));
   }
 
+  let auditFilter = '';
   async function drawAudit() {
     if (!owner) { auditHost.replaceChildren(); return; }
     let data;
     try { data = await ctx.api.audit(pid, { limit: 20 }); } catch (error) { auditHost.replaceChildren(errorState(error, drawAudit)); return; }
-    auditHost.replaceChildren(h('section', { class: 'panel' },
+    const items = data.items || [];
+    const tbody = h('tbody');
+    const idsOf = (a) => {
+      const fromRow = a.agent && typeof a.agent.id === 'string' && a.agent.id ? [a.agent.id] : [];
+      const fromDetail = extractAgentIds(a.detail).filter((id) => !fromRow.includes(id));
+      return { fromRow, fromDetail, all: [...fromRow, ...fromDetail] };
+    };
+    const rowOf = (a) => {
+      const { fromRow, fromDetail } = idsOf(a);
+      return h('tr', { 'data-audit-action': a.action || '' },
+        h('td', { class: 'muted' }, time(a.time)),
+        h('td', { title: a.user_id || null }, actorWords(a.user_name, a.user_id, 'someone')),
+        h('td', { class: 'mono small' },
+          a.action, a.outcome && a.outcome !== 'committed' ? ' · ' + a.outcome : '',
+          fromRow.map((id) => h('div', { class: 'sub' }, a.agent && a.agent.name ? [a.agent.name, ' '] : null, idBadge(id, { what: 'Agent ID' }))),
+          fromDetail.map((id) => h('div', { class: 'sub' }, idBadge(id, { what: 'Agent ID' })))),
+        h('td', { class: 'hide-narrow' }, a.detail || ''));
+    };
+    const renderRows = () => {
+      const shown = items.filter((a) => {
+        const { all } = idsOf(a);
+        return matchesEntityFilter(auditFilter, {
+          names: [a.action, a.detail, a.user_name, a.agent && a.agent.name],
+          ids: [...all, a.user_id],
+        });
+      });
+      tbody.replaceChildren(...(shown.length ? shown.map(rowOf) : [h('tr', null, h('td', { colspan: '4', class: 'small muted' }, 'No audit rows match this filter.'))]));
+    };
+    const filterInput = items.length ? h('input', {
+      type: 'search',
+      value: auditFilter,
+      placeholder: 'Filter audit by action, detail, or agent ID',
+      'aria-label': 'Filter audit',
+      'data-filter': 'audit',
+    }) : null;
+    if (filterInput) filterInput.addEventListener('input', () => { auditFilter = filterInput.value; renderRows(); });
+    if (items.length) renderRows();
+    auditHost.replaceChildren(h('section', { class: 'panel', 'data-panel': 'audit' },
       h('div', { class: 'panel-head' }, h('h2', { class: 'small' }, 'Recent activity (audit)')),
-      data.items.length ? h('div', { class: 'table-wrap' }, h('table', null,
+      filterInput ? h('div', { class: 'panel-body' }, h('div', { class: 'filters' }, filterInput)) : null,
+      items.length ? h('div', { class: 'table-wrap' }, h('table', null,
         h('thead', null, h('tr', null, h('th', { scope: 'col' }, 'When'), h('th', { scope: 'col' }, 'Who'), h('th', { scope: 'col' }, 'Action'), h('th', { scope: 'col', class: 'hide-narrow' }, 'Detail'))),
-        h('tbody', null, data.items.map((a) => h('tr', null, h('td', { class: 'muted' }, time(a.time)), h('td', { title: a.user_id || null }, actorWords(a.user_name, a.user_id, 'someone')), h('td', { class: 'mono small' }, a.action, a.outcome && a.outcome !== 'committed' ? ' · ' + a.outcome : ''), h('td', { class: 'hide-narrow' }, a.detail || '')))))) :
+        tbody)) :
         empty('No administrative activity yet', null)));
   }
 

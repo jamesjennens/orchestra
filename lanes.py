@@ -22,6 +22,8 @@ act; ``next_actor`` is that same decision's caller-neutral role.
 import argparse
 from datetime import datetime, timezone
 
+from lane_state import OWN_JOB_DEFAULT_EXPECT, OWN_JOB_EXPECT_MAX_AHEAD, OWN_JOB_STATE, WAITING_ON_STATES
+
 DEFAULT_IDLE_MINUTES = 15
 IDLE_MINUTES_MIN, IDLE_MINUTES_MAX = 1, 10080          # one minute .. seven days
 LANES_LIMIT_MIN, LANES_LIMIT_MAX = 1, 100
@@ -30,7 +32,12 @@ LANES_LIMIT_DEFAULT = 20
 IDLE_WINDOW_HOURS = 24
 #: The open-item kinds the coordinator helper keeps; the prose fallback below uses them.
 PROSE_WAIT_ITEMS = ('blocker', 'question', 'dependency')
-FLAG_NAMES = ('waiting_too_long', 'expect_by_passed', 'your_move_idle', 'holder_retired')
+FLAG_NAMES = ('waiting_too_long', 'expect_by_passed', 'your_move_idle', 'holder_retired', 'waits-unreadable')
+#: kittrial-5bb.588 r7: the flag a held task carries when waits.py cannot read it (a comment time that does not
+#: parse); the row also carries ``waits_unreadable_reason``, one printable line of at most 240 characters:
+#: '<task> comment <cid>: created_at is not ISO-8601', or '<task>: <short reason>' for another ValueError, never the
+#: raw value (the shape kittrial-5bb.613 matches on the waiting list).
+WAITS_UNREADABLE = 'waits-unreadable'
 COVERAGE = ('One lane per registered session name; a task with no lane reads as its assignee actor. '
             'The declared state, who it waits on and expect_by come from the newest usable '
             'Kind: lane-state-v1 record; inferred true marks a row whose state is not declared. '
@@ -273,6 +280,20 @@ def inferred_wait(checkpoint_payload):
     return None
 
 
+def local_fact(payload):
+    """The newest lane-state record's ``local_fact`` (kittrial-5bb.588) as the board shows it: the worker's own
+    statement of what it saw locally, clipped to its limits. A fact is NOT a state: it moves no flag or move."""
+    from lane_state import LOCAL_FACT_DETAIL_LIMIT, LOCAL_FACT_WHAT_LIMIT
+    fact = payload.get('local_fact') if isinstance(payload, dict) else None
+    if not isinstance(fact, dict):
+        return None
+    shown = {'kind': str(fact.get('kind'))[:24], 'what': str(fact.get('what'))[:LOCAL_FACT_WHAT_LIMIT],
+             'at': str(fact.get('at'))[:40]}
+    if isinstance(fact.get('detail'), str):
+        shown['detail'] = fact['detail'][:LOCAL_FACT_DETAIL_LIMIT]
+    return shown
+
+
 def holder_last_write(row, actor):
     """The timestamp text of the holder's newest comment on the task, or the task's own write time."""
     stamps = [comment.get('created_at') for comment in row.get('comments') or []
@@ -304,9 +325,52 @@ def holder_idle_seconds(row, actor, now):
     return seconds_since(row.get('updated_at') or row.get('created_at'), now)
 
 
-def held_task(row, task, actor, now, threshold, review=None, error=None, comment_authority=None):
-    """One held task's row: the shared review facts plus the declared wait state."""
+#: The longest waits_unreadable_reason (kittrial-5bb.588 r7).
+WAITS_UNREADABLE_REASON_LIMIT = 240
+
+
+def unreadable_wait_reason(row, task):
+    """``waits_unreadable_reason`` for a task whose waits waits.py could not read (kittrial-5bb.588 r7).
+
+    '<task> comment <cid>: created_at is not ISO-8601' for the first comment whose ``created_at`` does not parse (as
+    activity.parse_moment reads it), else '<task>: waits could not be read'. One printable line of at most
+    WAITS_UNREADABLE_REASON_LIMIT characters; the task and comment ids are data, so they are made printable and
+    clipped, and the unreadable value itself is never included.
+    """
+    from activity import parse_moment as activity_moment
+
+    def printable(value, limit):
+        return ''.join(ch if ch.isprintable() else '?' for ch in str(value))[:limit]
+    comment_id = None
+    for comment in row.get('comments') or []:
+        if not isinstance(comment, dict):
+            continue
+        try:
+            activity_moment(comment.get('created_at'), 'created_at')
+        except (ValueError, TypeError):
+            comment_id = comment.get('id')
+            break
+    name = printable(task, 96)
+    if comment_id is None:
+        reason = '%s: waits could not be read' % name
+    else:
+        reason = '%s comment %s: created_at is not ISO-8601' % (name, printable(comment_id, 96))
+    return reason[:WAITS_UNREADABLE_REASON_LIMIT]
+
+
+def held_task(row, task, actor, now, threshold, review=None, error=None, comment_authority=None,
+              operators=None, owners=None, authority_state=None, project=None, journal=None):
+    """One held task's row: the shared review facts plus the server-computed wait state.
+
+    When an active wait is present, ``declared`` means "not inferred" (covers explicit
+    ``lane-state-v1`` records and Source 3 delivery/review-request waits, vs ``inferred``
+    for prose-only checkpoints). When the episode has a declared ``expect_by``, ``expect_by``
+    and ``expect_by_passed`` come from the canonical wait episode in ``waits.py`` (72 h cap,
+    never extended); waits with no declared ``expect_by`` keep ``expect_by=None`` on the
+    lanes board so ``idle_minutes`` stays the sole threshold there.
+    """
     from lane_state import parse_moment
+    import waits as waits_mod
     if error is not None:
         state = work_state = 'error'
         move, next_actor_value, text = 'unknown', 'operator', error
@@ -342,10 +406,13 @@ def held_task(row, task, actor, now, threshold, review=None, error=None, comment
     found = declared_state(row, task)
     checkpoint = newest_checkpoint(row)
     declared = found is not None
-    wait_state = waiting_on = expect_by = None
+    wait_state = waiting_on = expect_by = job = None
     not_before = not_before_due = None
     checkpoint_id = None
     since = None
+    # kittrial-5bb.588 r7: the lane-state record's names are bound whether or not a record is found, because a
+    # waits.py wait from another source can make the row `declared` below on a task with no record at all.
+    record_comment = payload = checkpoint_comment = None
     if declared:
         record_comment, payload, checkpoint_comment = found
         checkpoint_id = str(payload.get('checkpoint'))
@@ -353,6 +420,7 @@ def held_task(row, task, actor, now, threshold, review=None, error=None, comment
         wait_state = payload.get('state')
         waiting_on = payload.get('waiting_on')
         expect_by = payload.get('expect_by')
+        job = payload.get('job') if wait_state == OWN_JOB_STATE else None
         # A wake time is the HOLDER's own (kittrial-5bb.509): the writer refuses anybody
         # else's, and the reader takes it only from the lane's own record, so a record by
         # anybody else declares a state but never a timer for this lane. A value that does
@@ -364,24 +432,109 @@ def held_task(row, task, actor, now, threshold, review=None, error=None, comment
                 not_before = value
             except ValueError:
                 not_before = not_before_due = None
-    else:
-        if checkpoint is not None:
-            checkpoint_id = str(checkpoint[1].get('id'))
-            since = checkpoint[1].get('created_at')
-            guessed = inferred_wait(checkpoint[0])
-            if guessed is not None:
-                wait_state, waiting_on = guessed
+    elif checkpoint is not None:
+        checkpoint_id = str(checkpoint[1].get('id'))
+        since = checkpoint[1].get('created_at')
+
+    # Delegate active wait determination to waits.py (ONE canonical implementation, kittrial-5bb.598).
+    # Non-waiting declared states ('working', 'idle') and wake timers (not_before) remain above;
+    # active wait state, episode origin age, inferred fallback (including 'decision' and all roles),
+    # delivery waits, and verdict-cleared wait flags come from waits.py.
+    # kittrial-5bb.588 r5: a timestamp waits.py cannot read (a malformed comment) leaves the row on its declared
+    # state with no server-computed wait, instead of failing the whole board read.
+    try:
+        open_waits = waits_mod.task_wait_summary(
+            row, task, actor, now, review=None if error is not None else review,
+            operators=operators, owners=owners, authority_state=authority_state,
+            project=project, journal=journal,
+        )
+        waits_read = True
+        unreadable = None
+    except ValueError:
+        # r7 (Neon MUST-2): the row stays, marked, never silently clean.
+        open_waits, waits_read = [], False
+        unreadable = unreadable_wait_reason(row, task)
+    # kittrial-5bb.588 r5: a declared waiting-on-own-job record is the lane's OWN wait, and lane_state alone dates
+    # it: the start of its own-job run, the 4 h default and the 24 h cap the writer also enforces. waits.py opens
+    # no episode for it (it waits on nobody and must page nobody; like 'working' it ends an open checkpoint
+    # wait). A wait waits.py reports for the task from another source (a delivery, an approval, a named review
+    # request) does not replace the own-job row: it stays in the waiting list, and the row's whose_move and
+    # next_actor still come from the review state, so the coordinator's triggers fire as before (r4 BoardTests).
+    own_job = declared and wait_state == OWN_JOB_STATE
+    active_wait = None if own_job or not open_waits else open_waits[0]
+    inferred_flag = False
+    if active_wait is not None:
+        wait_state = active_wait.get('state') or wait_state
+        waiting_on = active_wait.get('waiting_on')
+        inferred_flag = bool(active_wait.get('inferred'))
+        declared = not inferred_flag
+        if active_wait.get('origin_checkpoint'):
+            checkpoint_id = active_wait['origin_checkpoint']
+        if active_wait.get('started_at'):
+            since = active_wait['started_at']
+        # When the episode has a declared expect_by, take its effective expect_by (72 h cap,
+        # never extended) from waits.py so the lanes board and waiting CLI agree. When expect_by
+        # was defaulted (no declared expect_by), keep expect_by=None on the lanes board so
+        # idle_minutes stays the sole threshold and wait --coordinator sees no extra wakes.
+        expect_by = None if active_wait.get('expect_by_defaulted') else active_wait.get('expect_by')
+    elif own_job:
+        # kittrial-5bb.588 r2 (S4): an own-job wait is dated from the start of its episode, so
+        # re-posting it slides neither the 4 h default nor the declared wait's "since".
+        from lane_state import own_job_episode_start
+        began_with = own_job_episode_start(row.get('comments') or [], task)
+        if began_with is not None:
+            since = began_with.get('created_at')
+    elif waits_read and wait_state in WAITING_ON_STATES:
+        # Wait was answered by a qualifying verdict or dropped by a newer holder checkpoint:
+        # clear stale waiting flags (kittrial-5bb.598 §1.1 gaps 1-2).
+        wait_state = waiting_on = expect_by = None
+        declared = False
     age = seconds_since(since, now)
-    expect_moment = moment(expect_by) if isinstance(expect_by, str) else None
+    expect_effective = expect_by
+    if own_job and not expect_by:
+        # kittrial-5bb.588: a wait on the lane's OWN job with no expect_by is overdue this long
+        # after the state began, so the existing expect_by_passed / lane-quiet path fires; nothing new.
+        began = moment(since) if isinstance(since, str) else None
+        if began is not None:
+            expect_effective = (began + OWN_JOB_DEFAULT_EXPECT).isoformat().replace('+00:00', 'Z')
+    expect_moment = moment(expect_effective) if isinstance(expect_effective, str) else None
+    if own_job and expect_by and expect_moment is not None:
+        # kittrial-5bb.588 r3 (expect-by-cap): the writer refuses an own-job expect_by more than a day ahead; one that
+        # reached a record anyway (a raw comment) ends the quiet time a day after the episode began, and the board
+        # shows the clamped value as expect_by_effective.
+        began = moment(since) if isinstance(since, str) else None
+        if began is None:
+            # r4 (should 2): with no readable start there is nothing to clamp from, so the wait is not quiet
+            # at all (not clamped against now, which would slide with every read): the lane reads idle as any
+            # undeclared wait does, and expect_by_effective is null.
+            expect_moment = None
+            expect_effective = None
+        elif expect_moment - began > OWN_JOB_EXPECT_MAX_AHEAD:
+            expect_moment = began + OWN_JOB_EXPECT_MAX_AHEAD
+            expect_effective = expect_moment.isoformat().replace('+00:00', 'Z')
     idle_seconds = holder_idle_seconds(row, actor, now)
     flags = []
-    if wait_state in ('waiting-on-coordinator', 'waiting-on-review', 'waiting-on-user') \
+    # The own-job wait ages by its (effective) expect_by, not by the idle threshold: a long
+    # test run is not "quiet" after fifteen minutes.
+    # r7 (Neon MUST-2): when waits.py could not read the task, a declared wait on someone else keeps the flags its
+    # own record gives it (its expect_by, and its age from the checkpoint it was written with).
+    record_wait = not waits_read and declared and wait_state in WAITING_ON_STATES
+    if (active_wait is not None or record_wait) and wait_state in WAITING_ON_STATES \
             and age is not None and age > threshold:
         flags.append('waiting_too_long')
-    if expect_moment is not None and expect_moment < now:
+    # Slice 1 (r6) flags a waits.py wait at its expect_by instant; r4's own-job rule keeps that instant quiet
+    # (own_job_quiet below) and flags it one second later, so each source keeps its own boundary.
+    if (active_wait is not None or record_wait) and expect_moment is not None and expect_moment <= now:
         flags.append('expect_by_passed')
-    if move == 'you' and idle_seconds is not None and idle_seconds > threshold:
+    if own_job and expect_moment is not None and expect_moment < now:
+        flags.append('expect_by_passed')
+    # kittrial-5bb.588 r2 (m1): a declared own-job wait is not idle before its effective expect_by;
+    # after it, your_move_idle and expect_by_passed both fire, through the existing lane-quiet path.
+    own_job_quiet = own_job and expect_moment is not None and expect_moment >= now
+    if move == 'you' and idle_seconds is not None and idle_seconds > threshold and not own_job_quiet:
         flags.append('your_move_idle')
+    if unreadable is not None:
+        flags.append(WAITS_UNREADABLE)
     return {
         'task': task,
         'title': str(row.get('title') or '')[:200],
@@ -393,11 +546,16 @@ def held_task(row, task, actor, now, threshold, review=None, error=None, comment
         'state': wait_state,
         'waiting_on': waiting_on,
         'expect_by': expect_by,
+        'job': job,
+        # kittrial-5bb.588 r7: the lane's OWN fact, from its newest record (payload, None without one), whatever
+        # decided `declared`: a waits.py wait from another source never adds a fact, and never hides the lane's.
+        'local_fact': local_fact(payload),
+        'expect_by_effective': expect_effective if wait_state == OWN_JOB_STATE else None,
         'not_before': not_before,
         'not_before_due': not_before_due,
         'timer_due': False,
         'declared': declared,
-        'inferred': not declared,
+        'inferred': inferred_flag if active_wait is not None else not declared,
         'checkpoint': checkpoint_id,
         'state_since': since,
         'state_age_seconds': age,
@@ -406,6 +564,7 @@ def held_task(row, task, actor, now, threshold, review=None, error=None, comment
         'holder_last_write_at': holder_last_write(row, actor),
         'holder_last_write_seconds': idle_seconds,
         'flags': flags,
+        'waits_unreadable_reason': unreadable,
         'pending_review_items': pending_items,
         'redelivered': redelivered,
         'contribution_id': contribution.get('comment_id') if isinstance(contribution, dict) else None,
@@ -490,7 +649,9 @@ def read(rows, actor, registry, args, now=None, operators=None, journal=None, sc
         for task, row in held:
             review, error = _review(row, task, evidence, revert_map, revert_problems, operators, journal)
             entries.append(held_task(row, task, holder, now, threshold, review=review, error=error,
-                                     comment_authority=comment_authority))
+                                     comment_authority=comment_authority, operators=operators,
+                                     owners=(registry or {}).get('owners'), authority_state=authority_state,
+                                     project=project_id, journal=journal))
         retired = holder_retired(holder, live_sessions=live_sessions, project=project_id,
                                  authority_state=authority_state, operators=operators, now=now)
         if retired:
