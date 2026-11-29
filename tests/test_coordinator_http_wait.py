@@ -1,5 +1,8 @@
 """Grant-scoped HTTP coordinator wait, including the real endpoint/CLI fact."""
 import json
+import os
+import shutil
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -304,6 +307,30 @@ class NativeCoordinatorWaitTests(native.RealStackTests):
             self.assertEqual(cli['comments'], answer['comments'])
         return answer
 
+    def assert_standalone_fact(self, expected, comments=False):
+        standalone = self.tmp / 'standalone'
+        standalone.mkdir(exist_ok=True)
+        shipped = standalone / 'client.py'
+        shutil.copyfile(KIT / 'client.py', shipped)
+        shutil.copy2(self.backend.authority_store, self.root / 'http-state.json')
+        self.addCleanup((self.root / 'http-state.json').unlink, missing_ok=True)
+        config = standalone / 'config.json'
+        config.write_text(json.dumps({'transport': 'local', 'python': sys.executable,
+                                      'endpoint': str(KIT / 'endpoint.py'), 'root': str(self.root)}),
+                          encoding='utf-8')
+        args = ['wait', '--coordinator', '--timeout', '0', '--fresh']
+        if comments:
+            args.append('--comments')
+        env = dict(os.environ)
+        env.pop('PYTHONPATH', None)
+        reply = subprocess.run([sys.executable, '-B', str(shipped), '--config', str(config),
+                                '--project', 'pp', '--actor', self.agent_actor, '--', *args],
+                               capture_output=True, text=True, encoding='utf-8', env=env, timeout=120)
+        self.assertEqual(0, reply.returncode, reply.stderr)
+        actual = json.loads(reply.stdout)
+        for name in ('fingerprint', 'triggers', 'comments'):
+            self.assertEqual(expected.get(name), actual.get(name), name)
+
     def test_comment_scope_ignores_own_writes_on_native_review_and_lane_triggers(self):
         import lane_state
         from reserved_comments import DELEGATION_PREFIX
@@ -362,7 +389,10 @@ class NativeCoordinatorWaitTests(native.RealStackTests):
         # A different actor on the same account is still another author.
         comment(task, self.tokens['cora'], 'The coordinator account speaks separately')
         comment(lane_task, self.tokens['cora'], 'The coordinator account writes here too')
-        other = observation('other-comment', self.same_cli_fact(comments=True))
+        other_view = self.same_cli_fact(comments=True)
+        other = observation('other-comment', other_view)
+        self.assert_standalone_fact(other_view, comments=True)
+        self.assert_standalone_fact(self.same_cli_fact())
         comment(task, self.agent, 'Another own note after the other comment')
         own_again = observation('own-after-other', self.same_cli_fact(comments=True))
 
