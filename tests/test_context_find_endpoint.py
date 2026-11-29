@@ -92,8 +92,9 @@ class EndpointFindTests(unittest.TestCase):
         self.assertEqual('counts', current['items'][0]['state'])
         self.assertIsNotNone(current['cursor'])
         path.unlink()
+        nested_depth = sys.getrecursionlimit() + 100
         bad_states = (None, '{"schema_version":99}',
-                      '{"nested":' + '[' * 1100 + '0' + ']' * 1100 + '}',
+                      '{"nested":' + '[' * nested_depth + '0' + ']' * nested_depth + '}',
                       json.dumps(dict(valid, users=['bad'])),
                       json.dumps(dict(valid, users={attest.OWNER: 'bad'})),
                       json.dumps(dict(valid, memberships={self.project: ['bad']})))
@@ -116,7 +117,7 @@ class EndpointFindTests(unittest.TestCase):
 
         with mock.patch.object(context_find, 'search', side_effect=remove_authority):
             body = json.loads(self.execute(request)['stdout'])
-        self.assertEqual('unknown', body['stale'])
+        self.assertEqual('lagging', body['stale'])
         self.assertEqual('unknown', body['items'][0]['state'])
         self.assertIsNone(body['cursor'])
 
@@ -146,7 +147,7 @@ class EndpointFindTests(unittest.TestCase):
         self.assertTrue(body['total_is_lower_bound'])
         self.assertIsNone(body['cursor'])
 
-    def test_decision_grant_is_read_again_before_returning_a_cursor(self):
+    def decision_grant_fixture(self):
         import test_decision_attest as attest
         from http_authority import SCHEMA_VERSION
         path = self.case.root / 'http-state.json'
@@ -155,31 +156,72 @@ class EndpointFindTests(unittest.TestCase):
             snapshot[field][self.project] = snapshot[field].pop(attest.PROJECT)
         snapshot['agents'][attest.AGENT]['projects'] = [self.project]
         snapshot['schema_version'] = SCHEMA_VERSION
-        path.write_text(json.dumps(snapshot))
         decision = row('pp-3', issue_type='decision')
         journal = attest.Case('runTest')
         journal.journal = self.case.root / 'projects' / self.project
         journal.seq = 0
         journal.attest(decision, attest.AGENT, project=self.project)
         self.rows.append(decision)
+        revoked = copy.deepcopy(snapshot)
+        revoked['coordinator_grants'][self.project].clear()
+        return path, {'counts': snapshot, 'revoked': revoked, 'deleted': None}
 
-        args = self.request(['orthogonal', '--limit', '1', '--json'])
-        current = json.loads(self.execute(args)['stdout'])
-        self.assertIsNotNone(current['cursor'])
-        self.assertEqual('counts', current['items'][0]['state'])
+    def decision_grant_transition(self, path, before, after):
+        def write(snapshot):
+            if snapshot is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.write_text(json.dumps(snapshot))
 
+        write(before)
         search = context_find.search
-        def revoke_after_search(*args, **kwargs):
+
+        def change_after_search(*args, **kwargs):
             answer = search(*args, **kwargs)
-            snapshot['coordinator_grants'][self.project].clear()
-            path.write_text(json.dumps(snapshot))
+            write(after)
             return answer
-        with mock.patch.object(context_find, 'search', side_effect=revoke_after_search):
-            checked = json.loads(self.execute(args)['stdout'])
+
+        request = self.request(['orthogonal', '--limit', '1', '--json'])
+        with mock.patch.object(context_find, 'search', side_effect=change_after_search):
+            return json.loads(self.execute(request)['stdout'])
+
+    def test_decision_grant_is_read_again_before_returning_a_cursor(self):
+        path, views = self.decision_grant_fixture()
+        revoked = 'attester-not-authorised'
+        transitions = (('counts', 'revoked', revoked),
+                       ('revoked', 'counts', revoked),
+                       ('counts', 'deleted', 'unknown'),
+                       ('deleted', 'counts', 'unknown'),
+                       ('revoked', 'deleted', 'unknown'))
+        for before, after, expected in transitions:
+            with self.subTest(before=before, after=after):
+                checked = self.decision_grant_transition(path, views[before], views[after])
+                self.assertEqual('decision', checked['items'][0]['kind'])
+                self.assertEqual(expected, checked['items'][0]['state'])
+                self.assertEqual('lagging', checked['stale'])
+                self.assertIsNone(checked['cursor'])
+
+    def test_partial_find_stays_partial_when_decision_authority_changes(self):
+        path, views = self.decision_grant_fixture()
+        self.rows[0] = row('pp-1', title='\u3042' * 400, text='')
+        checked = self.decision_grant_transition(path, views['counts'], views['revoked'])
+        self.assertEqual('decision', checked['items'][0]['kind'])
+        self.assertEqual('partial', checked['stale'])
+        self.assertTrue(checked['total_is_lower_bound'])
+        self.assertIsNone(checked['cursor'])
+
+    def test_authority_recheck_uses_the_decision_returned_before_source_change(self):
+        path, views = self.decision_grant_fixture()
+        fresh = copy.deepcopy(self.rows)
+        fresh[-1]['description'] = 'Replacement decision text'
+        self.cache.side_effect = [{'rows': copy.deepcopy(self.rows), 'generation': 'g1'},
+                                  {'rows': fresh, 'generation': 'g2'}]
+        with mock.patch('read_cache.project_generation', return_value='g2'):
+            checked = self.decision_grant_transition(path, views['counts'], views['revoked'])
+        self.assertEqual('decision', checked['items'][0]['kind'])
+        self.assertEqual('attester-not-authorised', checked['items'][0]['state'])
         self.assertEqual('lagging', checked['stale'])
         self.assertIsNone(checked['cursor'])
-        revoked = json.loads(self.execute(args)['stdout'])
-        self.assertNotEqual('counts', revoked['items'][0]['state'])
 
     def test_cursor_binds_actor_but_omits_operator_authority(self):
         args = ['orthogonal', '--limit', '1', '--json']
