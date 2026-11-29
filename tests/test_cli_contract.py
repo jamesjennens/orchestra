@@ -1213,6 +1213,130 @@ else:
                     '{"ok": true}\nwarning: beads.role not configured\n',
                 )
 
+    def _reset_git_version_cache(self):
+        saved_cache = dict(native._GIT_VERSION_CACHE)
+        saved_warned = set(native._GIT_VERSION_WARNED)
+        def restore():
+            native._GIT_VERSION_CACHE.clear()
+            native._GIT_VERSION_CACHE.update(saved_cache)
+            native._GIT_VERSION_WARNED.clear()
+            native._GIT_VERSION_WARNED.update(saved_warned)
+        self.addCleanup(restore)
+        native._GIT_VERSION_CACHE.clear()
+        native._GIT_VERSION_WARNED.clear()
+
+    def test_bd_env_git_version_warning_numeric_once_and_caching(self):
+        """kittrial-5bb.614: numeric (major, minor) compare (< 2.31 warns once per process
+        on sys.stderr, cached per resolved git binary, timeout <= 2 s, returned dict unchanged)."""
+        import io
+        from unittest import mock
+
+        expected_dict = {
+            'PATH': '/synthetic/bin',
+            'GIT_CONFIG_KEY_0': 'beads.role',
+            'GIT_CONFIG_VALUE_0': 'maintainer',
+            'GIT_CONFIG_COUNT': '1',
+        }
+        cases = [
+            ('2.4.0', True),
+            ('2.30.9', True),
+            ('2.31.0', False),
+            ('2.100.1', False),
+        ]
+        for ver_str, should_warn in cases:
+            with self.subTest(version=ver_str):
+                self._reset_git_version_cache()
+                fake_proc = subprocess.CompletedProcess(
+                    ['/synthetic/bin/git', '--version'], 0, f'git version {ver_str}\n', ''
+                )
+                err = io.StringIO()
+                with mock.patch.object(native.shutil, 'which', return_value='/synthetic/bin/git'), \
+                     mock.patch.object(native.subprocess, 'run', return_value=fake_proc) as mock_run, \
+                     mock.patch.object(native.sys, 'stderr', err):
+                    first = native.bd_env({'PATH': '/synthetic/bin'})
+                    second = native.bd_env({'PATH': '/synthetic/bin'})
+                self.assertEqual(first, expected_dict)
+                self.assertEqual(second, expected_dict)
+                self.assertEqual(mock_run.call_count, 1, 'git --version must be cached per process')
+                timeout = mock_run.call_args.kwargs.get('timeout')
+                self.assertIsNotNone(timeout)
+                self.assertLessEqual(timeout, 2.0)
+                lines = [ln for ln in err.getvalue().splitlines() if ln.strip()]
+                if should_warn:
+                    self.assertEqual(len(lines), 1, f'expected exactly 1 warning line, got {lines!r}')
+                    self.assertIn('2.31', lines[0])
+                    self.assertIn('GIT_CONFIG_COUNT', lines[0])
+                else:
+                    self.assertEqual(lines, [], f'unexpected warning for git {ver_str}: {lines!r}')
+
+    def test_bd_env_git_version_unknown_errors_and_early_return_skip_probe(self):
+        """kittrial-5bb.614: missing git, OSError, TimeoutExpired, non-zero rc, and garbage
+        output cache 'unknown' silently without raising; early-return paths never probe."""
+        import io
+        from unittest import mock
+
+        expected_dict = {
+            'PATH': '/synthetic/bin',
+            'GIT_CONFIG_KEY_0': 'beads.role',
+            'GIT_CONFIG_VALUE_0': 'maintainer',
+            'GIT_CONFIG_COUNT': '1',
+        }
+
+        # 1. Missing git (shutil.which returns None)
+        self._reset_git_version_cache()
+        err = io.StringIO()
+        with mock.patch.object(native.shutil, 'which', return_value=None), \
+             mock.patch.object(native.subprocess, 'run') as mock_run, \
+             mock.patch.object(native.sys, 'stderr', err):
+            res1 = native.bd_env({'PATH': '/synthetic/bin'})
+            res2 = native.bd_env({'PATH': '/synthetic/bin'})
+        self.assertEqual(res1, expected_dict)
+        self.assertEqual(res2, expected_dict)
+        self.assertEqual(mock_run.call_count, 0)
+        self.assertEqual(err.getvalue(), '')
+        self.assertEqual(native._GIT_VERSION_CACHE.get(''), 'unknown')
+
+        # 2. Failure / unparseable outputs all cache 'unknown' and stay silent
+        failure_modes = [
+            ('oserror', mock.Mock(side_effect=OSError('no exec'))),
+            ('timeout', mock.Mock(side_effect=subprocess.TimeoutExpired(['git', '--version'], 2.0))),
+            ('nonzero', mock.Mock(return_value=subprocess.CompletedProcess(['git', '--version'], 1, 'git version 2.20.0\n', 'err'))),
+            ('garbage', mock.Mock(return_value=subprocess.CompletedProcess(['git', '--version'], 0, 'not a version\n', ''))),
+        ]
+        for label, run_mock in failure_modes:
+            with self.subTest(failure=label):
+                self._reset_git_version_cache()
+                err = io.StringIO()
+                with mock.patch.object(native.shutil, 'which', return_value='/synthetic/bin/git'), \
+                     mock.patch.object(native.subprocess, 'run', run_mock), \
+                     mock.patch.object(native.sys, 'stderr', err):
+                    r1 = native.bd_env({'PATH': '/synthetic/bin'})
+                    r2 = native.bd_env({'PATH': '/synthetic/bin'})
+                self.assertEqual(r1, expected_dict)
+                self.assertEqual(r2, expected_dict)
+                self.assertEqual(run_mock.call_count, 1)
+                self.assertEqual(err.getvalue(), '')
+                self.assertEqual(native._GIT_VERSION_CACHE.get('/synthetic/bin/git'), 'unknown')
+
+        # 3. Early-return paths (malformed/negative GIT_CONFIG_COUNT, beads.role already set) MUST NOT probe
+        early_envs = [
+            {'PATH': '/synthetic/bin', 'GIT_CONFIG_COUNT': 'abc', 'GIT_CONFIG_KEY_0': 'user.name', 'GIT_CONFIG_VALUE_0': 'a'},
+            {'PATH': '/synthetic/bin', 'GIT_CONFIG_COUNT': '-1', 'GIT_CONFIG_KEY_0': 'user.name', 'GIT_CONFIG_VALUE_0': 'a'},
+            {'PATH': '/synthetic/bin', 'GIT_CONFIG_COUNT': '1', 'GIT_CONFIG_KEY_0': 'beads.role', 'GIT_CONFIG_VALUE_0': 'contributor'},
+        ]
+        for env_in in early_envs:
+            with self.subTest(early=env_in['GIT_CONFIG_COUNT'] + ':' + env_in['GIT_CONFIG_KEY_0']):
+                self._reset_git_version_cache()
+                err = io.StringIO()
+                with mock.patch.object(native.shutil, 'which', return_value='/synthetic/bin/git') as mock_which, \
+                     mock.patch.object(native.subprocess, 'run') as mock_run, \
+                     mock.patch.object(native.sys, 'stderr', err):
+                    out = native.bd_env(env_in)
+                self.assertEqual(out, env_in)
+                self.assertEqual(mock_which.call_count, 0)
+                self.assertEqual(mock_run.call_count, 0)
+                self.assertEqual(err.getvalue(), '')
+
 
 if __name__ == '__main__':
     unittest.main()
