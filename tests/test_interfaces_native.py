@@ -691,9 +691,10 @@ class NativeHostOperatorInterfaceReviseTests(NativeInterfaceTests):
         prog_pending = h.request('GET', '/v1/projects/pp/program', token=self.owner)
         self.assertEqual(200, prog_pending.status, prog_pending.data)
         prog_item = next(i for i in prog_pending.data['interfaces']['items'] if i['key'] == 'iface.hostops.v1')
-        self.assertEqual(6, prog_item['pending_draft']['revision'])
-        self.assertIn('written by host operator ', prog_item['pending_draft']['attribution'])
-        self.assertTrue(prog_item['pending_draft']['attribution_verified'])
+        self.assertIsNotNone(prog_item.get('pending_draft'))
+        self.assertEqual(6, prog_item['pending_draft'].get('revision'))
+        self.assertIn('written by host operator ', prog_item['pending_draft'].get('attribution') or '')
+        self.assertTrue(prog_item['pending_draft'].get('attribution_verified'))
 
         # 9. kittrial-pscp r2 (duplicate-json-keys MUST): top-level and nested duplicate JSON keys refused
         # for draft, revise, and accept with zero native or receipt changes.

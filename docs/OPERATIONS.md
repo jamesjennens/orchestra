@@ -3588,17 +3588,27 @@ defining-area coordination authority at acceptance). Within the host operator
 trust boundary, a single configured host operator may run both `revise` and
 `accept` on the host (just as `draft` writes a direct-accepted revision 1 with
 F3 evidence); unlike web acceptance, `admin.py interface-apply` does not enforce
-two-person separation between host `revise` and host `accept`. `interface-apply`
-requires an initialized project (`.beads/metadata.json` present), refuses
-duplicate JSON keys in `--file`, and when `--state` is passed requires an
-existing regular file (never a symlink). No new web, SSH, or cross-project grant
+two-person separation between host `revise` and host `accept`. `interface-apply` requires an initialized project (`.beads/metadata.json`
+present), refuses duplicate JSON keys in `--file`, and when `--state` is passed
+requires an existing regular file (never a symlink). In addition,
+`read_json_file` translates `RecursionError` on deeply nested JSON payloads to
+a clean `ValueError` before any write across all `admin.py` commands that read
+JSON through it (including `reference-apply` and `capability-apply`, while
+strict duplicate-key decoding remains scoped to `interface-apply`; other routes
+are tracked under `kittrial-5bb.627`). No new web, SSH, or cross-project grant
 is added. Exact retries with the same `operation_id`, actor, and bytes reconcile
 idempotently; fresh `operation_id`s targeting an already-written revision are
-refused without writing a new receipt, **except** for `accept` when no prior
-accept receipt survives or the earlier acceptance evidence is inert
-(`kittrial-5bb.424` recovery: a fresh `accept` with matching `record_sha256`
-completes as a native-identical no-op and writes a replacement receipt). By
-contrast, `retire` has no receipt-lost recovery exception: a fresh
+refused without writing a new receipt, **except** for `accept` under
+`kittrial-5bb.424`:
+- **Lost receipt with matching live acceptance evidence:** a fresh `accept`
+  with matching `record_sha256` reconciles with **no native write** and writes
+  a replacement receipt.
+- **Inert earlier acceptance evidence** (for example after an acceptor
+  rotation): an eligible acceptor **appends a new acceptance comment**
+  (`interface-acceptance-v1` or the kind's acceptance record) for the existing
+  revision and writes a receipt — this is not a native no-op.
+
+By contrast, `retire` has no receipt-lost recovery exception: a fresh
 `operation_id`, a stale `record_sha256`, or a receipt-lost retry of an
 already-recorded retirement is refused, and the operator confirms the recorded
 retirement via `get`. Stuck receipts use
@@ -3613,25 +3623,37 @@ the allowlist itself.
 `attribution` on `interface-entry-v1` is a **one-way format addition** once the
 first host-operator `revise` is written in a program:
 
-1. **What breaks on downgrade:** A pre-`kittrial-pscp` kit enforces a closed
+1. **Before the first host-operator `revise` write:** take a coordinated backup
+   with `admin.py --root ROOT backup PROGRAM` and **copy that backup generation
+   aside** (for example `backups/PROGRAM*` or via `backup-copy`). Note that
+   `backups/PROGRAM` holds only a single generation that every later `backup`
+   or `backup --all` run overwrites (see the backup section above), so an
+   uncopied pre-revise backup will be replaced by routine backups.
+2. **What breaks on downgrade:** A pre-`kittrial-pscp` kit enforces a closed
    `ENTRY_FIELDS` set and fails closed on any anchor carrying `attribution`. It
    classifies that anchor as `malformed`, drops the key from `interface list`,
    and **refuses EVERY interface write in that program, including writes on
    unrelated interface keys** (`stored_owner`/`accept` fail closed whenever any
    anchor in the catalog is malformed).
-2. **Rollback choices:** Once an attributed revision exists in a program, an
+3. **Rollback choices:** Once an attributed revision exists in a program, an
    operator has exactly two options:
    - **Option A (keep this kit):** Stay on this kit (or upgrade back to it).
-   - **Option B (restore pre-write backup):** Restore the coordinated backup
-     taken before the first host-operator `revise` write (`admin.py --root ROOT
-     backup PROGRAM` taken pre-upgrade, restored with `admin.py --root ROOT
-     restore-new ...`). **Restoring that backup loses every coordination write
-     — including every interface write — recorded in that program after that
-     backup.**
-3. **No `void-record` workaround:** `admin.py void-record` covers
-   contribution-review, reference, and capability records only; it does **not**
-   cover interface records and cannot strip an attributed interface revision for
-   downgrade.
+   - **Option B (restore the preserved pre-revise backup into a new project):**
+     Restore the backup copied aside before the first host-operator `revise`
+     write using `admin.py --root ROOT restore-new PROGRAM NEW_PROJECT` (see
+     the backup/restore and cutover sections in this guide). Because
+     `restore-new` always restores into a **new, unused project name**
+     (`NEW_PROJECT`; a retired project name is never reused), operators must
+     re-point/rewrite every area's `program.member-of` link (`Program: NAME`),
+     the program's `program.area.*` links, and clients to `NEW_PROJECT`.
+     **Restoring that backup loses every coordination write — including every
+     interface write — recorded in that program after that pre-revise backup.**
+4. **Why `void-record` cannot roll back an attributed revision:** The current
+   kit routes `interface-entry` and `interface-acceptance` comments to the
+   interface kind so `admin.py void-record` can void malformed interface
+   entries, but a well-formed attributed `interface-entry-v1` revision (and any
+   live acceptance evidence) is protected and cannot be stripped with
+   `void-record` to downgrade to a pre-`kittrial-pscp` kit.
 
 Example host `revise` payload (followed by a separate `accept` naming the draft's
 `revision` and `sha256` as `record_sha256`):
