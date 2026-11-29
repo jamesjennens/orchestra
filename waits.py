@@ -44,6 +44,8 @@ METRICS_DAYS_MIN = 1
 METRICS_DAYS_MAX = 90
 WAITING_LIMIT_DEFAULT = 50
 WAITING_LIMIT_MAX = 200
+SNOOZE_DAMAGED_LIST_LIMIT = 20
+METRICS_GROUPS_PER_DAY_LIMIT = 50
 
 PROSE_WAIT_ITEMS = ('blocker', 'question', 'dependency', 'decision')
 PAGE_ELIGIBLE_OPEN_KINDS = ('question', 'decision')
@@ -1230,7 +1232,8 @@ def _review_for_row(row, task, evidence, revert_map, revert_problems, operators,
 
 def compute_waits(rows, *, now=None, project=None, registry=None, operators=None,
                   authority_state=None, journal=None, silent_hours=DEFAULT_SILENT_HOURS,
-                  lane_owners=None, ledger=None, snoozes=None, evidence=None, revert_map=None,
+                  lane_owners=None, ledger=None, snoozes=None, snooze_status=None,
+                  evidence=None, revert_map=None,
                   revert_problems=None, identity_names=None, include_closed_episodes=False):
     """Pure wait + silent-lane computation over one cached export.
 
@@ -1250,7 +1253,10 @@ def compute_waits(rows, *, now=None, project=None, registry=None, operators=None
         lane_owners = cfg.get('lane_owners') if isinstance(cfg.get('lane_owners'), dict) else {}
     if ledger is None:
         ledger = load_frozen_ledger(journal)
-    if snoozes is None:
+    if snooze_status is not None and isinstance(snooze_status, dict):
+        if snoozes is None:
+            snoozes = snooze_status.get('entries')
+    elif snoozes is None:
         snooze_status = wait_snooze.load_snoozes_with_status(journal)
         snoozes = snooze_status['entries']
     else:
@@ -1498,58 +1504,91 @@ def compute_daily_metrics(rows, *, now=None, days=DEFAULT_METRICS_DAYS, project=
             dur = max(0, int((ended - started).total_seconds()))
             _bucket(day, target)[outcome].append(dur)
 
+    targets_by_day = {}
+    for (day, target), b in by_target_raw.items():
+        targets_by_day.setdefault(day, []).append((target, b))
+
     by_target = []
-    for (day, target), b in sorted(by_target_raw.items()):
-        ans = b['answered']
-        cu = b['closed_unanswered']
-        sup = b['superseded']
-        opn = b['open_now']
-        by_target.append({
-            'day': day,
-            'waiting_on': target,
-            'waiting_on_name': names.get(target, target),
-            'answered': {
-                'count': len(ans),
-                'median_seconds': _median_seconds(ans),
-                'max_seconds': max(ans) if ans else None,
-            },
-            'closed_unanswered': {
-                'count': len(cu),
-                'max_seconds': max(cu) if cu else None,
-            },
-            'superseded': {
-                'count': len(sup),
-                'max_seconds': max(sup) if sup else None,
-            },
-            'open_now': {
-                'open_count': len(opn),
-                'open_max_seconds': max(opn) if opn else None,
-            },
-        })
+    by_target_omitted = 0
+    for day in sorted(targets_by_day):
+        day_items = targets_by_day[day]
+        day_items.sort(
+            key=lambda tb: (
+                -(len(tb[1]['open_now']) + len(tb[1]['answered']) + len(tb[1]['closed_unanswered']) + len(tb[1]['superseded'])),
+                tb[0],
+            )
+        )
+        if len(day_items) > METRICS_GROUPS_PER_DAY_LIMIT:
+            by_target_omitted += len(day_items) - METRICS_GROUPS_PER_DAY_LIMIT
+            day_items = day_items[:METRICS_GROUPS_PER_DAY_LIMIT]
+        day_items.sort(key=lambda tb: tb[0])
+        for target, b in day_items:
+            ans = b['answered']
+            cu = b['closed_unanswered']
+            sup = b['superseded']
+            opn = b['open_now']
+            by_target.append({
+                'day': day,
+                'waiting_on': target,
+                'waiting_on_name': names.get(target, target),
+                'answered': {
+                    'count': len(ans),
+                    'median_seconds': _median_seconds(ans),
+                    'max_seconds': max(ans) if ans else None,
+                },
+                'closed_unanswered': {
+                    'count': len(cu),
+                    'max_seconds': max(cu) if cu else None,
+                },
+                'superseded': {
+                    'count': len(sup),
+                    'max_seconds': max(sup) if sup else None,
+                },
+                'open_now': {
+                    'open_count': len(opn),
+                    'open_max_seconds': max(opn) if opn else None,
+                },
+            })
+
+    actors_by_day = {}
+    for (day, actor_id), durs in by_actor_raw.items():
+        actors_by_day.setdefault(day, []).append((actor_id, durs))
 
     by_actor = []
-    for (day, actor_id), durs in sorted(by_actor_raw.items()):
-        by_actor.append({
-            'day': day,
-            'actor': actor_id,
-            'actor_name': names.get(actor_id, actor_id),
-            'answered': {
-                'count': len(durs),
-                'median_seconds': _median_seconds(durs),
-                'max_seconds': max(durs) if durs else None,
-            },
-        })
+    by_actor_omitted = 0
+    for day in sorted(actors_by_day):
+        day_items = actors_by_day[day]
+        day_items.sort(key=lambda ad: (-len(ad[1]), ad[0]))
+        if len(day_items) > METRICS_GROUPS_PER_DAY_LIMIT:
+            by_actor_omitted += len(day_items) - METRICS_GROUPS_PER_DAY_LIMIT
+            day_items = day_items[:METRICS_GROUPS_PER_DAY_LIMIT]
+        day_items.sort(key=lambda ad: ad[0])
+        for actor_id, durs in day_items:
+            by_actor.append({
+                'day': day,
+                'actor': actor_id,
+                'actor_name': names.get(actor_id, actor_id),
+                'answered': {
+                    'count': len(durs),
+                    'median_seconds': _median_seconds(durs),
+                    'max_seconds': max(durs) if durs else None,
+                },
+            })
 
-    return {
+    out = {
         'schema_version': 1,
         'scope': scope,
         'days': days,
         'computed_at': _iso_utc(now_utc),
         'by_target': by_target,
         'by_actor': by_actor,
+        'by_target_omitted': by_target_omitted,
+        'by_actor_omitted': by_actor_omitted,
+        'truncated': bool(by_target_omitted or by_actor_omitted),
         'unreadable_count': len(unreadable_list),
         'unreadable': unreadable_list,
     }
+    return out
 
 
 def _bounded_int(value, name, low, high):
@@ -1572,6 +1611,8 @@ def parse_args(args):
     days = DEFAULT_METRICS_DAYS
     limit = WAITING_LIMIT_DEFAULT
     offset = 0
+    silent_limit = None
+    silent_offset = 0
     i = 0
     tokens = list(args or ())
     while i < len(tokens):
@@ -1639,6 +1680,26 @@ def parse_args(args):
                 val = tok.split('=', 1)[1]
                 i += 1
             offset = _bounded_int(val, '--offset', 0, 1000000)
+        elif tok == '--silent-limit' or tok.startswith('--silent-limit='):
+            if tok == '--silent-limit':
+                if i + 1 >= len(tokens):
+                    raise ValueError('--silent-limit requires an integer')
+                val = tokens[i + 1]
+                i += 2
+            else:
+                val = tok.split('=', 1)[1]
+                i += 1
+            silent_limit = _bounded_int(val, '--silent-limit', 1, WAITING_LIMIT_MAX)
+        elif tok == '--silent-offset' or tok.startswith('--silent-offset='):
+            if tok == '--silent-offset':
+                if i + 1 >= len(tokens):
+                    raise ValueError('--silent-offset requires an integer')
+                val = tokens[i + 1]
+                i += 2
+            else:
+                val = tok.split('=', 1)[1]
+                i += 1
+            silent_offset = _bounded_int(val, '--silent-offset', 0, 1000000)
         else:
             raise ValueError('Unknown waiting option: %r' % tok)
     if on_me and show_all:
@@ -1654,11 +1715,14 @@ def parse_args(args):
         days=days,
         limit=limit,
         offset=offset,
+        silent_limit=silent_limit,
+        silent_offset=silent_offset,
     )
 
 
 def read(rows, actor, registry, args, now=None, operators=None, journal=None,
-         scope='all', project=None, authority_state=None, identity_names=None, snoozes=None):
+         scope='all', project=None, authority_state=None, identity_names=None,
+         snoozes=None, snooze_status=None):
     """Bounded ``waiting`` read view (CLI + HTTP reuse). Plain reads never write."""
     parsed = parse_args(args)
     if now is None:
@@ -1673,7 +1737,7 @@ def read(rows, actor, registry, args, now=None, operators=None, journal=None,
     computed = compute_waits(
         rows, now=now, project=project, registry=registry, operators=operators,
         authority_state=authority_state, journal=journal, silent_hours=parsed.silent_hours,
-        identity_names=identity_names, snoozes=snoozes,
+        identity_names=identity_names, snoozes=snoozes, snooze_status=snooze_status,
     )
     resolver = computed['resolver']
     waits_list = computed['waits']
@@ -1737,10 +1801,19 @@ def read(rows, actor, registry, args, now=None, operators=None, journal=None,
         sum(1 for w in waits_list if w.get('escalation_stage') == 'project-visible')
         + sum(1 for s in silent_list if s.get('escalation_stage') == 'project-visible')
     )
+    total_silent = len(silent_list)
     page_waits = waits_list[parsed.offset:parsed.offset + parsed.limit]
     next_offset = (
         parsed.offset + parsed.limit
         if parsed.offset + parsed.limit < total_waits
+        else None
+    )
+    s_limit = parsed.silent_limit if parsed.silent_limit is not None else parsed.limit
+    s_offset = parsed.silent_offset
+    page_silent = silent_list[s_offset:s_offset + s_limit]
+    silent_next_offset = (
+        s_offset + s_limit
+        if s_offset + s_limit < total_silent
         else None
     )
     out = {
@@ -1756,17 +1829,40 @@ def read(rows, actor, registry, args, now=None, operators=None, journal=None,
         'unreached_count': unreached_count,
         'project_visible_count': project_visible_count,
         'snoozed_count': snoozed_count,
-        'silent_count': len(silent_list),
+        'silent_count': total_silent,
         'unreadable_count': len(unreadable_list),
         'items': page_waits,
-        'silent': silent_list,
+        'silent': page_silent,
         'unreadable': unreadable_list,
         'next_offset': next_offset,
+        'silent_next_offset': silent_next_offset,
     }
     if computed.get('snooze_journal_incomplete'):
         out['snooze_journal_incomplete'] = True
-    if computed.get('snooze_journal_damaged'):
-        out['snooze_journal_damaged'] = list(computed['snooze_journal_damaged'])
-    if computed.get('snooze_journal_warnings'):
-        out['snooze_journal_warnings'] = list(computed['snooze_journal_warnings'])
+    all_damaged = list(computed.get('snooze_journal_damaged') or ())
+    if all_damaged:
+        out['snooze_journal_damaged_count'] = len(all_damaged)
+        if scope == 'all':
+            out['snooze_journal_damaged'] = all_damaged[:SNOOZE_DAMAGED_LIST_LIMIT]
+            if len(all_damaged) > SNOOZE_DAMAGED_LIST_LIMIT:
+                out['snooze_journal_damaged_omitted'] = len(all_damaged) - SNOOZE_DAMAGED_LIST_LIMIT
+    raw_warnings = list(computed.get('snooze_journal_warnings') or ())
+    if raw_warnings:
+        if scope == 'all':
+            out['snooze_journal_warnings'] = raw_warnings
+        else:
+            # Restricted ('own') readers see that journal history is incomplete or damaged
+            # without exposing unrelated filenames.
+            sanitized = []
+            if computed.get('snooze_journal_incomplete'):
+                sanitized.append(
+                    'Snooze journal exceeded loader limit; active snoozes and renewal history may be incomplete.'
+                )
+            if all_damaged:
+                sanitized.append(
+                    'Snooze journal has %d unreadable or damaged file(s).' % len(all_damaged)
+                )
+            if not sanitized:
+                sanitized.append('Snooze journal history could not be read completely.')
+            out['snooze_journal_warnings'] = sanitized
     return out

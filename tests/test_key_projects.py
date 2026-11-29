@@ -159,7 +159,10 @@ class BoundEndpointTests(unittest.TestCase):
         # `decision-attest` (kittrial-5bb.454 r2) likewise, the author's own session or agent; an operator uses admin.py.
         self.assertEqual(sorted(endpoint.SERVICE_ONLY_ACTIONS), ['assignee-followon', 'assignment-roster', 'create-project', 'creation-standing', 'decision-attest',
                                                                  'delegation', 'host-coordination',
-                                                                 'host-projects', 'project-creations', 'room-decision', 'task-assign', 'task-file', 'task-release', 'web-guidance',
+                                                                 'host-projects', 'project-creations', 'room-decision', 'task-assign', 'task-file', 'task-release',
+                                                                 # kittrial-5bb.598 Slice 2: web wait-snooze action (CAP_COORDINATE).
+                                                                 'wait-snooze',
+                                                                 'web-guidance',
                                                                  'web-lifecycle', 'web-merge-slot',
                                                                  # kittrial-5bb.378: the release query and one release group; the canonical write is
                                                                  # `web-release`, which a bound key may not name directly.
@@ -171,7 +174,7 @@ class BoundEndpointTests(unittest.TestCase):
                                                                  'web-switches'])
         for action in ('create-project', 'project-creations', 'creation-standing', 'web-merge-slot',
                        'host-coordination', 'host-projects', 'web-guidance', 'web-lifecycle', 'assignment-roster', 'task-assign', 'task-release',
-                       'assignee-followon', 'task-file', 'room-decision', 'web-release', 'web-standards', 'web-switches'):
+                       'assignee-followon', 'task-file', 'room-decision', 'wait-snooze', 'web-release', 'web-standards', 'web-switches'):
             for project in ('alpha', 'beta', 'Not A Name', None):
                 with self.subTest(action=action, project=project):
                     self.refused({'project': project, 'actor': 'a', 'action': action},

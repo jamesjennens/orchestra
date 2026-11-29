@@ -86,7 +86,17 @@ function workNext(ctx, data, revisions, assigned) {
 export async function home(ctx) {
   if (!ctx.projects.length) return welcome(ctx);
   const [data, contributions] = await Promise.all([ctx.api.myWork(), myContributionsPanel(ctx)]);
-  const incomplete = data.truncated || (data.unavailable && data.unavailable.length);
+  const woy = data.waiting_on_you;
+  const waitingIncomplete = Boolean(
+    woy && typeof woy === 'object' && (
+      (Array.isArray(woy.unavailable) && woy.unavailable.length > 0)
+      || woy.partial
+      || woy.snooze_journal_incomplete
+      || woy.snooze_journal_damaged_count
+      || (Array.isArray(woy.snooze_journal_warnings) && woy.snooze_journal_warnings.length > 0)
+    )
+  );
+  const incomplete = Boolean(data.truncated || (data.unavailable && data.unavailable.length) || waitingIncomplete);
   const revisions = data.assigned.filter((t) => t.review_state === 'changes-requested');
   const assigned = data.assigned.filter((t) => t.review_state !== 'changes-requested');
   const panel = (title, count, body, note) => h('section', { class: 'panel', 'aria-labelledby': 'h-' + title.replace(/\W+/g, '') },

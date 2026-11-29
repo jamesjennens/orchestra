@@ -66,14 +66,25 @@ function snoozeNote(row) {
     selfWarn);
 }
 
+function newSnoozeRequestId() {
+  if (typeof crypto !== 'undefined' && crypto && typeof crypto.randomUUID === 'function') {
+    return 'web-' + crypto.randomUUID();
+  }
+  return 'web-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 12);
+}
+
 function snoozeForm(ctx, pid, row, onSaved) {
+  let pendingRequestId = null;
+  const resetPending = () => { pendingRequestId = null; };
   const untilInput = h('input', {
     type: 'text', name: 'until', placeholder: 'YYYY-MM-DDTHH:MM:SSZ (required, <= 7 days)',
     'aria-label': 'Snooze until (ISO-8601 with offset)',
+    oninput: resetPending,
   });
   const reasonInput = h('input', {
     type: 'text', name: 'reason', maxlength: 300, placeholder: 'Why this wait is snoozed (required)',
     'aria-label': 'Snooze reason',
+    oninput: resetPending,
   });
   const errBox = h('div', { class: 'small crit', role: 'alert', 'data-snooze-error': 'true' });
   const submit = h('button', { type: 'submit', class: 'btn' }, 'Save snooze');
@@ -84,18 +95,23 @@ function snoozeForm(ctx, pid, row, onSaved) {
       e.preventDefault();
       errBox.textContent = '';
       submit.disabled = true;
+      if (!pendingRequestId) pendingRequestId = newSnoozeRequestId();
       try {
         await ctx.api.snoozeWait(pid, {
           task: row.task,
           episode_id: row.episode_id,
           until: untilInput.value.trim(),
           reason: reasonInput.value.trim(),
+          request_id: pendingRequestId,
         });
+        pendingRequestId = null;
         untilInput.value = '';
         reasonInput.value = '';
         if (onSaved) onSaved();
       } catch (error) {
-        errBox.textContent = describe(error);
+        if (!(error && error.uncertain)) pendingRequestId = null;
+        const cid = error && error.detail && error.detail.comment_id;
+        errBox.textContent = cid ? `${describe(error)} (Audit comment: ${cid})` : describe(error);
       } finally {
         submit.disabled = false;
       }
@@ -224,6 +240,8 @@ export async function waitingPage(ctx, { pid }) {
     silent_hours: SILENT_HOURS_DEFAULT,
     cursor: null,
     stack: [],
+    silentCursor: null,
+    silentStack: [],
     days: METRICS_DAYS_DEFAULT,
   };
 
@@ -238,6 +256,7 @@ export async function waitingPage(ctx, { pid }) {
     openPanel.replaceChildren(loading('Reading open waits…'));
     const params = { filter: state.filter, silent_hours: state.silent_hours };
     if (state.cursor) params.cursor = state.cursor;
+    if (state.silentCursor) params.silent_cursor = state.silentCursor;
     let data;
     try {
       data = await ctx.api.waiting(pid, params);
@@ -253,6 +272,10 @@ export async function waitingPage(ctx, { pid }) {
     const items = data.items || [];
     const silent = data.silent || [];
     const canSnooze = Boolean(data.can_snooze);
+    const journalWarnings = Array.isArray(data.snooze_journal_warnings) ? data.snooze_journal_warnings.filter(Boolean) : [];
+    const journalDamaged = Array.isArray(data.snooze_journal_damaged) ? data.snooze_journal_damaged : [];
+    const journalDamagedCount = Number(data.snooze_journal_damaged_count || journalDamaged.length || 0);
+    const hasJournalIssue = Boolean(data.snooze_journal_incomplete || journalDamagedCount > 0 || journalWarnings.length > 0);
 
     const filterSeg = h('div', { class: 'seg', role: 'group', 'aria-label': 'Wait filter' },
       [['all', 'All waits'], ['on-me', 'Waiting on me']].map(([val, label]) =>
@@ -263,6 +286,8 @@ export async function waitingPage(ctx, { pid }) {
             state.filter = val;
             state.cursor = null;
             state.stack = [];
+            state.silentCursor = null;
+            state.silentStack = [];
             drawOpen();
           },
         }, label)));
@@ -284,16 +309,26 @@ export async function waitingPage(ctx, { pid }) {
         state.silent_hours = chosen;
         state.cursor = null;
         state.stack = [];
+        state.silentCursor = null;
+        state.silentStack = [];
         drawOpen();
       },
     }, 'Apply');
+
+    const journalBanner = hasJournalIssue
+      ? h('div', { class: 'banner warn', 'data-banner': 'snooze-journal-warning', role: 'alert' },
+        journalWarnings.length
+          ? journalWarnings.join(' ')
+          : `Snooze history is incomplete or damaged (${journalDamagedCount} file(s)); snooze status and counts may be partial.`)
+      : null;
 
     const summaryChips = h('div', { class: 'chips', 'data-waiting-summary': 'true' },
       h('span', { class: 'chip' }, `${data.total || 0} open`),
       data.overdue_count ? h('span', { class: 'chip warn' }, `${data.overdue_count} overdue`) : null,
       data.unreached_count ? h('span', { class: 'chip crit' }, `${data.unreached_count} owner NOT reached`) : null,
       data.silent_count ? h('span', { class: 'chip warn' }, `${data.silent_count} silent`) : null,
-      data.snoozed_count ? h('span', { class: 'chip' }, `${data.snoozed_count} snoozed`) : null);
+      data.snoozed_count ? h('span', { class: 'chip' }, `${data.snoozed_count} snoozed`) : null,
+      hasJournalIssue ? h('span', { class: 'chip warn' }, 'Snooze history partial') : null);
 
     const waitsList = items.length
       ? h('div', { class: 'stack', 'data-section': 'open-waits' },
@@ -302,12 +337,28 @@ export async function waitingPage(ctx, { pid }) {
         ? 'No lane is currently waiting on you in this project.'
         : 'No lane has an open wait right now.');
 
-    const silentSection = silent.length
+    const silentTotal = Number(data.silent_count ?? silent.length);
+    const silentPager = (state.silentStack.length || data.silent_next_cursor)
+      ? h('div', { class: 'pager', 'data-pager': 'silent-lanes' },
+        h('span', { class: 'num' }, `${silent.length} of ${silentTotal}`),
+        h('div', { class: 'actions' },
+          h('button', {
+            type: 'button', disabled: !state.silentStack.length,
+            onclick: () => { state.silentCursor = state.silentStack.pop() || null; drawOpen(); },
+          }, 'Previous'),
+          h('button', {
+            type: 'button', disabled: !data.silent_next_cursor,
+            onclick: () => { state.silentStack.push(state.silentCursor); state.silentCursor = data.silent_next_cursor; drawOpen(); },
+          }, 'Next')))
+      : null;
+
+    const silentSection = (silent.length || silentTotal > 0)
       ? h('div', { class: 'stack', 'data-section': 'silent-lanes' },
         h('div', { class: 'panel-head' },
-          h('h3', { class: 'small' }, 'Silent lanes ', h('span', { class: 'nav-count' }, String(silent.length))),
+          h('h3', { class: 'small' }, 'Silent lanes ', h('span', { class: 'nav-count' }, String(silentTotal))),
           h('span', { class: 'small muted' }, `Held tasks with no holder activity for >= ${data.silent_hours || state.silent_hours} h`)),
-        silent.map((row) => waitRowCard(ctx, pid, row, { canSnooze, onSnoozed: drawOpen })))
+        silent.map((row) => waitRowCard(ctx, pid, row, { canSnooze, onSnoozed: drawOpen })),
+        silentPager)
       : null;
 
     const pager = (state.stack.length || data.next_cursor)
@@ -329,13 +380,14 @@ export async function waitingPage(ctx, { pid }) {
         h('h2', { class: 'small' }, 'Open waits'),
         filterSeg),
       h('div', { class: 'panel-body stack' },
+        journalBanner,
         summaryChips,
         h('details', { class: 'fold' },
           h('summary', null, 'Silent threshold ', h('span', { class: 'fold-hint' }, `${state.silent_hours} h`)),
           h('div', { class: 'fold-body toolbar' }, silentInput, silentApply, silentMsg))),
       waitsList,
-      silentSection,
-      pager);
+      pager,
+      silentSection);
   }
 
   let metricsReads = 0;
@@ -449,18 +501,43 @@ export function waitingOnYouPanel(ctx, waiting) {
   const silent = waiting.silent || [];
   const total = Number(waiting.total || 0);
   const silentCount = Number(waiting.silent_lanes_count || silent.length || 0);
-  if (!total && !silentCount && !items.length && !silent.length) return null;
+  const unavailable = Array.isArray(waiting.unavailable) ? waiting.unavailable : [];
+  const warnings = Array.isArray(waiting.snooze_journal_warnings) ? waiting.snooze_journal_warnings.filter(Boolean) : [];
+  const partial = Boolean(
+    unavailable.length > 0
+    || waiting.partial
+    || waiting.snooze_journal_incomplete
+    || waiting.snooze_journal_damaged_count
+    || warnings.length > 0
+  );
+  if (!total && !silentCount && !items.length && !silent.length && !partial) return null;
   const chips = [
-    h('span', { class: 'nav-count' }, String(total + silentCount)),
+    partial
+      ? h('span', { class: 'chip warn', 'data-waiting-partial': 'true' }, unavailable.length ? 'Unavailable' : 'Partial')
+      : h('span', { class: 'nav-count' }, String(total + silentCount)),
     waiting.overdue_count ? h('span', { class: 'chip warn' }, `${waiting.overdue_count} overdue`) : null,
     waiting.unreached_count ? h('span', { class: 'chip crit' }, `${waiting.unreached_count} owner NOT reached`) : null,
     silentCount ? h('span', { class: 'chip warn' }, `${silentCount} silent`) : null,
     waiting.snoozed_count ? h('span', { class: 'chip' }, `${waiting.snoozed_count} snoozed`) : null,
   ].filter(Boolean);
+  const notices = [];
+  if (unavailable.length) {
+    const names = unavailable.map((u) => (u && u.project) || 'unknown').join(', ');
+    notices.push(`Waiting status unavailable for: ${names}.`);
+  }
+  if (warnings.length) {
+    notices.push(warnings.join(' '));
+  } else if (partial && !unavailable.length) {
+    notices.push('Snooze history is incomplete or damaged; waiting counts may be partial.');
+  }
+  const noticeBanner = notices.length
+    ? h('div', { class: 'banner warn', 'data-waiting-unavailable': 'true', role: 'alert' }, notices.join(' '))
+    : null;
   return h('section', { class: 'panel', 'data-panel': 'waiting-on-you', 'aria-labelledby': 'h-waiting-on-you' },
     h('div', { class: 'panel-head' },
       h('h2', { id: 'h-waiting-on-you', class: 'small' }, 'Waiting on you ', ...chips),
       h('span', { class: 'small muted' }, 'Oldest first across your projects')),
+    noticeBanner,
     items.map((row) => waitRowCard(ctx, row.project, row, { canSnooze: false, showProject: true })),
     silent.map((row) => waitRowCard(ctx, row.project, row, { canSnooze: false, showProject: true })));
 }

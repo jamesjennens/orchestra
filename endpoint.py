@@ -1053,29 +1053,48 @@ def key_project_refusal(request,key_projects):
         raise ValueError('Unknown/uninitialized project')
 
 def _ssh_snooze_identity(actor,operators,key_principal,owners=None):
-    """Verify SSH waiting-snooze authority and return the verified snooze actor identity.
+    """Verify SSH waiting-snooze authority and return ``(verified_actor, verified_principal)``.
 
-    Uses the kit's single operator rule (``listed_operator_actor``) instead of
-    ``lanes_scope_for``, refusing non-operator actors on unbound and project-only keys
-    and binding snooze identity to ``key_principal`` when a key principal is configured
-    so self-declared ``--actor`` cannot evade anti-self-suppression.
+    Requires a principal-bound SSH key (``--key-principal``): unbound and project-only keys
+    are refused (403) so a self-declared ``--actor`` can never claim operator standing or
+    evade anti-self-suppression. Verifies that ``actor`` is bound to ``key_principal`` in the
+    project's session ownership map (matching ``key_principal_refusal``) and checks operator
+    standing on that verified actor through ``review_workflow.listed_operator_actor``.
     """
     import wait_snooze
-    from review_workflow import listed_operator_actor
-    effective = key_principal if key_principal is not None else actor
-    if not effective or not listed_operator_actor(effective, operators, owners):
+    from review_workflow import listed_operator_actor, owner_map
+    if not isinstance(key_principal, str) or not key_principal:
+        raise wait_snooze.SnoozeRefusal(
+            403, 'A principal-bound SSH key (--key-principal) is required to snooze a wait over SSH. Nothing was written.'
+        )
+    if not isinstance(actor, str) or not actor:
+        raise wait_snooze.SnoozeRefusal(
+            403, 'A verified registered actor is required to snooze a wait over SSH. Nothing was written.'
+        )
+    try:
+        mapping = owner_map(owners)
+    except (ValueError, OSError):
+        raise wait_snooze.SnoozeRefusal(
+            403, 'The project session registry cannot be read to verify SSH snooze identity. Nothing was written.'
+        ) from None
+    if not isinstance(mapping, dict) or mapping.get(actor) != key_principal:
+        raise wait_snooze.SnoozeRefusal(
+            403, 'This SSH key is not bound to actor %s in this project. Nothing was written.' % actor
+        )
+    if not listed_operator_actor(actor, operators, mapping):
         raise wait_snooze.SnoozeRefusal(
             403, 'Listed operator authority required to snooze a wait over SSH. Nothing was written.'
         )
-    return effective
+    return actor, key_principal
 
 
-def lanes_scope_for(actor,operators,key_principal,owners=None):
+def lanes_scope_for(actor,operators,key_principal,owners=None,key_projects=None):
     """The lanes read's route isolation (kittrial-5bb.263): ``'all'`` or ``'own'``.
 
-    The host route (no bound key: ``key_principal`` is None) and a key bound to an operator
-    may see every lane; any other bound key is a contributor route and sees only its own
-    lane's row. What counts as an operator is the kit's ONE definition,
+    The host route (no bound key: ``key_principal`` is None and ``key_projects`` is None)
+    and a key bound to an operator may see every lane; a project-only key (``key_projects``
+    set without ``key_principal``) and any other bound key are contributor routes and see
+    only their own lane's row. What counts as an operator is the kit's ONE definition,
     ``review_workflow.listed_operator_actor``: an actor on the installation's operator
     allowlist, or an actor bound to a listed operator's principal (kittrial-5bb.263
     review ``operator-definition-and-web-scope``). ``owners`` is that actor -> principal
@@ -1087,7 +1106,7 @@ def lanes_scope_for(actor,operators,key_principal,owners=None):
     the next.
     """
     if key_principal is None:
-        return 'all'
+        return 'own' if key_projects is not None else 'all'
     from review_workflow import listed_operator_actor
     try:
         allowed=listed_operator_actor(actor,operators,owners)
@@ -1744,7 +1763,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                 import sessions
                 return sessions.owners(path)
             lanes_owners=load_lanes_owners
-        lanes_scope=lanes_scope_for(actor,operators,key_principal,lanes_owners)
+        lanes_scope=lanes_scope_for(actor,operators,key_principal,lanes_owners,key_projects=key_projects)
         # A caller may ASK for the contributor view of the lanes board (kittrial-5bb.263
         # section 4): the web service calls this endpoint without a bound key, so its own
         # route asks for `own` explicitly when its viewer is neither an owner nor a
@@ -3496,7 +3515,10 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
             return stdout
         runner=NativeRunner(snooze_run, project=path)
         def refused(error):
-            return {'returncode':2,'stdout':'','stderr':str(error)+'\n','snooze_status':error.status}
+            out={'returncode':2,'stdout':'','stderr':str(error)+'\n','snooze_status':error.status}
+            if getattr(error,'comment_id',None) is not None:
+                out['comment_id']=error.comment_id
+            return out
         if is_cli_snooze:
             try:
                 body=wait_snooze.parse_cli_snooze_args(request.get('args',[]))
@@ -3508,6 +3530,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                 return refused(wait_snooze.SnoozeRefusal(422,'Snooze request must be a JSON object. Nothing was written.'))
         authority=request.get('authority') if isinstance(request.get('authority'),dict) else {}
         verified_actor = [actor]
+        verified_principal = [None]
         def snooze_authority():
             if authority_config is not None or not is_cli_snooze:
                 if not verified_web_authority(request,authority_config,CAP_COORDINATE,name):
@@ -3515,9 +3538,11 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
             else:
                 import sessions
                 ops=configured_operators(root)
-                verified_actor[0] = _ssh_snooze_identity(
+                eff_a, eff_p = _ssh_snooze_identity(
                     actor, ops, key_principal, lambda: sessions.owners(path),
                 )
+                verified_actor[0] = eff_a
+                verified_principal[0] = eff_p
         def snooze_effect():
             try:
                 now=datetime.now(timezone.utc)
@@ -3564,7 +3589,8 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                     return wait_snooze.parse_comment_add_id(out)
                 result=wait_snooze.apply(
                     req_body, actor=eff_actor, actor_display=eff_display,
-                    caller_user_id=user_id, wait_record=found, now=now, journal=path,
+                    caller_user_id=user_id, caller_principal=verified_principal[0],
+                    wait_record=found, now=now, journal=path,
                     resolver=computed['resolver'], authority_state=state, project=name,
                     is_human_project_owner=is_human_owner, write_comment=write_comment,
                     task_comments=task_comments,
