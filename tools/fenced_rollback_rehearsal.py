@@ -3,10 +3,21 @@
 
     python3 tools/fenced_rollback_rehearsal.py --scratch /path/to/new/empty/folder [--older COMMIT]
 
-It never touches a running office: everything lives under --scratch, which must not exist yet or be
-empty, the web services it starts listen on 127.0.0.1 on a free port for the length of one request,
-and HOME and TMPDIR point into the scratch folder. It needs git and this kit's repository (for the
-older kit, by ``git archive``). It deletes nothing; remove the scratch folder yourself afterwards.
+It never touches a running office or this checkout (kittrial-5bb.607 r2, item 5):
+
+- ``--scratch`` must be an absolute path, not a symlink and with no symlink among its parents, outside this
+  kit's checkout, and new or empty. ``--older`` must be a full 40-hex commit that git calls a commit.
+- Both kits run from copies under ``--scratch``: the older one from ``git archive <older>``, this one from
+  ``git archive HEAD`` (so what is committed is rehearsed, not the working tree). The archives are extracted with
+  tarfile's ``data`` filter, or, on a Python without it, member by member: regular files and folders only, a
+  relative path with no ``..``, inside the destination.
+- Each step is its own ``python -I -B`` process (PYTHONDONTWRITEBYTECODE=1 too), with HOME, TMPDIR and its working
+  folder in the scratch folder, so no ``__pycache__`` is written anywhere and nothing is imported from the checkout.
+- No secret is on a command line: each step reads its job from a JSON file, mode 0600 in the scratch folder, and
+  deletes it before it does anything else.
+- The web services it starts listen on 127.0.0.1 on a free port for the length of one request.
+
+It needs git and this kit's repository. It deletes nothing of its own output; remove the scratch folder yourself.
 
 The steps, each run as its own Python process:
 
@@ -32,10 +43,11 @@ if sys.version_info < (3, 10):
 import argparse
 import json
 import os
+import re
 import secrets
 import subprocess
 import tarfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 KIT = Path(__file__).resolve().parents[1]
 OLDER = 'b1f2356cdc53a0283b083577ed3113b56e64d568'
@@ -63,12 +75,19 @@ def ask(service, method, path, token=None, body=None):
         httpd.server_close()
 '''
 
-ISSUE = r'''
-import json, sys
+JOB = r'''
+import json, os, sys
+_job_path = sys.argv[2]
+with open(_job_path, encoding='utf-8') as _handle:
+    job = json.load(_handle)
+os.unlink(_job_path)
 sys.path.insert(0, sys.argv[1])
+'''
+
+ISSUE = JOB + r'''
 from http_auth import Service, Store
 ''' + SERVE + r'''
-state, password = sys.argv[2], sys.argv[3]
+state, password = job['state'], job['password']
 Service.bootstrap_superuser(Store(state), 'rehearsal-admin', password)
 service = Service(Store(state), public_url='https://rehearsal.invalid')
 _, session = ask(service, 'POST', '/v1/sessions', body={'username': 'rehearsal-admin', 'password': password})
@@ -88,12 +107,10 @@ print(json.dumps({'step': 'issue', 'project': pid, 'rooms': made['Scribe'], 'pla
                   'plain_tasks': ask(service, 'GET', '/v1/projects/%s/tasks' % pid, made['Plain'])[0]}))
 '''
 
-OLDER_STEP = r'''
-import json, sys
-sys.path.insert(0, sys.argv[1])
+OLDER_STEP = JOB + r'''
 from http_auth import Service, Store, HttpError
 ''' + SERVE + r'''
-state, password, project, token = sys.argv[2:6]
+state, password, project, token = job['state'], job['password'], job['project'], job['token']
 service = Service(Store(state), public_url='https://rehearsal.invalid')
 try:
     service.authenticate(token)
@@ -106,13 +123,11 @@ kept = sorted(key for key in json.load(open(state)) if key.startswith('fenced_')
 print(json.dumps({'step': 'older', 'lookup': looked, 'tasks': tasks, 'kept': kept}))
 '''
 
-FORWARD = r'''
-import json, sys
-sys.path.insert(0, sys.argv[1])
+FORWARD = JOB + r'''
 import admin
 from http_auth import Service, Store, HttpError
 ''' + SERVE + r'''
-state, project, token = sys.argv[2:5]
+state, project, token = job['state'], job['project'], job['token']
 def status():
     try:
         Service(Store(state), public_url='https://rehearsal.invalid').authenticate(token)
@@ -131,13 +146,88 @@ print(json.dumps({'step': 'forward', 'suspended': suspended, 'before_confirm': b
 '''
 
 
-def run(code, kit, scratch, *arguments):
-    environment = dict(os.environ, HOME=str(scratch / 'home'), TMPDIR=str(scratch / 'tmp'))
-    done = subprocess.run([sys.executable, '-I', '-c', code, str(kit)] + [str(a) for a in arguments],
-                          capture_output=True, text=True, timeout=900, env=environment, cwd=str(scratch))
+COMMIT = re.compile(r'[0-9a-f]{40}')
+
+
+def write_job(scratch, job):
+    """The step's job, secrets included, in a new 0600 file in the scratch folder; the step deletes it."""
+    path = scratch / 'jobs' / ('job-%s.json' % secrets.token_hex(8))
+    descriptor = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, 'w', encoding='utf-8') as handle:
+        json.dump({key: str(value) for key, value in job.items()}, handle)
+    return path
+
+
+def run(code, kit, scratch, job):
+    environment = dict(os.environ, HOME=str(scratch / 'home'), TMPDIR=str(scratch / 'tmp'), PYTHONDONTWRITEBYTECODE='1')
+    environment.pop('PYTHONPATH', None)
+    path = write_job(scratch, job)
+    try:
+        done = subprocess.run([sys.executable, '-I', '-B', '-c', code, str(kit), str(path)],
+                              capture_output=True, text=True, timeout=900, env=environment, cwd=str(scratch / 'tmp'))
+    finally:
+        if path.exists():
+            path.unlink()
     if done.returncode != 0:
         raise SystemExit('A step failed:\n' + done.stderr[-4000:])
     return json.loads(done.stdout.strip().splitlines()[-1])
+
+
+def scratch_folder(text):
+    """The checked --scratch folder, or SystemExit naming the rule it breaks (nothing is created then)."""
+    given = Path(text)
+    if not given.is_absolute():
+        raise SystemExit('--scratch must be an absolute path; nothing was changed.')
+    for part in [given] + list(given.parents):
+        if part.is_symlink():
+            raise SystemExit('--scratch must not be or lie under a symlink (%s is one); nothing was changed.' % part)
+    resolved = Path(os.path.realpath(str(given)))
+    kit = Path(os.path.realpath(str(KIT)))
+    if resolved == kit or kit in resolved.parents:
+        raise SystemExit('--scratch must be outside this kit\'s checkout; nothing was changed.')
+    if resolved.exists() and (not resolved.is_dir() or any(resolved.iterdir())):
+        raise SystemExit('%s is not empty: give a new folder; nothing was changed.' % resolved)
+    return resolved
+
+
+def older_commit(text):
+    """The checked --older commit: a full 40-hex id that git calls a commit; never a ref or an option."""
+    if not COMMIT.fullmatch(text or ''):
+        raise SystemExit('--older must be a full 40-hex commit id; nothing was changed.')
+    done = subprocess.run(['git', '-C', str(KIT), 'cat-file', '-t', text], capture_output=True, text=True, timeout=120)
+    if done.returncode != 0 or done.stdout.strip() != 'commit':
+        raise SystemExit('--older %s is not a commit in this repository; nothing was changed.' % text)
+    return text
+
+
+def extract(archive, destination):
+    """Extract a git archive into ``destination``: the data filter, or the same rules by hand."""
+    destination.mkdir(parents=True)
+    with tarfile.open(archive) as bundle:
+        if hasattr(tarfile, 'data_filter'):
+            bundle.extractall(destination, filter='data')
+            return
+        root = os.path.realpath(str(destination))
+        members = []
+        for member in bundle.getmembers():
+            name = PurePosixPath(member.name)
+            target = os.path.realpath(os.path.join(root, member.name))
+            if not (member.isfile() or member.isdir()) or name.is_absolute() or '..' in name.parts or \
+                    not (target == root or target.startswith(root + os.sep)):
+                raise SystemExit('The archive holds %r, which is not a plain file or folder inside it; stopped.'
+                                 % member.name)
+            members.append(member)
+        bundle.extractall(destination, members=members)
+
+
+def archive_into(commit, scratch, name):
+    archive = scratch / 'tmp' / (name + '.tar')
+    with open(archive, 'wb') as handle:
+        subprocess.run(['git', '-C', str(KIT), 'archive', '--format=tar', commit], stdout=handle, check=True,
+                       timeout=600)
+    extract(archive, scratch / name)
+    archive.unlink()
+    return scratch / name
 
 
 def main(argv=None):
@@ -145,22 +235,21 @@ def main(argv=None):
     parser.add_argument('--scratch', required=True, help='a folder that does not exist yet, or is empty')
     parser.add_argument('--older', default=OLDER, help='the older kit commit (default b1f2356c)')
     options = parser.parse_args(argv)
-    scratch = Path(options.scratch).resolve()
-    if scratch.exists() and any(scratch.iterdir()):
-        raise SystemExit('%s is not empty: give a new folder; nothing was changed.' % scratch)
-    for name in ('home', 'tmp', 'state', 'older'):
-        (scratch / name).mkdir(parents=True, exist_ok=True)
-    archive = scratch / 'older.tar'
-    with open(archive, 'wb') as handle:
-        subprocess.run(['git', '-C', str(KIT), 'archive', '--format=tar', options.older], stdout=handle, check=True)
-    with tarfile.open(archive) as bundle:
-        bundle.extractall(scratch / 'older')
-    archive.unlink()
+    scratch = scratch_folder(options.scratch)
+    older_kit = older_commit(options.older)
+    current_kit = subprocess.run(['git', '-C', str(KIT), 'rev-parse', 'HEAD'], capture_output=True, text=True,
+                                 check=True, timeout=120).stdout.strip()
+    scratch.mkdir(parents=True, exist_ok=True)
+    for name in ('home', 'tmp', 'state', 'jobs'):
+        (scratch / name).mkdir(mode=0o700)
+    older_dir = archive_into(older_kit, scratch, 'older')
+    current_dir = archive_into(current_kit, scratch, 'current')
     state = scratch / 'state' / 'http-state.json'
     password = 'rehearsal-' + secrets.token_hex(12)
-    issued = run(ISSUE, KIT, scratch, state, password)
-    older = run(OLDER_STEP, scratch / 'older', scratch, state, password, issued['project'], issued['rooms'])
-    forward = run(FORWARD, KIT, scratch, state, issued['project'], issued['rooms'])
+    issued = run(ISSUE, current_dir, scratch, {'state': state, 'password': password})
+    older = run(OLDER_STEP, older_dir, scratch, {'state': state, 'password': password, 'project': issued['project'],
+                                             'token': issued['rooms']})
+    forward = run(FORWARD, current_dir, scratch, {'state': state, 'project': issued['project'], 'token': issued['rooms']})
     for step in (dict(issued, rooms='(secret)', plain='(secret)'), older, forward):
         print(json.dumps(step))
     good = (issued['rooms_tasks'] == 403 and issued['plain_tasks'] == 200
@@ -168,7 +257,8 @@ def main(argv=None):
             and older['kept'] == ['fenced_credential_tokens', 'fenced_credentials']
             and forward['suspended'] and forward['before_confirm'] == 401
             and forward['after_confirm'] == 200 and forward['tasks'] == 403)
-    print('REHEARSAL %s (scratch %s; remove it when done)' % ('PASSED' if good else 'FAILED', scratch))
+    print('REHEARSAL %s (older %s, current %s; scratch %s; remove it when done)'
+          % ('PASSED' if good else 'FAILED', older_kit[:12], current_kit[:12], scratch))
     return 0 if good else 1
 
 

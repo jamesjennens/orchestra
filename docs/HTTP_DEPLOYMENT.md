@@ -106,19 +106,39 @@ a rollback. So a credential whose scope is **fenced** is kept where an older kit
   - revocation, expiry, a disabled agent and the issuer's membership are checked live, as for any
     credential.
 - **After another kit wrote the state.** While the state holds fenced credentials, this kit keeps a record
-  beside the file, `<state>.writer.json` (mode 0600). The record holds the sha256 of the text it last wrote,
-  and of the one it is about to write. A state file with any other text was written or restored by
-  another kit, for example after a rollback. This kit then **suspends every fenced credential**: each
+  beside the file, `<state>.writer.json` (mode 0600, schema 2). It names what this kit last wrote, as the file's
+  sha256 AND its identity on disk: device, inode, size and mtime (`os.stat`, taken after the file is closed and
+  replaced). Before each replace it names the file it trusted and the new one; after the replace, the new one
+  alone. A state file it does not name was written or restored by another kit: every kit writer replaces the
+  file, so even an older kit's restore of byte-equal content has a new inode and mtime. This kit then
+  **suspends every fenced credential** and saves that at once, with one `credential.suspend` audit event: each
   answers `401` "This credential is suspended …" until an operator, with the service stopped, runs
-  `admin.py fenced-credentials confirm` (they work again) or `admin.py fenced-credentials revoke`. The same
-  happens when the record is missing and the state holds fenced credentials. That is the fail-closed
-  side: every roll-forward after a rollback needs this one decision.
+  `admin.py fenced-credentials confirm` (they work again) or `admin.py fenced-credentials revoke`. A suspended
+  credential stays on the agent's page as **Suspended**, is not extended (`409`) and is never pruned until then.
+  The same happens when the record is missing, damaged or of r1's schema 1. That is the fail-closed side: every
+  roll-forward after a rollback needs this one decision.
+- **What the record cannot tell, and what it fails closed on:**
+  - It is not keyed: it stops an unaware older kit, not a person who can already write the state file.
+  - `mv` of the state file and its record within one filesystem keeps the identity, so a moved office is
+    trusted (the bytes and the file are this kit's).
+  - Every hand copy makes a new file, so it suspends: `install -m 0600 <RESTORED_STATE> …/http-state.json`
+    (the hand restore in section 8, "Backup, restore and rollback"), and `cp -a` / `rsync -a` of the office or its
+    backups to a new disk (docs/OPERATIONS.md, "Copy a completed, quiescent backup pair off-machine"), even
+    though those keep the mtime. Confirm or revoke after each.
+  - Where the filesystem reports inode 0 for every file, the identity is device, size and mtime. There a copy
+    that keeps the mtime onto the same device is trusted when the mtime is coarse enough to match.
 - **Restores:** `restore-new --restore-http-state --credentials revoke` revokes fenced credentials too, and
-  checks both fenced keys before anything is written. This kit's own restore writes the record for the text
-  it restores, so it is not taken for another kit's.
-- **Rehearsal:** `tools/fenced_rollback_rehearsal.py --scratch NEW_EMPTY_FOLDER` issues a rooms-only
+  refuses, before anything is written, a fenced partition the load would refuse (not a map of id to record; an
+  id or a token on both sides; a token that names no record on its side) and one that breaks its rules (a
+  fenced scope among the ordinary credentials, an ordinary one among the fenced, a fenced credential of no
+  agent). This kit's own restore writes the record for the file it restores, so it is not taken for another
+  kit's, and `--credentials keep` counts the fenced credentials on their own line.
+- **Rehearsal:** `tools/fenced_rollback_rehearsal.py --scratch /ABSOLUTE/NEW_EMPTY_FOLDER` issues a rooms-only
   credential, has the older kit (b1f2356c by default) answer 401 for it and write the state, and shows the
-  suspension and the confirmation, all under the scratch folder and on 127.0.0.1 only.
+  suspension and the confirmation. Both kits run from `git archive` copies under the scratch folder (this one
+  from `HEAD`), each step as `python -I -B` with its secrets in a 0600 job file it deletes, on 127.0.0.1 only.
+  It refuses a relative or symlinked folder, one inside the checkout or not empty, and an `--older` that is
+  not a full commit id.
 
 ## Guidance and onboarding disclosure
 
@@ -3491,6 +3511,10 @@ sudo -u <SERVICE_USER> python3 admin.py --root <RUNTIME_ROOT> restore-new <PROJE
 sudo systemctl start orchestra-http
 curl -fsS http://127.0.0.1:8443/healthz          # {"service":"orchestra-office","version":"...","build_id":"...","status":"ok"}
 ```
+
+A state put back this way is a new file, so when it holds fenced credentials (kittrial-5bb.607) the service
+suspends them at its next start: with the service stopped again, run `admin.py fenced-credentials confirm`
+or `revoke` (section "Fenced credentials" above).
 
 `restore-new` validates the operation-store snapshot first (read-only open,
 `PRAGMA quick_check`, the `operations` and `meta` tables) and refuses a corrupt
