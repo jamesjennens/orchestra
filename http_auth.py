@@ -3667,8 +3667,10 @@ class Service:
         moment = self._expiry_now() if moment is None else moment
         owner_sees_path = bool(principal.superuser or
                                principal.user_id == agent['owner'])
-        credentials = None if credential_ids is None else self._roster_credentials(agent, credential_ids)
-        scopes, source = self.agent_scopes(agent, moment=moment, credentials=credentials)
+        credential_args = {}
+        if credential_ids is not None:
+            credential_args['credentials'] = self._roster_credentials(agent, credential_ids)
+        scopes, source = self.agent_scopes(agent, moment=moment, **credential_args)
         view = {
             'id': agent['id'], 'name': agent['name'], 'owner': agent['owner'],
             'owner_display_name': self._owner_name(agent['owner']),
@@ -3686,7 +3688,7 @@ class Service:
             'last_seen_at': agent.get('last_seen_at'),
             # Every credential that works (at most AGENT_MAX_CREDENTIALS) and the newest few that
             # do not; ``working`` says which is which (an expired one is not ``revoked``).
-            'credentials': self._agent_credentials_shown(agent, moment=moment, credentials=credentials),
+            'credentials': self._agent_credentials_shown(agent, moment=moment, **credential_args),
             # What the agent may do, which is what a new credential for it carries when no list
             # is sent (kittrial-5bb.208); null when nothing says. ``scopes_source``: ``set`` (kept on
             # the agent record: given when it was made or by a renewal that sent a list),
@@ -3703,7 +3705,7 @@ class Service:
             # the same; else []. A read for whoever reads the agent record: its account, a
             # superuser, and the agent itself on /v1/agents/me. It says only that they differ:
             # an account may have narrowed its agent on purpose and left the older credential.
-            'scopes_differ': self.agent_scope_differences(agent, moment=moment, credentials=credentials),
+            'scopes_differ': self.agent_scope_differences(agent, moment=moment, **credential_args),
         }
         if agent.get('created_by'):
             view['created_by'] = agent['created_by']
