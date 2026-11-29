@@ -117,6 +117,13 @@ class BlockingWaitTests(grants.Grants):
             [{'id': 't', 'comments': [{'id': '1', 'author': 'x', 'text': lane_state.PREFIX + '{}'}]}], 'me'))
         self.assertEqual(quiet['fingerprint'], self.baseline()['fingerprint'])
 
+    def test_comment_scope_distinguishes_sublabels_and_prefix_lookalikes(self):
+        rows = [{'id': 't', 'comments': [
+            {'id': str(i), 'author': author, 'text': 'ordinary comment'}
+            for i, author in enumerate(('lane', 'lane/build/test', 'lane-build', 'lanes'))]}]
+        self.assertEqual(['2', '3'], [p['comment'] for p in waiting.comment_pointers(rows, 'lane')])
+        self.assertEqual(['1', '2', '3'], [p['comment'] for p in waiting.comment_pointers(rows, 'lane/review')])
+
     def test_the_newest_comment_wakes_even_when_it_ties_and_falls_out_of_the_bound(self):
         import random
         def rows(tasks):

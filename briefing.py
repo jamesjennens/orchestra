@@ -1090,7 +1090,7 @@ def comment_author_allowed(author, operators=None, owners=None, authority=None, 
 
 
 def qualifying_other_comments(entries, owner, selected=None, acknowledged=None, authority=None,
-                              predicate=None, allow_reserved=False):
+                              predicate=None, allow_reserved=False, comment_caller=None):
     """Shared other-party comment selection over an already ordered activity snapshot.
 
     Used by both ``pending_other_comments`` (``whose_move``) and ``waits.py`` so both
@@ -1109,7 +1109,8 @@ def qualifying_other_comments(entries, owner, selected=None, acknowledged=None, 
         entry for entry in remaining
         if entry.get('kind') == 'comment'
         and isinstance(entry.get('body'), str) and bool(entry['body'].strip())
-        and (allow_reserved or reserved_match(entry.get('body')) is None)
+        and (other_plain_comment(entry.get('author'), entry['body'], comment_caller)
+             if comment_caller is not None else (allow_reserved or reserved_match(entry['body']) is None))
         and not same_activity_actor(entry.get('author'), owner)
         and authority is not None and authority(entry.get('author'))
         and (selected_ids is None or entry['entry_id'] in selected_ids)
@@ -1125,12 +1126,9 @@ def pending_other_comments(entries, owner, selected=None, acknowledged=None, aut
     predicate. Reserved records and unknown bodies are never plain comments.
     A validated response consumes through its entry in that same snapshot.
     """
-    predicate = None
-    if comment_caller is not None:
-        predicate = lambda entry: other_plain_comment(entry.get('author'), entry.get('body'), comment_caller)
     return bool(qualifying_other_comments(
         entries, owner, selected=selected, acknowledged=acknowledged, authority=authority,
-        predicate=predicate))
+        comment_caller=comment_caller))
 
 
 def checkpoint_snapshot(rows, row, state):
@@ -1177,7 +1175,7 @@ def coordinator_comment_baseline(checkpoints, owner, caller):
 
 def coordinator_comment_fields(row, caller, checkpoint_at=None, coverage='unknown', entries=()):
     """Project just the caller-relative facts for an opted-in coordinator trigger."""
-    comments = [entry for entry in entries if entry.get('kind') == 'comment'
+    comments = [entry for entry in entries if entry.get('kind') == 'comment' and entry.get('issue_id') == row['id']
                 and other_plain_comment(entry.get('author'), entry.get('body'), caller)]
     newest = max(comments, key=entry_order_key, default=None)
     digest = fields_digest(row)

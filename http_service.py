@@ -2774,7 +2774,6 @@ class InProcessBackend:
         last=saved[-1] if isinstance(saved,list) and saved and isinstance(saved[-1],dict) else None
         unreadable=saved is not None and (not isinstance(saved,list) or
                    (bool(saved) and (last is None or not isinstance(last.get('open_items'),list))))
-        at=last.get('created_at') if last and not unreadable else None
         # The superseding-redelivery fact of the canonical row (kittrial-5bb.253 item 1), so
         # the next-actions answer can hand it to `review_move` as the `work` row does.
         open_requests=[r for r in review['requests'] if r['status']=='open']
@@ -2782,7 +2781,17 @@ class InProcessBackend:
         # The one rule from work.py, not a copy (kittrial-5bb.264 item 4).
         from work import is_redelivery
         from briefing import MARKER_DIGEST, WAKE_NO_CHECKPOINT, fields_digest
-        redelivered=is_redelivery(contribution_id, open_requests)
+        fields = {
+            'assignee_comment_pending': not unreadable and self._assignee_comment_pending(task, comment_caller),
+            'pending_change_requests': [r['id'] for r in open_requests][:20],
+            'open_items': None if unreadable else (len(last['open_items']) if last else 0),
+            'blocking_items': None if unreadable else sum(item.get('kind') in ('blocker', 'dependency')
+                                                          for item in last['open_items'] if isinstance(item, dict)) if last else 0,
+            'redelivered': is_redelivery(contribution_id, open_requests),
+        }
+        if comment_caller is not None:
+            fields.update(self._coordinator_comment_fields(task, saved, unreadable, comment_caller))
+            return fields
         # This disposable model keeps no per-entry checkpoint digests, so its coverage
         # is unknown and the stable marker is honestly null (kittrial-5bb.351); the
         # counts are the same summary its brief route already answers with.
@@ -2790,17 +2799,7 @@ class InProcessBackend:
         # checkpoint; the position fields (open items, checkpoint_at) stay the newest record's.
         base=self._own_baseline_checkpoint(task,saved,last) if last and not unreadable else None
         activity=self._agent_activity_summary(task,base) if base else None
-        if comment_caller is None:
-            pending = self._assignee_comment_pending(task) if not unreadable else False
-        else:
-            pending = self._assignee_comment_pending(task, comment_caller) if not unreadable else False
-        fields = {'assignee_comment_pending':pending,
-                'pending_change_requests':[r['id'] for r in review['requests'] if r['status']=='open'][:20],
-                'open_items':None if unreadable else (len(last.get('open_items') or []) if last else 0),
-                'blocking_items':None if unreadable else sum(item.get('kind') in ('blocker','dependency')
-                                                            for item in (last.get('open_items') or []) if isinstance(item,dict)) if last else 0,
-                'redelivered':redelivered,
-                'checkpoint_at':at,
+        return {**fields, 'checkpoint_at':last.get('created_at') if last and not unreadable else None,
                 'newer_activity':self._other_agent_activity(task,base) if base else None,
                 'newer_activity_marker':None,
                 # The current title/description/acceptance digest (kittrial-5bb.367 F2b):
@@ -2818,9 +2817,6 @@ class InProcessBackend:
                 # kittrial-5bb.588 T4: the same one sentence the canonical rows carry.
                 'wake_summary':(self._agent_wake_summary(task,base,activity) if base else
                                 WAKE_NO_CHECKPOINT if not unreadable else None)}
-        if comment_caller is not None:
-            fields.update(self._coordinator_comment_fields(task, saved, unreadable, comment_caller))
-        return fields
 
     @staticmethod
     def _coordinator_comment_fields(task, saved, unreadable, caller):

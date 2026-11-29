@@ -89,6 +89,9 @@ repeated empty wakes, and a lane whose set wake time came due without the lane a
 as `wait --coordinator`: run `wait --coordinator`; act on what it
 returns; run `wait --coordinator` again. Add `--comments` to also wake on a plain comment
 another actor wrote on a task (the coordinator form only; the printed next command keeps it).
+This view counts the same other-actor plain comments in its review and integration rows.
+Your own plain comment or an equivalent checkpoint leaves it quiet. A change in a review,
+blocker count or lane timer still wakes it.
 An agent with a web credential reads the same worker form,
 one read, at `GET /v1/agents/me/wait`, and blocks in the loop of whatever runs it.
 
