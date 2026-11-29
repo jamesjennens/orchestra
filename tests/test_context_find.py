@@ -34,6 +34,11 @@ def search(rows, phrase='orthogonal', args=(), actor=ACTOR, kinds=find.KINDS, **
 
 
 class SearchTests(unittest.TestCase):
+    def assert_same_projection(self, before, after):
+        for field in before.keys() - {'watermark'}:
+            self.assertEqual(before[field], after[field], field)
+        self.assertEqual(before['watermark']['generation'], after['watermark']['generation'])
+
     def test_task_description_is_recovered_on_closed_task_by_default(self):
         data = [row(status='closed')]
         result = search(data)
@@ -87,6 +92,53 @@ class SearchTests(unittest.TestCase):
         self.assertEqual(1, expected['total'])
         for field in ('items', 'total', 'coverage', 'cursor', 'stale'):
             self.assertEqual(expected[field], observed[field], field)
+
+    def test_malformed_unselected_decisions_do_not_change_task_coverage(self):
+        visible = row()
+        identifiable = [row('sample-bad', issue_type='decision', labels=[123]),
+                        row('sample-labelled', labels=['decision', 123])]
+        for kinds in (['task'], find.KINDS):
+            for hidden in identifiable:
+                with self.subTest(kinds=kinds, hidden=hidden['id']):
+                    options = dict(args=['--kind', 'task'], kinds=kinds)
+                    self.assert_same_projection(search([visible], **options), search([visible, hidden], **options))
+        # No independent type evidence attributes this damage to decisions.
+        damaged = search([visible, row('sample-untyped', labels=[123])], args=['--kind', 'task'])
+        self.assertEqual(1, damaged['total'])
+        self.assertEqual('partial', damaged['stale'])
+        self.assertEqual(1, damaged['coverage']['skipped_malformed'])
+
+    def test_unselected_decisions_do_not_exhaust_task_rows(self):
+        visible = row()
+        decisions = [row('sample-decision-%d' % n, issue_type='decision') for n in range(8)]
+        # The default selection can include independently visible comments on
+        # decisions even when the caller cannot read the decision kind.
+        decisions[0]['comments'] = [comment('Kind: decision-attest-v1\n{}')]
+        with mock.patch.object(find, 'MAX_ROWS', 1):
+            for options in (dict(args=['--kind', 'task']),
+                            dict(kinds=[kind for kind in find.KINDS if kind != 'decision'])):
+                with self.subTest(options=options):
+                    before = search([visible], **options)
+                    self.assertEqual(1, before['total'])
+                    self.assert_same_projection(before, search(decisions + [visible], **options))
+
+    def test_comments_on_unselected_decisions_remain_independently_searchable(self):
+        decision = row(issue_type='decision', comments=[comment('orthogonal discussion')])
+        answer = search([decision], args=['--kind', 'comment'])
+        self.assertEqual(['comment:comment-1'], [item['pointer'] for item in answer['items']])
+
+    def test_unselected_anchors_do_not_exhaust_task_rows(self):
+        visible = row()
+        sources = [row('sample-ref', labels=['reference', 'reference-key:hidden']),
+                   row('sample-cap', labels=['capability', 'capability-key:hidden']),
+                   row('sample-req', labels=['requirement'])]
+        options = dict(args=['--kind', 'task'])
+        with mock.patch.object(find, 'MAX_ROWS', 1):
+            before = search([visible], **options)
+            self.assertEqual(1, before['total'])
+            for anchor in sources:
+                with self.subTest(anchor=anchor['id']):
+                    self.assert_same_projection(before, search([anchor, visible], **options))
 
     def test_unselected_prose_does_not_exhaust_task_only_comments(self):
         task = row()
@@ -595,6 +647,60 @@ from test_reference_records import ReferenceCase, OPERATOR
 
 
 class ReferenceReaderTests(ReferenceCase):
+    def accepted_sibling(self, statement):
+        sibling_case = ReferenceCase('runTest')
+        self.addCleanup(sibling_case.doCleanups)
+        sibling_case.setUp()
+        sibling_case.native.counter = 40
+        sibling_case.native.comment_counter = 40
+        sibling_case.propose(statement=statement)
+        sibling_case.accept(1, sibling_case.sha(1))
+        return sibling_case.native.rows[0]
+
+    def test_event_or_gate_anchor_withholds_only_its_lookup_key(self):
+        import reference_records
+        self.propose(statement='orthogonal primary evidence')
+        self.accept(1, self.sha(1))
+        self.propose(key='calendar.backup', operation_id='backup', statement='orthogonal backup')
+        primary, backup = self.native.rows
+        sibling = self.accepted_sibling('orthogonal conflicting evidence')
+        opts = dict(operators=[OPERATOR], project_path=self.project, args=['--kind', 'ref'])
+        self.assertEqual(2, search([primary, backup], **opts)['total'])
+        for issue_type in ('event', 'gate'):
+            with self.subTest(issue_type=issue_type):
+                excluded = dict(sibling, issue_type=issue_type)
+                entries, _ = reference_records.catalog([primary, excluded], [OPERATOR])
+                self.assertEqual(['conflicted', 'conflicted'], [entry['state'] for entry in entries])
+                result = search([excluded, primary, backup], **opts)
+                self.assertEqual(['ref:calendar.backup'], [item['pointer'] for item in result['items']])
+                self.assertEqual('partial', result['stale'])
+                self.assertIsNone(result['cursor'])
+        excluded = dict(sibling, issue_type='gate', labels=[])
+        result = search([excluded, primary, backup], **opts)
+        self.assertEqual([], result['items'])
+        self.assertEqual('partial', result['stale'])
+
+    def test_earlier_duplicate_native_id_withholds_the_earlier_anchor_key(self):
+        self.propose(statement='orthogonal conflicting evidence')
+        self.accept(1, self.sha(1))
+        earlier = self.native.rows[0]
+        later = row(earlier['id'], labels=['reference', 'reference-key:calendar-backup'])
+        other = self.accepted_sibling('orthogonal sibling evidence')
+        opts = dict(operators=[OPERATOR], project_path=self.project, args=['--kind', 'ref'])
+        self.assertEqual(1, search([other], **opts)['total'])
+        answer = search([earlier, later, other], **opts)
+        self.assertEqual([], answer['items'])
+        self.assertEqual('partial', answer['stale'])
+
+    def test_non_object_row_withholds_unattributed_protected_kinds(self):
+        self.propose(statement='orthogonal uncertain evidence')
+        self.accept(1, self.sha(1))
+        opts = dict(operators=[OPERATOR], project_path=self.project, args=['--kind', 'ref'])
+        self.assertEqual(1, search(self.native.rows, **opts)['total'])
+        answer = search([False, *self.native.rows], **opts)
+        self.assertEqual([], answer['items'])
+        self.assertEqual('partial', answer['stale'])
+
     def test_complete_sibling_is_not_selected_when_an_anchor_is_excluded(self):
         self.propose(statement='orthogonal primary evidence')
         self.accept(1, self.sha(1))

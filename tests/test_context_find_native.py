@@ -117,6 +117,73 @@ class NativeFindTests(unittest.TestCase):
                        acceptance_state='draft')
         return requirement_records.apply_native(payload, 'worker', self.native, self.project)
 
+    def test_event_reference_conflict_is_withheld_on_native_snapshot(self):
+        import reference_records as refs
+        import test_reference_records as fixture_refs
+        key = 'search.event-anchor'
+        config_path = self.root / 'deployment.private.json'
+        original_settings = config_path.read_bytes()
+        self.addCleanup(config_path.write_bytes, original_settings)
+        settings = json.loads(original_settings)
+        settings['operators'] = ['op']
+        config_path.write_text(json.dumps(settings))
+        operator = lambda args: self.native(args, actor='op')
+        payload = fixture_refs.entry(operation_id='find-event-draft', key=key,
+                                     statement='Sillimanite evidence from an accepted reference.')
+        refs.apply_native(payload, 'worker', self.native, self.project)
+        draft = refs.read(['get', key], self.native, ['op'])['proposed']
+        accept = dict(schema_version=1, operation_id='find-event-accept', operation='accept',
+                      key=key, revision=1, record_sha256=draft['sha256'], acceptance_state='accepted',
+                      acceptance=fixture_refs.acceptance())
+        primary = refs.apply_native(accept, 'op', operator, self.project, operator=True, operators=['op'])
+        self.addCleanup(operator, ['delete', primary['native_id'], '--force'])
+        before = self.find('event-ref-before', 'sillimanite', '--kind', 'ref', exports=1)
+        self.assertEqual('accepted-record', before['items'][0]['trust_class'])
+
+        # Model a noncanonical native row inside this disposable project.
+        source = next(row for row in refs.read_rows(self.native) if row['id'] == primary['native_id'])
+        event = json.loads(operator(['create', 'Duplicate native reference', '--type', 'event', '--labels',
+                                     'reference,reference:accepted,' + refs.KIND.key_label(key), '--json']))['id']
+        self.addCleanup(operator, ['delete', event, '--force'])
+        for record in source['comments']:
+            body = record['text']
+            evidence = refs.KIND.parse_acceptance(body)
+            if evidence is not None:
+                bound = dict(evidence['decision'], record_sha256=evidence['record_sha256'])
+                accepted = {field: evidence[field] for field in ('key', 'acceptance_state')}
+                _, body = refs.KIND.acceptance_evidence(bound, event, evidence['revision'], accepted, 'op')
+            self.native(['comments', 'add', event, body], actor=record['author'])
+        native = refs.read(['get', key], self.native, ['op'])
+        self.assertEqual('conflicted', native['state'])
+        self.assertIn(event, {anchor['native_id'] for anchor in native['anchors']})
+        answer, measured = self.measure('event-ref-conflict', 'sillimanite', '--kind', 'ref')
+        self.assertEqual(0, measured['returncode'], measured)
+        self.assertEqual([], answer['items'])
+        self.assertEqual('partial', answer['stale'])
+        self.assertIsNone(answer['cursor'])
+
+    def test_event_requirement_without_lookup_key_withholds_native_kind(self):
+        import requirement_records
+        parent = json.loads(self.native(['create', 'Event requirement parent', '--json']))['id']
+        self.addCleanup(self.native, ['delete', parent, '--force'])
+        payload = dict(schema_version=1, operation_id='native-event-req', operation='draft', kind='requirement',
+                       parent=parent, key='R97', title='Axinite guidance',
+                       description='Axinite evidence from the native requirement.', acceptance_state='draft')
+        anchor = requirement_records.apply_native(payload, 'worker', self.native, self.project)
+        self.addCleanup(self.native, ['delete', anchor['id'], '--force'])
+        before = self.find('event-req-before', 'axinite', '--kind', 'requirement', exports=1)
+        self.assertEqual(1, before['total'])
+        event = json.loads(self.native(['create', 'An unreadable native requirement', '--type', 'event',
+                                        '--labels', 'requirement', '--json']))['id']
+        self.addCleanup(self.native, ['delete', event, '--force'])
+        self.assertTrue(any(row['id'] == event and row['issue_type'] == 'event'
+                            for row in self.case.export_rows()))
+        answer, measured = self.measure('event-req-excluded', 'axinite', '--kind', 'requirement')
+        self.assertEqual(0, measured['returncode'], measured)
+        self.assertEqual([], answer['items'])
+        self.assertEqual('partial', answer['stale'])
+        self.assertIsNone(answer['cursor'])
+
     def test_generation_changes_and_reads_never_mutate_native_records(self):
         import briefing
         import read_cache

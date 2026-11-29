@@ -236,6 +236,60 @@ class ReaderEnvelopeTests(unittest.TestCase):
         self.assertEqual('partial', answer['stale'])
         self.assertIsNone(answer['cursor'])
 
+    def requirement_sources(self):
+        import requirement_http
+        import test_requirement_records as requirements
+        req = self.own_case(requirements.RequirementRecordTests)
+        req.apply(req.draft(title='orthogonal evidence'))
+        anchor = copy.deepcopy(req.native.row('req-1'))
+
+        def reader(rows, check):
+            return requirement_http.read_snapshot(req.project, fixture.PROJECT, ['list'], rows,
+                                                  req.native, ['alice'], check_budget=check)
+
+        return req, anchor, reader
+
+    def test_event_requirement_withholds_the_kind_with_no_lookup_key(self):
+        req, anchor, reader = self.requirement_sources()
+        options = dict(args=['--kind', 'requirement'], project_path=req.project,
+                       requirement_reader=reader)
+        self.assertEqual(1, fixture.search([anchor], **options)['total'])
+        for sibling in (fixture.row('req-2', issue_type='event', labels=['requirement']),
+                        fixture.row('req-2', issue_type='gate', comments=anchor['comments'])):
+            with self.subTest(issue_type=sibling['issue_type']):
+                answer = fixture.search([sibling, anchor], **options)
+                self.assertEqual([], answer['items'])
+                self.assertEqual('partial', answer['stale'])
+                self.assertIsNone(answer['cursor'])
+
+    def test_unreadable_requirement_reader_item_withholds_the_kind(self):
+        req, anchor, reader = self.requirement_sources()
+        unreadable = fixture.row('req-2', labels=['requirement'])
+        projected = reader([anchor, unreadable], lambda: None)
+        self.assertTrue(next(item for item in projected['items'] if item['id'] == 'req-2')['unreadable'])
+        options = dict(args=['--kind', 'requirement'], project_path=req.project,
+                       requirement_reader=reader)
+        self.assertEqual(1, fixture.search([anchor], **options)['total'])
+        answer = fixture.search([anchor, unreadable], **options)
+        self.assertEqual([], answer['items'])
+        self.assertEqual('partial', answer['stale'])
+
+    def test_duplicate_requirement_keys_withhold_both_readable_anchors(self):
+        import test_requirement_records as requirements
+        req, anchor, reader = self.requirement_sources()
+        second = self.own_case(requirements.RequirementRecordTests)
+        second.native.counter = 1
+        second.apply(second.draft(title='orthogonal sibling'))
+        sibling = second.native.row('req-2')
+        block = reader([anchor, sibling], lambda: None)
+        self.assertEqual(['R01', 'R01'], [item['current']['key'] for item in block['items']])
+        options = dict(args=['--kind', 'requirement'], project_path=req.project,
+                       requirement_reader=reader)
+        self.assertEqual(1, fixture.search([anchor], **options)['total'])
+        answer = fixture.search([anchor, sibling], **options)
+        self.assertEqual([], answer['items'])
+        self.assertEqual('partial', answer['stale'])
+
     def test_incomplete_decision_comments_are_not_read_as_standing(self):
         import decision_attest
         decision = fixture.row(issue_type='decision', comments=[fixture.comment(
