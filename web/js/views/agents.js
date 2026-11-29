@@ -297,7 +297,7 @@ export async function list(ctx) {
   let lastData = null;
   const previous = [];
   const pendingReleases = new Map();
-  const loaded = { items: [], total: 0, owners: [], probed: false };
+  const loaded = { items: [], multipleOwners: false };
   function mineFilter(items) {
     return h('div', { class: 'copy-row', role: 'group', 'aria-label': 'Whose agents to show', 'data-mine-filter': '' },
       mineButton('Mine', mineOnly), mineButton('All', !mineOnly));
@@ -322,21 +322,7 @@ export async function list(ctx) {
     }));
   }
   function mineShown() {
-    if (!ctx.me || !loaded.items.length) return false;
-    if (ctx.me.superuser) return true;
-    if (loaded.owners.length > 1) return true;
-    // Caller-level, not page-level: with more agents than fit on this page, another
-    // page may carry another owner — probe the whole list once (kittrial-5bb.561 r2).
-    // A slow or failed probe keeps the page's own answer (owners of this page).
-    if (loaded.total > loaded.items.length && !loaded.probed) {
-      loaded.probed = true;
-      ctx.api.agents().then((listed) => {
-        if (!listed || !Array.isArray(listed.items)) return;
-        for (const owner of ownersOf(listed.items)) if (!loaded.owners.includes(owner)) loaded.owners.push(owner);
-        load();
-      }).catch(() => {});
-    }
-    return ownersOf(loaded.items).length > 1;
+    return Boolean(ctx.me && loaded.items.length && (ctx.me.superuser || loaded.multipleOwners));
   }
   // The header (kittrial-5bb.525 slice b): the key is the server's total of the agents this list
   // reads (data.total), filled when the read returns; the next action takes the reader to the
@@ -394,10 +380,9 @@ export async function list(ctx) {
     const items = data.items;
     lastData = data;
     loaded.items = items;
-    loaded.total = data.total || items.length;
-    // The filter is caller-level: keep every owner the caller may see, across pages, so the
-    // Mine/All choice never appears on one page and vanishes on the next (kittrial-5bb.561 r2).
-    for (const owner of ownersOf(items)) if (!loaded.owners.includes(owner)) loaded.owners.push(owner);
+    // The page response carries one decision for the caller's entire visible roster.
+    loaded.multipleOwners = typeof data.multiple_owners === 'boolean'
+      ? data.multiple_owners : ownersOf(items).length > 1;
     setPageKey(head, typeof data.total === 'number' ? { num: data.total,
       label: unconfirmedOnly ? 'with inferred or unknown scopes' : data.total === 1 ? 'agent' : 'agents', source: 'agents.total' } : null);
     host.removeAttribute('aria-busy');

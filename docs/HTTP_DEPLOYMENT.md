@@ -3193,8 +3193,17 @@ revoked one that was wider then seeded the next renewal once nothing worked).
   `unconfirmed=true|false`. Filtering is applied on the service before building the
   bounded card response; Previous/Next controls fetch one page at a time. An existing
   client requesting `/v1/agents` without those parameters retains the full-list response.
+  Each paged response's `multiple_owners` flag describes the caller's whole visible
+  roster, independent of the page and scopes filter.
   The owning account's Save form and confirmation, and Set up folder confirmation, say when issuing a
   secret will confirm inferred scopes as stored scopes.
+- To measure the agents page, open the browser's Network panel and inspect
+  `Server-Timing` on the successful, authenticated `GET /v1/agents?limit=20`
+  response. The header reports milliseconds for `claiming` (the claiming setting),
+  `work` (the work snapshot) and `own` (the own-task projection). Each phase sums
+  distinct projects that passed the caller's live read checks. The header also shows
+  its reader the number of agent cards and authorized projects for that page.
+  Timing is available on paged 200 responses only.
 - The carried `agents.renewal-keeps-scopes` revision 3 proposal's `expected_sha256`
   identifies the accepted canonical revision 2 record
   (`382ef27503f577919935912952151d5b16576db13b44ec1827d183306fa63cd7`),

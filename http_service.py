@@ -6787,11 +6787,13 @@ class ApiHandler(BaseHTTPRequestHandler):
         if getattr(self, '_guarded', False):
             self.server.unwatch(self.connection)        # the request line and headers are here: the service's time now
         self._written_at = None                         # one connection serves request after request
+        self._agents_page_timing = None
         request_id = self._request_id()
         self._current_request_id = request_id
-        # Per-request agent read cache. An HTTP/1.1 keep-alive connection reuses this
-        # handler instance, so the cache is reset for every request and never outlives it.
+        # A keep-alive connection reuses this handler. All three read memos
+        # start empty for each request.
         self._agent_task_cache = {}
+        self._agent_own_cache = {}
         self._request_reads = {}
         # What the answer to a lock wait that runs out depends on: whether the route had begun
         # (before it, nothing can have been carried out), which route, and whether a key came.
@@ -7269,6 +7271,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         # kittrial-5bb.581: the installed build on every answer (what /healthz already says to anyone), so an
         # open page can offer a reload when the installation was upgraded under it.
         self.send_header(BUILD_HEADER, str(service_identity().get('build_id') or ''))
+        if status == 200 and getattr(self, '_agents_page_timing', None) is not None:
+            self.send_header('Server-Timing', self._agents_page_timing)
         if getattr(self, '_written_at', None):
             # Set only for the answer of a write that was carried out; _dispatch clears it for the next request.
             self.send_header(SERVER_TIME_HEADER, self._written_at)
@@ -12095,15 +12099,56 @@ class ApiHandler(BaseHTTPRequestHandler):
         return self._mutate(ctx, 'agents.create', None, create, status=201,
                             capability=CAP_AGENTS, replay_status=200, replay_check=replay_check)
 
-    def _agent_items(self, principal, agents=None, moment=None):
+    def _agent_items(self, principal, agents=None, moment=None, *, page_reads=None):
         moment = self.service._expiry_now() if moment is None else moment
         items = []
         for agent in self.service.list_agents(principal, moment=moment) if agents is None else agents:
             # One read per project for all the agents listed, not one per agent.
-            attention = self._agent_attention(principal, agent, many=True, moment=moment)
+            attention = self._agent_attention(principal, agent, many=True, moment=moment, page_reads=page_reads)
             items.append(dict(agent, attention=self._agent_attention_view(agent, attention),
                               resume_prompt=self._agent_resume_prompt(agent, attention)))
         return items
+
+    AGENT_PAGE_PHASES = ('claiming', 'work', 'own')
+
+    def _agent_page_project_reads(self, principal, agents, moment):
+        """Read each page project once, then re-authorize the completed batch."""
+        projects = dict.fromkeys(pid for agent in agents for pid in agent['projects'])
+        was_superuser = principal.superuser
+        loaded = {}
+        for project_id in projects:
+            if not self._agent_may_read(principal, project_id, moment=moment):
+                continue
+            timings = {}
+
+            def timed(phase, read, *args, **kwargs):
+                started = time.perf_counter()
+                try:
+                    return read(*args, **kwargs)
+                finally:
+                    timings[phase] = (time.perf_counter() - started) * 1000
+
+            claiming = timed('claiming', self._claiming_mode, project_id)
+            try:
+                work = timed('work', self._agent_project_tasks, project_id, many=True)
+                own = timed('own', self._agent_own_snapshot, project_id, None, many=True)
+            except HttpError:
+                work = own = None
+            loaded[project_id] = {'claiming': claiming, 'work': work, 'own': own, 'timings': timings}
+        # Native reads are finished before taking the authority lock. A lost
+        # project contributes neither an attention result nor a timing sample.
+        with self.service.store.lock:
+            self.service.check_authority(principal, None, CAP_AGENTS, moment=moment)
+            if was_superuser and not principal.superuser:
+                raise forbidden('Agent list authority changed')
+            return {pid: read for pid, read in loaded.items()
+                    if self._agent_may_read(principal, pid, moment=moment if read['work'] is not None else None)}
+
+    def _agent_page_timing(self, count, page_reads):
+        phases = ['%s;dur=%.3f' % (phase, sum(read['timings'].get(phase, 0.0) for read in page_reads.values()))
+                  for phase in self.AGENT_PAGE_PHASES]
+        phases.extend(('agents;desc="%d"' % count, 'projects;desc="%d"' % len(page_reads)))
+        return ', '.join(phases)
 
     @route('GET', r'/v1/agents')
     def agents_list(self, ctx):
@@ -12114,9 +12159,12 @@ class ApiHandler(BaseHTTPRequestHandler):
             unconfirmed = ctx.query.get('unconfirmed', 'false')
             if unconfirmed not in ('true', 'false'):
                 raise invalid('unconfirmed must be true or false')
-            agents, total = self.service.agent_page(ctx.principal, state['o'], limit,
-                                                  unconfirmed=unconfirmed == 'true', moment=moment)
-            return 200, {'items': self._agent_items(ctx.principal, agents, moment=moment), 'total': total,
+            agents, total, multiple_owners = self.service.agent_page(ctx.principal, state['o'], limit,
+                                                                    unconfirmed=unconfirmed == 'true', moment=moment)
+            page_reads = self._agent_page_project_reads(ctx.principal, agents, moment)
+            items = self._agent_items(ctx.principal, agents, moment=moment, page_reads=page_reads)
+            self._agents_page_timing = self._agent_page_timing(len(items), page_reads)
+            return 200, {'items': items, 'total': total, 'multiple_owners': multiple_owners,
                          'next_cursor': make_cursor(ctx.principal, None, ctx.query, state['o'] + limit,
                                                     key=self.service.cursor_key())
                          if state['o'] + limit < total else None,
@@ -12577,13 +12625,14 @@ class ApiHandler(BaseHTTPRequestHandler):
                     blocked.add(task_id)
         return blocked
 
-    def _agent_own_tasks(self, project_id, actor, many=False):
-        """Split this request's current review snapshot by the actual assignee.
+    def _agent_own_snapshot(self, project_id, actor, many=False):
+        """Read the own-task snapshot for this request.
 
         Complete snapshots supply both own attention and claimable suggestions.
         A single agent falls back to owner-filtered work when the snapshot is
         incomplete. Owner lists reuse the bounded snapshot and report truncation.
-        Authority is checked per caller/project; nothing is cached across requests.
+        The caller checks project authority. Dispatch clears the memo before
+        each request, including requests on an existing HTTP connection.
         """
         cache = getattr(self, '_agent_own_cache', None)
         if cache is None:
@@ -12597,12 +12646,17 @@ class ApiHandler(BaseHTTPRequestHandler):
                                             queue=queue)
             cache[key] = {'tasks': [task for task in read.get('tasks') or [] if isinstance(task, dict)],
                           'complete': bool(read.get('complete'))}
-        read = cache[key]
-        if not many:
-            return read
+        return cache[key]
+
+    @staticmethod
+    def _agent_owned_rows(read, actor):
         from claim_limit import actor_holds
         return {'tasks': [task for task in read['tasks'] if actor_holds(task.get('assignee'), actor)],
                 'complete': read['complete']}
+
+    def _agent_own_tasks(self, project_id, actor, many=False):
+        read = self._agent_own_snapshot(project_id, actor, many=many)
+        return self._agent_owned_rows(read, actor) if many else read
 
     #: At most this many reviewer actions are listed per read; the counts stay exact.
     AGENT_REVIEW_LIMIT = 20
@@ -12935,12 +12989,12 @@ class ApiHandler(BaseHTTPRequestHandler):
                 'guidance_version': item.get('guidance_version'),
                 'links': {'project': '/v1/projects/%s' % project_id}}
 
-    def _agent_attention(self, principal, agent, many=False, role=None, moment=None):
+    def _agent_attention(self, principal, agent, many=False, role=None, moment=None, *, page_reads=None):
         """Owner/agent-visible attention, computed at read time from bounded reads.
 
-        Each granted project is re-authorized with the same live-authority check the
-        task routes apply (:meth:`_agent_may_read`), so a project the principal can no
-        longer read drops out of attention instead of leaking its tasks.
+        Each granted project passes the task route's live-authority check
+        (:meth:`_agent_may_read`). A paged list shares its rechecked project
+        reads across cards.
 
         A complete current-work snapshot supplies own states and unclaimed tasks.
         Single-agent reads recover own tasks with an owner-filtered read when it
@@ -12983,12 +13037,16 @@ class ApiHandler(BaseHTTPRequestHandler):
         claiming_modes = {}
         moment = self.service._expiry_now() if moment is None else moment
         for project_id in agent.get('projects') or []:
-            if not self._agent_may_read(principal, project_id, moment=moment):
-                continue
-            # The per-project claiming setting (kittrial-5bb.352), read FRESH here (it
-            # lives outside the tracker, so the tracker read cache would not see it) and
-            # used by every claimability answer and next-action sentence below.
-            claiming_mode = self._claiming_mode(project_id)
+            if page_reads is None:
+                if not self._agent_may_read(principal, project_id, moment=moment):
+                    continue
+                # The claiming setting lives outside the tracker cache.
+                claiming_mode = self._claiming_mode(project_id)
+            else:
+                project = page_reads.get(project_id)
+                if project is None:
+                    continue
+                claiming_mode = project['claiming']
             claiming_modes[project_id] = claiming_mode
             # The guidance acknowledgement (kittrial-5bb.325) is this agent's own move in
             # every project it may read: one row per project whose current version this
@@ -13004,15 +13062,22 @@ class ApiHandler(BaseHTTPRequestHandler):
                 if item is not None:
                     counts['guidance'] += 1
                     guidance_actions.append(self._guidance_action(project_id, actor, item))
-            try:
-                read = self._agent_project_tasks(project_id,many=many)
-                own = self._agent_own_tasks(project_id, actor, many=many)
-            except HttpError:
-                # Authorization can change during the read. Still-authorized
-                # failed reads are unknown work, never an empty project.
-                if self._agent_may_read(principal, project_id):
-                    counts['read_errors'] += 1
-                    truncated = snapshot_truncated = own_tasks_truncated = True
+            if page_reads is None:
+                try:
+                    read = self._agent_project_tasks(project_id, many=many)
+                    own = self._agent_own_tasks(project_id, actor, many=many)
+                except HttpError:
+                    if not self._agent_may_read(principal, project_id):
+                        continue
+                    read = None
+            else:
+                read = project['work']
+                if read is not None:
+                    own = self._agent_owned_rows(project['own'], actor)
+            if read is None:
+                # A failed, still-authorized read is unknown work.
+                counts['read_errors'] += 1
+                truncated = snapshot_truncated = own_tasks_truncated = True
                 continue
             if not read['complete'] or not own['complete']:
                 truncated = True

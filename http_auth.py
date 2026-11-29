@@ -3302,7 +3302,7 @@ class Service:
         return {pid for pid in projects
                 if principal.user_id in self.state['memberships'].get(pid, {})}
 
-    def _owner_grantable_projects(self, owner_id, principal):
+    def _owner_grantable_projects(self, owner_id, principal, *, visible_projects=None):
         """Projects the agent's owner may be granted, as THIS reader may learn them.
 
         :meth:`_agent_projects` admits a project the owner is a live member of, or any
@@ -3311,7 +3311,7 @@ class Service:
         another account's agent never reveals that its owner belongs to a project this
         reader cannot see (kittrial-5bb.355, the coordinator's addition).
         """
-        visible = self._visible_project_ids(principal)
+        visible = self._visible_project_ids(principal) if visible_projects is None else visible_projects
         owner = self.state['users'].get(owner_id) or {}
         if owner.get('superuser'):
             return sorted(visible)
@@ -3409,6 +3409,22 @@ class Service:
         return [c for c in self.state['credentials'].values()
                 if c.get('agent_id') == agent['id']]
 
+    def _roster_credential_ids(self, agents):
+        """Group identities once for the visible roster while its lock is held."""
+        grouped = {agent['id']: [] for agent in agents}
+        if grouped:
+            for credential in self.state['credentials'].values():
+                ids = grouped.get(credential.get('agent_id'))
+                if ids is not None:
+                    ids.append(credential['id'])
+        return {agent_id: tuple(ids) for agent_id, ids in grouped.items()}
+
+    def _roster_credentials(self, agent, credential_ids):
+        """Resolve the grouped identities against the live map under the roster lock."""
+        live = self.state['credentials']
+        return tuple(credential for cid in credential_ids
+                     if isinstance(credential := live.get(cid), dict) and credential.get('agent_id') == agent['id'])
+
     def _credential_live(self, credential, moment=None):
         """Whether a credential still works: not revoked, and not expired on either clock."""
         moment = self._expiry_now() if moment is None else moment
@@ -3436,7 +3452,7 @@ class Service:
             raise invalid('The verify scope is a standalone verifier credential scope and is never combined with another scope')
         return tuple(names)
 
-    def agent_scopes(self, agent, moment=None):
+    def agent_scopes(self, agent, moment=None, *, credentials=None):
         """What an agent may do, and where that is known from: ``(scopes, source)``.
 
         ``set``: the list on the agent record, written when the agent is made and by a renewal
@@ -3462,8 +3478,9 @@ class Service:
                 return None, 'unknown'
             return tuple(stored), 'inferred' if agent.get('scopes_source') == 'inferred' else 'set'
         moment = self._expiry_now() if moment is None else moment
+        rows = self._agent_credentials(agent) if credentials is None else credentials
         lists = {tuple(scope for scope in CREDENTIAL_SCOPES if scope in (credential.get('scopes') or ()))
-                 for credential in self._agent_credentials(agent) if self._credential_live(credential, moment)}
+                 for credential in rows if self._credential_live(credential, moment)}
         if len(lists) == 1:
             return next(iter(lists)), 'inferred'
         return None, 'unknown'
@@ -3494,11 +3511,11 @@ class Service:
             self.state['credentials'].pop(credential['id'], None)
             self.state['credential_tokens'].pop(credential.get('token_hash'), None)
 
-    def _agent_credentials_shown(self, agent, moment=None):
+    def _agent_credentials_shown(self, agent, moment=None, *, credentials=None):
         """What an agent read carries: bounded whether or not anything was pruned yet (a
         credential also stops working by expiry, with no write)."""
         moment = self._expiry_now() if moment is None else moment
-        rows = sorted(self._agent_credentials(agent), key=self._credential_age)
+        rows = sorted(self._agent_credentials(agent) if credentials is None else credentials, key=self._credential_age)
         live = [c for c in rows if self._credential_live(c, moment)]
         dead = [c for c in rows if not self._credential_live(c, moment)][-AGENT_DEAD_CREDENTIALS_KEPT:]
         shown = sorted(live + dead, key=self._credential_age)
@@ -3645,12 +3662,13 @@ class Service:
                                                    if event.get('target_credential_ids') is not None else None)})
             return rows
 
-    def agent_view(self, agent, principal, moment=None):
+    def agent_view(self, agent, principal, moment=None, *, credential_ids=None, owner_grantable_projects=None):
         """The owner-visible agent record. The path never leaks to anyone else."""
         moment = self._expiry_now() if moment is None else moment
         owner_sees_path = bool(principal.superuser or
                                principal.user_id == agent['owner'])
-        scopes, source = self.agent_scopes(agent, moment=moment)
+        credentials = None if credential_ids is None else self._roster_credentials(agent, credential_ids)
+        scopes, source = self.agent_scopes(agent, moment=moment, credentials=credentials)
         view = {
             'id': agent['id'], 'name': agent['name'], 'owner': agent['owner'],
             'owner_display_name': self._owner_name(agent['owner']),
@@ -3662,12 +3680,13 @@ class Service:
             # (kittrial-5bb.355): the page greys out the rest and says why. Limited to
             # projects the reader can already see, so another account's unseen
             # memberships are never revealed.
-            'owner_grantable_projects': self._owner_grantable_projects(agent['owner'], principal),
+            'owner_grantable_projects': (self._owner_grantable_projects(agent['owner'], principal)
+                                         if owner_grantable_projects is None else list(owner_grantable_projects)),
             'created_at': agent.get('created_at'),
             'last_seen_at': agent.get('last_seen_at'),
             # Every credential that works (at most AGENT_MAX_CREDENTIALS) and the newest few that
             # do not; ``working`` says which is which (an expired one is not ``revoked``).
-            'credentials': self._agent_credentials_shown(agent, moment=moment),
+            'credentials': self._agent_credentials_shown(agent, moment=moment, credentials=credentials),
             # What the agent may do, which is what a new credential for it carries when no list
             # is sent (kittrial-5bb.208); null when nothing says. ``scopes_source``: ``set`` (kept on
             # the agent record: given when it was made or by a renewal that sent a list),
@@ -3684,7 +3703,7 @@ class Service:
             # the same; else []. A read for whoever reads the agent record: its account, a
             # superuser, and the agent itself on /v1/agents/me. It says only that they differ:
             # an account may have narrowed its agent on purpose and left the older credential.
-            'scopes_differ': self.agent_scope_differences(agent, moment=moment),
+            'scopes_differ': self.agent_scope_differences(agent, moment=moment, credentials=credentials),
         }
         if agent.get('created_by'):
             view['created_by'] = agent['created_by']
@@ -5528,11 +5547,12 @@ class Service:
                         % (secret_file['windows'], secret_file['posix'], AGENT_SECRET_ENV),
         }
 
-    def agent_scope_differences(self, agent, moment=None):
+    def agent_scope_differences(self, agent, moment=None, *, credentials=None):
         """The distinct scope lists of an agent's working credentials, when there is more than one."""
         moment = self._expiry_now() if moment is None else moment
+        rows = self._agent_credentials(agent) if credentials is None else credentials
         lists = {tuple(scope for scope in CREDENTIAL_SCOPES if scope in (credential.get('scopes') or ()))
-                 for credential in self._agent_credentials(agent) if self._credential_live(credential, moment)}
+                 for credential in rows if self._credential_live(credential, moment)}
         return [list(item) for item in sorted(lists)] if len(lists) > 1 else []
 
     #: Said when nothing says what the agent may do. The page then asks its account to choose.
@@ -5775,7 +5795,18 @@ class Service:
             agents = [a for a in self.state['agents'].values()
                       if principal.superuser or a['owner'] == principal.user_id]
             agents.sort(key=lambda a: a['id'])
-            return [self.agent_view(a, principal, moment=moment) for a in agents]
+            return self._roster_views(agents, principal, self._roster_credential_ids(agents), moment)
+
+    def _roster_views(self, agents, principal, credential_ids, moment):
+        """Build cards while the roster lock holds the same membership and owners."""
+        if not agents:
+            return []
+        visible = self._visible_project_ids(principal)
+        allowances = {owner: self._owner_grantable_projects(owner, principal, visible_projects=visible)
+                      for owner in {a['owner'] for a in agents}}
+        return [self.agent_view(agent, principal, moment=moment, credential_ids=credential_ids[agent['id']],
+                                owner_grantable_projects=allowances[agent['owner']])
+                for agent in agents]
 
     def agent_page(self, principal, offset, limit, *, unconfirmed=False, moment=None):
         """Select a bounded owner-visible page before building credential/card views."""
@@ -5784,10 +5815,14 @@ class Service:
             self._refresh_authority(principal, moment=moment)
             agents = [a for a in self.state['agents'].values()
                       if principal.superuser or a['owner'] == principal.user_id]
+            multiple_owners = len({a['owner'] for a in agents}) > 1
+            credential_ids = self._roster_credential_ids(agents)
             if unconfirmed:
-                agents = [a for a in agents if self.agent_scopes(a, moment=moment)[1] != 'set']
+                agents = [a for a in agents if self.agent_scopes(
+                    a, moment=moment, credentials=self._roster_credentials(a, credential_ids[a['id']]))[1] != 'set']
             agents.sort(key=lambda a: a['id'])
-            return [self.agent_view(a, principal, moment=moment) for a in agents[offset:offset + limit]], len(agents)
+            items = self._roster_views(agents[offset:offset + limit], principal, credential_ids, moment)
+            return items, len(agents), multiple_owners
 
     def get_agent(self, principal, agent_id, moment=None):
         with self.store.lock:
