@@ -153,28 +153,49 @@ class RehearsalScript(unittest.TestCase):
         source = parent / 'source'                      # a separate folder beside it, listed as the kit is
         source.mkdir()
         (source / 'kept.txt').write_text('kept', encoding='utf-8')
-        before = (listing(KIT), listing(source), sorted(p.name for p in parent.iterdir()))
+        before = (checkout_listing(), listing(source), sorted(p.name for p in parent.iterdir()))
         done = subprocess.run([sys.executable, '-B', str(KIT / 'tools' / 'fenced_rollback_rehearsal.py'),
                                '--scratch', str(parent / 'run')], capture_output=True, text=True, timeout=1800)
         self.assertEqual(0, done.returncode, done.stdout[-3000:] + done.stderr[-3000:])
         self.assertIn('REHEARSAL PASSED', done.stdout)
-        self.assertEqual(before, (listing(KIT), listing(source), sorted(p.name for p in parent.iterdir() if p.name != 'run')))
+        self.assertEqual(before, (checkout_listing(), listing(source), sorted(p.name for p in parent.iterdir() if p.name != 'run')))
         self.assertEqual([], [p for p in (parent / 'run' / 'jobs').iterdir()])     # every job file deleted
         # No secret on a command line: a step's argv is the interpreter, the code, the kit and the job file.
         script = (KIT / 'tools' / 'fenced_rollback_rehearsal.py').read_text(encoding='utf-8')
         self.assertIn("[sys.executable, '-I', '-B', '-c', code, str(kit), str(path)]", script)
 
 
+def checkout_listing():
+    """The checkout as git sees it: every tracked file, and every untracked file that is not ignored, listed as
+    :func:`listing` does. Ignored folders (.runtime, __pycache__) are other test processes' scratch space."""
+    tracked = subprocess.run(['git', '-C', str(KIT), 'ls-files', '-z', '--cached', '--others', '--exclude-standard'],
+                             capture_output=True, check=True, timeout=120).stdout.split(b'\0')
+    import hashlib
+    rows = []
+    for name in sorted(n.decode() for n in tracked if n):
+        path = KIT / name
+        if not path.is_file() or path.is_symlink():
+            rows.append((name, None, None, None))
+            continue
+        info = path.stat()
+        rows.append((name, info.st_size, info.st_mtime_ns, hashlib.sha256(path.read_bytes()).hexdigest()))
+    return rows
+
+
 def listing(root):
-    """(path, size, mtime_ns, sha256) of every file under ``root``, .git aside."""
+    """(path, size, mtime_ns, sha256) of every file under ``root``, .git and __pycache__ aside: the rehearsal runs
+    with -B, and other test processes sharing the checkout (a parallel suite lane) write bytecode there."""
     import hashlib
     rows = []
     for folder, names, files in os.walk(str(root)):
-        names[:] = sorted(n for n in names if n != '.git')
+        names[:] = sorted(n for n in names if n not in ('.git', '__pycache__'))
         for name in sorted(files):
             path = os.path.join(folder, name)
             info = os.lstat(path)
-            digest = hashlib.sha256(open(path, 'rb').read()).hexdigest() if os.path.isfile(path) else None
+            digest = None
+            if os.path.isfile(path):
+                with open(path, 'rb') as handle:
+                    digest = hashlib.sha256(handle.read()).hexdigest()
             rows.append((os.path.relpath(path, str(root)), info.st_size, info.st_mtime_ns, digest))
     return rows
 
