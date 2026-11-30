@@ -443,7 +443,7 @@ export async function list(ctx) {
     const pids = [...new Set(loaded.items.flatMap(projectIdsOf).concat(f.project !== ALL ? [f.project] : []))];
     const name = (pid) => (projectById(pid) || {}).name || pid;
     const chosen = f.project !== ALL ? projectById(f.project) : null;
-    const select = (key, label, options, value) => h('label', { class: 'field inline' }, h('span', { class: 'small muted' }, label + ' '),
+    const select = (key, label, options, value) => h('label', { class: 'filter-choice' }, h('span', { class: 'small muted' }, label),
       h('select', { 'data-agent-filter': key, onchange: (event) => setFilters({ [key]: event.target.value }) },
         options.map(([v, text]) => h('option', { value: v, selected: v === value ? true : null }, text))));
     filtersEl = h('div', { class: 'filters', 'data-agent-filters': '' },
