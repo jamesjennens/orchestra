@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "operation_id": "capnew-5bb610-review-bundle-task-file-delivery-0001",
+  "key": "review.bundle-task-file-delivery",
+  "name": "Named review-field diagnostics and task-file bundle delivery",
+  "aliases": [
+    "structured contribution delivery",
+    "bundle attachment bytes",
+    "no-push task-file bundle"
+  ],
+  "summary": "review_workflow.validate names every missing and unknown review field and accepts a bundle backed by exactly one live task-file attachment with optional declared bytes, while preserving the existing path form. verify_bundle_attachment checks the task-file journal, stored size and SHA-256 before a new write; history remains shape-only and exact retries reconcile after withdrawal. Canonical and in-process HTTP writes verify attachments; in-process delivery records and review_rounds preserve attachment and bytes.",
+  "requirements": [],
+  "anchors": [
+    "docs/REVIEWS.md#structured-contribution-delivery",
+    "docs/CLI_CONTRACT.md#bundle-delivery-fields-and-diagnostics",
+    "docs/WORKER_GUIDE.md#deliver-work-that-another-worker-can-retrieve"
+  ],
+  "code": [
+    "review_workflow.py::validate",
+    "review_workflow.py::verify_bundle_attachment",
+    "http_service.py::InProcessBackend._review_add",
+    "review_rounds.py::_delivery"
+  ],
+  "tests": [
+    "tests/test_review_workflow.py",
+    "tests/test_http_review_fixes.py",
+    "tests/test_review_rounds.py",
+    "tests/test_task_files_real_bd.py"
+  ],
+  "owner": "person:orchestra-coordinator",
+  "tags": [
+    "review",
+    "delivery",
+    "bundle",
+    "task-files"
+  ]
+}

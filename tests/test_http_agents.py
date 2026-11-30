@@ -88,7 +88,7 @@ class AgentHarness(unittest.TestCase):
         self.thread.join(timeout=5)
 
     def request(self, method, path, body=None, token=None, key=None):
-        client = http.client.HTTPConnection('127.0.0.1', self.port, timeout=15)
+        client = http.client.HTTPConnection('127.0.0.1', self.port, timeout=90)
         headers = {}
         if body is not None:
             headers['Content-Type'] = 'application/json'

@@ -1647,7 +1647,13 @@ class InProcessBackend:
             if isinstance(delivery, dict) and delivery.get('kind') == 'remote':
                 delivery_block = {'kind': 'remote', 'remote': delivery['remote'].strip(), 'branch': branch.strip()}
             elif isinstance(delivery, dict) and delivery.get('kind') == 'bundle':
-                delivery_block = {'kind': 'bundle', 'path': str(delivery.get('path') or ''), 'sha256': digest}
+                delivery_block = {'kind': 'bundle', 'sha256': digest}
+                if 'attachment' in delivery:
+                    delivery_block['attachment'] = delivery['attachment']
+                    if 'bytes' in delivery:
+                        delivery_block['bytes'] = delivery['bytes']
+                else:
+                    delivery_block['path'] = str(delivery.get('path') or '')
             elif branch is not None:
                 delivery_block = {'kind': 'remote', 'remote': '', 'branch': branch}
             else:
@@ -1679,6 +1685,13 @@ class InProcessBackend:
                                 every, task['id'], '/v1/projects/%s/tasks/%s' % (project_id, task['id']))
                         return answer
                     raise invalid('Operation ID already used with different payload or actor')
+            if 'attachment' in delivery_block:
+                from review_workflow import verify_bundle_attachment
+                try:
+                    verify_bundle_attachment({'delivery': delivery_block},
+                                             self.files_project(project_id), task['id'])
+                except ValueError as error:
+                    raise invalid(str(error)) from None
             current = [r for r in contributions if r['kind'] == 'contribution']
             if current and commit.lower() == current[-1]['commit'].lower():
                 review_id, answered = self._active_changes_requested_review(contributions, current[-1]['id'])
