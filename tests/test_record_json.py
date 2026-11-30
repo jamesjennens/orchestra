@@ -200,8 +200,8 @@ class NoUnguardedParseTests(unittest.TestCase):
         'endpoint.py': (6, 'bd output, host tracker metadata, and the fail-closed dependency guard'),
         'export_requirements.py': (3, 'offline native export rows use bounded parsing before duplicate-field refusal'),
         'handoff.py': (6, 'bd output; request, receipt and recovery files use the guard'),
-        'http_auth.py': (4, "the service's own store and its writer record beside it (kittrial-5bb.607)"),
-        'http_authority.py': (3, "the service's own store and journal"),
+        'http_auth.py': (3, "the service's own store (kittrial-5bb.607 r2 moved the writer record's parse to http_authority)"),
+        'http_authority.py': (4, "the service's own store and journal, and its writer record (kittrial-5bb.607 r2)"),
         'http_client.py': (3, "the service's answer and caller-local input"),
         'http_service.py': (6, "the endpoint's answer and host configuration with bounded native parsing"),
         'keyed_records.py': (2, 'bd output'),
@@ -284,9 +284,10 @@ class NoUnguardedParseTests(unittest.TestCase):
             # The fifteenth (kittrial-5bb.454 r2) reads a `.decision-attests` journal entry for a backup.
             # The sixteenth (kittrial-5bb.500) reads the backed-up web service state document before
             # `restore-new --restore-http-state` creates anything: a damaged or nested one is a refusal.
-            # The seventeenth (kittrial-5bb.500 r2) reads the LIVE state to name what the restore changes;
-            # an unreadable one is said so, and the copy kept aside still holds it.
-            'admin.py': 17,
+            # The seventeenth (kittrial-5bb.500 r2), which read the LIVE state to name what the restore changes, now
+            # reads it through http_authority.load_state_document, the one loader the service and the endpoint share
+            # (kittrial-5bb.607 r2, condition 5); an unreadable one (RecursionError included) is still said so.
+            'admin.py': 16,
             # D2: bounded native history, review VOID and preserved target payload.
             'lifecycle_audit.py': 3,
             # kittrial-5bb.385: rooms.py parses the room record, the index, and each stored
