@@ -2903,35 +2903,49 @@ class AnchoredRouteReplayTests(unittest.TestCase):
         self.assertEqual((before_rows, before_r), (self.natives['area'].rows, self._receipts('area', '.capability-requests')))
 
     def test_read_json_file_deep_nesting_refuses_as_value_error(self):
-        # kittrial-pscp r3/r4 (Opus N1b + coordinator deep-json-scope ruling): deeply nested JSON
-        # refuses as ValueError (not bare RecursionError) in read_json_file and through admin.main
-        # reference-apply before any native write or receipt change.
+        # kittrial-pscp r3/r4/r6 (Opus N1b + coordinator deep-json-scope & py313-deep-json-test):
+        # RecursionError from json.loads on deeply nested JSON refuses as ValueError (not bare
+        # RecursionError) in read_json_file and through admin.main reference-apply before any
+        # native write or receipt change. Patching admin.json.loads only for deep.json's text
+        # is deterministic across Python 3.10–3.13+ (from 3.12 the C scanner no longer recurses
+        # against sys.getrecursionlimit()) while letting deployment.private.json parse normally.
         import admin, contextlib, io
         from unittest.mock import patch
         deep = self.root / 'deep.json'
-        depth = sys.getrecursionlimit() + 200
-        deep.write_text('[' * depth + ']' * depth, encoding='utf-8')
-        for strict in (True, False):
-            try:
-                admin.read_json_file(deep, 'Payload file', encoding='utf-8-sig', strict_keys=strict)
-                self.fail('expected ValueError for deeply nested JSON')
-            except ValueError as err:
-                self.assertIn('is not valid JSON', str(err))
-            except RecursionError as err:
-                self.fail('read_json_file leaked bare RecursionError instead of ValueError: %s' % err)
-        if os.name != 'nt':
-            before_rows = copy.deepcopy(self.natives['prog'].rows)
-            before_r = self._receipts('prog', '.reference-requests')
-            argv = ['admin.py', '--root', str(self.root), 'reference-apply', 'prog',
-                    '--actor', OPERATOR, '--file', str(deep)]
-            with patch.object(sys, 'argv', argv), \
-                 patch.object(admin, 'run_bd', side_effect=self._run_bd), \
-                 contextlib.redirect_stdout(io.StringIO()):
+        deep_text = '[[[[deep-nesting-sentinel]]]]'
+        deep.write_text(deep_text, encoding='utf-8')
+        real_loads = admin.json.loads
+
+        def loads_deep_recursion(text, *args, **kwargs):
+            if text == deep_text:
+                raise RecursionError('maximum recursion depth exceeded while decoding a JSON array')
+            return real_loads(text, *args, **kwargs)
+
+        with patch.object(admin.json, 'loads', side_effect=loads_deep_recursion):
+            for strict in (True, False):
                 try:
-                    admin.main()
-                    self.fail('expected ValueError from reference-apply on deeply nested JSON')
+                    admin.read_json_file(deep, 'Payload file', encoding='utf-8-sig', strict_keys=strict)
+                    self.fail('expected ValueError for deeply nested JSON')
                 except ValueError as err:
+                    self.assertIn('Payload file', str(err))
+                    self.assertIn('deep.json', str(err))
                     self.assertIn('is not valid JSON', str(err))
                 except RecursionError as err:
-                    self.fail('reference-apply leaked bare RecursionError: %s' % err)
-            self.assertEqual((before_rows, before_r), (self.natives['prog'].rows, self._receipts('prog', '.reference-requests')))
+                    self.fail('read_json_file leaked bare RecursionError instead of ValueError: %s' % err)
+            if os.name != 'nt':
+                before_rows = copy.deepcopy(self.natives['prog'].rows)
+                before_r = self._receipts('prog', '.reference-requests')
+                argv = ['admin.py', '--root', str(self.root), 'reference-apply', 'prog',
+                        '--actor', OPERATOR, '--file', str(deep)]
+                with patch.object(sys, 'argv', argv), \
+                     patch.object(admin, 'run_bd', side_effect=self._run_bd), \
+                     contextlib.redirect_stdout(io.StringIO()):
+                    try:
+                        admin.main()
+                        self.fail('expected ValueError from reference-apply on deeply nested JSON')
+                    except ValueError as err:
+                        self.assertIn('deep.json', str(err))
+                        self.assertIn('is not valid JSON', str(err))
+                    except RecursionError as err:
+                        self.fail('reference-apply leaked bare RecursionError: %s' % err)
+                self.assertEqual((before_rows, before_r), (self.natives['prog'].rows, self._receipts('prog', '.reference-requests')))
