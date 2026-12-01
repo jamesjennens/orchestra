@@ -1361,7 +1361,7 @@ def expand_bd_attachments(args, attachments=None, paths=None):
     return expanded
 
 
-def _bd_scan(args, command):
+def _bd_scan(args, command, *, value_slots=None):
     """Structurally scan a create/update argv list.
 
     Returns (flags, operands, unknown): `flags` is an ordered list of
@@ -1395,6 +1395,7 @@ def _bd_scan(args, command):
         if len(token) > 1 and token.startswith('--'):
             name, sep, value = token.partition('=')
             if name in value_long:
+                prefix = len(name) + 1 if sep else 0
                 if not sep:
                     has_next = index + 1 < len(args)
                     value = (args[index + 1]
@@ -1403,6 +1404,8 @@ def _bd_scan(args, command):
                         unknown.append(name)
                     index += 1
                 flags.append((name, value))
+                if value_slots is not None and value is not None:
+                    value_slots.append((name, index, prefix))
             elif name in bool_long:
                 flags.append((name, value if sep else True))
             else:
@@ -1424,8 +1427,10 @@ def _bd_scan(args, command):
                 if spec == 'value':
                     if attached is not None and position == len(chars) - 1:
                         value = attached
+                        prefix = end + 2
                     elif position < len(chars) - 1:
-                        value = chars[position + 1:]
+                        value = body[position + 1:]
+                        prefix = position + 2
                     else:
                         has_next = index + 1 < len(args)
                         value = (args[index + 1]
@@ -1433,7 +1438,10 @@ def _bd_scan(args, command):
                         if has_next and value is None:
                             unknown.append('-' + ch)
                         index += 1
+                        prefix = 0
                     flags.append(('-' + ch, value))
+                    if value_slots is not None and value is not None:
+                        value_slots.append(('-' + ch, index, prefix))
                     break
                 flags.append(('-' + ch, True))
                 position += 1
@@ -1467,6 +1475,14 @@ def bd_flag_values(args, attachments=None):
     expanded = expand_bd_attachments(args, attachments) if attachments is not None else args
     flags, _, _ = _bd_scan(expanded, command)
     return flags
+
+
+def bd_flag_value_slots(args):
+    """Return (flag, argv index, value offset) for parsed create/update values."""
+    slots = []
+    if args and args[0] in ('create', 'update'):
+        _bd_scan(args, args[0], value_slots=slots)
+    return slots
 
 
 def unresolved_bd_flags(args, attachments=None):

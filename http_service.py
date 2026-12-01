@@ -13433,7 +13433,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         refuse_unknown_fields(payload,fields,'Task assignment')
         from task_assignment import validate_request
         try:
-            validate_request(dict(payload,schema_version=1,operation_id='http-validation',task=ctx.params['tid']))
+            validate_request(dict(payload,schema_version=1,operation_id='http-validation',task=ctx.params['tid']),
+                             resolve_assignee=True)
         except ValueError as error:
             raise invalid(str(error)) from None
         payload['task_id']=ctx.params['tid']

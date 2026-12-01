@@ -63,13 +63,13 @@ class AssigneeNameEndpointTests(RulesHelpers, unittest.TestCase):
         self.assertIn(actor, reply['stderr'])
         self.assertEqual(actor, self.row(task)['assignee'])
 
-    def test_raw_operator_assign_refuses_an_unknown_name_before_writing(self):
+    def test_raw_operator_assign_reports_missing_roster_for_an_unknown_name(self):
         self.write_registry([(self.a_session(), self.NAME)])
         task = self.task('unchanged holder', assignee='w1')
         before = self.row(task)
         with self.assertRaises(ValueError) as caught:
             self.endpoint('bd', 'ops', ['update', task, '--assignee', 'nobody-at-all'])
-        self.assertIn('nobody-at-all', str(caught.exception))
+        self.assertIn('the web roster could not be read', str(caught.exception))
         self.assertIn('actor id', str(caught.exception))
         self.assertEqual(before, self.row(task))
 
@@ -105,7 +105,7 @@ class AssigneeNameEndpointTests(RulesHelpers, unittest.TestCase):
                 self.assertEqual(receipts_before, sorted((self.project / '.coordination-requests').iterdir()))
 
     def test_raw_operator_assign_refuses_a_case_variant(self):
-        # Kills the M2 mutant (case-insensitive matching) through the real endpoint.
+        # A standalone roster accepts only the registered spelling.
         self.write_registry([(self.a_session(), self.NAME)])
         task = self.task('case row', assignee='w1')
         before = self.row(task)

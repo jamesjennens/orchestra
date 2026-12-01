@@ -38,7 +38,7 @@ from coordination import is_merge_slot, merge_slot_sentence
 from render import render
 from lifecycle import apply_native
 from version import report
-from reserved_comments import (attachment_value_refusal, bd_flag_values, carries_record_label,
+from reserved_comments import (attachment_value_refusal, bd_flag_value_slots, bd_flag_values, carries_record_label,
                                check_raw_request, comment_target, expand_bd_attachments,
                                first_reserved_label, is_record_anchor, label_guard_request,
                                operator_only_in_args, raw_file_flag_in_args,
@@ -842,24 +842,19 @@ def reserved_actors(root,path,rows=False,own=()):
     return names
 
 def assignee_identities(root,path,authority_config=None,web_state=True):
-    """The identities an assignee display name may be resolved against (kittrial-5bb.333).
+    """Read the identities available for display labels and operator reports.
 
     ``{'entries': [{'actor', 'name', 'kind'}, ...], 'complete': bool}``. The project's
     session registry is always read. When ``web_state`` is true and the live authority
     document is readable -- the service store the HTTP service already passes, else the
     installation's default ``http-state.json`` -- the accounts, agents and worker
-    credentials of this project are added. This list is consulted ONLY when a new
-    assignment is written, never to interpret a stored row.
+    credentials of this project are added. A failed web read leaves native session labels.
     """
-    entries=[]
     try:
         from sessions import read_registry
         registry=read_registry(path)
     except (ValueError,OSError):
         registry=None
-    for record in ((registry or {}).get('records') or {}).values():
-        if isinstance(record,dict):
-            entries.append({'actor':record.get('actor'),'name':record.get('name'),'kind':'session'})
     state=None
     if web_state:
         store=authority_config.store if authority_config is not None else (root/'http-state.json')
@@ -868,9 +863,15 @@ def assignee_identities(root,path,authority_config=None,web_state=True):
             state=http_authority.read_state(store)
         except Exception:                # absent, unreadable or unsupported: sessions only
             state=None
-    complete=isinstance(state,dict)
-    if complete:
-        project=path.name
+    return {'entries': _assignee_identity_entries(path.name, registry, state),
+            'complete': isinstance(state, dict)}
+
+def _assignee_identity_entries(project, registry, state, *, include_ineligible=False):
+    """Collect project identities for exact ids and display-name collision checks."""
+    entries = [{'actor': record.get('actor'), 'name': record.get('name'), 'kind': 'session'}
+               for record in ((registry or {}).get('records') or {}).values()
+               if isinstance(record, dict)]
+    if isinstance(state, dict):
         members=(state.get('memberships') or {}).get(project) or {}
         for user_id,user in (state.get('users') or {}).items():
             if isinstance(user,dict) and (user_id in members or user.get('superuser')):
@@ -880,17 +881,19 @@ def assignee_identities(root,path,authority_config=None,web_state=True):
         for agent_id,agent in (state.get('agents') or {}).items():
             if not isinstance(agent,dict):
                 continue
-            if agent.get('enabled',True) and (agent.get('owner') in members
-                                              or project in (agent.get('projects') or [])):
+            in_project = project in (agent.get('projects') or [])
+            if not in_project and (include_ineligible or agent.get('owner') not in members):
+                continue
+            if include_ineligible or agent.get('enabled', True):
                 entries.append({'actor':agent_id,'name':agent.get('name'),'kind':'agent'})
         for credential in (state.get('credentials') or {}).values():
             if not isinstance(credential,dict) or credential.get('agent_id'):
                 continue
-            if credential.get('project_id')!=project or credential.get('revoked'):
+            if credential.get('project_id') != project or (credential.get('revoked') and not include_ineligible):
                 continue
             entries.append({'actor':credential.get('actor') or credential.get('user_id'),
                             'name':credential.get('name'),'kind':'worker'})
-    return {'entries':entries,'complete':complete}
+    return entries
 
 def assignee_display_names(root,path,authority_config=None):
     """``{actor id: display name}`` for LABELS only (kittrial-5bb.333).
@@ -921,7 +924,48 @@ def _assignee_export_rows(root,path):
         raise ValueError('the project rows could not be read completely')
     return rows
 
-def assignee_name_index(root,path,authority_config=None,rows=None,web_state=True):
+_WEB_ASSIGNMENT_ROSTER_UNAVAILABLE = ('The assignee cannot be checked because the web roster could not be read. '
+                                      'Use a known native actor id or retry when the roster is available. '
+                                      'Nothing was assigned.')
+
+def _assignment_rosters(root, path, authority_config, *, now=None):
+    """Return collision candidates and the eligible targets from one project snapshot."""
+    from admin import resolve_http_state_path
+    from http_authority import AuthorityDenied, CAP_TASKS, read_state
+    from sessions import read_registry
+    from task_assignment import AssignmentError, eligible_roster, standing_allowed
+
+    try:
+        registry = read_registry(path)
+    except (ValueError, OSError):
+        raise AssignmentError(503, 'The project session roster cannot be read. Nothing was assigned.') from None
+    native_route = authority_config is None
+    try:
+        if native_route:
+            store, _ = resolve_http_state_path(root)
+            if store is None:
+                return _assignee_identity_entries(path.name, registry, None), None
+            authority_config = AuthorityConfig(str(store))
+        state = read_state(authority_config.store)
+    except (AuthorityDenied, OSError, ValueError, RecursionError):
+        raise AssignmentError(503, _WEB_ASSIGNMENT_ROSTER_UNAVAILABLE) from None
+
+    project = path.name
+    projects = state.get('projects')
+    if native_route and isinstance(projects, dict) and project not in projects:
+        return _assignee_identity_entries(project, registry, None), None
+
+    def worker_allowed(target, credential_id, credential):
+        target_request = {'project': project, 'actor': target, 'authority': {
+            'via': 'credential', 'user_id': credential.get('user_id'),
+            'credential_id': credential_id, 'project': project, 'capability': CAP_TASKS}}
+        return standing_allowed(descriptor_actor_denial(
+            target_request, authority_config, lambda rows=False, own=(): reserved_actors(root, path, rows, own)))
+
+    eligible = eligible_roster(state, project, registry, now=now, worker_actor_allowed=worker_allowed)
+    return _assignee_identity_entries(project, registry, state, include_ineligible=True), eligible
+
+def assignee_name_index(root, path, entries):
     """The one assignment-time resolver index.
 
     Every actor that has ever acted in the project -- anything stored as an assignee, an
@@ -931,30 +975,31 @@ def assignee_name_index(root,path,authority_config=None,rows=None,web_state=True
     consults it.
     """
     import assignee_names
-    found=assignee_identities(root,path,authority_config,web_state)
-    if rows is None:
-        rows=_assignee_export_rows(root,path)
     from sessions import used_actors
-    actors={entry.get('actor') for entry in found['entries'] if entry.get('actor')}
-    for row in rows:
+    actors=set()
+    for row in _assignee_export_rows(root, path):
         actors.update(used_actors(row))
-    index=assignee_names.index(found['entries'],actors)
-    index['complete']=found['complete']
-    return index
+    return assignee_names.index(entries, actors)
 
-def _listed_operator(actor,root,path):
+def _listed_operator(actor,root,path,*, require_configuration=False):
     """Whether ``actor`` is a listed operator of this installation (the host assignment case)."""
     from review_workflow import listed_operator_actor, operator_owners
     try:
-        return bool(listed_operator_actor(actor,configured_operators(root),operator_owners(path)))
+        operators = configured_operators(root)
+    except (ValueError,OSError):
+        if require_configuration:
+            raise
+        return False
+    try:
+        return bool(listed_operator_actor(actor,operators,operator_owners(path)))
     except (ValueError,OSError):
         return False
 
 def _resolved_bd_assignee(root,path,actor,authority_config,args):
     """Resolve one raw ``create``/``update --assignee NAME`` at assignment time, or refuse.
 
-    Returns ``(argv, note)``. Only the long ``--assignee VALUE`` and ``--assignee=VALUE``
-    spellings are recognised; the short ``-a`` is left to bd. An exact actor id is stored
+    Returns ``(argv, note)``. The shared bd flag scanner locates assignment values in
+    long, short and combined forms. An exact actor id is stored
     unchanged (that is what stops P5, a listed operator's ``--assignee w1`` being
     redirected to a session that later registers the name ``w1``); a display name that
     exactly one identity of this project carries is stored as that identity's actor id.
@@ -966,62 +1011,46 @@ def _resolved_bd_assignee(root,path,actor,authority_config,args):
     a plain host reassignment costs no extra native call. A value that is a known actor
     is never rewritten, whoever writes it.
     """
-    if not args or args[0] not in ('create','update'):
-        return args,None
-    if not any(token=='--assignee' or token.startswith('--assignee=') for token in args):
+    slots = [(position, offset) for flag, position, offset in bd_flag_value_slots(args)
+             if flag in _ASSIGNEE_FLAGS and args[position][offset:]]
+    if not slots:
         return args,None
     import assignee_names
-    strict=authority_config is not None or _listed_operator(actor,root,path)
+    from http_authority import http_actor_id
+    from task_assignment import AssignmentError
+    try:
+        strict=authority_config is not None or _listed_operator(actor,root,path,require_configuration=True)
+    except (ConfigurationUnreadable, OSError):
+        raise ValueError(_WEB_ASSIGNMENT_ROSTER_UNAVAILABLE) from None
     if not strict:
         # Other host callers keep the pre-.333 pass-through: the assignment is written
         # exactly as given, and no roster is read before a plain host reassignment (the
         # kit-wide endpoint guard counts one native call per mutation; .333 r3).
         return args,None
+    entries, roster = _assignment_rosters(root, path, authority_config)
     try:
-        index=assignee_name_index(root,path,authority_config)
+        index=assignee_name_index(root, path, entries)
     except ValueError as error:
-        if not strict:
-            # The old host behaviour is the safe answer when the rows cannot be read: do
-            # not guess a rewrite, and do not block a write that never needed the read.
-            return args,None
         raise ValueError('The assignee cannot be checked against the actors that have acted '
                          'in this project: %s. Nothing was written; write one exact actor id, '
                          'or retry when the project can be read.' % error) from None
     rewritten=list(args)
     notes=[]
-    position=1
-    while position<len(rewritten):
-        token=rewritten[position]
-        if token=='--':
-            break
-        value=None
-        slot=None
-        if token=='--assignee':
-            if position+1>=len(rewritten):
-                break
-            value=rewritten[position+1]
-            slot=position+1
-        elif token.startswith('--assignee='):
-            value=token.partition('=')[2]
-            slot=position
-        if value not in (None,''):
-            picked=None
-            if value in index.get('by_actor',{}):
-                pass                                   # a known actor: never rewritten
-            else:
-                try:
-                    picked=assignee_names.resolve(value,index)
-                except assignee_names.NameRefusal:
-                    # An ambiguous name is refused for anyone: two identities carrying it
-                    # can never be told apart. A miss is refused only where the review
-                    # asked for the strict rule.
-                    if strict or len((index.get('by_name') or {}).get(value) or [])>1:
-                        raise
-                    picked=None
-                if picked is not None and picked['resolved']:
-                    rewritten[slot]=('--assignee='+picked['actor']) if slot==position else picked['actor']
-                    notes.append(picked['sentence'])
-        position+=2 if token=='--assignee' else 1
+    identities = {entry['actor'] for entry in entries}
+    eligible = {entry['actor'] for entry in roster or ()}
+    for position, offset in slots:
+        value = args[position][offset:]
+        known_value = value in index['by_actor'] or value in index['by_name']
+        if roster is None and (http_actor_id(value) is not None or not known_value):
+            raise AssignmentError(503, _WEB_ASSIGNMENT_ROSTER_UNAVAILABLE)
+        picked = assignee_names.resolve(value, index)
+        target = picked['actor']
+        listed_identity = target in identities or http_actor_id(target) is not None
+        if roster is not None and listed_identity and target not in eligible:
+            raise assignee_names.NameRefusal('The target is not currently eligible in this project; nothing was assigned.')
+        if picked['resolved']:
+            rewritten[position] = args[position][:offset] + target
+            notes.append(picked['sentence'])
     return rewritten,(' '.join(notes) if notes else None)
 
 #: The actions that exist only for the web service: they name no existing project.
@@ -2772,9 +2801,8 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                                authority_config=authority_config,
                                require_authority=require_authority,runner=runner)
     if action in ('assignment-roster','task-assign','task-release'):
-        from http_authority import CAP_COORDINATE, CAP_TASKS, read_state, server_time
-        from task_assignment import AssignmentError, eligible_roster, standing_allowed, validate_request, apply as assignment_apply
-        from sessions import read_registry
+        from http_authority import CAP_COORDINATE, CAP_TASKS, http_actor_id, server_time
+        from task_assignment import AssignmentError, validate_request, apply as assignment_apply
         args=request.get('args', [])
         try:
             payload=None
@@ -2818,7 +2846,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                 if not isinstance(args,list) or len(args)!=1 or not isinstance(args[0],str):
                     raise AssignmentError(422,'Assignment takes one closed JSON request.')
                 payload=record_json.loads(args[0])
-                validate_request(payload)
+                validate_request(payload, resolve_assignee=True)
                 if not request.get('operation_id') or payload['operation_id']!=request['operation_id']:
                     raise AssignmentError(422,'Assignment requires the same stable operation identity in its envelope and body.')
             def assignment_authority():
@@ -2838,17 +2866,8 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                         raise AssignmentError(503 if denied.get('fault') else denied.get('authority_status',403),
                                               'Current assignment caller standing cannot be verified.')
             def roster():
-                state=read_state(authority_config.store)
-                try:registry=read_registry(path)
-                except ValueError:raise AssignmentError(503,'The project session roster cannot be read.') from None
-                def worker_allowed(target,credential_id,credential):
-                    target_request={'project':name,'actor':target,'authority':{
-                        'via':'credential','user_id':credential.get('user_id'),
-                        'credential_id':credential_id,'project':name,'capability':'tasks.write'}}
-                    return standing_allowed(descriptor_actor_denial(target_request,authority_config,
-                                           lambda rows=False,own=():reserved_actors(root,path,rows,own)))
-                return eligible_roster(state,name,registry,now=(request.get('authority') or {}).get('now'),
-                                       worker_actor_allowed=worker_allowed)
+                return _assignment_rosters(root, path, authority_config,
+                                           now=(request.get('authority') or {}).get('now'))
             warnings=[]
             def assignment_run(argv):
                 stdout,said=native.split(native.run(native.argv(root,path,actor,argv),environment(root)))
@@ -2856,7 +2875,8 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                 return stdout
             runner=NativeRunner(assignment_run,project=path)
             def effect():
-                actors={item['actor'] for item in roster()}
+                entries, eligible = roster()
+                actors={item['actor'] for item in eligible}
                 # kittrial-5bb.333: the ONLY place a requested assignee is resolved is here,
                 # when the assignment is written. A value that is already an actor that has
                 # acted in the project is stored unchanged; a display name carried by exactly
@@ -2867,7 +2887,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                     import assignee_names
                     try:
                         picked=assignee_names.resolve(
-                            fields['assignee'],assignee_name_index(root,path,authority_config))
+                            fields['assignee'],assignee_name_index(root, path, entries))
                     except assignee_names.NameRefusal as error:
                         raise AssignmentError(409,str(error)) from None
                     except ValueError as error:
@@ -2875,6 +2895,9 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                                               'actors that have acted in this project: %s. '
                                               'Nothing was assigned.' % error) from None
                     if picked['resolved']:
+                        identity = http_actor_id(actor)
+                        if identity and identity.startswith('agent_') and picked['actor'] == identity:
+                            raise AssignmentError(422, 'Use your exact agent id for self-assignment.')
                         fields['assignee']=picked['actor'];resolution=picked['sentence']
                 result=assignment_apply(fields,actor,runner,path,eligible=lambda target:target in actors,
                                         operators=configured_operators(root),at=server_time(),
@@ -2891,7 +2914,9 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                     # was shared but waited forever.
                     from http_authority import file_lock
                     with file_lock(authority_config.lock, shared=True):
-                        assignment_authority();actors=roster();offset=page['offset'];limit=page['limit']
+                        assignment_authority()
+                        _, actors = roster()
+                        offset=page['offset'];limit=page['limit']
                         result={'schema_version':1,'items':actors[offset:offset+limit],'total':len(actors),
                                 'more':offset+limit<len(actors),'offset':offset,
                                 'note':'Existing project identities only. Assignment grants no access; target eligibility is checked again at the effect.'}

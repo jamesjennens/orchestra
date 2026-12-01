@@ -4197,9 +4197,26 @@ that project with `limit` and an opaque `next_cursor`. It exposes actor, name an
 kind, without credentials or new access grants. Eligibility is checked again under
 the canonical project and live-authority locks when assignment takes effect.
 
+For an installation operator assigning through the host CLI or a bound SSH
+command, set `http_state` in the runtime's `deployment.private.json` to the same
+absolute state path the HTTP service uses. In the absence of that setting the
+resolver uses an existing `http-state.json` in the runtime root. The host CLI
+reads as its OS user. The bound SSH wrapper and its endpoint read as the OS
+account the key logs into, so both accounts need access to the configured files.
+The wrapper refuses an unreadable deployment setting at launch. Once the endpoint
+runs, it refuses an unreadable configured roster with an error in the assignment
+reply. With no configured or default state, listed operators can still assign
+known native identities, and unresolved targets get the roster error.
+
 An assignment body carries exactly `expected_assignee`, `assignee`, `reason`,
 `allow_pending_review` and `allow_held_slot`. Unassigned means JSON `null`, not an
-empty or guessed identity. Both flags are explicit booleans. The reason is literal
+empty or guessed identity. The incoming `assignee` may also be a display name of
+at most 120 printable characters. An exact actor ID takes precedence. A display
+name must be unique among project identities, including identities currently
+ineligible for assignment. Actors recorded in project history keep their exact
+IDs. The assignment and its notice use the resolved actor ID. An agent assigning
+itself through the HTTP route uses its exact ID, which invokes the claim capacity
+check. Both flags are explicit booleans. The reason is literal
 plain text, up to 1000 characters. The request requires an `Idempotency-Key`; reuse
 the same key and body after an uncertain result. The current assignee must match
 the expected one. Stale holders, disabled or removed identities, foreign project
