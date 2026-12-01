@@ -260,6 +260,43 @@ class WriterIdentityTests(R2Case):
         self.assertFalse(self.suspended_in(Store(moved)))
 
 
+class WindowsIdentityTests(R2Case):
+    """kittrial-5bb.607 r3 (.592 r3 condition 8): the record's identity comes from the same call a load checks it
+    with, a handle's fstat. From Python 3.12 a Windows path stat and a handle fstat can disagree; each field the
+    entry names is diverged in turn between os.stat and os.fstat, and this kit's own write is still trusted."""
+
+    def test_a_path_stat_that_disagrees_with_fstat_never_suspends_this_kits_own_write(self):
+        path = self.path()
+        state = os.path.realpath(str(path))
+        real_stat = os.stat
+        for field in ('st_dev', 'st_ino', 'st_mtime_ns', 'st_size'):
+            with self.subTest(field=field):
+                def stat(target, *args, **kwargs):
+                    info = real_stat(target, *args, **kwargs)
+                    try:
+                        same = os.path.realpath(os.fspath(target)) == state
+                    except TypeError:
+                        same = False
+                    if not same:
+                        return info
+                    head = list(info[:10])
+                    extra = {name: getattr(info, name) for name in ('st_atime_ns', 'st_mtime_ns', 'st_ctime_ns')}
+                    if field == 'st_dev':
+                        head[2] += 1
+                    elif field == 'st_ino':
+                        head[1] += 1
+                    elif field == 'st_size':
+                        head[6] += 1
+                    else:
+                        extra['st_mtime_ns'] += 1
+                    return os.stat_result(head, extra)
+                with mock.patch('os.stat', stat):
+                    with self.service.store.lock:
+                        self.service.store.state['activity_fixture_nonce'] = field
+                        self.service.store.save()
+                self.assertFalse(self.suspended_in(Store(path)))
+
+
 class SuspendingLoadTests(R2Case):
     def foreign(self, path):
         stored = json.loads(path.read_text(encoding='utf-8'))

@@ -203,8 +203,15 @@ def write_writer_record(path, entries):
 
 def settled_entry(path, data):
     """The writer entry of the file at ``path`` holding ``data``, stat'ed now: after its handle is closed and,
-    for the confirm, after the replace (VERIFIED condition 1: NTFS may move LastWriteTime at close)."""
-    return writer_entry(data, os.stat(str(path)))
+    for the confirm, after the replace (VERIFIED condition 1: NTFS may move LastWriteTime at close).
+
+    kittrial-5bb.607 r3 (.592 r3 condition 8): the identity is an open handle's fstat, the same call a load checks it
+    with (Store._read_image), because from Python 3.12 a Windows path stat and a handle fstat can disagree."""
+    handle = open_regular(Path(os.path.realpath(str(path))))
+    try:
+        return writer_entry(data, os.fstat(handle.fileno()))
+    finally:
+        handle.close()
 
 
 def write_state_bytes(path, data, trusted, fenced, replace=None):
