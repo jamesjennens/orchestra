@@ -2056,11 +2056,16 @@ class AnchoredFreshIdReplayTests(unittest.TestCase):
             r2 = ir.apply_host(v2, OPERATOR, self.native, self.prog, operators=[OPERATOR])
         before_w, before_r = len(self.native.writes()), self._receipts(self.prog, '.interface-requests')
         # Fresh-id revise (same content, matching OR stale expected_sha256) refused with zero writes & zero new receipts.
+        expected_rev2_msg = (
+            'Revision 2 of iface.replay.v1 already exists; inspect it with interface get iface.replay.v1, '
+            'retry the original operation_id if its receipt is still present, or revise from revision 2'
+        )
         for fid, exp in [('ih-v2-fresh-same', r1['sha256']), ('ih-v2-fresh-stale', '0' * 64)]:
             bad = dict(v2, operation_id=fid, expected_sha256=exp)
             with ir.context(self._iface_ctx(actor=OPERATOR).prepare(bad)), \
-                 self.assertRaisesRegex(ValueError, r'Revision 2 of iface\.replay\.v1 already exists'):
+                 self.assertRaises(ValueError) as ctx_err:
                 ir.apply_host(bad, OPERATOR, self.native, self.prog, operators=[OPERATOR])
+            self.assertEqual(expected_rev2_msg, str(ctx_err.exception))
         self.assertEqual((before_w, before_r), (len(self.native.writes()), self._receipts(self.prog, '.interface-requests')))
         # Original-id retry reconciles idempotently.
         with ir.context(self._iface_ctx(actor=OPERATOR).prepare(v2)):
@@ -2098,11 +2103,16 @@ class AnchoredFreshIdReplayTests(unittest.TestCase):
         with ir.context(self._iface_ctx(web_uid=uid).prepare(v4)):
             r4 = ir.apply_native(v4, uid, self.native, self.prog, operator=False, operators=[OPERATOR], web_service=True)
         before_w, before_r = len(self.native.writes()), self._receipts(self.prog, '.interface-requests')
+        expected_rev4_msg = (
+            'Revision 4 of iface.replay.v1 already exists; inspect it with interface get iface.replay.v1, '
+            'retry the original operation_id if its receipt is still present, or revise from revision 4'
+        )
         for fid, exp in [('iw-v4-fresh', r3['sha256']), ('iw-v4-stale', '0' * 64)]:
             bad = dict(v4, operation_id=fid, expected_sha256=exp)
             with ir.context(self._iface_ctx(web_uid=uid).prepare(bad)), \
-                 self.assertRaisesRegex(ValueError, r'Revision 4 of iface\.replay\.v1 already exists'):
+                 self.assertRaises(ValueError) as ctx_err:
                 ir.apply_native(bad, uid, self.native, self.prog, operator=False, operators=[OPERATOR], web_service=True)
+            self.assertEqual(expected_rev4_msg, str(ctx_err.exception))
         self.assertEqual((before_w, before_r), (len(self.native.writes()), self._receipts(self.prog, '.interface-requests')))
         with ir.context(self._iface_ctx(web_uid=uid).prepare(v4)):
             r4_retry = ir.apply_native(v4, uid, self.native, self.prog, operator=False, operators=[OPERATOR], web_service=True)
@@ -2143,10 +2153,15 @@ class AnchoredFreshIdReplayTests(unittest.TestCase):
                         expected_sha256=ref_r1['sha256'], statement='Rev 2')
         rr.apply_native(ref_rev2, OPERATOR, self.native, self.prog, operator=False, operators=[OPERATOR])
         before_w, before_r = len(self.native.writes()), self._receipts(self.prog, '.reference-requests')
+        expected_ref_rev2 = (
+            'Revision 2 of ref.replay already exists; inspect it with ref get ref.replay, '
+            'retry the original operation_id if its receipt is still present, or revise from revision 2'
+        )
         for fid, exp in [('ref-r2-fresh', ref_r1['sha256']), ('ref-r2-stale', '0' * 64)]:
-            with self.assertRaisesRegex(ValueError, r'Revision 2 of ref\.replay already exists'):
+            with self.assertRaises(ValueError) as ctx_err:
                 rr.apply_native(dict(ref_rev2, operation_id=fid, expected_sha256=exp),
                                 OPERATOR, self.native, self.prog, operator=False, operators=[OPERATOR])
+            self.assertEqual(expected_ref_rev2, str(ctx_err.exception))
         self.assertEqual((before_w, before_r), (len(self.native.writes()), self._receipts(self.prog, '.reference-requests')))
         self.assertTrue(rr.apply_native(ref_rev2, OPERATOR, self.native, self.prog, operator=False, operators=[OPERATOR])['reconciled'])
         # Web reference revise: fresh ID, stale predecessor, and original-ID retry.
@@ -2156,10 +2171,15 @@ class AnchoredFreshIdReplayTests(unittest.TestCase):
         self.native.actor = uid
         rr.apply_native(ref_rev3, uid, self.native, self.prog, operator=False, operators=[OPERATOR], web_service=True)
         before_w, before_r = len(self.native.writes()), self._receipts(self.prog, '.reference-requests')
+        expected_ref_rev3 = (
+            'Revision 3 of ref.replay already exists; inspect it with ref get ref.replay, '
+            'retry the original operation_id if its receipt is still present, or revise from revision 3'
+        )
         for fid, exp in [('ref-web-r3-fresh', ref_r2['sha256']), ('ref-web-r3-stale', '0' * 64)]:
-            with self.assertRaisesRegex(ValueError, r'Revision 3 of ref\.replay already exists'):
+            with self.assertRaises(ValueError) as ctx_err:
                 rr.apply_native(dict(ref_rev3, operation_id=fid, expected_sha256=exp),
                                 uid, self.native, self.prog, operator=False, operators=[OPERATOR], web_service=True)
+            self.assertEqual(expected_ref_rev3, str(ctx_err.exception))
         self.assertEqual((before_w, before_r), (len(self.native.writes()), self._receipts(self.prog, '.reference-requests')))
         self.assertTrue(rr.apply_native(ref_rev3, uid, self.native, self.prog, operator=False, operators=[OPERATOR], web_service=True)['reconciled'])
         self.assertEqual((before_w, before_r), (len(self.native.writes()), self._receipts(self.prog, '.reference-requests')))
@@ -2188,10 +2208,15 @@ class AnchoredFreshIdReplayTests(unittest.TestCase):
                              expected_sha256=cap_r1['sha256'], summary='Host cap rev 2')
         cr.apply_native(cap_rev2, OPERATOR, self.area_native, self.area, operator=False, operators=[OPERATOR])
         before_w, before_r = len(self.area_native.writes()), self._receipts(self.area, '.capability-requests')
+        expected_cap_rev2 = (
+            'Revision 2 of cap.replay already exists; inspect it with capability get cap.replay, '
+            'retry the original operation_id if its receipt is still present, or revise from revision 2'
+        )
         for fid, exp in [('cap-r2-fresh', cap_r1['sha256']), ('cap-r2-stale', '0' * 64)]:
-            with self.assertRaisesRegex(ValueError, r'Revision 2 of cap\.replay already exists'):
+            with self.assertRaises(ValueError) as ctx_err:
                 cr.apply_native(dict(cap_rev2, operation_id=fid, expected_sha256=exp),
                                 OPERATOR, self.area_native, self.area, operator=False, operators=[OPERATOR])
+            self.assertEqual(expected_cap_rev2, str(ctx_err.exception))
         self.assertEqual((before_w, before_r), (len(self.area_native.writes()), self._receipts(self.area, '.capability-requests')))
         self.assertTrue(cr.apply_native(cap_rev2, OPERATOR, self.area_native, self.area, operator=False, operators=[OPERATOR])['reconciled'])
         # Web capability revise: fresh ID, stale predecessor, and original-ID retry.
@@ -2201,10 +2226,15 @@ class AnchoredFreshIdReplayTests(unittest.TestCase):
         self.area_native.actor = uid
         cr.apply_native(cap_rev3, uid, self.area_native, self.area, operator=False, operators=[OPERATOR], web_service=True)
         before_w, before_r = len(self.area_native.writes()), self._receipts(self.area, '.capability-requests')
+        expected_cap_rev3 = (
+            'Revision 3 of cap.replay already exists; inspect it with capability get cap.replay, '
+            'retry the original operation_id if its receipt is still present, or revise from revision 3'
+        )
         for fid, exp in [('cap-web-r3-fresh', cap_r2['sha256']), ('cap-web-r3-stale', '0' * 64)]:
-            with self.assertRaisesRegex(ValueError, r'Revision 3 of cap\.replay already exists'):
+            with self.assertRaises(ValueError) as ctx_err:
                 cr.apply_native(dict(cap_rev3, operation_id=fid, expected_sha256=exp),
                                 uid, self.area_native, self.area, operator=False, operators=[OPERATOR], web_service=True)
+            self.assertEqual(expected_cap_rev3, str(ctx_err.exception))
         self.assertEqual((before_w, before_r), (len(self.area_native.writes()), self._receipts(self.area, '.capability-requests')))
         self.assertTrue(cr.apply_native(cap_rev3, uid, self.area_native, self.area, operator=False, operators=[OPERATOR], web_service=True)['reconciled'])
         self.assertEqual((before_w, before_r), (len(self.area_native.writes()), self._receipts(self.area, '.capability-requests')))
@@ -2424,9 +2454,14 @@ class AnchoredRouteReplayTests(unittest.TestCase):
         r2 = self._run_admin('interface-apply', 'prog', v2, use_state=True)
         before_rows = copy.deepcopy(self.natives['prog'].rows)
         before_r = self._receipts('prog', '.interface-requests')
+        expected_cli_rev2 = (
+            'Revision 2 of iface.cliroute.v1 already exists; inspect it with interface get iface.cliroute.v1, '
+            'retry the original operation_id if its receipt is still present, or revise from revision 2'
+        )
         for fid, exp in [('cli-if-v2-fresh', r1['sha256']), ('cli-if-v2-stale', '0' * 64)]:
-            with self.assertRaisesRegex(ValueError, r'Revision 2 of iface\.cliroute\.v1 already exists'):
+            with self.assertRaises(ValueError) as ctx_err:
                 self._run_admin('interface-apply', 'prog', dict(v2, operation_id=fid, expected_sha256=exp), use_state=True)
+            self.assertEqual(expected_cli_rev2, str(ctx_err.exception))
         self.assertEqual((before_rows, before_r), (self.natives['prog'].rows, self._receipts('prog', '.interface-requests')))
         self.assertTrue(self._run_admin('interface-apply', 'prog', v2, use_state=True)['reconciled'])
         self.assertEqual((before_rows, before_r), (self.natives['prog'].rows, self._receipts('prog', '.interface-requests')))
@@ -2556,11 +2591,15 @@ class AnchoredRouteReplayTests(unittest.TestCase):
         r2 = json.loads(res2['stdout'])
         before_rows = copy.deepcopy(self.natives['prog'].rows)
         before_r = self._receipts('prog', '.interface-requests')
+        expected_web_if_rev2 = (
+            'Revision 2 of iface.webroute.v1 already exists; inspect it with interface get iface.webroute.v1, '
+            'retry the original operation_id if its receipt is still present, or revise from revision 2'
+        )
         for fid, exp in [('web-if-r2-fresh', r1['sha256']), ('web-if-r2-stale', '0' * 64)]:
             bad2 = self._run_endpoint('prog', 'interface', ['revise', '@attachment:p'],
                                       dict(if_r2, operation_id=fid, expected_sha256=exp))
             self.assertNotEqual(0, bad2['returncode'])
-            self.assertIn('Revision 2 of iface.webroute.v1 already exists', bad2['stderr'])
+            self.assertEqual(expected_web_if_rev2, bad2['stderr'].strip())
         self.assertEqual((before_rows, before_r), (self.natives['prog'].rows, self._receipts('prog', '.interface-requests')))
         retry2 = self._run_endpoint('prog', 'interface', ['revise', '@attachment:p'], if_r2)
         self.assertEqual(0, retry2['returncode'], retry2)
@@ -2581,10 +2620,14 @@ class AnchoredRouteReplayTests(unittest.TestCase):
                                    dict(if_acc2, operation_id='web-if-acc2-stale', record_sha256='0' * 64))
         self.assertNotEqual(0, bad3s['returncode'])
         self.assertIn('record_sha256 does not match', bad3s['stderr'])
+        self.assertEqual((before_rows, before_r), (self.natives['prog'].rows, self._receipts('prog', '.interface-requests')))
         for bad_cmd in ('draft', 'retire'):
             bad_op = self._run_endpoint('prog', 'interface', [bad_cmd, '@attachment:p'],
                                         dict(if_p1, operation_id='web-if-bad-' + bad_cmd))
             self.assertNotEqual(0, bad_op['returncode'])
+            self.assertEqual('interface get KEY | list [--offset N --limit N] | propose|revise --file FILE',
+                             bad_op['stderr'].strip())
+            self.assertEqual((before_rows, before_r), (self.natives['prog'].rows, self._receipts('prog', '.interface-requests')))
         retry3 = self._run_endpoint('prog', 'interface', ['accept', '@attachment:p'], if_acc2)
         self.assertEqual(0, retry3['returncode'], retry3)
         self.assertTrue(json.loads(retry3['stdout'])['reconciled'])
@@ -2601,8 +2644,11 @@ class AnchoredRouteReplayTests(unittest.TestCase):
         bad_rp = self._run_endpoint('prog', 'ref', ['propose', '@attachment:p'], dict(ref_p1, operation_id='web-ref-p1-fresh'))
         self.assertNotEqual(0, bad_rp['returncode'])
         self.assertIn('already exists', bad_rp['stderr'])
+        self.assertEqual((before_rows, before_r), (self.natives['prog'].rows, self._receipts('prog', '.reference-requests')))
         bad_r_draft = self._run_endpoint('prog', 'ref', ['draft', '@attachment:p'], dict(ref_p1, operation_id='web-ref-bad-draft'))
         self.assertNotEqual(0, bad_r_draft['returncode'])
+        self.assertEqual('ref: unknown command draft; use get, list, find, links, misses, propose or revise',
+                         bad_r_draft['stderr'].strip())
         self.assertEqual((before_rows, before_r), (self.natives['prog'].rows, self._receipts('prog', '.reference-requests')))
         rt_rp = self._run_endpoint('prog', 'ref', ['propose', '@attachment:p'], ref_p1)
         self.assertEqual(0, rt_rp['returncode'], rt_rp)
@@ -2614,10 +2660,14 @@ class AnchoredRouteReplayTests(unittest.TestCase):
         self.assertEqual(0, self._run_endpoint('prog', 'ref', ['revise', '@attachment:p'], ref_rev2)['returncode'])
         before_rows = copy.deepcopy(self.natives['prog'].rows)
         before_r = self._receipts('prog', '.reference-requests')
+        expected_web_ref_rev2 = (
+            'Revision 2 of ref.webroute already exists; inspect it with ref get ref.webroute, '
+            'retry the original operation_id if its receipt is still present, or revise from revision 2'
+        )
         for fid, exp in [('web-ref-r2-fresh', ref_r1['sha256']), ('web-ref-r2-stale', '0' * 64)]:
             b = self._run_endpoint('prog', 'ref', ['revise', '@attachment:p'], dict(ref_rev2, operation_id=fid, expected_sha256=exp))
             self.assertNotEqual(0, b['returncode'])
-            self.assertIn('Revision 2 of ref.webroute already exists', b['stderr'])
+            self.assertEqual(expected_web_ref_rev2, b['stderr'].strip())
         self.assertEqual((before_rows, before_r), (self.natives['prog'].rows, self._receipts('prog', '.reference-requests')))
         rt = self._run_endpoint('prog', 'ref', ['revise', '@attachment:p'], ref_rev2)
         self.assertEqual(0, rt['returncode'], rt)
@@ -2679,8 +2729,11 @@ class AnchoredRouteReplayTests(unittest.TestCase):
         bad_cp = self._run_endpoint('area', 'capability', ['propose', '@attachment:p'], dict(cap_p1, operation_id='web-cap-p1-fresh'))
         self.assertNotEqual(0, bad_cp['returncode'])
         self.assertIn('already exists', bad_cp['stderr'])
+        self.assertEqual((before_rows, before_r), (self.natives['area'].rows, self._receipts('area', '.capability-requests')))
         bad_c_draft = self._run_endpoint('area', 'capability', ['draft', '@attachment:p'], dict(cap_p1, operation_id='web-cap-bad-draft'))
         self.assertNotEqual(0, bad_c_draft['returncode'])
+        self.assertEqual('capability: unknown command draft; use get, list, find, misses, validate, propose, revise, propose-alias or verify',
+                         bad_c_draft['stderr'].strip())
         self.assertEqual((before_rows, before_r), (self.natives['area'].rows, self._receipts('area', '.capability-requests')))
         rt_cp = self._run_endpoint('area', 'capability', ['propose', '@attachment:p'], cap_p1)
         self.assertEqual(0, rt_cp['returncode'], rt_cp)
@@ -2694,10 +2747,14 @@ class AnchoredRouteReplayTests(unittest.TestCase):
         self.assertEqual(0, self._run_endpoint('area', 'capability', ['revise', '@attachment:p'], cap_rev2)['returncode'])
         before_rows = copy.deepcopy(self.natives['area'].rows)
         before_r = self._receipts('area', '.capability-requests')
+        expected_web_cap_rev2 = (
+            'Revision 2 of cap.webroute already exists; inspect it with capability get cap.webroute, '
+            'retry the original operation_id if its receipt is still present, or revise from revision 2'
+        )
         for fid, exp in [('web-cap-r2-fresh', cap_r1['sha256']), ('web-cap-r2-stale', '0' * 64)]:
             b = self._run_endpoint('area', 'capability', ['revise', '@attachment:p'], dict(cap_rev2, operation_id=fid, expected_sha256=exp))
             self.assertNotEqual(0, b['returncode'])
-            self.assertIn('Revision 2 of cap.webroute already exists', b['stderr'])
+            self.assertEqual(expected_web_cap_rev2, b['stderr'].strip())
         self.assertEqual((before_rows, before_r), (self.natives['area'].rows, self._receipts('area', '.capability-requests')))
         rt = self._run_endpoint('area', 'capability', ['revise', '@attachment:p'], cap_rev2)
         self.assertEqual(0, rt['returncode'], rt)
@@ -2779,13 +2836,21 @@ class AnchoredRouteReplayTests(unittest.TestCase):
                                    actor=OPERATOR, key_principal='coord:test')
         self.assertNotEqual(0, bad_s['returncode'])
         self.assertIn('record_sha256 does not match', bad_s['stderr'])
-        for bad_op in ('draft', 'revise', 'retire'):
+        expected_coord_ref = {
+            'draft': ("coordinator reference-apply carries operation 'draft': a new record is proposed first "
+                      '(capability propose / ref propose) and then accepted, or created directly by the '
+                      'installation operator on the host (admin.py reference-apply with operation draft). '
+                      'Nothing was written.'),
+            'revise': "coordinator reference-apply carries operation 'revise'; this route carries only accept. Nothing was written.",
+            'retire': "coordinator reference-apply carries operation 'retire'; this route carries only accept. Nothing was written.",
+        }
+        for bad_op, expected_msg in expected_coord_ref.items():
             bad_co = self._run_endpoint('prog', 'coordinator', ['reference-apply', '@attachment:p'],
                                         dict(ref_acc, operation=bad_op, operation_id='coord-ref-bad-' + bad_op),
                                         actor=OPERATOR, key_principal='coord:test')
             self.assertNotEqual(0, bad_co['returncode'])
-            self.assertIn('accept', bad_co['stderr'])
-        self.assertEqual((before_rows, before_r), (self.natives['prog'].rows, self._receipts('prog', '.reference-requests')))
+            self.assertEqual(expected_msg, bad_co['stderr'].strip())
+            self.assertEqual((before_rows, before_r), (self.natives['prog'].rows, self._receipts('prog', '.reference-requests')))
         rt_ref = self._run_endpoint('prog', 'coordinator', ['reference-apply', '@attachment:p'], ref_acc,
                                     actor=OPERATOR, key_principal='coord:test')
         self.assertEqual(0, rt_ref['returncode'], rt_ref)
@@ -2816,13 +2881,21 @@ class AnchoredRouteReplayTests(unittest.TestCase):
                                     actor=OPERATOR, key_principal='coord:test')
         self.assertNotEqual(0, bad_cs['returncode'])
         self.assertIn('record_sha256 does not match', bad_cs['stderr'])
-        for bad_op in ('draft', 'revise', 'retire'):
+        expected_coord_cap = {
+            'draft': ("coordinator capability-apply carries operation 'draft': a new record is proposed first "
+                      '(capability propose / ref propose) and then accepted, or created directly by the '
+                      'installation operator on the host (admin.py capability-apply with operation draft). '
+                      'Nothing was written.'),
+            'revise': "coordinator capability-apply carries operation 'revise'; this route carries only accept. Nothing was written.",
+            'retire': "coordinator capability-apply carries operation 'retire'; this route carries only accept. Nothing was written.",
+        }
+        for bad_op, expected_msg in expected_coord_cap.items():
             bad_co = self._run_endpoint('area', 'coordinator', ['capability-apply', '@attachment:p'],
                                         dict(cap_acc, operation=bad_op, operation_id='coord-cap-bad-' + bad_op),
                                         actor=OPERATOR, key_principal='coord:test')
             self.assertNotEqual(0, bad_co['returncode'])
-            self.assertIn('accept', bad_co['stderr'])
-        self.assertEqual((before_rows, before_r), (self.natives['area'].rows, self._receipts('area', '.capability-requests')))
+            self.assertEqual(expected_msg, bad_co['stderr'].strip())
+            self.assertEqual((before_rows, before_r), (self.natives['area'].rows, self._receipts('area', '.capability-requests')))
         rt_cap = self._run_endpoint('area', 'coordinator', ['capability-apply', '@attachment:p'], cap_acc,
                                     actor=OPERATOR, key_principal='coord:test')
         self.assertEqual(0, rt_cap['returncode'], rt_cap)
