@@ -18,7 +18,6 @@ make of it.
 Skipped where the endpoint cannot run (it imports fcntl: Windows) or there is no real bd. The decision
 itself is tested everywhere by tests/test_by_agent_decision_560.py and tests/test_web_lifecycle_by_agent_560.py.
 """
-import json
 import secrets
 import sys
 import unittest
@@ -29,6 +28,8 @@ KIT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(KIT))
 sys.path.insert(0, str(KIT / 'tests'))
 import http_service
+import record_json
+import review_workflow
 import test_claim_held as held
 import test_coordinator_grant_real as grant_real
 import test_http_review_fixes as fixes
@@ -112,6 +113,16 @@ class AgentApprovalIntegration(grant_real.RealStackTests):
     def route(self, task, contribution):
         approved = self.approve(self.agent, task, contribution)
         return approved.status, held.message(approved)
+
+    def stored_approval(self, task, contribution):
+        approvals = []
+        for author, raw in self.comments(task):
+            if raw.startswith(review_workflow.PREFIX):
+                record = record_json.loads(raw[len(review_workflow.PREFIX):])
+                if record['operation'] == 'approve' and record['contribution'] == contribution:
+                    approvals.append((author, record))
+        self.assertEqual(1, len(approvals), approvals)
+        return approvals[0]
 
     def write_approval(self, task, contribution):
         """Heron's approve record written by the real route, the real endpoint and bd with the route's party
@@ -238,21 +249,21 @@ class AgentApprovalIntegration(grant_real.RealStackTests):
         self.worker('lane', 'lane-c')
         task, contribution = self.deliver('lane')
         self.assertEqual((201, ''), self.route(task, contribution))
-        prefix = 'Kind: contribution-review-v1\n'
-        records = [json.loads(text[len(prefix):]) for _, text in self.comments(task)
-                   if text.startswith(prefix)]
-        approvals = [record for record in records if record['operation'] == 'approve'
-                     and record.get('contribution') == contribution]
-        self.assertEqual(1, len(approvals), approvals)
-        approval = approvals[0]
-        # Current endpoints advertise a typed basis. The host route can still
-        # use the legacy sentence when that help is unavailable.
-        if 'approval_basis' in approval:
-            self.assertEqual('same-person-worker-credential', approval['approval_basis'])
-            self.assertEqual('Accepted', approval['summary'])
-        else:
-            self.assertIn(API.WORKER_CREDENTIAL_APPROVAL, approval['summary'])
+        author, record = self.stored_approval(task, contribution)
+        self.assertEqual(self.agent_actor, author)
+        self.assertEqual('same-person-worker-credential', record.get('approval_basis'))
+        self.assertEqual('Accepted', record['summary'])
         self.integrates(task)
+
+    def test_worker_credential_approval_keeps_the_sentence_on_an_older_endpoint(self):
+        self.worker('lane', 'lane-legacy')
+        task, contribution = self.deliver('lane')
+        with mock.patch.object(self.backend, 'approval_basis_advertised', return_value=False):
+            self.assertEqual((201, ''), self.route(task, contribution))
+        author, record = self.stored_approval(task, contribution)
+        self.assertEqual(self.agent_actor, author)
+        self.assertNotIn('approval_basis', record)
+        self.assertEqual('Accepted ' + API.WORKER_CREDENTIAL_APPROVAL, record['summary'])
 
     def test_a_grant_that_ended_after_approving_refuses_at_integration(self):
         revoked, contribution = self.deliver('egret')

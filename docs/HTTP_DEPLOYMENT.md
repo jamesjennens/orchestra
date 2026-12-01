@@ -1229,24 +1229,37 @@ stopped half way through is finished or removed with the same two commands
     new generation under the state file's lock before using it. Windows and macOS
     read the file without the lock, one bounded read at a time, relying on the
     atomic replace every kit writer uses (msvcrt has no shared lock, so a locked read
-    there waited on every writer). On Windows a replace that meets a reader's open
+    there waited on every writer). There, both sides of the "did the file change while
+    it was read" check come from the same call, an open handle's fstat: from Python
+    3.12 a Windows path stat and a handle fstat report different ctimes for the same
+    file (kittrial-5bb.592 r3). On Windows a replace that meets a reader's open
     handle is retried for up to 2 seconds; if it is still refused the change stays in
     memory, unsaved, and the request answers busy, so a write is never lost. A saved
     revocation is seen by the next authentication in another service process.
+  - A request is checked against the file it began on. If another process saves
+    while a route runs, a read (GET, HEAD) loads the newer file and runs again, at
+    most twice more; a write answers busy and changes nothing (kittrial-5bb.592 r3).
   - A save based on an older generation fails. If this process then holds unsaved
     changes (a refusal's audit entry, or a narrowing whose save failed), the next
     request reconciles them onto the newer file instead of answering 503 until a
     restart (kittrial-5bb.592 r2). It carries over only appended audit entries and
-    narrowings: a flag such as revoked, disabled or archived set, enabled cleared, a
-    key removed, a role lowered, an item removed from a list. A use stamp is carried
+    narrowings: a flag such as revoked, disabled or archived set, enabled cleared, an
+    entry removed (a session, a credential, an invite, a reset token, a membership), a
+    role lowered, an item removed from a list. Removing a field of a record is never
+    carried (r3). Appended audit entries are this process's own objects, so two equal
+    entries are both kept; a process that started before the file existed reconciles
+    onto the first file another process wrote. A use stamp is carried
     only onto a record the newer file still has live, and never moves a deadline past
     the newer file's. Anything else it held, such as a session or credential the newer
     file does not have, is dropped. One `state.reconcile` audit event and a line on
     stderr name what was dropped. Where both changed the same value, the narrower one
     is kept.
   - Under failing saves an active session now ends at its durable deadline, where
-    base kept it alive in memory. A wall clock stepped back makes the next stamp due
-    at once, so idle time counts from the real use. A cookie write refused for its
+    base kept it alive in memory. A wall clock stepped back lowers the session's raw
+    last-use time in memory at once and tries to save it, also for a write request's
+    stamp; until it is saved it stays due, and a reload keeps it. So idle time counts
+    from the real use. A stamp taken before another process lowered that time only
+    ever narrows it, even once the clock has passed the stamp again (r3). A cookie write refused for its
     CSRF token does not count as a use.
     The private host notes adapter also checks the current generation before each
     operation and each wait read.
