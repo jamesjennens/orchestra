@@ -266,6 +266,22 @@ class RemovalAllowList(unittest.TestCase):
                 self.assertEqual(100, theirs['sessions']['s'].get(key))
                 self.assertIn('sessions/s/' + key, dropped)
 
+    def test_removing_any_field_of_a_record_is_not_carried(self):
+        # The rule is general, not a list: a field nobody has listed is kept too.
+        base = {'credentials': {'c': {'id': 'c', 'label': 'laptop', 'note': 'x'}}}
+        mine = {'credentials': {'c': {'id': 'c', 'label': 'laptop'}}}
+        theirs = {'credentials': {'c': {'id': 'c', 'label': 'laptop', 'note': 'x'}}}
+        carried, dropped = http_auth.reconcile_states(base, mine, theirs)
+        self.assertEqual('x', theirs['credentials']['c'].get('note'))
+        self.assertIn('credentials/c/note', dropped)
+
+    def test_removing_an_entry_of_a_collection_is_carried(self):
+        base = {'sessions': {'s': {'id': 's'}, 't': {'id': 't'}}}
+        mine = {'sessions': {'t': {'id': 't'}}}
+        theirs = {'sessions': {'s': {'id': 's'}, 't': {'id': 't'}}}
+        http_auth.reconcile_states(base, mine, theirs)
+        self.assertNotIn('s', theirs['sessions'])
+
     def test_a_later_last_seen_at_never_replaces_an_earlier_one(self):
         base = {'agents': {'a': {'id': 'a', 'enabled': True, 'last_seen_at': '2026-12-01T00:00:00Z'}}}
         mine = {'agents': {'a': {'id': 'a', 'enabled': True, 'last_seen_at': '2026-12-01T00:10:00Z'}}}

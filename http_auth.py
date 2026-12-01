@@ -933,9 +933,7 @@ RECONCILE_NARROWING_NOTES = frozenset({'revoked_at', 'revoked_by', 'used_at', 'd
                                        'archived_at', 'archived_by'})
 #: A field whose removal would WIDEN (a flag, a deadline): a removal is carried only for other keys.
 RECONCILE_KEEP_ON_REMOVAL = RECONCILE_TRUE_NARROWS | RECONCILE_FALSE_NARROWS | frozenset(
-    {'expires_at', 'idle_expires', 'absolute_expires', 'expires',
-     # kittrial-5bb.592 r3 (Neon S-1): the raw deadlines and a restriction; removing any of these widens.
-     'issued_raw', 'last_used_raw', 'agent_raw_expires_at', 'agent_written_raw', 'must_change_password'})
+    {'expires_at', 'idle_expires', 'absolute_expires', 'expires'})
 #: A use stamp: carried only onto a record theirs still has live, and never past its own absolute deadline.
 RECONCILE_STAMPS = frozenset({'last_used', 'last_used_raw', 'idle_expires', 'last_seen_at'})
 RECONCILE_LISTED = 40
@@ -1029,7 +1027,9 @@ def reconcile_states(base, mine, theirs, appended=None):
             here = path + [key]
             if key in old and key not in new:
                 # r3 (Neon S-1): a removal is carried only for an entry of a collection (a session, a credential,
-                # an invite, a reset token; a membership), never for a field of a record.
+                # an invite, a reset token; a membership), never for a field of a record: removing issued_raw,
+                # last_used_raw, agent_raw_expires_at, agent_written_raw or must_change_password widens, and so may a
+                # field nobody has listed yet.
                 entry = len(path) == 1 or (len(path) == 2 and path[0] == 'memberships')
                 if key in RECONCILE_KEEP_ON_REMOVAL or not entry:
                     note(dropped, here)
