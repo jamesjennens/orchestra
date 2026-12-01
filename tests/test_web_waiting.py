@@ -386,6 +386,18 @@ class WaitingWebPageNodeTests(unittest.TestCase):
         self.assertTrue(obs['hasSilentPager'])
         self.assertIn('1 of 3', obs['silentPagerText'])
 
+        # r10 MUST 2 & MUST 3 DOM checks:
+        # (a) 1 good project + 1 skipped project -> panel shows Unavailable chip + banner (no exact count chip)
+        self.assertTrue(obs['homeMixedUnavailHasPanel'])
+        self.assertTrue(obs['homeMixedUnavailHasPartialChip'])
+        self.assertEqual(0, obs['homeMixedUnavailNavCountLen'])
+        self.assertIn('beta', obs['homeMixedUnavailBannerText'])
+        # (b) 101 distinct waits clipped to 100 -> headline omits clipped '100 wait on you', shows truncation banner, panel shows 101
+        self.assertFalse(obs['home101HasKey'])
+        self.assertFalse(obs['home101HasClippedHeadline'])
+        self.assertTrue(obs['home101HasTruncBanner'])
+        self.assertIn('101', obs['home101PanelText'])
+
 
 class Slice2R8HttpCounterexampleTests(_WaitingHttpBase):
     """Counterexamples for items 1 (fail-visible summaries), 2 (one-lock authorize+write),
@@ -710,6 +722,151 @@ class Slice2R9HttpCounterexampleTests(_WaitingHttpBase):
             token=self.cora, key='bad-ep-list-1',
         )
         self.assertIn(resp.status, (400, 422), resp.data)
+
+
+class Slice2R10HttpCounterexampleTests(_WaitingHttpBase):
+    """Fail-on-r9 HTTP counterexamples for codexrev MUST 1 (null-request-id),
+    MUST 2 (skipped-project-coverage), and MUST 3 (headline-first-page)."""
+
+    def _seed_coord_wait(self):
+        self._plant_wait(self.task_coord, self.ids['carl'], waiting_on='coordinator', hours_ago=6, expect_hours=2)
+        listed = self.request('GET', f'/v1/projects/{self.project}/waiting', token=self.cora)
+        self.assertEqual(200, listed.status, listed.data)
+        return listed.data['items'][0]['episode_id']
+
+    def test_r10_must1_null_request_id_derives_idempotency_key_and_allows_second_renewal(self):
+        """codexrev MUST 1 (null-request-id): body with request_id=null must derive retry identity
+        from Idempotency-Key so 503->201 retry reconciles with 1 audit comment and allows a 2nd renewal."""
+        import tempfile
+        from unittest import mock
+        import wait_snooze
+
+        ep = self._seed_coord_wait()
+        until1 = _iso(self._now_dt() + timedelta(hours=6))
+        until2 = _iso(self._now_dt() + timedelta(hours=12))
+        with tempfile.TemporaryDirectory() as tmp:
+            pdir = Path(tmp) / 'projects' / self.project
+            pdir.mkdir(parents=True)
+            prev_root = getattr(self.backend, 'root', None)
+            self.backend.root = Path(tmp)
+            try:
+                body1 = {
+                    'task': self.task_coord, 'episode_id': ep,
+                    'reason': 'Null request_id first snooze', 'until': until1,
+                    'request_id': None,
+                }
+                with mock.patch.object(wait_snooze, 'write_journal_entry', side_effect=OSError('disk full')):
+                    r503 = self.request(
+                        'POST', f'/v1/projects/{self.project}/waiting/snooze',
+                        body1, token=self.cora, key='null-rid-key-1',
+                    )
+                self.assertEqual(503, r503.status, r503.data)
+
+                r201 = self.request(
+                    'POST', f'/v1/projects/{self.project}/waiting/snooze',
+                    body1, token=self.cora, key='null-rid-key-1',
+                )
+                self.assertEqual(201, r201.status, r201.data)
+                self.assertTrue(r201.data.get('reconciled'), r201.data)
+                snooze_comments = [
+                    c for c in self.backend.state['tasks'][self.task_coord]['comments']
+                    if (c.get('text') or '').startswith(wait_snooze.PREFIX)
+                ]
+                self.assertEqual(1, len(snooze_comments), f'expected 1 audit comment after retry, got {len(snooze_comments)}')
+
+                body2 = {
+                    'task': self.task_coord, 'episode_id': ep,
+                    'reason': 'Genuine second renewal', 'until': until2,
+                    'request_id': None,
+                }
+                r2 = self.request(
+                    'POST', f'/v1/projects/{self.project}/waiting/snooze',
+                    body2, token=self.cora, key='null-rid-key-2',
+                )
+                self.assertEqual(201, r2.status, r2.data)
+                self.assertEqual(2, r2.data.get('snooze_count'))
+                snooze_comments2 = [
+                    c for c in self.backend.state['tasks'][self.task_coord]['comments']
+                    if (c.get('text') or '').startswith(wait_snooze.PREFIX)
+                ]
+                self.assertEqual(2, len(snooze_comments2))
+            finally:
+                if prev_root is None:
+                    if hasattr(self.backend, 'root'):
+                        delattr(self.backend, 'root')
+                else:
+                    self.backend.root = prev_root
+
+    def test_r10_must2_skipped_project_records_waiting_unavailable_with_and_without_good_project(self):
+        """codexrev MUST 2 (skipped-project-coverage): when _review_queue raises HttpError for a
+        project, waiting_on_you MUST record it in unavailable and set partial=True in both the
+        0-good-project case and the 1-good + 1-failed-project case."""
+        from unittest import mock
+        import http_service
+
+        self._seed_coord_wait()
+        # Case A: 0 good projects (only project fails queue read)
+        with mock.patch.object(http_service.ApiHandler, '_review_queue',
+                               side_effect=http_service.HttpError(503, 'unavailable', 'tracker busy')):
+            me0 = self.request('GET', '/v1/me/work', token=self.cora)
+        self.assertEqual(200, me0.status, me0.data)
+        woy0 = me0.data['waiting_on_you']
+        self.assertTrue(woy0.get('partial'), woy0)
+        self.assertEqual([{'project': self.project, 'reason': 'unavailable'}], woy0.get('unavailable'))
+
+        # Case B: 1 good project + 1 failed queue-read project with a planted wait
+        other_pid = 'beta'
+        self.service.state['projects'][other_pid] = {'id': other_pid, 'name': 'Beta', 'archived': False}
+        self.service.state['memberships'][other_pid] = {
+            self.ids['olive']: 'owner', self.ids['cora']: 'coordinator', self.ids['carl']: 'contributor',
+        }
+        other_tid = f'{other_pid}-w1'
+        self.backend.state['tasks'][other_tid] = {
+            'id': other_tid, 'project_id': other_pid, 'title': 'Beta wait',
+            'status': 'in_progress', 'assignee': self.ids['carl'],
+            'created_at': _iso(self._now_dt() - timedelta(hours=8)),
+            'updated_at': _iso(self._now_dt() - timedelta(hours=8)),
+            'comments': [], 'version': 1,
+        }
+        self._plant_wait(other_tid, self.ids['carl'], waiting_on='coordinator', hours_ago=6, expect_hours=2)
+
+        real_rq = http_service.ApiHandler._review_queue
+        def flaky_rq(handler_self, pid, *args, **kwargs):
+            if pid == other_pid:
+                raise http_service.HttpError(503, 'unavailable', 'beta tracker down')
+            return real_rq(handler_self, pid, *args, **kwargs)
+
+        with mock.patch.object(http_service.ApiHandler, '_review_queue', flaky_rq):
+            me1 = self.request('GET', '/v1/me/work', token=self.cora)
+        self.assertEqual(200, me1.status, me1.data)
+        woy1 = me1.data['waiting_on_you']
+        self.assertTrue(woy1.get('partial'), woy1)
+        self.assertEqual([{'project': other_pid, 'reason': 'unavailable'}], woy1.get('unavailable'))
+        self.assertEqual(1, woy1.get('total'))
+
+    def test_r10_must3_101_waits_sets_truncated_flag_on_me_work_and_waiting_on_you(self):
+        """codexrev MUST 3 (headline-first-page): with 101 distinct waits, /v1/me/work returns
+        100 items, total=101, and sets both top-level truncated=True and waiting_on_you.truncated=True."""
+        for tid, row in self.backend.state['tasks'].items():
+            if row.get('project_id') == self.project:
+                row['status'] = 'closed'
+        for idx in range(101):
+            tid = f'{self.project}-w{idx + 1:03d}'
+            self.backend.state['tasks'][tid] = {
+                'id': tid, 'project_id': self.project, 'title': f'Wait {idx + 1}',
+                'status': 'in_progress', 'assignee': f'lane-w{idx + 1:03d}',
+                'created_at': _iso(self._now_dt() - timedelta(hours=8)),
+                'updated_at': _iso(self._now_dt() - timedelta(hours=8)),
+                'comments': [], 'version': 1,
+            }
+            self._plant_wait(tid, f'lane-w{idx + 1:03d}', waiting_on='coordinator', hours_ago=4, expect_hours=1)
+        me = self.request('GET', '/v1/me/work', token=self.cora)
+        self.assertEqual(200, me.status, me.data)
+        self.assertTrue(me.data.get('truncated'), 'top-level truncated must be True when waiting_items > 100')
+        woy = me.data['waiting_on_you']
+        self.assertEqual(101, woy['total'])
+        self.assertEqual(100, len(woy['items']))
+        self.assertTrue(woy.get('truncated'), woy)
 
 
 if __name__ == '__main__':

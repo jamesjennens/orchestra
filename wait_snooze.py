@@ -118,7 +118,7 @@ def _validate_until(value, now):
     now_utc = now.astimezone(timezone.utc)
     if dt <= now_utc:
         raise _refuse(422, "A snooze 'until' timestamp must be strictly in the future.")
-    if dt > now_utc + timedelta(days=SNOOZE_MAX_AHEAD_DAYS):
+    if (dt - now_utc) > timedelta(days=SNOOZE_MAX_AHEAD_DAYS):
         raise _refuse(422, "A snooze 'until' timestamp may be at most %d days ahead." % SNOOZE_MAX_AHEAD_DAYS)
     return _iso_utc(dt), dt
 
@@ -338,7 +338,7 @@ def check_renewal_allowed(prior_entries, *, until_dt, now, waited_on_party,
                     pass
         if first_times:
             earliest = min(first_times)
-            if until_dt > earliest + timedelta(days=SNOOZE_MAX_AHEAD_DAYS):
+            if (until_dt - earliest) > timedelta(days=SNOOZE_MAX_AHEAD_DAYS):
                 raise _refuse(
                     409,
                     'Snooze renewals on one episode cannot extend more than %d days from the first snooze.'
@@ -383,16 +383,16 @@ def _validate_journal_entry(data):
         return None
     try:
         until_dt = lane_state.parse_moment(payload['until'], 'until')
-    except ValueError:
+    except (ValueError, OverflowError):
         return None
     created = payload.get('created_at')
     if not isinstance(created, str) or not created.strip():
         return None
     try:
         created_dt = lane_state.parse_moment(created, 'created_at')
-    except ValueError:
+    except (ValueError, OverflowError):
         return None
-    if until_dt > created_dt + timedelta(days=SNOOZE_MAX_AHEAD_DAYS):
+    if (until_dt - created_dt) > timedelta(days=SNOOZE_MAX_AHEAD_DAYS):
         return None
     if not _valid_suppression_flags(payload):
         return None
@@ -890,7 +890,9 @@ def apply(body, *, actor, wait_record, now=None, actor_display=None, caller_user
                         detail = str(exc).replace(' Nothing was written.', '').strip()
                         raise SnoozeUncertain(
                             'Audit comment %s exists on %s, but reconciling the snooze journal entry failed (%s); '
-                            'outcome remains uncertain. Retry with the same request_id.'
+                            'outcome remains uncertain. That recorded audit comment counts toward the renewal cap '
+                            'even though plain waiting reads will not show it until reconciled; retry with the same '
+                            'Idempotency-Key / request_id to reconcile without spending another renewal.'
                             % (existing_cid or 'unknown', validated['task'], detail),
                             comment_id=existing_cid,
                         ) from None
@@ -952,7 +954,9 @@ def apply(body, *, actor, wait_record, now=None, actor_display=None, caller_user
                 detail = str(exc).replace(' Nothing was written.', '').strip()
                 raise SnoozeUncertain(
                     'Audit comment %s was recorded on %s, but persisting the snooze journal entry failed (%s); '
-                    'outcome is uncertain. Retry with the same request_id to reconcile.'
+                    'outcome is uncertain. That recorded audit comment counts toward the renewal cap even '
+                    'though plain waiting reads will not show it until reconciled; retry with the same '
+                    'Idempotency-Key / request_id to reconcile without spending another renewal.'
                     % (comment_id, validated['task'], detail),
                     comment_id=comment_id,
                 ) from None
