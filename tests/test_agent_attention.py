@@ -795,6 +795,76 @@ class EndpointAttentionTests(fixes.EndpointCase):
                 self.assertEqual(count, answer.data['total'])
                 self.assertIs(answer.data.get('multiple_owners'), multiple)
 
+    def test_a_superuser_demoted_during_the_native_reads_gets_403_and_no_other_owners_agent(self):
+        # kittrial-5bb.596 r2 (pin-superuser-demotion, rc-596r1): the race the r1 re-check closes. The admin, a
+        # superuser, lists agents; alex's agent is in a project, so the page reads it natively. While that read runs,
+        # the admin's superuser flag is removed. The answer is 403, with nothing of alex's agent (its folder path
+        # included). On main the in-flight request answered 200 with it; Opus's m7 deletes the re-check.
+        admin = self.service.authenticate(self.admin).user_id
+        read = http_service.ApiHandler._agent_project_tasks
+        demoted = []
+
+        def demote_during_read(handler, *args, **kwargs):
+            result = read(handler, *args, **kwargs)
+            if not demoted:
+                with self.service.store.lock:
+                    self.service.state['users'][admin]['superuser'] = False
+                demoted.append(True)
+            return result
+
+        with patch.object(http_service.ApiHandler, '_agent_project_tasks', autospec=True,
+                          side_effect=demote_during_read):
+            answer = self.request('GET', '/v1/agents?limit=20', token=self.admin)
+        self.assertEqual([True], demoted)
+        self.assertEqual(403, answer.status, answer.data)
+        body = json.dumps(answer.data)
+        self.assertNotIn(self.agent_id, body)
+        self.assertNotIn('/home/alex/kestrel', body)
+
+    def test_a_project_the_caller_may_not_read_never_reaches_the_native_reader(self):
+        # kittrial-5bb.596 r2 (pin-denied-project-skip, rc-596r1): alex's agent is granted a second project, then alex
+        # leaves it. The page reads only the project alex may read (one claiming read for it); the denied project
+        # reaches none of the three readers (Opus's m2 reads it and throws the result away).
+        beta = self.create_project(self.admin, 'Beta')
+        user = self.service.authenticate(self.people['alex']).user_id
+        added = self.request('PUT', '/v1/projects/%s/members/%s' % (beta, user), {'role': 'contributor'},
+                             token=self.admin)
+        self.assertIn(added.status, (200, 201), added.data)
+        changed = self.request('PATCH', '/v1/agents/' + self.agent_id, {'projects': [self.project, beta]},
+                               token=self.people['alex'])
+        self.assertEqual(200, changed.status, changed.data)
+        with self.service.store.lock:
+            self.service.state['memberships'][beta].pop(user)
+            self.service.store.save()
+        seen = {'claiming': [], 'work': [], 'own': []}
+
+        def spy(name, original):
+            def wrapper(handler, project_id, *args, **kwargs):
+                seen[name].append(project_id)
+                return original(handler, project_id, *args, **kwargs)
+            return wrapper
+        from contextlib import ExitStack
+        with ExitStack() as stack:
+            # The three native readers of the page; a reader this tree does not have is not spied on (main has no
+            # _agent_own_snapshot), so the same test measures main's behaviour too.
+            for name, attribute in (('claiming', '_claiming_mode'), ('work', '_agent_project_tasks'),
+                                    ('own', '_agent_own_snapshot')):
+                original = getattr(http_service.ApiHandler, attribute, None)
+                if original is None:
+                    seen.pop(name)
+                    continue
+                stack.enter_context(patch.object(http_service.ApiHandler, attribute, autospec=True,
+                                                 side_effect=spy(name, original)))
+            answer = self.request('GET', '/v1/agents?limit=20', token=self.people['alex'])
+        self.assertEqual(200, answer.status, answer.data)
+        self.assertEqual([self.project], seen['claiming'])                 # one claiming read, for alpha only
+        for name, projects in seen.items():
+            with self.subTest(reader=name):
+                self.assertTrue(projects)
+                self.assertNotIn(beta, projects)
+                self.assertEqual({self.project}, set(projects))
+        self.assertIn('projects;desc="1"', answer.headers.get('server-timing') or '')
+
     def test_a_task_the_agent_was_only_named_to_review_is_not_its_own(self):
         # `work --owner X` also lists tasks X was named to review; those rows belong to
         # somebody else and must not count as the agent's claimed work.
