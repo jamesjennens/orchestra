@@ -470,6 +470,9 @@ class BriefRouteCase(TeamHarness):
         self.assertEqual('assignee', brief['task']['next_action']['who'])
 
         revised = self.contribute(self.carl, commit='d' * 40,
+                                  previous=brief['review']['latest_id'],
+                                  repository='https://example.org/team/repository.git',
+                                  supersedes=contribution['id'],
                                   delivery={'kind': 'remote', 'remote': 'origin',
                                             'branch': 'contrib/paginate'},
                                   bundle_sha256=None)

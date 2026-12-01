@@ -697,10 +697,13 @@ class SharedHttpSameCommitRefusalTests:
     def test_02_same_commit_with_different_base_commit_branch_or_summary_still_refused(self):
         task, c1 = self.deliver('task-02', COMMIT_A)
         req_id = self.ask_changes(self.reviewer, task, c1)
+        latest = self.read_review(task)['latest_id']
         for label, extra in (
             ('base_commit', {'base_commit': BASE_2}),
             ('remote_branch', {'delivery': {'kind': 'remote', 'remote': 'ssh://git.example/repo', 'branch': 'new-b'},
-                               'bundle_sha256': None}),
+                               'bundle_sha256': None, 'previous': latest,
+                               'repository': 'https://example.org/team/repository.git',
+                               'supersedes': c1}),
             ('summary', {'summary': 'Changed summary text only'}),
         ):
             with self.subTest(variant=label):
