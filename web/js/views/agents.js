@@ -87,6 +87,102 @@ export function showMineFilter(ctx, agents) {
   return Boolean(ctx.me && (agents || []).length && (ctx.me.superuser || ownersOf(agents).length > 1));
 }
 
+// kittrial-5bb.522 slice 3: the Agents tab's filters (PROJECT_CROSS_SECTION_DESIGN.md §3.2). They are view filters
+// only: each narrows the rows already read and none of them widens a read or adds one. The one extra read is the
+// project's own agents list, for a project the server says the viewer owns (role owner or superuser, the same word
+// project.js isOwner reads; GET /v1/projects/{pid}/agents needs project.admin, which those roles hold).
+export const ONLINE_MINUTES = 15;
+export const AGENT_FILTER_KEYS = ['project', 'owner', 'role', 'online', 'notin'];
+export const ownsProject = (project) => Boolean(project) && ['owner', 'superuser'].includes(project.role);
+const ALL = 'all';
+const projectIdsOf = (raw) => (raw.projects || []).map((p) => (typeof p === 'string' ? p : p && p.id)).filter(Boolean);
+// Online: last_seen_at within ONLINE_MINUTES of `now`. No last_seen_at, or one that cannot be read, is not online.
+export function isOnline(raw, now = Date.now()) {
+  const seen = raw && raw.last_seen_at ? Date.parse(raw.last_seen_at) : NaN;
+  return Number.isFinite(seen) && now - seen <= ONLINE_MINUTES * 60 * 1000;
+}
+// What the agent is in project `pid`: 'coordinator' (it holds a coordinator grant there, with effect or not),
+// 'member' (it works there without one), or null (it is not in the project). An own agent's read carries
+// `coordinates` ([{project, effective}]); a row of the project's own list carries `coordinator` (null or a grant).
+export function roleIn(raw, pid, { inProject } = {}) {
+  if (!raw || !pid) return null;
+  const listed = inProject === true || projectIdsOf(raw).includes(pid);
+  if (!listed) return null;
+  if (raw.coordinator) return 'coordinator';
+  if (Array.isArray(raw.coordinates) && raw.coordinates.some((c) => c && c.project === pid)) return 'coordinator';
+  return 'member';
+}
+// The filters, read from the page's query. A key that is absent takes its default: owner `mine`, project the
+// remembered project when the viewer still holds it, the rest `all`. An explicit `project=all` overrides the
+// remembered one, so "show all" survives a reload.
+export function readAgentFilters(query, { remembered = null, held = [] } = {}) {
+  const get = (k) => { const v = query && typeof query.get === 'function' ? query.get(k) : null; return v === null || v === '' ? null : v; };
+  const project = get('project') || (remembered && held.includes(remembered) ? remembered : ALL);
+  const role = ['coordinator', 'member'].includes(get('role')) ? get('role') : ALL;
+  const online = ['online', 'quiet'].includes(get('online')) ? get('online') : ALL;
+  return { project, owner: get('owner') || 'mine', role, online, notin: get('notin') === '1' };
+}
+// The query that says the filters again: only what a reload needs, so an unfiltered page has a bare /agents.
+export function agentFilterQuery(f, { remembered = null } = {}) {
+  const q = {};
+  if (f.project !== ALL || remembered) q.project = f.project;
+  if (f.owner !== 'mine') q.owner = f.owner;
+  if (f.project !== ALL && f.role !== ALL) q.role = f.role;
+  if (f.online !== ALL) q.online = f.online;
+  if (f.project !== ALL && f.notin) q.notin = '1';
+  return q;
+}
+// Each filter on its own row set. `ownerShown` is false where the Owner choice is not offered (one owner, not a
+// superuser): the list is then the viewer's own whatever the value.
+export function filterAgents(items, f, { me, ownerShown = true, now = Date.now() } = {}) {
+  return (items || []).filter((a) => {
+    if (ownerShown && f.owner !== ALL) {
+      const want = f.owner === 'mine' ? me && me.id : f.owner;
+      if (ownerId(a) !== want) return false;
+    }
+    if (f.project !== ALL) {
+      const role = roleIn(a, f.project);
+      if (!role) return false;
+      if (f.role !== ALL && role !== f.role) return false;
+    }
+    if (f.online === 'online' && !isOnline(a, now)) return false;
+    if (f.online === 'quiet' && isOnline(a, now)) return false;
+    return true;
+  });
+}
+// The rows of other people's agents in the chosen project, from the project's own list (read-only here): the
+// agents not already among the loaded rows, narrowed by Role here and Online. The Owner choice narrows them only
+// when it names one owner.
+export function projectOnlyRows(projectRows, loadedIds, f, { me, now = Date.now() } = {}) {
+  return (projectRows || []).filter((a) => a && !loadedIds.has(a.id) && !(me && ownerId(a) === me.id)
+    && (f.owner === ALL || f.owner === 'mine' || ownerId(a) === f.owner)
+    && (f.role === ALL || roleIn(a, f.project, { inProject: true }) === f.role)
+    && (f.online === ALL || (f.online === 'online') === isOnline(a, now)));
+}
+// The words of the "Showing" line, one per filter that narrows the list; empty when nothing narrows it.
+export function showingParts(f, { me, ownerShown = true, projectName = (pid) => pid, ownerName = (uid) => uid } = {}) {
+  const parts = [];
+  if (ownerShown && f.owner !== ALL) parts.push(f.owner === 'mine' || (me && f.owner === me.id) ? 'your agents' : `agents of ${ownerName(f.owner)}`);
+  if (f.project !== ALL) {
+    parts.push('in ' + projectName(f.project));
+    if (f.role === 'coordinator') parts.push('coordinator here');
+    if (f.role === 'member') parts.push('here without a coordinator grant');
+    if (f.notin) parts.push('with your agents not in ' + projectName(f.project));
+  }
+  if (f.online === 'online') parts.push(`seen in the last ${ONLINE_MINUTES} minutes`);
+  if (f.online === 'quiet') parts.push('not seen recently');
+  return parts;
+}
+// R6 (the one-route rule): adding an agent to a project, from this page's "Add to <project>" or its projects form,
+// is always ctx.api.updateAgent(agent.id, { projects }) — PATCH /v1/agents/{aid}, the route the server checks.
+export function saveAgentProjects(ctx, agentId, projects) {
+  return ctx.api.updateAgent(agentId, { projects });
+}
+export function addToProject(ctx, raw, pid) {
+  const ids = projectIdsOf(raw);
+  return saveAgentProjects(ctx, raw.id, ids.includes(pid) ? ids : ids.concat([pid]));
+}
+
 function ownerLine(agent) {
   // n1(a) (kittrial-5bb.561 r2): the agent_view payload (http_auth.py agent_view) always
   // carries owner/owner_display_name, so the shared card never prints 'unknown owner · no id'
@@ -292,7 +388,14 @@ export async function list(ctx) {
     h('div', { class: 'panel', 'data-agents-loading': '' }, h('div', { class: 'panel-body' }, loading('Loading your agents…'))));
   let unconfirmedOnly = false;
   let cursor = null;
-  let mineOnly = true;
+  // kittrial-5bb.522 slice 3: the filters live in the page's query (ctx.setQuery, slice 1's mechanism), so a
+  // filtered list survives a reload and Back; the Owner choice extends the old Mine/All (default Mine).
+  const view = typeof ctx.currentView === 'function' ? ctx.currentView() : null;
+  const remembered = typeof ctx.rememberedProject === 'function' ? ctx.rememberedProject() : null;
+  const projectById = (pid) => (ctx.projects || []).find((p) => p.id === pid) || null;
+  let f = readAgentFilters(ctx.query, { remembered, held: (ctx.projects || []).map((p) => p.id) });
+  const projectRows = new Map();
+  let filtersEl = null;
   let searchText = '';
   let lastData = null;
   const previous = [];
@@ -300,21 +403,117 @@ export async function list(ctx) {
   const loaded = { items: [], total: 0, owners: [], probed: false };
   function mineFilter(items) {
     return h('div', { class: 'copy-row', role: 'group', 'aria-label': 'Whose agents to show', 'data-mine-filter': '' },
-      mineButton('Mine', mineOnly), mineButton('All', !mineOnly));
+      mineButton('Mine', f.owner === 'mine'), mineButton('All', f.owner === ALL), otherOwnerChoice());
   }
   function mineButton(label, active) {
-    const showingMine = label === 'Mine';
+    const value = label === 'Mine' ? 'mine' : ALL;
     return h('button', { type: 'button', class: active ? 'primary' : 'ghost', 'aria-pressed': String(Boolean(active)),
-      'data-mine-choice': label, onclick: () => { mineOnly = showingMine; load(); } }, label);
+      'data-mine-choice': label, onclick: () => setFilters({ owner: value }) }, label);
+  }
+  // One owner's agents: every owner the caller may see, across pages (loaded.owners), named as the server names them.
+  function ownerNameOf(uid) {
+    const row = loaded.items.find((a) => ownerId(a) === uid) || [...projectRows.values()].flatMap((r) => r.items || []).find((a) => ownerId(a) === uid);
+    return (row && (row.owner_display_name || row.owner_name)) || uid;
+  }
+  function otherOwnerChoice() {
+    const others = loaded.owners.filter((uid) => !(ctx.me && uid === ctx.me.id));
+    if (!others.length) return null;
+    const one = f.owner !== 'mine' && f.owner !== ALL;
+    return h('select', { 'aria-label': 'Agents of one owner', 'data-agent-filter': 'owner', onchange: (event) => setFilters({ owner: event.target.value || ALL }) },
+      h('option', { value: '', selected: one ? null : true }, 'One owner…'),
+      others.map((uid) => h('option', { value: uid, selected: f.owner === uid ? true : null }, ownerNameOf(uid))));
+  }
+  // A filter changes the view, never a read: the rows already loaded are drawn again. The project's own agents are
+  // read once per chosen project, and only for a project the viewer owns.
+  function setFilters(next) {
+    f = { ...f, ...next };
+    if (typeof ctx.setQuery === 'function') ctx.setQuery(agentFilterQuery(f, { remembered }), view);
+    if (lastData) renderLoaded(lastData);
+    readProjectRows();
+  }
+  function readProjectRows() {
+    const pid = f.project;
+    if (pid === ALL || projectRows.has(pid) || !ownsProject(projectById(pid))) return;
+    projectRows.set(pid, { items: null, failed: false });
+    ctx.api.projectAgents(pid).then((data) => {
+      projectRows.set(pid, { items: (data && Array.isArray(data.items)) ? data.items : [], failed: false });
+    }, () => { projectRows.set(pid, { items: [], failed: true }); }).then(() => { if (lastData && f.project === pid) renderLoaded(lastData); });
+  }
+  function filtersRow() {
+    const pids = [...new Set(loaded.items.flatMap(projectIdsOf).concat(f.project !== ALL ? [f.project] : []))];
+    const name = (pid) => (projectById(pid) || {}).name || pid;
+    const chosen = f.project !== ALL ? projectById(f.project) : null;
+    const select = (key, label, options, value) => h('label', { class: 'filter-choice' }, h('span', { class: 'small muted' }, label),
+      h('select', { 'data-agent-filter': key, onchange: (event) => setFilters({ [key]: event.target.value }) },
+        options.map(([v, text]) => h('option', { value: v, selected: v === value ? true : null }, text))));
+    filtersEl = h('div', { class: 'filters', 'data-agent-filters': '' },
+      select('project', 'Project', [[ALL, 'Every project'], ...pids.map((pid) => [pid, name(pid)])], f.project),
+      f.project !== ALL ? select('role', 'Role here', [[ALL, 'Any'], ['coordinator', 'Coordinator grant'], ['member', 'Member without a grant']], f.role) : null,
+      select('online', 'Online', [[ALL, 'Any'], ['online', `Seen in the last ${ONLINE_MINUTES} minutes`], ['quiet', 'Not seen recently']], f.online),
+      chosen && !chosen.archived ? h('label', { class: 'check' }, h('input', { type: 'checkbox', 'data-agent-filter': 'notin', checked: f.notin ? true : null,
+        onchange: (event) => setFilters({ notin: event.target.checked }) }), `Include my agents not in ${chosen.name || f.project}`) : null);
+    return filtersEl;
+  }
+  function showingLine(ownerShown) {
+    const parts = showingParts(f, { me: ctx.me, ownerShown, projectName: (pid) => (projectById(pid) || {}).name || pid, ownerName: ownerNameOf });
+    if (!parts.length) return null;
+    return h('p', { class: 'small', 'data-showing': '' }, 'Showing: ', parts.join(' · '), ' · ',
+      h('button', { type: 'button', class: 'link', 'data-action': 'change-filters', onclick: () => {
+        const first = filtersEl && filtersEl.querySelector('select');
+        if (first && typeof first.focus === 'function') first.focus();
+      } }, 'change'), ' · ',
+      h('button', { type: 'button', class: 'link', 'data-action': 'show-all', onclick: () => setFilters({ owner: ALL, project: ALL, role: ALL, online: ALL, notin: false }) }, 'show all'));
+  }
+  const inLine = (a) => {
+    const role = roleIn(a, f.project);
+    const pname = (projectById(f.project) || {}).name || f.project;
+    return role ? h('div', { class: 'small', 'data-in-project': role }, `In ${pname}: `, role === 'coordinator' ? 'coordinator (grant)' : 'member, no coordinator grant') : null;
+  };
+  // Other people's agents in a project the viewer owns: read-only here; their grants are given on the project's Agents.
+  function projectOnlyPanel() {
+    const entry = projectRows.get(f.project);
+    if (!entry) return null;
+    const pname = (projectById(f.project) || {}).name || f.project;
+    if (entry.failed) return h('p', { class: 'small muted', 'data-panel': 'agents-in-project', 'data-failed': 'true' }, `The agents of other people in ${pname} could not be read.`);
+    const rows = projectOnlyRows(entry.items || [], new Set(loaded.items.map((a) => a.id)), f, { me: ctx.me });
+    if (!rows.length) return null;
+    return h('section', { class: 'panel', 'data-panel': 'agents-in-project' },
+      h('div', { class: 'panel-head' }, h('h2', { class: 'small' }, `Other people’s agents in ${pname} `, h('span', { class: 'nav-count' }, rows.length)),
+        h('span', { class: 'small muted' }, 'Read-only here: their grants are given on the project’s Agents.')),
+      h('div', { class: 'table-wrap' }, h('table', null,
+        h('thead', null, h('tr', null, h('th', { scope: 'col' }, 'Agent'), h('th', { scope: 'col' }, 'Owner'), h('th', { scope: 'col' }, `In ${pname}`), h('th', { scope: 'col' }, 'Last seen'))),
+        h('tbody', null, rows.map((a) => h('tr', { 'data-project-agent': a.id },
+          h('td', null, a.name), h('td', null, a.owner_display_name || 'its owner'),
+          h('td', null, roleIn(a, f.project, { inProject: true }) === 'coordinator' ? 'coordinator (grant)' : 'member, no coordinator grant'),
+          h('td', null, a.last_seen_at ? time(a.last_seen_at) : 'not seen recently')))))));
+  }
+  // "Include my agents not in <project>": only the viewer's own agents get "Add to <project>" (PATCH /v1/agents/{aid});
+  // another person's loaded agent (a superuser's list) only says whom to ask.
+  function notInPanel() {
+    if (f.project === ALL || !f.notin) return null;
+    const chosen = projectById(f.project);
+    if (!chosen || chosen.archived) return null;
+    const pname = chosen.name || f.project;
+    const outside = loaded.items.filter((a) => !roleIn(a, f.project));
+    const mine = outside.filter((a) => ownedBy(ctx, a));
+    const theirs = outside.filter((a) => !ownedBy(ctx, a));
+    return h('section', { class: 'panel', 'data-panel': 'agents-not-in-project' },
+      h('div', { class: 'panel-head' }, h('h2', { class: 'small' }, `Your agents not in ${pname}`)),
+      h('div', { class: 'panel-body stack' },
+        mine.length ? h('ul', { class: 'open-items' }, mine.map((a) => h('li', { 'data-not-in': a.id }, a.display_name || a.name, ' ',
+          h('button', { type: 'button', 'data-action': 'add-to-project', onclick: async (event) => {
+            const done = await act(event.currentTarget, () => addToProject(ctx, a, f.project), { success: `${a.display_name || a.name} added to ${pname}` }).catch(() => null);
+            if (done) load();
+          } }, `Add to ${pname}`)))) : h('p', { class: 'small muted' }, `Every agent of yours already works in ${pname}.`),
+        theirs.length ? h('ul', { class: 'open-items' }, theirs.map((a) => h('li', { 'data-ask': a.id },
+          `Ask ${a.owner_display_name || a.owner_name || 'its owner'} to add ${a.display_name || a.name} to this project from Agents.`))) : null));
   }
   function visibleItems() {
     // Mine is a caller-level view, not a page-level one (kittrial-5bb.561 r2): an audit view
     // (superuser + inferred/unknown-scopes box ticked) shows every loaded row, and Mine
     // itself is stable across pages (decided from all owners the caller may see, not the page).
-    const base = (unconfirmedOnly && ctx.me && ctx.me.superuser)
-      ? loaded.items
-      : (mineOnly && mineShown() && ctx.me
-        ? loaded.items.filter((a) => ownerId(a) === ctx.me.id) : loaded.items);
+    const audit = Boolean(unconfirmedOnly && ctx.me && ctx.me.superuser);
+    const base = filterAgents(loaded.items, f, { me: ctx.me, ownerShown: !audit && mineShown() });
     if (!searchText.trim()) return base;
     return base.filter((a) => matchesEntityFilter(searchText, {
       names: [a.display_name, a.name, a.owner_display_name, a.owner_name],
@@ -341,7 +540,9 @@ export async function list(ctx) {
   // The header (kittrial-5bb.525 slice b): the key is the server's total of the agents this list
   // reads (data.total), filled when the read returns; the next action takes the reader to the
   // "Add an agent" form further down this page.
-  const head = pageHead({ title: 'My agents', lede: 'One line per agent: see which has something to do, then open its folder and start it. Nothing checks in automatically.',
+  // kittrial-5bb.522 slice 3, condition 4: the server's own sentences (claim limits, prompts, the hand-over
+  // walkthrough, approval reasons) still send people to "My agents"; the lede keeps that name findable.
+  const head = pageHead({ title: 'Agents', lede: 'One line per agent: see which has something to do, then open its folder and start it. Nothing checks in automatically. This page was called My agents.',
     key: 'pending', actions: h('button', { type: 'button', class: 'primary', 'data-next-action': 'add-agent', onclick: () => {
       const input = document.getElementById('a-name');
       if (!input) return;
@@ -372,7 +573,11 @@ export async function list(ctx) {
     const shown = visibleItems();
     const scopeNote = (ctx.me && ctx.me.superuser && unconfirmedOnly)
       ? h('p', { class: 'small muted', 'data-audit-note': 'true' }, 'Showing every loaded agent (audit view): the Mine filter is off while this box is ticked.') : null;
-    host.replaceChildren(showFilter ? mineFilter(loaded.items) : null, scopeNote, shown.length ? h('div', { class: 'agent-grid' }, shown.map((a) => h('div', { class: 'stack', 'data-agent': a.id }, agentCard(ctx, a, { lean: true }),
+    const ownerShown = showFilter && !(ctx.me && ctx.me.superuser && unconfirmedOnly);
+    // A null argument to replaceChildren is inserted as the text "null" by a browser: only real nodes go in.
+    host.replaceChildren(...[showFilter ? mineFilter(loaded.items) : null, loaded.items.length ? filtersRow() : null, showingLine(ownerShown), scopeNote,
+      projectOnlyPanel(), notInPanel(), shown.length ? h('div', { class: 'agent-grid' }, shown.map((a) => h('div', { class: 'stack', 'data-agent': a.id }, agentCard(ctx, a, { lean: true }),
+      f.project !== ALL ? inLine(a) : null,
       h('details', { class: 'agent-details', 'data-agent-details': a.id, open: needsDetails(a) || pendingReleases.has(a.id) ? true : null },
         h('summary', null, 'Details and settings'),
         h('div', { class: 'stack' }, ...agentCardMore(ctx, a), manages(ctx, a) ? editClaimLimit(a) : null, editFolder(a), manages(ctx, a) ? editProjects(a) : null, manages(ctx, a) ? editScopes(a) : null,
@@ -380,9 +585,9 @@ export async function list(ctx) {
           manages(ctx, a) ? historyPanel(() => ctx.api.agentHistory(a.id)) : null))))) :
       h('div', { class: 'panel' }, searchText.trim()
         ? empty('No matching agents', 'No loaded agent matches this filter.')
-        : empty('No agents yet', 'Add an agent for each assistant you run — for example a GitHub Copilot chat working in its own folder.')));
+        : empty('No agents yet', 'Add an agent for each assistant you run — for example a GitHub Copilot chat working in its own folder.'))].filter(Boolean));
     host.append(h('div', { class: 'copy-row', 'data-agent-pages': '' },
-      h('span', { class: 'small muted' }, mineOnly && showFilter && !(ctx.me && ctx.me.superuser && unconfirmedOnly) ? `${shown.length} shown on this page of ${data.total} agents` : `${shown.length} shown of ${data.total} agents`),
+      h('span', { class: 'small muted' }, showingParts(f, { me: ctx.me, ownerShown }).length ? `${shown.length} shown on this page of ${data.total} agents` : `${shown.length} shown of ${data.total} agents`),
       previous.length ? h('button', { type: 'button', onclick: () => { cursor = previous.pop(); load(); } }, 'Previous agents') : null,
       data.next_cursor ? h('button', { type: 'button', onclick: () => { previous.push(cursor); cursor = data.next_cursor; load(); } }, 'Next agents') : null));
   }
@@ -402,6 +607,7 @@ export async function list(ctx) {
       label: unconfirmedOnly ? 'with inferred or unknown scopes' : data.total === 1 ? 'agent' : 'agents', source: 'agents.total' } : null);
     host.removeAttribute('aria-busy');
     renderLoaded(data);
+    readProjectRows();
   }
   // Disabling an agent and optionally releasing its held, undelivered claims (kittrial-5bb.510).
   // Owner-only: the disable completes first; the dry run shows what it would release, and the
@@ -624,7 +830,7 @@ export async function list(ctx) {
       const shown = new Set(choices.concat(blocked).map((p) => p.id));
       const chosen = [...granted].filter((id) => !shown.has(id))
         .concat([...form.querySelectorAll('input[name=project]')].filter((i) => i.checked && !i.disabled).map((i) => i.value));
-      const saved = await act(form.querySelector('button'), () => ctx.api.updateAgent(agent.id, { projects: chosen }), { success: 'Projects saved' }).catch(() => null);
+      const saved = await act(form.querySelector('button'), () => saveAgentProjects(ctx, agent.id, chosen), { success: 'Projects saved' }).catch(() => null);
       if (saved) load();
     });
     details.append(h('summary', null, granted.size ? 'Change projects' : 'Grant a project (none yet)'), form);
@@ -1075,15 +1281,15 @@ function notifyLeftBeforeSecret(ctx, kind, name) {
       toast("A new secret was issued before your session ended. Sign in, issue another from the agent's card and revoke the unused credential.", 'crit');
       return;
     }
-    toast('An agent was created before your session ended. Sign in, open its card in My agents and issue a new secret.', 'crit');
+    toast('An agent was created before your session ended. Sign in, open its card in Agents and issue a new secret.', 'crit');
     return;
   }
   const label = name || 'your agent';
   if (kind === 'rotation') {
-    toast(`New secret issued for ${label}, but you left My agents before it was shown. Return to My agents to issue another secret and revoke the unused credential.`, 'crit');
+    toast(`New secret issued for ${label}, but you left Agents before it was shown. Return to Agents to issue another secret and revoke the unused credential.`, 'crit');
     return;
   }
-  toast(`Agent ${label} was created, but you left My agents before its secret was shown. Return to My agents to open setup and issue a new secret.`, 'crit');
+  toast(`Agent ${label} was created, but you left Agents before its secret was shown. Return to Agents to open setup and issue a new secret.`, 'crit');
 }
 
 // Reopens the setup dialog from the card, from the agent's CURRENT secretless record.
@@ -1959,13 +2165,13 @@ export async function setupWizardPage(ctx) {
                   else reopenSetup(ctx, a.id, e.currentTarget);
                 },
               }, `Set up ${a.display_name || a.name}`)))),
-            h('div', { class: 'copy-row' }, h('a', { class: 'btn', href: ctx.href('/agents') }, 'Back to My agents')))));
+            h('div', { class: 'copy-row' }, h('a', { class: 'btn', href: ctx.href('/agents') }, 'Back to Agents')))));
     }
     return h('div', { class: 'stack' },
-      pageHead({ title: 'Set up an agent', lede: 'Create an agent on My agents first, then set it up.' }),
+      pageHead({ title: 'Set up an agent', lede: 'Create an agent on Agents first, then set it up.' }),
       h('div', { class: 'panel' },
-        empty('No agent selected', 'Go to My agents to add an agent and start the step-by-step setup wizard.'),
-        h('div', { class: 'panel-body' }, h('a', { class: 'btn primary', href: ctx.href('/agents') }, 'Go to My agents'))));
+        empty('No agent selected', 'Go to Agents to add an agent and start the step-by-step setup wizard.'),
+        h('div', { class: 'panel-body' }, h('a', { class: 'btn primary', href: ctx.href('/agents') }, 'Go to Agents'))));
   }
   const certificate = await agentCertificate(ctx);
   if (!owner.isCurrent()) return h('div', { class: 'stack' });
@@ -1979,5 +2185,5 @@ export async function setupWizardPage(ctx) {
           agent.id ? [' ', idBadge(agent.id, { what: 'Agent ID' })] : null),
         h('div', { class: 'copy-row' },
           h('button', { type: 'button', class: 'primary', onclick: (e) => reopenSetup(ctx, agent.id, e.currentTarget) }, 'Reopen setup wizard'),
-          h('a', { class: 'btn', href: ctx.href('/agents') }, 'Back to My agents')))));
+          h('a', { class: 'btn', href: ctx.href('/agents') }, 'Back to Agents')))));
 }

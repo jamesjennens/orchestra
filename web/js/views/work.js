@@ -128,9 +128,9 @@ export function agentPromptPanel(ctx, data) {
       prompts.length > idle.length ? h('p', { class: 'small muted' }, prompts.filter((p) => p.kind !== 'empty').map((p) => `${p.agent_name}: ${p.items} item(s)${p.omitted ? ` (+${p.omitted} more)` : ''}`).join(' · '),
         data.generated_at ? [' · snapshot ', time(data.generated_at)] : null) : null,
       idle.length ? h('p', { class: 'small muted' }, `${idle.map((p) => p.agent_name).join(', ')}: no projects yet. `,
-        h('a', { href: ctx.href('/agents') }, 'Grant one on My agents'), ' to give it work.') : null)
+        h('a', { href: ctx.href('/agents') }, 'Grant one on Agents'), ' to give it work.') : null)
     : h('div', { class: 'panel-body' }, h('p', { class: 'small muted' }, 'You have no agents yet. ',
-      h('a', { href: ctx.href('/agents') }, 'Add one on My agents'), ' to copy a prompt with this work for it.'));
+      h('a', { href: ctx.href('/agents') }, 'Add one on Agents'), ' to copy a prompt with this work for it.'));
   return h('section', { class: 'panel', 'aria-labelledby': 'h-agent-prompts' },
     h('div', { class: 'panel-head' }, h('h2', { class: 'small', id: 'h-agent-prompts' }, 'Copy prompt for my agent')), body);
 }
