@@ -128,7 +128,9 @@ class BackwardDeferred(LimitedHarness):
     def test_a_404_post_after_a_step_back_still_narrows(self):
         token, start = self.stepped()
         idle = self.service.session_idle
-        self.assertEqual(404, self.request('POST', '/v1/no-such-route', {}, token=token).status)
+        # Neon M-1, E2E_POST_404: a write route that authenticates (stamp deferred) and then answers 404. An unknown
+        # path is refused before authentication, so it observes nothing.
+        self.assertEqual(404, self.request('POST', '/v1/projects/no-such-project/tasks', {}, token=token).status)
         self.tick[0] = start - 990 + idle + 1
         self.assertEqual(401, self.refused_by(self.second_reader(), token))
         self.assertEqual(401, self.session(token).status)

@@ -922,7 +922,9 @@ RECONCILE_NARROWING_NOTES = frozenset({'revoked_at', 'revoked_by', 'used_at', 'd
                                        'archived_at', 'archived_by'})
 #: A field whose removal would WIDEN (a flag, a deadline): a removal is carried only for other keys.
 RECONCILE_KEEP_ON_REMOVAL = RECONCILE_TRUE_NARROWS | RECONCILE_FALSE_NARROWS | frozenset(
-    {'expires_at', 'idle_expires', 'absolute_expires', 'expires'})
+    {'expires_at', 'idle_expires', 'absolute_expires', 'expires',
+     # kittrial-5bb.592 r3 (Neon S-1): the raw deadlines and a restriction; removing any of these widens.
+     'issued_raw', 'last_used_raw', 'agent_raw_expires_at', 'agent_written_raw', 'must_change_password'})
 #: A use stamp: carried only onto a record theirs still has live, and never past its own absolute deadline.
 RECONCILE_STAMPS = frozenset({'last_used', 'last_used_raw', 'idle_expires', 'last_seen_at'})
 RECONCILE_LISTED = 40
@@ -940,12 +942,22 @@ def _reconcile_audit(base_audit, mine_audit):
     return [event for event in mine_audit if json.dumps(event, sort_keys=True) not in seen]
 
 
+def _reconcile_time(value):
+    """A stored ISO stamp (``now_iso``'s one format) as seconds, or None when it is not one."""
+    if not isinstance(value, str):
+        return None
+    try:
+        return time.mktime(time.strptime(value, '%Y-%m-%dT%H:%M:%SZ')) - time.timezone
+    except (ValueError, OverflowError):
+        return None
+
+
 def _reconcile_live(record):
     return isinstance(record, dict) and record.get('revoked') is not True and record.get('disabled') is not True \
         and record.get('enabled') is not False
 
 
-def reconcile_states(base, mine, theirs):
+def reconcile_states(base, mine, theirs, appended=None):
     """Carry this process's unsaved narrowings and audit onto ``theirs``, a newer image. Changes ``theirs``.
 
     ``base`` is the image this process last loaded or wrote, ``mine`` its memory. Only the kinds on the list
@@ -954,6 +966,9 @@ def reconcile_states(base, mine, theirs):
     session, credential, agent, membership or invite, a raised role, a re-enabled record, a later deadline)
     is dropped. Where both sides changed one value, the narrower one is kept. Returns (carried, dropped),
     the paths of each.
+
+    ``appended`` (r3, audit-multiplicity) is the list of audit events this process appended since ``base``, found
+    by the Store by identity, not by value; when None, the older value search is used.
     """
     carried, dropped = [], []
     roles = http_authority.ROLES
@@ -987,6 +1002,12 @@ def reconcile_states(base, mine, theirs):
                     new = min(new, record['absolute_expires'])
                 if isinstance(record.get(key), (int, float)):
                     new = min(new, record[key])
+            else:
+                # r3 (Neon S-1, C7): an ISO stamp is compared as a time and only ever moves earlier; a value that is
+                # not one is never carried.
+                ours, current = _reconcile_time(new), _reconcile_time(record.get(key))
+                if ours is None or (record.get(key) is not None and (current is None or current <= ours)):
+                    return note(dropped, path)
             record[key] = new
         else:
             return note(dropped, path)
@@ -996,7 +1017,10 @@ def reconcile_states(base, mine, theirs):
         for key in list(old.keys() | new.keys()):
             here = path + [key]
             if key in old and key not in new:
-                if key in RECONCILE_KEEP_ON_REMOVAL:
+                # r3 (Neon S-1): a removal is carried only for an entry of a collection (a session, a credential,
+                # an invite, a reset token; a membership), never for a field of a record.
+                entry = len(path) == 1 or (len(path) == 2 and path[0] == 'memberships')
+                if key in RECONCILE_KEEP_ON_REMOVAL or not entry:
                     note(dropped, here)
                 elif isinstance(theirs_here, dict) and key in theirs_here:
                     del theirs_here[key]
@@ -1031,7 +1055,8 @@ def reconcile_states(base, mine, theirs):
             walk(old, new, theirs[key], [key])
         elif old != new:
             note(dropped, [key])
-    appended = _reconcile_audit(base.get('audit') or [], mine.get('audit') or [])
+    if appended is None:
+        appended = _reconcile_audit(base.get('audit') or [], mine.get('audit') or [])
     if appended:
         theirs.setdefault('audit', []).extend(appended)
         carried.append('audit (%d)' % len(appended))
@@ -1059,6 +1084,11 @@ class Store:
         #: kittrial-5bb.592 r2: the bytes of the image this store last loaded or wrote, the base a reconcile
         #: diffs this process's unsaved memory against.
         self._durable = None
+        #: kittrial-5bb.592 r3 (audit-multiplicity): the audit event objects of the image this store last loaded or
+        #: wrote. Held, so no object id is reused; an event in memory that is not among them is this process's own.
+        self._audit_known = []
+        #: r3 (C4): called with the state after a reload adopts a newer image, so a narrowing not yet on disk is kept.
+        self._on_adopt = None
         self.state = self._load()
         if self.state['cursor_key'] is None:
             self.state['cursor_key'] = secrets.token_hex(32)
@@ -1080,8 +1110,17 @@ class Store:
         return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size)
 
     def _path_identity(self):
+        """The identity of the file at the path now. On the fast path (Linux) a stat; on the slow path an open and an
+        fstat, so it is compared with the read handle's fstat from the same call (r3, windows-ci: from Python 3.12 a
+        Windows path stat and a handle fstat disagree in st_ctime)."""
         try:
-            return self._identity(self.path.stat())
+            if self._stat_fast_path:
+                return self._identity(self.path.stat())
+            handle = open_regular(Path(os.path.realpath(str(self.path))))
+            try:
+                return self._identity(os.fstat(handle.fileno()))
+            finally:
+                handle.close()
         except FileNotFoundError:
             return None
 
@@ -1139,6 +1178,9 @@ class Store:
     def _load(self, image=None):
         generation, raw, pin = self._read_image() if image is None else image
         if raw is None:
+            # r3 (first-publication): a known, empty base, so a later reconcile onto the first file is possible.
+            self._durable = b''
+            self._audit_known = []
             return _blank_state()
         try:
             data = self._parse(raw)
@@ -1149,6 +1191,7 @@ class Store:
             raise
         self._pin_generation(generation, held)
         self._durable = raw
+        self._audit_known = list(data['audit'])
         return data
 
     def _read_unlocked(self):
@@ -1174,6 +1217,8 @@ class Store:
             self.state = self._load(image)
         finally:
             self._refreshing_generation = False
+        if self._on_adopt is not None:
+            self._on_adopt(self.state)
 
     def _warm_generation(self):
         if self._stat_fast_path and not self._refreshing_generation:
@@ -1243,7 +1288,10 @@ class Store:
                 return
             theirs = self._parse(raw)
             mine = self.state
-            carried, dropped = reconcile_states(self._parse(self._durable), mine, theirs)
+            base = self._parse(self._durable) if self._durable else _blank_state()
+            known = {id(event) for event in self._audit_known}
+            appended = [event for event in mine.get('audit') or [] if id(event) not in known]
+            carried, dropped = reconcile_states(base, mine, theirs, appended=appended)
             listed = dropped[:RECONCILE_LISTED] + (['...'] if len(dropped) > RECONCILE_LISTED else [])
             reason = 'dropped %d: %s; carried %d' % (len(dropped), ', '.join(listed) or '-', len(carried))
             theirs['audit'].append({
@@ -1439,6 +1487,7 @@ class Store:
                 pass
         self._pin_generation(generation, held)
         self._durable = text.encode('utf-8')
+        self._audit_known = list(self.state['audit'])
         # Saved. Nothing after the replace may raise (review of kittrial-5bb.487 F2): a log stream
         # that is closed or broken must not turn a written state into a failed save.
         if self.unsaved_since is not None:
@@ -1522,7 +1571,9 @@ def session_limit_seconds(idle_minutes=None, absolute_hours=None):
 #: Marks an entry that did not exist before a mutation wrote it (kittrial-5bb.487).
 _ABSENT = object()
 
-_Activity = namedtuple('_Activity', 'via key digest user_id agent_id created moment raw')
+# r3 (codexrev MUST 1): ``seen`` is the session's stored last_used_raw when the use was observed, so a fold can tell
+# that the stored value was lowered after it (a later observation corrected a backward step).
+_Activity = namedtuple('_Activity', 'via key digest user_id agent_id created moment raw seen', defaults=(None,))
 _ActivityWrite = namedtuple('_ActivityWrite', 'state check')
 
 
@@ -1622,6 +1673,9 @@ class Service:
         self.store = store
         self._pending_activity = OrderedDict()
         self._agent_activity = {}
+        #: r3 (backward-clock-deferred, C4): session digest -> a last_used_raw lowered in memory, not yet on disk.
+        self._narrowed = {}
+        self.store._on_adopt = self._keep_narrowed
         self._activity_closed = False
         store._fold_activity = weakref.WeakMethod(self._persist_activity)
         #: Per-agent locks spanning the claim gate's held-set read and the claim write
@@ -2567,7 +2621,39 @@ class Service:
             if record is not None and self._activity_due(stamp, record):
                 self._flush_activity()
 
+    def _narrow_now(self, stamp, session):
+        """A backward wall-clock step: lower the session's last_used_raw in memory at once and try to save it.
+
+        r3 (Neon M-1, C4): r2 only made the stamp due, so a GET whose flush missed the lock, or a write request whose
+        stamp was deferred and then discarded, left the session counting idle from the pre-step time. The lowered
+        value is kept (and due) until a save writes it, and survives adopting a newer image.
+        """
+        stored = session.get('last_used_raw')
+        if not isinstance(stored, (int, float)) or not stamp.raw < stored:
+            return
+        session['last_used_raw'] = stamp.raw
+        self._narrowed[stamp.key] = min(stamp.raw, self._narrowed.get(stamp.key, stamp.raw))
+        if self.store.save_soon('a narrowed last-use stamp'):
+            self._narrowed.pop(stamp.key, None)
+
+    def _keep_narrowed(self, state):
+        """After a reload adopts a newer image, put back every narrowing not yet on disk (only ever lowering)."""
+        for digest, raw in list(self._narrowed.items()):
+            session = state['sessions'].get(digest)
+            if not isinstance(session, dict) or session.get('revoked'):
+                self._narrowed.pop(digest, None)
+                continue
+            stored = session.get('last_used_raw')
+            if isinstance(stored, (int, float)) and raw < stored:
+                session['last_used_raw'] = raw
+                if self.store.unsaved_since is None:
+                    self.store.unsaved_since = self.store.clock()
+            else:
+                self._narrowed.pop(digest, None)
+
     def _activity_due(self, stamp, record, force=False):
+        if stamp.via == 'session' and stamp.key in self._narrowed:
+            return True
         previous = record.get('last_used')
         if previous is None:
             return True
@@ -2653,7 +2739,18 @@ class Service:
                 if expired(stamp, record, moment):
                     obsolete.append(key)
                     continue
-                if stamp.via == 'session':
+                stored_raw = record.get('last_used_raw') if stamp.via == 'session' else None
+                if (stamp.via == 'session' and isinstance(stored_raw, (int, float))
+                        and isinstance(stamp.seen, (int, float)) and stored_raw < stamp.seen):
+                    # r3 (codexrev MUST 1, C5): the stored last_used_raw was lowered after this use was observed (a
+                    # later observation corrected a backward step). Ordered by observation, this stamp may only
+                    # narrow: the clock passing its raw time again never raises the corrected value.
+                    if stamp.raw < stored_raw:
+                        stamp_fields('sessions', stamp.key, record, {'last_used_raw': stamp.raw})
+                    else:
+                        obsolete.append(key)
+                        continue
+                elif stamp.via == 'session':
                     stamp_fields('sessions', stamp.key, record,
                                  {'last_used': stamp.moment, 'last_used_raw': stamp.raw,
                                   'idle_expires': min(record['absolute_expires'],
@@ -2667,8 +2764,10 @@ class Service:
             yield _ActivityWrite(dict(self.state, **views), check) if saved else None
             for record, values in applied:
                 record.update(values)
-            for key, _, _ in saved:
+            for key, stamp, _ in saved:
                 self._discard_activity(key)
+                if stamp.via == 'session':
+                    self._narrowed.pop(stamp.key, None)
         finally:
             for key in obsolete:
                 self._discard_activity(key)
@@ -2737,7 +2836,8 @@ class Service:
                 if user is None or user['disabled']:
                     raise unauthenticated('Session expired or revoked')
                 stamp = _Activity('session', digest, digest, user['id'], None,
-                                  session.get('issued_at'), moment, self._raw_now())
+                                  session.get('issued_at'), moment, self._raw_now(), session.get('last_used_raw'))
+                self._narrow_now(stamp, session)
                 deferred = self._observe_activity(stamp, session, defer_activity)
                 return Principal(user['id'], user['display_name'], user['superuser'],
                                  'session', user['id'], csrf=session['csrf'],
