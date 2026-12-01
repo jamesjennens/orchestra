@@ -6,7 +6,8 @@ of the tree it was built on, .516 + .519 (the approve POST of a granted coordina
 settings x the installation's setting on and off = 36 cells) as literal expectations, and checks in every cell that
 ``may_approve`` equals the POST and that the reason is the route's own sentence.
 
-Through the real routes of the web service (the in-process backend); one real-bd path is in
+The permission matrix uses HTTP routes with the in-process backend. ApprovalReadCounts invokes the
+read handlers directly with a stub service and in-memory rows. The real-bd permission path is in
 tests/test_coordinator_grant_real.py.
 """
 import sys
