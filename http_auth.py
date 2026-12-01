@@ -1098,8 +1098,6 @@ class Store:
         #: kittrial-5bb.592 r3 (audit-multiplicity): the audit event objects of the image this store last loaded or
         #: wrote. Held, so no object id is reused; an event in memory that is not among them is this process's own.
         self._audit_known = []
-        #: r3 (C4): called with the state after a reload adopts a newer image, so a narrowing not yet on disk is kept.
-        self._on_adopt = None
         self.state = self._load()
         if self.state['cursor_key'] is None:
             self.state['cursor_key'] = secrets.token_hex(32)
@@ -1228,8 +1226,6 @@ class Store:
             self.state = self._load(image)
         finally:
             self._refreshing_generation = False
-        if self._on_adopt is not None:
-            self._on_adopt(self.state)
 
     def _warm_generation(self):
         if self._stat_fast_path and not self._refreshing_generation:
@@ -1688,9 +1684,6 @@ class Service:
         self.store = store
         self._pending_activity = OrderedDict()
         self._agent_activity = {}
-        #: r3 (backward-clock-deferred, C4): session digest -> a last_used_raw lowered in memory, not yet on disk.
-        self._narrowed = {}
-        self.store._on_adopt = self._keep_narrowed
         self._activity_closed = False
         store._fold_activity = weakref.WeakMethod(self._persist_activity)
         #: Per-agent locks spanning the claim gate's held-set read and the claim write
@@ -2637,38 +2630,21 @@ class Service:
                 self._flush_activity()
 
     def _narrow_now(self, stamp, session):
-        """A backward wall-clock step: lower the session's last_used_raw in memory at once and try to save it.
+        """A backward wall-clock step: lower the session's last_used_raw in memory at once and save it soon.
 
         r3 (Neon M-1, C4): r2 only made the stamp due, so a GET whose flush missed the lock, or a write request whose
-        stamp was deferred and then discarded, left the session counting idle from the pre-step time. The lowered
-        value is kept (and due) until a save writes it, and survives adopting a newer image.
+        stamp was deferred and then discarded, left the session counting idle from the pre-step time. This is a state
+        change, not an optional stamp: when save_soon cannot have the lock it sets the store's unsaved mark, so every
+        later request tries the save again, and a reload reconciles it (reconcile_states only ever lowers
+        last_used_raw) rather than adopting the newer image over it.
         """
         stored = session.get('last_used_raw')
         if not isinstance(stored, (int, float)) or not stamp.raw < stored:
             return
         session['last_used_raw'] = stamp.raw
-        self._narrowed[stamp.key] = min(stamp.raw, self._narrowed.get(stamp.key, stamp.raw))
-        if self.store.save_soon('a narrowed last-use stamp'):
-            self._narrowed.pop(stamp.key, None)
-
-    def _keep_narrowed(self, state):
-        """After a reload adopts a newer image, put back every narrowing not yet on disk (only ever lowering)."""
-        for digest, raw in list(self._narrowed.items()):
-            session = state['sessions'].get(digest)
-            if not isinstance(session, dict) or session.get('revoked'):
-                self._narrowed.pop(digest, None)
-                continue
-            stored = session.get('last_used_raw')
-            if isinstance(stored, (int, float)) and raw < stored:
-                session['last_used_raw'] = raw
-                if self.store.unsaved_since is None:
-                    self.store.unsaved_since = self.store.clock()
-            else:
-                self._narrowed.pop(digest, None)
+        self.store.save_soon('a narrowed last-use stamp')
 
     def _activity_due(self, stamp, record, force=False):
-        if stamp.via == 'session' and stamp.key in self._narrowed:
-            return True
         previous = record.get('last_used')
         if previous is None:
             return True
@@ -2779,10 +2755,8 @@ class Service:
             yield _ActivityWrite(dict(self.state, **views), check) if saved else None
             for record, values in applied:
                 record.update(values)
-            for key, stamp, _ in saved:
+            for key, _, _ in saved:
                 self._discard_activity(key)
-                if stamp.via == 'session':
-                    self._narrowed.pop(stamp.key, None)
         finally:
             for key in obsolete:
                 self._discard_activity(key)
