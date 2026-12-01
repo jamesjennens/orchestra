@@ -1480,31 +1480,150 @@ else:
             self.assertEqual(popen_fake.call_count, 0)
             self.assertEqual(out['GIT_CONFIG_VALUE_0'], 'maintainer')
 
-        # 2. Verify _run_git_probe enforces timeout <= 2.0 s and kills+drains timed-out child.
+        # 2. Verify _run_git_probe enforces timeout <= 2.0 s, passes stdin=DEVNULL,
+        # kills timed-out child, closes pipes, and waits with a short bound instead
+        # of calling an unbounded proc.communicate().
         self._reset_git_version_cache()
         timeouts = []
         killed = []
+        waits = []
+        closed_streams = []
+        popen_kwargs = []
+
+        class _FakePipe:
+            def __init__(self, name):
+                self.name = name
+            def close(self):
+                closed_streams.append(self.name)
+
         class _HangingProc:
             returncode = -9
+            def __init__(self):
+                self.stdout = _FakePipe('stdout')
+                self.stderr = _FakePipe('stderr')
             def __enter__(self):
                 return self
             def __exit__(self, *exc):
                 return False
             def communicate(self, timeout=None):
-                if timeout is not None:
-                    timeouts.append(timeout)
-                    raise subprocess.TimeoutExpired(['/synthetic/bin/git', '--version'], timeout)
-                return b'', b''
+                if timeout is None:
+                    raise AssertionError('unbounded proc.communicate() must not be called after kill()')
+                timeouts.append(timeout)
+                raise subprocess.TimeoutExpired(['/synthetic/bin/git', '--version'], timeout)
             def kill(self):
                 killed.append(True)
+            def wait(self, timeout=None):
+                waits.append(timeout)
+                return -9
+
+        def fake_popen(argv, **kwargs):
+            popen_kwargs.append((argv, kwargs))
+            return _HangingProc()
 
         with mock.patch.object(native.shutil, 'which', return_value='/synthetic/bin/git'), \
-             mock.patch.object(native, '_GIT_PROBE_POPEN', return_value=_HangingProc()):
+             mock.patch.object(native, '_GIT_PROBE_POPEN', side_effect=fake_popen):
             native.bd_env({'PATH': '/synthetic/bin'})
         self.assertEqual(len(timeouts), 1)
         self.assertLessEqual(timeouts[0], 2.0)
         self.assertEqual(killed, [True])
+        self.assertEqual(len(waits), 1)
+        self.assertIsNotNone(waits[0])
+        self.assertLessEqual(waits[0], 1.0)
+        self.assertIn('stdout', closed_streams)
+        self.assertIn('stderr', closed_streams)
+        self.assertEqual(popen_kwargs[0][1].get('stdin'), subprocess.DEVNULL)
         self.assertEqual(native._GIT_VERSION_CACHE.get('/synthetic/bin/git'), 'unknown')
+
+    def test_git_probe_non_utf8_banner_and_stderr_typeerror(self):
+        """Pins Y6 (non-UTF-8 raw bytes decode) and N4 (stderr TypeError guard)."""
+        from unittest import mock
+
+        # Y6: non-UTF-8 raw bytes in git --version output decode with replacement, never raise.
+        self._reset_git_version_cache()
+        class _RawBytesProc:
+            returncode = 0
+            stdout = None
+            stderr = None
+            def __enter__(self):
+                return self
+            def __exit__(self, *exc):
+                return False
+            def communicate(self, timeout=None):
+                return b'\xff\xfe\ngit version 2.30.1\n', b''
+        err = io.StringIO()
+        with mock.patch.object(native.shutil, 'which', return_value='/synthetic/raw/git'), \
+             mock.patch.object(native, '_GIT_PROBE_POPEN', return_value=_RawBytesProc()), \
+             mock.patch.object(native.sys, 'stderr', err):
+            try:
+                native.bd_env({'PATH': '/synthetic/raw'})
+            except UnicodeDecodeError as exc:
+                self.fail('bd_env raised UnicodeDecodeError on non-UTF-8 git banner: %s' % exc)
+        self.assertEqual(native._GIT_VERSION_CACHE.get('/synthetic/raw/git'), (2, 30))
+        self.assertIn('git 2.30', err.getvalue())
+
+        # N4: sys.stderr.write raising TypeError never escapes bd_env.
+        self._reset_git_version_cache()
+        class _BadStderr:
+            def write(self, _s):
+                raise TypeError('binary stream')
+        with mock.patch.object(native.shutil, 'which', return_value='/synthetic/raw/git'), \
+             mock.patch.object(native, '_GIT_PROBE_POPEN', return_value=_RawBytesProc()), \
+             mock.patch.object(native.sys, 'stderr', _BadStderr()):
+            try:
+                out = native.bd_env({'PATH': '/synthetic/raw'})
+            except TypeError as exc:
+                self.fail('bd_env raised TypeError on binary stderr: %s' % exc)
+        self.assertEqual(out['GIT_CONFIG_COUNT'], '1')
+
+    def test_git_probe_real_subprocess_timeout_bounded_under_3s(self):
+        """Real-subprocess timeout pins (fails on r3: 5-8 s stall) plus Y5 stdin-DEVNULL pin."""
+        import os
+        import stat
+        import time
+        from unittest import mock
+
+        if os.name == 'nt':
+            return
+
+        # Real-subprocess case 1: sh fake git sleeping 5 s must return in < 3.0 s.
+        self._reset_git_version_cache()
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_git = Path(tmp) / 'git'
+            fake_git.write_text('#!/bin/sh\nsleep 5\n', encoding='utf-8')
+            fake_git.chmod(fake_git.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            t0 = time.monotonic()
+            native.bd_env({'PATH': tmp})
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 3.0, 'slow git probe stalled for %.2fs' % elapsed)
+            self.assertEqual(native._GIT_VERSION_CACHE.get(str(fake_git)), 'unknown')
+
+        # Real-subprocess case 2: sh fake git that backgrounds a child inheriting
+        # stdout/stderr pipes must still return in < 3.0 s (fails on r3, which blocks ~8 s).
+        self._reset_git_version_cache()
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_git = Path(tmp) / 'git'
+            fake_git.write_text('#!/bin/sh\nsleep 8 &\nsleep 8\n', encoding='utf-8')
+            fake_git.chmod(fake_git.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            t0 = time.monotonic()
+            native.bd_env({'PATH': tmp})
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 3.0, 'wrapper git with background child stalled for %.2fs' % elapsed)
+            self.assertEqual(native._GIT_VERSION_CACHE.get(str(fake_git)), 'unknown')
+
+        # Y5 real-subprocess pin: fake git reading stdin returns immediately because stdin=DEVNULL.
+        self._reset_git_version_cache()
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_git = Path(tmp) / 'git'
+            fake_git.write_text('#!/bin/sh\ncat >/dev/null\necho "git version 2.30.1"\n', encoding='utf-8')
+            fake_git.chmod(fake_git.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            err = io.StringIO()
+            t0 = time.monotonic()
+            with mock.patch.object(native.sys, 'stderr', err):
+                native.bd_env({'PATH': tmp})
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 3.0, 'stdin-reading git stalled for %.2fs' % elapsed)
+            self.assertEqual(native._GIT_VERSION_CACHE.get(str(fake_git)), (2, 30))
+            self.assertIn('git 2.30', err.getvalue())
 
 
 if __name__ == '__main__':
