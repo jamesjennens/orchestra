@@ -286,6 +286,17 @@ def uncertain(message='Outcome unknown'):
 BUSY = 'The server is busy and this request was not completed. Send it again in a moment.'
 
 
+def superseded():
+    """busy() for a nested authority recheck that found a newer image mid-request (kittrial-5bb.592 r3).
+
+    The request began on one image and another process has saved since. A write must refuse: it may hold references
+    into a staged mutation. A read (GET, HEAD) has nothing staged, so the dispatcher reloads and runs the route again.
+    """
+    error = busy()
+    error.superseded = True
+    return error
+
+
 def busy(message=BUSY, retry_after=30):
     """503 for a request that was not completed because the server was occupied: safe to send again.
 
@@ -1248,8 +1259,10 @@ class Store:
                         current = self._path_identity()
                         if current == self._generation:
                             return
-                        if current is None or not reload:
+                        if current is None:
                             raise busy()
+                        if not reload:
+                            raise superseded()
                         if self.unsaved_since is None:
                             self._adopt(self._read_image())
                             return
@@ -1259,8 +1272,10 @@ class Store:
                     image = self._read_unlocked()
                     if image[0] == self._generation:
                         return
-                    if image[0] is None or not reload:
+                    if image[0] is None:
                         raise busy()
+                    if not reload:
+                        raise superseded()
                     if self.unsaved_since is None:
                         self._adopt(image)
                         return
