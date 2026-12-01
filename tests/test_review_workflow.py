@@ -238,9 +238,10 @@ class ReviewWorkflowTests(unittest.TestCase):
             delivery['bytes'] = entry['bytes']
         return self.contribution(delivery=delivery)
 
-    def send_with_journal(self, payload, journal):
+    def send_with_journal(self, payload, journal, review_writes=True):
         self.actor = 'worker'
-        return w.execute([self.issue], 'task-1', 'worker', payload, self.run_native, journal=journal)
+        return w.execute([self.issue], 'task-1', 'worker', payload, self.run_native, journal=journal,
+                         review_writes=review_writes)
 
     def test_attachment_payload_is_verified_and_preserved_after_withdrawal(self):
         import tempfile
@@ -309,6 +310,82 @@ class ReviewWorkflowTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, '^Bundle attachment SHA256 does not match the stored task file$'):
                 self.send_with_journal(payload, temp)
             self.assertEqual([], self.issue['comments'])
+
+    def test_attachment_write_gate_protects_the_old_reader_and_switch_on_accepts(self):
+        import importlib.util
+        import subprocess
+        import tempfile
+        self.send(self.contribution())
+        with tempfile.TemporaryDirectory() as temp:
+            entry, _blob = self.attachment_file(temp)
+            payload = self.attachment_payload(entry)
+            with self.assertRaisesRegex(ValueError,
+                                        'contribute delivery attachment.*review_workflow_writes off'):
+                self.send_with_journal(payload, temp, review_writes=False)
+            self.assertEqual(1, len(self.issue['comments']))
+            old_source = subprocess.check_output(
+                ['git', 'show', '4e3e4c7982745dc901aeb6f076a528c91709fa80:review_workflow.py'])
+            old_path = Path(temp) / 'old_review_workflow.py'
+            old_path.write_bytes(old_source)
+            spec = importlib.util.spec_from_file_location('old_review_workflow', old_path)
+            old = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(old)
+            state = old.project(self.issue)
+            self.assertEqual(self.contribution()['delivery'], state['contribution']['delivery'])
+            self.send_with_journal(payload, temp)
+            self.assertEqual(payload['delivery'], w.project(self.issue)['contribution']['delivery'])
+            with self.assertRaises(ValueError):
+                old.project(self.issue)
+
+    def test_attachment_match_requires_the_task_and_declared_sha(self):
+        import tempfile
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as temp:
+            other, _blob = self.attachment_file(temp, b'abcdef')
+            other['task'] = 'another-task'
+            with patch('task_files.live', return_value=[other]):
+                with self.assertRaisesRegex(ValueError, 'not a live task file of this task'):
+                    self.send_with_journal(self.attachment_payload(other), temp)
+            self.assertEqual([], self.issue['comments'])
+            first, _first_blob = self.attachment_file(temp, b'aaaaaa')
+            second, _second_blob = self.attachment_file(temp, b'bbbbbb')
+            self.assertEqual(first['bytes'], second['bytes'])
+            receipt = self.send_with_journal(self.attachment_payload(first), temp)
+            self.assertFalse(receipt['reconciled'])
+            self.assertEqual(first['sha256'], w.project(self.issue)['contribution']['delivery']['sha256'])
+
+    def test_client_review_file_reports_named_refusal_text(self):
+        import contextlib
+        import io
+        import tempfile
+        from unittest import mock
+        import client
+        payload = self.contribution(extra_unknown=1, another_unknown=2)
+        del payload['repository'], payload['summary']
+        with tempfile.TemporaryDirectory() as temp:
+            config = Path(temp) / 'client.json'
+            config.write_text('{}', encoding='utf-8')
+            source = Path(temp) / 'payload.json'
+            source.write_text(json.dumps(payload), encoding='utf-8')
+            argv = ['client.py', '--config', str(config), '--project', 'demo', '--actor', 'worker',
+                    '--', 'review', 'task-1', '--file', str(source)]
+
+            def transport(_config, _project, _actor, args, action, path):
+                self.assertEqual((action, path, args[:2]), ('review', None, ['task-1', '--file']))
+                body = json.loads(Path(args[2]).read_text(encoding='utf-8'))
+                try:
+                    w.validate(body, 'task-1')
+                except ValueError as error:
+                    return {'returncode': 2, 'stdout': '', 'stderr': str(error) + '\n'}
+                return {'returncode': 0, 'stdout': '{}\n', 'stderr': ''}
+
+            stderr = io.StringIO()
+            with mock.patch.object(client, 'request', side_effect=transport), \
+                    mock.patch.object(sys, 'argv', argv), contextlib.redirect_stderr(stderr):
+                code = client.main()
+        self.assertEqual(code, 2)
+        self.assertEqual('Invalid review workflow fields: missing required field(s): repository, summary; '
+                         'unknown field(s): another_unknown, extra_unknown\n', stderr.getvalue())
 
     def test_host_revert_journal_delegates_and_preserves_the_exact_file_bound(self):
         import tempfile

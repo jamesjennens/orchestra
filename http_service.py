@@ -1616,6 +1616,18 @@ class InProcessBackend:
             if not isinstance(base_commit, str) or not re.fullmatch(r'[0-9a-f]{40}', base_commit):
                 raise invalid('base_commit must be a full 40-character lowercase SHA')
             delivery = payload.get('delivery')
+            if isinstance(delivery, dict):
+                from review_workflow import validate
+                canonical = {key: value for key, value in payload.items() if key in {
+                    'schema_version', 'operation', 'operation_id', 'task', 'previous',
+                    'repository', 'commit', 'base_commit', 'delivery', 'summary',
+                    'supersedes', 'follows'}}
+                canonical['task'] = task['id']
+                canonical['operation_id'] = payload.get('operation_id') or operation_key or 'inproc-pending'
+                try:
+                    validate(canonical, task['id'])
+                except ValueError as error:
+                    raise invalid(str(error)) from None
             branch = None
             if digest is None and isinstance(delivery, dict):
                 # The canonical review protocol's delivery object (review_workflow):

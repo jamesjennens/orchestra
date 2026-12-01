@@ -218,17 +218,16 @@ class LanesRouteCase(ServerHarness):
         self.assertEqual([self.carl_task], row['flag_tasks']['waiting_too_long'])
         self.assertEqual('lanes-v1', narrow['schema'])
 
-        # The same board read with a wider threshold: the SAME declared state and no
-        # waiting_too_long flag. Its age may advance when the real clock crosses a second.
+        # The same board read with a wider threshold: the SAME declared state and the SAME
+        # age, and no waiting_too_long flag. Nothing on this side decided either.
         wide = self.lanes(self.olive, '?idle_minutes=10080')
         self.assertEqual(200, wide.status, wide.data)
         wide = wide.data
         self.assertEqual(10080, wide['idle_minutes'])
         row, entry = self.held_entry(wide, self.carl_task)
         self.assertEqual('waiting-on-coordinator', entry['state'])
-        narrow_age = narrow['items'][0]['held'][0]['state_age_seconds']
-        self.assertGreaterEqual(entry['state_age_seconds'], narrow_age)
-        self.assertLessEqual(entry['state_age_seconds'], narrow_age + 5)
+        self.assertEqual(narrow['items'][0]['held'][0]['state_age_seconds'],
+                         entry['state_age_seconds'])
         self.assertNotIn('waiting_too_long', entry['flags'])
         self.assertFalse(row['waiting_too_long'])
         self.assertEqual({}, row['flag_tasks'])

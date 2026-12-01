@@ -772,6 +772,12 @@ class EndpointCase(RegisteredProjects, Harness):
 
 
 class Task610DeliveryCase(EndpointCase):
+    def setup_project(self):
+        result = super().setup_project()
+        (self.canonical_root / 'deployment.private.json').write_text(
+            json.dumps({'review_workflow_writes': True}), encoding='utf-8')
+        return result
+
     def _task(self, token, project, title):
         task_id = self.create_task(token, project, title).data['id']
         claimed = self.request('POST', '/v1/projects/%s/tasks/%s/claim' % (project, task_id),
@@ -792,6 +798,15 @@ class Task610DeliveryCase(EndpointCase):
                  'withdrawn': None}
         task_files._write_entry(root, entry)
         return entry
+
+    def _canonical_attachment_body(self, entry, body, operation_id):
+        return {'operation': 'contribute', 'schema_version': 1,
+                'operation_id': operation_id, 'previous': None, 'supersedes': None,
+                'repository': 'https://example.org/team/repository.git',
+                'commit': 'a' * 40, 'base_commit': 'b' * 40,
+                'delivery': {'kind': 'bundle', 'attachment': entry['name'],
+                             'sha256': entry['sha256'], 'bytes': len(body)},
+                'summary': 'Canonical task-file attachment'}
 
     def test_reconstructed_raw_payload_names_missing_fields_and_canonical_attachment_is_accepted(self):
         alex, project = self.setup_project()
@@ -851,6 +866,42 @@ class Task610DeliveryCase(EndpointCase):
                 if name == 'no-repository':
                     self.assertIn('Canonical review payload is missing fields: repository',
                                   json.dumps(response.data))
+
+    def test_attachment_write_is_refused_off_and_accepted_on_by_route(self):
+        alex, project = self.setup_project()
+        task_id = self._task(alex, project, 'task 610 write gate')
+        body = b'gated bundle'
+        entry = self._attachment(project, task_id, body)
+        payload = self._canonical_attachment_body(entry, body, 'task610-route-gate')
+        (self.canonical_root / 'deployment.private.json').write_text(
+            json.dumps({'review_workflow_writes': False}), encoding='utf-8')
+        route = '/v1/projects/%s/tasks/%s/reviews' % (project, task_id)
+        refused = self.request('POST', route, payload, token=alex, key='task610-route-off')
+        self.assertEqual(422, refused.status, refused.data)
+        self.assertIn('contribute delivery attachment', json.dumps(refused.data))
+        row = next(row for row in self.canonical_rows() if row['id'] == task_id)
+        self.assertFalse(any('contribution-review-v1' in comment['text'] for comment in row['comments']))
+        (self.canonical_root / 'deployment.private.json').write_text(
+            json.dumps({'review_workflow_writes': True}), encoding='utf-8')
+        accepted = self.request('POST', route, payload, token=alex, key='task610-route-on')
+        self.assertEqual(201, accepted.status, accepted.data)
+
+    def test_route_verifies_blob_digest_before_native_write(self):
+        import task_files
+        alex, project = self.setup_project()
+        task_id = self._task(alex, project, 'task 610 route digest verification')
+        body = b'abcdef'
+        entry = self._attachment(project, task_id, body)
+        root = self.canonical_root / project
+        task_files.blob_path(root, entry['sha256']).write_bytes(b'Xbcdef')
+        payload = self._canonical_attachment_body(entry, body, 'task610-route-tampered')
+        response = self.request('POST', '/v1/projects/%s/tasks/%s/reviews' % (project, task_id),
+                                payload, token=alex, key='task610-route-tampered')
+        self.assertEqual(422, response.status, response.data)
+        self.assertIn('Bundle attachment SHA256 does not match the stored task file',
+                      json.dumps(response.data))
+        row = next(row for row in self.canonical_rows() if row['id'] == task_id)
+        self.assertFalse(any('contribution-review-v1' in comment['text'] for comment in row['comments']))
 
 
 class Task610InProcessDeliveryCase(EndpointCase):
@@ -913,6 +964,52 @@ class Task610InProcessDeliveryCase(EndpointCase):
         self.assertIn('Bundle attachment is not a live task file of this task with the declared SHA256 and bytes',
                       json.dumps(response.data))
         self.assertEqual([], self.backend.state['contributions'][task_id])
+
+    def test_in_process_contribution_keeps_the_idempotency_operation_id_default(self):
+        alex, project = self.setup_project()
+        task_id = self.create_task(alex, project, 'in-process operation id default').data['id']
+        claimed = self.request('POST', '/v1/projects/%s/tasks/%s/claim' % (project, task_id),
+                               {}, token=alex)
+        self.assertEqual(200, claimed.status, claimed.data)
+        body = self.in_process_body(task_id, 'c' * 64, 6)
+        del body['operation_id']
+        body['delivery'] = {'kind': 'bundle', 'path': 'host:/tmp/revision.bundle',
+                            'sha256': 'c' * 64}
+        response = self.request('POST', '/v1/projects/%s/tasks/%s/reviews' % (project, task_id),
+                                body, token=alex, key='task610-in-process-operation-default')
+        self.assertEqual(201, response.status, response.data)
+        self.assertTrue(response.data['contribution']['id'])
+
+    def test_in_process_bundle_delivery_uses_the_canonical_shape_rules(self):
+        alex, project = self.setup_project()
+        cases = [
+            ('path-and-attachment', 'give exactly one of path or attachment'),
+            ('nested-branch', 'unknown field(s): branch'),
+            ('boolean-bytes', 'Invalid bundle bytes: expected a non-negative integer'),
+            ('path-and-bytes', 'bytes is allowed only with attachment'),
+        ]
+        for name, message in cases:
+            with self.subTest(name=name):
+                task_id = self.create_task(alex, project, 'in-process ' + name).data['id']
+                claimed = self.request('POST', '/v1/projects/%s/tasks/%s/claim' % (project, task_id),
+                                       {}, token=alex)
+                self.assertEqual(200, claimed.status, claimed.data)
+                body = self.in_process_body(task_id, 'c' * 64, 6)
+                if name == 'path-and-attachment':
+                    body['delivery']['path'] = 'host:/tmp/revision.bundle'
+                    del body['delivery']['bytes']
+                elif name == 'nested-branch':
+                    body['delivery']['branch'] = 'worker/task-610'
+                elif name == 'boolean-bytes':
+                    body['delivery']['bytes'] = True
+                else:
+                    body['delivery'] = {'kind': 'bundle', 'path': 'host:/tmp/revision.bundle',
+                                        'sha256': 'c' * 64, 'bytes': 6}
+                response = self.request('POST', '/v1/projects/%s/tasks/%s/reviews' % (project, task_id),
+                                        body, token=alex, key='task610-in-process-' + name)
+                self.assertEqual(422, response.status, response.data)
+                self.assertIn(message, json.dumps(response.data))
+                self.assertEqual([], self.backend.state['contributions'][task_id])
 
 
 class CanonicalProtocolCase(EndpointCase):
@@ -2427,8 +2524,7 @@ class JournalBoundsCase(unittest.TestCase):
             journal.reserve(key, 'hash', 'actor:x')
             journal.complete(key, {'returncode': 0, 'stdout': 'x', 'stderr': ''},
                              'hash', 'actor:x')
-        already_reclaimed = journal.stats()['tombstones']
-        self.assertEqual(20 - already_reclaimed, journal.reclaim_expired(now=time.time() + 60))
+        self.assertEqual(20, journal.reclaim_expired(now=time.time() + 60))
         stats = journal.stats()
         self.assertEqual(20, stats['tombstones'])
         self.assertEqual(4, stats['tombstone_limit'])
