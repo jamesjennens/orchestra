@@ -252,6 +252,8 @@ class Reconcile(LimitedHarness):
         self.assertTrue(after['revoked'])
         self.assertEqual(before['last_used'], after['last_used'])
         self.assertEqual(before['idle_expires'], after['idle_expires'])
+        # kittrial-5bb.592 r3 (Neon N-1): reconciled and written, not passed by a swallowed 503.
+        self.assertIsNone(self.store.unsaved_since)
 
 
 class BackwardClock(LimitedHarness):

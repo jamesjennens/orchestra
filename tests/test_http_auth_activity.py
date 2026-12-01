@@ -185,6 +185,10 @@ for token in data['checked']:
         self.assertEqual(1, on_disk['activity_fixture_nonce'])
 
     def test_generation_fence_timeout_refuses_then_reloads(self):
+        # kittrial-5bb.592 r3 (C3): the shared read fence is the fast path's (Linux); the slow path reads without a
+        # lock, so its fence is the exclusive save lock (the counterpart below).
+        if not self.store._stat_fast_path:
+            self.skipTest('the shared read fence is the Linux fast path; see the slow-path counterpart')
         alternate = http_auth.Store(self.store.path, clock=lambda: self.tick[0])
         alternate.save()
         with mock.patch.object(http_auth, 'file_lock', side_effect=TimeoutError) as fence:
@@ -192,6 +196,27 @@ for token in data['checked']:
         self.assertTrue(fence.call_args.kwargs['shared'])
         self.assertIsNone(self.store.unsaved_since)
         self.assertEqual(200, self.session(self.token).status)
+
+    def test_slow_path_reads_a_newer_image_without_a_lock_and_its_save_fence_refuses(self):
+        # kittrial-5bb.592 r3 (C3), the slow-path counterpart: a newer image is read lock-free; a save whose
+        # exclusive lock times out keeps the change in memory, unsaved, and the next save writes it.
+        self.store._stat_fast_path = False
+        alternate = http_auth.Store(self.store.path, clock=lambda: self.tick[0])
+        alternate.state['activity_fixture_nonce'] = 1
+        alternate.save()
+        with mock.patch.object(http_auth, 'file_lock', side_effect=TimeoutError) as fence:
+            self.assertEqual(200, self.session(self.token).status)
+            self.assertFalse([call for call in fence.call_args_list if call.kwargs.get('shared')])
+            with self.store.lock:
+                self.store.state['activity_fixture_mine'] = 1
+                with self.assertRaises(TimeoutError):
+                    self.store.save()
+        self.assertIsNotNone(self.store.unsaved_since)
+        self.store.save()
+        self.assertIsNone(self.store.unsaved_since)
+        on_disk = json.loads(self.store.path.read_text())
+        self.assertEqual(1, on_disk['activity_fixture_nonce'])
+        self.assertEqual(1, on_disk['activity_fixture_mine'])
 
     @unittest.skipUnless(sys.platform.startswith('linux'), 'stable Linux generation proof under a writer lock')
     def test_expired_session_with_unsaved_stamp_is_refused_on_either_clock(self):
