@@ -17372,7 +17372,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         task_label = raw_task[:80] if (raw_task and SAFE_ID.fullmatch(raw_task)) else '?'
         actor = self._lanes_actor(ctx.principal)
         actor_display = ctx.principal.display_name or actor
-        if 'request_id' not in payload and ctx.idempotency_key:
+        if payload.get('request_id') is None and ctx.idempotency_key:
             seed = '%s|%s|%s|%s' % (pid, ctx.principal.user_id, actor, ctx.idempotency_key)
             payload['request_id'] = 'http-' + hashlib.sha256(seed.encode('utf-8')).hexdigest()[:32]
 
@@ -17739,6 +17739,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                 read = self._review_queue(project['id'], shared=True)
             except HttpError as error:
                 unavailable.append({'project': project['id'], 'reason': error.code})
+                waiting_unavailable.append({'project': project['id'], 'reason': error.code})
                 continue
             truncated = truncated or not read.get('complete')
             reads.append((project, capabilities, read))
@@ -17837,8 +17838,23 @@ class ApiHandler(BaseHTTPRequestHandler):
                                 principal, project['id'], item.get('contribution_author'), item.get('assignee'),
                                 settings[project['id']], True)
                         to_review.append(row)
-        if len(assigned) > MAX_PAGE or len(to_review) > MAX_PAGE:
+        waiting_projects_truncated = len(projects) > ME_WORK_MAX_PROJECTS
+        waiting_items_page = waiting_items[:MAX_PAGE]
+        waiting_silent_page = waiting_silent[:MAX_PAGE]
+        waiting_truncated = bool(
+            len(waiting_items) > MAX_PAGE
+            or len(waiting_silent) > MAX_PAGE
+            or waiting_totals['total'] > len(waiting_items_page)
+            or waiting_totals['silent_lanes_count'] > len(waiting_silent_page)
+            or waiting_projects_truncated
+        )
+        if len(assigned) > MAX_PAGE or len(to_review) > MAX_PAGE or waiting_truncated:
             truncated = True
+        if waiting_projects_truncated:
+            waiting_warnings.append(
+                'More than %d projects exist; waiting counts cover only the first %d projects.'
+                % (ME_WORK_MAX_PROJECTS, ME_WORK_MAX_PROJECTS)
+            )
         try:
             agents = self._agent_items(principal)
         except HttpError:
@@ -17873,6 +17889,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             'silent': waiting_silent[:MAX_PAGE],
             'unavailable': waiting_unavailable,
             'partial': waiting_partial,
+            'truncated': waiting_truncated,
         }
         if waiting_totals.get('journal_incomplete'):
             waiting_on_you['snooze_journal_incomplete'] = True

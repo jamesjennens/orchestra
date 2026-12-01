@@ -398,6 +398,69 @@ const homeUnavailBanner = byAttr(homeUnavailNode, 'div', 'data-waiting-unavailab
 const homeUnavailText = homeUnavailNode.textContent;
 myWorkOverride = null;
 
+// 9. r10 MUST 2 & MUST 3 DOM checks:
+//    (a) 1 good project + 1 skipped/unavailable project: Waiting on you panel shows Unavailable chip + banner (NOT exact count)
+myWorkOverride = {
+  assigned: [],
+  to_review: [],
+  waiting_on_you: {
+    total: 1, overdue_count: 1, unreached_count: 1, snoozed_count: 0, silent_lanes_count: 0,
+    items: [Object.assign({ project: 'alpha', project_name: 'Alpha' }, WAIT_ITEMS[1])],
+    silent: [],
+    unavailable: [{ project: 'beta', reason: 'unavailable' }],
+    partial: true,
+    truncated: false,
+  },
+  agents: [],
+  agent_prompts: [],
+  truncated: false,
+  unavailable: [{ project: 'beta', reason: 'unavailable' }],
+  generated_at: '2026-11-24T16:00:00Z',
+};
+const homeMixedUnavailNode = await workView.home(ctx);
+await settle();
+const homeMixedUnavailPanel = byAttr(homeMixedUnavailNode, 'section', 'data-panel', 'waiting-on-you');
+const homeMixedUnavailPartialChips = byAttr(homeMixedUnavailNode, 'span', 'data-waiting-partial', 'true');
+const homeMixedUnavailBanners = byAttr(homeMixedUnavailNode, 'div', 'data-waiting-unavailable', 'true');
+const homeMixedUnavailNavCounts = homeMixedUnavailPanel.length ? Array.from(homeMixedUnavailPanel[0].querySelectorAll('span')).filter((s) => s.getAttribute('class') === 'nav-count') : [];
+myWorkOverride = null;
+
+//    (b) 101 distinct waits clipped to 100 items: headline omits clipped '100 wait on you' key,
+//        shows truncation banner, and Waiting on you panel shows 101.
+const items100 = [];
+for (let i = 0; i < 100; i += 1) {
+  items100.push(Object.assign({}, WAIT_ITEMS[1], {
+    project: 'alpha',
+    project_name: 'Alpha',
+    task: `alpha-w${String(i + 1).padStart(3, '0')}`,
+    episode_id: `ep-w${i + 1}`,
+  }));
+}
+myWorkOverride = {
+  assigned: [],
+  to_review: [],
+  waiting_on_you: {
+    total: 101, overdue_count: 0, unreached_count: 0, snoozed_count: 0, silent_lanes_count: 0,
+    items: items100,
+    silent: [],
+    unavailable: [],
+    partial: false,
+    truncated: true,
+  },
+  agents: [],
+  agent_prompts: [],
+  truncated: false,
+  unavailable: [],
+  generated_at: '2026-11-24T16:00:00Z',
+};
+const home101Node = await workView.home(ctx);
+await settle();
+const home101Panel = byAttr(home101Node, 'section', 'data-panel', 'waiting-on-you');
+const home101KeyNodes = byAttr(home101Node, 'div', 'data-key-source');
+const home101Text = home101Node.textContent;
+const home101PanelText = home101Panel.length ? home101Panel[0].textContent : '';
+myWorkOverride = null;
+
 waitingExtra = {
   snooze_journal_incomplete: true,
   snooze_journal_damaged_count: 2,
@@ -442,6 +505,14 @@ console.log(JSON.stringify({
   homeUnavailHasPanel: homeUnavailPanel.length === 1,
   homeUnavailBannerText: homeUnavailBanner.length ? homeUnavailBanner[0].textContent : '',
   homeUnavailText,
+  homeMixedUnavailHasPanel: homeMixedUnavailPanel.length === 1,
+  homeMixedUnavailHasPartialChip: homeMixedUnavailPartialChips.length === 1,
+  homeMixedUnavailNavCountLen: homeMixedUnavailNavCounts.length,
+  homeMixedUnavailBannerText: homeMixedUnavailBanners.length ? homeMixedUnavailBanners[0].textContent : '',
+  home101HasKey: home101KeyNodes.length > 0,
+  home101HasClippedHeadline: home101Text.includes('100 wait on you'),
+  home101HasTruncBanner: home101Text.includes('more work than one page shows'),
+  home101PanelText,
   journalWarnText: journalWarnBanners.length ? journalWarnBanners[0].textContent : '',
   hasSilentPager: silentPagers.length === 1,
   silentPagerText: silentPagers.length ? silentPagers[0].textContent : '',

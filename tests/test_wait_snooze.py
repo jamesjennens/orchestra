@@ -1146,5 +1146,117 @@ class Slice2R9CounterexampleTests(unittest.TestCase):
         self.assertIn('--request-id', usage)
 
 
+class Slice2R10CounterexampleTests(unittest.TestCase):
+    """Fail-on-r9 counterexamples for boundary-date (codexrev SHOULD) and orphan-503-renewal (Opus S1)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.pdir = Path(self.tmp.name) / 'proj'
+        self.pdir.mkdir()
+        self.now = datetime(2026, 11, 24, 12, 0, 0, tzinfo=timezone.utc)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_r10_boundary_date_9999_duration_and_unrepresentable_utc_offset_as_damaged(self):
+        """codexrev SHOULD (boundary-date): 9999-12-31 entry must not raise OverflowError;
+        an unrepresentable UTC-offset date is treated as one damaged entry without aborting the read."""
+        import lane_state
+        auth = _authority_state()
+        row = _make_waiting_row(self.now, holder='lane-a', waiting_on='coordinator')
+        computed = waits.compute_waits([row], now=self.now, project='proj', authority_state=auth)
+        w = computed['waits'][0]
+        jdir = self.pdir / wait_snooze.JOURNAL_DIR
+        jdir.mkdir(exist_ok=True)
+
+        # 1. parse_moment converts UTC-overflowing offset to ValueError (never raw OverflowError)
+        try:
+            lane_state.parse_moment('9999-12-31T23:59:59-05:00', 'created_at')
+            self.fail('expected ValueError for UTC-overflowing timestamp')
+        except ValueError:
+            pass
+        except OverflowError as exc:
+            self.fail(f'parse_moment leaked bare OverflowError instead of ValueError: {exc}')
+
+        def write_raw(fname, payload):
+            doc = {
+                'schema_version': 1, 'kind': wait_snooze.JOURNAL_KIND,
+                'payload': payload, 'sha256': wait_snooze.content_hash(payload),
+            }
+            (jdir / fname).write_text(json.dumps(doc), encoding='utf-8')
+
+        # 2. Valid entry at 9999-12-31 (created + 7d would overflow datetime.max) loads cleanly via duration compare
+        valid_9999 = {
+            'schema_version': 1, 'task': 'proj-1', 'episode_id': w['episode_id'],
+            'reason': 'Far boundary valid', 'until': '9999-12-31T23:30:00Z',
+            'actor': 'usr_coord', 'actor_display': 'Coord',
+            'waited_on_party': True, 'suppresses_owner_notice': False,
+            'created_at': '9999-12-31T23:00:00Z', 'snooze_id': 'sid-9999-ok', 'seq': 1,
+        }
+        write_raw('01-valid-9999.json', valid_9999)
+
+        # 3. Unrepresentable UTC-offset entry becomes one damaged file; sibling valid entry still loads
+        bad_overflow = dict(valid_9999, snooze_id='sid-9999-bad', seq=2,
+                            created_at='9999-12-31T23:59:59-05:00', until='9999-12-31T23:59:59Z')
+        write_raw('02-overflow-offset.json', bad_overflow)
+
+        status = wait_snooze.load_snoozes_with_status(self.pdir)
+        self.assertEqual(status['damaged_files'], ['02-overflow-offset.json'])
+        loaded = status['entries'].get(w['episode_id'], [])
+        self.assertEqual([e['snooze_id'] for e in loaded], ['sid-9999-ok'])
+
+        # 4. _validate_until and check_renewal_allowed at 9999-12-31 do not overflow
+        far_now = datetime(9999, 12, 31, 22, 0, 0, tzinfo=timezone.utc)
+        until_iso, until_dt = wait_snooze._validate_until('9999-12-31T23:30:00Z', far_now)
+        self.assertEqual(until_iso, '9999-12-31T23:30:00Z')
+        wait_snooze.check_renewal_allowed([valid_9999], until_dt=until_dt, now=far_now, waited_on_party=True)
+
+    def test_r10_orphan_503_message_states_cap_and_reconcile_key(self):
+        """Opus S1 (orphan-503-renewal): both SnoozeUncertain 503 paths state that the recorded
+        audit comment counts toward the renewal cap while hidden from plain reads until reconciled
+        by retrying with the same Idempotency-Key / request_id."""
+        from unittest import mock
+        auth = _authority_state()
+        row = _make_waiting_row(self.now, holder='lane-a', waiting_on='coordinator')
+        computed = waits.compute_waits([row], now=self.now, project='proj', authority_state=auth)
+        w = computed['waits'][0]
+        until_iso = _iso(self.now + timedelta(hours=6))
+        written_comments = []
+
+        def fake_write(tid, text):
+            cid = f'c-orphan-{len(written_comments) + 1}'
+            written_comments.append({'id': cid, 'author': 'usr_coord', 'text': text})
+            return cid
+
+        body = {'task': 'proj-1', 'episode_id': w['episode_id'], 'reason': 'Orphan check',
+                'until': until_iso, 'request_id': 'req-orphan-503'}
+        # Path 1: initial write_journal_entry fails after comment written
+        with mock.patch.object(wait_snooze, 'write_journal_entry', side_effect=OSError('disk full')):
+            with self.assertRaises(wait_snooze.SnoozeUncertain) as ctx1:
+                wait_snooze.apply(
+                    body, actor='usr_coord', caller_user_id='usr_coord', wait_record=w,
+                    now=self.now, journal=self.pdir, resolver=computed['resolver'],
+                    authority_state=auth, project='proj', write_comment=fake_write, task_comments=[],
+                )
+        msg1 = str(ctx1.exception)
+        self.assertIn('counts toward the renewal cap', msg1)
+        self.assertIn('plain waiting reads will not show it until reconciled', msg1)
+        self.assertIn('Idempotency-Key / request_id', msg1)
+
+        # Path 2: retry reconciliation journal write fails again
+        with mock.patch.object(wait_snooze, 'write_journal_entry', side_effect=OSError('still full')):
+            with self.assertRaises(wait_snooze.SnoozeUncertain) as ctx2:
+                wait_snooze.apply(
+                    body, actor='usr_coord', caller_user_id='usr_coord', wait_record=w,
+                    now=self.now + timedelta(seconds=5), journal=self.pdir, resolver=computed['resolver'],
+                    authority_state=auth, project='proj', write_comment=fake_write,
+                    task_comments=written_comments,
+                )
+        msg2 = str(ctx2.exception)
+        self.assertIn('counts toward the renewal cap', msg2)
+        self.assertIn('plain waiting reads will not show it until reconciled', msg2)
+        self.assertIn('Idempotency-Key / request_id', msg2)
+
+
 if __name__ == '__main__':
     unittest.main()

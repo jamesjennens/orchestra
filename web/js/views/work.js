@@ -91,6 +91,7 @@ export async function home(ctx) {
     woy && typeof woy === 'object' && (
       (Array.isArray(woy.unavailable) && woy.unavailable.length > 0)
       || woy.partial
+      || woy.truncated
       || woy.snooze_journal_incomplete
       || woy.snooze_journal_damaged_count
       || (Array.isArray(woy.snooze_journal_warnings) && woy.snooze_journal_warnings.length > 0)

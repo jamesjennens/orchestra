@@ -5250,3 +5250,19 @@ is required to accept a state-only retirement; no override is implemented. Schem
 are pointers/digests, never automatically fetched, and compatibility reads unverified.
 The deployment mutation lock precedes project locks; busy is 503, not an indefinite
 wait. The isolation harness includes catalog/detail and all interface route names.
+
+## Waiting snooze partial-write reconciliation (`503`)
+
+`POST /v1/projects/{pid}/waiting/snooze` (and SSH `waiting snooze`) writes a
+reserved `Kind: wait-snooze-v1` native audit comment and persists the matching
+host journal entry under `<project>/.wait-snoozes/`. If the native audit comment
+succeeds and persisting the host journal entry then fails, the route answers
+`503` (`uncertain`) naming the recorded comment ID. That recorded audit comment
+still counts toward the episode's renewal cap (`2` renewals per episode, unless
+overridden by a non-waited-on human project owner) even though plain journal-only
+waiting reads do not display the un-persisted snooze. **Retry with the same
+`Idempotency-Key` (or `request_id`) and body** to reconcile the host journal
+entry idempotently without writing a duplicate audit comment or spending another
+renewal; abandoning a `503` attempt without retrying leaves the recorded audit
+comment counted as a spent renewal. Passing `"request_id": null` in JSON is
+treated as omitted so the retry identity is still derived from `Idempotency-Key`.
