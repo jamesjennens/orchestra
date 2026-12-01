@@ -15,9 +15,11 @@ import http.client
 import io
 import json
 import secrets
+import statistics
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -159,6 +161,172 @@ class InvitedAccountTimingTests(ServerCase):
         self.make_account('ivy')
         for password in ('', 'orchestra-dummy-password', 'ivy'):
             self.assertEqual(self.attempt('ivy', password, self.address())[0], 401)
+
+
+class ResetLoginNameTests(ServerCase):
+    def issue(self, user_id):
+        status, issued, _ = self.request('POST', '/v1/accounts/%s/reset' % user_id, {}, self.admin['bearer'], key=True)
+        self.assertEqual(status, 201, issued)
+        return issued['reset_value']
+
+    def redeem_body(self, identifier, value, new='new-password-1234', source=None):
+        headers = {'X-Forwarded-For': source} if source else {}
+        return self.request('POST', '/v1/accounts/reset/redeem',
+                            {'identifier': identifier, 'reset_value': value, 'new_password': new}, headers)
+
+    def test_body_route_accepts_login_case_at_and_kelvin_fold(self):
+        for username, supplied in (('alex', 'ALEX'), ('name@example', 'NAME@EXAMPLE'),
+                                   ('Katherine', '\u212aatherine')):
+            with self.subTest(username=username):
+                user_id = self.make_account(username)
+                status, body, _ = self.redeem_body(supplied, self.issue(user_id), source=self.address())
+                self.assertEqual(status, 200, body)
+                self.assertEqual(body['id'], user_id)
+
+    def test_legacy_route_still_accepts_the_exact_account_id(self):
+        user_id = self.make_account('alex')
+        status, body, _ = self.request('POST', '/v1/accounts/%s/reset/redeem' % user_id,
+                                      {'reset_value': self.issue(user_id), 'new_password': 'new-password-1234'})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body['id'], user_id)
+
+    def test_a_login_equal_to_another_accounts_id_is_resolved_from_the_token(self):
+        first = self.make_account('first')
+        second = self.make_account(first)
+        self.assertNotEqual(first, second)
+        second_value = self.issue(second)
+        legacy = self.request('POST', '/v1/accounts/%s/reset/redeem' % first,
+                              {'reset_value': second_value, 'new_password': 'new-password-1234'})
+        self.assertEqual(legacy[0], 401)
+        status, body, _ = self.redeem_body(first, second_value, source=self.address())
+        self.assertEqual((status, body['id']), (200, second))
+        status, body, _ = self.redeem_body(first, self.issue(first), source=self.address())
+        self.assertEqual((status, body['id']), (200, first))
+
+    def test_failures_are_uniform_and_do_one_token_lookup_and_expiry_read(self):
+        alex = self.make_account('alex', 'alex-password-1234')
+        valid = self.issue(alex)
+        mismatch = self.make_account('mismatch')
+        mismatch_value = self.issue(mismatch)
+        used = self.make_account('used')
+        used_value = self.issue(used)
+        self.assertEqual(self.redeem_body('used', used_value, source=self.address())[0], 200)
+        expired = self.make_account('expired')
+        expired_value = self.issue(expired)
+        self.service.state['reset_tokens'][http_auth.token_hash(expired_value)]['expires_at'] = 0
+        disabled = self.make_account('disabled', 'disabled-password-1234')
+        disabled_value = self.issue(disabled)
+        status, _, _ = self.request('POST', '/v1/accounts/%s/disable' % disabled, {}, self.admin['bearer'], key=True)
+        self.assertEqual(status, 200)
+        cases = [
+            ('POST', '/v1/accounts/reset/redeem',
+             {'identifier': 'unknown', 'reset_value': 'unknown-token', 'new_password': 'new-password-1234'}),
+            ('POST', '/v1/accounts/reset/redeem',
+             {'identifier': 'alex', 'reset_value': 'wrong-token', 'new_password': 'new-password-1234'}),
+            ('POST', '/v1/accounts/reset/redeem',
+             {'identifier': 'alex', 'reset_value': mismatch_value, 'new_password': 'new-password-1234'}),
+            ('POST', '/v1/accounts/reset/redeem',
+             {'identifier': 'used', 'reset_value': used_value, 'new_password': 'new-password-1234'}),
+            ('POST', '/v1/accounts/reset/redeem',
+             {'identifier': 'expired', 'reset_value': expired_value, 'new_password': 'new-password-1234'}),
+            ('POST', '/v1/accounts/reset/redeem',
+             {'identifier': 'disabled', 'reset_value': disabled_value, 'new_password': 'new-password-1234'}),
+            ('POST', '/v1/accounts/usr_0000000000000000/reset/redeem',
+             {'reset_value': valid, 'new_password': 'new-password-1234'}),
+        ]
+        answers = []
+        for method, path, payload in cases:
+            with self.subTest(path=path, identifier=payload.get('identifier')):
+                headers = {'X-Forwarded-For': self.address()}
+                with mock.patch.object(http_auth, 'token_hash', wraps=http_auth.token_hash) as hashes, \
+                        mock.patch.object(self.service, '_expiry_now', wraps=self.service._expiry_now) as expiry:
+                    status, body, response_headers = self.request(method, path, payload, headers)
+                self.assertEqual(status, 401, body)
+                self.assertEqual((body['error']['code'], body['error']['message']),
+                                 ('unauthenticated', 'Invalid or expired reset value'))
+                self.assertEqual(hashes.call_count, 1)
+                self.assertEqual(expiry.call_count, 1)
+                answers.append({name: response_headers.get(name) for name in
+                                ('Cache-Control', 'Pragma', 'WWW-Authenticate', 'X-Content-Type-Options',
+                                 'Content-Security-Policy', 'Referrer-Policy')})
+        self.assertTrue(all(answer == answers[0] for answer in answers))
+
+    def test_wrong_codes_share_signin_throttle_across_id_and_login_aliases(self):
+        bob = self.make_account('bob', 'bob-password-1234')
+        value = self.issue(bob)
+        source = '198.51.100.77'
+        for index in range(10):
+            identifier = 'bob' if index % 2 else bob
+            status, _, _ = self.redeem_body(identifier, 'wrong-reset-code', source=source)
+            self.assertEqual(status, 401)
+        self.assertEqual(len(self.service._failures_account.get('bob', ())), 10)
+        self.assertNotIn(bob, self.service._failures_account)
+        before = len(self.service.state['audit'])
+        status, _, headers = self.redeem_body('bob', value, source=source)
+        self.assertEqual(status, 429)
+        self.assertTrue(headers.get('Retry-After'))
+        first_429 = len(self.service.state['audit'])
+        self.assertEqual(first_429, before + 1)
+        self.assertEqual(self.redeem_body('bob', 'wrong-reset-code', source=source)[0], 429)
+        self.assertEqual(len(self.service.state['audit']), first_429)
+        self.assertFalse(self.service.state['reset_tokens'][http_auth.token_hash(value)]['used'])
+        self.assertEqual(self.attempt('bob', 'bob-password-1234', source)[0], 429)
+        self.clock.advance(301)
+        self.assertEqual(self.redeem_body(bob, value, source=source)[0], 200)
+
+    def test_failure_and_success_audits_contain_no_identifier_or_secrets(self):
+        alex = self.make_account('alex')
+        value = self.issue(alex)
+        before = len(self.service.state['audit'])
+        secrets_to_hide = ('private-login-name', 'wrong-reset-secret', 'new-password-secret')
+        status, _, _ = self.redeem_body(secrets_to_hide[0], secrets_to_hide[1], secrets_to_hide[2], self.address())
+        self.assertEqual(status, 401)
+        attempted = self.service.state['audit'][before:]
+        failed = [event for event in attempted if event['action'] == 'accounts.reset.redeem']
+        self.assertEqual(len(failed), 1, attempted)
+        self.assertEqual((failed[0]['action'], failed[0]['outcome'], failed[0]['reason']),
+                         ('accounts.reset.redeem', 'denied', 'unauthenticated'))
+        self.assertNotIn(alex, failed[0].get('reason') or '')
+        for secret in secrets_to_hide:
+            self.assertNotIn(secret, json.dumps(attempted))
+        status, body, _ = self.redeem_body('ALEX', value, 'new-password-secret', self.address())
+        self.assertEqual(status, 200, body)
+        committed = self.service.state['audit'][-1]
+        self.assertEqual((committed['action'], committed['outcome'], committed['reason']),
+                         ('accounts.reset.redeem', 'committed', 'account=%s' % alex))
+        self.assertNotIn('ALEX', json.dumps(committed))
+        self.assertNotIn(value, json.dumps(committed))
+        self.assertNotIn('new-password-secret', json.dumps(committed))
+
+    def test_password_shape_is_checked_independently_of_token_validity(self):
+        status, body, _ = self.redeem_body('unknown', 'unknown-token', 'abcd', self.address())
+        self.assertEqual(status, 422)
+        self.assertEqual(body['error']['message'], 'Password must be 5-1024 characters')
+
+    def test_unknown_fields_are_refused_without_consuming_the_reset(self):
+        alex = self.make_account('alex')
+        value = self.issue(alex)
+        status, body, _ = self.request('POST', '/v1/accounts/reset/redeem',
+                                      {'identifier': 'alex', 'reset_value': value,
+                                       'new_password': 'new-password-1234', 'unexpected': True})
+        self.assertEqual(status, 422)
+        self.assertEqual(body['error']['code'], 'invalid_payload')
+        self.assertFalse(self.service.state['reset_tokens'][http_auth.token_hash(value)]['used'])
+        self.assertEqual(self.redeem_body('alex', value, source=self.address())[0], 200)
+
+    def test_failure_timing_is_reported_as_a_soft_alternating_batch_measurement(self):
+        self.make_account('bob', 'bob-password-1234')
+        elapsed = {'known': [], 'unknown': []}
+        for _ in range(12):
+            for kind, identifier in (('known', 'bob'), ('unknown', 'nobody-here')):
+                started = time.perf_counter()
+                status, _, _ = self.redeem_body(identifier, 'wrong-reset-code', source=self.address())
+                elapsed[kind].append(time.perf_counter() - started)
+                self.assertEqual(status, 401)
+        medians = {kind: statistics.median(values) for kind, values in elapsed.items()}
+        self.assertTrue(all(value >= 0 for value in medians.values()))
+        print('Reset failure timing (soft, seconds): ' +
+              ', '.join('%s median=%.6f' % (kind, medians[kind]) for kind in ('known', 'unknown')))
 
 
 class ResetDeletionTests(ServerCase):

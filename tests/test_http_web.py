@@ -2870,6 +2870,14 @@ class PasswordPageCase(unittest.TestCase):
             self.assertNotIn('At least 5', text, name)
             self.assertNotIn('length < 5', text, name)
 
+    def test_reset_copy_and_javascript_client_use_the_login_name_route(self):
+        admin = (WEB / 'js' / 'views' / 'admin.js').read_text(encoding='utf-8')
+        self.assertIn('Login name @${u.username}', admin)
+        self.assertIn('Account ID ${u.id} also works', admin)
+        api = (WEB / 'js' / 'api.js').read_text(encoding='utf-8')
+        self.assertIn("call('POST', '/v1/accounts/reset/redeem'", api)
+        self.assertIn('{ body: { identifier, reset_value, new_password }', api)
+
     def _observed(self):
         if 'observed' not in _PASSWORD_FORMS_RUN:
             node = shutil.which('node')
@@ -2900,11 +2908,14 @@ class PasswordPageCase(unittest.TestCase):
             'accountFourChars': 'Use at least 5 characters.',
             'accountFourCharsCalls': 0,
             'accountFiveCharsCalls': 1,
+            'accountFiveCharsMessage': 'Password changed. All sessions have been signed out; sign in again.',
             'accountHintRaised': 'At least 8 characters. A short sentence is easier to remember.',
             'accountTooShort': 'Use at least 8 characters.',
             'accountTooShortCalls': 0,
             'accountAtMinimumCalls': 1,
             'redeemHintDefault': 'At least 1 character.',
+            'redeemAccountLabel': 'Login name',
+            'redeemAccountHint': 'Your username; an account ID from an older reset instruction also works.',
             'redeemEmpty': 'Use at least 1 character.',
             'redeemEmptyCalls': 0,
             'redeemWhitespace': 'A password cannot be only spaces.',

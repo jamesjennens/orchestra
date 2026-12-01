@@ -1769,32 +1769,49 @@ class Service:
         return {'id': user_id, 'reset_value': token,
                 'expires_at': now_iso(moment + self.reset_ttl), 'single_use': True}
 
-    def redeem_reset(self, user_id, reset_value, new_password):
+    def redeem_reset(self, identifier, reset_value, new_password, source='local',
+                     shared_source=False, exact_id=False):
         _validate_password(new_password, self.password_min_length)
+        supplied = identifier if isinstance(identifier, str) else ''
+        normalized = supplied.lower()
         digest = token_hash(reset_value)
         with self.store.lock:
+            moment = self._expiry_now()
             record = self.state['reset_tokens'].get(digest)
-            if record is None or record['user_id'] != user_id or record['used'] or \
-                    self._expired(self._expiry_now(), expires_at=record['expires_at'],
-                                  issued_raw=record.get('issued_raw'),
-                                  lifetime=self.reset_ttl):
+            token_user_id = record.get('user_id') if isinstance(record, dict) else None
+            user = self.state['users'].get(token_user_id) if token_user_id else None
+            named_user_id = self.state['usernames'].get(normalized)
+            named_user = self.state['users'].get(named_user_id) if named_user_id else None
+            direct_user = self.state['users'].get(supplied)
+            matches = isinstance(user, dict) and (
+                supplied == token_user_id or (not exact_id and named_user_id == token_user_id))
+            known = user if matches else (direct_user or named_user)
+            throttle_name = known.get('username') if isinstance(known, dict) else normalized
+            self._check_throttle(throttle_name, source, shared_source)
+            usable = isinstance(record, dict) and matches and not record['used'] and \
+                not self._expired(moment, expires_at=record['expires_at'],
+                                  issued_raw=record.get('issued_raw'), lifetime=self.reset_ttl) and \
+                isinstance(user, dict) and not user.get('disabled')
+            if not usable:
+                self._record_failure(throttle_name, source, shared_source)
                 raise unauthenticated('Invalid or expired reset value')
-            user = self._user(user_id)
-            if user.get('disabled'):
-                # A disabled account takes no password from a reset, with the usual answer
-                # (kittrial-5bb.501 r2, review item b).
-                raise unauthenticated('Invalid or expired reset value')
-            with self._widening() as change:
-                # The new password is undone and the reset value stays usable if this cannot be
-                # saved; the sessions and credentials it ended stay ended (kittrial-5bb.487).
-                change.remember(record, 'used')
-                change.remember(user, 'password')
-                record['used'] = True
-                user['password'] = hash_password(new_password, minimum=self.password_min_length)
-                self._revoke_sessions_for(user_id)
-                self._revoke_credentials_for(user_id)
-                change.save(keeps_narrowing=True)
-        return {'id': user_id, 'password_set': True}
+            try:
+                with self._widening() as change:
+                    # The new password is undone and the reset value stays usable if this cannot be
+                    # saved; the sessions and credentials it ended stay ended (kittrial-5bb.487).
+                    change.remember(record, 'used')
+                    change.remember(user, 'password')
+                    record['used'] = True
+                    user['password'] = hash_password(new_password, minimum=self.password_min_length)
+                    self._revoke_sessions_for(token_user_id)
+                    self._revoke_credentials_for(token_user_id)
+                    self._record_success(throttle_name, source, shared_source)
+                    change.save(keeps_narrowing=True)
+            except Exception as error:
+                if getattr(error, 'kept_narrowing', False):
+                    error.reset_user_id = token_user_id
+                raise
+        return {'id': token_user_id, 'password_set': True}
 
     def _assert_not_final_owner(self, user_id):
         """Refuse any change that would leave an active project with zero owners.

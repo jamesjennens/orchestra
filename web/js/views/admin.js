@@ -27,7 +27,7 @@ export async function users(ctx) {
           h('button', { type: 'button', onclick: async (e) => {
             if (!(await confirmDialog({ title: `Issue a password reset for ${u.display_name}?`, body: 'You will see a single-use code, valid for 30 minutes, to pass to them through a trusted channel. Their current password keeps working until they use it.', confirmLabel: 'Issue reset code' }))) return;
             const r = await act(e.currentTarget, () => ctx.api.issueReset(u.id)).catch(() => null);
-            if (r) secretDialog({ title: 'Reset code for ' + u.display_name, body: `Account ID ${u.id}. They choose “Set a new password” on the sign-in page and enter the account ID and this code. Shown once.`, secret: r.reset_value });
+            if (r) secretDialog({ title: 'Reset code for ' + u.display_name, body: `Login name @${u.username}. They choose “Set a new password” on the sign-in page and enter the login name and this code. Account ID ${u.id} also works. Shown once.`, secret: r.reset_value });
           } }, 'Reset password'),
           u.id === ctx.me.id ? null : h('button', { type: 'button', class: 'danger', onclick: async (e) => {
             if (!(await confirmDialog({ title: `Disable ${u.display_name}?`, body: 'They are signed out everywhere and their worker credentials stop working immediately. Their records and past work are kept.', confirmLabel: 'Disable account', danger: true }))) return;
@@ -115,7 +115,7 @@ export async function users(ctx) {
 }
 
 export async function account(ctx) {
-  const status = h('div', { class: 'banner info', role: 'status', hidden: true });
+  const status = h('div', { class: 'banner info', role: 'status', id: 'account-status', hidden: true });
   const form = h('form', { class: 'form', novalidate: true },
     status,
     field({ id: 'current', label: 'Current password', type: 'password', autocomplete: 'current-password', required: true }),
@@ -133,7 +133,7 @@ export async function account(ctx) {
     const done = await act(form.querySelector('button'), () => ctx.api.changePassword(ctx.me.id, v.current, v.next), {
       onError: (e) => { if (e.status === 401) { setFieldError(form, 'current', 'That is not your current password.'); return true; } if (e.status === 422) { setFieldError(form, 'next', e.message); return true; } return false; },
     }).catch(() => null);
-    if (done) { form.reset(); status.textContent = 'Password changed. Other sessions stay signed in until they expire.'; status.hidden = false; }
+    if (done) { form.reset(); status.textContent = 'Password changed. All sessions have been signed out; sign in again.'; status.hidden = false; }
   });
   // Once the form is in the page (kittrial-5bb.503).
   setTimeout(() => focusFirstEmpty(form));

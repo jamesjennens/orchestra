@@ -300,10 +300,10 @@ class Client:
     def issue_reset(self, user_id, key=None):
         return self.request('POST', '/v1/accounts/%s/reset' % quote(user_id, safe=''), key=key)
 
-    def redeem_reset(self, user_id, reset_value, new_password):
-        return self.request('POST', '/v1/accounts/%s/reset/redeem' % quote(user_id, safe=''),
-                            {'reset_value': reset_value, 'new_password': new_password},
-                            anonymous=True)
+    def redeem_reset(self, identifier, reset_value, new_password):
+        return self.request('POST', '/v1/accounts/reset/redeem',
+                            {'identifier': identifier, 'reset_value': reset_value,
+                             'new_password': new_password}, anonymous=True)
 
     def disable_account(self, user_id, key=None):
         return self.request('POST', '/v1/accounts/%s/disable' % quote(user_id, safe=''), key=key)

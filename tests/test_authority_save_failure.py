@@ -431,6 +431,27 @@ class WideningTests(Base):
         self.assertEqual(401, self.login_status('olive', 'olive-password-1'))
         self.assertEqual(401, self.redeem('olive', value, 'olive-password-3').status)
 
+    def test_redeem_reset_by_login_name_save_failure_uses_the_resolved_account(self):
+        value = self.reset('olive')
+        used = lambda state: any(r['used'] for r in state['reset_tokens'].values())
+        with self.failing(when=used) as fault:
+            failed = self.request('POST', '/v1/accounts/reset/redeem',
+                                  {'identifier': 'OLIVE', 'reset_value': value,
+                                   'new_password': 'olive-password-2'})
+        self.failed(failed, fault)
+        self.assertFalse(used(self.service.state))
+        events = [event for event in self.service.state['audit']
+                  if event['action'] == 'accounts.reset.redeem' and event['outcome'] == 'committed-unsaved']
+        self.assertEqual(events[-1]['reason'], 'account=%s' % self.ids['olive'])
+        self.assertNotIn('OLIVE', json.dumps(events))
+        self.unrelated_save()
+        self.assertEqual(401, self.login_status('olive', 'olive-password-2'))
+        retry = self.request('POST', '/v1/accounts/reset/redeem',
+                             {'identifier': 'OLIVE', 'reset_value': value,
+                              'new_password': 'olive-password-2'})
+        self.assertEqual(200, retry.status, retry.data)
+        self.assertEqual(201, self.login_status('olive', 'olive-password-2'))
+
     def test_change_password(self):
         worker, _ = self.worker_of('olive')
         old = self.password_of('olive')

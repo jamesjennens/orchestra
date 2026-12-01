@@ -9688,28 +9688,47 @@ class ApiHandler(BaseHTTPRequestHandler):
         return self._mutate(ctx, 'accounts.reset', None, issue, status=201,
                             capability=CAP_ACCOUNTS_ADMIN, replay_status=200)
 
-    @route('POST', r'/v1/accounts/(?P<uid>' + ID + r')/reset/redeem', anonymous=True,
-           csrf=False)
-    def account_reset_redeem(self, ctx):
+    def _account_reset_redeem(self, ctx, identifier, exact_id):
         payload = ctx.payload or {}
-        # Anonymous but reset-value-authorized. The token lookup is uniform, so a
-        # missing account and a wrong value are indistinguishable to the caller.
+        allowed = ('reset_value', 'new_password') if exact_id else \
+            ('identifier', 'reset_value', 'new_password')
         try:
-            result = self.service.redeem_reset(ctx.params['uid'], payload.get('reset_value'),
-                                               payload.get('new_password'))
+            refuse_unknown_fields(payload, allowed, 'A reset redemption')
+            result = self.service.redeem_reset(identifier, payload.get('reset_value'),
+                                               payload.get('new_password'), source=self._source(),
+                                               shared_source=self._source_is_shared(), exact_id=exact_id)
         except Exception as error:
             if getattr(error, 'kept_narrowing', False):
                 # kittrial-5bb.487: the new password was taken back, the sessions and credentials it
                 # ended stay ended; this route is not a _mutate route, so it says so here itself.
                 self.service.audit(ctx.request_id, None, 'accounts.reset.redeem', 'committed-unsaved',
-                                   reason='account=%s' % ctx.params['uid'])
+                                   reason='account=%s' % error.reset_user_id)
+            elif isinstance(error, HttpError):
+                if error.status == 429 and invites.quiet_throttle(self.service, self._source(),
+                                                                  self._source_is_shared()):
+                    error.quiet_audit = True
+                else:
+                    self.service.audit(ctx.request_id, None, 'accounts.reset.redeem',
+                                       'denied' if error.status in (401, 403, 404, 429) else 'rejected',
+                                       reason=error.code)
+                    self.service.store.save_soon('the audit entry of a reset refusal')
             raise
-        # Redemption is anonymous but token-authorized: record the account, never the
-        # reset value or the new password.
+        # Redemption is anonymous but token-authorized: record the resolved account, never the
+        # supplied identifier, reset value or new password.
         self.service.audit(ctx.request_id, None, 'accounts.reset.redeem', 'committed',
-                           reason='account=%s' % ctx.params['uid'])
+                           reason='account=%s' % result['id'])
         self.service.store.save()
         return 200, result
+
+    @route('POST', r'/v1/accounts/reset/redeem', anonymous=True, csrf=False)
+    def account_reset_redeem_by_name(self, ctx):
+        payload = ctx.payload or {}
+        return self._account_reset_redeem(ctx, payload.get('identifier'), exact_id=False)
+
+    @route('POST', r'/v1/accounts/(?P<uid>' + ID + r')/reset/redeem', anonymous=True,
+           csrf=False)
+    def account_reset_redeem(self, ctx):
+        return self._account_reset_redeem(ctx, ctx.params['uid'], exact_id=True)
 
     # -- invite links (kittrial-5bb.578; invites.py) --------------------------------------------------------
     #
