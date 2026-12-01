@@ -1959,9 +1959,10 @@ silently omits guidance. To roll back:
 ### Review-workflow write switch
 
 kittrial-5bb.94 adds review-workflow records (`withdraw`, `request-review`,
-`resolve-item`, `decline-review`, an item `severity`, a request-changes `summary`) and
-kittrial-5bb.10 adds `attest`, `hold` and `release-hold`
-that a kit built before those changes refuses: it meets an unknown `operation` value
+`resolve-item`, `decline-review`, an item `severity`, a request-changes `summary`),
+kittrial-5bb.10 adds `attest`, `hold` and `release-hold`, and kittrial-5bb.610 adds
+a bundle task-file `attachment` to a contribution. A kit built before those changes
+refuses these shapes: it meets an unknown `operation` value
 or an unexpected field inside a task's `Kind: contribution-review-v1` chain, fails
 closed on that task with `Malformed contribution-review history; operator
 reconciliation required`, and refuses every review write on it. The kit that ships
