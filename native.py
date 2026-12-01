@@ -128,20 +128,41 @@ def _run_git_probe(git_bin):
     Keeping the diagnostic git probe off ``subprocess.run`` and off the
     monkey-patchable ``subprocess.Popen`` attribute ensures callers and tests
     that fake ``subprocess.run`` or ``subprocess.Popen`` for ``bd`` never
-    intercept ``git --version``.
+    intercept ``git --version``. On timeout, the probe kills the child, closes
+    its pipes, and waits with a short bound so an inherited pipe in a grandchild
+    process can never stall ``bd_env``.
     """
-    with _GIT_PROBE_POPEN(
+    proc = _GIT_PROBE_POPEN(
         [git_bin, '--version'],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-    ) as proc:
+    )
+    try:
+        stdout, _stderr = proc.communicate(timeout=_GIT_VERSION_TIMEOUT)
+    except subprocess.TimeoutExpired:
         try:
-            stdout, _stderr = proc.communicate(timeout=_GIT_VERSION_TIMEOUT)
-        except subprocess.TimeoutExpired:
             proc.kill()
-            proc.communicate()
-            raise
+        except OSError:
+            pass
+        for stream in (getattr(proc, 'stdout', None), getattr(proc, 'stderr', None)):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        try:
+            proc.wait(timeout=0.5)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        raise
+    finally:
+        for stream in (getattr(proc, 'stdout', None), getattr(proc, 'stderr', None)):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
     return proc.returncode, stdout.decode('utf-8', errors='replace')
 
 
@@ -178,7 +199,7 @@ def _warn_if_old_git(env):
                     'warning: git %d.%d is older than 2.31 and ignores GIT_CONFIG_COUNT; '
                     'upgrade git or set beads.role=maintainer in the runtime git config\n' % version
                 )
-            except (OSError, ValueError, AttributeError):
+            except (OSError, ValueError, AttributeError, TypeError):
                 pass
 
 
