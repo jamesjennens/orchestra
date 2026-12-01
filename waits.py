@@ -1239,7 +1239,7 @@ def compute_waits(rows, *, now=None, project=None, registry=None, operators=None
     if now is None:
         now = datetime.now(timezone.utc)
     project_id = project or (Path(journal).name if journal is not None else '')
-    from lanes import registry_names
+    from lanes import WAITS_UNREADABLE, registry_names, unreadable_wait_reason
     names = dict(registry_names(registry))
     if isinstance(identity_names, dict):
         names.update({k: v for k, v in identity_names.items() if isinstance(k, str) and isinstance(v, str)})
@@ -1274,6 +1274,7 @@ def compute_waits(rows, *, now=None, project=None, registry=None, operators=None
 
     waits_list = []
     silent_list = []
+    unreadable_list = []
     all_episodes = []
     by_task = {}
     silent_threshold = timedelta(hours=silent_hours)
@@ -1290,10 +1291,25 @@ def compute_waits(rows, *, now=None, project=None, registry=None, operators=None
             row, task, evidence, revert_map, revert_problems, operators, journal
         )
         lane_name = names.get(holder, holder)
-        open_waits, task_eps = _task_episodes_and_waits(
-            row, project_id, now, resolver, review=review, ledger=ledger,
-            lane_name=lane_name, name_map=names,
-        )
+        try:
+            open_waits, task_eps = _task_episodes_and_waits(
+                row, project_id, now, resolver, review=review, ledger=ledger,
+                lane_name=lane_name, name_map=names,
+            )
+        except ValueError:
+            # kittrial-5bb.613: one task with an unparseable comment time or missing comment id
+            # must not fail the whole waiting list or metrics read; surface it explicitly with
+            # the same 'waits-unreadable' flag and sanitized reason as lanes.held_task (.588 r7).
+            unreadable_list.append({
+                'task': task,
+                'title': str(row.get('title') or '')[:200],
+                'status': row.get('status'),
+                'lane': lane_name,
+                'actor': holder,
+                'flags': [WAITS_UNREADABLE],
+                'waits_unreadable_reason': unreadable_wait_reason(row, task),
+            })
+            continue
         all_episodes.extend(task_eps)
         if open_waits:
             by_task[task] = open_waits
@@ -1333,9 +1349,11 @@ def compute_waits(rows, *, now=None, project=None, registry=None, operators=None
     # Oldest first by started_at ascending (unparseable/None first so fail-visible), tie-break task, episode_id.
     waits_list.sort(key=lambda w: (w['started_at'] is not None, w['started_at'] or '', w['task'], w['episode_id']))
     silent_list.sort(key=lambda s: (s['started_at'] or '', s['task'], s['episode_id']))
+    unreadable_list.sort(key=lambda u: (u['task'], u['actor']))
     return {
         'waits': waits_list,
         'silent': silent_list,
+        'unreadable': unreadable_list,
         'episodes': all_episodes,
         'by_task': by_task,
         'resolver': resolver,
@@ -1417,12 +1435,17 @@ def compute_daily_metrics(rows, *, now=None, days=DEFAULT_METRICS_DAYS, project=
         return b
 
     episodes = computed['episodes']
+    unreadable_list = list(computed['unreadable'])
     if scope == 'own':
         episodes = [
             ep for ep in episodes
             if (actor and same_activity_actor(ep.get('actor'), actor))
             or (actor and ep.get('waiting_on') and same_activity_actor(ep.get('waiting_on'), actor))
             or (actor and ep.get('answered_by') and same_activity_actor(ep.get('answered_by'), actor))
+        ]
+        unreadable_list = [
+            u for u in unreadable_list
+            if actor and same_activity_actor(u.get('actor'), actor)
         ]
 
     for ep in episodes:
@@ -1503,6 +1526,8 @@ def compute_daily_metrics(rows, *, now=None, days=DEFAULT_METRICS_DAYS, project=
         'computed_at': _iso_utc(now_utc),
         'by_target': by_target,
         'by_actor': by_actor,
+        'unreadable_count': len(unreadable_list),
+        'unreadable': unreadable_list,
     }
 
 
@@ -1632,17 +1657,19 @@ def read(rows, actor, registry, args, now=None, operators=None, journal=None,
     resolver = computed['resolver']
     waits_list = computed['waits']
     silent_list = computed['silent']
+    unreadable_list = list(computed['unreadable'])
     from briefing import same_activity_actor
 
     if scope == 'own':
         # Non-coordinator bound key narrows to waits authored by or addressed to this actor,
-        # and silent rows for this actor only.
+        # and silent/unreadable rows for this actor only.
         waits_list = [
             w for w in waits_list
             if same_activity_actor(w['actor'], actor)
             or (w['waiting_on'] and same_activity_actor(w['waiting_on'], actor))
         ]
         silent_list = [s for s in silent_list if same_activity_actor(s['actor'], actor)]
+        unreadable_list = [u for u in unreadable_list if same_activity_actor(u['actor'], actor)]
 
     if parsed.on_me:
         roles = resolver.caller_roles(actor)
@@ -1656,6 +1683,10 @@ def read(rows, actor, registry, args, now=None, operators=None, journal=None,
             s for s in silent_list
             if is_coord or resolver.caller_owns_lane(actor, s['actor'])
         ]
+        unreadable_list = [
+            u for u in unreadable_list
+            if is_coord or resolver.caller_owns_lane(actor, u['actor']) or same_activity_actor(u['actor'], actor)
+        ]
     elif parsed.role is not None:
         want = parsed.role.lower()
         waits_list = [
@@ -1663,6 +1694,7 @@ def read(rows, actor, registry, args, now=None, operators=None, journal=None,
             if w['waiting_on'] and (w['waiting_on'].lower() == want or same_activity_actor(w['waiting_on'], parsed.role))
         ]
         silent_list = []
+        unreadable_list = unreadable_list if want == 'coordinator' else []
 
     total_waits = len(waits_list)
     overdue_count = sum(1 for w in waits_list if w['overdue'])
@@ -1683,7 +1715,9 @@ def read(rows, actor, registry, args, now=None, operators=None, journal=None,
         'total': total_waits,
         'overdue_count': overdue_count,
         'silent_count': len(silent_list),
+        'unreadable_count': len(unreadable_list),
         'items': page_waits,
         'silent': silent_list,
+        'unreadable': unreadable_list,
         'next_offset': next_offset,
     }
