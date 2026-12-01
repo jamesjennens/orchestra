@@ -2827,7 +2827,7 @@ class InProcessBackend:
         try:
             baseline = coordinator_comment_baseline(
                 ((record, record.get('actor')) for record in saved or []), task.get('assignee'), caller)
-            entries = build_entries([task])
+            entries = build_entries(hide_records([task]))
             for entry in entries:
                 entry.pop('issue_title', None)
             if baseline is None:
@@ -2856,9 +2856,6 @@ class InProcessBackend:
             entries.append(dict(entry_id=identity, kind='comment' if action == 'comment' else 'event',
                                 body=event.get('detail'), author=event.get('actor')))
             if action in ('checkpoint-added', 'respond') and same_activity_actor(event.get('actor'), owner):
-                if action == 'checkpoint-added' and comment_caller is not None and same_activity_actor(
-                        event.get('actor'), comment_caller):
-                    continue
                 acknowledged = identity
         return pending_other_comments(entries, owner, acknowledged=acknowledged,
             authority=lambda author: comment_author_allowed(author, operators=(), authority=self.service.state,

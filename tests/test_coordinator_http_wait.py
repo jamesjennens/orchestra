@@ -58,7 +58,7 @@ class CoordinatorWaitTests(grants.Grants):
         self.assertIs(False, same.data['changed'])
         self.assertIs(True, self.wait(query='&since=wait1:' + '0' * 64).data['changed'])
 
-    def test_opt_in_review_activity_counts_only_other_plain_comments(self):
+    def test_opt_in_review_activity_counts_other_records_without_directing_the_assignee(self):
         import lane_state
         from reserved_comments import DELEGATION_PREFIX
 
@@ -102,10 +102,9 @@ class CoordinatorWaitTests(grants.Grants):
         checkpoint(self.agent)
         # Add records as a stored fixture because raw comment writes reserve these prefixes.
         # Each is written by both the caller and an otherwise authorized, different actor.
-        with self.service.store.lock:
-            task_row = self.backend.state['tasks'][task]
-            caller = self.service.authenticate(self.agent).actor
-            for author in (caller, self.ids['cora']):
+        def records(author):
+            with self.service.store.lock:
+                task_row = self.backend.state['tasks'][task]
                 for index, prefix in enumerate((lane_state.PREFIX, DELEGATION_PREFIX)):
                     entry_id = 'stored-record-%s-%s' % (author, index)
                     stamp = task_row['updated_at']
@@ -113,27 +112,57 @@ class CoordinatorWaitTests(grants.Grants):
                     task_row['comments'].append({'id': entry_id, 'author': author, 'text': body, 'created_at': stamp})
                     self.backend.state['events'].append({'entry_id': entry_id, 'task': task, 'action': 'comment',
                                                          'actor': author, 'detail': body, 'time': stamp})
+        records(self.service.authenticate(self.agent).actor)
         same, scoped = fact('&timeout=1&since=' + quiet['fingerprint'])
         self.assertFalse(same['changed'])
         self.assertTrue(same['wait']['timed_out'])
         self.assertEqual(quiet['comments'], same['comments'])
         self.assertEqual(initial, scoped)
         self.assertNotEqual(default, self.wait().data['fingerprint'])
+        records(self.ids['cora'])
+        other_records, recorded = fact('&since=' + quiet['fingerprint'])
+        self.assertTrue(other_records['changed'])
+        self.assertEqual((2, 'reviewer'), (recorded['newer_activity_by_others'], recorded['next_actor']))
+        record_id = 'stored-record-%s-1' % self.ids['cora']
+        self.assertEqual([record_id], [p['comment'] for p in other_records['comments']])
 
         # The assignee is another actor to the caller, but cannot direct their own move.
         by_holder = message(self.tokens['carl'], 'A comment by the assignee')
         changed, holder = fact()
-        self.assertNotEqual(quiet['fingerprint'], changed['fingerprint'])
-        self.assertEqual((1, 'reviewer'), (holder['newer_activity_by_others'], holder['next_actor']))
+        self.assertNotEqual(other_records['fingerprint'], changed['fingerprint'])
+        self.assertEqual((3, 'reviewer'), (holder['newer_activity_by_others'], holder['next_actor']))
         by_account = message(self.tokens['cora'], 'The caller account is a different actor')
         changed, directed = fact()
-        self.assertEqual((2, 'assignee'), (directed['newer_activity_by_others'], directed['next_actor']))
-        self.assertEqual({by_holder, by_account}, {row['comment'] for row in changed['comments']})
+        self.assertEqual((4, 'assignee'), (directed['newer_activity_by_others'], directed['next_actor']))
+        self.assertEqual({by_holder, by_account, record_id}, {row['comment'] for row in changed['comments']})
         # An own checkpoint still wakes the wait when it introduces a real blocker.
         checkpoint(self.agent, [{'id': 'blocked', 'kind': 'blocker', 'text': 'Needs a decision'}])
         blocked, row = fact()
         self.assertNotEqual(changed['fingerprint'], blocked['fingerprint'])
-        self.assertEqual((2, 1), (row['newer_activity_by_others'], row['blocking_items']))
+        self.assertEqual((4, 1), (row['newer_activity_by_others'], row['blocking_items']))
+
+    def test_opt_in_holder_checkpoint_acknowledges_a_director_comment(self):
+        self.assertEqual(200, self.grant().status)
+        task, _ = self.deliver(self.agent)
+        base = self.base(task)
+        written = self.request('POST', base + '/comments', {'text': 'Please check the result'},
+                               token=self.tokens['olive'])
+        self.assertEqual(201, written.status, written.data)
+
+        def next_actor():
+            answer = self.wait(query='&comments=others')
+            self.assertEqual(200, answer.status, answer.data)
+            return next(row['next_actor'] for row in answer.data['triggers']['awaiting-review']
+                        if row['task'] == task)
+
+        self.assertEqual('assignee', next_actor())
+        brief = self.request('GET', base + '/brief', token=self.agent)
+        saved = self.request('POST', base + '/checkpoints', {
+            'schema_version': 1, 'previous': None, 'activity_cursor': brief.data['activity_cursor'],
+            'intent': 'Implement', 'acceptance': 'Ready', 'summary': 'Checked', 'next_action': 'Await review',
+        }, token=self.agent)
+        self.assertEqual(201, saved.status, saved.data)
+        self.assertEqual('reviewer', next_actor())
 
     def test_a_raised_fault_wakes_the_coordinator_wait_and_changes_the_fingerprint(self):
         import lane_state
@@ -289,6 +318,132 @@ class NativeCoordinatorWaitTests(native.RealStackTests):
         self.assertEqual(200, answer.status, answer.data)
         return answer.data
 
+    def enable_checkpoint_provenance(self):
+        config = self.root / 'deployment.private.json'
+        original = config.read_bytes()
+        self.addCleanup(config.write_bytes, original)
+        config.write_text(json.dumps(dict(json.loads(original), checkpoint_provenance_writes=True)),
+                          encoding='utf-8')
+
+    def checkpoint(self, task, token, **extra):
+        base = self.tasks + '/' + task
+        brief = self.request('GET', base + '/brief', token=token)
+        self.assertEqual(200, brief.status, brief.data)
+        payload = dict(schema_version=1, previous=(brief.data['checkpoint'] or {}).get('id'),
+                       activity_cursor=brief.data['activity_cursor'], source_commit='', branch='',
+                       intent='Implement', acceptance='Checks pass', summary='Await review',
+                       next_action='Wait for the decision', open_items=[], resolved=[], **extra)
+        reply = self.request('POST', base + '/checkpoints', payload, token=token)
+        self.assertEqual(201, reply.status, reply.data)
+        return reply.data
+
+    def comment(self, task, token, text):
+        reply = self.request('POST', self.tasks + '/' + task + '/comments', {'text': text}, token=token)
+        self.assertEqual(201, reply.status, reply.data)
+        return reply.data['comment']['id']
+
+    def recommend(self, task, contribution):
+        reply = self.request('POST', self.tasks + '/' + task + '/reviews', dict(
+            operation='recommend', schema_version=1, operation_id='op-wait-recommend',
+            contribution=contribution, commit=native.fixes.CONTRIBUTION['commit'], verdict='approve',
+            summary='Checked the patch', items=[]), token=self.tokens['cora'])
+        self.assertEqual(201, reply.status, reply.data)
+        return reply.data['comment_id']
+
+    def state_event(self, task, state, actor):
+        reply = self.bd('set-state', task, 'wait-probe=' + state, '--reason', state, '--json', actor=actor)
+        self.assertEqual(0, reply.returncode, reply.stderr)
+        return next(row['id'] for row in self.export_rows()
+                    if row['issue_type'] == 'event' and row['created_by'] == actor
+                    and any(dep.get('depends_on_id') == task for dep in row.get('dependencies', [])))
+
+    @staticmethod
+    def review_trigger(wait, task):
+        return next(row for row in wait['triggers']['awaiting-review'] if row['task'] == task)
+
+    def test_other_recommendation_checkpoint_and_native_event_wake(self):
+        self.assertEqual(200, self.grant().status)
+        self.enable_checkpoint_provenance()
+        task, contribution = self.deliver('drew')
+        self.checkpoint(task, self.tokens['drew'])
+        before = self.wait(comments=True)
+
+        self.state_event(task, 'caller', self.agent_actor)
+        quiet = self.wait(before['fingerprint'], comments=True)
+        self.assertFalse(quiet['changed'])
+        self.assertEqual(self.review_trigger(before, task), self.review_trigger(quiet, task))
+
+        def check_wake(previous, after, pointer=None):
+            self.assertTrue(after['changed'])
+            old_row, row = self.review_trigger(previous, task), self.review_trigger(after, task)
+            self.assertEqual(old_row['newer_activity_by_others'] + 1, row['newer_activity_by_others'])
+            self.assertEqual('reviewer', row['next_actor'])
+            old_pointers = {(p['task'], p['comment']) for p in previous['comments']}
+            pointers = {(p['task'], p['comment']) for p in after['comments']}
+            self.assertEqual({(task, pointer)} if pointer else set(), pointers - old_pointers)
+
+        recommendation = self.recommend(task, contribution)
+        recommended = self.wait(quiet['fingerprint'], comments=True)
+        with self.subTest(write='recommendation'):
+            check_wake(quiet, recommended, recommendation)
+        checkpoint = self.checkpoint(task, self.tokens['cora'])
+        checkpointed = self.wait(recommended['fingerprint'], comments=True)
+        with self.subTest(write='checkpoint'):
+            check_wake(recommended, checkpointed, checkpoint['comment_id'])
+        self.state_event(task, 'other', self.ids['cora'])
+        event = self.wait(checkpointed['fingerprint'], comments=True)
+        with self.subTest(write='set-state'):
+            check_wake(checkpointed, event)
+
+    def test_callers_checkpoint_on_held_task_consumes_director_comment(self):
+        self.assertEqual(200, self.grant().status)
+        self.enable_checkpoint_provenance()
+        self.tokens['agent'] = self.agent
+        task, _ = self.deliver('agent')
+        self.assertEqual(self.agent_actor, self.held(task)[1])
+        self.comment(task, self.tokens['alex'], 'Please address this before review')
+        before = self.wait(comments=True)
+        self.assertEqual('assignee', self.review_trigger(before, task)['next_actor'])
+        self.checkpoint(task, self.agent, lane_state={
+            'schema_version': 1, 'task': task, 'state': 'working',
+        })
+
+        after = self.wait(before['fingerprint'], comments=True)
+        default = self.wait()
+        self.assertEqual('reviewer', self.review_trigger(default, task)['next_actor'])
+        self.assertEqual('reviewer', self.review_trigger(after, task)['next_actor'])
+        self.assertTrue(after['changed'])
+        self.assertEqual(before['comments'], after['comments'])
+
+    def test_opt_in_activity_boolean_marker_and_count_use_task_activity(self):
+        self.assertEqual(200, self.grant().status)
+        self.enable_checkpoint_provenance()
+        task, contribution = self.deliver('drew')
+        event = self.state_event(task, 'anchor', self.ids['cora'])
+        self.checkpoint(task, self.tokens['drew'])
+        before = self.wait(comments=True)
+        row = self.review_trigger(before, task)
+        self.assertIs(False, row['newer_activity'])
+        self.assertEqual(0, row['newer_activity_by_others'])
+
+        recommendation = self.recommend(task, contribution)
+        after = self.wait(comments=True)
+        row = self.review_trigger(after, task)
+        with self.subTest(field='newer_activity'):
+            self.assertIs(True, row['newer_activity'])
+        with self.subTest(field='marker'):
+            self.assertTrue(row['newer_activity_marker'].startswith(f'{task}-c{recommendation}:'), row)
+        with self.subTest(field='other_count'):
+            self.assertEqual(1, row['newer_activity_by_others'])
+        annotation = self.bd('comments', 'add', event, 'An annotation on the event', '--json',
+                             actor=self.ids['cora'])
+        self.assertEqual(0, annotation.returncode, annotation.stderr)
+        annotated = self.wait(after['fingerprint'], comments=True)
+        self.assertEqual(1, self.review_trigger(annotated, task)['newer_activity_by_others'])
+        self.assertEqual(row, self.review_trigger(annotated, task))
+        self.assertEqual(after['comments'], annotated['comments'])
+        self.assertFalse(annotated['changed'])
+
     def same_cli_fact(self, comments=False):
         with mock.patch.object(self.backend, '_endpoint', wraps=self.backend._endpoint) as read:
             answer = self.wait(comments=comments)
@@ -350,26 +505,11 @@ class NativeCoordinatorWaitTests(native.RealStackTests):
         from reserved_comments import DELEGATION_PREFIX
 
         self.assertEqual(200, self.grant().status)
-        task, _ = self.deliver('drew')
+        self.enable_checkpoint_provenance()
+        task, contribution = self.deliver('drew')
         lane_task, delivered = self.deliver('casey')
         self.assertEqual(201, self.approve(self.agent, lane_task, delivered).status)
         owner = self.tokens['drew']
-
-        def checkpoint(target, token):
-            base = self.tasks + '/' + target
-            brief = self.request('GET', base + '/brief', token=token)
-            self.assertEqual(200, brief.status, brief.data)
-            payload = dict(schema_version=1, previous=(brief.data['checkpoint'] or {}).get('id'),
-                           activity_cursor=brief.data['activity_cursor'], source_commit='', branch='',
-                           intent='Implement', acceptance='Checks pass', summary='Await review',
-                           next_action='Wait for the decision', open_items=[], resolved=[])
-            reply = self.request('POST', base + '/checkpoints', payload, token=token)
-            self.assertEqual(201, reply.status, reply.data)
-
-        def comment(target, token, body):
-            base = self.tasks + '/' + target
-            reply = self.request('POST', base + '/comments', {'text': body}, token=token)
-            self.assertEqual(201, reply.status, reply.data)
 
         def observation(name, result):
             row = next(r for r in result['triggers']['awaiting-review'] if r['task'] == task)
@@ -383,46 +523,55 @@ class NativeCoordinatorWaitTests(native.RealStackTests):
             print('NATIVE_COORDINATOR_SCOPE ' + json.dumps(dict(phase=name, **data), sort_keys=True), flush=True)
             return data
 
-        checkpoint(task, owner)
+        holder_checkpoint = self.checkpoint(task, owner)
         before = observation('before', self.same_cli_fact(comments=True))
         self.assertEqual('coordinator', before['lane_next_actor'])
-        self.assertEqual([], before['pointers'])
+        self.assertCountEqual([contribution, holder_checkpoint['comment_id']], before['pointers'])
         default_before = self.same_cli_fact()
         for target in (task, lane_task):
-            comment(target, self.agent, 'A note from this waiting coordinator')
+            self.comment(target, self.agent, 'A note from this waiting coordinator')
         since = self.wait(before['fingerprint'], comments=True)
         own = observation('own-comment', since)
         default_own = self.same_cli_fact()
-        checkpoint(task, self.agent)
+        self.checkpoint(task, self.agent)
         own_checkpoint = observation('own-checkpoint', self.same_cli_fact(comments=True))
-        for actor in (self.agent_actor, self.ids['cora']):
+
+        def stored_records(actor):
             for prefix in (lane_state.PREFIX, DELEGATION_PREFIX):
                 result = self.bd('comments', 'add', task, prefix + '{}', '--json', actor=actor)
                 self.assertEqual(0, result.returncode, result.stderr)
-        records = observation('stored-records', self.same_cli_fact(comments=True))
+
+        stored_records(self.agent_actor)
+        own_records = observation('own-stored-records', self.same_cli_fact(comments=True))
+        stored_records(self.ids['cora'])
+        other_records = observation('other-stored-records', self.same_cli_fact(comments=True))
         # A different actor on the same account is still another author.
-        comment(task, self.tokens['cora'], 'The coordinator account speaks separately')
-        comment(lane_task, self.tokens['cora'], 'The coordinator account writes here too')
+        self.comment(task, self.tokens['cora'], 'The coordinator account speaks separately')
+        self.comment(lane_task, self.tokens['cora'], 'The coordinator account writes here too')
         other_view = self.same_cli_fact(comments=True)
         other = observation('other-comment', other_view)
         self.assert_standalone_fact(other_view, comments=True)
         self.assert_standalone_fact(self.same_cli_fact())
-        comment(task, self.agent, 'Another own note after the other comment')
+        self.comment(task, self.agent, 'Another own note after the other comment')
         own_again = observation('own-after-other', self.same_cli_fact(comments=True))
 
         self.assertNotEqual(default_before['fingerprint'], default_own['fingerprint'])
         self.assertFalse(since['changed'])
         self.assertEqual(before['pointers'], own['pointers'])
-        self.assertEqual(own_checkpoint, records)
+        self.assertEqual(own_checkpoint, own_records)
+        self.assertNotEqual(own_records['fingerprint'], other_records['fingerprint'])
+        self.assertEqual(len(own_records['pointers']) + 1, len(other_records['pointers']))
+        self.assertEqual(2, other_records['newer_activity_by_others'])
+        self.assertEqual('reviewer', other_records['next_actor'])
         for label, earlier, later in (('own-comment', before, own), ('own-checkpoint', own, own_checkpoint),
                                       ('own-after-other', other, own_again)):
             with self.subTest(phase=label):
                 for field in ('fingerprint', 'newer_activity_by_others', 'whose_move', 'next_actor',
                               'lane_move', 'lane_next_actor'):
                     self.assertEqual(earlier[field], later[field], field)
-        self.assertNotEqual(own_checkpoint['fingerprint'], other['fingerprint'])
-        self.assertEqual(len(own_checkpoint['pointers']) + 1, len(other['pointers']))
-        self.assertEqual(1, other['newer_activity_by_others'])
+        self.assertNotEqual(other_records['fingerprint'], other['fingerprint'])
+        self.assertEqual(len(other_records['pointers']) + 1, len(other['pointers']))
+        self.assertEqual(3, other['newer_activity_by_others'])
         self.assertEqual('assignee', other['next_actor'])
         self.assertNotEqual('coordinator', other['lane_next_actor'])
 

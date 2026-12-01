@@ -4,7 +4,7 @@
 
 `GET /v1/agents/me/wait?form=coordinator` exposes the existing CLI
 `wait --coordinator` projection to an agent with a current project coordinator
-grant (`comments=others` adds the plain comments, as `wait --coordinator --comments` does). A worker credential, an ordinary agent without that grant, or an agent
+grant (`comments=others` adds other actors' comment pointers, as `wait --coordinator --comments` does). A worker credential, an ordinary agent without that grant, or an agent
 whose last effective grant was revoked gets `403`. Authority is checked on each
 call, including the owner's current role. Only projects where the grant is
 effective are read; membership or an agent project assignment alone grants no
@@ -52,19 +52,21 @@ and one per credential; beyond either the route answers at once with today's rea
 wait occupies one of the service's 200 connection slots and one request thread, so 20 waiters
 leave 180 slots for everything else.
 
-`comments=others` adds the newest 20 plain comment pointers (`task`, `comment`, `author`, `at`)
+`comments=others` adds the newest 20 comment pointers (`task`, `comment`, `author`, `at`)
 per coordinated project, including unassigned and closed tasks. All matching pointers enter the
 fingerprint, including older pointers outside the displayed 20. The caller's actor and its
 parent or sub-labels are treated as the same author. A different actor of the same person can
-wake the caller. Reserved records, including a lane-state record with no matching checkpoint,
-are excluded. The read uses the same export as the rest of the wait.
+wake the caller. Pointers include task comments that carry review recommendations and
+checkpoints. Catalog records, lane-state records, and comments on event issues are omitted
+from the pointer list. The read uses the same export as the rest of the wait.
 
-In this opt-in view, `newer_activity_by_others` on review and integration rows counts only those
-plain comments. It uses the assignee's latest checkpoint by a different actor from the caller,
-or the latest checkpoint by another actor if there is no such assignee checkpoint. With no
-eligible checkpoint it counts the whole task's matching comments. Unreadable activity has
-unknown coverage. The same comment filter applies to the review queue and lane board's move
-decisions. Only an author authorized to direct the assignee can change who moves next.
+In this opt-in view, `newer_activity_by_others` on review and integration rows counts other
+actors' task comments and native state events, excluding comments attached to events. It uses
+the assignee's latest checkpoint by a different actor from the caller, or the latest checkpoint
+by another actor if there is no such assignee checkpoint. With no eligible checkpoint it
+counts the whole task's matching activity. Unreadable activity has unknown coverage.
+Only plain comments by an authorized director can redirect the assignee. An assignee's
+checkpoint acknowledges earlier directions, including when the assignee is the caller.
 
 A caller's comment or checkpoint leaves the opt-in fingerprint unchanged when the trigger
 facts stay the same. A review decision, a verdict that ends a declared lane wait, a change in

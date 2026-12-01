@@ -1018,15 +1018,6 @@ def same_activity_actor(author, owner):
     return actor_holds(author, owner) or actor_holds(owner, author)
 
 
-def other_plain_comment(author, body, caller):
-    """The opt-in coordinator wait's comment rule, before any move-authority check."""
-    from lane_state import is_record as is_lane_state_record
-    from reserved_comments import is_record_comment, reserved_match
-    return (isinstance(body, str) and bool(body.strip())
-            and not same_activity_actor(author, caller)
-            and not is_lane_state_record(body) and not is_record_comment(body)
-            and reserved_match(body) is None)
-
 _NUMERIC_COMMENT=re.compile(r'(.*-c)([0-9]{1,18})\Z')
 
 def entry_order_key(entry):
@@ -1109,8 +1100,8 @@ def qualifying_other_comments(entries, owner, selected=None, acknowledged=None, 
         entry for entry in remaining
         if entry.get('kind') == 'comment'
         and isinstance(entry.get('body'), str) and bool(entry['body'].strip())
-        and (other_plain_comment(entry.get('author'), entry['body'], comment_caller)
-             if comment_caller is not None else (allow_reserved or reserved_match(entry['body']) is None))
+        and (allow_reserved or reserved_match(entry['body']) is None)
+        and (comment_caller is None or not same_activity_actor(entry.get('author'), comment_caller))
         and not same_activity_actor(entry.get('author'), owner)
         and authority is not None and authority(entry.get('author'))
         and (selected_ids is None or entry['entry_id'] in selected_ids)
@@ -1175,14 +1166,16 @@ def coordinator_comment_baseline(checkpoints, owner, caller):
 
 def coordinator_comment_fields(row, caller, checkpoint_at=None, coverage='unknown', entries=()):
     """Project just the caller-relative facts for an opted-in coordinator trigger."""
-    comments = [entry for entry in entries if entry.get('kind') == 'comment' and entry.get('issue_id') == row['id']
-                and other_plain_comment(entry.get('author'), entry.get('body'), caller)]
-    newest = max(comments, key=entry_order_key, default=None)
+    # Native events belong to their parent task; comments written on them belong
+    # to the event issue. Only activity on this task enters its trigger.
+    others = [entry for entry in entries if entry.get('issue_id') == row['id']
+              and not same_activity_actor(entry.get('author'), caller)]
+    newest = max(others, key=entry_order_key, default=None)
     digest = fields_digest(row)
     marker = activity_marker(newest, digest)
     return {'checkpoint_at': checkpoint_at,
-            'newer_activity': bool(comments) if coverage != 'unknown' else None,
-            'newer_activity_by_others': len(comments) if coverage != 'unknown' else None,
+            'newer_activity': bool(others) if coverage != 'unknown' else None,
+            'newer_activity_by_others': len(others) if coverage != 'unknown' else None,
             'newer_activity_marker': marker, 'wait_newer_activity_marker': marker,
             'newer_activity_fields': digest[:MARKER_DIGEST], 'newer_activity_coverage': coverage,
             'newer_activity_own': None, 'unresolved_directions': None, 'wake_summary': None}
@@ -1231,9 +1224,7 @@ def assignee_comment_pending(row, state=None, response=None, full=None, authorit
                                            for cid,payload in state['history']})
         comments = {str(c['id']): c for c in row.get('comments') or []}
         own = [(i, cid, payload) for i, (cid, payload) in enumerate(state['history'])
-               if same_activity_actor(comments[str(cid)].get('author'), owner)
-               and not (comment_caller is not None
-                        and same_activity_actor(comments[str(cid)].get('author'), comment_caller))]
+               if same_activity_actor(comments[str(cid)].get('author'), owner)]
         full = full if full is not None else checkpoint_snapshot([row], row, state)
         selected = None
         if own:

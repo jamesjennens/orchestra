@@ -780,7 +780,9 @@ def comment_pointers(rows, caller):
     (same activity actor) never wake it, and machine records (reference/proposal records and
     lane-state records) are not comments anybody wrote to it.
     """
-    from briefing import other_plain_comment
+    from briefing import same_activity_actor
+    from lane_state import is_record as is_lane_state_record
+    from reserved_comments import is_record_comment
     found = []
     for row in rows or []:
         if not isinstance(row, dict) or row.get('issue_type') == 'event':
@@ -788,8 +790,11 @@ def comment_pointers(rows, caller):
         for comment in row.get('comments') or []:
             if not isinstance(comment, dict) or comment.get('id') is None:
                 continue
+            body = comment.get('text')
+            if is_record_comment(body) or is_lane_state_record(body):
+                continue
             author = comment.get('author') or ''
-            if not other_plain_comment(author, comment.get('text'), caller):
+            if same_activity_actor(author, caller):
                 continue
             found.append({'task': str(row.get('id')), 'comment': str(comment['id']),
                           'author': author, 'at': comment.get('created_at') or ''})

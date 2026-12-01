@@ -87,9 +87,10 @@ delivery awaiting review, approved work awaiting integration, a checkpoint addre
 the coordinator, a lane quiet on its own move or past a declared wait, a lane with
 repeated empty wakes, and a lane whose set wake time came due without the lane acting -
 as `wait --coordinator`: run `wait --coordinator`; act on what it
-returns; run `wait --coordinator` again. Add `--comments` to also wake on a plain comment
-another actor wrote on a task (the coordinator form only; the printed next command keeps it).
-This view counts the same other-actor plain comments in its review and integration rows.
+returns; run `wait --coordinator` again. Add `--comments` to also wake on task comments
+from other actors, including recommendations and checkpoints. The printed next command keeps
+the option. This view also counts other actors' task activity, including native state events,
+in its review and integration rows.
 Your own plain comment or an equivalent checkpoint leaves it quiet. A change in a review,
 blocker count or lane timer still wakes it.
 An agent with a web credential reads the same worker form,
