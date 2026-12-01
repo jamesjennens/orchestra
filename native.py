@@ -109,6 +109,7 @@ _GIT_MIN_CONFIG_COUNT = (2, 31)
 _GIT_VERSION_LOCK = threading.Lock()
 _GIT_VERSION_CACHE = {}
 _GIT_VERSION_WARNED = set()
+_GIT_PROBE_POPEN = subprocess.Popen
 
 
 def _parse_git_version(text):
@@ -121,24 +122,40 @@ def _parse_git_version(text):
     return (int(match.group(1)), int(match.group(2)))
 
 
+def _run_git_probe(git_bin):
+    """Run ``[git_bin, '--version']`` through the import-time ``Popen`` seam.
+
+    Keeping the diagnostic git probe off ``subprocess.run`` and off the
+    monkey-patchable ``subprocess.Popen`` attribute ensures callers and tests
+    that fake ``subprocess.run`` or ``subprocess.Popen`` for ``bd`` never
+    intercept ``git --version``.
+    """
+    with _GIT_PROBE_POPEN(
+        [git_bin, '--version'],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    ) as proc:
+        try:
+            stdout, _stderr = proc.communicate(timeout=_GIT_VERSION_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            raise
+    return proc.returncode, stdout.decode('utf-8', errors='replace')
+
+
 def _probe_git_version(git_bin):
     """Probe ``git --version`` with a <=2 s timeout; never raise."""
     if not git_bin:
         return 'unknown'
     try:
-        proc = subprocess.run(
-            [git_bin, '--version'],
-            capture_output=True,
-            text=True,
-            encoding='utf-8',
-            errors='replace',
-            timeout=_GIT_VERSION_TIMEOUT,
-        )
+        returncode, stdout = _run_git_probe(git_bin)
     except (OSError, subprocess.SubprocessError):
         return 'unknown'
-    if proc.returncode != 0:
+    if returncode != 0:
         return 'unknown'
-    return _parse_git_version(proc.stdout)
+    return _parse_git_version(stdout)
 
 
 def _warn_if_old_git(env):
@@ -178,7 +195,7 @@ def bd_env(env):
     ``GIT_CONFIG_*`` entries in ``env`` and leaving an env-supplied
     ``beads.role`` untouched. If ``GIT_CONFIG_COUNT`` is non-empty and not a
     non-negative integer, ``env`` is returned untouched rather than overwriting
-    slot 0. When ``GIT_CONFIG_COUNT`` is populated, a cached once-per-process
+    slot 0. When ``GIT_CONFIG_COUNT`` is populated, a cached once-per-resolved-git-path
     probe warns on ``sys.stderr`` if the resolved ``git`` is older than 2.31.
     """
     copy = dict(env) if env is not None else dict(os.environ)
