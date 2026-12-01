@@ -397,16 +397,19 @@ def check_write_fields(payload, by_service=False):
 
 
 def new_write_field(payload):
-    """The operation or FIELD a validated payload writes that is new in kittrial-5bb.94.
+    """The operation or FIELD a validated payload writes that an older kit cannot read.
 
-    Returns ``None`` for a legacy shape. A new operation names the operation; a
-    request-changes carrying the additive ``summary`` or an item ``severity`` names
-    that FIELD, so the switch-off refusal points at the field (item 7) instead of
-    only saying ``operation/field request-changes``. Both are named when both are set.
+    Returns ``None`` for a legacy shape. A new operation names the operation; additive
+    fields name their operation and field, so the switch-off refusal identifies the
+    incompatible shape rather than only the route.
     """
     op = payload.get('operation')
     if op in NEW_WRITE_OPERATIONS:
         return 'operation ' + str(op)
+    if op == 'contribute':
+        delivery = payload.get('delivery')
+        if isinstance(delivery, dict) and delivery.get('kind') == 'bundle' and 'attachment' in delivery:
+            return 'contribute delivery attachment'
     if op == 'request-changes':
         named = []
         if 'summary' in payload:
@@ -423,9 +426,9 @@ def new_write_requested(payload):
     """Whether a validated payload writes a new-shaped record (item 3).
 
     ``withdraw``, ``resolve-item``, ``request-review`` and ``decline-review`` are
-    new operation values; a request-changes ``summary`` and an item ``severity``
-    are additive fields. A legacy ``{id, text}`` request-changes item is an OLD
-    shape and is not gated.
+    new operation values; a request-changes ``summary``, an item ``severity`` and a
+    bundle task-file ``attachment`` are additive fields. A legacy ``{id, text}``
+    request-changes item or path bundle is an OLD shape and is not gated.
     """
     return new_write_field(payload) is not None
 
@@ -433,9 +436,14 @@ def new_write_requested(payload):
 def new_write_refusal(payload):
     """The refusal text for a new-shaped write on an installation with the switch off."""
     operation = payload.get('operation')
-    boundary = ('kittrial-5bb.10 (verifier attestations and integration holds)'
-                if operation in ('attest', 'hold', 'release-hold') else 'kittrial-5bb.94')
-    return ('Review workflow ' + (new_write_field(payload) or str(operation)) +
+    field = new_write_field(payload)
+    if field == 'contribute delivery attachment':
+        boundary = 'kittrial-5bb.610 (bundle task-file attachments)'
+    elif operation in ('attest', 'hold', 'release-hold'):
+        boundary = 'kittrial-5bb.10 (verifier attestations and integration holds)'
+    else:
+        boundary = 'kittrial-5bb.94'
+    return ('Review workflow ' + (field or str(operation)) +
             ' writes a new record shape that a kit built before ' + boundary + ' cannot read. '
             'This installation has review_workflow_writes off (the default); the readers here '
             'understand the new operations and fields already, so this is a write switch, not a '
@@ -656,7 +664,8 @@ def verify_bundle_attachment(payload, journal, task):
         raise ValueError('Bundle attachment cannot be verified without the task-file journal')
     import task_files
     matches = [entry for entry in task_files.live(journal, task)
-               if not entry.get('purged') and entry.get('name') == delivery['attachment']
+               if entry.get('task') == task and not entry.get('purged')
+               and entry.get('name') == delivery['attachment']
                and str(entry.get('sha256') or '').lower() == delivery['sha256'].lower()
                and ('bytes' not in delivery or entry.get('bytes') == delivery['bytes'])]
     if len(matches) != 1:

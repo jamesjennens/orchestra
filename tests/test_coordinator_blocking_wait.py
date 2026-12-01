@@ -302,15 +302,10 @@ class BlockingWaitTests(grants.Grants):
         real = self.backend.coordinator_wait
         calls = []
 
-        spent = []
-
         def varied(*args, **kwargs):
             calls.append(time.monotonic())
             time.sleep(0.05 if len(calls) == 1 else 2.5)   # the second read is far slower than the first
-            try:
-                return real(*args, **kwargs)
-            finally:
-                spent.append(time.monotonic() - calls[-1])
+            return real(*args, **kwargs)
         with mock.patch.object(self.backend, 'coordinator_wait', side_effect=varied):
             answer = self.wait(query='&comments=others&timeout=2&since=' + since)
         self.assertEqual(200, answer.status, answer.data)
@@ -319,7 +314,7 @@ class BlockingWaitTests(grants.Grants):
         # pass after it, and wait.seconds tells the caller how long the request really held.
         self.assertEqual(2, len(calls))
         self.assertGreater(answer.data['wait']['seconds'], 2.0)
-        self.assertLess(answer.data['wait']['seconds'], 2.0 + max(spent) + 0.5)
+        self.assertLess(answer.data['wait']['seconds'], 2.0 + 2.5 + 0.5)
 
     def test_the_public_text_does_not_promise_a_hard_bound(self):
         root = Path(__file__).resolve().parent.parent

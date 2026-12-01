@@ -241,6 +241,15 @@ class TaskFilesRealBdTests(held.Members, fixes.Harness, rb.RealBdLabelAliasTests
                              'sha256': sha(data), 'bytes': len(data)},
                 'summary': 'Real-bd task-file bundle delivery'}
         route = '%s/%s/reviews' % (self.tasks, task)
+        refused = self.request('POST', route, body, token=self.tokens['casey'],
+                               key='task-610-real-bd-off')
+        self.assertEqual(422, refused.status, refused.data)
+        self.assertIn('contribute delivery attachment', json.dumps(refused.data))
+        self.assertFalse(any('contribution-review-v1' in text for text in self.comments(task)))
+        config_path = self.root / 'deployment.private.json'
+        config = json.loads(config_path.read_text(encoding='utf-8')) if config_path.exists() else {}
+        config['review_workflow_writes'] = True
+        config_path.write_text(json.dumps(config), encoding='utf-8')
         contributed = self.request('POST', route, body, token=self.tokens['casey'],
                                    key='task-610-real-bd-first')
         self.assertEqual(201, contributed.status, contributed.data)
