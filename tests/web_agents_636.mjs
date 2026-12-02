@@ -84,7 +84,10 @@ await section('fourteen', async () => {
   out.fourteen = { cards: cards(page).length, owners: [...new Set(FOURTEEN.filter((a) => cards(page).includes(a.id)).map((a) => a.owner))].sort(),
     pagers: pagers(page).map(pagerText), buttons: pagers(page).map(pagerButtons), placement: placement(page),
     reads: agentReads(), allPressed: (choice(page, 'All') || { attributes: {} }).attributes['aria-pressed'] || null,
-    minePressed: (choice(page, 'Mine') || { attributes: {} }).attributes['aria-pressed'] || null, showing: showing(page), writes: [...writes] };
+    minePressed: (choice(page, 'Mine') || { attributes: {} }).attributes['aria-pressed'] || null, showing: showing(page), writes: [...writes],
+    // The Owner select (.522 s3) names every other owner of the pages read; on .596 r2 it needs loaded.owners.
+    ownerOptions: (page.all((e) => e.attributes['data-agent-filter'] === 'owner')[0] || { all: () => [] })
+      .all((e) => e.tagName === 'OPTION').map((o) => o.textContent) };
   // Mine is one click away, and the Showing line names the narrowing.
   const mine = choice(page, 'Mine');
   if (mine) { await mine.dispatch('click'); await settle(); await settle(); }
