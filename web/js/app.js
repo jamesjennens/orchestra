@@ -36,6 +36,15 @@ const VIEWS = {
   users: admin.users, account: admin.account,
 };
 
+// The signed-in person in the rail. Every field falls back or is left out (kittrial-5bb.630 J5): an account with no
+// display name shows its username; one with neither says "Signed in", with no '?' avatar and no bare '@'.
+function whoBox(me) {
+  const name = (me && (me.display_name || me.username)) || null;
+  const role = me && me.superuser ? 'Superuser' : me && me.username ? '@' + me.username : null;
+  return h('div', { class: 'who' }, name ? h('span', { class: 'avatar', 'aria-hidden': 'true' }, initials(name)) : null,
+    h('div', { style: null }, h('div', { class: 'who-name' }, name || 'Signed in'), role ? h('div', { class: 'small muted' }, role) : null));
+}
+
 export async function start(root, options = {}) {
   const transport = options.transport || fetchTransport;
   const api = createApi(transport);
@@ -254,8 +263,7 @@ export async function start(root, options = {}) {
           h('span', { class: 'rail-label' }, 'Administration'),
           link('/admin/users', 'People & access')) : null,
         h('div', { class: 'rail-foot' },
-          h('div', { class: 'who' }, h('span', { class: 'avatar', 'aria-hidden': 'true' }, initials(ctx.me.display_name)),
-            h('div', { style: null }, h('div', { class: 'who-name' }, ctx.me.display_name), h('div', { class: 'small muted' }, ctx.me.superuser ? 'Superuser' : '@' + (ctx.me.username || '')))),
+          whoBox(ctx.me),
           h('div', { class: 'actions' },
             h('a', { class: 'btn', href: ctx.href('/account') }, 'Account'),
             h('button', { type: 'button', onclick: ctx.signOut }, 'Sign out')))),
