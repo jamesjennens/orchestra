@@ -12,6 +12,11 @@ import test_agent_attention as a
 import http_service as h
 
 
+def page_size(args):
+    """The rows one stubbed `work` call answers: --whole is the one-read form (kittrial-5bb.592 r4)."""
+    return 1000 if '--whole' in args else int(args[args.index('--limit') + 1])
+
+
 class EndpointFollowups(a.EndpointAttentionTests):
     def test_flagged_owned_tasks_survive_the_action_cap_at_282_task_scale(self):
         actor = self.next()['agent']['actor']
@@ -28,13 +33,13 @@ class EndpointFollowups(a.EndpointAttentionTests):
                 def run(action, project, reader, args, *rest, **kwargs):
                     self.assertEqual('work', action)
                     self.assertNotIn('--owner', args)
-                    offset = int(args[args.index('--offset') + 1]); calls.append(offset)
-                    return dict(total=len(rows), items=rows[offset:offset + 100],
-                                next_offset=offset + 100 if offset + 100 < len(rows) else None)
+                    offset = int(args[args.index('--offset') + 1]); calls.append(offset); size = page_size(args)
+                    return dict(total=len(rows), items=rows[offset:offset + size],
+                                next_offset=offset + size if offset + size < len(rows) else None)
                 with patch.object(self.backend, '_run', side_effect=run):
                     data = self.next()
                 counts = data['attention']['counts']; actions = data['next_actions']
-                self.assertEqual([0, 100, 200], calls)
+                self.assertEqual([0], calls)    # one read (kittrial-5bb.592 r4); three 100-row pages before
                 self.assertEqual((282, 273, 9, flagged),
                                  (counts['claimed'], counts['in_progress'], counts['blocked'], counts['newer_activity']))
                 self.assertEqual(h.AGENT_ACTION_LIMIT, len(actions))
@@ -68,20 +73,22 @@ class EndpointFollowups(a.EndpointAttentionTests):
         def run(action, project, reader, args, *rest, **kwargs):
             self.assertEqual(action, 'work');offset=int(args[args.index('--offset')+1])
             owned='--owner' in args;calls.append((owned,offset))
-            selected=[] if owned else rows
-            return dict(total=len(selected),items=selected[offset:offset+100],
-                        next_offset=offset+100 if offset+100<len(selected) else None)
+            selected=[] if owned else rows;size=page_size(args)
+            return dict(total=len(selected),items=selected[offset:offset+size],
+                        next_offset=offset+size if offset+size<len(selected) else None)
         return run,calls
 
     def test_review_heavy_first_page_recovers_hidden_claimable_suggestions(self):
         run,calls=self.large_work(100, 1520)
         with patch.object(self.backend,'_run',side_effect=run):
             data=self.next();view=data['attention']
-        self.assertEqual(calls,[(False,0),(False,100),(True,0)])
+        # kittrial-5bb.592 r4: the one bounded read already holds 900 free rows behind the 100 review rows, so no
+        # second page is needed to find them; the count stays a lower bound.
+        self.assertEqual(calls,[(False,0),(True,0)])
         self.assertEqual(view['counts']['claimed'],0)
-        self.assertEqual(view['counts']['claimable'],100)
+        self.assertEqual(view['counts']['claimable'],900)
         self.assertEqual(view['state'],'unknown')
-        self.assertIn('at least 100 claimable',view['summary'])
+        self.assertIn('at least 900 claimable',view['summary'])
         self.assertTrue(view['snapshot_truncated'])
         self.assertFalse(view['own_tasks_truncated'])
         self.assertTrue(view['actions_truncated'])
@@ -93,7 +100,7 @@ class EndpointFollowups(a.EndpointAttentionTests):
         run,calls=self.large_work(1000,720)
         with patch.object(self.backend,'_run',side_effect=run):
             data=self.next();view=data['attention']
-        self.assertEqual(len(calls),11)
+        self.assertEqual(calls,[(False,0),(True,0)])  # one bounded read, then the own read (11 page reads before)
         self.assertEqual(view['state'],'unknown')
         self.assertIn('at least 0 claimable',view['summary'])
         self.assertNotIn('Idle:',view['summary'])
@@ -105,10 +112,12 @@ class EndpointFollowups(a.EndpointAttentionTests):
         run,calls=self.large_work(99,1521)
         with patch.object(self.backend,'_run',side_effect=run):
             data=self.next();view=data['attention']
-        self.assertEqual(calls,[(False,0),(False,100),(True,0)])
-        self.assertEqual(view['counts']['claimable'],101)
+        # kittrial-5bb.592 r4: one bounded read already carries 901 of the free rows, so the suggestions are full
+        # without a second page; the count stays a lower bound ("at least").
+        self.assertEqual(calls,[(False,0),(True,0)])
+        self.assertEqual(view['counts']['claimable'],901)
         self.assertTrue(any(x['kind']=='claimable-task' for x in data['next_actions']))
-        self.assertIn('at least 101 claimable',view['summary'])
+        self.assertIn('at least 901 claimable',view['summary'])
 
     def test_legacy_work_fields_keep_blocked_attention_and_my_work(self):
         task=self.tasks[0];self.claim(task)
@@ -220,10 +229,10 @@ class EndpointFollowups(a.EndpointAttentionTests):
         self.assertEqual(view['state'],'idle')
         self.assertEqual(data['next_actions'],[])
 
-    def test_worst_case_at_the_real_bound_costs_ten_unfiltered_plus_owner_pages(self):
+    def test_worst_case_at_the_real_bound_costs_one_unfiltered_plus_one_owner_read(self):
         """G4: >1,000 rows whose first 1,000 hold fewer than 50 claimable suggestions
-        cost all ten unfiltered pages, then three owner pages for 250 own tasks:
-        thirteen work commands, not the four the early-stop case costs.
+        cost one bounded unfiltered read, then one owner read for 250 own tasks: two
+        work commands (thirteen while each 100-row page was its own command).
         """
         actor=self.next()['agent']['actor']
         review=[dict(task='review-%04d'%i,title='other delivery',owner='other-actor',
@@ -237,13 +246,13 @@ class EndpointFollowups(a.EndpointAttentionTests):
             self.assertEqual(action,'work')
             offset=int(args[args.index('--offset')+1]);owned='--owner' in args
             calls.append((owned,offset))
-            selected=own if owned else rows
-            return dict(total=len(selected),items=selected[offset:offset+100],
-                        next_offset=offset+100 if offset+100<len(selected) else None)
+            selected=own if owned else rows;size=page_size(args)
+            return dict(total=len(selected),items=selected[offset:offset+size],
+                        next_offset=offset+size if offset+size<len(selected) else None)
         with patch.object(self.backend,'_run',side_effect=run):
             data=self.next();view=data['attention']
-        self.assertEqual(calls,[(False,o) for o in range(0,1000,100)]
-                         +[(True,0),(True,100),(True,200)])
+        # kittrial-5bb.592 r4: one bounded unfiltered read and one owner read (ten pages and three before).
+        self.assertEqual(calls,[(False,0),(True,0)])
         self.assertEqual(view['counts']['claimed'],250)
         self.assertEqual(view['counts']['in_progress'],250)
         self.assertEqual(view['counts']['claimable'],0)
@@ -259,9 +268,10 @@ class EndpointFollowups(a.EndpointAttentionTests):
         self.assertTrue('to fill the %d-action list'%h.AGENT_ACTION_LIMIT in flat,
                         'docs/HTTP_DEPLOYMENT.md must name AGENT_ACTION_LIMIT as the action cap')
         self.assertNotIn('30-action list',flat)
-        self.assertTrue('at most twenty `work` commands in all' in flat,
+        # kittrial-5bb.592 r4: one `work --whole` read per project, plus one owner read on the single-agent route.
+        self.assertTrue('at most two `work` commands in all' in flat,
                         'docs/HTTP_DEPLOYMENT.md must state the exact worst-case read count')
-        self.assertTrue('250 own tasks after ten unfiltered pages cost thirteen' in flat,
+        self.assertTrue('250 own tasks after a full unfiltered read cost two' in flat,
                         'docs/HTTP_DEPLOYMENT.md must state the measured 250-task cost')
 
     def test_never_computed_attention_is_not_the_incomplete_unknown(self):
@@ -322,7 +332,7 @@ class EndpointFollowups(a.EndpointAttentionTests):
         self.assertTrue(view['own_tasks_truncated'])
         self.assertFalse(view['actions_truncated'])
 
-    def test_partial_large_snapshot_recovers_all_own_tasks_with_four_reads(self):
+    def test_partial_large_snapshot_recovers_all_own_tasks_with_two_reads(self):
         actor=self.next()['agent']['actor']
         rows=[dict(task='free-%04d'%i,title='free',owner=None,status='open',review_state='none',open_items=0)
               for i in range(822)]
@@ -332,12 +342,12 @@ class EndpointFollowups(a.EndpointAttentionTests):
         def run(action,project,reader,args,*rest,**kwargs):
             self.assertEqual(action,'work');offset=int(args[args.index('--offset')+1])
             owned='--owner' in args;calls.append((owned,offset))
-            selected=[x for x in rows if x['owner']==actor] if owned else rows
-            return dict(total=len(selected),items=selected[offset:offset+100],
-                        next_offset=offset+100 if offset+100<len(selected) else None)
+            selected=[x for x in rows if x['owner']==actor] if owned else rows;size=page_size(args)
+            return dict(total=len(selected),items=selected[offset:offset+size],
+                        next_offset=offset+size if offset+size<len(selected) else None)
         with patch.object(self.backend,'_run',side_effect=run):
             data=self.next();view=data['attention']
-        self.assertEqual(calls,[(False,0),(True,0),(True,100),(True,200)])
+        self.assertEqual(calls,[(False,0),(True,0)])   # four page reads before kittrial-5bb.592 r4
         self.assertEqual(view['counts']['claimed'],250)
         self.assertEqual(view['counts']['in_progress'],250)
         self.assertTrue(view['snapshot_truncated'])
@@ -345,8 +355,9 @@ class EndpointFollowups(a.EndpointAttentionTests):
         self.assertTrue(view['actions_truncated'])
         self.assertTrue(view['truncated'])
         self.assertEqual(len(data['next_actions']),h.AGENT_ACTION_LIMIT)
-        # Claimable count is a lower bound, explicitly distinguished from own completeness.
-        self.assertEqual(view['counts']['claimable'],100)
+        # Claimable count is a lower bound, explicitly distinguished from own completeness: the one bounded read
+        # carries 822 free rows (100 when the walk stopped after its first page).
+        self.assertEqual(view['counts']['claimable'],822)
 
     def test_single_agent_route_filters_snapshot_by_actual_actor(self):
         mine,other,free=self.tasks[:3];self.claim(mine)

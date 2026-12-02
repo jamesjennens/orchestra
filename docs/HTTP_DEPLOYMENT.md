@@ -3998,18 +3998,16 @@ line separately and unconfined.
   agent with changes requested, a contribution awaiting review or a blocker was told
   there was nothing to do. The agent's own tasks now come from the canonical `work`
   view. Complete unfiltered snapshots supply own states and claimable suggestions
-  with one canonical `work` command per page (100 rows), without `bd list`. On the
-  single-agent route, an incomplete snapshot falls back to paged owner-filtered
-  work so tasks beyond the project snapshot bound are recovered. When the first
-  page's total exceeds the 1,000-row bound, stop once there are enough claimable
-  suggestions to fill the 50-action list (`AGENT_ACTION_LIMIT`). If the first page
-  fills them, 250 own tasks need three owner pages, four work commands in total. A
-  first page filled by other people's review states continues paging for claimable
-  suggestions, up to ten pages (1,000 rows). When those ten pages still hold fewer
-  than 50 claimable suggestions the snapshot stays incomplete, and the single-agent
-  route adds up to ten owner-filtered pages to recover its own tasks: at most
-  twenty `work` commands in all (250 own tasks after ten unfiltered pages cost
-  thirteen). Owner-filtered recovery also stops at 1,000 rows;
+  from ONE canonical `work --whole` command per project (kittrial-5bb.592 r4), up to
+  the 1,000-row bound, without `bd list`. Each `work` command is a new endpoint
+  process that re-exports the project and recomputes its whole queue, so the earlier
+  walk of 100-row pages cost one process per page (five for a 450-row project, on
+  every Agents page, My work and next-step read). On the single-agent route, an
+  incomplete snapshot (more than 1,000 rows) falls back to one owner-filtered
+  `work --whole` read, so tasks beyond the project snapshot bound are recovered: at
+  most two `work` commands in all (250 own tasks after a full unfiltered read cost
+  two, where the page walk cost thirteen). The claimable suggestions to fill the
+  50-action list (`AGENT_ACTION_LIMIT`) come from the rows that one read carries. Owner-filtered recovery also stops at 1,000 rows;
   its counts are lower bounds when more remain. Owner lists reuse the bounded
   unfiltered snapshot and can under-count own tasks beyond it. In-process projects cost one
   snapshot read. `snapshot_truncated` marks incomplete project suggestions/counts;
