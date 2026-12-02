@@ -148,10 +148,15 @@ async function open(ctx) { const page = await view.list(ctx); await settle(); re
   out.afterWiden = seen(lone, 'Kestrel');
 }
 // 6. A superuser who is not its account: what it does not have cannot be ticked; taking away can.
-// kittrial-5bb.561 r2: the superuser lands on Mine (default); Mine hides another owner's
-// rows, All shows every row. Both are read from the DOM — never hard-coded.
+// kittrial-5bb.561 r2: Mine hides another owner's rows, All shows every row. Both are read from the DOM — never
+// hard-coded. kittrial-5bb.636: the superuser lands on All (the default) and Mine is one click away; the Mine
+// observations below are taken after that click.
 {
   const page = await open(who.admin);
+  out.allPressedByDefault = (page.all((e) => e.attributes['data-mine-choice'] === 'All')[0] || { attributes: {} }).attributes['aria-pressed'] || null;
+  out.adminShownByDefault = page.all((e) => e.attributes['data-agent'] !== undefined).map((e) => e.attributes['data-agent']).sort();
+  const mineChoice = page.all((e) => e.attributes['data-mine-choice'] === 'Mine')[0];
+  if (mineChoice) { await mineChoice.dispatch('click'); await settle(); }
   const pressedMine = (page.all((e) => e.attributes['data-mine-choice'] === 'Mine')[0] || {}).attributes || {};
   out.mineFilterShownToSuperuser = page.all((e) => e.attributes['data-mine-filter'] !== undefined).length;
   out.pressedMineOnly = pressedMine['aria-pressed'];

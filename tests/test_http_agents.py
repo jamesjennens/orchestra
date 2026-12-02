@@ -2393,9 +2393,12 @@ class AgentsPageTests(RenewalScopeTests):
         self.assertEqual((seen['afterWiden']['scopes'], seen['afterWiden']['differ']), ('read tasks', '1'))
         self.assertIn('1 working credential allows something else than that.', seen['afterWiden']['line'])
         # 6. A superuser: what the agent does not have cannot be ticked, and is not sent when it is.
-        # kittrial-5bb.561 r2: Mine is the default (read from the DOM, not hard-coded): under
-        # Mine the other owner's row is hidden; All shows every row. The scope checks run
-        # on the All view, so they see the rows.
+        # kittrial-5bb.561 r2: under Mine the other owner's row is hidden; All shows every row (read from the DOM,
+        # not hard-coded). kittrial-5bb.636: All is the default, and shows what All shows after the click; Mine is
+        # one click away. The scope checks run on the All view, so they see the rows.
+        self.assertEqual(seen['allPressedByDefault'], 'true')
+        self.assertEqual(seen['adminShownByDefault'], seen['adminShownUnderAll'])
+        self.assertTrue(seen['adminShownByDefault'])
         self.assertEqual(seen['mineFilterShownToSuperuser'], 1)
         self.assertEqual(seen['pressedMineOnly'], 'true')
         self.assertEqual(seen['pressedAllOnly'], 'true')
