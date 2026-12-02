@@ -465,6 +465,17 @@ pre.json { font-family: var(--mono); font-size: 12px; background: var(--surface-
 .agent-table .col-select { width: 28px; }
 .only-narrow { display: none; }
 @media (max-width: 640px) {
+  /* On a phone each agent is a block: its cells stack with their column's name, the header is a row of sort
+     buttons, and an opened row's details use the full width (nothing is cut off or scrolls sideways). */
+  .agent-table, .agent-table tbody, .agent-table tr, .agent-table td { display: block; width: 100%; box-sizing: border-box; }
+  .agent-table thead tr { display: flex; flex-wrap: wrap; gap: 2px 10px; padding: 4px 0; border-bottom: 1px solid var(--line); }
+  .agent-table thead th { display: block; border: 0; padding: 2px 0; }
+  .agent-table thead th.col-select { display: none; }
+  .agent-table tr[data-agent] { padding: 8px 0; border-bottom: 1px solid var(--line); }
+  .agent-table tr[data-agent] > td { border: 0; padding: 2px 0; }
+  .agent-table td.col-select { float: right; width: auto; }
+  .agent-table td[data-label]::before { content: attr(data-label) ": "; color: var(--muted); font-size: var(--t-xs); }
+  .agent-table [data-agent-details-row] > td { padding: 8px; }
   .agent-table .col-machine, .agent-table .col-keys { display: none; }
   .only-narrow { display: block; }
 }
