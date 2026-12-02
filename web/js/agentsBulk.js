@@ -90,10 +90,13 @@ export function extendTargets(agents, mode) {
 // One request per key, in sequence. A refusal is recorded and the batch goes on, except 401/403, which would refuse
 // every remaining key the same way: the batch stops there and says so. For a revoke, 404 means the key is already
 // gone (pruned by an earlier revoke of this batch): done.
-export async function runBatch(entries, call, { kind = 'extend' } = {}) {
+export async function runBatch(entries, call, { kind = 'extend', onProgress = null } = {}) {
   const results = [];
   let stopped = null;
   for (const entry of entries) {
+    // Each request is one locked save of the whole state: about 2 s on a 3 MB state (kittrial-5bb.630 C3), so a
+    // batch of 30 takes about a minute. The caller shows where it is.
+    if (onProgress && !stopped) onProgress(results.length + 1, entries.length, entry);
     if (stopped) { results.push({ entry, state: 'not-sent' }); continue; }
     try {
       const answer = await call(entry);

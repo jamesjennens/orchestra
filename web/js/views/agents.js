@@ -723,7 +723,10 @@ export async function list(ctx) {
           `${t.agent.display_name || t.agent.name} · ${t.credential.id} · expires ${t.credential.expires_at || 'unknown'}`)))) });
     if (!ok) return;
     if (button) button.disabled = true;
-    const report = await runBatch(targets, (t) => ctx.api.extendAgentCredential(t.agent.id, t.credential.id), { kind: 'extend' });
+    const progress = h('span', { class: 'small muted', role: 'status', 'data-bulk-progress': 'extend' });
+    if (button && button.parentNode) button.parentNode.append(progress);
+    const report = await runBatch(targets, (t) => ctx.api.extendAgentCredential(t.agent.id, t.credential.id), { kind: 'extend',
+      onProgress: (n, of) => { progress.textContent = `Extending ${n} of ${of}…`; } });
     bulkReport = { kind: 'extend', ...report };
     selected.clear();
     await load();
@@ -744,8 +747,11 @@ export async function list(ctx) {
           `${e.credential.id} · ${e.kind === 'a' ? 'no longer works' : 'older working key'}${e.inUse ? ' · IN USE' : ''}`)))) });
     if (!ok) return;
     if (button) button.disabled = true;
+    const progress = h('span', { class: 'small muted', role: 'status', 'data-bulk-progress': 'revoke' });
+    if (button && button.parentNode) button.parentNode.append(progress);
     const report = await runBatch(entries.map((e) => ({ agent: fresh, credential: e.credential })),
-      (t) => ctx.api.revokeAgentCredential(t.agent.id, t.credential.id), { kind: 'revoke' });
+      (t) => ctx.api.revokeAgentCredential(t.agent.id, t.credential.id), { kind: 'revoke',
+        onProgress: (n, of) => { progress.textContent = `Revoking ${n} of ${of}…`; } });
     bulkReport = { kind: 'revoke', ...report };
     await load();
   }
