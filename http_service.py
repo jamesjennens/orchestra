@@ -3042,7 +3042,9 @@ class InProcessBackend:
                 recommended_by=[r['author'] for r in review['recommendations']],
                 contribution_author=(review['contribution'] or {}).get('author'),
                 claimable=claimable_task(task, review,
-                                          claiming=self.claiming_state(project_id)['claiming'])))
+                                          claiming=self.claiming_state(project_id)['claiming']),
+                pending_review_requests=list(task.get('pending_review_requests') or [])[:20],
+                assignment_notices=list(task.get('assignment_notices') or [])[:5]))
         items.sort(key=queue_order)
         return {'items': items, 'complete': True, 'warnings': []}
 
@@ -3155,7 +3157,8 @@ def queue_order(item):
 def queue_item(project_id, task, review_state, contribution, open_requests,
                pending_request_ids=None, waiting_since=None, integration=None,
                integration_warnings=None, attention=None, recommended_by=None, contribution_author=None,
-               claimable=None, followon=None, requirement_record=False, requirement_state=None):
+               claimable=None, followon=None, requirement_record=False, requirement_state=None,
+               pending_review_requests=None, assignment_notices=None):
     """One review-queue row, in the shape both backends return.
 
     ``pending_request_ids`` and ``waiting_since`` (time of the latest review record)
@@ -3207,7 +3210,11 @@ def queue_item(project_id, task, review_state, contribution, open_requests,
             # what it asks of its assignee (requirement_records.assigned_state), from the
             # canonical `work` row. None where the backend does not say.
             'requirement_record': bool(requirement_record),
-            'requirement_state': requirement_state}
+            'requirement_state': requirement_state,
+            # Additive (kittrial-5bb.637): bounded open named review requests and
+            # reassignment notices so /v1/agents/me/next and /wait route them accurately.
+            'pending_review_requests': list(pending_review_requests or [])[:20],
+            'assignment_notices': list(assignment_notices or [])[:5]}
 
 
 def claimable_task(task, review, claiming='open'):
@@ -6079,7 +6086,13 @@ class EndpointBackend:
                                         if isinstance(row.get('followon'), dict) else None,
                                         requirement_record=row.get('requirement_record') is True,
                                         requirement_state=row.get('requirement_state')
-                                        if isinstance(row.get('requirement_state'), str) else None))
+                                        if isinstance(row.get('requirement_state'), str) else None,
+                                        pending_review_requests=[r for r in (row.get('pending_review_requests') or [])
+                                                                 if isinstance(r, dict)][:20],
+                                        assignment_notices=[n for n in (row.get('all_assignment_notices')
+                                                                        or (row.get('assignment_notices') or {}).get('items')
+                                                                        or [])
+                                                            if isinstance(n, dict)][:5]))
             offset = page.get('next_offset')
             if offset is None:
                 complete = True
@@ -7452,6 +7465,12 @@ class ApiHandler(BaseHTTPRequestHandler):
         if isinstance(public, dict) and isinstance(public.get('server_time'), str):
             at = public['server_time']
         self._written_at = at
+        # kittrial-5bb.637: track the agent's latest accepted kit write in memory (no http-state.json write)
+        # so GET /v1/agents/me/next exposes last_write_at and Bridge clears R1 even on CLI/curl writes.
+        if (getattr(ctx.principal, 'agent_id', None)
+                and route_name not in ('agents.me.wake-status', 'lanes.nudge.claim', 'lanes.nudge.outcome', 'agents.me.checks')):
+            writes = self.service.__dict__.setdefault('_agent_last_write_at', {})
+            writes[ctx.principal.agent_id] = at or now_iso(self.service._now())
         with self.service.store.lock:
             if audit_success:
                 event = self.service.audit(ctx.request_id, ctx.principal, route_name, 'committed',
@@ -11486,14 +11505,21 @@ class ApiHandler(BaseHTTPRequestHandler):
         waking = self._notes_waking(ctx.principal, moment=moment)
         notes = notes + [self._note_action(note) for note in waking]
         if notes:
-            attention = dict(attention, actions=notes + list(attention['actions']))
+            for item in notes:
+                item.setdefault('actionable', True)
+            actions_all = notes + list(attention['actions'])
+            new_counts = dict(attention['counts'])
+            new_counts['actionable'] = sum(1 for a in actions_all if a.get('actionable') is True)
+            new_counts['waiting_on_others'] = sum(1 for a in actions_all if a.get('actionable') is False)
+            attention = dict(attention, actions=actions_all, counts=new_counts)
         # `repository` is where the project's owner says its code lives (kittrial-5bb.118):
         # a label, null when not recorded. Data for the agent, never an instruction.
         projects = [{'id': p['id'], 'name': p['name'], 'repository': p.get('repository')}
                     for p in self.service.list_projects(ctx.principal, moment=moment)]
         next_action = attention['actions'][0] if attention['actions'] else None
         if next_action is None and not projects:
-            next_action = {'kind': 'no-project', 'reason': self.NO_PROJECT_NEXT_ACTION}
+            next_action = {'kind': 'no-project', 'reason': self.NO_PROJECT_NEXT_ACTION, 'actionable': False}
+        last_write_at = (self.service.__dict__.get('_agent_last_write_at') or {}).get(agent.get('id'))
         return 200, {
             'agent': agent,
             'attention': self._agent_attention_view(agent, attention),
@@ -11502,6 +11528,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             'claim_limit': self._agent_claim_limit_view(agent, attention),
             'next_action': next_action,
             'next_actions': attention['actions'],
+            'last_write_at': last_write_at,
             'projects': projects,
             'repositories_note': self.service.REPOSITORY_NOTE
             if any(project['repository'] for project in projects) else None,
@@ -11583,12 +11610,27 @@ class ApiHandler(BaseHTTPRequestHandler):
                 if not isinstance(pending, int):
                     pending = 0
                 holds = claim_limit.actor_holds(task.get('assignee'), actor)
+                named_rev = bool(self._matching_review_requests(task, actor)) and not holds
+                reassigned = self._reassigned_away_notice(task, actor) if not holds else None
                 move, _text, next_actor_value = move_decision(
                     state, task.get('id'), holds,
+                    named_reviewer=named_rev,
                     pending_items=pending, redelivered=bool(task.get('redelivered')),
                     assignee=task.get('assignee'), closed=task.get('status') == 'closed',
                     claimable=task.get('claimable') if isinstance(task.get('claimable'), bool) else None,
                     comment_pending=attention_field(task, 'assignee_comment_pending') is True)
+                if reassigned is not None and move != 'you':
+                    notice_id = str(reassigned.get('operation_id') or reassigned.get('at') or 'notice')
+                    row = dict(task, task=task.get('id'), project=project_id,
+                               whose_move='you', next_actor='assignee',
+                               review_state='reassigned-away',
+                               wait_newer_activity_marker='reassigned:%s' % notice_id,
+                               reassigned_away=True,
+                               reassigned_notice_id=notice_id)
+                    rows.append(row)
+                    project_rows.append(row)
+                    project_move_rows.append(row)
+                    continue
                 if not holds and move != 'you':
                     continue
                 row = dict(task, task=task.get('id'), project=project_id,
@@ -12607,7 +12649,95 @@ class ApiHandler(BaseHTTPRequestHandler):
     #: At most this many reviewer actions are listed per read; the counts stay exact.
     AGENT_REVIEW_LIMIT = 20
 
-    def _agent_review_actions(self, principal, agent, project_id, rows, counts, moment=None):
+    @staticmethod
+    def _pending_review_requests_for_row(row):
+        return [r for r in (row.get('pending_review_requests') or []) if isinstance(r, dict)]
+
+    @classmethod
+    def _matching_review_requests(cls, row, actor):
+        if not actor:
+            return []
+        from review_workflow import author_key
+        target = author_key(actor)
+        if not target:
+            return []
+        return [r for r in cls._pending_review_requests_for_row(row)
+                if author_key(r.get('reviewer')) == target]
+
+    def _reassigned_away_notice(self, row, actor):
+        """Return the newest unacknowledged reassignment-away notice for ``actor``, or None."""
+        if not actor or claim_limit.actor_holds(row.get('assignee'), actor):
+            return None
+        if row.get('status') == 'closed':
+            return None
+        raw_notices = row.get('assignment_notices')
+        if isinstance(raw_notices, dict):
+            raw_notices = raw_notices.get('items')
+        notices = [n for n in (raw_notices or []) if isinstance(n, dict)]
+        if not notices:
+            return None
+        for entry in notices:
+            notice = entry.get('notice') if isinstance(entry.get('notice'), dict) else entry
+            prev_holder = notice.get('from')
+            assigned_by = notice.get('assigned_by')
+            at = notice.get('at') or ''
+            if not prev_holder or not claim_limit.actor_holds(prev_holder, actor):
+                continue
+            if assigned_by and claim_limit.actor_holds(assigned_by, actor):
+                continue
+            # Cleared once actor posts a comment/checkpoint/event on this task at or after notice['at']
+            backend_state = getattr(self.backend, 'state', None)
+            if isinstance(backend_state, dict):
+                tid = row.get('id') or row.get('task')
+                acked = any(
+                    isinstance(ev, dict) and ev.get('task') == tid
+                    and ev.get('action') in ('comment', 'checkpoint-added')
+                    and claim_limit.actor_holds(ev.get('actor'), actor)
+                    and str(ev.get('time') or '') >= str(at)
+                    for ev in (backend_state.get('events') or [])
+                )
+                if acked:
+                    return None
+            return notice
+        return None
+
+    def _agent_named_review_actions(self, principal, agent, project_id, rows, counts, moment=None):
+        """Explicitly named review requests for THIS agent across ALL roles including worker (kittrial-5bb.637)."""
+        agent_id = agent.get('id')
+        actor = agent.get('actor') or agent_id
+        may_review, _owner_approves = self.service.agent_review_standing(agent_id, project_id, moment=moment)
+        if not may_review:
+            return [], set()
+        actions = []
+        matched_ids = set()
+        for row in rows:
+            if row.get('review_state') != 'awaiting-review' or row.get('status') == 'closed':
+                continue
+            if claim_limit.actor_holds(row.get('assignee'), actor):
+                continue
+            matched = self._matching_review_requests(row, actor)
+            if not matched:
+                continue
+            parties = [row.get('assignee'), row.get('contribution_author')]
+            if not self._independent([actor], parties, project_id):
+                continue
+            if self._own_party_recommended(row, actor, project_id):
+                continue
+            counts['review_requested'] += 1
+            counts['to_review'] += 1
+            contribution = row.get('contribution') if isinstance(row.get('contribution'), dict) else {}
+            recommended_by = [name for name in row.get('recommended_by') or [] if isinstance(name, str)]
+            actions.append(self._agent_action(
+                1, 'review-requested', project_id, row,
+                'You were explicitly requested to review this contribution. Review it, then record a recommendation or request changes.',
+                who='agent', whose_move='you', actionable=True,
+                recommended_by=recommended_by[:20],
+                review_requests=matched[:5],
+                contribution=contribution.get('id'), commit=contribution.get('commit')))
+            matched_ids.add(row.get('id'))
+        return actions, matched_ids
+
+    def _agent_review_actions(self, principal, agent, project_id, rows, counts, moment=None, exclude_tasks=()):
         """The review work one agent is shown in one project: the actions to list.
 
         Two kinds, both at the priority of claimable work and listed before it
@@ -12644,6 +12774,13 @@ class ApiHandler(BaseHTTPRequestHandler):
         actions = []
         for row in rows:
             if row.get('review_state') != 'awaiting-review' or row.get('status') == 'closed':
+                continue
+            if row.get('id') in exclude_tasks:
+                continue
+            # kittrial-5bb.606 / .637: if pending_review_requests explicitly names OTHER reviewer(s)
+            # and NOT this agent, do not offer it to a non-approving reviewer.
+            pending_rrs = self._pending_review_requests_for_row(row)
+            if pending_rrs and not self._matching_review_requests(row, actor) and not approves:
                 continue
             parties = [row.get('assignee'), row.get('contribution_author')]
             # One decision for the list, the hint and the approve route (kittrial-5bb.540): its ``basis`` is the
@@ -12729,7 +12866,11 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     #: The order of the kinds that share a priority. The ORDER of ``next_actions`` is the
     #: contract; the priority numbers are not renumbered when a kind is added.
-    AGENT_KIND_ORDER = {'review-recommended': 0, 'to-review': 1, 'claimable-task': 2}
+    AGENT_KIND_ORDER = {'reassigned-away': 0, 'review-requested': 1,
+                        'review-recommended': 0, 'to-review': 1, 'claimable-task': 2}
+    ACTIONABLE_KINDS = frozenset({'reassigned-away', 'guidance', 'handover-note', 'coordinator-note',
+                                  'changes-requested', 'new-comments', 'review-requested',
+                                  'in-progress', 'review-recommended', 'to-review', 'claimable-task'})
     NO_PROJECT_NEXT_ACTION = (
         'No project is granted to this agent yet. Its person ticks projects under My agents; '
         'a project appears there only once that person is a member of it.')
@@ -12968,7 +13109,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                   'awaiting_review': 0, 'blocked': 0, 'in_progress': 0, 'awaiting_integration': 0,
                   'review_errors': 0, 'checkpoint_errors': 0, 'read_errors': 0,
                   'review_recommended': 0, 'to_review': 0, 'newer_activity': 0, 'guidance': 0,
-                  'comment_attention': 0}
+                  'comment_attention': 0, 'review_requested': 0, 'reassigned_away': 0,
+                  'actionable': 0, 'waiting_on_others': 0}
         #: The rows that count against this agent's claim limit and hard cap, by the one
         #: rule the gate uses, so /v1/agents/me/next and the gate cannot disagree about
         #: held and available (kittrial-5bb.276 revision; hard cap in kittrial-5bb.300).
@@ -12978,6 +13120,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         guidance_actions = []
         claimable_actions = []
         review_actions = []
+        named_review_actions = []
+        reassigned_actions = []
         truncated = False
         snapshot_truncated = own_tasks_truncated = actions_truncated = False
         claiming_modes = {}
@@ -13160,12 +13304,31 @@ class ApiHandler(BaseHTTPRequestHandler):
                         claimable_actions.append(self._agent_action(
                             4, 'claimable-task', project_id, task,
                             'Open, unclaimed work the agent may take.'))
+            # kittrial-5bb.637: reassignment-away notices wake the worker immediately to stop.
+            for task in read['tasks']:
+                reassigned = self._reassigned_away_notice(task, actor)
+                if reassigned is not None:
+                    counts['reassigned_away'] += 1
+                    reassigned_actions.append(self._agent_action(
+                        0, 'reassigned-away', project_id, task,
+                        'This task was reassigned away from you. Stop working on it immediately and post an acknowledgement comment.',
+                        who='agent', whose_move='you', actionable=True,
+                        notice_id=reassigned.get('operation_id'),
+                        reassigned_to=reassigned.get('to'),
+                        reassigned_by=reassigned.get('assigned_by'),
+                        reassigned_at=reassigned.get('at')))
+            # Named review requests reach THIS agent regardless of effective_role ('worker' included).
+            named_acts, named_ids = self._agent_named_review_actions(
+                principal, agent, project_id, read['tasks'], counts, moment=moment)
+            named_review_actions += named_acts
             # Review work for this agent, from the same snapshot (kittrial-5bb.115): one call.
             # When the agent is configured (or queried) as a worker, omit other people's
-            # deliveries awaiting review while keeping CAP_REVIEWS for its own deliveries.
+            # unrequested deliveries awaiting review while keeping CAP_REVIEWS for its own deliveries
+            # and explicitly named review requests (above).
             if effective_role != 'worker':
                 review_actions += self._agent_review_actions(
-                    principal, agent, project_id, read['tasks'], counts, moment=moment)
+                    principal, agent, project_id, read['tasks'], counts, moment=moment,
+                    exclude_tasks=named_ids)
         # Counts cover the read pages; incomplete-source counts are lower bounds.
         # Only the collected suggestions are capped,
         # so a long claimable list can never hide the agent's own feedback.
@@ -13173,10 +13336,10 @@ class ApiHandler(BaseHTTPRequestHandler):
             truncated = True
             actions_truncated = True
         review_actions = self._capped_review_actions(review_actions)
-        if counts['review_recommended'] + counts['to_review'] > len(review_actions):
+        if counts['review_recommended'] + counts['to_review'] > len(review_actions) + len(named_review_actions):
             truncated = True
             actions_truncated = True
-        actions = guidance_actions + own_actions + review_actions + claimable_actions
+        actions = reassigned_actions + guidance_actions + named_review_actions + own_actions + review_actions + claimable_actions
         actions.sort(key=lambda a: (a['priority'], self.AGENT_KIND_ORDER.get(a['kind'], 0),
                                    0 if a['kind'] == 'in-progress' and a.get('newer_activity') is True else 1,
                                    a['project'], a['task']))
@@ -13184,6 +13347,20 @@ class ApiHandler(BaseHTTPRequestHandler):
             actions = actions[:AGENT_ACTION_LIMIT]
             truncated = True
             actions_truncated = True
+        # kittrial-5bb.606 / .637: explicit actionable boolean on every action plus additive counts.
+        claim_limit_val = claim_limit.default_limit(agent)
+        claim_avail = max(0, claim_limit_val - claim_held)
+        for act in actions:
+            if 'actionable' not in act:
+                k = act.get('kind')
+                if k == 'blocked':
+                    act['actionable'] = act.get('newer_activity') is True
+                elif k == 'claimable-task':
+                    act['actionable'] = claim_avail > 0
+                else:
+                    act['actionable'] = k in self.ACTIONABLE_KINDS
+        counts['actionable'] = sum(1 for a in actions if a.get('actionable') is True)
+        counts['waiting_on_others'] = sum(1 for a in actions if a.get('actionable') is False)
         if counts['read_errors']:
             state = 'error'
         elif counts['changes_requested']:
