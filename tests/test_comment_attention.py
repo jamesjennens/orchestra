@@ -232,3 +232,203 @@ class CommentAttentionTests(unittest.TestCase):
         self.assertEqual(item['review_state'], 'awaiting-integration')
         self.assertFalse(item['assignee_comment_pending'])
         self.assertEqual((item['whose_move'], item['next_actor']), ('coordinator', 'coordinator'))
+
+
+class CommentAuthority542CallerTests(unittest.TestCase):
+    """kittrial-5bb.542 / .637 Item 6: every comment_author_allowed caller."""
+
+    def _authority_state(self, project='p'):
+        return {
+            'users': {
+                'u-super': {'id': 'u-super', 'superuser': True, 'disabled': False},
+                'u-super-off': {'id': 'u-super-off', 'superuser': True, 'disabled': True},
+                'u-owner': {'id': 'u-owner', 'superuser': False, 'disabled': False},
+                'u-coord': {'id': 'u-coord', 'superuser': False, 'disabled': False},
+                'u-contrib': {'id': 'u-contrib', 'superuser': False, 'disabled': False},
+            },
+            'memberships': {
+                project: {
+                    'u-owner': 'owner',
+                    'u-coord': 'coordinator',
+                    'u-contrib': 'contributor',
+                }
+            },
+            'agents': {
+                'ag-super': {'id': 'ag-super', 'owner': 'u-super', 'enabled': True, 'projects': [project]},
+                'ag-super-ungranted': {'id': 'ag-super-ungranted', 'owner': 'u-super', 'enabled': True, 'projects': [project]},
+                'ag-super-off': {'id': 'ag-super-off', 'owner': 'u-super-off', 'enabled': True, 'projects': [project]},
+                'ag-member': {'id': 'ag-member', 'owner': 'u-owner', 'enabled': True, 'projects': [project]},
+            },
+            'coordinator_grants': {
+                project: {
+                    'ag-super': {'granted_by': 'u-super', 'granted_at': '2026-11-01T00:00:00Z'},
+                    'ag-super-off': {'granted_by': 'u-super', 'granted_at': '2026-11-01T00:00:00Z'},
+                    'ag-member': {'granted_by': 'u-owner', 'granted_at': '2026-11-01T00:00:00Z'},
+                }
+            },
+        }
+
+    def _awaiting_review_data(self, author):
+        data = rows()
+        add(data, contribute(), 'delivery', 'alice/session')
+        save_cp(data, 'saved')
+        data[0]['comments'].append(comment('coord-note', 'Please update r2', '2026-09-17T00:00:00Z', author))
+        return data
+
+    def test_542_briefing_comment_author_allowed_matrix(self):
+        """Caller 1: briefing.py:1056 comment_author_allowed."""
+        state = self._authority_state('p')
+        self.assertTrue(briefing.comment_author_allowed('u-super', operators=(), authority=state, project='p'))
+        self.assertTrue(briefing.comment_author_allowed('ag-super/coord', operators=(), authority=state, project='p'))
+        self.assertTrue(briefing.comment_author_allowed('ag-member/coord', operators=(), authority=state, project='p'))
+        self.assertTrue(briefing.comment_author_allowed('u-coord', operators=(), authority=state, project='p'))
+        self.assertFalse(briefing.comment_author_allowed('u-super-off', operators=(), authority=state, project='p'))
+        self.assertFalse(briefing.comment_author_allowed('ag-super-ungranted/w', operators=(), authority=state, project='p'))
+        self.assertFalse(briefing.comment_author_allowed('ag-super-off/coord', operators=(), authority=state, project='p'))
+        self.assertFalse(briefing.comment_author_allowed('u-contrib', operators=(), authority=state, project='p'))
+
+    def test_542_endpoint_ssh_work_wait_wakes_on_superuser_and_agent_coord_comment(self):
+        """Caller 2: endpoint.py:102 comment_contact_authority (incl. deployment.private.json http_state)."""
+        import json
+        import tempfile
+        from pathlib import Path
+        import endpoint
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            proj = root / 'p'
+            proj.mkdir()
+            custom_state = root / 'custom-dir' / 'live-http-state.json'
+            custom_state.parent.mkdir()
+            import http_authority
+            state_doc = dict(self._authority_state('p'), schema_version=http_authority.SCHEMA_VERSION)
+            custom_state.write_text(json.dumps(state_doc), encoding='utf-8')
+            dep = root / 'deployment.private.json'
+            dep.write_text(json.dumps({'http_state': str(custom_state)}), encoding='utf-8')
+            dep.chmod(0o600)
+
+            allowed = endpoint.comment_contact_authority(root, proj, operators=(), authority_config=None)
+            self.assertTrue(allowed('u-super'))
+            self.assertTrue(allowed('ag-super/coord'))
+            self.assertFalse(allowed('ag-super-ungranted/w'))
+            self.assertFalse(allowed('u-contrib'))
+
+            data = self._awaiting_review_data('ag-super/coord')
+            res = work.queue(data, 'alice/session', ['--mine'], comment_authority=allowed)
+            self.assertTrue(res['items'][0]['assignee_comment_pending'])
+            self.assertEqual(res['items'][0]['whose_move'], 'you')
+            self.assertEqual(waiting.worker_view(res['items'])['items'][0]['task'], TASK)
+
+    def test_542_http_inprocess_me_next_and_wait_wake_on_superuser_and_agent_coord_comment(self):
+        """Caller 3: http_service.py:2838 InProcessBackend._assignee_comment_pending."""
+        from test_http_service import ServerHarness
+
+        class _Case(ServerHarness):
+            def runTest(self):
+                admin = self.admin_token()
+                pid = self.create_project(admin, 'P542')
+                # Remove explicit membership for superuser admin to reproduce superuser-only case
+                self.service.state.get('memberships', {}).get(pid, {}).pop(self.admin_user['id'], None)
+
+                ra = self.request('POST', '/v1/agents', {
+                    'name': 'w542', 'role': 'worker', 'projects': [pid],
+                    'scopes': ['read', 'tasks', 'records', 'checkpoints', 'reviews'],
+                }, token=admin)
+                self.assertEqual(201, ra.status, ra.data)
+                w_aid = ra.data['agent']['id']
+                w_actor = ra.data['agent']['actor']
+                rc = self.request('POST', f'/v1/agents/{w_aid}/credentials', {
+                    'label': 'w', 'scopes': ['read', 'tasks', 'records', 'checkpoints', 'reviews'],
+                }, token=admin)
+                self.assertEqual(201, rc.status, rc.data)
+                w_tok = (rc.data.get('token') or rc.data.get('secret')
+                         or (rc.data.get('credential') or {}).get('token')
+                         or (rc.data.get('credential') or {}).get('secret'))
+
+                # Coordinator-granted agent owned by superuser (no memberships entry)
+                ca = self.request('POST', '/v1/agents', {
+                    'name': 'c542', 'role': 'worker', 'projects': [pid],
+                    'scopes': ['read', 'tasks', 'records', 'checkpoints', 'reviews'],
+                }, token=admin)
+                self.assertEqual(201, ca.status, ca.data)
+                c_aid = ca.data['agent']['id']
+                c_actor = ca.data['agent']['actor']
+                self.service.state.setdefault('coordinator_grants', {}).setdefault(pid, {})[c_aid] = {
+                    'granted_by': self.admin_user['id'], 'granted_at': '2026-11-01T00:00:00Z',
+                }
+
+                tid = f'{pid}-t1'
+                self.backend.state['tasks'][tid] = {
+                    'id': tid, 'project_id': pid, 'title': 'Delivered work',
+                    'status': 'in_progress', 'assignee': w_actor, 'review_state': 'awaiting-review',
+                }
+                self.backend.state.setdefault('events', []).append({
+                    'entry_id': f'{tid}-e1', 'task': tid, 'action': 'comment',
+                    'actor': c_actor, 'detail': 'Please address follow-up', 'time': '2026-11-02T00:00:00Z',
+                })
+                self.assertTrue(self.backend._assignee_comment_pending(self.backend.state['tasks'][tid]))
+                rn = self.request('GET', '/v1/agents/me/next', token=w_tok)
+                self.assertEqual(200, rn.status, rn.data)
+                self.assertTrue(any(a.get('task') == tid and a.get('whose_move') == 'you'
+                                    for a in rn.data.get('next_actions', [])), rn.data)
+                rw = self.request('GET', '/v1/agents/me/wait', token=w_tok)
+                self.assertEqual(200, rw.status, rw.data)
+                self.assertTrue(any(i.get('task') == tid for i in rw.data.get('items', [])), rw.data)
+
+        res = unittest.TestResult()
+        _Case().run(res)
+        self.assertEqual([], res.errors + res.failures,
+                         '\n'.join(tb for _, tb in res.errors + res.failures))
+
+    def test_542_lanes_held_task_and_fallback_recognise_superuser_and_member_coord_comment(self):
+        """Caller 4: lanes.py:645 fallback passes authority_state for superusers AND member/agent coordinators."""
+        from datetime import datetime, timezone
+        import lanes
+
+        state = self._authority_state('p')
+        now = datetime(2026, 9, 18, 0, 0, 0, tzinfo=timezone.utc)
+        for author, expect_pending in [
+            ('u-super', True),
+            ('ag-super/coord', True),
+            ('u-coord', True),
+            ('ag-member/coord', True),
+            ('ag-super-ungranted/w', False),
+            ('u-contrib', False),
+        ]:
+            with self.subTest(author=author):
+                data = self._awaiting_review_data(author)
+                board = lanes.read(
+                    data, 'u-owner', {}, [], now=now, operators=(),
+                    scope='all', project='p', authority_state=state,
+                )
+                held = board['items'][0]['held'][0]
+                self.assertEqual(held['whose_move'], 'you' if expect_pending else 'reviewer')
+                self.assertEqual(held['next_actor'], 'assignee' if expect_pending else 'reviewer')
+
+    def test_542_waits_coordinator_wait_answered_by_superuser_and_agent_coord(self):
+        """Caller 5: waits.py:307 _AuthorityResolver._compute for target == 'coordinator'."""
+        import waits
+
+        state = self._authority_state('p')
+        matcher = waits._AuthorityResolver(project='p', operators=(), owners={}, authority_state=state)
+        self.assertTrue(matcher.matches('u-super', 'coordinator'))
+        self.assertTrue(matcher.matches('ag-super/coord', 'coordinator'))
+        self.assertTrue(matcher.matches('u-coord', 'coordinator'))
+        self.assertTrue(matcher.matches('ag-member/coord', 'coordinator'))
+        self.assertFalse(matcher.matches('ag-super-ungranted/w', 'coordinator'))
+        self.assertFalse(matcher.matches('u-super-off', 'coordinator'))
+        self.assertFalse(matcher.matches('u-contrib', 'coordinator'))
+
+    def test_542_work_execute_assignee_move_flips_with_authority_and_stays_closed_without(self):
+        """Caller 6: work.py:1247 fallback stays closed without authority; flips when authority supplied."""
+        state = self._authority_state('p')
+        data = self._awaiting_review_data('ag-super/coord')
+        # Without comment_authority (fallback authority=None): non-operator stays closed
+        closed_res = work.queue(data, 'alice/session', ['--mine'], operators=())
+        self.assertFalse(closed_res['items'][0]['assignee_comment_pending'])
+        self.assertEqual(closed_res['items'][0]['whose_move'], 'reviewer')
+        # With comment_authority supplied (endpoint.py:102 / strict_canonical_endpoint.py:401): flips to 'you'
+        allowed = lambda a: briefing.comment_author_allowed(a, operators=(), authority=state, project='p')
+        open_res = work.queue(data, 'alice/session', ['--mine'], comment_authority=allowed)
+        self.assertTrue(open_res['items'][0]['assignee_comment_pending'])
+        self.assertEqual(open_res['items'][0]['whose_move'], 'you')
