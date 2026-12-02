@@ -37,6 +37,7 @@ KIT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(KIT))
 sys.path.insert(0, str(KIT / 'tests'))
 import admin
+import http_auth
 import test_bd_label_aliases as rb
 from test_merge_slot_real_bd import without_inherited_tests
 
@@ -958,6 +959,135 @@ print(admin.restore_http_state(Path(sys.argv[2]), credentials='keep'))
 
 # ------------------------------------------------------------------------------------------------ F6
 @unittest.skipUnless(os.name == 'posix', 'SIGTERM semantics are POSIX')
+@unittest.skipUnless(os.name == 'posix', 'the offline operator command requires the runtime lock')
+class BulkAgentCredentialExtensionTests(unittest.TestCase):
+    DAY = 86400
+    OPERATOR = 'ops'
+    REASON = 'Home onboarding window'
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.path = self.root / 'private-service-state.json'
+        (self.root / 'deployment.private.json').write_text(
+            json.dumps({'http_state': str(self.path), 'operators': [self.OPERATOR]}), encoding='utf-8')
+        self.tick = [float(int(time.time()))]
+        self.store = http_auth.Store(self.path, clock=lambda: self.tick[0])
+        http_auth.Service.bootstrap_superuser(self.store, ADMIN_NAME, ADMIN_PASSWORD)
+        self.service = http_auth.Service(self.store)
+        token = self.service.login(ADMIN_NAME, ADMIN_PASSWORD)['session_token']
+        self.owner = self.service.authenticate(token)
+
+    def pair(self, name):
+        answer = self.service.create_agent(self.owner, name=name, scopes=['read'])
+        return answer['agent']['id'], answer['credential']['id']
+
+    def another(self, agent):
+        self.tick[0] += 1
+        answer = self.service.issue_agent_credential(self.owner, agent)
+        self.store.save()
+        return answer['credential']['id']
+
+    def command(self, *words, actor=None, running=False):
+        real_store = http_auth.Store
+
+        def open_with_fixture_clock(path):
+            return real_store(path, clock=lambda: self.tick[0])
+
+        with mock.patch.object(http_auth, 'Store', side_effect=open_with_fixture_clock), \
+             mock.patch.object(admin, 'http_service_processes', return_value=[42] if running else []):
+            return run_cli(self.root, 'agent-credentials-extend-all', '--actor',
+                           actor or self.OPERATOR, '--reason', self.REASON, *words)
+
+    def result(self, *words):
+        code, out, error = self.command(*words)
+        self.assertEqual(0, code, error)
+        return json.loads(out)
+
+    def stored(self):
+        return json.loads(self.path.read_text(encoding='utf-8'))
+
+    def test_agent_credential_bulk_dry_run_lists_current_proposed_and_superseded(self):
+        agent, old = self.pair('Two live keys')
+        newest = self.another(agent)
+        before = self.path.read_bytes()
+        preview = self.result('--dry-run')
+        self.assertEqual(before, self.path.read_bytes())
+        self.assertEqual([newest], [row['credential_id'] for row in preview['eligible']])
+        row = preview['eligible'][0]
+        self.assertEqual('Two live keys', row['agent_name'])
+        self.assertEqual(http_auth.now_iso(self.stored()['credentials'][newest]['expires_at']), row['current_expiry'])
+        self.assertEqual(http_auth.now_iso(self.tick[0] + 365 * self.DAY), row['proposed_expiry'])
+        self.assertIn((old, 'superseded'), [(row['credential_id'], row['reason']) for row in preview['refused']])
+
+    def test_agent_credential_bulk_write_uses_both_clocks_and_audits_each_target(self):
+        _, one = self.pair('First bulk target')
+        _, two = self.pair('Second bulk target')
+        raw = self.tick[0]
+        floor = raw + 2 * self.DAY
+        self.store.records.monotonic_now(floor)
+        before = self.stored()['credentials']
+        preview = self.result('--dry-run')
+        applied = self.result('--apply', preview['preview'])
+        self.assertEqual({one, two}, {row['credential_id'] for row in applied['extended']})
+        state = self.stored()
+        for credential in (one, two):
+            with self.subTest(credential=credential):
+                key = state['credentials'][credential]
+                self.assertEqual(floor + 365 * self.DAY, key['expires_at'])
+                self.assertEqual(raw + 365 * self.DAY, key['agent_raw_expires_at'])
+                self.assertEqual(raw, key['agent_written_raw'])
+                self.assertEqual(before[credential]['agent_issued_raw'], key['agent_issued_raw'])
+                self.assertEqual(before[credential]['token_hash'], key['token_hash'])
+        events = [event for event in state['audit'] if event['action'] == 'agents.credentials.bulk-extended']
+        self.assertEqual({one, two}, {event['target_credential_id'] for event in events})
+        self.assertTrue(all(event['actor'] == self.OPERATOR and event['reason'] == self.REASON for event in events))
+
+    def test_agent_credential_bulk_replay_keeps_deadlines_and_audit(self):
+        self.pair('Replay target')
+        token = self.result('--dry-run')['preview']
+        first = self.result('--apply', token)
+        after = self.path.read_bytes()
+        self.tick[0] += 30
+        repeated = self.result('--apply', token)
+        self.assertTrue(repeated['replayed'])
+        self.assertEqual(first['extended'], repeated['extended'])
+        self.assertEqual(after, self.path.read_bytes())
+
+    def test_agent_credential_bulk_refuses_ineligible_and_running_service(self):
+        disabled, disabled_key = self.pair('Disabled target')
+        _, revoked = self.pair('Revoked target')
+        self.service.state['agents'][disabled]['enabled'] = False
+        self.service.state['credentials'][revoked]['revoked'] = True
+        self.store.save()
+        before = self.path.read_bytes()
+        planned = self.result('--dry-run')
+        self.assertEqual([], planned['eligible'])
+        self.assertTrue({disabled_key, revoked} <= {item['credential_id'] for item in planned['refused']})
+        code, _, error = self.command('--dry-run', actor='unlisted')
+        self.assertNotEqual(0, code)
+        self.assertIn('operator', error)
+        code, _, error = self.command('--dry-run', running=True)
+        self.assertNotEqual(0, code)
+        self.assertIn('Stop the service', error)
+        self.assertEqual(before, self.path.read_bytes())
+
+    def test_a_legacy_key_extended_once_does_not_outrank_the_newer_raw_issue(self):
+        agent, old = self.pair('Legacy target')
+        legacy = self.service.state['credentials'][old]
+        legacy.pop('agent_issued_raw')
+        legacy.pop('issued_raw')
+        newer = self.another(agent)
+        self.tick[0] += 1
+        self.service.extend_agent_credential(self.owner, agent, old)
+        self.store.save()
+        self.assertNotIn('agent_issued_raw', self.stored()['credentials'][old])
+        preview = self.result('--dry-run')
+        self.assertEqual([newer], [row['credential_id'] for row in preview['eligible']])
+        self.assertIn((old, 'cannot-order'), [(row['credential_id'], row['reason']) for row in preview['refused']])
+
+
 class SigtermTemporaryTests(unittest.TestCase):
     """SIGTERM while backup copies the last-complete sidecar leaves no ``*.restore`` temporary."""
 

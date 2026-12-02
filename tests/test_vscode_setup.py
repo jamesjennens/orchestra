@@ -660,6 +660,66 @@ class CredentialFileRewriteCase(unittest.TestCase):
         env = dict(os.environ, HOME=str(home))
         subprocess.run([BASH, '-c', command], check=True, env=env, capture_output=True, text=True)
 
+    def first_creation_commands(self):
+        node = shutil.which('node')
+        if not node:
+            self.skipTest('needs node to read the local credential writer')
+        script = ("const m = await import(process.argv[1]);"
+                  "const p = m.secretlessPayload({agent:{id:'a',name:'Kestrel'}},'https://office.example.invalid');"
+                  "const comments = m.credentialCommentLines(p.server, 'AB:CD:EF');"
+                  "console.log(JSON.stringify(m.credentialFileCommand(p.secretFile, comments,"
+                  "{certFile:p.certificateFile, hasCertificate:true, server:p.server, fromPending:true})))")
+        output = run_node_module(self, node, script, SETUP_JS.as_uri())
+        self.assertEqual(0, output.returncode, output.stderr)
+        return json.loads(output.stdout)
+
+    @unittest.skipUnless(os.name == 'posix' and BASH, 'needs a POSIX shell with an actual HOME')
+    def test_curlrc_writer_expands_the_posix_home(self):
+        root = unique_dir('credential-first-')
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        home = root / 'Quoted " profile'
+        home.mkdir()
+        final = home / '.orchestra-agent-kestrel.curlrc'
+        pending = final.with_name(final.name + '.pending')
+        pending.write_text(self.HEADER + '\n', encoding='utf-8')
+        (home / '.orchestra-agent-kestrel.crt').write_text('Fixture certificate\n', encoding='utf-8')
+        command = self.first_creation_commands()['posix']
+        self.assertFalse(final.exists())
+        self.run_command(command, home)
+        self.assertTrue(final.is_file(), 'the local writer did not create the usable curlrc')
+        path = str(home / '.orchestra-agent-kestrel.crt').replace('\\', '\\\\').replace('"', '\\"')
+        self.assertIn(f'cacert = "{path}"', final.read_text(encoding='utf-8'))
+        self.assert_file_shape(final)
+        self.assertFalse(pending.exists())
+        self.assertEqual(0o600, final.stat().st_mode & 0o777)
+
+    def test_curlrc_writer_expands_the_windows_userprofile(self):
+        command = self.first_creation_commands()['powershell']
+        self.assertIn('.pending', command)
+        self.assertIn("$env:USERPROFILE -replace", command)
+        self.assertIn('.orchestra-agent-kestrel.crt', command)
+        self.assertNotIn('<your-name>', command)
+        if os.name != 'nt' or not POWERSHELL:
+            return
+        home = Path(os.environ['USERPROFILE'])
+        self.assertTrue(home.drive)
+        # Run the exact creation command in an isolated directory. The configured
+        # Windows profile in the command still supplies the certificate path.
+        scratch = unique_dir('credential-first-ps-')
+        self.addCleanup(shutil.rmtree, scratch, ignore_errors=True)
+        final = scratch / '.orchestra-agent-kestrel.curlrc'
+        pending = final.with_name(final.name + '.pending')
+        pending.write_text(self.HEADER + '\n', encoding='utf-8')
+        (scratch / '.orchestra-agent-kestrel.crt').write_text('Fixture certificate\n', encoding='utf-8')
+        env = dict(os.environ, USERPROFILE=str(scratch), LOCALAPPDATA=str(scratch))
+        done = subprocess.run([POWERSHELL, '-NoProfile', '-NonInteractive', '-Command', command],
+                              check=True, env=env, cwd=scratch, capture_output=True, text=True, timeout=120)
+        self.assertEqual('', done.stderr)
+        self.assert_file_shape(final)
+        self.assertIn(f'cacert = "{scratch.as_posix()}/.orchestra-agent-kestrel.crt"',
+                      final.read_text(encoding='utf-8'))
+        self.assertFalse(pending.exists())
+
     def assert_file_shape(self, path):
         text = path.read_text(encoding='utf-8')
         # PowerShell writes CRLF; sh writes LF. Both must satisfy the same shape (review item 4).
@@ -1082,7 +1142,7 @@ class ProxyAwareSelfCheckCase(unittest.TestCase):
     HEADER = 'header = "Authorization: Bearer SECRET-XYZ-123"'
     PAGE = b'<!DOCTYPE html><html><body><h1>Network Error</h1><p>Operation timed out</p></body></html>'
 
-    def serve(self, kind):
+    def serve(self, kind, requests=None):
         import http.server
         page = self.PAGE
 
@@ -1091,6 +1151,8 @@ class ProxyAwareSelfCheckCase(unittest.TestCase):
                 pass
 
             def do_GET(self):
+                if requests is not None:
+                    requests.append((self.path, self.headers.get('Authorization')))
                 if kind == 'silent':
                     threading.Event().wait(30)      # never answers within curl's 20 s
                     return
@@ -1098,13 +1160,20 @@ class ProxyAwareSelfCheckCase(unittest.TestCase):
                     body, status, ctype = page, 503 if kind == 'html503' else 200, 'text/html'
                 elif kind == 'kit503':
                     body, status, ctype = b'{"error": {"code": "busy", "message": "The service is busy"}}', 503, 'application/json'
+                elif kind == 'oversize':
+                    body = json.dumps({'agent': {'id': 'a', 'name': 'Z' * (70 * 1024)}}).encode()
+                    status, ctype = 200, 'application/json'
                 else:
                     body, status, ctype = b'{"agent": {"id": "a", "name": "Kestrel"}}', 200, 'application/json'
                 self.send_response(status)
                 self.send_header('Content-Type', ctype)
                 self.send_header('Content-Length', str(len(body)))
                 self.end_headers()
-                self.wfile.write(body)
+                try:
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    if kind != 'oversize':
+                        raise
 
         server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
         server.daemon_threads = True
@@ -1175,6 +1244,22 @@ class ProxyAwareSelfCheckCase(unittest.TestCase):
         if not found:
             self.skipTest('neither Windows PowerShell nor bash with curl is installed')
         return found
+
+    @unittest.skipUnless(os.name == 'posix' and BASH and shutil.which('curl'), 'needs local bash and curl')
+    def test_setup_checks_the_generated_curlrc_with_one_local_request(self):
+        for kind in ('valid', 'oversize'):
+            with self.subTest(kind=kind):
+                requests = []
+                done, _ = self.run_check('bash', self.serve(kind, requests))
+                self.assertEqual([('/v1/agents/me', 'Bearer SECRET-XYZ-123')], requests)
+                self.assertNotIn('SECRET-XYZ-123', done.stdout + done.stderr)
+                if kind == 'valid':
+                    self.assertEqual(0, done.returncode, done.stderr)
+                    self.assertEqual('a', json.loads(done.stdout)['agent']['id'])
+                else:
+                    self.assertNotEqual(0, done.returncode)
+                    self.assertIn('curl exit 63', done.stderr)
+                    self.assertLess(len(done.stdout + done.stderr), 1024)
 
     def test_an_html_503_from_a_proxy_is_the_one_sentence(self):
         server = self.serve('html503')
