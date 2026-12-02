@@ -1,0 +1,137 @@
+// kittrial-5bb.630: the Agents table's logic, kept free of the DOM so each rule is tested on its own.
+// Reading the whole list, sorting, which keys are superseded, which keys a bulk action touches, and how a batch of
+// per-key requests runs. Every request goes through the existing routes (GET /v1/agents, POST .../extend,
+// POST .../revoke); nothing here widens what the server lets the caller read or do.
+
+export const LIST_PAGE = 100;        // the route's MAX_PAGE (http_service.py); a larger limit is refused 422
+export const LIST_MAX_PAGES = 20;    // 2000 agents; past that the page says the list is clipped
+export const IN_USE_HOURS = 24;      // an older working key used this recently may be on another machine
+
+const credentialsOf = (raw) => (raw && Array.isArray(raw.credentials) ? raw.credentials.filter((c) => c && typeof c === 'object') : []);
+// An older service sends no `working`: then a credential that is not revoked counts.
+const works = (c) => (c.working === undefined ? !c.revoked : Boolean(c.working));
+const sameScopes = (a, b) => Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((s) => b.includes(s));
+const stamp = (value) => { const t = Date.parse(value || ''); return Number.isFinite(t) ? t : null; };
+
+// The whole list the caller may read: limit 100 pages, following next_cursor. The cursor is an offset, so a page may
+// repeat a row another write moved (http_auth.py agents listing): rows are kept once, by id, and the result says when
+// fewer arrived than the server's total, or when the page cap stopped the walk.
+export async function loadAllAgents(api, { unconfirmed = false, maxPages = LIST_MAX_PAGES } = {}) {
+  const byId = new Map();
+  let cursor = null, total = null, pages = 0, clipped = false, last = null;
+  do {
+    if (pages >= maxPages) { clipped = true; break; }
+    last = await api.agents({ limit: LIST_PAGE, cursor, unconfirmed: unconfirmed ? 'true' : 'false' });
+    pages += 1;
+    for (const item of (last && Array.isArray(last.items) ? last.items : [])) if (item && item.id && !byId.has(item.id)) byId.set(item.id, item);
+    if (last && typeof last.total === 'number') total = last.total;
+    cursor = last && last.next_cursor ? last.next_cursor : null;
+  } while (cursor);
+  const items = [...byId.values()];
+  return { items, total: total === null ? items.length : total, pages, clipped, short: total !== null && items.length < total,
+    multipleOwners: last && typeof last.multiple_owners === 'boolean' ? last.multiple_owners : null };
+}
+
+// Superseded keys (the plan's definition, with C1 of the VERIFIED conditions):
+//   (a) not revoked and not working (expired, or its raw deadline passed);
+//   (b) not revoked, working, and the agent has a NEWER working key with the SAME scopes.
+// Keys with different scopes are kept on purpose (a [nudges] carrier key beside a work key): never (b). The newest
+// working key of each scope set is never superseded. A (b) key used within IN_USE_HOURS is listed as in use, unticked.
+export function supersededKeys(raw, now = Date.now()) {
+  const keys = credentialsOf(raw).filter((c) => !c.revoked);
+  const working = keys.filter(works);
+  const out = [];
+  for (const c of keys) {
+    if (!works(c)) { out.push({ credential: c, kind: 'a', inUse: false, ticked: true }); continue; }
+    const created = stamp(c.created_at);
+    const newer = working.some((n) => n !== c && sameScopes(n.scopes, c.scopes) && created !== null
+      && stamp(n.created_at) !== null && stamp(n.created_at) > created);
+    if (!newer) continue;
+    const used = stamp(c.last_used);
+    const inUse = used !== null && now - used < IN_USE_HOURS * 3600 * 1000;
+    out.push({ credential: c, kind: 'b', inUse, ticked: !inUse });
+  }
+  return out;
+}
+
+// The newest working key of each scope set: what a revoke batch must never contain (a defence in depth; the route
+// cannot tell).
+export function newestWorkingKeys(raw) {
+  const best = new Map();
+  for (const c of credentialsOf(raw).filter((k) => !k.revoked && works(k))) {
+    const key = JSON.stringify([...(c.scopes || [])].sort());
+    const have = best.get(key);
+    if (!have || (stamp(c.created_at) || 0) > (stamp(have.created_at) || 0)) best.set(key, c);
+  }
+  return [...best.values()].map((c) => c.id);
+}
+
+// Dead keys first (C2): each revoke prunes dead keys beyond five, so revoking the dead ones first keeps a later
+// request in the batch from finding its key already gone. A 404 for a key of the set still counts as done.
+export function revokeOrder(entries) {
+  return [...entries].sort((x, y) => (x.kind === y.kind ? 0 : x.kind === 'a' ? -1 : 1));
+}
+
+// The keys a bulk extend touches. 'selected': every working key of the ticked rows. 'expiring': every working key
+// the server marks expires_soon, among the rows shown.
+export function extendTargets(agents, mode) {
+  const out = [];
+  for (const raw of agents || []) {
+    for (const c of credentialsOf(raw)) {
+      if (!works(c)) continue;
+      if (mode === 'expiring' && !c.expires_soon) continue;
+      out.push({ agent: raw, credential: c });
+    }
+  }
+  return out;
+}
+
+// One request per key, in sequence. A refusal is recorded and the batch goes on, except 401/403, which would refuse
+// every remaining key the same way: the batch stops there and says so. For a revoke, 404 means the key is already
+// gone (pruned by an earlier revoke of this batch): done.
+export async function runBatch(entries, call, { kind = 'extend' } = {}) {
+  const results = [];
+  let stopped = null;
+  for (const entry of entries) {
+    if (stopped) { results.push({ entry, state: 'not-sent' }); continue; }
+    try {
+      const answer = await call(entry);
+      results.push({ entry, state: 'done', answer });
+    } catch (error) {
+      const status = error && error.status;
+      if (kind === 'revoke' && status === 404) { results.push({ entry, state: 'done', gone: true }); continue; }
+      results.push({ entry, state: 'refused', status, message: (error && error.message) || 'Request failed' });
+      if (status === 401 || status === 403) stopped = { status, message: (error && error.message) || '' };
+    }
+  }
+  const count = (s) => results.filter((r) => r.state === s).length;
+  return { results, done: count('done'), refused: count('refused'), notSent: count('not-sent'), stopped };
+}
+
+// Sorting. Each column reads one value; a missing value sorts last either way. Ties fall back to the name.
+const name = (a) => String(a.display_name || a.name || '').toLowerCase();
+export function soonestExpiry(raw) {
+  const times = credentialsOf(raw).filter(works).map((c) => stamp(c.expires_at)).filter((t) => t !== null);
+  return times.length ? Math.min(...times) : null;
+}
+export const SORT_KEYS = {
+  name: (a) => name(a),
+  owner: (a) => String(a.owner_display_name || a.owner || '').toLowerCase(),
+  projects: (a) => (Array.isArray(a.projects) ? a.projects.length : 0),
+  machine: (a) => (typeof a.machine === 'string' && a.machine ? a.machine.toLowerCase() : null),
+  seen: (a) => stamp(a.last_seen_at),
+  expires: (a) => soonestExpiry(a),
+  keys: (a) => credentialsOf(a).filter(works).length,
+  state: (a) => String((a.attention && a.attention.state) || a.attention || ''),
+};
+export function sortAgents(items, column = 'expires', direction = 'ascending') {
+  const read = SORT_KEYS[column] || SORT_KEYS.expires;
+  const sign = direction === 'descending' ? -1 : 1;
+  return [...(items || [])].sort((x, y) => {
+    const a = read(x), b = read(y);
+    if (a === null && b !== null) return 1;
+    if (b === null && a !== null) return -1;
+    if (a !== null && b !== null && a !== b) return (a < b ? -1 : 1) * sign;
+    return name(x) < name(y) ? -1 : name(x) > name(y) ? 1 : 0;
+  });
+}
