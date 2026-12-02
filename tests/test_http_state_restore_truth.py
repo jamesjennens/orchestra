@@ -992,8 +992,8 @@ class BulkAgentCredentialExtensionTests(unittest.TestCase):
     def command(self, *words, actor=None, running=False):
         real_store = http_auth.Store
 
-        def open_with_fixture_clock(path):
-            return real_store(path, clock=lambda: self.tick[0])
+        def open_with_fixture_clock(path, **options):
+            return real_store(path, clock=lambda: self.tick[0], **options)
 
         with mock.patch.object(http_auth, 'Store', side_effect=open_with_fixture_clock), \
              mock.patch.object(admin, 'http_service_processes', return_value=[42] if running else []):

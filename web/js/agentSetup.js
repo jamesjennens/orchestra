@@ -77,6 +77,10 @@ export function headerLine(secretValue = SECRET_PLACEHOLDER) {
   return `header = "Authorization: Bearer ${secretValue}"`;
 }
 
+export function preparePendingCredential(file) {
+  return `( umask 077; p="$HOME/${file.name}.pending"; [ ! -L "$p" ] && touch "$p" && chmod 600 "$p" )`;
+}
+
 // Validate an optional home/profile directory passed to certificateCurlLines: rejects C0/DEL/C1
 // controls, double quotes, line/paragraph separators, bidi controls, and lone UTF-16 surrogates
 // so nothing can inject a curl config line or break quoting (kittrial-5bb.524).
@@ -204,7 +208,7 @@ function powershellLiteral(text) {
 
 const PS_USER_PROFILE_SENTINEL = '__ORCHESTRA_PS_USERPROFILE__';
 
-export function credentialFileCommand(file, comments, { certFile = null, hasCertificate = false, noproxy = false, server = null } = {}) {
+export function credentialFileCommand(file, comments, { certFile = null, hasCertificate = false, noproxy = false, server = null, fromPending = false } = {}) {
   // POSIX rewrite: managed lines built by credentialManagedLines with $h (escaped $HOME) so the
   // shell expands $HOME and escapes \ and " inside curl's double-quoted cacert value; curl does
   // not expand ~ or $HOME inside a config file (kittrial-5bb.275 rev2, kittrial-5bb.524).
@@ -222,15 +226,38 @@ export function credentialFileCommand(file, comments, { certFile = null, hasCert
   // escapes only -- a single-quoted fragment that opens with '/...' never terminates;
   // kittrial-5bb.275 rev3/rev4, kittrial-5bb.524).
   const winManaged = credentialManagedLines(comments, { certFile, hasCertificate, noproxy, server, windows: true, homeDir: PS_USER_PROFILE_SENTINEL });
+  const profile = fromPending ? '$env:USERPROFILE' : "[Environment]::GetFolderPath('UserProfile')";
   const psParts = winManaged.map((line) => {
     if (line.includes(PS_USER_PROFILE_SENTINEL)) {
       const [before, after] = line.split(PS_USER_PROFILE_SENTINEL);
-      return `"${powershellLiteral(before)}" + ([Environment]::GetFolderPath('UserProfile') -replace '\\\\','/') + "${powershellLiteral(after)}\`r\`n"`;
+      return `"${powershellLiteral(before)}" + (${profile} -replace '\\\\','/') + "${powershellLiteral(after)}\`r\`n"`;
     }
     if (line === 'ssl-no-revoke') return '"ssl-no-revoke`r`n"';
     return psQuote(line) + ' + "`r`n"';
   });
   const psPrefix = psParts.join(' + ');
+  if (fromPending) {
+    const certRequirement = hasPosixCert
+      ? `if [ ! -f "$HOME/${certFile.name}" ]; then echo 'Save and move the certificate first.' >&2; exit 1; fi; ` : '';
+    const psCertRequirement = hasPosixCert
+      ? `if (-not [IO.File]::Exists("$env:USERPROFILE\\${certFile.name}")) { throw 'Save and move the certificate first.' }; ` : '';
+    const powershell = `& { $p="${file.powershell}"; $pending="$p.pending"; $source=$p; if ([IO.File]::Exists($pending)) { $source=$pending }; `
+      + `if (-not [IO.File]::Exists($source)) { Write-Output 'Save the pending header first, then run this again.'; return }; ${psCertRequirement}`
+      + 'if ([IO.File]::GetAttributes($source) -band [IO.FileAttributes]::ReparsePoint) { throw \'Use the regular credential file in your profile.\' }; '
+      + `$c=[IO.File]::ReadAllText($source); $c=[Text.RegularExpressions.Regex]::Replace($c,${POWERSHELL_MANAGED_PATTERN},''); `
+      + 'if ($c -and -not $c.EndsWith("`n")) { $c = $c + "`r`n" }; '
+      + `$t="$p.new." + [Guid]::NewGuid().ToString('N'); try { [IO.File]::WriteAllText($t, (${psPrefix}) + $c); `
+      + 'if ([IO.File]::Exists($p)) { [IO.File]::Replace($t,$p,$null) } else { [IO.File]::Move($t,$p) }; '
+      + 'if ($source -eq $pending) { [IO.File]::Delete($pending) } } finally { if ([IO.File]::Exists($t)) { [IO.File]::Delete($t) } } }';
+    const posix = `( umask 077; ${posixHomeGuard}p="$HOME/${file.name}"; pending="$p.pending"; source="$p"; `
+      + 'if [ -L "$p" ] || [ -L "$pending" ]; then echo \'Use the regular credential file in your profile.\' >&2; exit 1; fi; '
+      + 'if [ -f "$pending" ]; then source="$pending"; fi; '
+      + `[ -f "$source" ] || { echo 'Save the pending header first, then run this again.'; exit 0; }; ${certRequirement}${posixHomePrefix}`
+      + 't=$(mktemp "$p.new.XXXXXX") || exit 1; trap \'rm -f "$t"\' EXIT; '
+      + `printf '%s\\n' ${quoted} > "$t" && grep -vE ${CREDENTIAL_MANAGED_PATTERN} "$source" >> "$t" && `
+      + 'chmod 600 "$t" && mv -f "$t" "$p" && { if [ "$source" = "$pending" ]; then rm -f "$pending"; fi; } )';
+    return Object.freeze({ powershell, posix });
+  }
   const powershell = '& { $p="' + file.powershell + '"; if (-not (Test-Path $p)) { Write-Output \'Save the header line first, then run this again.\'; return }; $c=[IO.File]::ReadAllText($p); '
     + '$c=[Text.RegularExpressions.Regex]::Replace($c,' + POWERSHELL_MANAGED_PATTERN + ",''); "
     + 'if ($c -and -not $c.EndsWith("`n")) { $c = $c + "`r`n" } '
@@ -318,9 +345,11 @@ export function bridgeNoProxySentence(server) {
 }
 
 // Commands that prove the stored secret works (they never contain it).
+const SETUP_REPLY_MAX_BYTES = 64 * 1024;
+
 export function testCommands(payload) {
   const file = payload.secretFile;
-  const flags = curlFlags(payload.server);
+  const flags = `${curlFlags(payload.server)} --max-filesize ${SETUP_REPLY_MAX_BYTES}`;
   return Object.freeze({
     powershell: `curl.exe -fsS ${flags} -K "${file.powershell}" ${psQuote(payload.server + '/v1/agents/me')}`,
     posixChmod: `chmod 600 ${file.posix}`,
@@ -407,7 +436,7 @@ export function checkCommands(payload, { hasCertificate = false } = {}) {
   const file = payload.secretFile;
   const cert = payload.certificateFile;
   const strippedCert = cert ? cert.name.replace(/^\.+/, '') : '';
-  const flags = curlFlags(payload.server);
+  const flags = `${curlFlags(payload.server)} --max-filesize ${SETUP_REPLY_MAX_BYTES}`;
   const url = `${payload.server}/v1/agents/me`;
   const psUrl = psQuote(url);
   const shUrl = shQuote(url);
