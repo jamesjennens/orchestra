@@ -56,17 +56,27 @@ const orderBefore = shape(early).join('|');
 releaseAgents(); releaseAccounts(); await tick(); await tick();
 out.sameOrderAfterTheAgentsArrive = shape(early).join('|') === orderBefore;
 out.placeholderReplacedInPlace = early.all((e) => e.getAttribute('data-agents-loading') !== null).length === 0
-  && early.all((e) => e.getAttribute('data-agent') !== null).length === sample.length;
+  // kittrial-5bb.630: one table row (`TR[data-agent]`) per agent; the details rows hold more `data-agent` DIVs, not counted here.
+  && early.all((e) => e.tagName === 'TR' && e.getAttribute('data-agent') !== null).length === sample.length;
 out.accountsFillTheOwnerChoiceInPlace = early.querySelector('#a-owner').all((e) => e.tagName === 'OPTION').length === 2;
-const row = (id) => early.all((e) => e.getAttribute('data-agent') === id)[0];
+// kittrial-5bb.630: an agent is a table row (TR[data-agent]); its old card is the DIV[data-agent] inside the details row
+// that opens when the row's name button is clicked (or by itself when needsDetails). `row(id)` is that card, so the
+// card-level checks below are unchanged; `tableRow(id)` is the TR; `openRow(id)` clicks the name button when closed.
+const tableRow = (id) => early.all((e) => e.tagName === 'TR' && e.getAttribute('data-agent') === id)[0];
+const row = (id) => early.all((e) => e.tagName === 'DIV' && e.getAttribute('data-agent') === id)[0];
+const openRow = async (id) => { if (!row(id)) { await tableRow(id).all((e) => e.getAttribute('data-open-row') === id)[0].dispatch('click'); await tick(); } };
 const details = (id) => row(id).all((e) => e.getAttribute('data-agent-details') === id)[0];
 const outside = (id) => { const d = details(id); return row(id).textContent.replace(d.textContent, ''); };
-out.oneWorkingCredentialKeepsDetailsClosed = details('agent_one').getAttribute('open') === null;
-out.severalWorkingCredentialsOpenDetails = details('agent_three').getAttribute('open') !== null;
+// kittrial-5bb.630: "closed by itself" is now "its details row is not opened by itself"; opened ones have the details open.
+out.oneWorkingCredentialKeepsDetailsClosed = row('agent_one') === undefined && tableRow('agent_one').getAttribute('class') !== 'open';
+out.severalWorkingCredentialsOpenDetails = row('agent_three') !== undefined && details('agent_three').getAttribute('open') !== null;
 out.rowSaysHowManyWork = /3 working credentials/.test(row('agent_three').all((e) => e.getAttribute('data-credential-count') !== null)[0].textContent);
 out.everyWorkingCredentialHasItsRevoke = ['c2', 'c3', 'c4'].every((c) => row('agent_three').all((e) => e.getAttribute('data-credential') === c)[0]
   .all((e) => e.tagName === 'BUTTON' && e.textContent === 'Revoke').length === 1)
   && row('agent_three').all((e) => e.getAttribute('data-credential') === 'c5')[0].all((e) => e.tagName === 'BUTTON' && e.textContent === 'Revoke').length === 0;
+// kittrial-5bb.630: the closed table row shows neither folder setup nor the resume prompt; open it to see the card.
+out.closedRowHasNoDetailsContent = !tableRow('agent_one').textContent.includes('Resume prompt') && !tableRow('agent_one').textContent.includes('Projects:');
+await openRow('agent_one');
 out.rowKeepsOnlyTheKeyAction = outside('agent_one').includes('Set up folder') && !outside('agent_one').includes('Resume prompt') && !outside('agent_one').includes('Projects:');
 out.detailsHoldTheRest = details('agent_one').textContent.includes('Resume prompt') && details('agent_one').textContent.includes('Projects:');
 // What the closed Details would hide must open them (the instruction is not cosmetic).
@@ -84,6 +94,7 @@ Object.assign(out, {
   dirHint: page.querySelector('#a-dir-hint').textContent,
   pageText: page.textContent,
 });
+for (const a of sample) await openRow(a.id); // kittrial-5bb.630: the owner and id lines are in the opened card
 // kittrial-5bb.561 r2: rows show owner id + agent id; Mine/All is caller-level (stable
 // across pages); the duplicate-name check probes every name that account uses.
 out.ownerLabelsShowOwnerPlusId = sample.every((a) => row(a.id).all((e) => e.attributes['data-agent-owner'] !== undefined).length === 1

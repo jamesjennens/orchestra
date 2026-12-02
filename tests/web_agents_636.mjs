@@ -50,7 +50,8 @@ const view = await import(agentsUrl);
 const out = { errors: {} };
 async function section(name, fn) { try { await fn(); } catch (error) { out.errors[name] = String(error && error.stack || error).slice(0, 400); } }
 
-const cards = (page) => page.all((e) => e.tagName === 'DIV' && e.attributes['data-agent'] !== undefined).map((d) => d.attributes['data-agent']);
+// kittrial-5bb.630: the agents are table rows now (`TR[data-agent]` in table.agent-table), not cards.
+const cards = (page) => page.all((e) => e.tagName === 'TR' && e.attributes['data-agent'] !== undefined).map((d) => d.attributes['data-agent']);
 const pagers = (page) => page.all((e) => e.attributes['data-agent-pages'] !== undefined);
 const pagerText = (el) => el.all((e) => e.tagName === 'SPAN')[0].textContent;
 const pagerButtons = (el) => el.all((e) => e.tagName === 'BUTTON').map((b) => b.textContent);
@@ -59,7 +60,7 @@ const showing = (page) => { const p = page.all((e) => e.attributes['data-showing
 const agentReads = () => calls.filter(([m, p]) => m === 'GET' && p === '/v1/agents').map(([, , q]) => q);
 // Where each pager sits: before the first card, or after the last one, in document order.
 function placement(page) {
-  const order = page.all((e) => e.attributes['data-agent-pages'] !== undefined || (e.tagName === 'DIV' && e.attributes['data-agent'] !== undefined));
+  const order = page.all((e) => e.attributes['data-agent-pages'] !== undefined || (e.tagName === 'TR' && e.attributes['data-agent'] !== undefined)); // kittrial-5bb.630: rows, not cards
   const firstCard = order.findIndex((e) => e.attributes['data-agent'] !== undefined);
   const lastCard = order.length - 1 - [...order].reverse().findIndex((e) => e.attributes['data-agent'] !== undefined);
   return order.map((e, i) => (e.attributes['data-agent-pages'] === undefined ? null : i < firstCard ? 'top' : i > lastCard ? 'bottom' : 'middle')).filter(Boolean);
@@ -97,16 +98,13 @@ await section('fourteen', async () => {
   out.fourteenMineReload = cards(again.page).length;
 });
 
-// -- 120 agents: the first page is the route's maximum, and the count and Next are at the top and the bottom ------
+// -- 120 agents: kittrial-5bb.630 the page reads both server pages (no Next/Previous); count at the top and the bottom --
 await section('hundredTwenty', async () => {
   const { page } = await open({ list: HUNDRED_TWENTY });
   out.hundredTwenty = { cards: cards(page).length, pagers: pagers(page).map(pagerText), buttons: pagers(page).map(pagerButtons),
     placement: placement(page), reads: agentReads(), nulls: nullTexts(page) };
-  const top = pagers(page)[0];
-  const next = top && top.all((e) => e.tagName === 'BUTTON' && e.textContent === 'Next agents')[0];
-  if (next) { await next.dispatch('click'); await settle(); await settle(); }
-  out.hundredTwentyNext = { cards: cards(page).length, pagers: pagers(page).map(pagerText), buttons: pagers(page).map(pagerButtons),
-    reads: agentReads() };
+  // kittrial-5bb.630: there is no Next button to press; hundredTwentyNext keeps the (unchanged) observation of any Next/Previous control.
+  out.hundredTwentyNext = { nextButtons: page.all((e) => e.tagName === 'BUTTON' && /^(Next|Previous) agents$/.test(e.textContent)).length };
 });
 
 // -- a non-superuser: the default is All, which shows exactly what the server returned --------------------------

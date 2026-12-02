@@ -65,7 +65,18 @@ out.errors = {};
 // Each section records its own failure, so one missing control fails only its own tests (failing first on base).
 async function section(name, fn) { try { await fn(); } catch (error) { out.errors[name] = String(error && error.stack || error).slice(0, 400); } }
 
-const names = (page) => page.all((e) => e.tagName === 'DIV' && e.attributes['data-agent'] !== undefined).map((d) => d.all((x) => x.tagName === 'H3')[0].textContent);
+// kittrial-5bb.630: agents are table rows; the name is the row's open button (`button[data-open-row]`), sorted by name.
+// The old card order (last seen) is not part of what these tests protect (which agents a filter shows), and the table's
+// default order is now soonest credential expiry then name, so the lists are compared sorted.
+const names = (page) => page.all((e) => e.tagName === 'BUTTON' && e.attributes['data-open-row'] !== undefined).map((b) => b.textContent).sort();
+// kittrial-5bb.630: the old card content (in-project line, settings forms) lives in the row's details row; click each
+// row's name button to open the ones that are not open already.
+async function openRows(page) {
+  for (const b of page.all((e) => e.tagName === 'BUTTON' && e.attributes['data-open-row'] !== undefined)) {
+    const id = b.attributes['data-open-row'];
+    if (!page.all((e) => e.attributes['data-agent-details-row'] === id).length) { await b.dispatch('click'); await settle(); }
+  }
+}
 const title = (page) => (page.all((e) => e.tagName === 'H1')[0] || { textContent: null }).textContent;
 const showing = (page) => { const p = page.all((e) => e.attributes['data-showing'] !== undefined)[0]; return p ? p.textContent : null; };
 const control = (page, key) => page.all((e) => e.attributes['data-agent-filter'] === key)[0] || null;
@@ -140,6 +151,7 @@ await section('s2', async () => {
   // The in-project line on each card.
   {
     const { page } = await open({ query: 'project=alpha' });
+    await openRows(page);
     out.inLines = page.all((e) => e.attributes['data-in-project'] !== undefined).map((e) => e.textContent);
   }
   // The remembered project is the default, when the viewer holds it; an explicit all overrides it.
@@ -242,6 +254,7 @@ await section('s8', async () => {
 await section('s9', async () => {
   const { page } = await open();
   const n = calls.length;
+  await openRows(page);
   const block = page.all((e) => e.tagName === 'DIV' && e.attributes['data-agent'] === 'agt_lark')[0];
   const form = block.all((e) => e.tagName === 'FORM' && e.all((x) => x.tagName === 'INPUT' && x.attributes.name === 'project').length)[0];
   const box = form.all((e) => e.tagName === 'INPUT' && e.value === 'alpha')[0];
