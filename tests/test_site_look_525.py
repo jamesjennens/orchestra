@@ -507,7 +507,10 @@ try {{
   // kittrial-5bb.522 slice 3: Agents starts on the remembered project (Customer portal, visited above); Wren works
   // in Invoice, so the check asks for every project.
   ctx.go('/agents?project=all'); await wait(600);
-  const wrenCard = document.querySelector('[data-agent="usr_wren"]');
+  // kittrial-5bb.630: the Agents page is a table; Wren's card is built in its details row when the row is opened.
+  const wrenOpen = document.querySelector('button[data-open-row="usr_wren"]');
+  if (wrenOpen && wrenOpen.getAttribute('aria-expanded') !== 'true') {{ wrenOpen.click(); await wait(300); }}
+  const wrenCard = document.querySelector('[data-agent-details-row="usr_wren"] [data-agent="usr_wren"]');
   if (wrenCard) wrenCard.querySelectorAll('details').forEach((d) => {{ d.open = true; }});
   await wait(50);
   const mnLine = document.querySelector('[data-machine-notes="usr_wren"]');

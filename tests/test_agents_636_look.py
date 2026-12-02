@@ -63,6 +63,16 @@ try {{
     out.chips.push({{ text: chip.textContent.trim(), lines, inside: c.right <= k.right + 0.5 && c.left >= k.left - 0.5,
       synthetic: Boolean(chip.closest('[data-636-states]')) }});
   }}
+  // kittrial-5bb.630: the Agents page is a table; its own status chips are one line and inside their cell too.
+  out.tableChips = [];
+  for (const chip of document.querySelectorAll('.agent-table td .chip')) {{
+    const cell = chip.closest('td');
+    const text = Array.from(chip.childNodes).find((n) => n.nodeType === 3 && n.textContent.trim());
+    const range = document.createRange(); range.selectNodeContents(text || chip);
+    const lines = new Set(Array.from(range.getClientRects()).map((x) => Math.round(x.top))).size;
+    const c = chip.getBoundingClientRect(), k = cell.getBoundingClientRect();
+    out.tableChips.push({{ text: chip.textContent.trim(), lines, inside: c.right <= k.right + 0.5 && c.left >= k.left - 0.5 }});
+  }}
   out.states = Object.keys(ATTENTION).length;
   out.pageScrollsSideways = document.documentElement.scrollWidth > document.documentElement.clientWidth + 1;
 }} catch (error) {{ out.errors.push(String(error && error.stack || error).slice(0, 600)); }}
@@ -94,7 +104,9 @@ class AttentionChipMeasured(unittest.TestCase):
         synthetic = [c for c in data['chips'] if c['synthetic']]
         self.assertGreaterEqual(data['states'], 7)
         self.assertEqual(data['states'], len(synthetic), data['chips'])   # one per ATTENTION state
-        self.assertGreater(len(data['chips']), len(synthetic))     # and the mock's own agents
+        # kittrial-5bb.630: the mock's own agents are table rows; their chips are measured in the table.
+        self.assertTrue(data['tableChips'], data)
+        self.assertEqual([], [c for c in data['tableChips'] if c['lines'] != 1 or not c['inside']])
         wrapped = [c for c in data['chips'] if c['lines'] != 1 or not c['inside']]
         self.assertEqual([], wrapped)
         self.assertFalse(data['pageScrollsSideways'])
