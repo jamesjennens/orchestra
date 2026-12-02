@@ -89,6 +89,9 @@ export async function start(root, options = {}) {
     if ('storage' in options) return options.storage;
     try { return window.localStorage; } catch { return null; }
   })();
+  // kittrial-5bb.522 slice 3: the Agents tab's Project filter starts on the remembered project, when the person
+  // still holds it (the same rule as the rail's Project link). A view preference only: no read follows from it.
+  ctx.rememberedProject = () => rememberedProject(storage, ctx.me && ctx.me.id, ctx.projectsRead ? ctx.projects : null);
   // A view writes its filters into the URL's query without a new history entry or a re-render, so a filtered
   // list is shareable, reload-safe and survives a project switch (kittrial-5bb.522 slice 1, .502 §1.9).
   // `view` is the render that asks (ctx.currentView(), taken when the view starts): a write from a render that
@@ -241,7 +244,7 @@ export async function start(root, options = {}) {
         h('a', { class: 'brand', href: ctx.href('/') }, brandMark(), h('span', null, 'Orchestra')),
         h('div', { class: 'rail-section' },
           link('/', 'My work'),
-          link('/agents', 'My agents'),
+          link('/agents', 'Agents'),
           link('/projects', 'All projects')),
         h('div', { class: 'rail-section' },
           h('label', { class: 'rail-label', for: 'project-switch' }, 'Project'),

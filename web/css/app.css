@@ -225,6 +225,9 @@ input[aria-invalid="true"], textarea[aria-invalid="true"] { border-color: var(--
 /* A row of filters (Reviews' "Show" select); wraps on the phone. */
 .filters { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .filters select { width: auto; }
+/* A labelled filter in that row (kittrial-5bb.522 slice 3, the Agents tab): label and select side by side, so the
+   phone rule below sizes the select's width, never its height. */
+.filters .filter-choice { display: inline-flex; align-items: center; gap: var(--s-1); }
 .seg { display: inline-flex; border: 1px solid var(--field-line); border-radius: var(--radius); overflow: hidden; }
 .seg button { border: 0; border-radius: 0; min-height: 30px; font-weight: 500; }
 .seg button + button { border-left: 1px solid var(--line-strong); }
@@ -446,6 +449,10 @@ pre.json { font-family: var(--mono); font-size: 12px; background: var(--surface-
 .agent-card { border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .agent-card.needs { border-color: color-mix(in srgb, var(--warn) 55%, var(--line)); }
 .agent-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
+/* kittrial-5bb.636: the attention chip in a card's head is one line ("Blocked", "Working" never break mid-word);
+   the heading beside it shrinks and wraps instead. The global .chip still wraps, for table cells. */
+.agent-head > div:first-child { min-width: 0; overflow-wrap: anywhere; }
+.agent-head > .chip { white-space: nowrap; flex: none; overflow-wrap: normal; }
 .agent-head h3 { font-size: var(--t-md); }
 .agent-items { margin: 0; padding-left: 18px; font-size: var(--t-sm); display: flex; flex-direction: column; gap: 4px; }
 .resume { display: flex; flex-direction: column; gap: 6px; background: var(--surface-2); border-radius: var(--radius); padding: 8px 10px; }

@@ -217,7 +217,7 @@ class PageHeadKey(unittest.TestCase):
 
     def test_my_agents(self):
         data, head = self.head('agents')
-        self.assertEqual(['My agents'], head['h1'])
+        self.assertEqual(['Agents'], head['h1'])   # kittrial-5bb.522 slice 3: My agents is the Agents tab
         n = data['expected']['num']
         self.assertKey(head['key'], n, 'agent' if n == '1' else 'agents', 'agents.total')
         self.assertEqual([('Add an agent', True, 'add-agent')], [(a['text'], a['primary'], a['next']) for a in head['actions']])
