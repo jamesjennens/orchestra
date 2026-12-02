@@ -452,14 +452,14 @@ pre.json { font-family: var(--mono); font-size: 12px; background: var(--surface-
 /* kittrial-5bb.636: the attention chip in a card's head is one line ("Blocked", "Working" never break mid-word);
    the heading beside it shrinks and wraps instead. The global .chip still wraps, for table cells. */
 .agent-head > div:first-child { min-width: 0; overflow-wrap: anywhere; }
-.agent-head > .chip { white-space: nowrap; flex: none; overflow-wrap: normal; }
+.agent-head > .chip { white-space: nowrap; flex: none; overflow-wrap: normal; min-width: max-content; }
 /* kittrial-5bb.630: the Agents table. Status chips never wrap in a row (.636's rule, kept); a row's details sit in
    the row beneath it. Below 640 px the Machine and Keys columns move into the details row, so the page itself never
    scrolls sideways (the table may scroll inside .table-wrap). */
 .agent-table { width: 100%; border-collapse: collapse; }
 .agent-table th, .agent-table td { text-align: left; vertical-align: top; padding: 6px 8px; border-bottom: 1px solid var(--line); }
 .agent-table th button.link { font-weight: 600; }
-.agent-table .chip { white-space: nowrap; overflow-wrap: normal; }
+.agent-table .chip { white-space: nowrap; overflow-wrap: normal; min-width: max-content; }
 .agent-table tr.open > td { border-bottom: 0; }
 .agent-table [data-agent-details-row] > td { background: var(--surface-2); }
 .agent-table .col-select { width: 28px; }
