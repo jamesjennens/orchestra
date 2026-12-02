@@ -94,7 +94,7 @@ class AnotherPersonOnAgents(unittest.TestCase):
 
     def test_a_non_owner_reads_one_sentence_and_no_agents_call_is_made(self):
         seen = observations(self)['nonOwnerAgents']
-        self.assertEqual('Only this project’s owners see its agents here. Your own agents are under My agents.',
+        self.assertEqual('Only this project’s owners see its agents here. Your own agents are under Agents.',
                          seen['sentence'])
         self.assertEqual(['#/agents'], seen['link'])
         self.assertNotIn('project-agents', seen['panels'])
