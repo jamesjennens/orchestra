@@ -2280,7 +2280,11 @@ class AgentsPageTests(RenewalScopeTests):
         seen = json.loads(done.stdout.strip().splitlines()[-1])
         first = seen['first']
         # .596: one agents request per page. kittrial-5bb.636: at the route's maximum page, 100 (it was 20).
-        self.assertEqual([{'limit': 100, 'cursor': None, 'unconfirmed': 'false'}], seen['pagedOwnerRequests'])
+        # kittrial-5bb.630: no Previous/Next; the page follows next_cursor until it ends (the stub has two pages).
+        self.assertEqual([{'limit': 100, 'cursor': None, 'unconfirmed': 'false'},
+                          {'limit': 100, 'cursor': 'later', 'unconfirmed': 'false'}], seen['pagedOwnerRequests'])
+        self.assertEqual(['agent_synthetic', 'agent_synthetic_2'], seen['pagedOwnerRows'])
+        self.assertEqual('2 agents', seen['pagedOwnerCount'])
         self.assertEqual(0, seen['pagedOwnerMineFilter'])
         # kittrial-5bb.511: machine and notes are the owner's; empty fields show nothing; Notes is
         # a single-line input with the required hint; the folder form sends only changes, clears
@@ -2408,7 +2412,9 @@ class AgentsPageTests(RenewalScopeTests):
         self.assertTrue(seen['kestrelHiddenUnderMine'])
         self.assertTrue(seen['wrenHiddenUnderMine'])
         self.assertEqual(seen['mineShownUnderMine'], [])
-        self.assertIn('on this page of', seen['mineCountLine'])
+        # kittrial-5bb.630: the count line is "S of N agents shown" with the hiding reason, not "on this page of".
+        self.assertIn('0 of 4 agents shown', seen['mineCountLine'])
+        self.assertIn('hidden by the Owner filter (Mine)', seen['mineCountLine'])
         self.assertEqual(seen['mineDefaultChoice'], 'Mine')
         self.assertTrue(seen['adminAfterAllShowsWren'])
         self.assertTrue(any(name.startswith('agent_') for name in seen['adminShownUnderAll']))

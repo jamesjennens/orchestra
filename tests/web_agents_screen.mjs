@@ -93,7 +93,14 @@ const ownerLabel = (page, name) => {
 };
 const boxes = (page, name) => { const root = block(page, name); return root ? Object.fromEntries(root.all((e) => e.tagName === 'INPUT' && e.attributes.name === 'scope').map((i) => [i.value, i])) : {}; };
 const shownNames = (page) => page.all((e) => e.tagName === 'H3').map((e) => e.textContent);
-async function open(ctx) { const page = await view.list(ctx); await settle(); return page; }
+// kittrial-5bb.630: the cards live in a details row; open every row that is not open yet.
+async function openRows(page) {
+  for (const b of page.all((e) => e.attributes['data-open-row'] !== undefined)) {
+    if (b.attributes['aria-expanded'] !== 'true') await b.dispatch('click');
+  }
+  await settle();
+}
+async function open(ctx) { const page = await view.list(ctx); await settle(); await openRows(page); return page; }
 
 // A caller with more than one page gets the filter answer in that page.
 // No speculative full-roster request and no reload.
@@ -102,14 +109,18 @@ async function open(ctx) { const page = await view.list(ctx); await settle(); re
   const paged = [];
   const ctx = { ...who.alex, api: { ...who.alex.api, agents: async (query) => {
     paged.push(query || null);
+    // kittrial-5bb.630: the page follows next_cursor to the end, so the stub ends after its second page.
+    const second = Boolean(query && query.cursor);
     return {
-      items: [{ id: 'agent_synthetic', owner: me.id, name: 'First page', projects: [],
+      items: [{ id: second ? 'agent_synthetic_2' : 'agent_synthetic', owner: me.id, name: second ? 'Second page' : 'First page', projects: [],
         enabled: true, scopes: ['read'], credentials: [] }],
-      total: 25, next_cursor: 'later', multiple_owners: false,
+      total: 2, next_cursor: second ? null : 'later', multiple_owners: false,
     };
   } } };
   const page = await open(ctx);
   out.pagedOwnerRequests = paged;
+  out.pagedOwnerRows = page.all((e) => e.tagName === 'TR' && e.attributes['data-agent'] !== undefined).map((e) => e.attributes['data-agent']);
+  out.pagedOwnerCount = (page.all((e) => e.attributes['data-agent-pages'] === 'top')[0] || {}).textContent || null;
   out.pagedOwnerMineFilter = page.all((element) => element.attributes['data-mine-filter'] !== undefined).length;
 }
 
@@ -172,7 +183,7 @@ async function open(ctx) { const page = await view.list(ctx); await settle(); re
 {
   const page = await open(who.admin);
   out.allPressedByDefault = (page.all((e) => e.attributes['data-mine-choice'] === 'All')[0] || { attributes: {} }).attributes['aria-pressed'] || null;
-  out.adminShownByDefault = page.all((e) => e.attributes['data-agent'] !== undefined).map((e) => e.attributes['data-agent']).sort();
+  out.adminShownByDefault = page.all((e) => e.tagName === 'TR' && e.attributes['data-agent'] !== undefined).map((e) => e.attributes['data-agent']).sort();
   const mineChoice = page.all((e) => e.attributes['data-mine-choice'] === 'Mine')[0];
   if (mineChoice) { await mineChoice.dispatch('click'); await settle(); }
   const pressedMine = (page.all((e) => e.attributes['data-mine-choice'] === 'Mine')[0] || {}).attributes || {};
@@ -180,7 +191,7 @@ async function open(ctx) { const page = await view.list(ctx); await settle(); re
   out.pressedMineOnly = pressedMine['aria-pressed'];
   out.mineDefaultChoice = (page.all((e) => e.attributes['data-mine-choice'] === 'Mine')[0] || {}).textContent
     || (page.all((e) => e.attributes['data-mine-choice'] === 'All')[0] || {}).textContent || null;
-  out.adminShownUnderMine = page.all((e) => e.attributes['data-agent'] !== undefined).map((e) => e.attributes['data-agent']).sort();
+  out.adminShownUnderMine = page.all((e) => e.tagName === 'TR' && e.attributes['data-agent'] !== undefined).map((e) => e.attributes['data-agent']).sort();
   out.mineShownUnderMine = [...out.adminShownUnderMine];
   out.mineCountLine = (page.all((e) => e.attributes['data-agent-pages'] !== undefined)[0] || {}).textContent || null;
   out.admin = seen(page, 'Kestrel');
@@ -191,7 +202,8 @@ async function open(ctx) { const page = await view.list(ctx); await settle(); re
     await settle();
   };
   await adminSetupStart();
-  out.adminShownUnderAll = page.all((e) => e.attributes['data-agent'] !== undefined).map((e) => e.attributes['data-agent']).sort();
+  await openRows(page); // kittrial-5bb.630: rows that the All view added
+  out.adminShownUnderAll = page.all((e) => e.tagName === 'TR' && e.attributes['data-agent'] !== undefined).map((e) => e.attributes['data-agent']).sort();
   out.pressedAllOnly = page.all((e) => e.attributes['data-mine-choice'] === 'All')[0].attributes['aria-pressed'];
   out.adminAfterAllShowsWren = seen(page, 'Wren') !== null;
   out.adminAfterAll = seen(page, 'Kestrel');
