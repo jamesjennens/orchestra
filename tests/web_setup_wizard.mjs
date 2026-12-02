@@ -2064,7 +2064,7 @@ out.pastedSecretRuleInTheGuideAndPrompt = setupText.agentGuide(rulePayload, {}).
         && !body.textContent.includes(SECRET);
 
       // (c) r6 MUST (route-owns-dialog) Order 1: setup -> agents fast while GET /v1/agents/agent_1
-      // is still in flight MUST end on "My agents" with 0 wizards, baseline listeners, and no secret.
+      // is still in flight MUST end on "Agents" (My agents before kittrial-5bb.522 slice 3) with 0 wizards, baseline listeners, and no secret.
       store.set(WIZARD_STORAGE_KEY, JSON.stringify({ agentId: 'agent_1', screen: 'role', runs: 'none', bridge: false, routeChosen: true, os: 'windows', role: 'worker', noproxy: false }));
       let releaseSlowAgent = null;
       const agentStarted = new Promise((resolve) => { onAgentGetStarted = resolve; });
@@ -2094,9 +2094,9 @@ out.pastedSecretRuleInTheGuideAndPrompt = setupText.agentGuide(rulePayload, {}).
       await new Promise((r) => setTimeout(r, 60));
       const headingAfterSlowCertBack = (appRoot.querySelector('h1')?.textContent || '').trim();
       const wizardsAfterSlowCertBack = openDialogs().filter((x) => x.getAttribute('data-setup-wizard') === 'true');
-      const fastBackOk = headingAfterFastBack === 'My agents'
+      const fastBackOk = headingAfterFastBack === 'Agents'
         && wizardsAfterFastBack.length === 0
-        && headingAfterSlowCertBack === 'My agents'
+        && headingAfterSlowCertBack === 'Agents'
         && wizardsAfterSlowCertBack.length === 0
         && listenerCount() === appBaseListeners
         && !body.textContent.includes(SECRET)
@@ -2132,7 +2132,7 @@ out.pastedSecretRuleInTheGuideAndPrompt = setupText.agentGuide(rulePayload, {}).
         const headingLeft = (appRoot.querySelector('h1')?.textContent || '').trim();
         const wizardsLeft = openDialogs().filter((x) => x.getAttribute('data-setup-wizard') === 'true');
         chooserFastOk = staysOpen
-          && headingLeft === 'My agents'
+          && headingLeft === 'Agents'
           && wizardsLeft.length === 0
           && listenerCount() === appBaseListeners
           && !body.textContent.includes(SECRET);
@@ -2255,10 +2255,10 @@ out.pastedSecretRuleInTheGuideAndPrompt = setupText.agentGuide(rulePayload, {}).
 
       const storageSecretAbsent = () => secretContainmentOk(SECRET, { expectPre: false })
         && !JSON.stringify([...localStore.entries()]).includes(SECRET);
-      const EXPECTED_PROJECTS_ROTATION_NOTICE = 'New secret issued for Kestrel, but you left My agents before it was shown. Return to My agents to issue another secret and revoke the unused credential.';
-      const EXPECTED_PROJECTS_CREATE_NOTICE = 'Agent Osprey was created, but you left My agents before its secret was shown. Return to My agents to open setup and issue a new secret.';
+      const EXPECTED_PROJECTS_ROTATION_NOTICE = 'New secret issued for Kestrel, but you left Agents before it was shown. Return to Agents to issue another secret and revoke the unused credential.';
+      const EXPECTED_PROJECTS_CREATE_NOTICE = 'Agent Osprey was created, but you left Agents before its secret was shown. Return to Agents to open setup and issue a new secret.';
       const EXPECTED_SIGNIN_ROTATION_NOTICE = "A new secret was issued before your session ended. Sign in, issue another from the agent's card and revoke the unused credential.";
-      const EXPECTED_SIGNIN_CREATE_NOTICE = 'An agent was created before your session ended. Sign in, open its card in My agents and issue a new secret.';
+      const EXPECTED_SIGNIN_CREATE_NOTICE = 'An agent was created before your session ended. Sign in, open its card in Agents and issue a new secret.';
       const ME_USER = { id: 'u1', username: 'olive', display_name: 'Olive', superuser: true };
 
       // (e5) In-flight card rotation write finishes after leaving #/agents -> #/projects
