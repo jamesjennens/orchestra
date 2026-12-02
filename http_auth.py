@@ -575,6 +575,17 @@ def _blank_state():
 _RESULT_MISSING = object()
 
 
+_RECORD_STORE_WRITERS = {}
+_RECORD_STORE_WRITERS_GUARD = threading.Lock()
+
+
+def _record_store_writer(path):
+    """One in-process lock per record-store file, shared by every RecordStore opened on it (kittrial-5bb.592 r3)."""
+    key = os.path.realpath(str(path))
+    with _RECORD_STORE_WRITERS_GUARD:
+        return _RECORD_STORE_WRITERS.setdefault(key, threading.RLock())
+
+
 class RecordStore:
     """SQLite sidecar for the service's keyed records with TIME-ONLY retention.
 
@@ -630,6 +641,7 @@ class RecordStore:
         self.clock = clock
         self.max_skew = max_skew
         self.settle = settle
+        self._writer = _record_store_writer(self.path)
         self._ensure()
 
     @contextmanager
@@ -757,13 +769,20 @@ class RecordStore:
             previous = clock_state(connection)
             state = clock_advance(previous, moment, self.max_skew, self.settle)
             if state != previous:
-                connection.execute('BEGIN IMMEDIATE')
-                try:
-                    state = self._observe(connection, moment)
-                except BaseException:
-                    connection.execute('ROLLBACK')
-                    raise
-                connection.execute('COMMIT')
+                # kittrial-5bb.592 r3 (clock-writer): the threads of this process take turns here instead of in
+                # SQLite's busy handler, which under concurrent readers left some waiting out its 30 s timeout
+                # (a 500). Read again after the wait: another thread may already have persisted this moment.
+                with self._writer:
+                    previous = clock_state(connection)
+                    state = clock_advance(previous, moment, self.max_skew, self.settle)
+                    if state != previous:
+                        connection.execute('BEGIN IMMEDIATE')
+                        try:
+                            state = self._observe(connection, moment)
+                        except BaseException:
+                            connection.execute('ROLLBACK')
+                            raise
+                        connection.execute('COMMIT')
         high = state.get('high_water')
         return moment if high is None else max(moment, float(high))
 
