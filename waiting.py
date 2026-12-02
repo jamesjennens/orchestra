@@ -147,10 +147,10 @@ WORKER_MOVE_FIELDS = ('task', 'review_state', 'whose_move', 'next_actor', 'owner
 #: the lane has not acted since -- a desktop session that stopped, for example.
 COORDINATOR_TRIGGERS = ('awaiting-review', 'awaiting-integration',
                         'checkpoint-to-coordinator', 'lane-quiet', 'empty-wake', 'needs-investigation',
-                        'timer-due')
+                        'timer-due', 'agent-not-awake')
 #: Triggers whose EMPTY group stays out of the fingerprint, so a quiet answer keeps the
-#: fingerprint it had before they were added (coordinator rule for .397, .398 and .509).
-OPTIONAL_TRIGGERS = ('empty-wake', 'needs-investigation', 'timer-due')
+#: fingerprint it had before they were added (coordinator rule for .397, .398, .509 and .637).
+OPTIONAL_TRIGGERS = ('empty-wake', 'needs-investigation', 'timer-due', 'agent-not-awake')
 EMPTY_WAKE_TRIGGER = 3
 
 #: A pending timer's sleep cap (kittrial-5bb.509). A lane state's ``not_before`` is a wake
@@ -739,6 +739,13 @@ def _timer_row(lane, entry):
             'not_before': _scalar(entry.get('not_before'))}
 
 
+def _not_awake_row(lane):
+    """One held-task lane whose Bridge agent is NOT AWAKE (kittrial-5bb.637; stable fields only)."""
+    return {'lane': _scalar(lane.get('lane')), 'actor': _scalar(lane.get('actor')),
+            'reason': _scalar(lane.get('wake_reason')),
+            'since': _scalar(lane.get('not_awake_since'))}
+
+
 def _fault_row(lane, fault):
     """One raised fault, reduced to stable fields: no age, and the reason as already escaped."""
     return {'lane': _scalar(lane.get('lane')), 'actor': _scalar(lane.get('actor')),
@@ -857,6 +864,8 @@ def coordinator_view(queue_items, lanes_payload, comment_pointers=None):
             # timer_due flag already carries the rule; the row is its stable identity.
             if isinstance(entry, dict) and entry.get('timer_due'):
                 triggers['timer-due'].append(_timer_row(lane, entry))
+        if lane.get('agent_not_awake') is True:
+            triggers['agent-not-awake'].append(_not_awake_row(lane))
     grouped = {name: _sorted_rows(rows) for name, rows in triggers.items()}
     flat = [dict(row, trigger=name) for name in COORDINATOR_TRIGGERS for row in grouped[name]]
     # An empty group of a trigger added after the fingerprint existed (OPTIONAL_TRIGGERS) never

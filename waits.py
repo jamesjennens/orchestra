@@ -1370,6 +1370,23 @@ def _median_seconds(values):
     return int(round((s[mid - 1] + s[mid]) / 2.0))
 
 
+def nearest_rank_percentile(values, pct):
+    """Shared nearest-rank percentile over a sequence of numeric durations (kittrial-5bb.637).
+
+    Returns ``None`` for empty input. ``pct`` must be in ``(0, 100]``.
+    Nearest-rank index is ``ceil(pct / 100 * N) - 1`` (clamped to ``[0, N - 1]``).
+    """
+    if not values:
+        return None
+    if not isinstance(pct, (int, float)) or pct <= 0 or pct > 100:
+        raise ValueError('pct must be in (0, 100]')
+    s = sorted(values)
+    n = len(s)
+    rank = int(-(-(pct * n) // 100))  # exact ceiling division without float drift for integer pct
+    idx = max(0, min(n - 1, rank - 1))
+    return s[idx]
+
+
 def compute_daily_metrics(rows, *, now=None, days=DEFAULT_METRICS_DAYS, project=None,
                           registry=None, operators=None, authority_state=None,
                           journal=None, lane_owners=None, ledger=None, identity_names=None,

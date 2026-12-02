@@ -7469,8 +7469,12 @@ class ApiHandler(BaseHTTPRequestHandler):
         # so GET /v1/agents/me/next exposes last_write_at and Bridge clears R1 even on CLI/curl writes.
         if (getattr(ctx.principal, 'agent_id', None)
                 and route_name not in ('agents.me.wake-status', 'lanes.nudge.claim', 'lanes.nudge.outcome', 'agents.me.checks')):
+            write_ts = at or now_iso(self.service._now())
             writes = self.service.__dict__.setdefault('_agent_last_write_at', {})
-            writes[ctx.principal.agent_id] = at or now_iso(self.service._now())
+            writes[ctx.principal.agent_id] = write_ts
+            tid = (ctx.params or {}).get('tid') if isinstance(ctx.params, dict) else None
+            if project_id and tid:
+                self._wake_metrics_mark_first_write(project_id, tid, ctx.principal.agent_id, write_ts)
         with self.service.store.lock:
             if audit_success:
                 event = self.service.audit(ctx.request_id, ctx.principal, route_name, 'committed',
@@ -11490,6 +11494,241 @@ class ApiHandler(BaseHTTPRequestHandler):
         return self._mutate(ctx, 'agents.self_check', None, report, status=201,
                             capability=CAP_AGENT_SELF, audit_metadata=metadata)
 
+    # -- wake status sidecar & wake latency metrics (kittrial-5bb.637) ---------------------------
+    def _wake_status_store(self):
+        store = self.service.__dict__.get('_wake_status_store')
+        if store is None:
+            import wake_status
+            store = wake_status.WakeStatusStore(self.service.store.path.parent)
+            self.service.__dict__['_wake_status_store'] = store
+        return store
+
+    def _wake_metrics_dir(self, project_id):
+        if isinstance(self.backend, EndpointBackend):
+            import admin
+            try:
+                pdir = admin.project_dir(Path(self.backend.root), project_id)
+                if pdir.is_dir():
+                    return pdir
+            except ValueError:
+                return None
+        place = getattr(self.backend, 'files_project', None)
+        if place is not None:
+            try:
+                pdir = place(project_id)
+                if pdir is not None:
+                    return pdir
+            except Exception:
+                pass
+        return self.service.store.path.parent / 'wake-metrics' / str(project_id)
+
+    def _is_registered_agent(self, actor):
+        if not isinstance(actor, str) or not actor:
+            return False
+        with self.service.store.lock:
+            return actor in (self.service.state.get('agents') or {})
+
+    def _wake_agent_snapshots(self, actors):
+        wanted = {a for a in actors if isinstance(a, str) and a}
+        if not wanted:
+            return {}
+        moment = self.service._expiry_now()
+        snaps = {}
+        with self.service.store.lock:
+            agents = self.service.state.get('agents') or {}
+            for actor in wanted:
+                rec = agents.get(actor)
+                if isinstance(rec, dict):
+                    snaps[actor] = {
+                        'id': rec['id'],
+                        'enabled': bool(rec.get('enabled')),
+                        'last_seen_at': rec.get('last_seen_at'),
+                        'credentials': self.service._agent_credentials_shown(rec, moment=moment),
+                    }
+        return snaps
+
+    def _attach_owner_wake(self, agent_item, attention):
+        """Attach owner-diagnostic ``wake`` object outside ``store.lock`` (kittrial-5bb.637)."""
+        import wake_status
+        aid = agent_item.get('id')
+        sidecar = self._wake_status_store().read(aid) if aid else None
+        has_actionable = bool((attention.get('counts') or {}).get('actionable')) if isinstance(attention, dict) else False
+        last_write_at = (self.service.__dict__.get('_agent_last_write_at') or {}).get(aid)
+        wake = wake_status.owner_wake_view(
+            agent_item, sidecar, now=self.service._now(),
+            has_actionable_work=has_actionable, last_write_at=last_write_at,
+        )
+        agent_item['wake'] = wake
+        if wake.get('wake_state') == 'not-awake' and isinstance(agent_item.get('attention'), dict):
+            att = dict(agent_item['attention'])
+            att['state'] = 'not-awake'
+            att['summary'] = 'Not awake (%s).' % (wake.get('wake_reason') or 'unknown')
+            agent_item['attention'] = att
+        return agent_item
+
+    def _attach_project_agent_wake(self, project_agent_item):
+        """Attach strictly the 5 justified wake liveness/version fields outside ``store.lock``."""
+        import wake_status
+        aid = project_agent_item.get('id')
+        sidecar = self._wake_status_store().read(aid) if aid else None
+        last_write_at = (self.service.__dict__.get('_agent_last_write_at') or {}).get(aid)
+        fields = wake_status.project_agent_wake_fields(
+            project_agent_item, sidecar, now=self.service._now(), last_write_at=last_write_at,
+        )
+        out = dict(project_agent_item)
+        out.update(fields)
+        return out
+
+    def _attach_lanes_wake(self, rows, project_id):
+        """Enrich existing held-task lane rows with ``agent_not_awake`` outside ``store.lock``.
+
+        NEVER synthesizes 0-task lane rows (no read widening, kittrial-5bb.637).
+        """
+        import wake_status
+        held_actors = [row.get('actor') for row in rows
+                       if isinstance(row, dict) and row.get('held') and isinstance(row.get('actor'), str)]
+        if not held_actors:
+            return rows
+        snaps = self._wake_agent_snapshots(held_actors)
+        store = self._wake_status_store()
+        writes = self.service.__dict__.get('_agent_last_write_at') or {}
+        now = self.service._now()
+        enriched = []
+        for row in rows:
+            if not isinstance(row, dict) or not row.get('held'):
+                enriched.append(row)
+                continue
+            actor = row.get('actor')
+            snap = snaps.get(actor)
+            if snap is None:
+                enriched.append(row)
+                continue
+            sidecar = store.read(actor)
+            has_act = any(isinstance(e, dict) and e.get('whose_move') in ('holder', 'you')
+                          for e in (row.get('held') or []))
+            ev = wake_status.evaluate(
+                snap, sidecar, now=now, has_actionable_work=has_act,
+                last_write_at=writes.get(actor),
+            )
+            not_awake = ev.get('wake_state') == 'not-awake'
+            updated = dict(row)
+            updated['agent_not_awake'] = not_awake
+            updated['wake_reason'] = ev.get('wake_reason') if not_awake else None
+            updated['not_awake_since'] = ev.get('not_awake_since') if not_awake else None
+            if not_awake and isinstance(updated.get('flags'), list) and 'agent_not_awake' not in updated['flags']:
+                updated['flags'] = list(updated['flags']) + ['agent_not_awake']
+            enriched.append(updated)
+        return enriched
+
+    def _wake_metrics_record_event(self, project_id, task_id, agent_id, event_kind, t_event=None):
+        if not project_id or not task_id or not agent_id:
+            return
+        if not self._is_registered_agent(agent_id):
+            return
+        try:
+            import wake_metrics
+            wake_metrics.record_event(
+                self._wake_metrics_dir(project_id),
+                project=project_id, task=task_id, agent_id=agent_id,
+                event_kind=event_kind, t_event=t_event or now_iso(self.service._now()),
+            )
+        except Exception:
+            pass
+
+    def _wake_metrics_mark_polled(self, agent_id, project_tasks):
+        if not agent_id or not project_tasks:
+            return
+        try:
+            import wake_metrics
+            ts = now_iso(self.service._now())
+            for pid, tasks in project_tasks.items():
+                if tasks:
+                    wake_metrics.mark_polled(
+                        self._wake_metrics_dir(pid),
+                        project=pid, agent_id=agent_id, tasks=tasks, t_polled=ts,
+                    )
+        except Exception:
+            pass
+
+    def _wake_metrics_mark_dispatched(self, principal, agent_id, last_wake_at):
+        if not agent_id or not last_wake_at:
+            return
+        try:
+            import wake_metrics
+            projects = []
+            with self.service.store.lock:
+                rec = (self.service.state.get('agents') or {}).get(agent_id)
+                if isinstance(rec, dict):
+                    projects = list(rec.get('projects') or [])
+            for pid in projects:
+                wake_metrics.mark_dispatched(
+                    self._wake_metrics_dir(pid),
+                    project=pid, agent_id=agent_id, t_dispatched=last_wake_at,
+                )
+        except Exception:
+            pass
+
+    def _wake_metrics_mark_first_write(self, project_id, task_id, agent_id, t_first_write):
+        if not project_id or not task_id or not agent_id:
+            return
+        try:
+            import wake_metrics
+            wake_metrics.mark_first_write(
+                self._wake_metrics_dir(project_id),
+                project=project_id, task=task_id, agent_id=agent_id,
+                t_first_write=t_first_write,
+            )
+        except Exception:
+            pass
+
+    @route('POST', r'/v1/agents/me/wake-status')
+    def agents_me_wake_status(self, ctx):
+        """Bridge reports its own wakeability status to a dedicated per-agent sidecar (kittrial-5bb.637).
+
+        Writes ONLY ``<store_dir>/wake-status/<agent_id>.json`` outside ``store.lock`` (never touches
+        ``http-state.json`` and never emits a success audit event). Validation refusals return 422;
+        lock contention past 1.0 s returns 503 with ``Retry-After: 15``.
+        """
+        import wake_status
+        self.require(ctx, CAP_AGENT_SELF)
+        agent_id = ctx.principal.agent_id
+        if not agent_id:
+            raise forbidden('Only an agent credential may report wake status')
+        payload = ctx.payload if isinstance(ctx.payload, dict) else {}
+        store = self._wake_status_store()
+        try:
+            record, wrote = store.write(agent_id, payload, now=self.service._now())
+        except ValueError as err:
+            raise invalid(str(err)) from None
+        except wake_status.WakeStatusBusy:
+            raise busy('Wake-status store is momentarily busy; retry shortly.', retry_after=15) from None
+        if record.get('last_wake_at'):
+            self._wake_metrics_mark_dispatched(ctx.principal, agent_id, record['last_wake_at'])
+        return 200, {'wake_status': record, 'wrote': wrote, 'links': {'self': '/v1/agents/me'}}
+
+    @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/wake-metrics')
+    def project_wake_metrics(self, ctx):
+        """Coordinator/owner read of wake-latency episodes and nearest-rank percentiles (kittrial-5bb.637)."""
+        import wake_metrics
+        self._project(ctx, CAP_COORDINATE)
+        pid = ctx.params['pid']
+        entries = wake_metrics.load_entries(self._wake_metrics_dir(pid), pid)
+        summary = wake_metrics.summarize(entries)
+        return 200, dict(summary, project=pid, generated_at=now_iso(self.service._now()))
+
+    @route('GET', r'/v1/agents/(?P<aid>' + ID + r')/wake-metrics')
+    def agent_wake_metrics(self, ctx):
+        """Owner/superuser read of one agent's wake-latency episodes across its granted projects."""
+        import wake_metrics
+        self.require(ctx, CAP_AGENTS)
+        aid = ctx.params['aid']
+        agent = self.service.get_agent(ctx.principal, aid)
+        all_entries = []
+        for pid in agent.get('projects') or []:
+            all_entries.extend(wake_metrics.load_entries(self._wake_metrics_dir(pid), pid))
+        summary = wake_metrics.summarize(all_entries, agent_id=aid)
+        return 200, dict(summary, agent=aid, generated_at=now_iso(self.service._now()))
+
     @route('GET', r'/v1/agents/me/next')
     def agents_me_next(self, ctx):
         role_override = validate_agent_role(ctx.query['role']) if 'role' in ctx.query else None
@@ -11520,6 +11759,12 @@ class ApiHandler(BaseHTTPRequestHandler):
         if next_action is None and not projects:
             next_action = {'kind': 'no-project', 'reason': self.NO_PROJECT_NEXT_ACTION, 'actionable': False}
         last_write_at = (self.service.__dict__.get('_agent_last_write_at') or {}).get(agent.get('id'))
+        polled_map = {}
+        for act in attention['actions']:
+            if act.get('actionable') is True and act.get('project') and act.get('task'):
+                polled_map.setdefault(act['project'], []).append(act['task'])
+        if polled_map:
+            self._wake_metrics_mark_polled(agent.get('id'), polled_map)
         return 200, {
             'agent': agent,
             'attention': self._agent_attention_view(agent, attention),
@@ -11692,6 +11937,12 @@ class ApiHandler(BaseHTTPRequestHandler):
         if warnings:
             view['warnings'] = warnings
         self._fold_notes(view, self._notes_waking(ctx.principal), since)
+        polled_wait = {}
+        for r in rows:
+            if isinstance(r, dict) and r.get('project') and r.get('task'):
+                polled_wait.setdefault(r['project'], []).append(r['task'])
+        if polled_wait:
+            self._wake_metrics_mark_polled(agent.get('id'), polled_wait)
         view['agent'] = agent.get('id')
         view['generated_at'] = now_iso(self.service._now())
         view['manual_cadence'] = ('Read this route again to see a change; it never blocks, '
@@ -11856,6 +12107,31 @@ class ApiHandler(BaseHTTPRequestHandler):
         view['projects'] = projects
         view['agent'] = agent.get('id')
         view['generated_at'] = now_iso(self.service._now())
+        # kittrial-5bb.637: fold NOT AWAKE held-task lanes into agent-not-awake trigger (outside store.lock).
+        # Empty group stays out of fingerprint so quiet coordinator waits keep exact baseline fingerprints.
+        not_awake_rows = []
+        if hasattr(self.backend, 'lanes_read'):
+            for project_id in projects:
+                try:
+                    board = self._all_project_lanes(project_id)
+                except Exception:
+                    continue
+                enriched = self._attach_lanes_wake(board.get('items') or [], project_id)
+                for lane in enriched:
+                    if isinstance(lane, dict) and lane.get('agent_not_awake') is True:
+                        row = waiting._not_awake_row(lane)
+                        if len(reads) > 1:
+                            row = dict(row, project=project_id)
+                        not_awake_rows.append(row)
+        if not_awake_rows:
+            sorted_na = waiting._sorted_rows(not_awake_rows)
+            triggers = dict(view.get('triggers') or {})
+            triggers['agent-not-awake'] = sorted_na
+            view['triggers'] = triggers
+            view['items'] = [it for it in (view.get('items') or []) if it.get('trigger') != 'agent-not-awake'] + [
+                dict(r, trigger='agent-not-awake') for r in sorted_na
+            ]
+            view['fingerprint'] = waiting.digest([view['fingerprint'], ['agent-not-awake', sorted_na]])
         self._fold_notes(view, self._notes_waking(ctx.principal), since)
         if since is not None:
             view['changed'] = since != view['fingerprint']
@@ -12143,8 +12419,9 @@ class ApiHandler(BaseHTTPRequestHandler):
         for agent in self.service.list_agents(principal, moment=moment) if agents is None else agents:
             # One read per project for all the agents listed, not one per agent.
             attention = self._agent_attention(principal, agent, many=True, moment=moment)
-            items.append(dict(agent, attention=self._agent_attention_view(agent, attention),
-                              resume_prompt=self._agent_resume_prompt(agent, attention)))
+            item = dict(agent, attention=self._agent_attention_view(agent, attention),
+                        resume_prompt=self._agent_resume_prompt(agent, attention))
+            items.append(self._attach_owner_wake(item, attention))
         return items
 
     @route('GET', r'/v1/agents')
@@ -12183,9 +12460,10 @@ class ApiHandler(BaseHTTPRequestHandler):
         self.require(ctx, CAP_AGENTS, moment=moment)
         agent = self.service.get_agent(ctx.principal, ctx.params['aid'], moment=moment)
         attention = self._agent_attention(ctx.principal, agent, moment=moment)
-        return 200, dict(agent, attention=self._agent_attention_view(agent, attention),
-                         resume_prompt=self._agent_resume_prompt(agent, attention),
-                         generated_at=now_iso(self.service._now()))
+        item = dict(agent, attention=self._agent_attention_view(agent, attention),
+                    resume_prompt=self._agent_resume_prompt(agent, attention),
+                    generated_at=now_iso(self.service._now()))
+        return 200, self._attach_owner_wake(item, attention)
 
     @route('PATCH', r'/v1/agents/(?P<aid>' + ID + r')')
     def agents_update(self, ctx):
@@ -12517,15 +12795,16 @@ class ApiHandler(BaseHTTPRequestHandler):
     @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/agents')
     def project_agents_list(self, ctx):
         self._project(ctx, CAP_PROJECT_ADMIN)
-        items = self.service.list_project_agents(ctx.principal, ctx.params['pid'])
+        items = [self._attach_project_agent_wake(item)
+                 for item in self.service.list_project_agents(ctx.principal, ctx.params['pid'])]
         return 200, {'project': ctx.params['pid'], 'items': items, 'total': len(items),
                      'generated_at': now_iso(self.service._now())}
 
     @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/agents/(?P<aid>' + ID + r')')
     def project_agent_get(self, ctx):
         self._project(ctx, CAP_PROJECT_ADMIN)
-        agent = self.service.get_project_agent(ctx.principal, ctx.params['pid'],
-                                               ctx.params['aid'])
+        agent = self._attach_project_agent_wake(
+            self.service.get_project_agent(ctx.principal, ctx.params['pid'], ctx.params['aid']))
         return 200, {'project': ctx.params['pid'], 'agent': agent,
                      'generated_at': now_iso(self.service._now())}
 
@@ -13634,8 +13913,24 @@ class ApiHandler(BaseHTTPRequestHandler):
                         ctx, self.backend.get_task(ctx.params['pid'], ctx.params['tid']), payload.get('assignee'))
                     return write()
             return write()
-        return self._mutate(ctx,'tasks.assign',ctx.params['pid'],assign,capability=CAP_COORDINATE,
-                            serialize=False,canonical=True,audit_metadata={'task':ctx.params['tid']})
+        prev_assignee = None
+        try:
+            before_task = self.backend.get_task(ctx.params['pid'], ctx.params['tid'])
+            if isinstance(before_task, dict):
+                prev_assignee = before_task.get('assignee')
+        except Exception:
+            pass
+        status, body = self._mutate(ctx,'tasks.assign',ctx.params['pid'],assign,capability=CAP_COORDINATE,
+                                    serialize=False,canonical=True,audit_metadata={'task':ctx.params['tid']})
+        if status < 300:
+            t_ev = (body.get('server_time') if isinstance(body, dict) else None) or now_iso(self.service._now())
+            new_assignee = payload.get('assignee')
+            caller_agent = getattr(ctx.principal, 'agent_id', None)
+            if new_assignee and new_assignee != prev_assignee and new_assignee != caller_agent:
+                self._wake_metrics_record_event(ctx.params['pid'], ctx.params['tid'], new_assignee, 'assignment', t_ev)
+            if prev_assignee and prev_assignee != new_assignee and prev_assignee != caller_agent:
+                self._wake_metrics_record_event(ctx.params['pid'], ctx.params['tid'], prev_assignee, 'reassignment-away', t_ev)
+        return status, body
 
     TASK_CHILD_FIELDS = ('title', 'description', 'type', 'assignee', 'priority')
 
@@ -13807,7 +14102,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         if '\x00' in text:
             raise invalid('A task comment cannot contain NUL')
         tid, pid = ctx.params['tid'], ctx.params['pid']
-        self._refuse_record_anchor(self.backend.get_task(pid, tid), write=True)
+        before_task = self.backend.get_task(pid, tid)
+        self._refuse_record_anchor(before_task, write=True)
         from reserved_comments import check_comment_body
         try:
             check_comment_body(text, 'attachment', actor=ctx.principal.actor, task=tid)
@@ -13826,9 +14122,15 @@ class ApiHandler(BaseHTTPRequestHandler):
                 raise UncertainOutcome()
             public = {'comment': {k: result[k] for k in ('id', 'issue_id', 'author', 'text', 'created_at') if k in result}}
             return public, public
-        return self._mutate(ctx, 'tasks.comment', pid, comment, status=201,
-                            capability=CAP_TASKS, serialize=False, canonical=True,
-                            audit_metadata={'task': tid, 'text_bytes': text_bytes})
+        status, body = self._mutate(ctx, 'tasks.comment', pid, comment, status=201,
+                                    capability=CAP_TASKS, serialize=False, canonical=True,
+                                    audit_metadata={'task': tid, 'text_bytes': text_bytes})
+        if status < 300 and isinstance(before_task, dict):
+            assignee = before_task.get('assignee')
+            if assignee and assignee != getattr(ctx.principal, 'agent_id', None):
+                t_ev = (body.get('server_time') if isinstance(body, dict) else None) or now_iso(self.service._now())
+                self._wake_metrics_record_event(pid, tid, assignee, 'comment-or-note', t_ev)
+        return status, body
 
     @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/tasks')
     def tasks_list(self, ctx):
@@ -16540,9 +16842,26 @@ class ApiHandler(BaseHTTPRequestHandler):
             if payload.get('operation') == 'contribute':
                 result = http_open_items_advice(result, ctx.params['pid'], ctx.params['tid'])
             return result, result
-        return self._mutate(ctx, 'reviews.add', ctx.params['pid'], add, status=201,
-                            capability=capability, serialize=False, canonical=True,
-                            audit_metadata=same_person)
+        status, body = self._mutate(ctx, 'reviews.add', ctx.params['pid'], add, status=201,
+                                    capability=capability, serialize=False, canonical=True,
+                                    audit_metadata=same_person)
+        if status < 300:
+            op = payload.get('operation')
+            t_ev = (body.get('server_time') if isinstance(body, dict) else None) or now_iso(self.service._now())
+            caller_agent = getattr(ctx.principal, 'agent_id', None)
+            if op == 'request-changes':
+                try:
+                    task = self.backend.get_task(ctx.params['pid'], ctx.params['tid'])
+                except Exception:
+                    task = None
+                assignee = task.get('assignee') if isinstance(task, dict) else None
+                if assignee and assignee != caller_agent:
+                    self._wake_metrics_record_event(ctx.params['pid'], ctx.params['tid'], assignee, 'request-changes', t_ev)
+            elif op == 'request-review':
+                reviewer = payload.get('reviewer')
+                if isinstance(reviewer, str) and reviewer and reviewer != caller_agent:
+                    self._wake_metrics_record_event(ctx.params['pid'], ctx.params['tid'], reviewer, 'review-request', t_ev)
+        return status, body
 
     #: Said to somebody whose own party (themselves, their owner, their owner's other agent)
     #: has a standing recommendation for the contribution. It names the two ways on from there.
@@ -17137,6 +17456,15 @@ class ApiHandler(BaseHTTPRequestHandler):
                               carrier_seen=bool(carried.get(row.get('actor'))))
                          if isinstance(row, dict) else row
                          for row in body.get('items') or []]
+        # kittrial-5bb.637: enrich existing held-task lane rows with NOT AWAKE state outside store.lock.
+        # NEVER adds 0-task rows (zero read widening).
+        body['items'] = self._attach_lanes_wake(body['items'], ctx.params['pid'])
+        if isinstance(body.get('flags'), dict):
+            flags = dict(body['flags'])
+            flags['agent_not_awake'] = sum(
+                1 for row in body['items'] if isinstance(row, dict) and row.get('agent_not_awake') is True
+            )
+            body['flags'] = flags
         return 200, body
 
     #: The one body a nudge request takes (kittrial-5bb.413). ``operation_id`` is the retry key of
