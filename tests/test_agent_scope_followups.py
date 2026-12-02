@@ -622,7 +622,9 @@ client.getresponse()
         self.assertTrue(any('unconfirmed=true' in path and 'cursor=' in path for path in seen['reads']))
         filtered = [path for path in seen['reads'] if 'unconfirmed=true' in path]
         self.assertNotIn('cursor=', filtered[0])
-        self.assertTrue(all(limit == 20 for limit in seen['requestedLimits']))
+        # kittrial-5bb.636: the page asks for the route's maximum page, 100 (it asked for 20).
+        self.assertTrue(seen['requestedLimits'])
+        self.assertTrue(all(limit == 100 for limit in seen['requestedLimits']))
 
     def test_failed_revocation_keeps_access_revoked_and_next_save_persists(self):
         aid, secret, made = self.agent(['read'])

@@ -70,8 +70,8 @@ function projectsSeen(page) {
   };
 }
 async function open(ctx) { const page = await view.list(ctx); await settle(); return page; }
-// The superuser lands on Mine: press All (and wait for the full list) before a
-// caller touches another owner's row. Every caller below opens through this.
+// The superuser lands on All since kittrial-5bb.636 (it landed on Mine before); pressing All again is harmless and
+// keeps this independent of the default. Every caller below opens through this.
 async function openAll(ctx) { const page = await open(ctx); const all = choice(page, 'All'); if (all) { await all.dispatch('click'); await settle(); } return page; }
 async function addMember(project, userId, role) {
   const response = await fetch(base + '/v1/projects/' + project + '/members/' + userId, {
