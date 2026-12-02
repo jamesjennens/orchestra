@@ -95,6 +95,9 @@ export const ONLINE_MINUTES = 15;
 export const AGENT_FILTER_KEYS = ['project', 'owner', 'role', 'online', 'notin'];
 export const ownsProject = (project) => Boolean(project) && ['owner', 'superuser'].includes(project.role);
 const ALL = 'all';
+// The route's own maximum page (MAX_PAGE, http_service.py; a larger limit is refused 422): 14 agents, or 100, are on
+// one page (kittrial-5bb.636). The route's cap is not raised.
+export const AGENT_PAGE = 100;
 const projectIdsOf = (raw) => (raw.projects || []).map((p) => (typeof p === 'string' ? p : p && p.id)).filter(Boolean);
 // Online: last_seen_at within ONLINE_MINUTES of `now`. No last_seen_at, or one that cannot be read, is not online.
 export function isOnline(raw, now = Date.now()) {
@@ -112,7 +115,8 @@ export function roleIn(raw, pid, { inProject } = {}) {
   if (Array.isArray(raw.coordinates) && raw.coordinates.some((c) => c && c.project === pid)) return 'coordinator';
   return 'member';
 }
-// The filters, read from the page's query. A key that is absent takes its default: owner `mine`, project the
+// The filters, read from the page's query. A key that is absent takes its default: owner `all` (every agent the
+// server returned for the caller; kittrial-5bb.636 — Mine hid other owners' agents with no visible way to them), project the
 // remembered project when the viewer still holds it, the rest `all`. An explicit `project=all` overrides the
 // remembered one, so "show all" survives a reload.
 export function readAgentFilters(query, { remembered = null, held = [] } = {}) {
@@ -120,13 +124,13 @@ export function readAgentFilters(query, { remembered = null, held = [] } = {}) {
   const project = get('project') || (remembered && held.includes(remembered) ? remembered : ALL);
   const role = ['coordinator', 'member'].includes(get('role')) ? get('role') : ALL;
   const online = ['online', 'quiet'].includes(get('online')) ? get('online') : ALL;
-  return { project, owner: get('owner') || 'mine', role, online, notin: get('notin') === '1' };
+  return { project, owner: get('owner') || ALL, role, online, notin: get('notin') === '1' };
 }
 // The query that says the filters again: only what a reload needs, so an unfiltered page has a bare /agents.
 export function agentFilterQuery(f, { remembered = null } = {}) {
   const q = {};
   if (f.project !== ALL || remembered) q.project = f.project;
-  if (f.owner !== 'mine') q.owner = f.owner;
+  if (f.owner !== ALL) q.owner = f.owner;
   if (f.project !== ALL && f.role !== ALL) q.role = f.role;
   if (f.online !== ALL) q.online = f.online;
   if (f.project !== ALL && f.notin) q.notin = '1';
@@ -389,7 +393,8 @@ export async function list(ctx) {
   let unconfirmedOnly = false;
   let cursor = null;
   // kittrial-5bb.522 slice 3: the filters live in the page's query (ctx.setQuery, slice 1's mechanism), so a
-  // filtered list survives a reload and Back; the Owner choice extends the old Mine/All (default Mine).
+  // filtered list survives a reload and Back; the Owner choice extends the old Mine/All (default All since
+  // kittrial-5bb.636).
   const view = typeof ctx.currentView === 'function' ? ctx.currentView() : null;
   const remembered = typeof ctx.rememberedProject === 'function' ? ctx.rememberedProject() : null;
   const projectById = (pid) => (ctx.projects || []).find((p) => p.id === pid) || null;
@@ -574,9 +579,15 @@ export async function list(ctx) {
     const scopeNote = (ctx.me && ctx.me.superuser && unconfirmedOnly)
       ? h('p', { class: 'small muted', 'data-audit-note': 'true' }, 'Showing every loaded agent (audit view): the Mine filter is off while this box is ticked.') : null;
     const ownerShown = showFilter && !(ctx.me && ctx.me.superuser && unconfirmedOnly);
+    // kittrial-5bb.636: where the list has more than one page, the count and its controls are above the cards as
+    // well as below them, so a clipped list says so where the reader starts.
+    const pager = () => h('div', { class: 'copy-row', 'data-agent-pages': '' },
+      h('span', { class: 'small muted' }, showingParts(f, { me: ctx.me, ownerShown }).length ? `${shown.length} shown on this page of ${data.total} agents` : `${shown.length} shown of ${data.total} agents`),
+      previous.length ? h('button', { type: 'button', onclick: () => { cursor = previous.pop(); load(); } }, 'Previous agents') : null,
+      data.next_cursor ? h('button', { type: 'button', onclick: () => { previous.push(cursor); cursor = data.next_cursor; load(); } }, 'Next agents') : null);
     // A null argument to replaceChildren is inserted as the text "null" by a browser: only real nodes go in.
     host.replaceChildren(...[showFilter ? mineFilter(loaded.items) : null, loaded.items.length ? filtersRow() : null, showingLine(ownerShown), scopeNote,
-      projectOnlyPanel(), notInPanel(), shown.length ? h('div', { class: 'agent-grid' }, shown.map((a) => h('div', { class: 'stack', 'data-agent': a.id }, agentCard(ctx, a, { lean: true }),
+      projectOnlyPanel(), notInPanel(), data.next_cursor || previous.length ? pager() : null, shown.length ? h('div', { class: 'agent-grid' }, shown.map((a) => h('div', { class: 'stack', 'data-agent': a.id }, agentCard(ctx, a, { lean: true }),
       f.project !== ALL ? inLine(a) : null,
       h('details', { class: 'agent-details', 'data-agent-details': a.id, open: needsDetails(a) || pendingReleases.has(a.id) ? true : null },
         h('summary', null, 'Details and settings'),
@@ -586,16 +597,13 @@ export async function list(ctx) {
       h('div', { class: 'panel' }, searchText.trim()
         ? empty('No matching agents', 'No loaded agent matches this filter.')
         : empty('No agents yet', 'Add an agent for each assistant you run — for example a GitHub Copilot chat working in its own folder.'))].filter(Boolean));
-    host.append(h('div', { class: 'copy-row', 'data-agent-pages': '' },
-      h('span', { class: 'small muted' }, showingParts(f, { me: ctx.me, ownerShown }).length ? `${shown.length} shown on this page of ${data.total} agents` : `${shown.length} shown of ${data.total} agents`),
-      previous.length ? h('button', { type: 'button', onclick: () => { cursor = previous.pop(); load(); } }, 'Previous agents') : null,
-      data.next_cursor ? h('button', { type: 'button', onclick: () => { previous.push(cursor); cursor = data.next_cursor; load(); } }, 'Next agents') : null));
+    host.append(pager());
   }
   async function load() {
     let data;
     // The agents' region is busy while it is read, every time (kittrial-5bb.525 e r2), and not after a failure.
     host.setAttribute('aria-busy', 'true');
-    try { data = await ctx.api.agents({ limit: 20, cursor, unconfirmed: unconfirmedOnly ? 'true' : 'false' }); } catch (error) { setPageKey(head, null); host.replaceChildren(errorState(error, load)); return; } finally { host.removeAttribute('aria-busy'); }
+    try { data = await ctx.api.agents({ limit: AGENT_PAGE, cursor, unconfirmed: unconfirmedOnly ? 'true' : 'false' }); } catch (error) { setPageKey(head, null); host.replaceChildren(errorState(error, load)); return; } finally { host.removeAttribute('aria-busy'); }
     const items = data.items;
     lastData = data;
     loaded.items = items;
