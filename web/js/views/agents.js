@@ -7,6 +7,7 @@ import * as setupText from '../agentSetup.js';
 import { expiryLine, extensionButton } from '../credentialLifetime.js';
 import { SESSION_IDLE_WARNING_EVENT } from '../api.js';
 import { historyPanel } from '../agentHistory.js';
+import { loadAllAgents, supersededKeys, newestWorkingKeys, revokeOrder, extendTargets, runBatch, sortAgents, soonestExpiry } from '../agentsBulk.js';
 
 export const ATTENTION = {
   feedback: ['Has feedback to act on', 'warn'],
@@ -524,10 +525,14 @@ export async function list(ctx) {
     const audit = Boolean(unconfirmedOnly && ctx.me && ctx.me.superuser);
     const base = filterAgents(loaded.items, f, { me: ctx.me, ownerShown: !audit && mineShown() });
     if (!searchText.trim()) return base;
-    return base.filter((a) => matchesEntityFilter(searchText, {
-      names: [a.display_name, a.name, a.owner_display_name, a.owner_name],
+    return base.filter((a) => searchMatch(a, searchText));
+  }
+  // kittrial-5bb.630 (C8): the search matches name, owner and machine, the machine only on rows that show it.
+  function searchMatch(a, text) {
+    return matchesEntityFilter(text, {
+      names: [a.display_name, a.name, a.owner_display_name, a.owner_name, ownedBy(ctx, a) ? presentText(a.machine) : null],
       ids: [a.id, ownerId(a)],
-    }));
+    });
   }
   function mineShown() {
     return Boolean(ctx.me && loaded.items.length && (ctx.me.superuser || loaded.multipleOwners));
@@ -563,44 +568,215 @@ export async function list(ctx) {
       previous.length = 0;
       load();
     } }), 'Show agents with inferred or unknown scopes') : null);
+  // kittrial-5bb.630: one table of every agent the caller may read (the whole list, by the same paged route).
+  // Sorting, search and the filters work on the loaded rows; a row opens its details beneath it, built on open, and
+  // its history is read when the details open (cached for the page's life). Bulk actions go one key at a time
+  // through the existing extend and revoke routes.
+  const openRows = new Set();
+  const historyCache = new Map();
+  const selected = new Set();
+  let sort = { column: 'expires', direction: 'ascending' };
+  let bulkReport = null;
+  const SORT_COLUMNS = [['name', 'Name'], ['owner', 'Owner'], ['projects', 'Projects / role'], ['machine', 'Machine'],
+    ['seen', 'Last seen'], ['expires', 'Expires'], ['keys', 'Keys'], ['state', 'State']];
+  const keysManaged = (a) => manages(ctx, a);
+  const historyOf = (aid) => {
+    if (!historyCache.has(aid)) historyCache.set(aid, ctx.api.agentHistory(aid).catch((error) => { historyCache.delete(aid); throw error; }));
+    return historyCache.get(aid);
+  };
+  function hiddenReasons(shown) {
+    // Each active narrowing, with how many rows it alone hides, and its one-click clear.
+    const audit = Boolean(unconfirmedOnly && ctx.me && ctx.me.superuser);
+    const ownerShown = !audit && mineShown();
+    const count = (g, text) => {
+      const base = filterAgents(loaded.items, g, { me: ctx.me, ownerShown });
+      return (text.trim() ? base.filter((a) => searchMatch(a, text)) : base).length;
+    };
+    const out = [];
+    const reason = (label, without, clear) => { const n = count(without.f, without.text) - shown.length; if (n > 0) out.push({ label, n, clear }); };
+    if (ownerShown && f.owner !== ALL) reason(`the Owner filter (${f.owner === 'mine' ? 'Mine' : ownerNameOf(f.owner)})`, { f: { ...f, owner: ALL }, text: searchText }, () => setFilters({ owner: ALL }));
+    if (f.project !== ALL) reason(`the Project filter (${(projectById(f.project) || {}).name || f.project})`, { f: { ...f, project: ALL, role: ALL }, text: searchText }, () => setFilters({ project: ALL, role: ALL }));
+    if (f.project !== ALL && f.role !== ALL) reason('the Role filter', { f: { ...f, role: ALL }, text: searchText }, () => setFilters({ role: ALL }));
+    if (f.online !== ALL) reason('the Online filter', { f: { ...f, online: ALL }, text: searchText }, () => setFilters({ online: ALL }));
+    if (searchText.trim()) reason('the search', { f, text: '' }, () => { searchText = ''; searchInput.value = ''; if (lastData) renderLoaded(lastData); });
+    return out;
+  }
+  function countLine(data, shown, where) {
+    const total = loaded.items.length;
+    const reasons = hiddenReasons(shown);
+    const parts = [h('span', { class: 'small', 'data-agent-count': where },
+      shown.length === total ? `${total} ${total === 1 ? 'agent' : 'agents'}` : `${shown.length} of ${total} agents shown`)];
+    for (const r of reasons) parts.push(h('span', { class: 'small muted', 'data-hidden-by': r.label }, ` · ${r.n} hidden by ${r.label} · `),
+      h('button', { type: 'button', class: 'link', 'data-action': 'clear-narrowing', onclick: r.clear }, 'Show all'));
+    if (data.clipped) parts.push(h('span', { class: 'small muted', 'data-list-clipped': '' }, ` · only the first ${loaded.items.length} agents were read`));
+    else if (data.short) parts.push(h('span', { class: 'small muted', 'data-list-short': '' }, ` · the server counted ${data.total}; reload to read the rest`));
+    return h('div', { class: 'copy-row', 'data-agent-pages': where }, ...parts);
+  }
+  function accountNote() {
+    if (!ctx.me || ctx.me.superuser) return null;
+    const me = ctx.me.display_name || ctx.me.username || 'this account';
+    return h('p', { class: 'small muted', 'data-account-note': '' }, `Only agents owned by ${me} are listed. Agents owned by another account appear when you sign in as that account; a site admin sees all agents.`);
+  }
+  function sortHeader(column, label) {
+    const active = sort.column === column;
+    return h('th', { scope: 'col', class: 'col-' + column, 'aria-sort': active ? sort.direction : 'none' },
+      h('button', { type: 'button', class: 'link', 'data-sort': column, onclick: () => {
+        sort = active ? { column, direction: sort.direction === 'ascending' ? 'descending' : 'ascending' } : { column, direction: 'ascending' };
+        if (lastData) renderLoaded(lastData);
+      } }, label));
+  }
+  function expiresCell(a) {
+    const soonest = soonestExpiry(a);
+    if (soonest === null) return h('td', { class: 'col-expires' }, '—');
+    const warn = credentialsOf(a).some((c) => c.expires_soon && works(c));
+    return h('td', { class: 'col-expires' }, time(new Date(soonest).toISOString()), warn ? [' ', h('span', { class: 'chip warn', 'data-expires-soon': a.id }, 'soon')] : null);
+  }
+  function keysCell(a) {
+    const working = credentialsOf(a).filter(works).length;
+    const old = supersededKeys(a).length;
+    return h('td', { class: 'col-keys' }, String(working), old ? h('span', { class: 'small muted', 'data-old-keys-count': a.id }, ` +${old} old`) : null);
+  }
+  function projectsCell(a) {
+    const names = projectIdsOf(a).map((pid) => (projectById(pid) || {}).name || pid);
+    const role = f.project !== ALL ? roleIn(a, f.project) : null;
+    return h('td', { class: 'col-projects' }, names.length ? names.join(', ') : '—', role ? h('div', { class: 'small muted' }, role === 'coordinator' ? 'coordinator here' : 'member here') : null);
+  }
+  function agentRow(a) {
+    const open = openRows.has(a.id);
+    const tick = keysManaged(a) ? h('input', { type: 'checkbox', 'aria-label': 'Select ' + (a.display_name || a.name), 'data-select': a.id,
+      checked: selected.has(a.id) ? true : null, onchange: (event) => { if (event.target.checked) selected.add(a.id); else selected.delete(a.id); if (lastData) renderLoaded(lastData); } }) : null;
+    return h('tr', { 'data-agent': a.id, class: open ? 'open' : null },
+      h('td', { class: 'col-select' }, tick),
+      h('td', { class: 'col-name' }, h('button', { type: 'button', class: 'link', 'aria-expanded': String(open), 'data-open-row': a.id, onclick: () => {
+        if (openRows.has(a.id)) openRows.delete(a.id); else openRows.add(a.id);
+        if (lastData) renderLoaded(lastData);
+      } }, a.display_name || a.name), a.tool ? h('div', { class: 'small muted' }, a.tool) : null),
+      h('td', { class: 'col-owner', title: ownerId(a) || '' }, a.owner_display_name || a.owner_name || ownerId(a) || '—'),
+      projectsCell(a),
+      h('td', { class: 'col-machine' }, ownedBy(ctx, a) && presentText(a.machine) ? h('bdi', null, shownText(presentText(a.machine))) : '—'),
+      h('td', { class: 'col-seen', title: a.last_seen_at || '' }, a.last_seen_at ? time(a.last_seen_at) : 'never'),
+      expiresCell(a), keysCell(a),
+      h('td', { class: 'col-state' }, attentionChip((a.attention && a.attention.state) || a.attention), a.enabled === false ? [' ', h('span', { class: 'chip' }, 'Disabled')] : null));
+  }
+  function oldKeysBlock(a) {
+    const entries = supersededKeys(a);
+    if (!entries.length) return null;
+    const ticks = new Map(entries.map((e) => [e.credential.id, e.ticked]));
+    const line = (e) => h('li', { 'data-old-key': e.credential.id, 'data-old-kind': e.kind },
+      keysManaged(a) ? h('input', { type: 'checkbox', 'aria-label': 'Revoke ' + e.credential.id, 'data-old-key-tick': e.credential.id, checked: e.ticked ? true : null,
+        onchange: (event) => ticks.set(e.credential.id, event.target.checked) }) : null, ' ',
+      h('code', null, e.credential.id), ' · created ', e.credential.created_at ? time(e.credential.created_at) : 'unknown',
+      ' · last used ', e.credential.last_used ? time(e.credential.last_used) : 'never',
+      ' · ', e.kind === 'a' ? 'no longer works' : `expires ${e.credential.expires_at ? time(e.credential.expires_at) : 'unknown'}`,
+      e.inUse ? h('span', { class: 'chip warn', 'data-in-use': e.credential.id }, ` in use (last used ${time(e.credential.last_used)})`) : null);
+    return h('details', { class: 'deliver', 'data-old-keys': a.id }, h('summary', null, `${entries.length} old ${entries.length === 1 ? 'key' : 'keys'}`),
+      h('ul', { class: 'open-items' }, entries.map(line)),
+      keysManaged(a) ? h('button', { type: 'button', 'data-action': 'revoke-old-keys', onclick: (event) => revokeOld(a, ticks, event.currentTarget) }, 'Revoke old keys') : null);
+  }
+  function detailsRow(a) {
+    // Built only for an open row: the cost of the page no longer grows with every agent's details.
+    const history = manages(ctx, a) ? historyPanel(() => historyOf(a.id)) : null;
+    if (history) history.open = true;
+    return h('tr', { 'data-agent-details-row': a.id }, h('td', { colspan: '9' },
+      h('div', { class: 'stack', 'data-agent': a.id }, agentCard(ctx, a, { lean: true }),
+        f.project !== ALL ? inLine(a) : null,
+        h('div', { class: 'small muted only-narrow' }, `Machine: ${ownedBy(ctx, a) && presentText(a.machine) ? presentText(a.machine) : '—'} · Keys: ${credentialsOf(a).filter(works).length}`),
+        oldKeysBlock(a),
+        h('details', { class: 'agent-details', 'data-agent-details': a.id, open: true },
+          h('summary', null, 'Details and settings'),
+          h('div', { class: 'stack' }, ...agentCardMore(ctx, a), manages(ctx, a) ? editClaimLimit(a) : null, editFolder(a), manages(ctx, a) ? editProjects(a) : null, manages(ctx, a) ? editScopes(a) : null,
+            ownedBy(ctx, a) ? disableAndReleaseBlock(a) : null, history)))));
+  }
+  function bulkBar(shown) {
+    const chosen = shown.filter((a) => selected.has(a.id) && keysManaged(a));
+    const expiring = extendTargets(shown.filter(keysManaged), 'expiring');
+    const bar = h('div', { class: 'copy-row', 'data-bulk': '' },
+      h('button', { type: 'button', 'data-action': 'extend-selected', disabled: chosen.length ? null : true,
+        onclick: (event) => bulkExtend(extendTargets(chosen, 'selected'), event.currentTarget) }, `Extend selected (${chosen.length})`),
+      lastData && lastData.extendAllExpiring ? h('button', { type: 'button', 'data-action': 'extend-all-expiring', disabled: expiring.length ? null : true,
+        onclick: (event) => bulkExtend(expiring, event.currentTarget) }, `Extend all expiring (${expiring.length})`) : null);
+    return bar;
+  }
+  function reportPanel() {
+    if (!bulkReport) return null;
+    const r = bulkReport;
+    return h('section', { class: 'panel', 'data-bulk-result': r.kind, role: 'status' }, h('div', { class: 'panel-body stack' },
+      h('p', null, `${r.done} ${r.kind === 'revoke' ? 'revoked' : 'extended'}, ${r.refused} refused` + (r.notSent ? `, ${r.notSent} not sent` : '')),
+      r.stopped ? h('p', { class: 'small', 'data-bulk-stopped': '' }, `Stopped: ${r.stopped.message || 'not allowed'} (${r.stopped.status}). The rest were not sent.`) : null,
+      h('ul', { class: 'open-items' }, r.results.map((x) => h('li', { 'data-bulk-item': x.entry.credential.id, 'data-bulk-state': x.state },
+        `${x.entry.agent.display_name || x.entry.agent.name} · ${x.entry.credential.id}: `,
+        x.state === 'done' ? (r.kind === 'revoke' ? (x.gone ? 'already gone' : 'revoked') : `extended to ${x.answer && x.answer.credential && x.answer.credential.expires_at ? x.answer.credential.expires_at : 'the new expiry'}`)
+          : x.state === 'refused' ? x.message : 'not sent')))));
+  }
+  const ownersNamed = (agents) => [...new Set(agents.map((a) => a.owner_display_name || ownerId(a) || 'its owner'))];
+  async function bulkExtend(targets, button) {
+    if (!targets.length) return;
+    const owners = ownersNamed(targets.map((t) => t.agent));
+    const ok = await confirmDialog({ title: `Extend ${targets.length} ${targets.length === 1 ? 'key' : 'keys'}?`, confirmLabel: 'Extend',
+      body: h('div', { class: 'stack' },
+        ctx.me && ctx.me.superuser ? h('p', { 'data-confirm-owners': '' }, `Owners: ${owners.join(', ')}`) : null,
+        h('ul', { class: 'open-items' }, targets.map((t) => h('li', { 'data-confirm-key': t.credential.id },
+          `${t.agent.display_name || t.agent.name} · ${t.credential.id} · expires ${t.credential.expires_at || 'unknown'}`)))) });
+    if (!ok) return;
+    if (button) button.disabled = true;
+    const report = await runBatch(targets, (t) => ctx.api.extendAgentCredential(t.agent.id, t.credential.id), { kind: 'extend' });
+    bulkReport = { kind: 'extend', ...report };
+    selected.clear();
+    await load();
+  }
+  async function revokeOld(a, ticks, button) {
+    // A fresh read of this agent first: the set is computed again from what the server says now.
+    let fresh;
+    try { fresh = await ctx.api.agent(a.id); } catch (error) { toast(describe(error)); return; }
+    const entries = revokeOrder(supersededKeys(fresh).filter((e) => ticks.get(e.credential.id) === true || (ticks.get(e.credential.id) === undefined && e.ticked)));
+    if (!entries.length) { toast('No old key is ticked.'); return; }
+    const newest = new Set(newestWorkingKeys(fresh));
+    if (entries.some((e) => newest.has(e.credential.id))) { toast('Refused: the set would include the newest working key.'); return; }
+    const ok = await confirmDialog({ title: `Revoke ${entries.length} old ${entries.length === 1 ? 'key' : 'keys'} of ${fresh.display_name || fresh.name}?`,
+      confirmLabel: 'Revoke', danger: true,
+      body: h('div', { class: 'stack' },
+        ctx.me && ctx.me.superuser ? h('p', { 'data-confirm-owners': '' }, `Owner: ${ownersNamed([fresh]).join(', ')}`) : null,
+        h('ul', { class: 'open-items' }, entries.map((e) => h('li', { 'data-confirm-key': e.credential.id },
+          `${e.credential.id} · ${e.kind === 'a' ? 'no longer works' : 'older working key'}${e.inUse ? ' · IN USE' : ''}`)))) });
+    if (!ok) return;
+    if (button) button.disabled = true;
+    const report = await runBatch(entries.map((e) => ({ agent: fresh, credential: e.credential })),
+      (t) => ctx.api.revokeAgentCredential(t.agent.id, t.credential.id), { kind: 'revoke' });
+    bulkReport = { kind: 'revoke', ...report };
+    await load();
+  }
   function renderLoaded(data) {
     const showFilter = mineShown();
-    const shown = visibleItems();
+    const shown = sortAgents(visibleItems(), sort.column, sort.direction);
     const scopeNote = (ctx.me && ctx.me.superuser && unconfirmedOnly)
       ? h('p', { class: 'small muted', 'data-audit-note': 'true' }, 'Showing every loaded agent (audit view): the Mine filter is off while this box is ticked.') : null;
     const ownerShown = showFilter && !(ctx.me && ctx.me.superuser && unconfirmedOnly);
-    // kittrial-5bb.636: where the list has more than one page, the count and its controls are above the cards as
-    // well as below them, so a clipped list says so where the reader starts.
-    const pager = () => h('div', { class: 'copy-row', 'data-agent-pages': '' },
-      h('span', { class: 'small muted' }, showingParts(f, { me: ctx.me, ownerShown }).length ? `${shown.length} shown on this page of ${data.total} agents` : `${shown.length} shown of ${data.total} agents`),
-      previous.length ? h('button', { type: 'button', onclick: () => { cursor = previous.pop(); load(); } }, 'Previous agents') : null,
-      data.next_cursor ? h('button', { type: 'button', onclick: () => { previous.push(cursor); cursor = data.next_cursor; load(); } }, 'Next agents') : null);
+    for (const a of shown) if (needsDetails(a) || pendingReleases.has(a.id)) openRows.add(a.id);
+    const rows = [];
+    for (const a of shown) { rows.push(agentRow(a)); if (openRows.has(a.id)) rows.push(detailsRow(a)); }
     // A null argument to replaceChildren is inserted as the text "null" by a browser: only real nodes go in.
     host.replaceChildren(...[showFilter ? mineFilter(loaded.items) : null, loaded.items.length ? filtersRow() : null, showingLine(ownerShown), scopeNote,
-      projectOnlyPanel(), notInPanel(), data.next_cursor || previous.length ? pager() : null, shown.length ? h('div', { class: 'agent-grid' }, shown.map((a) => h('div', { class: 'stack', 'data-agent': a.id }, agentCard(ctx, a, { lean: true }),
-      f.project !== ALL ? inLine(a) : null,
-      h('details', { class: 'agent-details', 'data-agent-details': a.id, open: needsDetails(a) || pendingReleases.has(a.id) ? true : null },
-        h('summary', null, 'Details and settings'),
-        h('div', { class: 'stack' }, ...agentCardMore(ctx, a), manages(ctx, a) ? editClaimLimit(a) : null, editFolder(a), manages(ctx, a) ? editProjects(a) : null, manages(ctx, a) ? editScopes(a) : null,
-          ownedBy(ctx, a) ? disableAndReleaseBlock(a) : null,
-          manages(ctx, a) ? historyPanel(() => ctx.api.agentHistory(a.id)) : null))))) :
+      accountNote(), projectOnlyPanel(), notInPanel(), countLine(data, shown, 'top'), reportPanel(), shown.length ? bulkBar(shown) : null,
+      shown.length ? h('div', { class: 'table-wrap agent-table-wrap' }, h('table', { class: 'agent-table' },
+        h('thead', null, h('tr', null, h('th', { scope: 'col', class: 'col-select' }, h('span', { class: 'visually-hidden' }, 'Select')),
+          ...SORT_COLUMNS.map(([c, label]) => sortHeader(c, label)))),
+        h('tbody', null, rows))) :
       h('div', { class: 'panel' }, searchText.trim()
         ? empty('No matching agents', 'No loaded agent matches this filter.')
-        : empty('No agents yet', 'Add an agent for each assistant you run — for example a GitHub Copilot chat working in its own folder.'))].filter(Boolean));
-    host.append(pager());
+        : empty('No agents yet', 'Add an agent for each assistant you run — for example a GitHub Copilot chat working in its own folder.')),
+      countLine(data, shown, 'bottom')].filter(Boolean));
   }
   async function load() {
     let data;
     // The agents' region is busy while it is read, every time (kittrial-5bb.525 e r2), and not after a failure.
     host.setAttribute('aria-busy', 'true');
-    try { data = await ctx.api.agents({ limit: AGENT_PAGE, cursor, unconfirmed: unconfirmedOnly ? 'true' : 'false' }); } catch (error) { setPageKey(head, null); host.replaceChildren(errorState(error, load)); return; } finally { host.removeAttribute('aria-busy'); }
+    try { data = await loadAllAgents(ctx.api, { unconfirmed: unconfirmedOnly }); } catch (error) { setPageKey(head, null); host.replaceChildren(errorState(error, load)); return; } finally { host.removeAttribute('aria-busy'); }
     const items = data.items;
     lastData = data;
     loaded.items = items;
-    // The page response carries one decision for the caller's entire visible roster.
-    loaded.multipleOwners = typeof data.multiple_owners === 'boolean'
-      ? data.multiple_owners : ownersOf(items).length > 1;
-    for (const owner of ownersOf(items)) if (!loaded.owners.includes(owner)) loaded.owners.push(owner);
+    // The response carries one decision for the caller's entire visible roster (.596).
+    loaded.multipleOwners = typeof data.multipleOwners === 'boolean' ? data.multipleOwners : ownersOf(items).length > 1;
+    loaded.owners = ownersOf(items);
     for (const a of items) {
       const name = a.owner_display_name || a.owner_name;
       if (name && ownerId(a) && !loaded.ownerNames.has(ownerId(a))) loaded.ownerNames.set(ownerId(a), name);

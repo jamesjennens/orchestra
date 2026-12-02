@@ -29,7 +29,8 @@ export async function loadAllAgents(api, { unconfirmed = false, maxPages = LIST_
   } while (cursor);
   const items = [...byId.values()];
   return { items, total: total === null ? items.length : total, pages, clipped, short: total !== null && items.length < total,
-    multipleOwners: last && typeof last.multiple_owners === 'boolean' ? last.multiple_owners : null };
+    multipleOwners: last && typeof last.multiple_owners === 'boolean' ? last.multiple_owners : null,
+    extendAllExpiring: Boolean(last && last.extend_all_expiring === true) };
 }
 
 // Superseded keys (the plan's definition, with C1 of the VERIFIED conditions):
