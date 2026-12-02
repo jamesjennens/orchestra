@@ -65,8 +65,9 @@ actors' task comments and native state events, excluding comments attached to ev
 the assignee's latest checkpoint by a different actor from the caller, or the latest checkpoint
 by another actor if there is no such assignee checkpoint. With no eligible checkpoint it
 counts the whole task's matching activity. Unreadable activity has unknown coverage.
-Only plain comments by an authorized director can redirect the assignee. An assignee's
-checkpoint acknowledges earlier directions, including when the assignee is the caller.
+Plain comments by an authorized director can redirect the assignee, including comments on
+the task's native events. An assignee's checkpoint acknowledges earlier directions, including
+when the assignee is the caller.
 
 A caller's comment or checkpoint leaves the opt-in fingerprint unchanged when the trigger
 facts stay the same. A review decision, a verdict that ends a declared lane wait, a change in

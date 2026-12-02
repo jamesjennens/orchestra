@@ -164,6 +164,19 @@ class CoordinatorWaitTests(grants.Grants):
         self.assertEqual(201, saved.status, saved.data)
         self.assertEqual('reviewer', next_actor())
 
+    def test_opt_in_review_count_omits_catalog_records_stored_on_the_task(self):
+        stamp = '2026-09-15T10:00:00Z'
+        plain = {'id': '1', 'author': 'director', 'text': 'A plain task comment', 'created_at': stamp}
+        record = {'id': '2', 'author': 'director', 'text': 'Kind: reference-v1\n{}', 'created_at': stamp}
+        task = {'id': 'task-1', 'assignee': 'holder', 'comments': [plain]}
+        # Feed the count projection an unfiltered row so its own guard is exercised.
+        project_fields = self.backend._coordinator_comment_fields
+        before = project_fields(task, saved=[], unreadable=False, caller='caller')
+        after = project_fields(dict(task, comments=[plain, record]), saved=[], unreadable=False, caller='caller')
+        self.assertEqual(1, before['newer_activity_by_others'])
+        self.assertEqual(1, after['newer_activity_by_others'])
+        self.assertEqual(before, after)
+
     def test_a_raised_fault_wakes_the_coordinator_wait_and_changes_the_fingerprint(self):
         import lane_state
         from requirements import canonical_bytes
@@ -435,14 +448,30 @@ class NativeCoordinatorWaitTests(native.RealStackTests):
             self.assertTrue(row['newer_activity_marker'].startswith(f'{task}-c{recommendation}:'), row)
         with self.subTest(field='other_count'):
             self.assertEqual(1, row['newer_activity_by_others'])
-        annotation = self.bd('comments', 'add', event, 'An annotation on the event', '--json',
-                             actor=self.ids['cora'])
+        self.assertEqual('reviewer', row['next_actor'])
+
+        annotation = self.bd('comments', 'add', event, 'A contributor annotates the event', '--json',
+                             actor=self.ids['casey'])
+        self.assertEqual(0, annotation.returncode, annotation.stderr)
+        quiet = self.wait(after['fingerprint'], comments=True)
+        self.assertFalse(quiet['changed'])
+        self.assertEqual(row, self.review_trigger(quiet, task))
+
+        default = self.wait()
+        self.assertEqual('reviewer', self.review_trigger(default, task)['next_actor'])
+        annotation = self.bd('comments', 'add', event, 'A director asks the holder to check the event',
+                             '--json', actor=self.ids['cora'])
         self.assertEqual(0, annotation.returncode, annotation.stderr)
         annotated = self.wait(after['fingerprint'], comments=True)
-        self.assertEqual(1, self.review_trigger(annotated, task)['newer_activity_by_others'])
-        self.assertEqual(row, self.review_trigger(annotated, task))
+        default_annotated = self.wait(default['fingerprint'])
+        updated = self.review_trigger(annotated, task)
+        self.assertIs(True, default_annotated['changed'])
+        self.assertEqual('assignee', self.review_trigger(default_annotated, task)['next_actor'])
+        self.assertEqual('assignee', updated['next_actor'])
+        self.assertIs(True, annotated['changed'])
+        for field in ('newer_activity', 'newer_activity_by_others', 'newer_activity_marker'):
+            self.assertEqual(row[field], updated[field], field)
         self.assertEqual(after['comments'], annotated['comments'])
-        self.assertFalse(annotated['changed'])
 
     def same_cli_fact(self, comments=False):
         with mock.patch.object(self.backend, '_endpoint', wraps=self.backend._endpoint) as read:

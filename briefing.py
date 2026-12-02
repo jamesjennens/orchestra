@@ -1167,7 +1167,7 @@ def coordinator_comment_baseline(checkpoints, owner, caller):
 def coordinator_comment_fields(row, caller, checkpoint_at=None, coverage='unknown', entries=()):
     """Project just the caller-relative facts for an opted-in coordinator trigger."""
     # Native events belong to their parent task; comments written on them belong
-    # to the event issue. Only activity on this task enters its trigger.
+    # to the event issue. Count and mark activity on this task alone.
     others = [entry for entry in entries if entry.get('issue_id') == row['id']
               and not same_activity_actor(entry.get('author'), caller)]
     newest = max(others, key=entry_order_key, default=None)
@@ -1234,10 +1234,7 @@ def assignee_comment_pending(row, state=None, response=None, full=None, authorit
         acknowledged = None
         if isinstance(response, dict) and same_activity_actor(response.get('author'), owner):
             acknowledged = row['id'] + '-c' + str(response['comment_id'])
-        entries = full['entries']
-        if comment_caller is not None:
-            entries = [entry for entry in entries if entry.get('issue_id') == row['id']]
-        return pending_other_comments(entries, owner, selected, acknowledged, authority=authority,
+        return pending_other_comments(full['entries'], owner, selected, acknowledged, authority=authority,
                                       comment_caller=comment_caller)
     except (ValueError, TypeError, KeyError, StopIteration):
         return False

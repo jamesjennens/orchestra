@@ -124,6 +124,16 @@ class BlockingWaitTests(grants.Grants):
         self.assertEqual(['2', '3'], [p['comment'] for p in waiting.comment_pointers(rows, 'lane')])
         self.assertEqual(['1', '2', '3'], [p['comment'] for p in waiting.comment_pointers(rows, 'lane/review')])
 
+    def test_catalog_record_on_task_does_not_enter_pointer_fingerprint(self):
+        ordinary = {'id': '1', 'author': 'another', 'text': 'A plain task comment'}
+        record = {'id': '2', 'author': 'another', 'text': 'Kind: reference-v1\n{}'}
+        before = waiting.comment_pointers([{'id': 't', 'comments': [ordinary]}], 'caller')
+        after = waiting.comment_pointers([{'id': 't', 'comments': [ordinary, record]}], 'caller')
+        self.assertEqual(['1'], [pointer['comment'] for pointer in after])
+        self.assertEqual(1, after.total)
+        self.assertEqual(waiting.coordinator_view([], {}, before)['fingerprint'],
+                         waiting.coordinator_view([], {}, after)['fingerprint'])
+
     def test_the_newest_comment_wakes_even_when_it_ties_and_falls_out_of_the_bound(self):
         import random
         def rows(tasks):
