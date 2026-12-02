@@ -1316,7 +1316,7 @@ function setupDialog(ctx, source, { secret = null, certificate = null, created =
     role: (same && setupText.BRIDGE_ROLES.includes(same.role) && same.role) || (agent.role === 'reviewer' ? 'reviewer' : 'worker'),
     coordinatorProject: null,
     screen: 'system',
-    stepStartedAt: Date.now(),
+    checkStep: { startedAt: Date.now() },
     checkVerified: false,
     // The fresh secret, while this dialog is open: never stored, never put anywhere but the
     // "Save your secret" screen. Straight after creation it is the dialog's own.
@@ -1729,7 +1729,7 @@ function setupDialog(ctx, source, { secret = null, certificate = null, created =
     const list = plan();
     const index = Math.max(0, Math.min(list.length - 1, list.indexOf(state.screen) + delta));
     state.screen = list[index];
-    state.stepStartedAt = Date.now();
+    state.checkStep = { startedAt: Date.now() };
     state.checkVerified = false;
     wizard.clearError();
     checkStatus.hidden = true;
@@ -1756,7 +1756,8 @@ function setupDialog(ctx, source, { secret = null, certificate = null, created =
       return false;
     }
     if (CHECKED_SCREENS.includes(state.screen) && !state.checkVerified) {
-      if (!(await runCheck())) return false;
+      const step = state.checkStep;
+      if (!(await runCheck()) || !checkIsCurrent(step)) return false;
     }
     go(1);
     return true;
@@ -1801,19 +1802,28 @@ function setupDialog(ctx, source, { secret = null, certificate = null, created =
     const seenStr = String(lastSeen);
     if (baselineLastSeen && seenStr === String(baselineLastSeen)) return false;
     const seenMs = Date.parse(seenStr);
-    if (Number.isNaN(seenMs) || seenMs < state.stepStartedAt) return false;
+    if (Number.isNaN(seenMs) || seenMs < state.checkStep.startedAt) return false;
     if (baselineLastSeen) {
       const baseMs = Date.parse(String(baselineLastSeen));
       if (!Number.isNaN(baseMs) && seenMs <= baseMs) return false;
     }
     return true;
   }
+  function checkIsCurrent(step) {
+    return state.checkStep === step && !disposed && owner.isCurrent();
+  }
   async function runCheck() {
     touchKeepAlive();
+    const step = state.checkStep;
     let latest = null;
     if (ctx && ctx.api && typeof ctx.api.agent === 'function' && payload.agentId) {
-      try { latest = await ctx.api.agent(payload.agentId); } catch (error) { wizard.showError(error); return false; }
+      try { latest = await ctx.api.agent(payload.agentId); }
+      catch (error) {
+        if (checkIsCurrent(step)) wizard.showError(error);
+        return false;
+      }
     }
+    if (!checkIsCurrent(step)) return false;
     const seen = latest && latest.last_seen_at ? String(latest.last_seen_at) : null;
     if (latest && latest.id === payload.agentId && isNewerThanStart(seen)) {
       state.checkVerified = true;
@@ -1910,7 +1920,7 @@ function setupDialog(ctx, source, { secret = null, certificate = null, created =
   dialog.wizard = {
     screen: () => state.screen,
     plan,
-    show(screen) { if (plan().includes(screen)) { state.screen = screen; state.stepStartedAt = Date.now(); state.checkVerified = false; persist(); render(); } },
+    show(screen) { if (plan().includes(screen)) { state.screen = screen; state.checkStep = { startedAt: Date.now() }; state.checkVerified = false; persist(); render(); } },
     next, back: () => go(-1), runCheck, pollOnce, stopPoll, stopKeepAlive, showError: wizard.showError,
     prompt,
   };

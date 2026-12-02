@@ -1147,7 +1147,7 @@ class ProxyAwareSelfCheckCase(unittest.TestCase):
     HEADER = 'header = "Authorization: Bearer SECRET-XYZ-123"'
     PAGE = b'<!DOCTYPE html><html><body><h1>Network Error</h1><p>Operation timed out</p></body></html>'
 
-    def serve(self, kind, requests=None):
+    def serve(self, kind, requests=None, certificate=None):
         import http.server
         page = self.PAGE
 
@@ -1182,20 +1182,28 @@ class ProxyAwareSelfCheckCase(unittest.TestCase):
 
         server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
         server.daemon_threads = True
+        if certificate:
+            tls = server_context(*certificate)
+            server.socket = tls.wrap_socket(server.socket, server_side=True)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
-        return 'http://127.0.0.1:%d' % server.server_address[1]
+        scheme = 'https' if certificate else 'http'
+        return '%s://127.0.0.1:%d' % (scheme, server.server_address[1])
 
-    def commands(self, server):
+    def commands(self, server, *, custom_certificate=False):
         node = shutil.which('node')
         if not node:
             self.skipTest('node is not installed')
         script = ("const m = await import(process.argv[1]);"
                   "const p = m.secretlessPayload({agent:{id:'a',name:'Kestrel',projects:['p1']}}, process.argv[2]);"
-                  "console.log(JSON.stringify({check: m.checkCommands(p), test: m.testCommands(p),"
-                  " sentence: m.proxySentence(process.argv[2])}))")
-        out = run_node_module(self, node, script, SETUP_JS.as_uri(), server)
+                  "const hasCertificate = process.argv[3] === 'cert';"
+                  "const comments = m.credentialCommentLines(p.server, 'AB:CD:EF');"
+                  "const writer = hasCertificate ? m.credentialFileCommand(p.secretFile, comments,"
+                  "{certFile:p.certificateFile, hasCertificate, server:p.server, fromPending:true}) : null;"
+                  "console.log(JSON.stringify({check: m.checkCommands(p, {hasCertificate}), test: m.testCommands(p),"
+                  " sentence: m.proxySentence(p.server), writer}))")
+        out = run_node_module(self, node, script, SETUP_JS.as_uri(), server, 'cert' if custom_certificate else 'plain')
         self.assertEqual(0, out.returncode, out.stderr)
         return json.loads(out.stdout)
 
@@ -1265,6 +1273,37 @@ class ProxyAwareSelfCheckCase(unittest.TestCase):
                     self.assertNotEqual(0, done.returncode)
                     self.assertIn('curl exit 63', done.stderr)
                     self.assertLess(len(done.stdout + done.stderr), 1024)
+
+    @unittest.skipUnless(os.name == 'posix' and BASH and OPENSSL and shutil.which('curl'),
+                         'needs a POSIX shell, curl and OpenSSL')
+    def test_setup_creates_and_checks_a_tls_verified_curlrc(self):
+        home = unique_dir('vscode-tlscheck-')
+        self.addCleanup(shutil.rmtree, home, ignore_errors=True)
+        requests = []
+        certificate = make_cert(home, 'server', 'localhost')
+        server = self.serve('valid', requests, certificate=certificate)
+        commands = self.commands(server, custom_certificate=True)
+        local_certificate = home / '.orchestra-agent-kestrel.crt'
+        shutil.copyfile(certificate[0], local_certificate)
+        pending = home / '.orchestra-agent-kestrel.curlrc.pending'
+        pending.write_text(self.HEADER + '\n', encoding='utf-8')
+        env = dict(os.environ, HOME=str(home))
+        subprocess.run([BASH, '-c', commands['writer']['posix']], env=env, cwd=home,
+                       check=True, capture_output=True, text=True, timeout=120)
+        check = [BASH, '-c', commands['check']['posix']]
+        verified = subprocess.run(check, env=env, cwd=home, check=True,
+                                  capture_output=True, text=True, timeout=120)
+        self.assertEqual('a', json.loads(verified.stdout)['agent']['id'])
+        self.assertEqual([('/v1/agents/me', 'Bearer SECRET-XYZ-123')], requests)
+        self.assertNotIn('SECRET-XYZ-123', verified.stdout + verified.stderr)
+
+        # An unrelated certificate leaves the HTTPS connection untrusted.
+        wrong_certificate, _ = make_cert(home, 'different', 'localhost')
+        shutil.copyfile(wrong_certificate, local_certificate)
+        refused = subprocess.run(check, env=env, cwd=home, capture_output=True, text=True, timeout=120)
+        self.assertNotEqual(0, refused.returncode)
+        self.assertIn('curl exit 60', refused.stderr)
+        self.assertEqual(1, len(requests))
 
     def test_an_html_503_from_a_proxy_is_the_one_sentence(self):
         server = self.serve('html503')

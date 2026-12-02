@@ -7139,7 +7139,6 @@ def http_restore_hold(root,args):
 
 def _agent_credential_bulk_plan(service, moment, raw):
     """Group eligible keys by agent and select only an unambiguous raw issuance winner."""
-    import math
     from http_auth import AGENT_CREDENTIAL_DAYS_MAX, HttpError, now_iso
 
     candidates = {}
@@ -7158,17 +7157,27 @@ def _agent_credential_bulk_plan(service, moment, raw):
                 or not isinstance(owner, dict) or owner.get('disabled') or key.get('id') != credential_id
                 or key.get('user_id') != agent.get('owner') or key.get('project_id') is not None):
             refused.append(dict(row, reason='ineligible'))
-        elif key.get('revoked'):
+            continue
+        if key.get('revoked'):
             refused.append(dict(row, reason='revoked'))
-        elif not service._credential_live(key, moment):
+            continue
+        issued_raw = service._credential_age(key)[0]
+        try:
+            if type(issued_raw) not in (int, float) or issued_raw <= 0:
+                raise ValueError('Missing or invalid raw issuance time')
+            service._validate_agent_expiry_stamps(issued_raw)
+        except (ValueError, HttpError):
+            refused.append(dict(row, reason='cannot-order'))
+            continue
+        try:
+            live = service._credential_live(key, moment)
+        except (ValueError, TypeError, OverflowError):
+            refused.append(dict(row, reason='ineligible'))
+            continue
+        if not live:
             refused.append(dict(row, reason='expired'))
-        else:
-            issued_raw = service._credential_age(key)[0]
-            if (type(issued_raw) not in (int, float) or issued_raw <= 0
-                    or isinstance(issued_raw, float) and not math.isfinite(issued_raw)):
-                refused.append(dict(row, reason='cannot-order'))
-                continue
-            candidates.setdefault(agent_id, []).append((issued_raw, agent, key))
+            continue
+        candidates.setdefault(agent_id, []).append((issued_raw, agent, key))
 
     eligible, updates, bindings = [], {}, []
     for agent_id, keys in sorted(candidates.items()):

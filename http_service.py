@@ -9603,8 +9603,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         The same secret-free shape both ``GET /v1/sessions/current`` and
         ``GET /v1/agents/me`` answer (kittrial-5bb.294 item 1). A worker credential has
         no agent identity and no view, exactly as before; an agent credential reads its
-        own stored deadline, capped at 366 days from issuance on read (item 4). This
-        never looks at any other credential.
+        own stored deadline, capped at 366 days from the last legitimate write on read
+        (item 4). This never looks at any other credential.
         """
         credential_id = getattr(principal, 'credential_id', None)
         credential = self.service.state['credentials'].get(credential_id) if credential_id else None

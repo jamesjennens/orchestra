@@ -1019,6 +1019,19 @@ class BulkAgentCredentialExtensionTests(unittest.TestCase):
         self.assertEqual(http_auth.now_iso(self.tick[0] + 365 * self.DAY), row['proposed_expiry'])
         self.assertIn((old, 'superseded'), [(row['credential_id'], row['reason']) for row in preview['refused']])
 
+    def test_agent_credential_bulk_refuses_ambiguous_and_unrepresentable_issue_times(self):
+        agent, first = self.pair('Tied issue')
+        second = self.another(agent)
+        keys = self.service.state['credentials']
+        keys[first]['agent_issued_raw'] = keys[second]['agent_issued_raw']
+        _, damaged = self.pair('Unreadable issue')
+        keys[damaged]['agent_issued_raw'] = 1e20
+        self.store.save()
+        preview = self.result('--dry-run')
+        self.assertEqual([], preview['eligible'])
+        self.assertEqual({first, second, damaged}, {
+            row['credential_id'] for row in preview['refused'] if row['reason'] == 'cannot-order'})
+
     def test_agent_credential_bulk_write_uses_both_clocks_and_audits_each_target(self):
         _, one = self.pair('First bulk target')
         _, two = self.pair('Second bulk target')

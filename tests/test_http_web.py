@@ -2365,6 +2365,8 @@ console.log(JSON.stringify({
             'backHiddenOnTheFirstScreen',
             'backRetracesTheShortPath',
             'checkHoldsNextUntilSeen',
+            'checkKeepsExpectedAgent',
+            'earlierScreenCheckCannotAdvance',
             'checkPassesOnceSeen',
             'choiceKeepsTheSameRadioSoFocusStays',
             'confirmationIsAboveTheWizard',

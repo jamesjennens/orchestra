@@ -2988,8 +2988,11 @@ class Service:
         soon = bool(working and remaining is not None and warning and remaining <= warning * 86400)
         view = {'id': credential['id'], 'expires_at': now_iso(deadline) if deadline is not None else None,
                 'working': bool(working), 'revoked': bool(credential.get('revoked')), 'expires_soon': soon}
-        if self._extended_agent_warning_policy(policy):
-            level = ('urgent' if urgent and soon and remaining <= urgent * 86400 else 'warning' if soon else None)
+        attention = self._extended_agent_warning_policy(policy)
+        if attention or warning != 7:
+            level = None
+            if attention and soon:
+                level = 'urgent' if urgent and remaining <= urgent * 86400 else 'warning'
             view.update(agent_credential_warning_days=warning, agent_credential_urgent_days=urgent,
                         expiry_warning=level)
         return view

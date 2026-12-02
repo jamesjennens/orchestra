@@ -4462,8 +4462,10 @@ band and **Extend existing credential**. Warnings use the earlier remaining time
 monotone and raw clocks. Home shows warnings at 14 days and marks them urgent at three
 days. Office retains its seven-day indicator by default. Existing credential views can
 carry `agent_credential_warning_days`, `agent_credential_urgent_days` and `expiry_warning`
-when Home or a customized saved warning policy is active. A credential’s new warning
-fields are scoped to its own expiry. The existing owner and project-owner views carry
+when Home, a customized saved warning policy or a shorter legacy Office lifetime is
+active. A shorter legacy Office lifetime caps the display threshold and keeps the
+Office indicator. It does not add a My work attention entry. A credential’s new
+warning fields are scoped to its own expiry. The existing owner and project-owner views carry
 their permitted expiry data in the same response.
 
 **My work** includes the current warnings for the agent’s owner and, within existing
@@ -4488,12 +4490,16 @@ stamp and still caps. The store is never rewritten by a read. The stamp lives in
 store as the expiry and is exactly as editable: this stops careless or stale edits, not a
 host user who can rewrite the state, and there is deliberately no HMAC tamper evidence.
 
+A release from before the credential write stamp cannot enforce the 366-day cap.
+Project-owner credential rows expose only ID, expiry, working/revoked status and
+warning, never labels, hashes, scopes, directories, other grants or secrets.
+
 ### Stopped-service operator extension
 
 Run the host fallback on the Linux installation from the operator account while the
 web service is stopped. The command checks the runtime lock and the HTTP process.
-Use an actor from `operators` in
-`deployment.private.json` and the same reason for the preview and apply.
+Use an actor from `operators` in `deployment.private.json` and give the same reason
+for the preview and apply.
 
 ```sh
 python3 admin.py --root RUNTIME agent-credentials-extend-all --actor OPERATOR --reason 'Extend the Home rollout cohort' --dry-run
@@ -4503,17 +4509,14 @@ python3 admin.py --root RUNTIME agent-credentials-extend-all --actor OPERATOR --
 The dry run lists the agent, key ID, current expiry and proposed expiry. It lists
 revoked, expired, ineligible, superseded and unordered keys separately. Ordering uses
 original raw issuance alone. A missing raw issuance value or tie blocks that choice.
+The preview may advance the shared monotone clock in its sidecar. Credential and audit
+writes occur on apply.
 The apply step rechecks the selected keys and records the later of the existing deadline
 or 365 days from the current clocks. Repeat the dry run if the targets change. One
 atomic save records the extensions and a separate audit entry per key. A replay of
 the same preview uses the saved audit result and leaves the deadlines alone. The tool
 uses the installation’s configured state path and the same stopped-service guard as
 HTTP-state restore. It refuses a batch too large to retain all its per-key audit entries.
-
-Rolling back to the released kit removes the cap entirely, because that kit does not
-know the write stamp.
-Project-owner credential rows expose only ID, expiry, working/revoked status and
-warning, never labels, hashes, scopes, directories, other grants or secrets.
 
 ### A superuser creating for another account
 

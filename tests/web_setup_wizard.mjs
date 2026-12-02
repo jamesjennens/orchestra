@@ -117,6 +117,10 @@ const api = createApi(async (method, path, _headers, text) => {
   }
   if (method === 'GET' && path === '/v1/agents/agent_1') {
     agentReads += 1;
+    if (server.onAgentRead) {
+      const response = await server.onAgentRead();
+      if (response) return response;
+    }
     if (server.failAgentReread) {
       return { status: 500, data: { error: { code: 'internal_error', message: 'Database read failed' }, request_id: 'req_reread_500' } };
     }
@@ -324,6 +328,20 @@ await d.wizard.next();
 const check = attr(d, 'data-wizard-check-status', 'true')[0];
 out.checkHoldsNextUntilSeen = screenOf(d) === 'vscode' && check.hidden === false && button(d, 'skip-check').hidden === false
   && /Orchestra has not seen Kestrel since this screen opened\. Run “Orchestra Bridge: Set up” in VS Code, then click Next again\./.test(check.textContent);
+server.onAgentRead = async () => ({ status: 200, data: {
+  id: 'other_agent', last_seen_at: new Date(Date.now() + 1000).toISOString(),
+} });
+await d.wizard.next();
+out.checkKeepsExpectedAgent = screenOf(d) === 'vscode' && check.hidden === false;
+let releaseCheck;
+server.onAgentRead = () => new Promise((resolve) => { releaseCheck = resolve; });
+const priorScreen = d.wizard.next();
+await tick();
+d.wizard.show('secret');
+d.wizard.show('vscode');
+releaseCheck({ status: 200, data: { id: 'agent_1', last_seen_at: new Date(Date.now() + 1000).toISOString() } });
+out.earlierScreenCheckCannotAdvance = await priorScreen === false && screenOf(d) === 'vscode';
+server.onAgentRead = null;
 server.lastSeen = new Date(Date.now() + 1000).toISOString();
 await d.wizard.next();
 out.checkPassesOnceSeen = screenOf(d) === 'resume';

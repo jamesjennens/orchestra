@@ -109,6 +109,15 @@ class LifetimeSettings(unittest.TestCase):
         self.assertEqual(('home', 'legacy-launch', 30), tuple(legacy.agent_credential_policy()[k] for k in (
             'profile', 'source', 'agent_credential_days')))
 
+    def test_short_legacy_office_lifetime_caps_the_display_without_adding_attention(self):
+        legacy, _ = self.launched('--agent-credential-days', '1')
+        moment = legacy._expiry_now()
+        key = dict(legacy._agent_expiry_metadata(moment), id='cred_fixture', agent_id='agent_fixture')
+        expiry = legacy.agent_credential_expiry_view(key, moment=moment)
+        self.assertTrue(expiry['expires_soon'])
+        self.assertEqual(1, expiry['agent_credential_warning_days'])
+        self.assertIsNone(expiry['expiry_warning'])
+
     @unittest.skipIf(os.name == 'nt', 'office supervisor uses POSIX fcntl')
     def test_saved_policy_reports_an_ignored_later_office_override(self):
         import office_service
