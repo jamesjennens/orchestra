@@ -590,7 +590,7 @@ client.getresponse()
         self.assertEqual((0, []), (private.data['total'], private.data['items']))
         self.assertNotEqual(other_id, self.owner_id)
 
-    def test_actual_page_requests_filtered_pages_and_previous_next(self):
+    def test_actual_page_reads_every_page_and_the_filtered_list_whole(self):
         from test_http_web import run_node_module
         node = shutil.which('node')
         if not node:
@@ -610,18 +610,28 @@ client.getresponse()
                                'http://127.0.0.1:%d' % self.port, self.admin, self.owner_id)
         self.assertEqual(0, done.returncode, done.stderr[-3000:])
         seen = json.loads(done.stdout.strip().splitlines()[-1])
-        self.assertEqual(2, len(seen['first']))
-        self.assertEqual(2, len(seen['second']))
-        self.assertFalse(set(seen['first']) & set(seen['second']))
-        self.assertEqual(seen['first'], seen['back'])
-        self.assertEqual(set(ids[1:]), set(seen['filteredFirst'] + seen['filteredSecond']))
+        # kittrial-5bb.630: the Previous/Next buttons are gone; the page reads the whole list by following
+        # next_cursor (the harness forces a page of 2, so several cursors are followed) and shows each agent once.
+        self.assertEqual(len(seen['first']), len(set(seen['first'])))
+        self.assertTrue(set(ids) <= set(seen['first']))
+        self.assertGreater(len(seen['first']), 2)
+        self.assertFalse([b for b in seen['buttons'] if b in ('Next agents', 'Previous agents')])
+        # the audit view reads unconfirmed=true, also whole
+        self.assertEqual(set(ids[1:]), set(seen['filteredFirst']))
+        self.assertEqual(len(seen['filteredFirst']), len(set(seen['filteredFirst'])))
         agent_reads = [path for path in seen['reads'] if path.startswith('/v1/agents?')]
         self.assertEqual(['/v1/accounts'], [path for path in seen['reads'] if path not in agent_reads])
         self.assertTrue(agent_reads)
+        # the harness wraps the api to page by 2 on the wire
         self.assertTrue(all('limit=2' in path for path in agent_reads))
-        self.assertTrue(any('unconfirmed=true' in path and 'cursor=' in path for path in seen['reads']))
-        filtered = [path for path in seen['reads'] if 'unconfirmed=true' in path]
+        plain = [path for path in agent_reads if 'unconfirmed=true' not in path]
+        filtered = [path for path in agent_reads if 'unconfirmed=true' in path]
+        self.assertGreater(len(plain), 1)
+        self.assertNotIn('cursor=', plain[0])
+        self.assertTrue(all('cursor=' in path for path in plain[1:]))
+        self.assertGreater(len(filtered), 1)
         self.assertNotIn('cursor=', filtered[0])
+        self.assertTrue(all('cursor=' in path for path in filtered[1:]))
         # kittrial-5bb.636: the page asks for the route's maximum page, 100 (it asked for 20).
         self.assertTrue(seen['requestedLimits'])
         self.assertTrue(all(limit == 100 for limit in seen['requestedLimits']))

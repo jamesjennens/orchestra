@@ -69,7 +69,14 @@ function projectsSeen(page) {
     }),
   };
 }
-async function open(ctx) { const page = await view.list(ctx); await settle(); return page; }
+// kittrial-5bb.630: the cards live in a details row; open every row that is not open yet.
+async function openRows(page) {
+  for (const b of page.all((e) => e.attributes['data-open-row'] !== undefined)) {
+    if (b.attributes['aria-expanded'] !== 'true') await b.dispatch('click');
+  }
+  await settle();
+}
+async function open(ctx) { const page = await view.list(ctx); await settle(); await openRows(page); return page; }
 // The superuser lands on All since kittrial-5bb.636 (it landed on Mine before); pressing All again is harmless and
 // keeps this independent of the default. Every caller below opens through this.
 async function openAll(ctx) { const page = await open(ctx); const all = choice(page, 'All'); if (all) { await all.dispatch('click'); await settle(); } return page; }

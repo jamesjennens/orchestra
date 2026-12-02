@@ -206,6 +206,13 @@ const ctx = {
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
 const openDialogs = () => body.all((e) => e.tagName === 'DIALOG' && e.open === true);
+// kittrial-5bb.630: the cards live in a details row; open every row that is not open yet.
+async function openRows(page) {
+  for (const b of page.all((e) => e.attributes['data-open-row'] !== undefined)) {
+    if (b.attributes['aria-expanded'] !== 'true') await b.dispatch('click');
+  }
+  await new Promise((r) => setTimeout(r, 100));
+}
 async function openWizard() {
   for (const d of openDialogs()) await d.close();
   await setupWizardPage(ctx);
@@ -1297,6 +1304,7 @@ out.pastedSecretRuleInTheGuideAndPrompt = setupText.agentGuide(rulePayload, {}).
     const openCardSecretDialog = async () => {
       const cardPage = await agentsList({ ...ctx, api: cardApi, render() {}, refreshProjects: async () => {} });
       await new Promise((r) => setTimeout(r, 50));
+      await openRows(cardPage); // kittrial-5bb.630
       const scopeForm = cardPage.all((e) => e.tagName === 'FORM' && e.all((b) => b.tagName === 'BUTTON' && b.textContent === 'Save and issue a new secret').length > 0)[0];
       const cardSubmit = scopeForm.dispatch('submit');
       await tick();
@@ -1636,6 +1644,7 @@ out.pastedSecretRuleInTheGuideAndPrompt = setupText.agentGuide(rulePayload, {}).
       includeNewInList = true;
       const listAfterCreate = await agentsList({ ...ctx, api: cardApi, render() {}, refreshProjects: async () => {} });
       await new Promise((r) => setTimeout(r, 50));
+      await openRows(listAfterCreate); // kittrial-5bb.630: the card is in the opened details row
       includeNewInList = false;
       const setupFolderBtn = listAfterCreate.all((e) => e.tagName === 'BUTTON' && e.getAttribute('aria-label') === 'Set up the folder for Heron')[0];
       if (setupFolderBtn) {
@@ -1760,6 +1769,7 @@ out.pastedSecretRuleInTheGuideAndPrompt = setupText.agentGuide(rulePayload, {}).
         const p = await agentsList(rotCardCtx);
         body.appendChild(p);
         await tick(); await tick(); await tick();
+        await openRows(p); // kittrial-5bb.630
         const sForm = p.all((e) => e.tagName === 'FORM' && e.all((b) => b.tagName === 'BUTTON' && b.textContent === 'Save and issue a new secret').length > 0)[0];
         if (sForm) {
           const sub = sForm.dispatch('submit');
@@ -2026,6 +2036,7 @@ out.pastedSecretRuleInTheGuideAndPrompt = setupText.agentGuide(rulePayload, {}).
       const appBaseListeners = listenerCount();
       // Open wizard with secret showing on #/agents:
       store.clear();
+      await openRows(appRoot); // kittrial-5bb.630: the card is in the opened details row
       const scopeFormApp = appRoot.all((e) => e.tagName === 'FORM' && e.all((b) => b.tagName === 'BUTTON' && b.textContent === 'Save and issue a new secret').length > 0)[0];
       if (scopeFormApp) {
         const sub = scopeFormApp.dispatch('submit');
@@ -2154,7 +2165,9 @@ out.pastedSecretRuleInTheGuideAndPrompt = setupText.agentGuide(rulePayload, {}).
         await new Promise((r) => setTimeout(r, 60));
       };
       const addAgentForm = () => appRoot.all((e) => e.tagName === 'FORM' && e.querySelector('#a-name'))[0];
-      const rotationForm = () => appRoot.all((e) => e.tagName === 'FORM' && e.all((b) => b.tagName === 'BUTTON' && b.textContent === 'Save and issue a new secret').length > 0)[0];
+      // kittrial-5bb.630: the card is in a details row; open the rows (not yet open) before looking for it.
+      const rotationForm = async () => { await openRows(appRoot); return rotationFormNow(); };
+      const rotationFormNow = () => appRoot.all((e) => e.tagName === 'FORM' && e.all((b) => b.tagName === 'BUTTON' && b.textContent === 'Save and issue a new secret').length > 0)[0];
       const clearAnyOpenDialogs = async () => {
         for (const open of openDialogs()) {
           const cancelBtn = open.all((b) => b.tagName === 'BUTTON' && b.textContent === 'Cancel')[0];
@@ -2236,7 +2249,7 @@ out.pastedSecretRuleInTheGuideAndPrompt = setupText.agentGuide(rulePayload, {}).
       // (e4) Card rotation leaving while 'Set what it may do and issue a new secret?' confirmDialog is open:
       await goTo('#/agents');
       issueCredentialCalls = 0;
-      const fRotConf = rotationForm();
+      const fRotConf = await rotationForm();
       const subRotConf = fRotConf.dispatch('submit');
       await new Promise((r) => setTimeout(r, 40));
       const rotConfirmShown = openDialogs().length === 1 && openDialogs()[0].textContent.includes('Set what it may do and issue a new secret?');
@@ -2276,7 +2289,7 @@ out.pastedSecretRuleInTheGuideAndPrompt = setupText.agentGuide(rulePayload, {}).
         });
         if (holdPost) delayIssuePost = new Promise((resolve) => { release = resolve; });
         else delayCertGet = new Promise((resolve) => { release = resolve; });
-        const fRotFlight = rotationForm();
+        const fRotFlight = await rotationForm();
         const subRotFlight = fRotFlight.dispatch('submit');
         await new Promise((r) => setTimeout(r, 30));
         const rotFlightConfirm = openDialogs().at(-1);
@@ -2404,7 +2417,7 @@ out.pastedSecretRuleInTheGuideAndPrompt = setupText.agentGuide(rulePayload, {}).
         });
         if (holdPost) delayIssuePost = new Promise((resolve) => { release = resolve; });
         else delayCertGet = new Promise((resolve) => { release = resolve; });
-        const fRotLost = rotationForm();
+        const fRotLost = await rotationForm();
         const subRotLost = fRotLost.dispatch('submit');
         await new Promise((r) => setTimeout(r, 30));
         const rotLostConfirm = openDialogs().at(-1);
