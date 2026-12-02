@@ -749,6 +749,100 @@ console.log(JSON.stringify({text:host.textContent,made}));"""
         self.assertIn("projectSections(current).map(", source)
         self.assertIn("['program', '/p/{pid}/program']", (KIT / 'web/js/routes.js').read_text(encoding='utf-8'))
 
+    def _attribution_sections(self):
+        pending_attr = 'written by host operator ops on behalf of area north'
+        accepted_attr = 'written by host operator ops2 on behalf of area north'
+        views_verified = [
+            {'key': 'iface.pending.v1', 'lifecycle': 'accepted', 'replacement': None,
+             'record': {'key': 'iface.pending.v1', 'name': 'Pending Host Draft', 'revision': 1, 'state': 'accepted'},
+             'proposed': {'key': 'iface.pending.v1', 'name': 'Pending Host Draft', 'revision': 2,
+                          'state': 'accepted', 'attribution': pending_attr},
+             'proposed_attribution': pending_attr, 'proposed_attribution_verified': True},
+            {'key': 'iface.accepted.v1', 'lifecycle': 'accepted', 'replacement': None,
+             'record': {'key': 'iface.accepted.v1', 'name': 'Accepted Host Rev', 'revision': 3,
+                        'state': 'accepted', 'attribution': accepted_attr},
+             'attribution': accepted_attr, 'attribution_verified': True, 'proposed': None},
+            {'key': 'iface.plain.v1', 'lifecycle': 'accepted', 'replacement': None,
+             'record': {'key': 'iface.plain.v1', 'name': 'Plain', 'revision': 1, 'state': 'accepted'},
+             'proposed': None},
+        ]
+        views_removed = [
+            dict(views_verified[0], proposed_attribution_verified=False),
+            dict(views_verified[1], attribution_verified=False),
+            views_verified[2],
+        ]
+        section = program_view.interfaces_section(views_verified, [], True, lambda r: ['compatibility-unverified'], 0)
+        section_removed = program_view.interfaces_section(views_removed, [], True, lambda r: ['compatibility-unverified'], 0)
+        return pending_attr, accepted_attr, section, section_removed
+
+    def test_program_view_shows_pending_draft_and_attribution_verified(self):
+        """kittrial-pscp r2/r3/r4 (Opus S5 + codexrev SHOULD 2): pure-Python program_view
+        interfaces_section surfaces pending_draft, attribution, and verification status (never skips)."""
+        pending_attr, accepted_attr, section, section_removed = self._attribution_sections()
+        by_key = {row['key']: row for row in section['items']}
+        by_key_removed = {row['key']: row for row in section_removed['items']}
+        self.assertEqual({'revision': 2, 'attribution': pending_attr, 'attribution_verified': True},
+                         by_key['iface.pending.v1']['pending_draft'])
+        self.assertIsNone(by_key['iface.pending.v1']['attribution'])
+        self.assertIsNone(by_key['iface.pending.v1']['attribution_verified'])
+        self.assertEqual(accepted_attr, by_key['iface.accepted.v1']['attribution'])
+        self.assertTrue(by_key['iface.accepted.v1']['attribution_verified'])
+        self.assertIsNone(by_key['iface.accepted.v1']['pending_draft'])
+        self.assertIsNone(by_key['iface.plain.v1']['attribution'])
+        self.assertIsNone(by_key['iface.plain.v1']['attribution_verified'])
+        self.assertIsNone(by_key['iface.plain.v1']['pending_draft'])
+        self.assertFalse(by_key_removed['iface.pending.v1']['pending_draft']['attribution_verified'])
+        self.assertFalse(by_key_removed['iface.accepted.v1']['attribution_verified'])
+        self.assertNotEqual(by_key['iface.pending.v1'], by_key_removed['iface.pending.v1'])
+        self.assertNotEqual(by_key['iface.accepted.v1'], by_key_removed['iface.accepted.v1'])
+        program_isolation.assert_interfaces_section_hidden(self, section, {'south'})
+        program_isolation.assert_interfaces_section_hidden(self, section_removed, {'south'})
+
+    def test_program_view_and_table_show_pending_draft_and_attribution(self):
+        """kittrial-pscp r2/r3/r4 (Opus S5 + codexrev SHOULD 2): web/js/views/program.js renders
+        pending_draft, attribution, and [unverified] qualifiers as DOM text nodes."""
+        import shutil
+        import test_http_web
+        pending_attr, accepted_attr, section, section_removed = self._attribution_sections()
+        node = shutil.which('node')
+        if not node:
+            self.skipTest('node is not installed')
+        code = """await import(process.argv[1]);
+const view=await import(process.argv[2]);
+const payload=JSON.parse(process.argv[3]);
+function render(section) {
+  const host=document.createElement('div');
+  host.appendChild(view.interfacesTable(section));
+  const rows=Array.from(host.querySelectorAll('tr'))
+    .filter((row)=>row.attributes && row.attributes['data-interface'])
+    .map((row)=>({
+      key: row.attributes['data-interface'],
+      cells: Array.from(row.querySelectorAll('td')).map((td)=>td.textContent),
+    }));
+  const made=['img','script','b','svg'].map((tag)=>Array.from(host.querySelectorAll(tag)).length).reduce((a,b)=>a+b,0);
+  return {rows,made};
+}
+console.log(JSON.stringify({verified: render(payload.verified), removed: render(payload.removed)}));"""
+        done = test_http_web.run_node_module(self, node, code, (KIT / 'tests/web_dom_shim.mjs').as_uri(),
+                                             (KIT / 'web/js/views/program.js').as_uri(),
+                                             json.dumps({'verified': section, 'removed': section_removed}))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        out = json.loads(done.stdout.strip().splitlines()[-1])
+        self.assertEqual(0, out['verified']['made'])
+        self.assertEqual(0, out['removed']['made'])
+        rendered = {row['key']: row['cells'] for row in out['verified']['rows']}
+        rendered_removed = {row['key']: row['cells'] for row in out['removed']['rows']}
+        self.assertIn('pending draft r2', rendered['iface.pending.v1'][2])
+        self.assertIn(pending_attr, rendered['iface.pending.v1'][2])
+        self.assertNotIn('[unverified]', rendered['iface.pending.v1'][2])
+        self.assertIn(accepted_attr, rendered['iface.accepted.v1'][2])
+        self.assertNotIn('[unverified]', rendered['iface.accepted.v1'][2])
+        self.assertEqual('accepted r1', rendered['iface.plain.v1'][2])
+        self.assertIn('[unverified]', rendered_removed['iface.pending.v1'][2])
+        self.assertIn('[unverified]', rendered_removed['iface.accepted.v1'][2])
+        self.assertNotEqual(rendered['iface.pending.v1'][2], rendered_removed['iface.pending.v1'][2])
+        self.assertNotEqual(rendered['iface.accepted.v1'][2], rendered_removed['iface.accepted.v1'][2])
+
 
 if __name__ == '__main__':
     unittest.main()

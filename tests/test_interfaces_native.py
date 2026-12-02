@@ -443,3 +443,426 @@ class NativeProgramViewInterfacesFlagsTests(NativeProgramViewInterfacesBase):
         self.assertEqual((after.get('complete'),[r['flags'] for r in after['items']]),
                          (section.get('complete'),[r['flags'] for r in section['items']]))
 
+
+class NativeHostOperatorInterfaceReviseTests(NativeInterfaceTests):
+    """kittrial-pscp: end-to-end real-bd + admin.py interface-apply host operator revise & authority checks."""
+    test_http_interface_capability_v2_complete_retirement_and_host_read=None
+
+    def test_host_operator_revise_attribution_refusals_acceptance_and_concurrency_over_real_bd(self):
+        import concurrent.futures, time
+        import interface_records as ir
+        self.deployment(operators=['ops', 'ops2'], coordinator_writes=True, independent_approval=False)
+        h = self.harness
+        area = self.root / 'projects' / 'area'
+        area.mkdir()
+        init = subprocess.run(
+            [str(self.r.bd_path), 'init', '--server', '--external', '--server-host', '127.0.0.1',
+             '--server-port', str(self.runtime.port), '--server-user', 'root', '--prefix', 'area', '--database', 'area',
+             '--skip-agents', '--skip-hooks', '--non-interactive'],
+            cwd=area, env=native_fixture.admin.environment(self.root), capture_output=True, text=True, timeout=90)
+        self.assertEqual(0, init.returncode, init.stderr)
+        made = h.request('POST', '/v1/projects', {'project_id': 'area', 'name': 'Synthetic area'}, token=self.owner)
+        self.assertEqual(201, made.status, made.data)
+        for project, key, text in [('pp', 'program.area.area', 'Area: area\nState: in'),
+                                   ('area', 'program.member-of', 'Program: pp\nState: in')]:
+            run = lambda args, project=project: native_fixture.admin.run_bd(self.root, project, ['--actor', 'ops', *args])
+            decision = json.loads(run(['create', 'Join program', '--type', 'decision', '--json']))['id']
+            body = {'schema_version': 1, 'operation': 'draft', 'operation_id': 'native-pscp-' + key, 'key': key,
+                    'title': 'Synthetic link', 'statement': text, 'authority': {'type': 'decision', 'id': decision},
+                    'owner': 'person:maintainer',
+                    'review_by': (datetime.date.today() + datetime.timedelta(days=90)).isoformat(),
+                    'tags': [], 'decisions': [], 'acceptance_state': 'accepted', 'acceptance': acceptance(decision_id=decision)}
+            refs.apply_native(body, 'ops', run, self.root / 'projects' / project, operator=True, operators=['ops', 'ops2'])
+
+        state_file = str(h.service.store.path)
+        admin_py = str(Path(__file__).resolve().parents[1] / 'admin.py')
+
+        def run_apply(body, actor='ops', use_state=True, name='payload.json', timeout=60):
+            fpath = self.root / name
+            fpath.write_text(json.dumps(body), encoding='utf-8')
+            cmd = [sys.executable, admin_py, '--root', str(self.root),
+                   'interface-apply', 'pp', '--actor', actor, '--file', str(fpath)]
+            if use_state:
+                cmd += ['--state', state_file]
+            return subprocess.run(cmd, env=native_fixture.admin.environment(self.root),
+                                  capture_output=True, text=True, timeout=timeout)
+
+        def pp_rows():
+            return [json.loads(line) for line in self.r.bd('export', '--all').stdout.splitlines() if line.strip()]
+
+        def receipt_files():
+            jdir = self.root / 'projects' / 'pp' / '.interface-requests'
+            return {p.name: p.read_bytes() for p in sorted(jdir.glob('*.json'))} if jdir.is_dir() else {}
+
+        # 1. Create direct-accepted rev 1 via admin.py interface-apply.
+        decision1 = json.loads(self.r.bd('create', 'Host rev 1 decision', '--type', 'decision', '--json').stdout)['id']
+        v1_body = payload(operation='draft', operation_id='pscp-host-v1', key='iface.hostops.v1',
+                          owner_project='area', acceptance_state='accepted', acceptance=acceptance(decision_id=decision1))
+        r1 = run_apply(v1_body, actor='ops', name='v1.json')
+        self.assertEqual(0, r1.returncode, r1.stderr)
+        v1_out = json.loads(r1.stdout)
+        self.assertEqual((1, 'accepted'), (v1_out['revision'], v1_out['lifecycle']))
+        self.assertNotIn('attribution', v1_out)
+
+        # 2. Host draft on existing key (both rev=2 and rev=1) refuses naming admin.py interface-apply operation "revise".
+        before_rows = self.r.bd('export', '--all').stdout
+        before_receipts = receipt_files()
+        for idx, bad_draft in enumerate([
+            dict(v1_body, operation_id='pscp-dup-draft-r2', revision=2),
+            dict(v1_body, operation_id='pscp-dup-draft-r1', revision=1, meaning='Different v1'),
+        ]):
+            bad_res = run_apply(bad_draft, actor='ops', name='bad-draft-%d.json' % idx)
+            self.assertNotEqual(0, bad_res.returncode)
+            self.assertIn('admin.py interface-apply with operation "revise"', bad_res.stderr)
+        self.assertEqual(before_rows, self.r.bd('export', '--all').stdout)
+        self.assertEqual(before_receipts, receipt_files())
+
+        # 3. Valid rev 2 payload template + red refusals (missing key, unlisted actor, author/F3 fields, area swap, stale hash).
+        v2_body = payload(operation='revise', operation_id='pscp-host-v2', key='iface.hostops.v1',
+                          revision=2, expected_sha256=v1_out['sha256'], owner_project='area',
+                          compatibility={'rule': 'additive-within-major', 'change': 'additive'},
+                          meaning='Additive host rev 2 on behalf of area')
+        for label, bad_actor, bad_body, expected_err in [
+            ('missing-key', 'ops', dict(v2_body, key='iface.doesnotexist.v1', operation_id='pscp-missing'), 'Unknown interface key'),
+            ('unlisted-actor', 'outsider', dict(v2_body, operation_id='pscp-unlisted'), 'configured operator'),
+            ('injected-author', 'ops', dict(v2_body, operation_id='pscp-author', author='ops'), 'unknown field'),
+            ('injected-f3', 'ops', dict(v2_body, operation_id='pscp-f3', acceptance_state='accepted',
+                                        acceptance=acceptance(decision_id=decision1)), 'never caller-supplied'),
+            ('area-swap', 'ops', dict(v2_body, operation_id='pscp-swap', owner_project='pp'), 'defining area'),
+            ('stale-hash', 'ops', dict(v2_body, operation_id='pscp-stale', expected_sha256='0' * 64), 'expected_sha256'),
+        ]:
+            with self.subTest(refusal=label):
+                res = run_apply(bad_body, actor=bad_actor, name='refuse-%s.json' % label)
+                self.assertNotEqual(0, res.returncode, res.stdout)
+                self.assertIn(expected_err, res.stderr)
+        self.assertEqual(before_rows, self.r.bd('export', '--all').stdout)
+        self.assertEqual(before_receipts, receipt_files())
+
+        # SSH/non-web endpoint write remains 403 (no new SSH/web/cross-project grant).
+        ssh_refused = native_fixture.endpoint.execute(
+            self.root, {'project': 'pp', 'actor': 'ops', 'action': 'interface', 'args': ['revise', '@attachment:p'],
+                        'attachments': {'p': {'flag': '--file', 'text': json.dumps(v2_body)}}},
+            key_projects=frozenset({'pp'}))
+        self.assertEqual(403, ssh_refused['records_status'])
+        self.assertEqual(before_rows, self.r.bd('export', '--all').stdout)
+
+        # 4. Host operator writes rev 2 as a DRAFT attributed 'written by host operator ops on behalf of area area'.
+        r2 = run_apply(v2_body, actor='ops', name='v2.json')
+        self.assertEqual(0, r2.returncode, r2.stderr)
+        v2_out = json.loads(r2.stdout)
+        expected_attr = 'written by host operator ops on behalf of area area'
+        self.assertEqual((2, 'draft', 'draft', expected_attr),
+                         (v2_out['revision'], v2_out['state'], v2_out['lifecycle'], v2_out['attribution']))
+
+        # Native history comment + HTTP register both show attribution, while active accepted rev 1 stays visible.
+        anchor = next(r for r in pp_rows() if r['id'] == v1_out['native_id'])
+        rev2_comments = [c for c in anchor.get('comments') or []
+                         if (ir.parse_entry(c.get('text')) or {}).get('revision') == 2]
+        self.assertEqual(1, len(rev2_comments))
+        self.assertEqual('ops', rev2_comments[0]['author'])
+        self.assertIn(expected_attr, rev2_comments[0]['text'])
+
+        http_get = h.request('GET', '/v1/projects/pp/interfaces/iface.hostops.v1', token=self.owner)
+        self.assertEqual(200, http_get.status, http_get.data)
+        self.assertEqual(1, http_get.data['record']['revision'])
+        self.assertEqual(2, http_get.data['proposed']['revision'])
+        self.assertEqual('ops', http_get.data['proposed_by'])
+        self.assertEqual(expected_attr, http_get.data['proposed']['attribution'])
+        self.assertEqual(expected_attr, http_get.data['proposed_attribution'])
+        self.assertTrue(http_get.data['program_coverage']['complete'])
+        http_list = h.request('GET', '/v1/projects/pp/interfaces', token=self.owner)
+        self.assertEqual(200, http_list.status, http_list.data)
+        listed = next(item for item in http_list.data['items'] if item['key'] == 'iface.hostops.v1')
+        self.assertEqual(expected_attr, listed['proposed']['attribution'])
+        self.assertEqual(expected_attr, listed['proposed_attribution'])
+
+        # Draft rev 2 does not satisfy an accepted-provider pin; rev 1 still does.
+        ctx_check = ir.ProgramContext('pp', lambda p: pp_rows() if p == 'pp' else [], operators=['ops', 'ops2'])
+        self.assertTrue(ctx_check.accepted_pin('iface.hostops.v1', 1))
+        self.assertFalse(ctx_check.accepted_pin('iface.hostops.v1', 2))
+
+        # Exact retry of rev 2 reconciles with zero new native comments/writes.
+        after_r2_rows = self.r.bd('export', '--all').stdout
+        r2_retry = run_apply(v2_body, actor='ops', name='v2.json')
+        self.assertEqual(0, r2_retry.returncode, r2_retry.stderr)
+        self.assertTrue(json.loads(r2_retry.stdout)['reconciled'])
+        self.assertEqual(after_r2_rows, self.r.bd('export', '--all').stdout)
+
+        # 5. Condition 3a: removing 'ops' from the allowlist causes acceptance of rev 2 to be refused!
+        self.deployment(operators=['ops2'], coordinator_writes=True, independent_approval=False)
+        decision2 = json.loads(self.r.bd('create', 'Host accept rev 2 decision', '--type', 'decision', '--json').stdout)['id']
+        accept2_body = {'schema_version': 1, 'operation': 'accept', 'operation_id': 'pscp-accept-v2',
+                        'key': 'iface.hostops.v1', 'revision': 2, 'record_sha256': v2_out['sha256'],
+                        'acceptance_state': 'accepted', 'acceptance': acceptance(decision_id=decision2)}
+        before_refused_accept = self.r.bd('export', '--all').stdout
+        refused_removed = run_apply(accept2_body, actor='ops2', name='accept2.json')
+        self.assertNotEqual(0, refused_removed.returncode)
+        self.assertIn('proposer no longer coordinates', refused_removed.stderr)
+        self.assertEqual(before_refused_accept, self.r.bd('export', '--all').stdout)
+
+        # Restore 'ops' to allowlist -> separate F3 acceptance by ops2 succeeds (rev 3) and preserves attribution.
+        self.deployment(operators=['ops', 'ops2'], coordinator_writes=True, independent_approval=False)
+        acc2 = run_apply(accept2_body, actor='ops2', name='accept2.json')
+        self.assertEqual(0, acc2.returncode, acc2.stderr)
+        acc2_out = json.loads(acc2.stdout)
+        self.assertEqual((3, 'accepted', expected_attr),
+                         (acc2_out['revision'], acc2_out['lifecycle'], acc2_out['attribution']))
+        http_after = h.request('GET', '/v1/projects/pp/interfaces/iface.hostops.v1', token=self.owner)
+        self.assertEqual(3, http_after.data['record']['revision'])
+        self.assertIsNone(http_after.data['proposed'])
+        self.assertEqual(expected_attr, http_after.data['record']['attribution'])
+        self.assertEqual(expected_attr, http_after.data['attribution'])
+        self.assertTrue(http_after.data['program_coverage']['complete'])
+        # Exact retry of accept is idempotent.
+        after_acc2_rows = self.r.bd('export', '--all').stdout
+        acc2_retry = run_apply(accept2_body, actor='ops2', name='accept2.json')
+        self.assertEqual(0, acc2_retry.returncode, acc2_retry.stderr)
+        self.assertEqual(after_acc2_rows, self.r.bd('export', '--all').stdout)
+
+        # 6. Condition 3b: listed HTTP-shaped operator whose stored proposer check fails for 'area'.
+        uid = h.create_account(self.owner, 'listed-http-op', 'listed-password-1')
+        for project in ('pp', 'area'):
+            self.assertEqual(200, h.request('PUT', '/v1/projects/' + project + '/members/' + uid,
+                                            {'role': 'coordinator'}, token=self.owner).status)
+        uid_token = h.login('listed-http-op', 'listed-password-1')[0]
+        self.deployment(operators=['ops', 'ops2', uid], coordinator_writes=True, independent_approval=False)
+        v4_body = payload(operation='revise', operation_id='pscp-httpop-v4', key='iface.hostops.v1',
+                          revision=4, expected_sha256=acc2_out['sha256'], owner_project='area',
+                          compatibility={'rule': 'additive-within-major', 'change': 'additive'},
+                          meaning='Draft by listed HTTP-shaped operator')
+        # Host CLI itself never acts under an HTTP-shaped actor (kittrial-5bb.454 trust boundary).
+        r4_cli = run_apply(v4_body, actor=uid, name='v4.json')
+        self.assertNotEqual(0, r4_cli.returncode)
+        self.assertIn('HTTP account or agent id', r4_cli.stderr)
+        # uid (still listed in deployment.private.json operators) proposes rev 4 via HTTP while coordinating 'area'.
+        http_v4 = dict(v4_body)
+        for k in ('operation', 'operation_id', 'schema_version'):
+            http_v4.pop(k, None)
+        r4 = h.request('POST', '/v1/projects/pp/interfaces/iface.hostops.v1/revisions',
+                       http_v4, token=uid_token, key='pscp-httpop-v4')
+        self.assertEqual(200, r4.status, r4.data)
+        v4_out = r4.data
+        # Demote uid in 'area' while KEEPING uid on deployment.private.json operators -> acceptance MUST refuse.
+        self.assertEqual(200, h.request('PUT', '/v1/projects/area/members/' + uid,
+                                        {'role': 'contributor'}, token=self.owner).status)
+        decision4 = json.loads(self.r.bd('create', 'Host accept rev 4 decision', '--type', 'decision', '--json').stdout)['id']
+        accept4_body = {'schema_version': 1, 'operation': 'accept', 'operation_id': 'pscp-accept-v4',
+                        'key': 'iface.hostops.v1', 'revision': 4, 'record_sha256': v4_out['sha256'],
+                        'acceptance_state': 'accepted', 'acceptance': acceptance(decision_id=decision4)}
+        before_demoted = self.r.bd('export', '--all').stdout
+        refused_listed = run_apply(accept4_body, actor='ops', name='accept4.json')
+        self.assertNotEqual(0, refused_listed.returncode)
+        self.assertIn('proposer no longer coordinates', refused_listed.stderr)
+        self.assertEqual(before_demoted, self.r.bd('export', '--all').stdout)
+        # Restore uid's coordinator role in 'area' -> acceptance succeeds (rev 5).
+        self.assertEqual(200, h.request('PUT', '/v1/projects/area/members/' + uid,
+                                        {'role': 'coordinator'}, token=self.owner).status)
+        acc4 = run_apply(accept4_body, actor='ops', name='accept4.json')
+        self.assertEqual(0, acc4.returncode, acc4.stderr)
+        acc4_out = json.loads(acc4.stdout)
+        self.assertEqual(5, acc4_out['revision'])
+
+        # 7. Concurrent second host revise targeting rev 6 with different content serializes cleanly under lock.
+        race_a = payload(operation='revise', operation_id='pscp-race-a', key='iface.hostops.v1',
+                         revision=6, expected_sha256=acc4_out['sha256'], owner_project='area',
+                         compatibility={'rule': 'additive-within-major', 'change': 'additive'},
+                         meaning='Concurrent proposal A')
+        race_b = payload(operation='revise', operation_id='pscp-race-b', key='iface.hostops.v1',
+                         revision=6, expected_sha256=acc4_out['sha256'], owner_project='area',
+                         compatibility={'rule': 'additive-within-major', 'change': 'additive'},
+                         meaning='Concurrent proposal B')
+        t0 = time.monotonic()
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            fa = pool.submit(run_apply, race_a, 'ops', True, 'race-a.json', 30)
+            fb = pool.submit(run_apply, race_b, 'ops2', True, 'race-b.json', 30)
+            res_a, res_b = fa.result(timeout=35), fb.result(timeout=35)
+        self.assertLess(time.monotonic() - t0, 30)
+        codes = sorted([res_a.returncode, res_b.returncode])
+        self.assertEqual([0, 1], codes, (res_a.returncode, res_a.stderr, res_b.returncode, res_b.stderr))
+        loser = res_a if res_a.returncode != 0 else res_b
+        self.assertIn('already exists with different content', loser.stderr)
+        anchor_after = next(r for r in pp_rows() if r['id'] == v1_out['native_id'])
+        rev6_comments = [c for c in anchor_after.get('comments') or []
+                         if (ir.parse_entry(c.get('text')) or {}).get('revision') == 6]
+        self.assertEqual(1, len(rev6_comments))
+        self.assertEqual(1, sum(1 for r in pp_rows() if 'interface-key:iface-hostops-v1' in (r.get('labels') or [])))
+
+        # 8. kittrial-pscp r2/r3: program view surfaces pending_draft, attribution, and verification over real HTTP.
+        prog_pending = h.request('GET', '/v1/projects/pp/program', token=self.owner)
+        self.assertEqual(200, prog_pending.status, prog_pending.data)
+        prog_item = next(i for i in prog_pending.data['interfaces']['items'] if i['key'] == 'iface.hostops.v1')
+        self.assertIsNotNone(prog_item.get('pending_draft'))
+        self.assertEqual(6, prog_item['pending_draft'].get('revision'))
+        self.assertIn('written by host operator ', prog_item['pending_draft'].get('attribution') or '')
+        self.assertTrue(prog_item['pending_draft'].get('attribution_verified'))
+
+        # 9. kittrial-pscp r2 (duplicate-json-keys MUST): top-level and nested duplicate JSON keys refused
+        # for draft, revise, and accept with zero native or receipt changes.
+        before_dup_rows = self.r.bd('export', '--all').stdout
+        before_dup_receipts = receipt_files()
+        raw_draft_dup = json.dumps(v1_body)[:-1] + ', "operation": "draft"}'
+        raw_revise_top_dup = json.dumps(race_a)[:-1] + ', "meaning": "shadow"}'
+        raw_revise_nested_dup = json.dumps(race_a).replace(
+            '"rule": "additive-within-major"',
+            '"rule": "additive-within-major", "rule": "additive-within-major"')
+        raw_accept_nested_dup = json.dumps(accept2_body).replace(
+            '"decision_id": "%s"' % decision2,
+            '"decision_id": "%s", "decision_id": "%s"' % (decision2, decision2))
+        for label, raw_json in [
+            ('draft-top-dup', raw_draft_dup),
+            ('revise-top-dup', raw_revise_top_dup),
+            ('revise-nested-dup', raw_revise_nested_dup),
+            ('accept-nested-dup', raw_accept_nested_dup),
+        ]:
+            with self.subTest(dup=label):
+                fpath = self.root / ('dup-%s.json' % label)
+                fpath.write_text(raw_json, encoding='utf-8')
+                res = subprocess.run(
+                    [sys.executable, admin_py, '--root', str(self.root),
+                     'interface-apply', 'pp', '--actor', 'ops', '--file', str(fpath), '--state', state_file],
+                    env=native_fixture.admin.environment(self.root), capture_output=True, text=True, timeout=30)
+                self.assertNotEqual(0, res.returncode, res.stdout)
+                self.assertIn('duplicate JSON key', res.stderr)
+        self.assertEqual(before_dup_rows, self.r.bd('export', '--all').stdout)
+        self.assertEqual(before_dup_receipts, receipt_files())
+
+        # 10. kittrial-pscp r2 (fresh-id-replay MUST): 2-caller and 3-caller same-content races with
+        # distinct operation_ids produce exactly 1 exit 0, 1 comment, and 1 receipt; fresh-id stale-hash refuses.
+        rev6_rec = ir.get(pp_rows(), 'iface.hostops.v1', ['ops', 'ops2'])['proposed']
+        before_2r_receipts = receipt_files()
+        same_2a = payload(operation='revise', operation_id='pscp-same2-a', key='iface.hostops.v1',
+                          revision=7, expected_sha256=rev6_rec['sha256'], owner_project='area',
+                          compatibility={'rule': 'additive-within-major', 'change': 'additive'},
+                          meaning='Same content 2-caller race')
+        same_2b = dict(same_2a, operation_id='pscp-same2-b')
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            fa = pool.submit(run_apply, same_2a, 'ops', True, 'same2-a.json', 30)
+            fb = pool.submit(run_apply, same_2b, 'ops', True, 'same2-b.json', 30)
+            res2a, res2b = fa.result(timeout=35), fb.result(timeout=35)
+        self.assertEqual([0, 1], sorted([res2a.returncode, res2b.returncode]),
+                         (res2a.returncode, res2a.stderr, res2b.returncode, res2b.stderr))
+        loser2 = res2a if res2a.returncode != 0 else res2b
+        self.assertIn('Revision 7 of iface.hostops.v1 already exists', loser2.stderr)
+        self.assertEqual(len(before_2r_receipts) + 1, len(receipt_files()))
+        rev7_comments = [c for c in next(r for r in pp_rows() if r['id'] == v1_out['native_id']).get('comments') or []
+                         if (ir.parse_entry(c.get('text')) or {}).get('revision') == 7]
+        self.assertEqual(1, len(rev7_comments))
+
+        rev7_rec = ir.get(pp_rows(), 'iface.hostops.v1', ['ops', 'ops2'])['proposed']
+        before_3r_receipts = receipt_files()
+        same_3 = [payload(operation='revise', operation_id='pscp-same3-%d' % i, key='iface.hostops.v1',
+                          revision=8, expected_sha256=rev7_rec['sha256'], owner_project='area',
+                          compatibility={'rule': 'additive-within-major', 'change': 'additive'},
+                          meaning='Same content 3-caller race') for i in range(3)]
+        with concurrent.futures.ThreadPoolExecutor(3) as pool:
+            futs = [pool.submit(run_apply, body, 'ops', True, 'same3-%d.json' % i, 30) for i, body in enumerate(same_3)]
+            res3 = [f.result(timeout=35) for f in futs]
+        self.assertEqual([0, 1, 1], sorted(r.returncode for r in res3),
+                         [(r.returncode, r.stderr) for r in res3])
+        self.assertEqual(len(before_3r_receipts) + 1, len(receipt_files()))
+        rev8_comments = [c for c in next(r for r in pp_rows() if r['id'] == v1_out['native_id']).get('comments') or []
+                         if (ir.parse_entry(c.get('text')) or {}).get('revision') == 8]
+        self.assertEqual(1, len(rev8_comments))
+        # Fresh-id stale-hash replay targeting already-written rev 8 refuses with zero new receipts.
+        after_3r_receipts = receipt_files()
+        stale_fresh = dict(same_3[0], operation_id='pscp-same3-stale', expected_sha256='0' * 64)
+        stale_res = run_apply(stale_fresh, actor='ops', name='same3-stale.json')
+        self.assertNotEqual(0, stale_res.returncode)
+        self.assertIn('Revision 8 of iface.hostops.v1 already exists', stale_res.stderr)
+        self.assertEqual(after_3r_receipts, receipt_files())
+
+        # 11. kittrial-pscp r2 (kills Opus O1): unlisted actor with missing payload, missing --state, or
+        # non-JSON payload is refused as non-operator BEFORE opening/parsing the payload file.
+        non_json = self.root / 'not-json.txt'
+        non_json.write_text('{not valid json', encoding='utf-8')
+        for label, extra in [
+            ('missing-payload', ['--file', str(self.root / 'missing-payload.json')]),
+            ('missing-payload-and-state', ['--file', str(self.root / 'missing-payload.json'),
+                                           '--state', str(self.root / 'missing-state.json')]),
+            ('non-json-payload', ['--file', str(non_json)]),
+        ]:
+            with self.subTest(o1=label):
+                res = subprocess.run(
+                    [sys.executable, admin_py, '--root', str(self.root),
+                     'interface-apply', 'pp', '--actor', 'outsider', *extra],
+                    env=native_fixture.admin.environment(self.root), capture_output=True, text=True, timeout=30)
+                self.assertNotEqual(0, res.returncode, res.stdout)
+                self.assertIn('configured operator', res.stderr)
+
+        # 12. kittrial-pscp r2/r3 (kills Opus O2 + codexrev SHOULD 1): explicit synchronization on the
+        # final exclusive lock acquisition at admin.py:12250 (http_authority.file_lock uses non-blocking
+        # LOCK_EX|LOCK_NB retry, so /proc/locks never sees a kernel-blocked waiter). Wrap
+        # http_authority.file_lock in the child so ONLY the final exclusive (shared=False) acquisition
+        # of pp/.coordination.lock signals a pipe BEFORE entering the real file_lock; hold LOCK_SH in
+        # the parent so prepare()'s shared lock succeeds while the final exclusive lock genuinely blocks,
+        # then remove 'ops' from deployment.private.json and release LOCK_SH.
+        import fcntl
+        rev8_rec = ir.get(pp_rows(), 'iface.hostops.v1', ['ops', 'ops2'])['proposed']
+        o2_body = payload(operation='revise', operation_id='pscp-o2-rev9', key='iface.hostops.v1',
+                          revision=9, expected_sha256=rev8_rec['sha256'], owner_project='area',
+                          compatibility={'rule': 'additive-within-major', 'change': 'additive'},
+                          meaning='Must be refused after in-lock operator removal')
+        o2_file = self.root / 'o2-rev9.json'
+        o2_file.write_text(json.dumps(o2_body), encoding='utf-8')
+        before_o2_rows = self.r.bd('export', '--all').stdout
+        before_o2_receipts = {p.name: p.read_bytes() for p in (self.root / 'projects' / 'pp' / '.interface-requests').glob('*.json')}
+        lock_path = self.root / 'projects' / 'pp' / '.coordination.lock'
+        lock_path.touch(exist_ok=True)
+        signal_file = self.root / 'o2-entering-final-lock.flag'
+        if signal_file.exists():
+            signal_file.unlink()
+        wrapper_code = (
+            'import contextlib, os, sys\n'
+            'from pathlib import Path\n'
+            'sys.path.insert(0, %r)\n'
+            'import http_authority, admin\n'
+            'real_lock = http_authority.file_lock\n'
+            'target = os.path.abspath(%r)\n'
+            'sig = Path(%r)\n'
+            '@contextlib.contextmanager\n'
+            'def signaled_lock(path, timeout=60.0, poll=0.02, shared=False):\n'
+            '    if not shared and os.path.abspath(str(path)) == target:\n'
+            '        tmp = sig.with_suffix(".tmp")\n'
+            '        tmp.write_text(str(os.getpid()), encoding="utf-8")\n'
+            '        tmp.replace(sig)\n'
+            '    with real_lock(path, timeout=timeout, poll=poll, shared=shared):\n'
+            '        yield\n'
+            'http_authority.file_lock = signaled_lock\n'
+            'sys.argv = %r\n'
+            'admin.run_main()\n'
+        ) % (
+            str(Path(admin_py).resolve().parent),
+            str(lock_path),
+            str(signal_file),
+            [admin_py, '--root', str(self.root), 'interface-apply', 'pp',
+             '--actor', 'ops', '--file', str(o2_file), '--state', state_file],
+        )
+
+        with lock_path.open('a') as holder:
+            fcntl.flock(holder.fileno(), fcntl.LOCK_SH)
+            proc = subprocess.Popen(
+                [sys.executable, '-c', wrapper_code],
+                env=native_fixture.admin.environment(self.root),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                deadline = time.monotonic() + 60.0
+                while time.monotonic() < deadline:
+                    if proc.poll() is not None or signal_file.is_file():
+                        break
+                    time.sleep(0.02)
+                self.assertTrue(signal_file.is_file(), 'admin.py did not signal entry to final exclusive .coordination.lock')
+                self.assertEqual(str(proc.pid), signal_file.read_text(encoding='utf-8').strip())
+                # Confirm the real exclusive lock is genuinely blocked while LOCK_SH is held.
+                time.sleep(0.15)
+                self.assertIsNone(proc.poll(), 'admin.py did not block on final exclusive .coordination.lock while LOCK_SH was held')
+                self.deployment(operators=['ops2'], coordinator_writes=True, independent_approval=False)
+            finally:
+                fcntl.flock(holder.fileno(), fcntl.LOCK_UN)
+            out_o2, err_o2 = proc.communicate(timeout=60)
+        self.deployment(operators=['ops', 'ops2'], coordinator_writes=True, independent_approval=False)
+        self.assertNotEqual(0, proc.returncode, out_o2)
+        self.assertIn('configured operator', err_o2)
+        self.assertEqual(before_o2_rows, self.r.bd('export', '--all').stdout)
+        after_o2_receipts = {p.name: p.read_bytes() for p in (self.root / 'projects' / 'pp' / '.interface-requests').glob('*.json')}
+        self.assertEqual(before_o2_receipts, after_o2_receipts)
+

@@ -568,7 +568,15 @@ def root_path(value):
         raise ValueError('Use an explicit non-root absolute Linux path without spaces')
     return p
 
-def read_json_file(path,what,encoding=None):
+def _unique_json_object(pairs):
+    result={}
+    for key,value in pairs:
+        if key in result:
+            raise ValueError('duplicate JSON key %r'%key)
+        result[key]=value
+    return result
+
+def read_json_file(path,what,encoding=None,strict_keys=False):
     """The parsed JSON of a file the kit was pointed at.
 
     A file that is not JSON (or not text) is a refusal that NAMES THE FILE: the bare
@@ -577,10 +585,11 @@ def read_json_file(path,what,encoding=None):
     cannot be opened keeps its ``OSError``, which already names the path.
     """
     try:
-        return json.loads(Path(path).read_text(encoding=encoding))
+        return json.loads(Path(path).read_text(encoding=encoding),
+                          object_pairs_hook=_unique_json_object if strict_keys else None)
     except UnicodeError as error:
         raise ValueError('%s %s is not readable text: %s'%(what,path,error)) from None
-    except ValueError as error:
+    except (ValueError,RecursionError) as error:
         raise ValueError('%s %s is not valid JSON: %s'%(what,path,error)) from None
 
 class ConfigurationUnreadable(ValueError):
@@ -11367,7 +11376,7 @@ def _main():
         a=sub.add_parser(command,help='offline pinned interface compatibility check; reports remain untrusted',allow_abbrev=False)
         a.add_argument('project');a.add_argument('--actor',required=True);a.add_argument('--file',required=True)
         if command=='interface-report':a.add_argument('--claimed',choices=['additive','breaking','unknown'],default='unknown')
-    a=sub.add_parser('interface-apply',help='apply an interface draft/acceptance (operator only)')
+    a=sub.add_parser('interface-apply',help='apply an interface draft (rev 1), revise (draft rev N+1 on defining area behalf) or accept (operator allowlist)')
     a.add_argument('project');a.add_argument('--actor',required=True);a.add_argument('--file',required=True);a.add_argument('--state',help='HTTP authority state for live owner-backed program links')
     a=sub.add_parser('reference-apply',help='accept a reference catalog entry, or a batch of them with items (operator allowlist, F3 evidence)')
     a.add_argument('project');a.add_argument('--actor',required=True);a.add_argument('--file',required=True)
@@ -12238,32 +12247,44 @@ def _main():
                     verifiers=listed,repository=repository,trusted=args.command=='interface-verify',
                     independent=bool(configuration.get('independent_approval')),claimed=getattr(args,'claimed',None))))
     elif args.command=='interface-apply':
+        import contextlib
         import interface_records
-        from http_authority import file_lock
+        from http_authority import file_lock, read_state
+        from keyed_records import require_configured_operator
         path=project_dir(root,args.project)
-        payload=read_json_file(args.file,'Payload file',encoding='utf-8-sig')
-        payload.setdefault('operation','accept')
+        if not (path/'.beads/metadata.json').is_file():raise ValueError('Unknown/uninitialized project')
         authority=operators(root,strict=True)
-        core_actor=args.actor
-        if core_actor not in authority: raise ValueError('Only a configured operator applies interfaces')
+        require_configured_operator(args.actor,authority,'apply an interface')
+        payload=read_json_file(args.file,'Payload file',encoding='utf-8-sig',strict_keys=True)
+        if not isinstance(payload,dict):raise ValueError('interface payload must be an object')
+        payload.setdefault('operation','accept')
+        action='revise an interface' if payload.get('operation')=='revise' else interface_records.KIND.accept_action
+        require_configured_operator(args.actor,authority,action)
         def run(argv): return run_bd(root,args.project,['--actor',args.actor,*argv])
         def read_project(other):
             other_path=project_dir(root,other)
             if not (other_path/'.beads/metadata.json').is_file():return None
             def rows():return [record_json.loads_row(line) for line in run_bd(root,other,['export','--all']).splitlines() if line.strip()]
             with file_lock(other_path/'.coordination.lock',shared=True):return rows()
-        from http_authority import read_state
+        if args.state:
+            state_path=Path(args.state)
+            if state_path.is_symlink() or not state_path.is_file():
+                raise ValueError('Use the existing web service state document')
         state=read_state(args.state) if args.state else {}
         context=interface_records.ProgramContext(args.project,read_project,operators=authority,
-            authority_state=state,memberships=state.get('memberships'),users=state.get('users'))
-        interface_records.KIND.validate_payload(payload,operator=True)
+            authority_state=state,memberships=state.get('memberships'),users=state.get('users'),
+            host_operator=args.actor)
+        with interface_records.context(context):
+            interface_records.validate_host_payload(payload)
         context.prepare(payload)
-        import contextlib
         with file_lock(path/'.coordination.lock'):
             with file_lock(str(args.state)+'.lock') if args.state else contextlib.nullcontext():
+                authority=operators(root,strict=True)
+                require_configured_operator(args.actor,authority,action)
+                context.operators=authority
                 context.set_authority(read_state(args.state) if args.state else {})
                 with interface_records.context(context):
-                    print(json.dumps(interface_records.apply_native(payload,args.actor,run,path,operator=True,operators=authority)))
+                    print(json.dumps(interface_records.apply_host(payload,args.actor,run,path,operators=authority)))
     elif args.command=='reference-apply':
         import contextlib
         import fcntl

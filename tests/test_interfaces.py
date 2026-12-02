@@ -2,6 +2,7 @@
 import datetime
 import copy
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -1355,3 +1356,1596 @@ class InterfaceCase(unittest.TestCase):
             self.assertEqual(before,self.native.rows)
         else:self.assertEqual(0,result['returncode'],result)
         self.assertEqual(['prog','area'],exports)
+
+
+class HostOperatorInterfaceReviseTests(unittest.TestCase):
+    """kittrial-pscp: configured host operator draft-only revise with attribution and stored authority checks."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / 'prog'; self.path.mkdir()
+        self.native = RefNative(); self.area = RefNative()
+        self.projects = {'prog': self.native.rows, 'area': self.area.rows}
+        for native, path, key, text in [(self.native, self.path, 'program.area.area', 'Area: area\nState: in'),
+                                        (self.area, self.path.parent / 'area', 'program.member-of', 'Program: prog\nState: in')]:
+            path.mkdir(exist_ok=True); native.seed('decision-42', issue_type='decision'); native.actor = OPERATOR
+            rr.apply_native({'schema_version': 1, 'operation': 'draft', 'operation_id': 'link-' + key,
+                             'key': key, 'title': 'Link', 'statement': text,
+                             'authority': {'type': 'decision', 'id': 'decision-42'},
+                             'owner': 'person:example',
+                             'review_by': (datetime.date.today() + datetime.timedelta(days=90)).isoformat(),
+                             'tags': [], 'decisions': [], 'acceptance_state': 'accepted', 'acceptance': acceptance()},
+                            OPERATOR, native, path, operator=True, operators=[OPERATOR])
+        self.native.calls.clear()
+
+    def context(self, may=None):
+        return ir.ProgramContext('prog', lambda name: copy.deepcopy(self.projects.get(name)),
+                                 operators=[OPERATOR], may_propose=may)
+
+    def entry(self):
+        return ir.get(self.native.rows, 'iface.quotes.v1', [OPERATOR])
+
+    def host_context(self, actor=OPERATOR, operators=None, state=None):
+        ops = [OPERATOR] if operators is None else list(operators)
+        st = state or {}
+        return ir.ProgramContext('prog', lambda name: copy.deepcopy(self.projects.get(name)), operators=ops,
+                                 authority_state=st, memberships=st.get('memberships'), users=st.get('users'),
+                                 host_operator=actor)
+
+    def apply_host(self, p, actor=OPERATOR, operators=None, ctx=None):
+        ops = [OPERATOR] if operators is None else list(operators)
+        self.native.actor = actor
+        active_ctx = ctx or self.host_context(actor=actor, operators=ops)
+        with ir.context(active_ctx):
+            ir.validate_host_payload(p)
+            return ir.apply_host(p, actor, self.native, self.path, operators=ops)
+
+    def seed_accepted_v1(self):
+        return self.apply_host(payload(operation='draft', operation_id='host-draft-v1',
+                                       acceptance_state='accepted', acceptance=acceptance()))
+
+    def test_host_revise_writes_attributed_draft_and_separate_accept_preserves_attribution_and_pins(self):
+        self.seed_accepted_v1()
+        rev1 = self.entry()['record']
+        self.assertEqual(1, rev1['revision'])
+        self.assertNotIn('attribution', rev1)
+
+        rev2_payload = payload(
+            operation='revise', operation_id='host-revise-2', revision=2,
+            expected_sha256=rev1['sha256'],
+            compatibility={'rule': 'additive-within-major', 'change': 'additive'},
+            meaning='Additive revision 2 written by operator')
+        draft_result = self.apply_host(rev2_payload)
+        expected_attr = 'written by host operator %s on behalf of area area' % OPERATOR
+        self.assertEqual(2, draft_result['revision'])
+        self.assertEqual('draft', draft_result['state'])
+        self.assertEqual('draft', draft_result['lifecycle'])
+        self.assertEqual(expected_attr, draft_result.get('attribution'))
+
+        # Active accepted revision 1 stays visible while draft 2 is pending; draft cannot satisfy accepted pin.
+        view = self.entry()
+        self.assertEqual(1, view['record']['revision'])
+        self.assertEqual(2, view['proposed']['revision'])
+        self.assertEqual(OPERATOR, view['proposed_by'])
+        self.assertEqual(expected_attr, view['proposed'].get('attribution'))
+        self.assertEqual(expected_attr, view.get('proposed_attribution'))
+        self.assertTrue(self.context().accepted_pin('iface.quotes.v1', 1))
+        self.assertFalse(self.context().accepted_pin('iface.quotes.v1', 2))
+
+        # Native revision comment in history literally contains the attribution text and operator author.
+        row = next(r for r in self.native.rows if r['id'] == draft_result['native_id'])
+        rev2_comments = [c for c in row['comments']
+                         if (ir.parse_entry(c['text']) or {}).get('revision') == 2]
+        self.assertEqual(1, len(rev2_comments))
+        self.assertEqual(OPERATOR, rev2_comments[0]['author'])
+        self.assertIn(expected_attr, rev2_comments[0]['text'])
+
+        # Exact retry of host revise reconciles with zero new native writes.
+        writes = len(self.native.writes())
+        retry = self.apply_host(rev2_payload)
+        self.assertTrue(retry['reconciled'])
+        self.assertEqual(draft_result['record_comment_id'], retry['record_comment_id'])
+        self.assertEqual(writes, len(self.native.writes()))
+
+        # Separate F3 acceptance produces accepted revision 3 preserving attribution so acceptance is never
+        # mistaken for the area's own proposal.
+        accept_payload = {
+            'schema_version': 1, 'operation': 'accept', 'operation_id': 'host-accept-2',
+            'key': 'iface.quotes.v1', 'revision': 2, 'record_sha256': view['proposed']['sha256'],
+            'acceptance_state': 'accepted', 'acceptance': acceptance(),
+        }
+        accepted = self.apply_host(accept_payload)
+        self.assertEqual(3, accepted['revision'])
+        self.assertEqual('accepted', accepted['lifecycle'])
+        self.assertEqual(expected_attr, accepted.get('attribution'))
+        after = self.entry()
+        self.assertEqual(3, after['record']['revision'])
+        self.assertIsNone(after['proposed'])
+        self.assertEqual(expected_attr, after['record'].get('attribution'))
+        self.assertEqual(expected_attr, after.get('attribution'))
+        self.assertTrue(self.context().accepted_pin('iface.quotes.v1', 3))
+        self.assertTrue(self.context().usage()[1]['complete'])
+
+        # Exact retry of accept is idempotent.
+        writes = len(self.native.writes())
+        self.apply_host(accept_payload)
+        self.assertEqual(writes, len(self.native.writes()))
+
+    def test_acceptance_refused_after_operator_removed_or_listed_operator_fails_stored_proposer_check(self):
+        # Condition 3 part A: ordinary host operator removed from allowlist before acceptance.
+        self.seed_accepted_v1()
+        rev1 = self.entry()['record']
+        rev2 = payload(
+            operation='revise', operation_id='cond3a-rev2', revision=2,
+            expected_sha256=rev1['sha256'],
+            compatibility={'rule': 'additive-within-major', 'change': 'additive'},
+            meaning='Draft by ops1')
+        self.apply_host(rev2, actor='ops1', operators=[OPERATOR, 'ops1'])
+        draft = ir.get(self.native.rows, 'iface.quotes.v1', [OPERATOR, 'ops1'])['proposed']
+        writes = len(self.native.writes())
+        accept_p = {
+            'schema_version': 1, 'operation': 'accept', 'operation_id': 'cond3a-accept',
+            'key': 'iface.quotes.v1', 'revision': 2, 'record_sha256': draft['sha256'],
+            'acceptance_state': 'accepted', 'acceptance': acceptance(),
+        }
+        with self.assertRaisesRegex(ValueError, 'proposer no longer coordinates'):
+            self.apply_host(accept_p, actor=OPERATOR, operators=[OPERATOR])
+        self.assertEqual(writes, len(self.native.writes()))
+        self.assertEqual(1, self.entry()['record']['revision'])
+
+        # Condition 3 part B: HTTP-shaped actor ids are refused on host apply_host even if listed on the
+        # operator allowlist and coordinating the area; when such an actor proposes a web draft (no attribution)
+        # and is later demoted or disabled while still on the operator allowlist, host acceptance MUST refuse.
+        uid = 'usr_' + 'e' * 16
+        ops_with_uid = [OPERATOR, 'ops1', uid]
+        coord_state = {'users': {uid: {'id': uid, 'disabled': False}}, 'memberships': {'area': {uid: 'coordinator'}}}
+        writes = len(self.native.writes())
+        with self.assertRaisesRegex(ValueError, 'non-HTTP configured host operator'):
+            self.apply_host(
+                payload(operation='revise', operation_id='cond3b-host-http-refuse', revision=3,
+                        expected_sha256=draft['sha256'],
+                        compatibility={'rule': 'additive-within-major', 'change': 'additive'}),
+                actor=uid, operators=ops_with_uid,
+                ctx=self.host_context(actor=uid, operators=ops_with_uid, state=coord_state))
+        self.assertEqual(writes, len(self.native.writes()))
+
+        # uid proposes rev 3 via the web path (no host attribution) while coordinating 'area'.
+        rev3_p = payload(
+            operation='revise', operation_id='cond3b-rev3', revision=3,
+            expected_sha256=draft['sha256'],
+            compatibility={'rule': 'additive-within-major', 'change': 'additive'},
+            meaning='Web draft by listed HTTP-shaped coordinator')
+        web_ctx = ir.ProgramContext(
+            'prog', lambda name: copy.deepcopy(self.projects.get(name)),
+            operators=ops_with_uid, authority_state=coord_state,
+            memberships=coord_state['memberships'], users=coord_state['users'],
+            may_propose=lambda area: area == 'area').prepare(rev3_p)
+        self.native.actor = uid
+        with ir.context(web_ctx):
+            ir.apply_native(rev3_p, uid, self.native, self.path, operator=False, operators=ops_with_uid, web_service=True)
+        draft3 = ir.get(self.native.rows, 'iface.quotes.v1', ops_with_uid)['proposed']
+        self.assertNotIn('attribution', draft3)
+
+        # Now demote uid in 'area' while KEEPING uid on the operator allowlist: acceptance MUST refuse!
+        demoted_state = {'users': {uid: {'id': uid, 'disabled': False}}, 'memberships': {'area': {uid: 'contributor'}}}
+        writes = len(self.native.writes())
+        with self.assertRaisesRegex(ValueError, 'proposer no longer coordinates'):
+            self.apply_host(
+                {'schema_version': 1, 'operation': 'accept', 'operation_id': 'cond3b-accept-demoted',
+                 'key': 'iface.quotes.v1', 'revision': 3, 'record_sha256': draft3['sha256'],
+                 'acceptance_state': 'accepted', 'acceptance': acceptance()},
+                actor=OPERATOR, operators=ops_with_uid,
+                ctx=self.host_context(actor=OPERATOR, operators=ops_with_uid, state=demoted_state))
+        self.assertEqual(writes, len(self.native.writes()))
+        self.assertEqual(1, ir.get(self.native.rows, 'iface.quotes.v1', ops_with_uid)['record']['revision'])
+
+        # Also refused when uid is disabled while still on the allowlist.
+        disabled_state = {'users': {uid: {'id': uid, 'disabled': True}}, 'memberships': {'area': {uid: 'coordinator'}}}
+        with self.assertRaisesRegex(ValueError, 'proposer no longer coordinates'):
+            self.apply_host(
+                {'schema_version': 1, 'operation': 'accept', 'operation_id': 'cond3b-accept-disabled',
+                 'key': 'iface.quotes.v1', 'revision': 3, 'record_sha256': draft3['sha256'],
+                 'acceptance_state': 'accepted', 'acceptance': acceptance()},
+                actor=OPERATOR, operators=ops_with_uid,
+                ctx=self.host_context(actor=OPERATOR, operators=ops_with_uid, state=disabled_state))
+        self.assertEqual(writes, len(self.native.writes()))
+
+    def test_forged_attribution_mismatch_is_refused_at_acceptance(self):
+        self.seed_accepted_v1()
+        rev1 = self.entry()['record']
+        forged = copy.deepcopy(rev1)
+        forged.update(revision=2, acceptance_state='draft',
+                      compatibility={'rule': 'additive-within-major', 'change': 'additive'},
+                      attribution='written by host operator other-op on behalf of area area')
+        forged['sha256'] = content_hash(forged)
+        row = next(r for r in self.native.rows if 'interface' in r.get('labels', []))
+        self.native.actor = OPERATOR
+        self.native(['comments', 'add', row['id'], ir.KIND.entry_comment(forged), '--json'])
+        writes = len(self.native.writes())
+        with self.assertRaisesRegex(ValueError, 'attribution does not match'):
+            self.apply_host(
+                {'schema_version': 1, 'operation': 'accept', 'operation_id': 'reject-forged-attr',
+                 'key': 'iface.quotes.v1', 'revision': 2, 'record_sha256': forged['sha256'],
+                 'acceptance_state': 'accepted', 'acceptance': acceptance()})
+        self.assertEqual(writes, len(self.native.writes()))
+
+    def test_host_revise_refusals_missing_key_non_operator_closed_fields_area_swap_stale_hash_and_unlinked_area(self):
+        self.seed_accepted_v1()
+        rev1 = self.entry()['record']
+        base = payload(
+            operation='revise', operation_id='rev-valid', revision=2,
+            expected_sha256=rev1['sha256'],
+            compatibility={'rule': 'additive-within-major', 'change': 'additive'})
+        writes = len(self.native.writes())
+
+        # Missing key refused.
+        with self.assertRaisesRegex(ValueError, 'Unknown interface key'):
+            self.apply_host(dict(base, key='iface.missing.v1', operation_id='rev-missing'))
+        # Non-operator refused before write (both via apply_host and direct ProgramContext.propose).
+        with self.assertRaisesRegex(ValueError, 'configured operator'):
+            self.apply_host(dict(base, operation_id='rev-unlisted'), actor='outsider')
+        with self.assertRaisesRegex(ValueError, 'eligible configured host operator'):
+            self.host_context(actor='outsider', operators=[OPERATOR]).propose(base)
+        with self.assertRaisesRegex(ValueError, 'eligible configured host operator'):
+            self.host_context(actor='usr_' + '1' * 16, operators=[OPERATOR, 'usr_' + '1' * 16]).propose(base)
+        # Payload with injected author, attribution, F3 acceptance fields, or labels refused.
+        for bad in [
+            dict(base, operation_id='rev-author', author=OPERATOR),
+            dict(base, operation_id='rev-attr', attribution='written by host operator ops on behalf of area area'),
+            dict(base, operation_id='rev-f3', acceptance_state='accepted', acceptance=acceptance()),
+            dict(base, operation_id='rev-labels', labels=['interface:accepted']),
+        ]:
+            with self.subTest(bad=bad['operation_id']), self.assertRaises(ValueError):
+                self.apply_host(bad)
+        # Stored-area swap refused, and prepare() selects the stored defining area, not the swapped one.
+        other = RefNative(); self.projects['other'] = other.rows
+        for native, path, key, text in [(self.native, self.path, 'program.area.other', 'Area: other\nState: in'),
+                                        (other, self.path.parent / 'other', 'program.member-of', 'Program: prog\nState: in')]:
+            path.mkdir(exist_ok=True); native.seed('decision-42', issue_type='decision'); native.actor = OPERATOR
+            rr.apply_native({'schema_version': 1, 'operation': 'draft', 'operation_id': 'swap-link-' + key,
+                             'key': key, 'title': 'Link', 'statement': text,
+                             'authority': {'type': 'decision', 'id': 'decision-42'},
+                             'owner': 'person:example', 'review_by': payload()['review_by'], 'tags': [], 'decisions': [],
+                             'acceptance_state': 'accepted', 'acceptance': acceptance()},
+                            OPERATOR, native, path, operator=True, operators=[OPERATOR])
+        calls = []
+        swap_payload = dict(base, operation_id='rev-area-swap', owner_project='other')
+        ctx = ir.ProgramContext('prog', lambda name: calls.append(name) or self.projects.get(name),
+                                operators=[OPERATOR], host_operator=OPERATOR).prepare(swap_payload)
+        self.assertEqual(['prog', 'area'], calls)
+        writes = len(self.native.writes())
+        with self.assertRaisesRegex(ValueError, 'defining area'):
+            self.apply_host(swap_payload, ctx=ctx)
+        # Stale expected_sha256 refused.
+        with self.assertRaisesRegex(ValueError, 'expected_sha256'):
+            self.apply_host(dict(base, operation_id='rev-stale', expected_sha256='0' * 64))
+        # Unlinked defining area refused.
+        self.projects['area'] = None
+        with self.assertRaisesRegex(ValueError, 'currently linked readable program member'):
+            self.apply_host(dict(base, operation_id='rev-unlinked'))
+        self.projects['area'] = self.area.rows
+        self.assertEqual(writes, len(self.native.writes()))
+
+    def test_host_draft_refusal_text_and_help_pin_without_altering_web_or_other_kinds(self):
+        # Condition 1: help_payload()['writes'] names admin.py interface-apply draft, revise and accept.
+        writes_help = ir.help_payload()['writes']
+        self.assertIn('admin.py interface-apply', writes_help)
+        self.assertIn('revise', writes_help)
+        self.assertIn('draft', writes_help)
+        self.assertIn('accept', writes_help)
+
+        # Host interface draft with revision != 1 names admin.py interface-apply with operation "revise".
+        with self.assertRaisesRegex(ValueError, r'admin\.py interface-apply with operation "revise"'):
+            ir.validate_host_payload(payload(operation='draft', revision=2,
+                                             acceptance_state='accepted', acceptance=acceptance()))
+        # Host interface draft on existing key names admin.py interface-apply with operation "revise".
+        self.seed_accepted_v1()
+        with self.assertRaisesRegex(ValueError, r'admin\.py interface-apply with operation "revise"'):
+            self.apply_host(payload(operation='draft', operation_id='dup-host-draft-1',
+                                    acceptance_state='accepted', acceptance=acceptance()))
+        # check_key_unique and check_revision directly for host interface draft also name it.
+        row = next(r for r in self.native.rows if 'interface' in r.get('labels', []))
+        with self.assertRaisesRegex(ValueError, r'admin\.py interface-apply with operation "revise"'):
+            ir.KIND.check_key_unique([row], payload(operation='draft', operation_id='dup-preflight'), None)
+        with self.assertRaisesRegex(ValueError, r'admin\.py interface-apply with operation "revise"'):
+            ir.KIND.check_revision(payload(operation='draft', operation_id='dup-rev'), 2,
+                                   ir.KIND.existing_revisions(row), {}, row['id'])
+
+        # Ordinary web/SSH interface propose and other keyed kinds (reference, capability) stay unchanged.
+        with self.assertRaisesRegex(ValueError, r'^propose creates revision 1; use revise for later revisions$'):
+            ir.KIND.validate_payload(payload(operation='propose', revision=2), operator=False)
+        self.assertEqual(('accept', 'draft'), ir.keyed_entries.OPERATOR_OPERATIONS)
+        with self.assertRaisesRegex(ValueError, r'operation must be one of accept, draft'):
+            rr.KIND.validate_payload({'operation': 'revise'}, operator=True)
+        with self.assertRaisesRegex(ValueError, r'operation must be one of accept, draft, retire'):
+            cr.KIND.validate_payload({'operation': 'revise'}, operator=True)
+        with self.assertRaisesRegex(ValueError, r'^draft creates revision 1; use revise for later revisions$'):
+            rr.KIND.validate_payload(
+                {'schema_version': 1, 'operation': 'draft', 'operation_id': 'ref-draft-2', 'revision': 2,
+                 'key': 'ref.example', 'title': 'T', 'statement': 'S',
+                 'authority': {'type': 'repo-path', 'path': 'README.md', 'commit': '1' * 40, 'anchor': 'intro'},
+                 'owner': 'person:example', 'review_by': payload()['review_by'], 'tags': [], 'decisions': [],
+                 'acceptance_state': 'accepted', 'acceptance': acceptance()},
+                operator=True)
+
+    def test_host_revise_retirement_exercises_consumer_and_coverage_checks(self):
+        self.seed_accepted_v1()
+        rev1 = self.entry()['record']
+        self.area.actor = OPERATOR
+        cap = cap_entry(operation='draft', operation_id='host-retire-consumer',
+                        interfaces=[{'iface': 'iface:prog/iface.quotes.v1@1', 'role': 'consumes'}],
+                        acceptance_state='accepted', acceptance=acceptance())
+        cr.apply_native(cap, OPERATOR, self.area, self.path.parent / 'area', operator=True, operators=[OPERATOR])
+        self.apply_host(payload(operation='revise', operation_id='host-retire-draft', revision=2,
+                                expected_sha256=rev1['sha256'], state='retired'))
+        draft = self.entry()['proposed']
+        self.assertEqual('written by host operator %s on behalf of area area' % OPERATOR, draft['attribution'])
+        writes = len(self.native.writes())
+        with self.assertRaisesRegex(ValueError, 'current consumers'):
+            self.apply_host({'schema_version': 1, 'operation': 'accept', 'operation_id': 'host-retire-blocked',
+                             'key': 'iface.quotes.v1', 'revision': 2, 'record_sha256': draft['sha256'],
+                             'acceptance_state': 'accepted', 'acceptance': acceptance()})
+        self.assertEqual(writes, len(self.native.writes()))
+        self.area.rows[:] = [r for r in self.area.rows if 'capability' not in r.get('labels', [])]
+        self.apply_host({'schema_version': 1, 'operation': 'accept', 'operation_id': 'host-retire-ok',
+                         'key': 'iface.quotes.v1', 'revision': 2, 'record_sha256': draft['sha256'],
+                         'acceptance_state': 'accepted', 'acceptance': acceptance()})
+        self.assertEqual('retired', self.entry()['lifecycle'])
+
+    def test_host_attributed_draft_requires_eligible_listed_host_operator_not_web_coordinator(self):
+        """kittrial-pscp r2 (host-attribution-standing MUST): a draft carrying host-operator attribution
+        authored by a web coordinator (usr_*) is refused on both host and web accept even when that user
+        coordinates the defining area (and even if listed in operators), while an ordinary web proposal
+        without attribution is still accepted."""
+        self.seed_accepted_v1()
+        rev1 = self.entry()['record']
+        uid = 'usr_' + 'b' * 16
+        coord_state = {'users': {uid: {'id': uid, 'disabled': False}},
+                       'memberships': {'area': {uid: 'coordinator'}, 'prog': {uid: 'coordinator'}}}
+        planted = copy.deepcopy(rev1)
+        planted.update(revision=2, acceptance_state='draft',
+                       compatibility={'rule': 'additive-within-major', 'change': 'additive'},
+                       attribution='written by host operator %s on behalf of area area' % uid)
+        planted['sha256'] = content_hash(planted)
+        row = next(r for r in self.native.rows if 'interface' in r.get('labels', []))
+        self.native.actor = uid
+        self.native(['comments', 'add', row['id'], ir.KIND.entry_comment(planted), '--json'])
+        accept_p = {'schema_version': 1, 'operation': 'accept', 'operation_id': 'reject-web-host-attr',
+                    'key': 'iface.quotes.v1', 'revision': 2, 'record_sha256': planted['sha256'],
+                    'acceptance_state': 'accepted', 'acceptance': acceptance()}
+        for ops_list in ([OPERATOR], [OPERATOR, uid]):
+            with self.subTest(ops=ops_list):
+                writes = len(self.native.writes())
+                with self.assertRaisesRegex(ValueError, 'eligible configured host operator'):
+                    self.apply_host(dict(accept_p, operation_id='reject-host-' + str(len(ops_list))),
+                                    actor=OPERATOR, operators=ops_list,
+                                    ctx=self.host_context(actor=OPERATOR, operators=ops_list, state=coord_state))
+                web_ctx = ir.ProgramContext(
+                    'prog', lambda name: copy.deepcopy(self.projects.get(name)),
+                    operators=ops_list, authority_state=coord_state,
+                    memberships=coord_state['memberships'], users=coord_state['users']).prepare(accept_p)
+                self.native.actor = uid
+                with ir.context(web_ctx), self.assertRaisesRegex(ValueError, 'eligible configured host operator'):
+                    ir.apply_native(dict(accept_p, operation_id='reject-web-' + str(len(ops_list))),
+                                    uid, self.native, self.path, operator=True, operators=ops_list,
+                                    web_coordinator=True)
+                self.assertEqual(writes, len(self.native.writes()))
+        # Ordinary web proposal without attribution (in a fresh key) is still accepted cleanly.
+        self.native.actor = OPERATOR
+        v1_other = payload(operation='draft', operation_id='ordinary-v1', key='iface.webok.v1',
+                           acceptance_state='accepted', acceptance=acceptance())
+        self.apply_host(v1_other)
+        base_other = ir.get(self.native.rows, 'iface.webok.v1', [OPERATOR])['record']
+        web_rev = payload(operation='revise', operation_id='ordinary-web-rev2', key='iface.webok.v1',
+                          revision=2, expected_sha256=base_other['sha256'],
+                          compatibility={'rule': 'additive-within-major', 'change': 'additive'},
+                          meaning='Ordinary web revision')
+        web_ctx = ir.ProgramContext(
+            'prog', lambda name: copy.deepcopy(self.projects.get(name)),
+            operators=[OPERATOR], authority_state=coord_state,
+            memberships=coord_state['memberships'], users=coord_state['users'],
+            may_propose=lambda area: area == 'area').prepare(web_rev)
+        self.native.actor = uid
+        with ir.context(web_ctx):
+            ir.apply_native(web_rev, uid, self.native, self.path, operator=False, operators=[OPERATOR], web_service=True)
+        web_draft = ir.get(self.native.rows, 'iface.webok.v1', [OPERATOR])['proposed']
+        self.assertNotIn('attribution', web_draft)
+        acc_web = self.apply_host(
+            {'schema_version': 1, 'operation': 'accept', 'operation_id': 'ordinary-web-accept',
+             'key': 'iface.webok.v1', 'revision': 2, 'record_sha256': web_draft['sha256'],
+             'acceptance_state': 'accepted', 'acceptance': acceptance()},
+            actor=OPERATOR, operators=[OPERATOR],
+            ctx=self.host_context(actor=OPERATOR, operators=[OPERATOR], state=coord_state))
+        self.assertEqual((3, 'accepted'), (acc_web['revision'], acc_web['lifecycle']))
+
+    def test_forged_draft_under_legit_revise_in_same_cycle_refuses_acceptance(self):
+        """kittrial-pscp r2 (kills Opus O6): a forged host-attributed draft earlier in the active
+        unaccepted cycle is still caught when a later legitimate host revise supersedes it as target_rev."""
+        self.seed_accepted_v1()
+        rev1 = self.entry()['record']
+        forged = copy.deepcopy(rev1)
+        forged.update(revision=2, acceptance_state='draft',
+                      compatibility={'rule': 'additive-within-major', 'change': 'additive'},
+                      attribution='written by host operator other-op on behalf of area area')
+        forged['sha256'] = content_hash(forged)
+        row = next(r for r in self.native.rows if 'interface' in r.get('labels', []))
+        self.native.actor = OPERATOR
+        self.native(['comments', 'add', row['id'], ir.KIND.entry_comment(forged), '--json'])
+        # Legitimate host revise at rev 3 sits on top of forged rev 2 in the same unaccepted cycle.
+        self.apply_host(payload(operation='revise', operation_id='legit-over-forged-r3', revision=3,
+                                expected_sha256=forged['sha256'],
+                                compatibility={'rule': 'additive-within-major', 'change': 'additive'},
+                                meaning='Legitimate rev 3 on top of forged rev 2'))
+        rev3 = self.entry()['proposed']
+        self.assertEqual(3, rev3['revision'])
+        writes = len(self.native.writes())
+        with self.assertRaisesRegex(ValueError, 'attribution does not match'):
+            self.apply_host({'schema_version': 1, 'operation': 'accept', 'operation_id': 'accept-over-forged',
+                             'key': 'iface.quotes.v1', 'revision': 3, 'record_sha256': rev3['sha256'],
+                             'acceptance_state': 'accepted', 'acceptance': acceptance()})
+        self.assertEqual(writes, len(self.native.writes()))
+
+    def test_one_way_attributed_record_fails_closed_on_pre_pscp_schema_check(self):
+        """kittrial-pscp r2/r3 (Opus S3 + codexrev SHOULD 3): an attributed interface-entry-v1 record
+        fails closed under the pre-pscp closed ENTRY_FIELDS parser, marking the anchor malformed in
+        catalog() and refusing writes even on an UNRELATED interface key in the same program."""
+        self.seed_accepted_v1()
+        rev1 = self.entry()['record']
+        self.apply_host(payload(operation='revise', operation_id='one-way-rev2', revision=2,
+                                expected_sha256=rev1['sha256'],
+                                compatibility={'rule': 'additive-within-major', 'change': 'additive'}))
+        draft = self.entry()['proposed']
+        self.assertIn('attribution', draft)
+        self.assertNotEqual(set(ir.ENTRY_FIELDS), set(draft))
+        self.assertEqual(set(ir.ENTRY_FIELDS) | {'attribution'}, set(draft))
+        stripped = {k: v for k, v in draft.items() if k != 'attribution'}
+        self.assertNotEqual(content_hash(stripped), draft['sha256'])
+        with self.assertRaisesRegex(ValueError, 'Interface hash mismatch'):
+            ir.validate_entry(stripped)
+
+        # Simulate the exact pre-pscp (4e3e4c79) closed ENTRY_FIELDS parser: set(record) == set(ENTRY_FIELDS).
+        def pre_pscp_parse_entry(body):
+            rec = ir.parse_entry(body)
+            if rec is None or set(rec) != set(ir.ENTRY_FIELDS):
+                return None
+            return rec
+
+        from unittest.mock import patch
+        with patch.object(ir.KIND, 'parse_entry', side_effect=pre_pscp_parse_entry):
+            old_entries, _ = ir.catalog(self.native.rows, [OPERATOR])
+            malformed = [e for e in old_entries if e['state'] == 'malformed']
+            self.assertEqual(1, len(malformed))
+            self.assertIsNone(malformed[0]['key'])
+            # Pre-pscp stored_owner and accept refuse EVERY interface write in this program,
+            # including an UNRELATED key 'iface.unrelated.v1'.
+            old_ctx = self.host_context()
+            with self.assertRaisesRegex(ValueError, 'Interface catalog is incomplete'):
+                old_ctx.stored_owner('iface.unrelated.v1')
+            unrelated_draft = payload(operation='draft', operation_id='unrelated-blocked-on-downgrade',
+                                      key='iface.unrelated.v1',
+                                      acceptance_state='accepted', acceptance=acceptance())
+            with ir.context(old_ctx), self.assertRaisesRegex(ValueError, 'Interface catalog is incomplete'):
+                ir.apply_host(unrelated_draft, OPERATOR, self.native, self.path, operators=[OPERATOR])
+
+    def test_cycle_eligibility_under_unattributed_target_and_http_lookalikes_refused(self):
+        """kittrial-pscp r3 (Opus S1, kills Q5 & Q4):
+        - Q5 (Opus probe A4): usr_*-attributed drafts r2/r3 beneath an UNATTRIBUTED r4 by the same
+          live web coordinator MUST still be refused when host operator accepts r4.
+        - Q4 (Opus probe A1): HTTP look-alikes (USR_+16 hex, usr_+15 hex, agent_x), even when listed
+          in operators, MUST be refused on both apply_host and check_stored_authority."""
+        self.seed_accepted_v1()
+        rev1 = self.entry()['record']
+        uid = 'usr_' + 'b' * 16
+        coord_state = {'users': {uid: {'id': uid, 'disabled': False}},
+                       'memberships': {'area': {uid: 'coordinator'}, 'prog': {uid: 'coordinator'}}}
+        row = next(r for r in self.native.rows if 'interface' in r.get('labels', []))
+
+        # Q5 (Opus probe A4): plant attributed r2 and r3 by live web coordinator uid, then unattributed r4 by uid.
+        for rev_no, msg in ((2, 'attributed r2'), (3, 'attributed r3')):
+            rec = copy.deepcopy(rev1)
+            rec.update(revision=rev_no, acceptance_state='draft', meaning=msg,
+                       compatibility={'rule': 'additive-within-major', 'change': 'additive'},
+                       attribution='written by host operator %s on behalf of area area' % uid)
+            rec['sha256'] = content_hash(rec)
+            self.native.actor = uid
+            self.native(['comments', 'add', row['id'], ir.KIND.entry_comment(rec), '--json'])
+        r4 = copy.deepcopy(rev1)
+        r4.update(revision=4, acceptance_state='draft', meaning='unattributed r4 by same web coordinator',
+                  compatibility={'rule': 'additive-within-major', 'change': 'additive'})
+        r4['sha256'] = content_hash(r4)
+        self.native.actor = uid
+        self.native(['comments', 'add', row['id'], ir.KIND.entry_comment(r4), '--json'])
+        writes = len(self.native.writes())
+        with self.assertRaisesRegex(ValueError, 'eligible configured host operator'):
+            self.apply_host(
+                {'schema_version': 1, 'operation': 'accept', 'operation_id': 'reject-q5-under-r4',
+                 'key': 'iface.quotes.v1', 'revision': 4, 'record_sha256': r4['sha256'],
+                 'acceptance_state': 'accepted', 'acceptance': acceptance()},
+                actor=OPERATOR, operators=[OPERATOR],
+                ctx=self.host_context(actor=OPERATOR, operators=[OPERATOR], state=coord_state))
+        self.assertEqual(writes, len(self.native.writes()))
+
+        # Q4 (Opus probe A1): listed HTTP look-alikes are refused on apply_host AND at stored-authority accept.
+        for idx, lookalike in enumerate(('USR_' + 'b' * 16, 'usr_' + 'b' * 15, 'agent_x')):
+            with self.subTest(lookalike=lookalike):
+                ops_with_look = [OPERATOR, lookalike]
+                key = 'iface.look%d.v1' % idx
+                self.native.actor = OPERATOR
+                self.apply_host(payload(operation='draft', operation_id='look-v1-%d' % idx, key=key,
+                                        acceptance_state='accepted', acceptance=acceptance()),
+                                actor=OPERATOR, operators=ops_with_look)
+                base_rec = ir.get(self.native.rows, key, ops_with_look)['record']
+                writes = len(self.native.writes())
+                with self.assertRaisesRegex(ValueError, 'non-HTTP configured host operator'):
+                    self.apply_host(
+                        payload(operation='revise', operation_id='look-rev-%d' % idx, key=key, revision=2,
+                                expected_sha256=base_rec['sha256'],
+                                compatibility={'rule': 'additive-within-major', 'change': 'additive'}),
+                        actor=lookalike, operators=ops_with_look,
+                        ctx=self.host_context(actor=lookalike, operators=ops_with_look))
+                self.assertEqual(writes, len(self.native.writes()))
+                # Also plant attributed draft authored by lookalike -> acceptance MUST refuse.
+                planted = copy.deepcopy(base_rec)
+                planted.update(revision=2, acceptance_state='draft',
+                               compatibility={'rule': 'additive-within-major', 'change': 'additive'},
+                               attribution='written by host operator %s on behalf of area area' % lookalike)
+                planted['sha256'] = content_hash(planted)
+                lrow = next(r for r in self.native.rows if ir.KIND.key_label(key) in (r.get('labels') or []))
+                self.native.actor = lookalike
+                self.native(['comments', 'add', lrow['id'], ir.KIND.entry_comment(planted), '--json'])
+                writes = len(self.native.writes())
+                with self.assertRaisesRegex(ValueError, 'eligible configured host operator'):
+                    self.apply_host(
+                        {'schema_version': 1, 'operation': 'accept', 'operation_id': 'look-acc-%d' % idx,
+                         'key': key, 'revision': 2, 'record_sha256': planted['sha256'],
+                         'acceptance_state': 'accepted', 'acceptance': acceptance()},
+                        actor=OPERATOR, operators=ops_with_look,
+                        ctx=self.host_context(actor=OPERATOR, operators=ops_with_look))
+                self.assertEqual(writes, len(self.native.writes()))
+
+    def test_apply_host_requires_explicit_operator_allowlist(self):
+        """kittrial-pscp r2 (codexrev S2): apply_host refuses operators=None for draft, revise, and accept."""
+        self.seed_accepted_v1()
+        rev1 = self.entry()['record']
+        self.apply_host(payload(operation='revise', operation_id='ops-none-setup', revision=2,
+                                expected_sha256=rev1['sha256'],
+                                compatibility={'rule': 'additive-within-major', 'change': 'additive'}))
+        draft = self.entry()['proposed']
+        writes = len(self.native.writes())
+        for label, body in [
+            ('draft', payload(operation='draft', operation_id='none-draft', key='iface.noneops.v1',
+                              acceptance_state='accepted', acceptance=acceptance())),
+            ('revise', payload(operation='revise', operation_id='none-revise', revision=3,
+                               expected_sha256=draft['sha256'],
+                               compatibility={'rule': 'additive-within-major', 'change': 'additive'})),
+            ('accept', {'schema_version': 1, 'operation': 'accept', 'operation_id': 'none-accept',
+                        'key': 'iface.quotes.v1', 'revision': 2, 'record_sha256': draft['sha256'],
+                        'acceptance_state': 'accepted', 'acceptance': acceptance()}),
+        ]:
+            with self.subTest(operation=label):
+                ctx = self.host_context()
+                with ir.context(ctx), self.assertRaisesRegex(ValueError, 'explicit server-side operator allowlist'):
+                    ir.apply_host(body, OPERATOR, self.native, self.path, operators=None)
+        self.assertEqual(writes, len(self.native.writes()))
+
+    def test_unverified_attribution_marked_in_view_and_host_rev1_refusal_names_draft(self):
+        """kittrial-pscp r2 (N3 & N4): view flags unverified attribution; host revise rev 1 names draft."""
+        self.seed_accepted_v1()
+        rev1 = self.entry()['record']
+        # N4: host revise with revision=1 names admin.py interface-apply with operation "draft".
+        bad_rev1 = payload(operation='revise', operation_id='host-rev1', revision=1,
+                           expected_sha256=rev1['sha256'])
+        with self.assertRaisesRegex(ValueError, r'admin\.py interface-apply with operation "draft"'):
+            ir.validate_host_payload(bad_rev1)
+        with self.assertRaisesRegex(ValueError, r'admin\.py interface-apply with operation "draft"'):
+            self.apply_host(bad_rev1)
+
+        # N3 + r3 (codexrev SHOULD 2): legitimate host draft has proposed_attribution_verified=True when
+        # operators is supplied; omitted operators=None yields None (unknown/unverified) with warning;
+        # removed operator yields False with warning.
+        self.apply_host(payload(operation='revise', operation_id='n3-legit-rev2', revision=2,
+                                expected_sha256=rev1['sha256'],
+                                compatibility={'rule': 'additive-within-major', 'change': 'additive'}))
+        legit_view = self.entry()
+        self.assertTrue(legit_view['proposed_attribution_verified'])
+        self.assertFalse(any(w['code'] == 'unverified-attribution' for w in legit_view['warnings']))
+        omitted_view = ir.get(self.native.rows, 'iface.quotes.v1')
+        self.assertIsNone(omitted_view['proposed_attribution_verified'])
+        self.assertTrue(any(w['code'] == 'unverified-attribution' for w in omitted_view['warnings']))
+        removed_view = ir.get(self.native.rows, 'iface.quotes.v1', ['other-op'])
+        self.assertFalse(removed_view['proposed_attribution_verified'])
+        self.assertTrue(any(w['code'] == 'unverified-attribution' for w in removed_view['warnings']))
+
+        # Forged draft attribution (author mismatch) is flagged unverified in view.
+        forged = copy.deepcopy(rev1)
+        forged.update(revision=3, acceptance_state='draft',
+                      compatibility={'rule': 'additive-within-major', 'change': 'additive'},
+                      attribution='written by host operator other-op on behalf of area area')
+        forged['sha256'] = content_hash(forged)
+        row = next(r for r in self.native.rows if 'interface' in r.get('labels', []))
+        self.native.actor = OPERATOR
+        self.native(['comments', 'add', row['id'], ir.KIND.entry_comment(forged), '--json'])
+        forged_view = self.entry()
+        self.assertFalse(forged_view['proposed_attribution_verified'])
+        self.assertTrue(any(w['code'] == 'unverified-attribution' for w in forged_view['warnings']))
+
+
+def _receipt_bytes(project_dir, journal_name):
+    jdir = project_dir / journal_name
+    return {p.name: p.read_bytes() for p in sorted(jdir.glob('*.json'))} if jdir.is_dir() else {}
+
+
+class AnchoredFreshIdReplayTests(unittest.TestCase):
+    """kittrial-pscp r2 (fresh-id-replay & fresh-id-replay-tests MUST): all 6 anchored routes
+    (host & web x interface, reference, capability) refuse fresh operation_ids targeting an
+    already-written revision with zero new writes and zero new receipts, while preserving
+    original-operation_id idempotent retries and stale-hash refusals."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.prog = self.root / 'prog'
+        self.area = self.root / 'area'
+        self.prog.mkdir()
+        self.area.mkdir()
+        self.native = RefNative()
+        self.area_native = RefNative()
+        self.native.seed('decision-42', issue_type='decision')
+        self.area_native.seed('decision-42', issue_type='decision')
+        self.projects = {'prog': self.native.rows, 'area': self.area_native.rows}
+        for nat, path, key, text in [
+            (self.native, self.prog, 'program.area.area', 'Area: area\nState: in'),
+            (self.area_native, self.area, 'program.member-of', 'Program: prog\nState: in'),
+        ]:
+            nat.actor = OPERATOR
+            rr.apply_native(
+                {'schema_version': 1, 'operation': 'draft', 'operation_id': 'link-' + key, 'key': key,
+                 'title': 'Link', 'statement': text, 'authority': {'type': 'decision', 'id': 'decision-42'},
+                 'owner': 'person:example', 'review_by': payload()['review_by'], 'tags': [], 'decisions': [],
+                 'acceptance_state': 'accepted', 'acceptance': acceptance()},
+                OPERATOR, nat, path, operator=True, operators=[OPERATOR])
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def _receipts(self, project_dir, journal_name):
+        return _receipt_bytes(project_dir, journal_name)
+
+    def _iface_ctx(self, actor=None, web_uid=None):
+        state = {}
+        if web_uid:
+            state = {'users': {web_uid: {'id': web_uid, 'disabled': False}},
+                     'memberships': {'area': {web_uid: 'coordinator'}, 'prog': {web_uid: 'coordinator'}}}
+        return ir.ProgramContext(
+            'prog', lambda name: copy.deepcopy(self.projects.get(name)),
+            operators=[OPERATOR], authority_state=state,
+            memberships=state.get('memberships'), users=state.get('users'),
+            may_propose=(lambda area: area == 'area') if web_uid else None,
+            host_operator=actor)
+
+    def test_interface_host_and_web_fresh_id_replay_refused_original_id_reconciles(self):
+        uid = 'usr_' + 'f' * 16
+        # 1. Host interface draft -> revise -> accept
+        v1 = payload(operation='draft', operation_id='ih-v1', key='iface.replay.v1',
+                     acceptance_state='accepted', acceptance=acceptance())
+        self.native.actor = OPERATOR
+        with ir.context(self._iface_ctx(actor=OPERATOR).prepare(v1)):
+            r1 = ir.apply_host(v1, OPERATOR, self.native, self.prog, operators=[OPERATOR])
+        # Fresh-id draft on existing key refused, zero writes & receipt bytes unchanged; original-id draft reconciles.
+        before_w, before_r = len(self.native.writes()), self._receipts(self.prog, '.interface-requests')
+        self.assertIsInstance(before_r, dict)
+        self.assertTrue(all(isinstance(v, bytes) for v in before_r.values()))
+        # Verify _receipts detects an in-place rewrite under an existing filename (not filename-only compare).
+        first_name, first_bytes = next(iter(before_r.items()))
+        (self.prog / '.interface-requests' / first_name).write_bytes(first_bytes + b' ')
+        self.assertNotEqual(before_r, self._receipts(self.prog, '.interface-requests'))
+        (self.prog / '.interface-requests' / first_name).write_bytes(first_bytes)
+        with ir.context(self._iface_ctx(actor=OPERATOR).prepare(v1)), self.assertRaisesRegex(ValueError, 'already exists'):
+            ir.apply_host(dict(v1, operation_id='ih-v1-fresh'), OPERATOR, self.native, self.prog, operators=[OPERATOR])
+        self.assertEqual((before_w, before_r), (len(self.native.writes()), self._receipts(self.prog, '.interface-requests')))
+        with ir.context(self._iface_ctx(actor=OPERATOR).prepare(v1)):
+            v1_retry = ir.apply_host(v1, OPERATOR, self.native, self.prog, operators=[OPERATOR])
+        self.assertTrue(v1_retry['reconciled'])
+        self.assertEqual((before_w, before_r), (len(self.native.writes()), self._receipts(self.prog, '.interface-requests')))
+
+        v2 = payload(operation='revise', operation_id='ih-v2', key='iface.replay.v1', revision=2,
+                     expected_sha256=r1['sha256'],
+                     compatibility={'rule': 'additive-within-major', 'change': 'additive'},
+                     meaning='Host rev 2')
+        with ir.context(self._iface_ctx(actor=OPERATOR).prepare(v2)):
+            r2 = ir.apply_host(v2, OPERATOR, self.native, self.prog, operators=[OPERATOR])
+        before_w, before_r = len(self.native.writes()), self._receipts(self.prog, '.interface-requests')
+        # Fresh-id revise (same content, matching OR stale expected_sha256) refused with zero writes & zero new receipts.
+        expected_rev2_msg = (
+            'Revision 2 of iface.replay.v1 already exists; inspect it with interface get iface.replay.v1, '
+            'retry the original operation_id if its receipt is still present, or revise from revision 2'
+        )
+        for fid, exp in [('ih-v2-fresh-same', r1['sha256']), ('ih-v2-fresh-stale', '0' * 64)]:
+            bad = dict(v2, operation_id=fid, expected_sha256=exp)
+            with ir.context(self._iface_ctx(actor=OPERATOR).prepare(bad)), \
+                 self.assertRaises(ValueError) as ctx_err:
+                ir.apply_host(bad, OPERATOR, self.native, self.prog, operators=[OPERATOR])
+            self.assertEqual(expected_rev2_msg, str(ctx_err.exception))
+        self.assertEqual((before_w, before_r), (len(self.native.writes()), self._receipts(self.prog, '.interface-requests')))
+        # Original-id retry reconciles idempotently.
+        with ir.context(self._iface_ctx(actor=OPERATOR).prepare(v2)):
+            r2_retry = ir.apply_host(v2, OPERATOR, self.native, self.prog, operators=[OPERATOR])
+        self.assertTrue(r2_retry['reconciled'])
+        self.assertEqual((before_w, before_r), (len(self.native.writes()), self._receipts(self.prog, '.interface-requests')))
+
+        acc2 = {'schema_version': 1, 'operation': 'accept', 'operation_id': 'ih-acc2',
+                'key': 'iface.replay.v1', 'revision': 2, 'record_sha256': r2['sha256'],
+                'acceptance_state': 'accepted', 'acceptance': acceptance()}
+        with ir.context(self._iface_ctx(actor=OPERATOR).prepare(acc2)):
+            r3 = ir.apply_host(acc2, OPERATOR, self.native, self.prog, operators=[OPERATOR])
+        before_w, before_r = len(self.native.writes()), self._receipts(self.prog, '.interface-requests')
+        # Fresh-id accept (matching AND stale record_sha256) refused with zero writes & zero new receipts.
+        with ir.context(self._iface_ctx(actor=OPERATOR).prepare(acc2)), \
+             self.assertRaisesRegex(ValueError, 'already accepted'):
+            ir.apply_host(dict(acc2, operation_id='ih-acc2-fresh'), OPERATOR, self.native, self.prog, operators=[OPERATOR])
+        with ir.context(self._iface_ctx(actor=OPERATOR).prepare(acc2)), \
+             self.assertRaisesRegex(ValueError, 'record_sha256 does not match'):
+            ir.apply_host(dict(acc2, operation_id='ih-acc2-stale', record_sha256='0' * 64),
+                          OPERATOR, self.native, self.prog, operators=[OPERATOR])
+        self.assertEqual((before_w, before_r), (len(self.native.writes()), self._receipts(self.prog, '.interface-requests')))
+        # Original-id accept retry reconciles.
+        with ir.context(self._iface_ctx(actor=OPERATOR).prepare(acc2)):
+            acc2_retry = ir.apply_host(acc2, OPERATOR, self.native, self.prog, operators=[OPERATOR])
+        self.assertTrue(acc2_retry['reconciled'])
+        self.assertEqual((before_w, before_r), (len(self.native.writes()), self._receipts(self.prog, '.interface-requests')))
+
+        # 2. Web interface revise + accept
+        v4 = payload(operation='revise', operation_id='iw-v4', key='iface.replay.v1', revision=4,
+                     expected_sha256=r3['sha256'],
+                     compatibility={'rule': 'additive-within-major', 'change': 'additive'},
+                     meaning='Web rev 4')
+        self.native.actor = uid
+        with ir.context(self._iface_ctx(web_uid=uid).prepare(v4)):
+            r4 = ir.apply_native(v4, uid, self.native, self.prog, operator=False, operators=[OPERATOR], web_service=True)
+        before_w, before_r = len(self.native.writes()), self._receipts(self.prog, '.interface-requests')
+        expected_rev4_msg = (
+            'Revision 4 of iface.replay.v1 already exists; inspect it with interface get iface.replay.v1, '
+            'retry the original operation_id if its receipt is still present, or revise from revision 4'
+        )
+        for fid, exp in [('iw-v4-fresh', r3['sha256']), ('iw-v4-stale', '0' * 64)]:
+            bad = dict(v4, operation_id=fid, expected_sha256=exp)
+            with ir.context(self._iface_ctx(web_uid=uid).prepare(bad)), \
+                 self.assertRaises(ValueError) as ctx_err:
+                ir.apply_native(bad, uid, self.native, self.prog, operator=False, operators=[OPERATOR], web_service=True)
+            self.assertEqual(expected_rev4_msg, str(ctx_err.exception))
+        self.assertEqual((before_w, before_r), (len(self.native.writes()), self._receipts(self.prog, '.interface-requests')))
+        with ir.context(self._iface_ctx(web_uid=uid).prepare(v4)):
+            r4_retry = ir.apply_native(v4, uid, self.native, self.prog, operator=False, operators=[OPERATOR], web_service=True)
+        self.assertTrue(r4_retry['reconciled'])
+        self.assertEqual((before_w, before_r), (len(self.native.writes()), self._receipts(self.prog, '.interface-requests')))
+
+        acc4 = {'schema_version': 1, 'operation': 'accept', 'operation_id': 'iw-acc4',
+                'key': 'iface.replay.v1', 'revision': 4, 'record_sha256': r4['sha256'],
+                'acceptance_state': 'accepted', 'acceptance': acceptance()}
+        with ir.context(self._iface_ctx(web_uid=uid).prepare(acc4)):
+            ir.apply_native(acc4, uid, self.native, self.prog, operator=True, operators=[OPERATOR], web_coordinator=True)
+        before_w, before_r = len(self.native.writes()), self._receipts(self.prog, '.interface-requests')
+        with ir.context(self._iface_ctx(web_uid=uid).prepare(acc4)), \
+             self.assertRaisesRegex(ValueError, 'already accepted'):
+            ir.apply_native(dict(acc4, operation_id='iw-acc4-fresh'), uid, self.native, self.prog,
+                            operator=True, operators=[OPERATOR], web_coordinator=True)
+        with ir.context(self._iface_ctx(web_uid=uid).prepare(acc4)), \
+             self.assertRaisesRegex(ValueError, 'record_sha256 does not match'):
+            ir.apply_native(dict(acc4, operation_id='iw-acc4-stale', record_sha256='0' * 64), uid,
+                            self.native, self.prog, operator=True, operators=[OPERATOR], web_coordinator=True)
+        self.assertEqual((before_w, before_r), (len(self.native.writes()), self._receipts(self.prog, '.interface-requests')))
+        with ir.context(self._iface_ctx(web_uid=uid).prepare(acc4)):
+            acc4_retry = ir.apply_native(acc4, uid, self.native, self.prog, operator=True, operators=[OPERATOR], web_coordinator=True)
+        self.assertTrue(acc4_retry['reconciled'])
+        self.assertEqual((before_w, before_r), (len(self.native.writes()), self._receipts(self.prog, '.interface-requests')))
+
+    def test_reference_and_capability_host_and_web_fresh_id_replay_refused(self):
+        uid = 'usr_' + 'c' * 16
+        # Reference (host + web)
+        ref_base = {'schema_version': 1, 'operation': 'propose', 'operation_id': 'ref-p1', 'key': 'ref.replay',
+                    'title': 'Replay ref', 'statement': 'Initial statement',
+                    'authority': {'type': 'decision', 'id': 'decision-42'},
+                    'owner': 'person:example', 'review_by': payload()['review_by'], 'tags': [], 'decisions': []}
+        self.native.actor = OPERATOR
+        rr.apply_native(ref_base, OPERATOR, self.native, self.prog, operator=False, operators=[OPERATOR])
+        ref_r1 = rr.KIND.find_entry(self.native.rows, 'ref.replay', [OPERATOR])['proposed']
+        ref_rev2 = dict(ref_base, operation='revise', operation_id='ref-r2', revision=2,
+                        expected_sha256=ref_r1['sha256'], statement='Rev 2')
+        rr.apply_native(ref_rev2, OPERATOR, self.native, self.prog, operator=False, operators=[OPERATOR])
+        before_w, before_r = len(self.native.writes()), self._receipts(self.prog, '.reference-requests')
+        expected_ref_rev2 = (
+            'Revision 2 of ref.replay already exists; inspect it with ref get ref.replay, '
+            'retry the original operation_id if its receipt is still present, or revise from revision 2'
+        )
+        for fid, exp in [('ref-r2-fresh', ref_r1['sha256']), ('ref-r2-stale', '0' * 64)]:
+            with self.assertRaises(ValueError) as ctx_err:
+                rr.apply_native(dict(ref_rev2, operation_id=fid, expected_sha256=exp),
+                                OPERATOR, self.native, self.prog, operator=False, operators=[OPERATOR])
+            self.assertEqual(expected_ref_rev2, str(ctx_err.exception))
+        self.assertEqual((before_w, before_r), (len(self.native.writes()), self._receipts(self.prog, '.reference-requests')))
+        self.assertTrue(rr.apply_native(ref_rev2, OPERATOR, self.native, self.prog, operator=False, operators=[OPERATOR])['reconciled'])
+        # Web reference revise: fresh ID, stale predecessor, and original-ID retry.
+        ref_r2 = rr.KIND.find_entry(self.native.rows, 'ref.replay', [OPERATOR])['proposed']
+        ref_rev3 = dict(ref_base, operation='revise', operation_id='ref-web-r3', revision=3,
+                        expected_sha256=ref_r2['sha256'], statement='Web rev 3')
+        self.native.actor = uid
+        rr.apply_native(ref_rev3, uid, self.native, self.prog, operator=False, operators=[OPERATOR], web_service=True)
+        before_w, before_r = len(self.native.writes()), self._receipts(self.prog, '.reference-requests')
+        expected_ref_rev3 = (
+            'Revision 3 of ref.replay already exists; inspect it with ref get ref.replay, '
+            'retry the original operation_id if its receipt is still present, or revise from revision 3'
+        )
+        for fid, exp in [('ref-web-r3-fresh', ref_r2['sha256']), ('ref-web-r3-stale', '0' * 64)]:
+            with self.assertRaises(ValueError) as ctx_err:
+                rr.apply_native(dict(ref_rev3, operation_id=fid, expected_sha256=exp),
+                                uid, self.native, self.prog, operator=False, operators=[OPERATOR], web_service=True)
+            self.assertEqual(expected_ref_rev3, str(ctx_err.exception))
+        self.assertEqual((before_w, before_r), (len(self.native.writes()), self._receipts(self.prog, '.reference-requests')))
+        self.assertTrue(rr.apply_native(ref_rev3, uid, self.native, self.prog, operator=False, operators=[OPERATOR], web_service=True)['reconciled'])
+        self.assertEqual((before_w, before_r), (len(self.native.writes()), self._receipts(self.prog, '.reference-requests')))
+        ref_r3 = rr.KIND.find_entry(self.native.rows, 'ref.replay', [OPERATOR])['proposed']
+        self.native.actor = OPERATOR
+        ref_acc = {'schema_version': 1, 'operation': 'accept', 'operation_id': 'ref-acc3',
+                   'key': 'ref.replay', 'revision': 3, 'record_sha256': ref_r3['sha256'],
+                   'acceptance_state': 'accepted', 'acceptance': acceptance()}
+        rr.apply_native(ref_acc, OPERATOR, self.native, self.prog, operator=True, operators=[OPERATOR])
+        before_w, before_r = len(self.native.writes()), self._receipts(self.prog, '.reference-requests')
+        with self.assertRaisesRegex(ValueError, 'already accepted'):
+            rr.apply_native(dict(ref_acc, operation_id='ref-acc3-fresh'),
+                            OPERATOR, self.native, self.prog, operator=True, operators=[OPERATOR])
+        with self.assertRaisesRegex(ValueError, 'record_sha256 does not match'):
+            rr.apply_native(dict(ref_acc, operation_id='ref-acc3-stale', record_sha256='0' * 64),
+                            OPERATOR, self.native, self.prog, operator=True, operators=[OPERATOR])
+        self.assertTrue(rr.apply_native(ref_acc, OPERATOR, self.native, self.prog, operator=True, operators=[OPERATOR])['reconciled'])
+        self.assertEqual((before_w, before_r), (len(self.native.writes()), self._receipts(self.prog, '.reference-requests')))
+
+        # Capability (host + web)
+        self.area_native.actor = OPERATOR
+        cr.apply_native(cap_entry(operation='propose', operation_id='cap-p1', key='cap.replay'),
+                        OPERATOR, self.area_native, self.area, operator=False, operators=[OPERATOR])
+        cap_r1 = cr.KIND.find_entry(self.area_native.rows, 'cap.replay', [OPERATOR])['proposed']
+        cap_rev2 = cap_entry(operation='revise', operation_id='cap-r2', key='cap.replay', revision=2,
+                             expected_sha256=cap_r1['sha256'], summary='Host cap rev 2')
+        cr.apply_native(cap_rev2, OPERATOR, self.area_native, self.area, operator=False, operators=[OPERATOR])
+        before_w, before_r = len(self.area_native.writes()), self._receipts(self.area, '.capability-requests')
+        expected_cap_rev2 = (
+            'Revision 2 of cap.replay already exists; inspect it with capability get cap.replay, '
+            'retry the original operation_id if its receipt is still present, or revise from revision 2'
+        )
+        for fid, exp in [('cap-r2-fresh', cap_r1['sha256']), ('cap-r2-stale', '0' * 64)]:
+            with self.assertRaises(ValueError) as ctx_err:
+                cr.apply_native(dict(cap_rev2, operation_id=fid, expected_sha256=exp),
+                                OPERATOR, self.area_native, self.area, operator=False, operators=[OPERATOR])
+            self.assertEqual(expected_cap_rev2, str(ctx_err.exception))
+        self.assertEqual((before_w, before_r), (len(self.area_native.writes()), self._receipts(self.area, '.capability-requests')))
+        self.assertTrue(cr.apply_native(cap_rev2, OPERATOR, self.area_native, self.area, operator=False, operators=[OPERATOR])['reconciled'])
+        # Web capability revise: fresh ID, stale predecessor, and original-ID retry.
+        cap_r2 = cr.KIND.find_entry(self.area_native.rows, 'cap.replay', [OPERATOR])['proposed']
+        cap_rev3 = cap_entry(operation='revise', operation_id='cap-web-r3', key='cap.replay', revision=3,
+                             expected_sha256=cap_r2['sha256'], summary='Web cap rev 3')
+        self.area_native.actor = uid
+        cr.apply_native(cap_rev3, uid, self.area_native, self.area, operator=False, operators=[OPERATOR], web_service=True)
+        before_w, before_r = len(self.area_native.writes()), self._receipts(self.area, '.capability-requests')
+        expected_cap_rev3 = (
+            'Revision 3 of cap.replay already exists; inspect it with capability get cap.replay, '
+            'retry the original operation_id if its receipt is still present, or revise from revision 3'
+        )
+        for fid, exp in [('cap-web-r3-fresh', cap_r2['sha256']), ('cap-web-r3-stale', '0' * 64)]:
+            with self.assertRaises(ValueError) as ctx_err:
+                cr.apply_native(dict(cap_rev3, operation_id=fid, expected_sha256=exp),
+                                uid, self.area_native, self.area, operator=False, operators=[OPERATOR], web_service=True)
+            self.assertEqual(expected_cap_rev3, str(ctx_err.exception))
+        self.assertEqual((before_w, before_r), (len(self.area_native.writes()), self._receipts(self.area, '.capability-requests')))
+        self.assertTrue(cr.apply_native(cap_rev3, uid, self.area_native, self.area, operator=False, operators=[OPERATOR], web_service=True)['reconciled'])
+        self.assertEqual((before_w, before_r), (len(self.area_native.writes()), self._receipts(self.area, '.capability-requests')))
+        cap_r3 = cr.KIND.find_entry(self.area_native.rows, 'cap.replay', [OPERATOR])['proposed']
+        self.area_native.actor = OPERATOR
+        cap_acc = {'schema_version': 1, 'operation': 'accept', 'operation_id': 'cap-acc3',
+                   'key': 'cap.replay', 'revision': 3, 'record_sha256': cap_r3['sha256'],
+                   'acceptance_state': 'accepted', 'acceptance': acceptance()}
+        cr.apply_native(cap_acc, OPERATOR, self.area_native, self.area, operator=True, operators=[OPERATOR])
+        before_w, before_r = len(self.area_native.writes()), self._receipts(self.area, '.capability-requests')
+        with self.assertRaisesRegex(ValueError, 'already accepted'):
+            cr.apply_native(dict(cap_acc, operation_id='cap-acc3-fresh'),
+                            OPERATOR, self.area_native, self.area, operator=True, operators=[OPERATOR])
+        with self.assertRaisesRegex(ValueError, 'record_sha256 does not match'):
+            cr.apply_native(dict(cap_acc, operation_id='cap-acc3-stale', record_sha256='0' * 64),
+                            OPERATOR, self.area_native, self.area, operator=True, operators=[OPERATOR])
+        self.assertTrue(cr.apply_native(cap_acc, OPERATOR, self.area_native, self.area, operator=True, operators=[OPERATOR])['reconciled'])
+        self.assertEqual((before_w, before_r), (len(self.area_native.writes()), self._receipts(self.area, '.capability-requests')))
+
+    def test_retire_fresh_id_stale_hash_and_receipt_lost_message(self):
+        """kittrial-pscp r3 (Opus S2, kills Q3 & Q3b): fresh-ID retire, stale record_sha256 retire,
+        original-ID retry with receipt intact, and receipt-lost retire under original ID refusal text."""
+        self.area_native.actor = OPERATOR
+        cr.apply_native(cap_entry(operation='draft', operation_id='ret-old-d1', key='cap.retire.old',
+                                  acceptance_state='accepted', acceptance=acceptance()),
+                        OPERATOR, self.area_native, self.area, operator=True, operators=[OPERATOR])
+        cr.apply_native(cap_entry(operation='draft', operation_id='ret-new-d1', key='cap.retire.new',
+                                  acceptance_state='accepted', acceptance=acceptance()),
+                        OPERATOR, self.area_native, self.area, operator=True, operators=[OPERATOR])
+        old_rec = cr.KIND.find_entry(self.area_native.rows, 'cap.retire.old', [OPERATOR])['record']
+        ret_body = {'schema_version': 1, 'operation': 'retire', 'operation_id': 'cap-ret-op1',
+                    'key': 'cap.retire.old', 'revision': 1, 'record_sha256': old_rec['sha256'],
+                    'successor': 'cap.retire.new', 'acceptance_state': 'superseded', 'acceptance': acceptance()}
+        ret_res = cr.apply_native(ret_body, OPERATOR, self.area_native, self.area, operator=True, operators=[OPERATOR])
+        self.assertEqual((2, 'superseded'), (ret_res['revision'], ret_res['state']))
+        before_w, before_r = len(self.area_native.writes()), self._receipts(self.area, '.capability-requests')
+
+        # Q3b: fresh-ID retire targeting existing retirement is refused with zero writes/receipt changes.
+        with self.assertRaisesRegex(ValueError, r'Revision 2 of cap\.retire\.old is already retired and recorded'):
+            cr.apply_native(dict(ret_body, operation_id='cap-ret-fresh'),
+                            OPERATOR, self.area_native, self.area, operator=True, operators=[OPERATOR])
+        # Q3: stale record_sha256 on retire is refused before identity shortcut.
+        with self.assertRaisesRegex(ValueError, r'record_sha256 does not match revision 1 of cap\.retire\.old'):
+            cr.apply_native(dict(ret_body, operation_id='cap-ret-stale', record_sha256='0' * 64),
+                            OPERATOR, self.area_native, self.area, operator=True, operators=[OPERATOR])
+        self.assertEqual((before_w, before_r), (len(self.area_native.writes()), self._receipts(self.area, '.capability-requests')))
+
+        # Original-ID retry with receipt intact reconciles cleanly.
+        retry = cr.apply_native(ret_body, OPERATOR, self.area_native, self.area, operator=True, operators=[OPERATOR])
+        self.assertTrue(retry['reconciled'])
+        self.assertEqual((before_w, before_r), (len(self.area_native.writes()), self._receipts(self.area, '.capability-requests')))
+
+        # Receipt-lost retire under ORIGINAL operation_id refuses with accurate confirmation guidance (no .424 exception).
+        ret_receipt = self.area / '.capability-requests' / (content_hash({'operation_id': 'cap-ret-op1'}) + '.json')
+        self.assertTrue(ret_receipt.is_file())
+        ret_receipt.unlink()
+        after_unlink = self._receipts(self.area, '.capability-requests')
+        with self.assertRaises(ValueError) as ctx_err:
+            cr.apply_native(ret_body, OPERATOR, self.area_native, self.area, operator=True, operators=[OPERATOR])
+        msg = str(ctx_err.exception)
+        self.assertIn('is already retired and recorded', msg)
+        self.assertIn('capability get cap.retire.old', msg)
+        self.assertNotIn('retry the original operation_id', msg)
+        self.assertEqual((before_w, after_unlink), (len(self.area_native.writes()), self._receipts(self.area, '.capability-requests')))
+
+
+class AnchoredRouteReplayTests(unittest.TestCase):
+    """kittrial-pscp r3/r4 (codexrev MUST 2 + Opus S3): dispatch-level replay tests through the real
+    admin.main CLI handlers (interface-apply, reference-apply, capability-apply) and real
+    endpoint.execute handlers (web interface/ref/capability and coordinator reference-apply/
+    capability-apply), testing every permitted operation and non-permitted-operation refusal per
+    route and comparing exact receipt bytes (_receipt_bytes) and native rows.
+
+    Note on stubbed outer layers: _run_endpoint stubs native.run (in-memory RefNative),
+    guarded_write, and the outer HTTP/SSH authorization denials (http_actor_denial,
+    descriptor_actor_denial, block_mismatch_denial, verified_web_authority,
+    key_principal_refusal, coordinator_refusal), so these tests exercise the real handler bodies
+    rather than socket transport or the HTTP operation-journal layer."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        for name in ('prog', 'area'):
+            p = self.root / 'projects' / name
+            (p / '.beads').mkdir(parents=True)
+            (p / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
+        (self.root / 'deployment.private.json').write_text(json.dumps({
+            'password': 'synthetic', 'unit': 'none', 'operators': [OPERATOR],
+            'coordinator_writes': True, 'independent_approval': False,
+        }), encoding='utf-8')
+        self.uid = 'usr_' + 'd' * 16
+        self.state_file = self.root / 'http-state.json'
+        self.state = {
+            'schema_version': 1,
+            'users': {self.uid: {'id': self.uid, 'disabled': False, 'username': 'coord'}},
+            'projects': {'prog': {'id': 'prog'}, 'area': {'id': 'area'}},
+            'memberships': {'prog': {self.uid: 'coordinator'}, 'area': {self.uid: 'coordinator'}},
+            'sessions': {'sess-route': {'user_id': self.uid, 'revoked': False,
+                                        'absolute_expires': 4_000_000_000, 'idle_expires': 4_000_000_000}},
+            'agents': {},
+            'delegations': [],
+        }
+        self.state_file.write_text(json.dumps(self.state), encoding='utf-8')
+        self.natives = {'prog': RefNative(), 'area': RefNative()}
+        for nat in self.natives.values():
+            nat.seed('decision-42', issue_type='decision')
+        # Link prog <-> area so interface checks succeed.
+        for proj, key, text in [
+            ('prog', 'program.area.area', 'Area: area\nState: in'),
+            ('area', 'program.member-of', 'Program: prog\nState: in'),
+        ]:
+            nat = self.natives[proj]
+            nat.actor = OPERATOR
+            rr.apply_native(
+                {'schema_version': 1, 'operation': 'draft', 'operation_id': 'route-link-' + key, 'key': key,
+                 'title': 'Link', 'statement': text, 'authority': {'type': 'decision', 'id': 'decision-42'},
+                 'owner': 'person:example', 'review_by': payload()['review_by'], 'tags': [], 'decisions': [],
+                 'acceptance_state': 'accepted', 'acceptance': acceptance()},
+                OPERATOR, nat, self.root / 'projects' / proj, operator=True, operators=[OPERATOR])
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def _receipts(self, project, journal_name):
+        return _receipt_bytes(self.root / 'projects' / project, journal_name)
+
+    def _run_bd(self, root, project, argv):
+        nat = self.natives[project]
+        args = list(argv)
+        if len(args) >= 2 and args[0] == '--actor':
+            nat.actor = args[1]
+            args = args[2:]
+        if args == ['export', '--all']:
+            return '\n'.join(json.dumps(r) for r in nat.rows) + ('\n' if nat.rows else '')
+        return nat(args)
+
+    def _run_admin(self, command, project, body, actor=OPERATOR, use_state=False):
+        import admin, contextlib, io
+        from unittest.mock import patch
+        fpath = self.root / ('admin-%s-%s.json' % (command, body.get('operation_id', 'x')))
+        fpath.write_text(json.dumps(body), encoding='utf-8')
+        argv = ['admin.py', '--root', str(self.root), command, project, '--actor', actor, '--file', str(fpath)]
+        if use_state:
+            argv += ['--state', str(self.state_file)]
+        out = io.StringIO()
+        with patch.object(sys, 'argv', argv), \
+             patch.object(admin, 'run_bd', side_effect=self._run_bd), \
+             contextlib.redirect_stdout(out):
+            admin.main()
+        return json.loads(out.getvalue())
+
+    def _run_endpoint(self, project, action, args, body, actor=None, key_projects=None, key_principal=None):
+        import endpoint, http_authority, subprocess
+        from contextlib import ExitStack
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        actor = actor or self.uid
+        req = {
+            'project': project, 'actor': actor, 'action': action, 'args': list(args),
+            'attachments': {'p': {'flag': '--file', 'text': json.dumps(body)}},
+            'authority': {'user_id': actor, 'via': 'session', 'session_hash': 'sess-route'},
+        }
+
+        def fake_native_run(cmd, env, timeout=60):
+            # cmd = [root/bin/bd, --directory, path, --sandbox, (--actor, actor,)? *argv]
+            idx = cmd.index('--directory')
+            proj = Path(cmd[idx + 1]).name
+            rest = cmd[cmd.index('--sandbox') + 1:]
+            stdout = self._run_bd(self.root, proj, rest)
+            return subprocess.CompletedProcess(cmd, 0, stdout, '')
+
+        auth_cfg = SimpleNamespace(store=str(self.state_file), lock=str(self.state_file) + '.lock')
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(endpoint.native, 'run', side_effect=fake_native_run))
+            stack.enter_context(patch.object(endpoint, 'guarded_write', lambda root, r, j, fn, **kw: fn()))
+            for fn_name in ('http_actor_denial', 'descriptor_actor_denial', 'block_mismatch_denial'):
+                stack.enter_context(patch.object(endpoint, fn_name, return_value=None))
+            if key_principal is not None:
+                stack.enter_context(patch.object(endpoint, 'key_principal_refusal', return_value=None))
+                stack.enter_context(patch.object(endpoint, 'coordinator_refusal', return_value=None))
+            stack.enter_context(patch.object(endpoint, 'verified_web_authority', return_value=True))
+            stack.enter_context(patch.object(endpoint, 'configured_coordinator_rules',
+                                             return_value={'coordinator_writes': True, 'independent_approval': False}))
+            stack.enter_context(patch.object(http_authority, 'read_state', return_value=copy.deepcopy(self.state)))
+            try:
+                return endpoint.execute(self.root, req, authority_config=auth_cfg,
+                                        require_authority=True, key_projects=key_projects,
+                                        key_principal=key_principal)
+            except ValueError as err:
+                return {'returncode': 2, 'stdout': '', 'stderr': str(err)}
+
+    @unittest.skipIf(os.name == 'nt', 'admin/endpoint handlers require POSIX fcntl')
+    def test_admin_cli_routes_interface_reference_and_capability_replay(self):
+        # 1. admin.py interface-apply: draft, revise, accept (propose/retire refused)
+        v1 = payload(operation='draft', operation_id='cli-if-v1', key='iface.cliroute.v1',
+                     acceptance_state='accepted', acceptance=acceptance())
+        r1 = self._run_admin('interface-apply', 'prog', v1, use_state=True)
+        before_rows = copy.deepcopy(self.natives['prog'].rows)
+        before_r = self._receipts('prog', '.interface-requests')
+        # Self-check dispatch receipt helper detects a 1-byte rewrite under an existing filename.
+        first_name, first_bytes = next(iter(before_r.items()))
+        (self.root / 'projects' / 'prog' / '.interface-requests' / first_name).write_bytes(first_bytes + b' ')
+        self.assertNotEqual(before_r, self._receipts('prog', '.interface-requests'))
+        (self.root / 'projects' / 'prog' / '.interface-requests' / first_name).write_bytes(first_bytes)
+        with self.assertRaisesRegex(ValueError, 'already exists'):
+            self._run_admin('interface-apply', 'prog', dict(v1, operation_id='cli-if-v1-fresh'), use_state=True)
+        for bad_op in ('propose', 'retire'):
+            with self.assertRaisesRegex(ValueError, 'operation must be one of accept, draft, revise'):
+                self._run_admin('interface-apply', 'prog', dict(v1, operation=bad_op, operation_id='cli-if-bad-' + bad_op), use_state=True)
+        self.assertEqual((before_rows, before_r), (self.natives['prog'].rows, self._receipts('prog', '.interface-requests')))
+        self.assertTrue(self._run_admin('interface-apply', 'prog', v1, use_state=True)['reconciled'])
+        self.assertEqual((before_rows, before_r), (self.natives['prog'].rows, self._receipts('prog', '.interface-requests')))
+
+        v2 = payload(operation='revise', operation_id='cli-if-v2', key='iface.cliroute.v1', revision=2,
+                     expected_sha256=r1['sha256'],
+                     compatibility={'rule': 'additive-within-major', 'change': 'additive'}, meaning='CLI rev 2')
+        r2 = self._run_admin('interface-apply', 'prog', v2, use_state=True)
+        before_rows = copy.deepcopy(self.natives['prog'].rows)
+        before_r = self._receipts('prog', '.interface-requests')
+        expected_cli_rev2 = (
+            'Revision 2 of iface.cliroute.v1 already exists; inspect it with interface get iface.cliroute.v1, '
+            'retry the original operation_id if its receipt is still present, or revise from revision 2'
+        )
+        for fid, exp in [('cli-if-v2-fresh', r1['sha256']), ('cli-if-v2-stale', '0' * 64)]:
+            with self.assertRaises(ValueError) as ctx_err:
+                self._run_admin('interface-apply', 'prog', dict(v2, operation_id=fid, expected_sha256=exp), use_state=True)
+            self.assertEqual(expected_cli_rev2, str(ctx_err.exception))
+        self.assertEqual((before_rows, before_r), (self.natives['prog'].rows, self._receipts('prog', '.interface-requests')))
+        self.assertTrue(self._run_admin('interface-apply', 'prog', v2, use_state=True)['reconciled'])
+        self.assertEqual((before_rows, before_r), (self.natives['prog'].rows, self._receipts('prog', '.interface-requests')))
+
+        acc2 = {'schema_version': 1, 'operation': 'accept', 'operation_id': 'cli-if-acc2',
+                'key': 'iface.cliroute.v1', 'revision': 2, 'record_sha256': r2['sha256'],
+                'acceptance_state': 'accepted', 'acceptance': acceptance()}
+        self._run_admin('interface-apply', 'prog', acc2, use_state=True)
+        before_rows = copy.deepcopy(self.natives['prog'].rows)
+        before_r = self._receipts('prog', '.interface-requests')
+        with self.assertRaisesRegex(ValueError, 'already accepted'):
+            self._run_admin('interface-apply', 'prog', dict(acc2, operation_id='cli-if-acc2-fresh'), use_state=True)
+        with self.assertRaisesRegex(ValueError, 'record_sha256 does not match'):
+            self._run_admin('interface-apply', 'prog', dict(acc2, operation_id='cli-if-acc2-stale', record_sha256='0' * 64), use_state=True)
+        self.assertTrue(self._run_admin('interface-apply', 'prog', acc2, use_state=True)['reconciled'])
+        self.assertEqual((before_rows, before_r), (self.natives['prog'].rows, self._receipts('prog', '.interface-requests')))
+
+        # 2. admin.py reference-apply (operator=True -> draft and accept ONLY; propose/revise/retire refused)
+        ref_d1 = {'schema_version': 1, 'operation': 'draft', 'operation_id': 'cli-ref-d1', 'key': 'ref.cliroute',
+                  'title': 'CLI Ref', 'statement': 'Direct accepted',
+                  'authority': {'type': 'decision', 'id': 'decision-42'}, 'owner': 'person:example',
+                  'review_by': payload()['review_by'], 'tags': [], 'decisions': [],
+                  'acceptance_state': 'accepted', 'acceptance': acceptance()}
+        self._run_admin('reference-apply', 'prog', ref_d1)
+        before_rows = copy.deepcopy(self.natives['prog'].rows)
+        before_r = self._receipts('prog', '.reference-requests')
+        with self.assertRaisesRegex(ValueError, 'already exists'):
+            self._run_admin('reference-apply', 'prog', dict(ref_d1, operation_id='cli-ref-d1-fresh'))
+        for bad_op in ('propose', 'revise', 'retire'):
+            with self.assertRaisesRegex(ValueError, 'operation must be one of accept, draft'):
+                self._run_admin('reference-apply', 'prog', dict(ref_d1, operation=bad_op, operation_id='cli-ref-bad-' + bad_op))
+        self.assertTrue(self._run_admin('reference-apply', 'prog', ref_d1)['reconciled'])
+        self.assertEqual((before_rows, before_r), (self.natives['prog'].rows, self._receipts('prog', '.reference-requests')))
+        # Propose a draft via web handler, then accept via admin.py reference-apply
+        ref_p2 = {'schema_version': 1, 'operation_id': 'cli-ref-p2', 'key': 'ref.cliacc',
+                  'title': 'CLI Ref Acc', 'statement': 'Draft for accept',
+                  'authority': {'type': 'decision', 'id': 'decision-42'}, 'owner': 'person:example',
+                  'review_by': payload()['review_by'], 'tags': [], 'decisions': []}
+        ep_ref = self._run_endpoint('prog', 'ref', ['propose', '@attachment:p'], ref_p2)
+        self.assertEqual(0, ep_ref['returncode'], ep_ref)
+        ref_draft = rr.KIND.find_entry(self.natives['prog'].rows, 'ref.cliacc', [OPERATOR])['proposed']
+        ref_acc = {'schema_version': 1, 'operation': 'accept', 'operation_id': 'cli-ref-acc1',
+                   'key': 'ref.cliacc', 'revision': 1, 'record_sha256': ref_draft['sha256'],
+                   'acceptance_state': 'accepted', 'acceptance': acceptance()}
+        self._run_admin('reference-apply', 'prog', ref_acc)
+        before_rows = copy.deepcopy(self.natives['prog'].rows)
+        before_r = self._receipts('prog', '.reference-requests')
+        with self.assertRaisesRegex(ValueError, 'already accepted'):
+            self._run_admin('reference-apply', 'prog', dict(ref_acc, operation_id='cli-ref-acc1-fresh'))
+        with self.assertRaisesRegex(ValueError, 'record_sha256 does not match'):
+            self._run_admin('reference-apply', 'prog', dict(ref_acc, operation_id='cli-ref-acc1-stale', record_sha256='0' * 64))
+        self.assertTrue(self._run_admin('reference-apply', 'prog', ref_acc)['reconciled'])
+        self.assertEqual((before_rows, before_r), (self.natives['prog'].rows, self._receipts('prog', '.reference-requests')))
+
+        # 3. admin.py capability-apply (operator=True -> draft, accept, retire; propose/revise refused)
+        cap_d1 = cap_entry(operation='draft', operation_id='cli-cap-d1', key='cap.cliroute',
+                           acceptance_state='accepted', acceptance=acceptance())
+        cap_succ = cap_entry(operation='draft', operation_id='cli-cap-succ', key='cap.clisuccessor',
+                             acceptance_state='accepted', acceptance=acceptance())
+        self._run_admin('capability-apply', 'area', cap_d1)
+        self._run_admin('capability-apply', 'area', cap_succ)
+        before_rows = copy.deepcopy(self.natives['area'].rows)
+        before_r = self._receipts('area', '.capability-requests')
+        with self.assertRaisesRegex(ValueError, 'already exists'):
+            self._run_admin('capability-apply', 'area', dict(cap_d1, operation_id='cli-cap-d1-fresh'))
+        for bad_op in ('propose', 'revise'):
+            with self.assertRaisesRegex(ValueError, 'operation must be one of accept, draft, retire'):
+                self._run_admin('capability-apply', 'area', dict(cap_d1, operation=bad_op, operation_id='cli-cap-bad-' + bad_op))
+        self.assertTrue(self._run_admin('capability-apply', 'area', cap_d1)['reconciled'])
+        self.assertEqual((before_rows, before_r), (self.natives['area'].rows, self._receipts('area', '.capability-requests')))
+        # Retire via admin.py capability-apply
+        cap_r1 = cr.KIND.find_entry(self.natives['area'].rows, 'cap.cliroute', [OPERATOR])['record']
+        cap_ret = {'schema_version': 1, 'operation': 'retire', 'operation_id': 'cli-cap-ret1',
+                   'key': 'cap.cliroute', 'revision': 1, 'record_sha256': cap_r1['sha256'],
+                   'successor': 'cap.clisuccessor', 'acceptance_state': 'superseded', 'acceptance': acceptance()}
+        self._run_admin('capability-apply', 'area', cap_ret)
+        before_rows = copy.deepcopy(self.natives['area'].rows)
+        before_r = self._receipts('area', '.capability-requests')
+        with self.assertRaisesRegex(ValueError, 'is already retired and recorded'):
+            self._run_admin('capability-apply', 'area', dict(cap_ret, operation_id='cli-cap-ret1-fresh'))
+        with self.assertRaisesRegex(ValueError, 'record_sha256 does not match'):
+            self._run_admin('capability-apply', 'area', dict(cap_ret, operation_id='cli-cap-ret1-stale', record_sha256='0' * 64))
+        self.assertTrue(self._run_admin('capability-apply', 'area', cap_ret)['reconciled'])
+        self.assertEqual((before_rows, before_r), (self.natives['area'].rows, self._receipts('area', '.capability-requests')))
+        # Propose capability via web handler, then accept via admin.py capability-apply
+        cap_p2 = cap_entry(operation_id='cli-cap-p2', key='cap.cliacc')
+        cap_p2.pop('operation', None)
+        ep_cap = self._run_endpoint('area', 'capability', ['propose', '@attachment:p'], cap_p2)
+        self.assertEqual(0, ep_cap['returncode'], ep_cap)
+        cap_draft = cr.KIND.find_entry(self.natives['area'].rows, 'cap.cliacc', [OPERATOR])['proposed']
+        cap_acc = {'schema_version': 1, 'operation': 'accept', 'operation_id': 'cli-cap-acc1',
+                   'key': 'cap.cliacc', 'revision': 1, 'record_sha256': cap_draft['sha256'],
+                   'acceptance_state': 'accepted', 'acceptance': acceptance()}
+        self._run_admin('capability-apply', 'area', cap_acc)
+        before_rows = copy.deepcopy(self.natives['area'].rows)
+        before_r = self._receipts('area', '.capability-requests')
+        with self.assertRaisesRegex(ValueError, 'already accepted'):
+            self._run_admin('capability-apply', 'area', dict(cap_acc, operation_id='cli-cap-acc1-fresh'))
+        with self.assertRaisesRegex(ValueError, 'record_sha256 does not match'):
+            self._run_admin('capability-apply', 'area', dict(cap_acc, operation_id='cli-cap-acc1-stale', record_sha256='0' * 64))
+        self.assertTrue(self._run_admin('capability-apply', 'area', cap_acc)['reconciled'])
+        self.assertEqual((before_rows, before_r), (self.natives['area'].rows, self._receipts('area', '.capability-requests')))
+
+    @unittest.skipIf(os.name == 'nt', 'admin/endpoint handlers require POSIX fcntl')
+    def test_endpoint_web_routes_interface_reference_and_capability_replay(self):
+        # 1. Web interface handler (endpoint.py:2366): propose, revise, accept
+        if_p1 = payload(operation_id='web-if-p1', key='iface.webroute.v1')
+        if_p1.pop('operation', None)
+        res = self._run_endpoint('prog', 'interface', ['propose', '@attachment:p'], if_p1)
+        self.assertEqual(0, res['returncode'], res)
+        r1 = json.loads(res['stdout'])
+        before_rows = copy.deepcopy(self.natives['prog'].rows)
+        before_r = self._receipts('prog', '.interface-requests')
+        bad = self._run_endpoint('prog', 'interface', ['propose', '@attachment:p'], dict(if_p1, operation_id='web-if-p1-fresh'))
+        self.assertNotEqual(0, bad['returncode'])
+        self.assertEqual((before_rows, before_r), (self.natives['prog'].rows, self._receipts('prog', '.interface-requests')))
+        retry = self._run_endpoint('prog', 'interface', ['propose', '@attachment:p'], if_p1)
+        self.assertEqual(0, retry['returncode'], retry)
+        self.assertTrue(json.loads(retry['stdout'])['reconciled'])
+        self.assertEqual((before_rows, before_r), (self.natives['prog'].rows, self._receipts('prog', '.interface-requests')))
+
+        if_r2 = payload(operation_id='web-if-r2', key='iface.webroute.v1', revision=2,
+                        expected_sha256=r1['sha256'], meaning='Web route rev 2')
+        if_r2.pop('operation', None)
+        res2 = self._run_endpoint('prog', 'interface', ['revise', '@attachment:p'], if_r2)
+        self.assertEqual(0, res2['returncode'], res2)
+        r2 = json.loads(res2['stdout'])
+        before_rows = copy.deepcopy(self.natives['prog'].rows)
+        before_r = self._receipts('prog', '.interface-requests')
+        expected_web_if_rev2 = (
+            'Revision 2 of iface.webroute.v1 already exists; inspect it with interface get iface.webroute.v1, '
+            'retry the original operation_id if its receipt is still present, or revise from revision 2'
+        )
+        for fid, exp in [('web-if-r2-fresh', r1['sha256']), ('web-if-r2-stale', '0' * 64)]:
+            bad2 = self._run_endpoint('prog', 'interface', ['revise', '@attachment:p'],
+                                      dict(if_r2, operation_id=fid, expected_sha256=exp))
+            self.assertNotEqual(0, bad2['returncode'])
+            self.assertEqual(expected_web_if_rev2, bad2['stderr'].strip())
+        self.assertEqual((before_rows, before_r), (self.natives['prog'].rows, self._receipts('prog', '.interface-requests')))
+        retry2 = self._run_endpoint('prog', 'interface', ['revise', '@attachment:p'], if_r2)
+        self.assertEqual(0, retry2['returncode'], retry2)
+        self.assertTrue(json.loads(retry2['stdout'])['reconciled'])
+        self.assertEqual((before_rows, before_r), (self.natives['prog'].rows, self._receipts('prog', '.interface-requests')))
+
+        if_acc2 = {'schema_version': 1, 'operation_id': 'web-if-acc2', 'key': 'iface.webroute.v1',
+                   'revision': 2, 'record_sha256': r2['sha256'],
+                   'acceptance_state': 'accepted', 'acceptance': acceptance()}
+        res3 = self._run_endpoint('prog', 'interface', ['accept', '@attachment:p'], if_acc2)
+        self.assertEqual(0, res3['returncode'], res3)
+        before_rows = copy.deepcopy(self.natives['prog'].rows)
+        before_r = self._receipts('prog', '.interface-requests')
+        bad3 = self._run_endpoint('prog', 'interface', ['accept', '@attachment:p'], dict(if_acc2, operation_id='web-if-acc2-fresh'))
+        self.assertNotEqual(0, bad3['returncode'])
+        self.assertIn('already accepted', bad3['stderr'])
+        bad3s = self._run_endpoint('prog', 'interface', ['accept', '@attachment:p'],
+                                   dict(if_acc2, operation_id='web-if-acc2-stale', record_sha256='0' * 64))
+        self.assertNotEqual(0, bad3s['returncode'])
+        self.assertIn('record_sha256 does not match', bad3s['stderr'])
+        self.assertEqual((before_rows, before_r), (self.natives['prog'].rows, self._receipts('prog', '.interface-requests')))
+        for bad_cmd in ('draft', 'retire'):
+            bad_op = self._run_endpoint('prog', 'interface', [bad_cmd, '@attachment:p'],
+                                        dict(if_p1, operation_id='web-if-bad-' + bad_cmd))
+            self.assertNotEqual(0, bad_op['returncode'])
+            self.assertEqual('interface get KEY | list [--offset N --limit N] | propose|revise --file FILE',
+                             bad_op['stderr'].strip())
+            self.assertEqual((before_rows, before_r), (self.natives['prog'].rows, self._receipts('prog', '.interface-requests')))
+        retry3 = self._run_endpoint('prog', 'interface', ['accept', '@attachment:p'], if_acc2)
+        self.assertEqual(0, retry3['returncode'], retry3)
+        self.assertTrue(json.loads(retry3['stdout'])['reconciled'])
+        self.assertEqual((before_rows, before_r), (self.natives['prog'].rows, self._receipts('prog', '.interface-requests')))
+
+        # 2. Web reference handler (endpoint.py:2245, :2270-2273): propose, revise, accept, retire (draft refused)
+        ref_p1 = {'schema_version': 1, 'operation_id': 'web-ref-p1', 'key': 'ref.webroute',
+                  'title': 'Web Ref', 'statement': 'Rev 1',
+                  'authority': {'type': 'decision', 'id': 'decision-42'}, 'owner': 'person:example',
+                  'review_by': payload()['review_by'], 'tags': [], 'decisions': []}
+        self.assertEqual(0, self._run_endpoint('prog', 'ref', ['propose', '@attachment:p'], ref_p1)['returncode'])
+        before_rows = copy.deepcopy(self.natives['prog'].rows)
+        before_r = self._receipts('prog', '.reference-requests')
+        bad_rp = self._run_endpoint('prog', 'ref', ['propose', '@attachment:p'], dict(ref_p1, operation_id='web-ref-p1-fresh'))
+        self.assertNotEqual(0, bad_rp['returncode'])
+        self.assertIn('already exists', bad_rp['stderr'])
+        self.assertEqual((before_rows, before_r), (self.natives['prog'].rows, self._receipts('prog', '.reference-requests')))
+        bad_r_draft = self._run_endpoint('prog', 'ref', ['draft', '@attachment:p'], dict(ref_p1, operation_id='web-ref-bad-draft'))
+        self.assertNotEqual(0, bad_r_draft['returncode'])
+        self.assertEqual('ref: unknown command draft; use get, list, find, links, misses, propose or revise',
+                         bad_r_draft['stderr'].strip())
+        self.assertEqual((before_rows, before_r), (self.natives['prog'].rows, self._receipts('prog', '.reference-requests')))
+        rt_rp = self._run_endpoint('prog', 'ref', ['propose', '@attachment:p'], ref_p1)
+        self.assertEqual(0, rt_rp['returncode'], rt_rp)
+        self.assertTrue(json.loads(rt_rp['stdout'])['reconciled'])
+        self.assertEqual((before_rows, before_r), (self.natives['prog'].rows, self._receipts('prog', '.reference-requests')))
+
+        ref_r1 = rr.KIND.find_entry(self.natives['prog'].rows, 'ref.webroute', [OPERATOR])['proposed']
+        ref_rev2 = dict(ref_p1, operation_id='web-ref-r2', revision=2, expected_sha256=ref_r1['sha256'], statement='Rev 2')
+        self.assertEqual(0, self._run_endpoint('prog', 'ref', ['revise', '@attachment:p'], ref_rev2)['returncode'])
+        before_rows = copy.deepcopy(self.natives['prog'].rows)
+        before_r = self._receipts('prog', '.reference-requests')
+        expected_web_ref_rev2 = (
+            'Revision 2 of ref.webroute already exists; inspect it with ref get ref.webroute, '
+            'retry the original operation_id if its receipt is still present, or revise from revision 2'
+        )
+        for fid, exp in [('web-ref-r2-fresh', ref_r1['sha256']), ('web-ref-r2-stale', '0' * 64)]:
+            b = self._run_endpoint('prog', 'ref', ['revise', '@attachment:p'], dict(ref_rev2, operation_id=fid, expected_sha256=exp))
+            self.assertNotEqual(0, b['returncode'])
+            self.assertEqual(expected_web_ref_rev2, b['stderr'].strip())
+        self.assertEqual((before_rows, before_r), (self.natives['prog'].rows, self._receipts('prog', '.reference-requests')))
+        rt = self._run_endpoint('prog', 'ref', ['revise', '@attachment:p'], ref_rev2)
+        self.assertEqual(0, rt['returncode'], rt)
+        self.assertTrue(json.loads(rt['stdout'])['reconciled'])
+        self.assertEqual((before_rows, before_r), (self.natives['prog'].rows, self._receipts('prog', '.reference-requests')))
+        ref_r2 = rr.KIND.find_entry(self.natives['prog'].rows, 'ref.webroute', [OPERATOR])['proposed']
+        ref_acc2 = {'schema_version': 1, 'operation_id': 'web-ref-acc2', 'key': 'ref.webroute',
+                    'revision': 2, 'record_sha256': ref_r2['sha256'],
+                    'acceptance_state': 'accepted', 'acceptance': acceptance()}
+        self.assertEqual(0, self._run_endpoint('prog', 'ref', ['accept', '@attachment:p'], ref_acc2)['returncode'])
+        before_rows = copy.deepcopy(self.natives['prog'].rows)
+        before_r = self._receipts('prog', '.reference-requests')
+        bad_ra_f = self._run_endpoint('prog', 'ref', ['accept', '@attachment:p'], dict(ref_acc2, operation_id='web-ref-acc2-fresh'))
+        self.assertNotEqual(0, bad_ra_f['returncode'])
+        self.assertIn('already accepted', bad_ra_f['stderr'])
+        bad_ra_s = self._run_endpoint('prog', 'ref', ['accept', '@attachment:p'], dict(ref_acc2, operation_id='web-ref-acc2-stale', record_sha256='0' * 64))
+        self.assertNotEqual(0, bad_ra_s['returncode'])
+        self.assertIn('record_sha256 does not match', bad_ra_s['stderr'])
+        self.assertEqual((before_rows, before_r), (self.natives['prog'].rows, self._receipts('prog', '.reference-requests')))
+        rt_a = self._run_endpoint('prog', 'ref', ['accept', '@attachment:p'], ref_acc2)
+        self.assertEqual(0, rt_a['returncode'], rt_a)
+        self.assertTrue(json.loads(rt_a['stdout'])['reconciled'])
+        self.assertEqual((before_rows, before_r), (self.natives['prog'].rows, self._receipts('prog', '.reference-requests')))
+        # Web reference retire replay (endpoint.py:2245, :2270-2273)
+        ref_succ = dict(ref_p1, operation_id='web-ref-succ', key='ref.websucc', title='Web Ref Succ')
+        self.assertEqual(0, self._run_endpoint('prog', 'ref', ['propose', '@attachment:p'], ref_succ)['returncode'])
+        ref_succ_d = rr.KIND.find_entry(self.natives['prog'].rows, 'ref.websucc', [OPERATOR])['proposed']
+        self.assertEqual(0, self._run_endpoint('prog', 'ref', ['accept', '@attachment:p'], {
+            'schema_version': 1, 'operation_id': 'web-ref-succ-acc', 'key': 'ref.websucc',
+            'revision': 1, 'record_sha256': ref_succ_d['sha256'],
+            'acceptance_state': 'accepted', 'acceptance': acceptance(),
+        })['returncode'])
+        ref_acc_rec = rr.KIND.find_entry(self.natives['prog'].rows, 'ref.webroute', [OPERATOR])['record']
+        ref_ret = {'schema_version': 1, 'operation_id': 'web-ref-ret', 'key': 'ref.webroute',
+                   'revision': ref_acc_rec['revision'], 'record_sha256': ref_acc_rec['sha256'],
+                   'successor': 'ref.websucc', 'acceptance_state': 'superseded', 'acceptance': acceptance()}
+        res_rret = self._run_endpoint('prog', 'ref', ['retire', '@attachment:p'], ref_ret)
+        self.assertEqual(0, res_rret['returncode'], res_rret)
+        before_rows = copy.deepcopy(self.natives['prog'].rows)
+        before_r = self._receipts('prog', '.reference-requests')
+        bad_rr_f = self._run_endpoint('prog', 'ref', ['retire', '@attachment:p'], dict(ref_ret, operation_id='web-ref-ret-fresh'))
+        self.assertNotEqual(0, bad_rr_f['returncode'])
+        self.assertIn('is already retired and recorded', bad_rr_f['stderr'])
+        bad_rr_s = self._run_endpoint('prog', 'ref', ['retire', '@attachment:p'], dict(ref_ret, operation_id='web-ref-ret-stale', record_sha256='0' * 64))
+        self.assertNotEqual(0, bad_rr_s['returncode'])
+        self.assertIn('record_sha256 does not match', bad_rr_s['stderr'])
+        self.assertEqual((before_rows, before_r), (self.natives['prog'].rows, self._receipts('prog', '.reference-requests')))
+        rt_rr = self._run_endpoint('prog', 'ref', ['retire', '@attachment:p'], ref_ret)
+        self.assertEqual(0, rt_rr['returncode'], rt_rr)
+        self.assertTrue(json.loads(rt_rr['stdout'])['reconciled'])
+        self.assertEqual((before_rows, before_r), (self.natives['prog'].rows, self._receipts('prog', '.reference-requests')))
+
+        # 3. Web capability handler (endpoint.py:2429-2437): propose, revise, accept, retire (draft refused)
+        cap_p1 = cap_entry(operation_id='web-cap-p1', key='cap.webroute')
+        cap_p1.pop('operation', None)
+        self.assertEqual(0, self._run_endpoint('area', 'capability', ['propose', '@attachment:p'], cap_p1)['returncode'])
+        before_rows = copy.deepcopy(self.natives['area'].rows)
+        before_r = self._receipts('area', '.capability-requests')
+        bad_cp = self._run_endpoint('area', 'capability', ['propose', '@attachment:p'], dict(cap_p1, operation_id='web-cap-p1-fresh'))
+        self.assertNotEqual(0, bad_cp['returncode'])
+        self.assertIn('already exists', bad_cp['stderr'])
+        self.assertEqual((before_rows, before_r), (self.natives['area'].rows, self._receipts('area', '.capability-requests')))
+        bad_c_draft = self._run_endpoint('area', 'capability', ['draft', '@attachment:p'], dict(cap_p1, operation_id='web-cap-bad-draft'))
+        self.assertNotEqual(0, bad_c_draft['returncode'])
+        self.assertEqual('capability: unknown command draft; use get, list, find, misses, validate, propose, revise, propose-alias or verify',
+                         bad_c_draft['stderr'].strip())
+        self.assertEqual((before_rows, before_r), (self.natives['area'].rows, self._receipts('area', '.capability-requests')))
+        rt_cp = self._run_endpoint('area', 'capability', ['propose', '@attachment:p'], cap_p1)
+        self.assertEqual(0, rt_cp['returncode'], rt_cp)
+        self.assertTrue(json.loads(rt_cp['stdout'])['reconciled'])
+        self.assertEqual((before_rows, before_r), (self.natives['area'].rows, self._receipts('area', '.capability-requests')))
+
+        cap_r1 = cr.KIND.find_entry(self.natives['area'].rows, 'cap.webroute', [OPERATOR])['proposed']
+        cap_rev2 = cap_entry(operation_id='web-cap-r2', key='cap.webroute', revision=2,
+                             expected_sha256=cap_r1['sha256'], summary='Web cap rev 2')
+        cap_rev2.pop('operation', None)
+        self.assertEqual(0, self._run_endpoint('area', 'capability', ['revise', '@attachment:p'], cap_rev2)['returncode'])
+        before_rows = copy.deepcopy(self.natives['area'].rows)
+        before_r = self._receipts('area', '.capability-requests')
+        expected_web_cap_rev2 = (
+            'Revision 2 of cap.webroute already exists; inspect it with capability get cap.webroute, '
+            'retry the original operation_id if its receipt is still present, or revise from revision 2'
+        )
+        for fid, exp in [('web-cap-r2-fresh', cap_r1['sha256']), ('web-cap-r2-stale', '0' * 64)]:
+            b = self._run_endpoint('area', 'capability', ['revise', '@attachment:p'], dict(cap_rev2, operation_id=fid, expected_sha256=exp))
+            self.assertNotEqual(0, b['returncode'])
+            self.assertEqual(expected_web_cap_rev2, b['stderr'].strip())
+        self.assertEqual((before_rows, before_r), (self.natives['area'].rows, self._receipts('area', '.capability-requests')))
+        rt = self._run_endpoint('area', 'capability', ['revise', '@attachment:p'], cap_rev2)
+        self.assertEqual(0, rt['returncode'], rt)
+        self.assertTrue(json.loads(rt['stdout'])['reconciled'])
+        self.assertEqual((before_rows, before_r), (self.natives['area'].rows, self._receipts('area', '.capability-requests')))
+        cap_r2 = cr.KIND.find_entry(self.natives['area'].rows, 'cap.webroute', [OPERATOR])['proposed']
+        cap_acc2 = {'schema_version': 1, 'operation_id': 'web-cap-acc2', 'key': 'cap.webroute',
+                    'revision': 2, 'record_sha256': cap_r2['sha256'],
+                    'acceptance_state': 'accepted', 'acceptance': acceptance()}
+        self.assertEqual(0, self._run_endpoint('area', 'capability', ['accept', '@attachment:p'], cap_acc2)['returncode'])
+        before_rows = copy.deepcopy(self.natives['area'].rows)
+        before_r = self._receipts('area', '.capability-requests')
+        bad_ca_f = self._run_endpoint('area', 'capability', ['accept', '@attachment:p'], dict(cap_acc2, operation_id='web-cap-acc2-fresh'))
+        self.assertNotEqual(0, bad_ca_f['returncode'])
+        self.assertIn('already accepted', bad_ca_f['stderr'])
+        bad_ca_s = self._run_endpoint('area', 'capability', ['accept', '@attachment:p'], dict(cap_acc2, operation_id='web-cap-acc2-stale', record_sha256='0' * 64))
+        self.assertNotEqual(0, bad_ca_s['returncode'])
+        self.assertIn('record_sha256 does not match', bad_ca_s['stderr'])
+        self.assertEqual((before_rows, before_r), (self.natives['area'].rows, self._receipts('area', '.capability-requests')))
+        rt_a = self._run_endpoint('area', 'capability', ['accept', '@attachment:p'], cap_acc2)
+        self.assertEqual(0, rt_a['returncode'], rt_a)
+        self.assertTrue(json.loads(rt_a['stdout'])['reconciled'])
+        self.assertEqual((before_rows, before_r), (self.natives['area'].rows, self._receipts('area', '.capability-requests')))
+        # Web capability retire replay (endpoint.py:2429-2437)
+        cap_succ = cap_entry(operation_id='web-cap-succ', key='cap.websucc')
+        cap_succ.pop('operation', None)
+        self.assertEqual(0, self._run_endpoint('area', 'capability', ['propose', '@attachment:p'], cap_succ)['returncode'])
+        cap_succ_d = cr.KIND.find_entry(self.natives['area'].rows, 'cap.websucc', [OPERATOR])['proposed']
+        self.assertEqual(0, self._run_endpoint('area', 'capability', ['accept', '@attachment:p'], {
+            'schema_version': 1, 'operation_id': 'web-cap-succ-acc', 'key': 'cap.websucc',
+            'revision': 1, 'record_sha256': cap_succ_d['sha256'],
+            'acceptance_state': 'accepted', 'acceptance': acceptance(),
+        })['returncode'])
+        cap_acc_rec = cr.KIND.find_entry(self.natives['area'].rows, 'cap.webroute', [OPERATOR])['record']
+        cap_ret = {'schema_version': 1, 'operation_id': 'web-cap-ret', 'key': 'cap.webroute',
+                   'revision': cap_acc_rec['revision'], 'record_sha256': cap_acc_rec['sha256'],
+                   'successor': 'cap.websucc', 'acceptance_state': 'superseded', 'acceptance': acceptance()}
+        res_cret = self._run_endpoint('area', 'capability', ['retire', '@attachment:p'], cap_ret)
+        self.assertEqual(0, res_cret['returncode'], res_cret)
+        before_rows = copy.deepcopy(self.natives['area'].rows)
+        before_r = self._receipts('area', '.capability-requests')
+        bad_cr_f = self._run_endpoint('area', 'capability', ['retire', '@attachment:p'], dict(cap_ret, operation_id='web-cap-ret-fresh'))
+        self.assertNotEqual(0, bad_cr_f['returncode'])
+        self.assertIn('is already retired and recorded', bad_cr_f['stderr'])
+        bad_cr_s = self._run_endpoint('area', 'capability', ['retire', '@attachment:p'], dict(cap_ret, operation_id='web-cap-ret-stale', record_sha256='0' * 64))
+        self.assertNotEqual(0, bad_cr_s['returncode'])
+        self.assertIn('record_sha256 does not match', bad_cr_s['stderr'])
+        self.assertEqual((before_rows, before_r), (self.natives['area'].rows, self._receipts('area', '.capability-requests')))
+        rt_cr = self._run_endpoint('area', 'capability', ['retire', '@attachment:p'], cap_ret)
+        self.assertEqual(0, rt_cr['returncode'], rt_cr)
+        self.assertTrue(json.loads(rt_cr['stdout'])['reconciled'])
+        self.assertEqual((before_rows, before_r), (self.natives['area'].rows, self._receipts('area', '.capability-requests')))
+
+    @unittest.skipIf(os.name == 'nt', 'admin/endpoint handlers require POSIX fcntl')
+    def test_endpoint_coordinator_routes_reference_and_capability_replay(self):
+        # 1. Coordinator reference-apply (endpoint.py:2673): COORDINATOR_APPLY_OPERATIONS=('accept',) ONLY;
+        # draft, revise, and retire are refused by coordinator_apply_refusal (endpoint.py:1142, :1216).
+        ref_p = {'schema_version': 1, 'operation_id': 'coord-ref-p1', 'key': 'ref.coordroute',
+                 'title': 'Coord Ref', 'statement': 'Rev 1',
+                 'authority': {'type': 'decision', 'id': 'decision-42'}, 'owner': 'person:example',
+                 'review_by': payload()['review_by'], 'tags': [], 'decisions': []}
+        self.assertEqual(0, self._run_endpoint('prog', 'ref', ['propose', '@attachment:p'], ref_p)['returncode'])
+        ref_d = rr.KIND.find_entry(self.natives['prog'].rows, 'ref.coordroute', [OPERATOR])['proposed']
+        ref_acc = {'schema_version': 1, 'operation_id': 'coord-ref-acc1', 'key': 'ref.coordroute',
+                   'revision': 1, 'record_sha256': ref_d['sha256'],
+                   'acceptance_state': 'accepted', 'acceptance': acceptance()}
+        res_ref = self._run_endpoint('prog', 'coordinator', ['reference-apply', '@attachment:p'], ref_acc,
+                                     actor=OPERATOR, key_principal='coord:test')
+        self.assertEqual(0, res_ref['returncode'], res_ref)
+        before_rows = copy.deepcopy(self.natives['prog'].rows)
+        before_r = self._receipts('prog', '.reference-requests')
+        bad_f = self._run_endpoint('prog', 'coordinator', ['reference-apply', '@attachment:p'],
+                                   dict(ref_acc, operation_id='coord-ref-acc1-fresh'),
+                                   actor=OPERATOR, key_principal='coord:test')
+        self.assertNotEqual(0, bad_f['returncode'])
+        self.assertIn('already accepted', bad_f['stderr'])
+        bad_s = self._run_endpoint('prog', 'coordinator', ['reference-apply', '@attachment:p'],
+                                   dict(ref_acc, operation_id='coord-ref-acc1-stale', record_sha256='0' * 64),
+                                   actor=OPERATOR, key_principal='coord:test')
+        self.assertNotEqual(0, bad_s['returncode'])
+        self.assertIn('record_sha256 does not match', bad_s['stderr'])
+        expected_coord_ref = {
+            'draft': ("coordinator reference-apply carries operation 'draft': a new record is proposed first "
+                      '(capability propose / ref propose) and then accepted, or created directly by the '
+                      'installation operator on the host (admin.py reference-apply with operation draft). '
+                      'Nothing was written.'),
+            'revise': "coordinator reference-apply carries operation 'revise'; this route carries only accept. Nothing was written.",
+            'retire': "coordinator reference-apply carries operation 'retire'; this route carries only accept. Nothing was written.",
+        }
+        for bad_op, expected_msg in expected_coord_ref.items():
+            bad_co = self._run_endpoint('prog', 'coordinator', ['reference-apply', '@attachment:p'],
+                                        dict(ref_acc, operation=bad_op, operation_id='coord-ref-bad-' + bad_op),
+                                        actor=OPERATOR, key_principal='coord:test')
+            self.assertNotEqual(0, bad_co['returncode'])
+            self.assertEqual(expected_msg, bad_co['stderr'].strip())
+            self.assertEqual((before_rows, before_r), (self.natives['prog'].rows, self._receipts('prog', '.reference-requests')))
+        rt_ref = self._run_endpoint('prog', 'coordinator', ['reference-apply', '@attachment:p'], ref_acc,
+                                    actor=OPERATOR, key_principal='coord:test')
+        self.assertEqual(0, rt_ref['returncode'], rt_ref)
+        self.assertTrue(json.loads(rt_ref['stdout'])['reconciled'])
+        self.assertEqual((before_rows, before_r), (self.natives['prog'].rows, self._receipts('prog', '.reference-requests')))
+
+        # 2. Coordinator capability-apply (endpoint.py:2680): COORDINATOR_APPLY_OPERATIONS=('accept',) ONLY;
+        # draft, revise, and retire are refused by coordinator_apply_refusal (endpoint.py:1142, :1216).
+        cap_p = cap_entry(operation_id='coord-cap-p1', key='cap.coordroute')
+        cap_p.pop('operation', None)
+        self.assertEqual(0, self._run_endpoint('area', 'capability', ['propose', '@attachment:p'], cap_p)['returncode'])
+        cap_d = cr.KIND.find_entry(self.natives['area'].rows, 'cap.coordroute', [OPERATOR])['proposed']
+        cap_acc = {'schema_version': 1, 'operation': 'accept', 'operation_id': 'coord-cap-acc1', 'key': 'cap.coordroute',
+                   'revision': 1, 'record_sha256': cap_d['sha256'],
+                   'acceptance_state': 'accepted', 'acceptance': acceptance()}
+        res_cap = self._run_endpoint('area', 'coordinator', ['capability-apply', '@attachment:p'], cap_acc,
+                                     actor=OPERATOR, key_principal='coord:test')
+        self.assertEqual(0, res_cap['returncode'], res_cap)
+        before_rows = copy.deepcopy(self.natives['area'].rows)
+        before_r = self._receipts('area', '.capability-requests')
+        bad_cf = self._run_endpoint('area', 'coordinator', ['capability-apply', '@attachment:p'],
+                                    dict(cap_acc, operation_id='coord-cap-acc1-fresh'),
+                                    actor=OPERATOR, key_principal='coord:test')
+        self.assertNotEqual(0, bad_cf['returncode'])
+        self.assertIn('already accepted', bad_cf['stderr'])
+        bad_cs = self._run_endpoint('area', 'coordinator', ['capability-apply', '@attachment:p'],
+                                    dict(cap_acc, operation_id='coord-cap-acc1-stale', record_sha256='0' * 64),
+                                    actor=OPERATOR, key_principal='coord:test')
+        self.assertNotEqual(0, bad_cs['returncode'])
+        self.assertIn('record_sha256 does not match', bad_cs['stderr'])
+        expected_coord_cap = {
+            'draft': ("coordinator capability-apply carries operation 'draft': a new record is proposed first "
+                      '(capability propose / ref propose) and then accepted, or created directly by the '
+                      'installation operator on the host (admin.py capability-apply with operation draft). '
+                      'Nothing was written.'),
+            'revise': "coordinator capability-apply carries operation 'revise'; this route carries only accept. Nothing was written.",
+            'retire': "coordinator capability-apply carries operation 'retire'; this route carries only accept. Nothing was written.",
+        }
+        for bad_op, expected_msg in expected_coord_cap.items():
+            bad_co = self._run_endpoint('area', 'coordinator', ['capability-apply', '@attachment:p'],
+                                        dict(cap_acc, operation=bad_op, operation_id='coord-cap-bad-' + bad_op),
+                                        actor=OPERATOR, key_principal='coord:test')
+            self.assertNotEqual(0, bad_co['returncode'])
+            self.assertEqual(expected_msg, bad_co['stderr'].strip())
+            self.assertEqual((before_rows, before_r), (self.natives['area'].rows, self._receipts('area', '.capability-requests')))
+        rt_cap = self._run_endpoint('area', 'coordinator', ['capability-apply', '@attachment:p'], cap_acc,
+                                    actor=OPERATOR, key_principal='coord:test')
+        self.assertEqual(0, rt_cap['returncode'], rt_cap)
+        self.assertTrue(json.loads(rt_cap['stdout'])['reconciled'])
+        self.assertEqual((before_rows, before_r), (self.natives['area'].rows, self._receipts('area', '.capability-requests')))
+
+    def test_read_json_file_deep_nesting_refuses_as_value_error(self):
+        # kittrial-pscp r3/r4/r6 (Opus N1b + coordinator deep-json-scope & py313-deep-json-test):
+        # RecursionError from json.loads on deeply nested JSON refuses as ValueError (not bare
+        # RecursionError) in read_json_file and through admin.main reference-apply before any
+        # native write or receipt change. Patching admin.json.loads only for deep.json's text
+        # is deterministic across Python 3.10–3.13+ (from 3.12 the C scanner no longer recurses
+        # against sys.getrecursionlimit()) while letting deployment.private.json parse normally.
+        import admin, contextlib, io
+        from unittest.mock import patch
+        deep = self.root / 'deep.json'
+        deep_text = '[[[[deep-nesting-sentinel]]]]'
+        deep.write_text(deep_text, encoding='utf-8')
+        real_loads = admin.json.loads
+
+        def loads_deep_recursion(text, *args, **kwargs):
+            if text == deep_text:
+                raise RecursionError('maximum recursion depth exceeded while decoding a JSON array')
+            return real_loads(text, *args, **kwargs)
+
+        with patch.object(admin.json, 'loads', side_effect=loads_deep_recursion):
+            for strict in (True, False):
+                try:
+                    admin.read_json_file(deep, 'Payload file', encoding='utf-8-sig', strict_keys=strict)
+                    self.fail('expected ValueError for deeply nested JSON')
+                except ValueError as err:
+                    self.assertIn('Payload file', str(err))
+                    self.assertIn('deep.json', str(err))
+                    self.assertIn('is not valid JSON', str(err))
+                except RecursionError as err:
+                    self.fail('read_json_file leaked bare RecursionError instead of ValueError: %s' % err)
+            if os.name != 'nt':
+                before_rows = copy.deepcopy(self.natives['prog'].rows)
+                before_r = self._receipts('prog', '.reference-requests')
+                argv = ['admin.py', '--root', str(self.root), 'reference-apply', 'prog',
+                        '--actor', OPERATOR, '--file', str(deep)]
+                with patch.object(sys, 'argv', argv), \
+                     patch.object(admin, 'run_bd', side_effect=self._run_bd), \
+                     contextlib.redirect_stdout(io.StringIO()):
+                    try:
+                        admin.main()
+                        self.fail('expected ValueError from reference-apply on deeply nested JSON')
+                    except ValueError as err:
+                        self.assertIn('deep.json', str(err))
+                        self.assertIn('is not valid JSON', str(err))
+                    except RecursionError as err:
+                        self.fail('reference-apply leaked bare RecursionError: %s' % err)
+                self.assertEqual((before_rows, before_r), (self.natives['prog'].rows, self._receipts('prog', '.reference-requests')))

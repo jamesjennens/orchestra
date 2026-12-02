@@ -3555,14 +3555,214 @@ feature does not authorize deployment or restoration of a live project.
 The program interface register uses native closed anchors and the shared record
 journal, not a second database. A configured operator may use
 `admin.py --root ROOT interface-apply PROGRAM --actor OPERATOR --file payload.json
-[--state PRIVATE_HTTP_STATE]`. Payloads are the shared `draft`
-(direct accepted first entry) or `accept` shapes, with interface content and F3
-acceptance. `--state` supplies current membership/accounts when program links were
-accepted by web owners; without it only operator-backed sides can be established.
+[--state PRIVATE_HTTP_STATE]`. Payloads are:
+
+- `draft`: direct-accepted revision 1 with interface content and F3 acceptance
+  (`acceptance_state: "accepted"` and `acceptance`). On an existing key or
+  `revision != 1`, `draft` is refused and directs the operator to `operation: "revise"`.
+- `revise`: draft revision `N+1` (`revision >= 2` and `expected_sha256` of the
+  latest stored revision, closed content shape with no F3 `acceptance`/
+  `acceptance_state` fields and no caller-supplied `author`/`attribution`). The
+  host operator writes the draft on behalf of the stored defining area; both the
+  native revision comment and the draft record record
+  `attribution: "written by host operator <OPERATOR> on behalf of area <AREA>"`,
+  visible in the register (`interface get`/`list`), the program view
+  (`interfaces` section `attribution`/`pending_draft`), and native history.
+  Unverified attribution (mismatching native author, area, or eligible host
+  operator standing) is flagged with an `unverified-attribution` warning in
+  register views and refused at acceptance. The active accepted revision remains
+  visible while the newer draft is pending; accepting the draft requires a
+  separate `accept` call with F3 evidence naming the draft's `revision` and
+  `record_sha256`.
+- `accept`: accepts a reviewed draft revision with F3 acceptance evidence,
+  producing the accepted successor revision (`revision + 1`).
+
+The acting `--actor` must be a plain (non-HTTP-shaped) configured host operator
+on `deployment.private.json`'s strict operator allowlist before any native read
+and again inside the final mutation lock. `admin.py` refuses reserved
+HTTP-shaped (`usr_*` / `agent_*`) and HTTP-look-alike `--actor` values before
+dispatch (`reserved_comments.refuse_http_actor`); live defining-area roles and
+`--state` apply to owner-backed program links and to stored drafts in the active
+unaccepted cycle that were proposed by web coordinators (who must still hold
+defining-area coordination authority at acceptance). Within the host operator
+trust boundary, a single configured host operator may run both `revise` and
+`accept` on the host (just as `draft` writes a direct-accepted revision 1 with
+F3 evidence); unlike web acceptance, `admin.py interface-apply` does not enforce
+two-person separation between host `revise` and host `accept`. `interface-apply`
+requires an initialized project (`.beads/metadata.json` present), refuses
+duplicate JSON keys in `--file`, and when `--state` is passed requires an
+existing regular file (never a symlink). In addition, `read_json_file`
+translates `RecursionError` on deeply nested JSON payloads to a clean
+`ValueError` before any write across all `admin.py` commands that read JSON
+through it (including `reference-apply` and `capability-apply`, while strict
+duplicate-key decoding remains scoped to `interface-apply`; other routes are
+tracked under `kittrial-5bb.627`). No new web, SSH, or cross-project grant is
+added. Exact retries with the same `operation_id`, actor, and bytes reconcile
+idempotently; fresh `operation_id`s targeting an already-written revision are
+refused without writing a new receipt, **except** for `accept` under
+`kittrial-5bb.424`:
+- **Lost receipt with matching live acceptance evidence:** a fresh `accept`
+  with matching `record_sha256` reconciles with **no native write** and writes
+  a replacement receipt.
+- **Inert earlier acceptance evidence** (for example after an acceptor
+  rotation): an eligible acceptor **appends a new acceptance comment**
+  (`interface-acceptance-v1` or the kind's acceptance record) for the existing
+  revision and writes a receipt — this is not a native no-op.
+
+By contrast, `retire` has no receipt-lost recovery exception: a fresh
+`operation_id`, a stale `record_sha256`, or a receipt-lost retry of an
+already-recorded retirement is refused, and the operator confirms the recorded
+retirement via `get`. Stuck receipts use
+`admin.py --root ROOT interface-reconcile`. Register views and the program
+view carry `attribution_verified` / `proposed_attribution_verified` (and
+`[unverified]` in the web table), which reflect whether the already-named
+attribution author is currently on the host operator allowlist without exposing
+the allowlist itself.
+
+### Interface attribution: one-way format, upgrade and rollback
+
+`attribution` on `interface-entry-v1` is a **one-way format addition** once the
+first host-operator `revise` is written in a program:
+
+1. **Before the first host-operator `revise` write:** take a coordinated backup
+   with `admin.py --root ROOT backup PROGRAM` and **copy that backup generation
+   aside** while preserving file timestamps (`cp -a`, or via
+   `admin.py --root ROOT backup-copy SAVED_DIR`). When copying manually, copy
+   only the exact directory `backups/PROGRAM` and its exact dot-suffixed
+   sidecars (whichever of `.coordination.json`,
+   `.coordination.last-complete.json`, `.http-operations.sqlite3`,
+   `.rooms.json`, `.rooms.last-complete.json`, `.standards.json`,
+   `.standards.last-complete.json`, and `.task-files` exist) — **never** use
+   `backups/PROGRAM*`, which also matches any sibling project whose name starts
+   with `PROGRAM` (for example `PROGRAM2`):
+   ```sh
+   mkdir -p "$SAVED_DIR"
+   cp -a "$ROOT/backups/$PROGRAM" "$SAVED_DIR/"
+   for suf in .coordination.json .coordination.last-complete.json \
+              .http-operations.sqlite3 .rooms.json .rooms.last-complete.json \
+              .standards.json .standards.last-complete.json .task-files; do
+     [ -e "$ROOT/backups/$PROGRAM$suf" ] && cp -a "$ROOT/backups/$PROGRAM$suf" "$SAVED_DIR/"
+   done
+   ```
+   Note that `backups/PROGRAM` holds only a single generation that every later
+   `backup` or `backup --all` run overwrites (see the backup section above), so
+   an uncopied pre-revise backup will be replaced by routine backups.
+2. **What breaks on downgrade:** A pre-`kittrial-pscp` kit enforces a closed
+   `ENTRY_FIELDS` set and fails closed on any anchor carrying `attribution`. It
+   classifies that anchor as `malformed`, drops the key from `interface list`,
+   and **refuses EVERY interface write in that program, including writes on
+   unrelated interface keys** (`stored_owner`/`accept` fail closed whenever any
+   anchor in the catalog is malformed).
+3. **Rollback choices:** Once an attributed revision exists in a program, an
+   operator has exactly two options:
+   - **Option A (keep this kit):** Stay on this kit (or upgrade back to it).
+   - **Option B (restore the preserved pre-revise backup into a new project,
+     BEFORE downgrading the kit):** Perform the restore, link re-pointing,
+     client cutover, and retirement of `PROGRAM` **before** downgrading the kit
+     binaries (so `restore-new` runs against the same kit generation that wrote
+     the sidecar and no live client or area points at the attributed `PROGRAM`
+     database after downgrade):
+     1. Pause routine backup timers and writes to `PROGRAM`. Because
+        `restore-new PROGRAM NEW_PROJECT` always restores from
+        `ROOT/backups/PROGRAM` — which by then holds a newer post-revise
+        generation — move aside the post-revise `backups/PROGRAM` and its exact
+        dot-suffixed sidecars (never `backups/PROGRAM*`, leaving sibling
+        projects such as `PROGRAM2` and lock files untouched), then copy the
+        saved pre-revise backup back into `ROOT/backups/` with `cp -a`
+        (preserving file timestamps so `restore-new`'s `mtime_ns` manifest
+        check matches cleanly):
+        ```sh
+        mkdir -p "$POST_REVISE_ASIDE"
+        mv "$ROOT/backups/$PROGRAM" "$POST_REVISE_ASIDE/"
+        for suf in .coordination.json .coordination.last-complete.json \
+                   .http-operations.sqlite3 .rooms.json .rooms.last-complete.json \
+                   .standards.json .standards.last-complete.json .task-files; do
+          [ -e "$ROOT/backups/$PROGRAM$suf" ] && mv "$ROOT/backups/$PROGRAM$suf" "$POST_REVISE_ASIDE/"
+        done
+        cp -a "$SAVED_DIR/$PROGRAM" "$ROOT/backups/"
+        for suf in .coordination.json .coordination.last-complete.json \
+                   .http-operations.sqlite3 .rooms.json .rooms.last-complete.json \
+                   .standards.json .standards.last-complete.json .task-files; do
+          [ -e "$SAVED_DIR/$PROGRAM$suf" ] && cp -a "$SAVED_DIR/$PROGRAM$suf" "$ROOT/backups/"
+        done
+        ```
+     2. Restore into a **new, unused project name** (`NEW_PROJECT`; a retired
+        project name is never reused), verify `interface get` / `interface list`
+        on `NEW_PROJECT` shows no attributed revision, and take a fresh backup
+        of `NEW_PROJECT`:
+        ```sh
+        python3 admin.py --root "$ROOT" restore-new "$PROGRAM" "$NEW_PROJECT"
+        python3 admin.py --root "$ROOT" backup "$NEW_PROJECT"
+        ```
+     3. Re-point every area's `program.member-of` link (`Program: NEW_PROJECT`)
+        — for example via `client.py ... --project AREA --actor OPERATOR ref revise --file ...`
+        followed by `admin.py --root "$ROOT" reference-apply AREA --actor OPERATOR --file ...`
+        with `operation: "accept"` (or via the web UI) — verify or re-apply any
+        `program.area.*` links added after the pre-revise backup, register
+        `NEW_PROJECT` in the web service if used, and point clients at
+        `NEW_PROJECT`.
+     4. **Retire the old project `PROGRAM`:** `PROGRAM` remains intact with the
+        attributed revision and its Dolt database is never deleted. Do **not**
+        run `PROGRAM` and `NEW_PROJECT` as two live trackers. Retire `PROGRAM`
+        so it is no longer served or backed up (`--force` is required because
+        `PROGRAM` is a working tracker; archive it in the web UI as well if
+        registered) and never reuse `PROGRAM`:
+        ```sh
+        python3 admin.py --root "$ROOT" retire-project \
+          --actor "$OPERATOR" \
+          --reason "Rolled back attributed interface revision into $NEW_PROJECT" \
+          --force "$PROGRAM"
+        ```
+     5. **Only after** steps 1–4 succeed and `NEW_PROJECT` is live with
+        `PROGRAM` retired, downgrade the kit binaries if needed.
+
+     **Restoring that backup loses every coordination write — including every
+     interface write — recorded in that program after that pre-revise backup.**
+4. **Why `void-record` cannot roll back an attributed revision:** The current
+   kit routes `interface-entry` and `interface-acceptance` comments to the
+   interface kind so `admin.py void-record` can void malformed interface
+   entries, but a well-formed attributed `interface-entry-v1` revision (and any
+   live acceptance evidence) is protected and cannot be stripped with
+   `void-record` to downgrade to a pre-`kittrial-pscp` kit.
+
+Example host `revise` payload (followed by a separate `accept` naming the draft's
+`revision` and `sha256` as `record_sha256`):
+
+```json
+{
+  "schema_version": 1,
+  "operation": "revise",
+  "operation_id": "iface-quotes-rev2",
+  "key": "iface.quotes.v1",
+  "revision": 2,
+  "expected_sha256": "<sha256-of-revision-1>",
+  "name": "Quotes",
+  "meaning": "Additive revision on behalf of area",
+  "owner_project": "area",
+  "owner": "person:maintainer",
+  "schema": {
+    "type": "repo-path",
+    "path": "schema.json",
+    "commit": "<40-hex-commit>",
+    "anchor": null,
+    "media_type": "application/schema+json",
+    "sha256": "<64-hex-schema-sha256>"
+  },
+  "compatibility": {"rule": "additive-within-major", "change": "additive"},
+  "replaces": null,
+  "state": "accepted",
+  "review_by": "2027-06-01",
+  "tags": []
+}
+```
+
+`--state` supplies current membership/accounts when program links were
+accepted by web owners or when stored proposers have HTTP-shaped actor ids;
+without it only operator-backed sides can be established.
 An otherwise active owner-backed admission with no loaded current authority
 view makes coverage incomplete and blocks retirement; it is not an inactive side.
 An accepted side whose acceptor is no longer an enabled owner also makes coverage incomplete; only a side actually withdrawn or never accepted is outside scope. The program project itself is included in the consumer inventory.
-The defining area is immutable for an existing entry, including its first and subsequent pending drafts. Revisions authorize against that stored area. Every acceptance and retirement, including receipt retries, rechecks all stored draft proposers against live defining-area roles, enabled accounts and, for agents, their current grant and its issuer. Web writes recheck the principal's own authority; a host actor label never grants
+The defining area is immutable for an existing entry, including its first and subsequent pending drafts. Revisions authorize against that stored area. Every acceptance and retirement, including receipt retries, rechecks all stored draft proposers against live operator allowlist membership or live defining-area roles, enabled accounts and, for agents, their current grant and its issuer. Web writes recheck the principal's own authority; a host actor label never grants
 coordinator permission. The new delegation scope is `interfaces`, not an expansion
 of an older reference/capability grant. Acceptance/retirement cannot fetch a URL or
 run a schema. Compatibility remains unverified unless a current configured verifier

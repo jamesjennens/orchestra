@@ -2682,7 +2682,31 @@ person owner's live `record-acceptance` delegation scoped to **interfaces**;
 reference/capability delegations do not grant it. Both authority checks run again
 at the endpoint under its canonical write guard. A self-declared host actor is
 not proof of coordinator standing: SSH interface writes are refused. A configured
-operator uses `admin.py interface-apply` instead. The HTTP SDK provides
+host operator uses `admin.py interface-apply` instead: `operation: "draft"`
+writes a direct-accepted revision 1 with F3 evidence, `operation: "revise"`
+writes a draft revision `N+1` (`revision >= 2`, `expected_sha256` of the newest
+stored revision, no F3 fields) attributed
+`"written by host operator <OPERATOR> on behalf of area <AREA>"` in both the
+native revision comment and the draft record (visible in the register, the
+program view `interfaces` section as `attribution`/`pending_draft`, and native
+history), and `operation: "accept"` separately accepts a reviewed draft revision
+with F3 evidence naming `revision` and `record_sha256` (rechecking all stored
+draft proposers in the active unaccepted cycle against the current operator
+allowlist and defining-area authority, and requiring eligible non-HTTP host
+operator standing for any host-attributed draft). Only plain non-HTTP configured
+host operators run `admin.py interface-apply` (`usr_*`/`agent_*` actors are
+refused before dispatch). No new web, SSH, or cross-project grant is added;
+duplicate JSON keys are refused before any write, exact retries with the same
+`operation_id`, actor, and bytes reconcile idempotently while fresh operation
+IDs for an already-written revision are refused with no new receipt — except
+for `accept` under `kittrial-5bb.424`: when no prior accept receipt survives
+but matching live acceptance evidence exists, a fresh `accept` with matching
+`record_sha256` reconciles with no native write and writes a replacement
+receipt; when earlier acceptance evidence is inert (for example after acceptor
+rotation), an eligible acceptor appends a new acceptance comment for the
+existing revision and writes a receipt. By contrast, `retire` has no
+receipt-lost exception and refuses with a pointer to `get` — and stuck
+receipts use `admin.py interface-reconcile`. The HTTP SDK provides
 `list_interfaces`, `get_interface`, `propose_interface`, `revise_interface` and
 `accept_interface`; the SSH client recognizes `interface` and its read/help forms.
 

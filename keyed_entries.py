@@ -218,6 +218,7 @@ class AnchoredKind:
             build_record=self.build_record,
             require_bound_key=self.require_bound_key,
             check_revision=self.check_revision,
+            check_revision_reconciled=True,
             check_accept_request=self.check_accept_request,
             check_acceptance=self.check_acceptance,
             acceptance_evidence=lambda bound, task, revision, record, actor: self.acceptance_evidence(
@@ -693,8 +694,13 @@ class AnchoredKind:
                            'revise needs expected_sha256, the content hash of the newest revision it replaces')
             else:
                 if revision != 1:
-                    reject('revision', 'Omit revision or set it to 1; use revise for later revisions.',
-                           '%s creates revision 1; use revise for later revisions' % operation)
+                    if self.noun == 'interface' and operator and not web_coordinator and operation == 'draft':
+                        reject('revision',
+                               'Omit revision or set it to 1; use admin.py interface-apply with operation "revise" for later revisions.',
+                               'draft creates revision 1; use admin.py interface-apply with operation "revise" for later revisions')
+                    else:
+                        reject('revision', 'Omit revision or set it to 1; use revise for later revisions.',
+                               '%s creates revision 1; use revise for later revisions' % operation)
                 if payload.get('expected_sha256') is not None:
                     reject('expected_sha256', 'Omit expected_sha256 or set it to null for a new entry.',
                            '%s creates a new entry, so expected_sha256 must be null' % operation)
@@ -771,6 +777,9 @@ class AnchoredKind:
             revisions = self.existing_revisions(row)
             keys = {record['key'] for record in revisions.values()}
             if payload['key'] in keys or not keys:
+                if self.noun == 'interface' and payload.get('operation') == 'draft':
+                    raise ValueError('Interface key %s already exists (%s); use admin.py interface-apply with '
+                                     'operation "revise".' % (payload['key'], row['id']))
                 raise ValueError('%s key %s already exists (%s); use %s revise.'
                                  % (self.title, payload['key'], row['id'], self.command))
             raise ValueError('%s key %s collides with existing key %s (both use the lookup label %s); '
@@ -837,18 +846,39 @@ class AnchoredKind:
         if keys and keys != {payload['key']}:
             raise ValueError('%s anchor %s is keyed %s; a key swap is refused' % (self.title, task, next(iter(keys))))
 
-    def check_revision(self, payload, revision, existing, record, task):
+    def check_revision(self, payload, revision, existing, record, task, reconciled=False):
         operation = payload['operation']
         newest = max(existing) if existing else None
         if revision in existing:
-            if existing[revision] == record:
-                return   # an identical retry of a completed write
             if operation in ('accept', 'retire'):
+                reviewed = existing.get(payload['revision'])
+                if reviewed is None or reviewed['sha256'] != payload['record_sha256']:
+                    raise ValueError('record_sha256 does not match revision %d of %s'
+                                     % (payload['revision'], payload['key']))
+                if existing[revision] == record:
+                    if operation == 'accept':
+                        # check_accept_request enforces fresh-id refusal when an accept receipt
+                        # exists while preserving kittrial-5bb.424 receipt-lost / inert recovery.
+                        return
+                    if reconciled:
+                        return
+                    raise ValueError('Revision %d of %s is already retired and recorded; inspect it with '
+                                     '%s get %s to confirm the recorded retirement'
+                                     % (revision, payload['key'], self.command, payload['key']))
                 raise ValueError('Revision %d of %s is not the newest (revision %d exists); review the newest '
                                  'revision and accept that one' % (payload['revision'], payload['key'], newest))
+            if existing[revision] == record and reconciled:
+                return   # an identical retry of this operation_id's completed write
+            if existing[revision] == record:
+                raise ValueError('Revision %d of %s already exists; inspect it with %s get %s, retry the '
+                                 'original operation_id if its receipt is still present, or revise from revision %d'
+                                 % (revision, payload['key'], self.command, payload['key'], newest))
             raise ValueError('revision %d of %s already exists with different content' % (revision, payload['key']))
         if operation in ('propose', 'draft'):
             if newest is not None:
+                if self.noun == 'interface' and operation == 'draft':
+                    raise ValueError('Interface key %s already exists; use admin.py interface-apply with '
+                                     'operation "revise"' % payload['key'])
                 raise ValueError('%s key %s already exists; use %s revise' % (self.title, payload['key'], self.command))
             return
         if any(item['acceptance_state'] == 'superseded' for item in existing.values()):

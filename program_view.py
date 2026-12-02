@@ -290,9 +290,13 @@ def interfaces_unsettled():
 def interfaces_section(views, usage, complete, flags, offset):
     """The register as the program view shows it (kittrial-5bb.467): the entries of ``interface list`` (a draft too,
     for a reader of the program, as there), by key, pages of 50. Providers and consumers come from ``usage``, which
-    holds the readable areas only, so a row never names an area the caller may not read. There is no count of the
-    areas left out: with one other area a count would name it. ``flags`` is interface_records.flags over the usage
-    and ``complete``, which withholds the flags that need every area when any was not read."""
+    holds the readable areas only, so a row never names an area the caller may not read as a provider or consumer.
+    There is no count of the areas left out: with one other area a count would name it. ``attribution``,
+    ``attribution_verified``, and ``pending_draft`` (with its own ``attribution`` and ``attribution_verified``) are
+    program-register metadata already returned to every ``CAP_READ`` reader by ``GET /v1/projects/{pid}/interfaces``,
+    so they are exempt from the provider/consumer area filter and shown directly with their verification status.
+    ``flags`` is interface_records.flags over the usage and ``complete``, which withholds the flags that need every
+    area when any was not read."""
     rows = []
     for view in sorted(views, key=lambda v: v.get('key') or ''):
         record = view.get('record') or view.get('proposed')
@@ -300,8 +304,21 @@ def interfaces_section(views, usage, complete, flags, offset):
             continue
         key = view.get('key')
         found = [u for u in usage if u.get('key') == key]
+        proposed = view.get('proposed')
+        pending_draft = None
+        if isinstance(proposed, dict):
+            pending_attr = view.get('proposed_attribution', proposed.get('attribution'))
+            pending_draft = {
+                'revision': proposed.get('revision'),
+                'attribution': pending_attr,
+                'attribution_verified': view.get('proposed_attribution_verified') if pending_attr is not None else None,
+            }
+        attr = view.get('attribution', record.get('attribution'))
         rows.append({'key': key, 'name': record.get('name'), 'lifecycle': view.get('lifecycle'),
                      'revision': record.get('revision'), 'replacement': view.get('replacement'),
+                     'attribution': attr,
+                     'attribution_verified': view.get('attribution_verified') if attr is not None else None,
+                     'pending_draft': pending_draft,
                      'flags': flags(view['record']) if view.get('record') else ['compatibility-unverified'],
                      'providers': sorted(({'area': u['project'], 'minimum': u['minimum']}
                                           for u in found if u.get('role') == 'provides'),
