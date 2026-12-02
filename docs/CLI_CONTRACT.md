@@ -2240,6 +2240,7 @@ lists the read-only rounds view's display bounds separately in `rounds_limits`.
 | every command | JSON nesting in a request, a `--file` attachment or a payload argument | at most 64 levels; deeper is refused with `JSON nested too deeply (more than 64 levels)`, exit 2, nothing written |
 | tracker export / bd rows | JSON nesting in an issue row (`bd export --all`, `bd list`, `bd show`) | at most 750 levels (ROW_NESTING_MAX); rows of 751 to about 980 levels, which earlier kits read normally, are now malformed (a catalog anchor at 751 levels reads accepted before and malformed now) |
 | `work` | `--limit`, `--handoff-limit` | 1..100 |
+| `work` | `--whole` (instead of `--limit`) | one read from `--offset`, up to 1,000 rows, `next_offset` when more remain; with `--limit` it is refused (kittrial-5bb.592 r4) |
 | `work` | `--offset`, `--handoff-offset` | >= 0 |
 | `work` | `--state` | one of the documented review states |
 | `work` | `--ref-limit` / `--ref-offset` | 1..100 (default 20) / >= 0 |

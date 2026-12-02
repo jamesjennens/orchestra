@@ -6008,32 +6008,43 @@ class EndpointBackend:
             return {'tasks': [], 'complete': True}
         owner = ['--owner', caller_arg(actor, 'actor')]
         rows = []
-        offset = 0
-        complete = False
-        for _ in range(self.QUEUE_MAX_PAGES):
-            page = self._run('work', project_id, self.actor_namespace + '/read',
-                             owner + ['--limit', str(MAX_PAGE), '--offset', str(offset), '--json'])
-            if not isinstance(page, dict):
-                raise uncertain('Canonical work queue returned an unexpected shape')
-            from claim_limit import actor_holds
-            for row in page.get('items') or []:
-                if not isinstance(row, dict) or not actor_holds(row.get('owner'), actor):
-                    continue
-                rows.append(dict({'id': row.get('task'), 'title': row.get('title'), 'status': row.get('status'),
-                                  'assignee': row.get('owner'), 'review_state': row.get('review_state'),
-                                  'contribution_id': row.get('contribution_id'),
-                                  # The canonical open-item count, so the move sentence's N
-                                  # matches the `work` row (kittrial-5bb.249).
-                                  'pending_review_items': row.get('pending_review_items')},
-                                 **self._attention_fields(row)))
-            offset = page.get('next_offset')
-            if offset is None:
-                complete = True
-                break
+        # kittrial-5bb.592 r4: one `work --whole` read, not one process per 100-row page.
+        page, complete = self._whole_queue(project_id, owner)
+        from claim_limit import actor_holds
+        for row in page.get('items') or []:
+            if not isinstance(row, dict) or not actor_holds(row.get('owner'), actor):
+                continue
+            rows.append(dict({'id': row.get('task'), 'title': row.get('title'), 'status': row.get('status'),
+                              'assignee': row.get('owner'), 'review_state': row.get('review_state'),
+                              'contribution_id': row.get('contribution_id'),
+                              # The canonical open-item count, so the move sentence's N
+                              # matches the `work` row (kittrial-5bb.249).
+                              'pending_review_items': row.get('pending_review_items')},
+                             **self._attention_fields(row)))
         return {'tasks': rows, 'complete': complete}
 
+    def _whole_queue(self, project_id, filters=()):
+        """The canonical ``work`` queue in ONE endpoint read (kittrial-5bb.592 r4).
+
+        Each ``work`` call is a new endpoint process that re-exports the project and recomputes the whole queue,
+        so walking it 100 rows at a time cost one process per page: 5 for a 450-row project, on every read of the
+        Agents page, My work and an agent's next step. ``work --whole`` answers every row from the offset up to its
+        own bound in one call. The service keeps its own bound, QUEUE_MAX_PAGES x MAX_PAGE rows: the rows past it
+        are dropped and the read reports ``complete: false``, as the page walk did when it reached its bound.
+        """
+        page = self._run('work', project_id, self.actor_namespace + '/read',
+                         list(filters) + ['--whole', '--offset', '0', '--json'])
+        if not isinstance(page, dict):
+            raise uncertain('Canonical work queue returned an unexpected shape')
+        bound = self.QUEUE_MAX_PAGES * MAX_PAGE
+        items = page.get('items') or []
+        complete = page.get('next_offset') is None and len(items) <= bound
+        return dict(page, items=items[:bound]), complete
+
     def review_queue(self, project_id, stop_if_over_bound=False):
-        """The canonical ``work`` queue (review projection per task), fully paged.
+        """The canonical ``work`` queue (review projection per task), in one read up to the service's bound.
+
+        ``stop_if_over_bound`` is kept for its callers: with one read there is no later page to stop before.
 
         ``work`` already applies the kit's own rules: structured review wins over
         legacy labels, a closed task stays listed only while its review is active,
@@ -6041,59 +6052,42 @@ class EndpointBackend:
         """
         items = []
         warnings = []
-        offset = 0
-        complete = False
-        for _ in range(self.QUEUE_MAX_PAGES):
-            page = self._run('work', project_id, self.actor_namespace + '/read',
-                             ['--limit', str(MAX_PAGE), '--offset', str(offset), '--json'])
-            if not isinstance(page, dict):
-                raise uncertain('Canonical work queue returned an unexpected shape')
-            for row in page.get('items') or []:
-                if not isinstance(row, dict):
-                    continue
-                if row.get('task') == '%s%s' % (project_id, MERGE_SLOT_SUFFIX):
-                    # The row bd keeps as the project's merge slot. This kit's `work` never
-                    # lists it; an older endpoint did, and a slot that lost its label would
-                    # be listed again. It is never offered here (kittrial-5bb.113 review).
-                    continue
-                contribution = ({'id': row.get('contribution_id'), 'commit': row.get('commit'),
-                                 'revision': None, 'at': None}
-                                if row.get('contribution_id') else None)
-                task = {'id': row.get('task'), 'title': row.get('title'),
-                        'status': row.get('status'), 'assignee': row.get('owner')}
-                row_warnings = [w for w in row.get('integration_warnings') or []
-                                if isinstance(w, str)]
-                for warning in row_warnings:
-                    if warning not in warnings:
-                        warnings.append(warning)
-                items.append(queue_item(project_id, task, row.get('review_state'),
-                                        contribution, row.get('pending_review_items') or 0,
-                                        integration=row.get('integration'),
-                                        integration_warnings=row_warnings,
-                                        attention=self._attention_fields(row),
-                                        recommended_by=[name for name in row.get('recommended_by') or []
-                                                        if isinstance(name, str)],
-                                        contribution_author=row.get('contribution_author')
-                                        if isinstance(row.get('contribution_author'), str) else None,
-                                        claimable=row.get('claimable')
-                                        if isinstance(row.get('claimable'), bool) else None,
-                                        followon=row.get('followon')
-                                        if isinstance(row.get('followon'), dict) else None,
-                                        requirement_record=row.get('requirement_record') is True,
-                                        requirement_state=row.get('requirement_state')
-                                        if isinstance(row.get('requirement_state'), str) else None))
-            offset = page.get('next_offset')
-            if offset is None:
-                complete = True
-                break
-            # Over-bound single-agent reads recover own tasks separately. Stop
-            # once claimable suggestions fill; a review-heavy first page must
-            # not hide all unclaimed work. Keep the same bounded page walk.
-            claimable = sum(item.get('claimable') is True for item in items)
-            if (stop_if_over_bound and type(page.get('total')) is int
-                    and page['total'] > self.QUEUE_MAX_PAGES * MAX_PAGE
-                    and claimable >= min(AGENT_CLAIMABLE_LIMIT, AGENT_ACTION_LIMIT)):
-                break
+        # kittrial-5bb.592 r4: one `work --whole` read, not one process per 100-row page.
+        page, complete = self._whole_queue(project_id)
+        for row in page.get('items') or []:
+            if not isinstance(row, dict):
+                continue
+            if row.get('task') == '%s%s' % (project_id, MERGE_SLOT_SUFFIX):
+                # The row bd keeps as the project's merge slot. This kit's `work` never
+                # lists it; an older endpoint did, and a slot that lost its label would
+                # be listed again. It is never offered here (kittrial-5bb.113 review).
+                continue
+            contribution = ({'id': row.get('contribution_id'), 'commit': row.get('commit'),
+                             'revision': None, 'at': None}
+                            if row.get('contribution_id') else None)
+            task = {'id': row.get('task'), 'title': row.get('title'),
+                    'status': row.get('status'), 'assignee': row.get('owner')}
+            row_warnings = [w for w in row.get('integration_warnings') or []
+                            if isinstance(w, str)]
+            for warning in row_warnings:
+                if warning not in warnings:
+                    warnings.append(warning)
+            items.append(queue_item(project_id, task, row.get('review_state'),
+                                    contribution, row.get('pending_review_items') or 0,
+                                    integration=row.get('integration'),
+                                    integration_warnings=row_warnings,
+                                    attention=self._attention_fields(row),
+                                    recommended_by=[name for name in row.get('recommended_by') or []
+                                                    if isinstance(name, str)],
+                                    contribution_author=row.get('contribution_author')
+                                    if isinstance(row.get('contribution_author'), str) else None,
+                                    claimable=row.get('claimable')
+                                    if isinstance(row.get('claimable'), bool) else None,
+                                    followon=row.get('followon')
+                                    if isinstance(row.get('followon'), dict) else None,
+                                    requirement_record=row.get('requirement_record') is True,
+                                    requirement_state=row.get('requirement_state')
+                                    if isinstance(row.get('requirement_state'), str) else None))
         items.sort(key=queue_order)
         return {'items': items, 'complete': complete, 'warnings': sorted(warnings)}
 
