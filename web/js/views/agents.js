@@ -125,8 +125,15 @@ export function readAgentFilters(query, { remembered = null, held = [] } = {}) {
   const project = get('project') || (remembered && held.includes(remembered) ? remembered : ALL);
   const role = ['coordinator', 'member'].includes(get('role')) ? get('role') : ALL;
   const online = ['online', 'quiet'].includes(get('online')) ? get('online') : ALL;
-  return { project, owner: get('owner') || ALL, role, online, notin: get('notin') === '1' };
+  const status = STATUSES.includes(get('status')) ? get('status') : ALL;
+  return { project, owner: get('owner') || ALL, role, online, notin: get('notin') === '1', kind: get('kind') || ALL, status };
 }
+// kittrial-5bb.630 J3: what an agent runs in, as its card says it (the tool, or 'Agent'); its status, the attention
+// state the card shows, or Disabled.
+export const kindOf = (a) => (a && typeof a.tool === 'string' && a.tool.trim()) || 'Agent';
+export const STATUSES = [...Object.keys(ATTENTION), 'disabled'];
+const statusMatches = (a, status) => (status === 'disabled' ? a.enabled === false : attentionOf(a) === status);
+const statusLabel = (status) => (status === 'disabled' ? 'Disabled' : ATTENTION[status][0]);
 // The query that says the filters again: only what a reload needs, so an unfiltered page has a bare /agents.
 export function agentFilterQuery(f, { remembered = null } = {}) {
   const q = {};
@@ -135,6 +142,8 @@ export function agentFilterQuery(f, { remembered = null } = {}) {
   if (f.project !== ALL && f.role !== ALL) q.role = f.role;
   if (f.online !== ALL) q.online = f.online;
   if (f.project !== ALL && f.notin) q.notin = '1';
+  if (f.kind && f.kind !== ALL) q.kind = f.kind;
+  if (f.status && f.status !== ALL) q.status = f.status;
   return q;
 }
 // Each filter on its own row set. `ownerShown` is false where the Owner choice is not offered (one owner, not a
@@ -152,6 +161,8 @@ export function filterAgents(items, f, { me, ownerShown = true, now = Date.now()
     }
     if (f.online === 'online' && !isOnline(a, now)) return false;
     if (f.online === 'quiet' && isOnline(a, now)) return false;
+    if (f.kind && f.kind !== ALL && kindOf(a) !== f.kind) return false;
+    if (f.status && f.status !== ALL && !statusMatches(a, f.status)) return false;
     return true;
   });
 }
@@ -162,7 +173,9 @@ export function projectOnlyRows(projectRows, loadedIds, f, { me, now = Date.now(
   return (projectRows || []).filter((a) => a && !loadedIds.has(a.id) && !(me && ownerId(a) === me.id)
     && (f.owner === ALL || f.owner === 'mine' || ownerId(a) === f.owner)
     && (f.role === ALL || roleIn(a, f.project, { inProject: true }) === f.role)
-    && (f.online === ALL || (f.online === 'online') === isOnline(a, now)));
+    && (f.online === ALL || (f.online === 'online') === isOnline(a, now))
+    && (!f.kind || f.kind === ALL || kindOf(a) === f.kind)
+    && (!f.status || f.status === ALL || statusMatches(a, f.status)));
 }
 // The words of the "Showing" line, one per filter that narrows the list; empty when nothing narrows it.
 export function showingParts(f, { me, ownerShown = true, projectName = (pid) => pid, ownerName = (uid) => uid } = {}) {
@@ -176,6 +189,8 @@ export function showingParts(f, { me, ownerShown = true, projectName = (pid) => 
   }
   if (f.online === 'online') parts.push(`seen in the last ${ONLINE_MINUTES} minutes`);
   if (f.online === 'quiet') parts.push('not seen recently');
+  if (f.kind && f.kind !== ALL) parts.push('running in ' + f.kind);
+  if (f.status && f.status !== ALL) parts.push('status: ' + statusLabel(f.status));
   return parts;
 }
 // R6 (the one-route rule): adding an agent to a project, from this page's "Add to <project>" or its projects form,
@@ -449,6 +464,9 @@ export async function list(ctx) {
   }
   function filtersRow() {
     const pids = [...new Set(loaded.items.flatMap(projectIdsOf).concat(f.project !== ALL ? [f.project] : []))];
+    // J3: the choices are what the loaded agents have (and the one chosen, so a reload never loses it).
+    const kinds = [...new Set(loaded.items.map(kindOf).concat(f.kind !== ALL ? [f.kind] : []))].sort((x, y) => x.localeCompare(y));
+    const statuses = STATUSES.filter((s) => s === f.status || loaded.items.some((a) => statusMatches(a, s)));
     const name = (pid) => (projectById(pid) || {}).name || pid;
     const chosen = f.project !== ALL ? projectById(f.project) : null;
     const select = (key, label, options, value) => h('label', { class: 'filter-choice' }, h('span', { class: 'small muted' }, label),
@@ -458,6 +476,8 @@ export async function list(ctx) {
       select('project', 'Project', [[ALL, 'Every project'], ...pids.map((pid) => [pid, name(pid)])], f.project),
       f.project !== ALL ? select('role', 'Role here', [[ALL, 'Any'], ['coordinator', 'Coordinator grant'], ['member', 'Member without a grant']], f.role) : null,
       select('online', 'Online', [[ALL, 'Any'], ['online', `Seen in the last ${ONLINE_MINUTES} minutes`], ['quiet', 'Not seen recently']], f.online),
+      select('kind', 'Runs in', [[ALL, 'Any'], ...kinds.map((k) => [k, k])], f.kind),
+      select('status', 'Status', [[ALL, 'Any'], ...statuses.map((s) => [s, statusLabel(s)])], f.status),
       chosen && !chosen.archived ? h('label', { class: 'check' }, h('input', { type: 'checkbox', 'data-agent-filter': 'notin', checked: f.notin ? true : null,
         onchange: (event) => setFilters({ notin: event.target.checked }) }), `Include my agents not in ${chosen.name || f.project}`) : null);
     return filtersEl;
@@ -470,7 +490,7 @@ export async function list(ctx) {
         const first = filtersEl && filtersEl.querySelector('select');
         if (first && typeof first.focus === 'function') first.focus();
       } }, 'change'), ' · ',
-      h('button', { type: 'button', class: 'link', 'data-action': 'show-all', onclick: () => setFilters({ owner: ALL, project: ALL, role: ALL, online: ALL, notin: false }) }, 'show all'));
+      h('button', { type: 'button', class: 'link', 'data-action': 'show-all', onclick: () => setFilters({ owner: ALL, project: ALL, role: ALL, online: ALL, notin: false, kind: ALL, status: ALL }) }, 'show all'));
   }
   const inLine = (a) => {
     const role = roleIn(a, f.project);
@@ -603,6 +623,8 @@ export async function list(ctx) {
     if (f.project !== ALL) reason(`the Project filter (${(projectById(f.project) || {}).name || f.project})`, { f: { ...f, project: ALL, role: ALL }, text: searchText }, () => setFilters({ project: ALL, role: ALL }));
     if (f.project !== ALL && f.role !== ALL) reason('the Role filter', { f: { ...f, role: ALL }, text: searchText }, () => setFilters({ role: ALL }));
     if (f.online !== ALL) reason('the Online filter', { f: { ...f, online: ALL }, text: searchText }, () => setFilters({ online: ALL }));
+    if (f.kind !== ALL) reason(`the Runs in filter (${f.kind})`, { f: { ...f, kind: ALL }, text: searchText }, () => setFilters({ kind: ALL }));
+    if (f.status !== ALL) reason(`the Status filter (${statusLabel(f.status)})`, { f: { ...f, status: ALL }, text: searchText }, () => setFilters({ status: ALL }));
     if (searchText.trim()) reason('the search', { f, text: '' }, () => { searchText = ''; searchInput.value = ''; if (lastData) renderLoaded(lastData); });
     return out;
   }
@@ -663,7 +685,7 @@ export async function list(ctx) {
       h('td', { class: 'col-machine', 'data-label': 'Machine' }, ownedBy(ctx, a) && presentText(a.machine) ? h('bdi', null, shownText(presentText(a.machine))) : '—'),
       h('td', { class: 'col-seen', 'data-label': 'Last seen', title: a.last_seen_at || '' }, a.last_seen_at ? time(a.last_seen_at) : 'never'),
       expiresCell(a), keysCell(a),
-      h('td', { class: 'col-state', 'data-label': 'State' }, attentionChip((a.attention && a.attention.state) || a.attention), a.enabled === false ? [' ', h('span', { class: 'chip' }, 'Disabled')] : null));
+      h('td', { class: 'col-state', 'data-label': 'State' }, attentionChip(attentionOf(a)), a.enabled === false ? [' ', h('span', { class: 'chip' }, 'Disabled')] : null));
     rowParts.set(a.id, { row, button, agent: a });
     return row;
   }

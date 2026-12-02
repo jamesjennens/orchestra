@@ -269,7 +269,7 @@ await section('find', async () => {
   const agentReads = () => calls.filter((c) => c.method === 'GET' && c.path === '/v1/agents').length;
   const page = await open({ items: four() });
   out.find = { kinds: options(page, 'kind'), statuses: options(page, 'status'),
-    kiteChip: (by(page, 'data-agent', 'agt_kite')[0].all((e) => e.tagName === 'TD' && e.attributes.class === 'col-state')[0] || { textContent: null }).textContent };
+    kiteChip: (by(page, 'data-agent', 'agt_kite')[0].all((e) => e.tagName === 'TD' && (e.className || e.attributes.class) === 'col-state')[0] || { textContent: null }).textContent };
   await choose(page, 'kind', 'VS Code');
   out.find.kind = { rows: rows(page).sort(), query: state.lastQuery,
     reasons: by(page, 'data-hidden-by').map((e) => e.attributes['data-hidden-by']).filter((v, i, a) => a.indexOf(v) === i) };
