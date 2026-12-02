@@ -93,6 +93,10 @@ class TheBatch(unittest.TestCase):
         self.assertEqual(['done', 'refused', 'done', 'done'], got['states'])
         self.assertEqual((3, 1, 'Credential is revoked'), (got['done'], got['refused'], got['message']))
 
+    def test_the_batch_says_where_it_is(self):
+        # kittrial-5bb.630 C3: a request is one locked save (about 2 s on 3 MB); the page shows "N of M".
+        self.assertEqual([[1, 4, 'k1'], [2, 4, 'k2'], [3, 4, 'k3'], [4, 4, 'k4']], seen(self, 'batchProgress'))
+
     def test_a_revoke_404_is_a_key_already_pruned(self):
         self.assertEqual({'states': ['done'] * 4, 'done': 4, 'gone': True}, seen(self, 'batchPruned'))
 

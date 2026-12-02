@@ -71,7 +71,10 @@ await section('batch', async () => {
   const fail = (status, message) => Object.assign(new Error(message), { status });
   const entries = ['k1', 'k2', 'k3', 'k4'].map((id) => ({ id }));
   const sent = [];
-  const extend = await bulk.runBatch(entries, async (e) => { sent.push(e.id); if (e.id === 'k2') throw fail(409, 'Credential is revoked'); return { ok: e.id }; });
+  const progress = [];
+  const extend = await bulk.runBatch(entries, async (e) => { sent.push(e.id); if (e.id === 'k2') throw fail(409, 'Credential is revoked'); return { ok: e.id }; },
+    { onProgress: (n, of, e) => progress.push([n, of, e.id]) });
+  out.batchProgress = progress;
   out.batchExtend = { sent: [...sent], states: extend.results.map((r) => r.state), done: extend.done, refused: extend.refused, message: extend.results[1].message };
   sent.length = 0;
   const pruned = await bulk.runBatch(entries, async (e) => { sent.push(e.id); if (e.id === 'k3') throw fail(404, 'Unknown credential'); return {}; }, { kind: 'revoke' });
