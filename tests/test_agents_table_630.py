@@ -119,10 +119,12 @@ class LazyDetails(unittest.TestCase):
     def test_details_are_built_on_open_and_history_is_read_once(self):
         got = seen(self, 'lazy')
         self.assertEqual(['agt_heron'], got['detailsAtLoad'])     # only the row that needs attention
-        self.assertEqual(1, got['historyAtLoad'])
-        self.assertEqual({'details': 1, 'history': 2}, got['afterOpen'])
+        # A row that opened by itself keeps its history closed: nothing is read at load (C3 timing: 14 such rows
+        # read 14 histories, 8-9 s). A row the reader opens reads its history at once, and once.
+        self.assertEqual(0, got['historyAtLoad'])
+        self.assertEqual({'details': 1, 'history': 1}, got['afterOpen'])
         self.assertEqual(0, got['afterClose'])
-        self.assertEqual({'details': 1, 'history': 2}, got['afterReopen'])
+        self.assertEqual({'details': 1, 'history': 1}, got['afterReopen'])
         self.assertEqual(0, got['attentionClosed'])
         self.assertEqual(0, seen(self, 'nulls'))
 

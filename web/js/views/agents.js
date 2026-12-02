@@ -574,6 +574,7 @@ export async function list(ctx) {
   // through the existing extend and revoke routes.
   const openRows = new Set();
   const autoOpened = new Set();
+  const clickedOpen = new Set();
   const historyCache = new Map();
   const selected = new Set();
   let sort = { column: 'expires', direction: 'ascending' };
@@ -649,7 +650,7 @@ export async function list(ctx) {
     return h('tr', { 'data-agent': a.id, class: open ? 'open' : null },
       h('td', { class: 'col-select' }, tick),
       h('td', { class: 'col-name' }, h('button', { type: 'button', class: 'link', 'aria-expanded': String(open), 'data-open-row': a.id, onclick: () => {
-        if (openRows.has(a.id)) openRows.delete(a.id); else openRows.add(a.id);
+        if (openRows.has(a.id)) openRows.delete(a.id); else { openRows.add(a.id); clickedOpen.add(a.id); }
         if (lastData) renderLoaded(lastData);
       } }, a.display_name || a.name), a.tool ? h('div', { class: 'small muted' }, a.tool) : null),
       h('td', { class: 'col-owner', title: ownerId(a) || '' }, a.owner_display_name || a.owner_name || ownerId(a) || '—'),
@@ -676,7 +677,9 @@ export async function list(ctx) {
   }
   function detailsRow(a) {
     // Built only for an open row: the cost of the page no longer grows with every agent's details.
-    const history = manages(ctx, a) ? historyPanel(() => historyOf(a.id), { open: true }) : null;
+    // History is read at once only for a row the reader opened; a row that opened by itself (it needs attention) keeps
+    // its history closed until asked, so a page of such rows does not read every agent's history at load.
+    const history = manages(ctx, a) ? historyPanel(() => historyOf(a.id), { open: clickedOpen.has(a.id) }) : null;
     return h('tr', { 'data-agent-details-row': a.id }, h('td', { colspan: '9' },
       h('div', { class: 'stack', 'data-agent': a.id }, agentCard(ctx, a, { lean: true }),
         f.project !== ALL ? inLine(a) : null,
