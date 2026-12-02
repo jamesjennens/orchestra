@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "operation_id": "kittrial-5bb-587-assignee-resolution",
+  "key": "tasks.assignee-resolution",
+  "name": "Resolving task assignees on the host, bound SSH and HTTP",
+  "aliases": [
+    "resolve assignee display name",
+    "first assignment for checked-in agents"
+  ],
+  "summary": "A listed installation operator can assign a project-granted agent or registered native session by exact actor ID or unique display name on the host and bound SSH. Native assignment reads the trusted deployment's configured HTTP state or the runtime default. HTTP uses its own configured state. Exact actor IDs take precedence, and display names must be unique across project identities, including ineligible ones. An unreadable roster produces a refusal, and known native identities remain assignable on standalone runtimes. HTTP accepts at most 120 printable characters in the incoming assignee field, checks current eligibility, and stores the resolved actor ID. An agent uses its exact ID to assign itself through HTTP so the capacity check applies.",
+  "requirements": [],
+  "anchors": [
+    "docs/HTTP_DEPLOYMENT.md#contributor-comments-assignment-and-checkpoint-forms"
+  ],
+  "code": [
+    "endpoint.py::_assignment_rosters",
+    "endpoint.py::_resolved_bd_assignee",
+    "http_service.py::ApiHandler.task_assign",
+    "task_assignment.py::validate_request",
+    "reserved_comments.py::bd_flag_value_slots"
+  ],
+  "tests": [
+    "tests/test_web_task_assignment.py::NativeAssignmentTests.test_fresh_checked_in_agent_can_be_assigned_by_id_and_name_from_all_routes",
+    "tests/test_web_task_assignment.py::NativeAssignmentTests.test_ineligible_project_account_keeps_a_shared_display_name_ambiguous",
+    "tests/test_web_task_assignment.py::NativeAssignmentTests.test_host_and_bound_ssh_refuse_a_roster_file_their_os_user_cannot_read",
+    "tests/test_assignee_names_endpoint.py::AssigneeNameEndpointTests.test_raw_operator_assign_reports_missing_roster_for_an_unknown_name"
+  ],
+  "owner": "person:orchestra-coordinator",
+  "tags": [
+    "assignment",
+    "agents",
+    "ssh"
+  ]
+}
