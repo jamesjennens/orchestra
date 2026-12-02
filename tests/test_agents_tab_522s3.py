@@ -135,7 +135,9 @@ class R3TheShowingLine(unittest.TestCase):
     def test_show_all_is_one_write_and_clears_every_filter(self):
         out = observations(self)
         self.assertEqual(1, out.get('showAllWrites'))
-        self.assertEqual({'owner': 'all'}, (out.get('showAllWritten') or {}).get('params'))
+        # kittrial-5bb.636: Owner defaults to All, so show all writes the bare query (it wrote owner=all while Mine
+        # was the default).
+        self.assertEqual({}, (out.get('showAllWritten') or {}).get('params'))
         self.assertIsNone(out.get('showingAfterShowAll'))
         self.assertEqual(['Heron', 'Egret', 'Lark'], out.get('namesAfterShowAll'))
 
