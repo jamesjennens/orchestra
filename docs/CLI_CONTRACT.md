@@ -2862,17 +2862,21 @@ endpoint gives project members a shared eight-kind corpus. Kind selection skips
 classifiable unrelated records before charging rows or comments. An unselected
 decision can still supply independently selected prose, checkpoint or review
 comments. When damage leaves a row's kind or comment attribution ambiguous, it
-can still affect coverage and the shared budget. Classifying the shared export
-takes wall time and can reduce the time left for selected documents. Separate
-per-kind permissions would need their own isolated corpus budget before this
-route could offer independent recall or response timing.
+can still affect coverage and the shared budget. A split comment carrying
+`body_offset` on an unselected decision also charges that budget; this accounting
+does not call a benign continuation damage. Classifying the shared export takes
+wall time and can reduce the time left for selected documents. Separate per-kind
+permissions would need their own isolated corpus budget before this route could
+offer independent recall or response timing.
 When an excluded anchor may conflict with a protected record, find withholds the
-matching keys, including keys carried by event or gate rows. If the keys cannot
-be determined, find withholds the affected record kinds and reports partial
-coverage. A malformed row that cannot be attributed to a kind can conservatively
-withhold every selected protected kind in the project. On readable rows, a bare
-`reference` label with neither a key label nor a readable record comment is
-insufficient to identify an anchor in find and in the reference catalog.
+matching keys, including keys carried by event, gate or merge-slot rows. If the
+keys cannot be determined, or such a row's comments are not a list or contain a
+non-object entry, find withholds every selected protected kind and reports
+partial coverage. A malformed row that cannot be attributed to a kind can
+conservatively withhold every selected protected kind in the project. On
+readable rows, a bare `reference` label with neither a key label nor a readable
+record comment is insufficient to identify an anchor in find and in the
+reference catalog.
 Rooms, file contents, baseline documents, unsupported decision-record
 families, other projects and semantic answers are explicitly not searched.
 
@@ -2887,7 +2891,13 @@ authority is unavailable for a web attestation, the decision's standing is
 `unknown`. If standing changes across two authority reads, the decision counts
 only when both reads support it. A newer non-counting reason replaces the
 previous standing. The answer is `lagging` with a known generation and
-preserves `partial` coverage where applicable. Such answers do not paginate.
+preserves `partial` coverage where applicable. In particular, a `counts`-to-
+deleted authority transition reads `lagging`; `unknown` then describes the
+decision's standing, not the answer's freshness. After a source-generation
+change, a readable, unique, in-scope fresh decision row supplies the final
+authority recheck. A deleted fresh row falls back to the originally returned
+row and reads `lagging`; an unreadable fresh row preserves `partial` coverage.
+Such answers do not paginate.
 A hidden source-only change does not expose its HEAD or invalidate an otherwise
 identical permitted projection. `current` describes the checked snapshot, not a
 transactional promise against a later write.

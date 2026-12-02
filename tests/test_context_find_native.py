@@ -105,15 +105,17 @@ class NativeFindTests(unittest.TestCase):
         import requirement_records
         import test_reference_records as refs
         import test_capability_records as caps
+        topic = 'Quartzslots' if prefix == 'slot' else 'Headwater'
         payload = refs.entry(operation_id=prefix + '-ref', key='search.' + prefix,
-                             title='Headwater reference', statement='A headwater native rule.', owner='person:owner')
+                             title=topic + ' reference', statement='A ' + topic + ' native rule.', owner='person:owner')
         reference_records.apply_native(payload, 'worker', self.native, self.project)
         payload = caps.entry(operation_id=prefix + '-cap', key='search.' + prefix,
-                             name='Headwater capability', summary='A headwater native capability.', owner='person:owner')
+                             name=topic + ' capability', summary='A ' + topic + ' native capability.', owner='person:owner')
         capability_records.apply_native(payload, 'worker', self.native, self.project)
         payload = dict(schema_version=1, operation_id=prefix + '-req', operation='draft',
-                       kind='requirement', parent=parent, key='R01' if prefix == 'fresh' else 'R99',
-                       title='Headwater requirement', description='A headwater native requirement.',
+                       kind='requirement', parent=parent,
+                       key={'fresh': 'R01', 'slot': 'R98'}.get(prefix, 'R99'),
+                       title=topic + ' requirement', description='A ' + topic + ' native requirement.',
                        acceptance_state='draft')
         return requirement_records.apply_native(payload, 'worker', self.native, self.project)
 
@@ -183,6 +185,40 @@ class NativeFindTests(unittest.TestCase):
         self.assertEqual([], answer['items'])
         self.assertEqual('partial', answer['stale'])
         self.assertIsNone(answer['cursor'])
+
+    def test_merge_slot_reference_capability_and_requirement_rows_are_withheld_on_native_snapshot(self):
+        parent = json.loads(self.native(['create', 'Merge slot record parent', '--json']))['id']
+        requirement = self.owned_records('slot', parent)
+        for kind in ('ref', 'cap', 'requirement'):
+            before = self.find('merge-slot-' + kind + '-before', 'quartzslots', '--kind', kind)
+            self.assertEqual(1, before['total'])
+
+        sources = {}
+        for source in self.case.export_rows():
+            labels = set(source.get('labels') or [])
+            if 'reference-key:search-slot' in labels:
+                sources['ref'] = source
+            if 'capability-key:search-slot' in labels:
+                sources['cap'] = source
+            if source['id'] == requirement['id']:
+                sources['requirement'] = source
+        self.assertEqual({'ref', 'cap', 'requirement'}, set(sources))
+
+        slot = self.project.name + '-merge-slot'
+        if not any(source['id'] == slot for source in self.case.export_rows()):
+            self.native(['create', 'Disposable merge slot', '--id', slot, '--labels', 'gt:slot', '--json'])
+        for source in sources.values():
+            for label in source.get('labels') or []:
+                self.native(['update', slot, '--add-label', label])
+            for record in source.get('comments') or []:
+                self.native(['comments', 'add', slot, record['text']], actor=record['author'])
+
+        for kind in ('ref', 'cap', 'requirement'):
+            answer, measured = self.measure('merge-slot-' + kind + '-excluded', 'quartzslots', '--kind', kind)
+            self.assertEqual(0, measured['returncode'], measured)
+            self.assertEqual([], answer['items'])
+            self.assertEqual('partial', answer['stale'])
+            self.assertIsNone(answer['cursor'])
 
     def test_generation_changes_and_reads_never_mutate_native_records(self):
         import briefing

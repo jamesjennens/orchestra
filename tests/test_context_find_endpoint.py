@@ -92,7 +92,7 @@ class EndpointFindTests(unittest.TestCase):
         self.assertEqual('counts', current['items'][0]['state'])
         self.assertIsNotNone(current['cursor'])
         path.unlink()
-        nested_depth = sys.getrecursionlimit() + 100
+        nested_depth = 100000
         bad_states = (None, '{"schema_version":99}',
                       '{"nested":' + '[' * nested_depth + '0' + ']' * nested_depth + '}',
                       json.dumps(dict(valid, users=['bad'])),
@@ -210,7 +210,7 @@ class EndpointFindTests(unittest.TestCase):
         self.assertTrue(checked['total_is_lower_bound'])
         self.assertIsNone(checked['cursor'])
 
-    def test_authority_recheck_uses_the_decision_returned_before_source_change(self):
+    def test_authority_recheck_uses_the_fresh_decision_after_source_change(self):
         path, views = self.decision_grant_fixture()
         fresh = copy.deepcopy(self.rows)
         fresh[-1]['description'] = 'Replacement decision text'
@@ -219,9 +219,80 @@ class EndpointFindTests(unittest.TestCase):
         with mock.patch('read_cache.project_generation', return_value='g2'):
             checked = self.decision_grant_transition(path, views['counts'], views['revoked'])
         self.assertEqual('decision', checked['items'][0]['kind'])
-        self.assertEqual('attester-not-authorised', checked['items'][0]['state'])
+        self.assertEqual('attestation-stale', checked['items'][0]['state'])
         self.assertEqual('lagging', checked['stale'])
         self.assertIsNone(checked['cursor'])
+
+    def test_fresh_source_decision_is_used_for_final_authority_recheck(self):
+        import decision_attest
+        path, views = self.decision_grant_fixture()
+        path.write_text(json.dumps(views['counts']))
+        fresh = copy.deepcopy(self.rows)
+        fresh[-1]['comments'] = [item for item in fresh[-1]['comments']
+                                 if not item['text'].startswith(decision_attest.PREFIX)]
+        self.cache.side_effect = [{'rows': copy.deepcopy(self.rows), 'generation': 'g1'},
+                                  {'rows': fresh, 'generation': 'g2'}]
+        with mock.patch('read_cache.project_generation', return_value='g2'):
+            answer = json.loads(self.execute(self.request(['orthogonal', '--limit', '1', '--json']))['stdout'])
+        self.assertEqual('not-attested', answer['items'][0]['state'])
+        self.assertEqual('lagging', answer['stale'])
+        self.assertIsNone(answer['cursor'])
+
+    def test_deleted_fresh_decision_falls_back_to_original_and_lagging(self):
+        path, views = self.decision_grant_fixture()
+        path.write_text(json.dumps(views['counts']))
+        fresh = copy.deepcopy(self.rows[:-1])
+        self.cache.side_effect = [{'rows': copy.deepcopy(self.rows), 'generation': 'g1'},
+                                  {'rows': fresh, 'generation': 'g2'}]
+        with mock.patch('read_cache.project_generation', return_value='g2'):
+            answer = json.loads(self.execute(self.request(['orthogonal', '--limit', '1', '--json']))['stdout'])
+        self.assertEqual('counts', answer['items'][0]['state'])
+        self.assertEqual('lagging', answer['stale'])
+        self.assertIsNone(answer['cursor'])
+
+    def test_unreadable_fresh_decision_preserves_partial_recheck(self):
+        path, views = self.decision_grant_fixture()
+        path.write_text(json.dumps(views['counts']))
+        fresh = copy.deepcopy(self.rows)
+        fresh[-1]['comments'] = 'unreadable'
+        self.cache.side_effect = [{'rows': copy.deepcopy(self.rows), 'generation': 'g1'},
+                                  {'rows': fresh, 'generation': 'g2'}]
+        with mock.patch('read_cache.project_generation', return_value='g2'):
+            answer = json.loads(self.execute(self.request(['orthogonal', '--limit', '1', '--json']))['stdout'])
+        self.assertEqual('counts', answer['items'][0]['state'])
+        self.assertEqual('partial', answer['stale'])
+        self.assertIsNone(answer['cursor'])
+
+    def test_duplicate_or_out_of_scope_fresh_decision_is_not_used(self):
+        path, views = self.decision_grant_fixture()
+        path.write_text(json.dumps(views['counts']))
+        for mode in ('duplicate', 'out-of-scope'):
+            with self.subTest(mode=mode):
+                fresh = copy.deepcopy(self.rows)
+                if mode == 'duplicate':
+                    fresh.append(copy.deepcopy(fresh[-1]))
+                else:
+                    fresh[-1]['issue_type'] = 'task'
+                self.cache.side_effect = [{'rows': copy.deepcopy(self.rows), 'generation': 'g1'},
+                                          {'rows': fresh, 'generation': 'g2'}]
+                with mock.patch('read_cache.project_generation', return_value='g2'):
+                    answer = json.loads(self.execute(self.request(['orthogonal', '--limit', '1', '--json']))['stdout'])
+                self.assertEqual('counts', answer['items'][0]['state'])
+                self.assertEqual('partial' if mode == 'duplicate' else 'lagging', answer['stale'])
+                self.assertIsNone(answer['cursor'])
+
+    def test_same_generation_does_not_read_or_use_a_fresh_decision_row(self):
+        path, views = self.decision_grant_fixture()
+        path.write_text(json.dumps(views['counts']))
+        fresh = copy.deepcopy(self.rows)
+        fresh[-1]['comments'] = []
+        self.cache.side_effect = [{'rows': copy.deepcopy(self.rows), 'generation': 'g1'},
+                                  {'rows': fresh, 'generation': 'g1'}]
+        answer = json.loads(self.execute(self.request(['orthogonal', '--limit', '1', '--json']))['stdout'])
+        self.assertEqual('counts', answer['items'][0]['state'])
+        self.assertEqual('current', answer['stale'])
+        self.assertEqual(1, self.cache.call_count)
+        self.assertIsNotNone(answer['cursor'])
 
     def test_cursor_binds_actor_but_omits_operator_authority(self):
         args = ['orthogonal', '--limit', '1', '--json']
@@ -335,10 +406,13 @@ class EndpointFindTests(unittest.TestCase):
         self.assertEqual('draft', answer['items'][0]['trust_class'])
 
     def test_unknown_generation_has_no_cursor(self):
+        path, views = self.decision_grant_fixture()
         self.snapshot.stop()
-        with mock.patch('read_cache.cached_export_snapshot', return_value={'rows': self.rows, 'generation': None}):
-            result = self.execute(self.request(['orthogonal', '--limit', '1', '--json']))
-        answer = json.loads(result['stdout'])
+        with mock.patch('read_cache.cached_export_snapshot',
+                        return_value={'rows': self.rows, 'generation': None}), \
+                mock.patch('read_cache.project_generation', return_value=None):
+            answer = self.decision_grant_transition(path, views['counts'], views['revoked'])
+        self.assertEqual('attester-not-authorised', answer['items'][0]['state'])
         self.assertEqual('unknown', answer['stale'])
         self.assertIsNone(answer['cursor'])
 

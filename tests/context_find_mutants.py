@@ -102,8 +102,7 @@ MUTANTS = {
         FIND, 'if excluded:\n                    budget.check()', 'if False:\n                    budget.check()',
         (REF + 'test_event_or_gate_anchor_withholds_only_its_lookup_key',
          READER + 'test_event_requirement_withholds_the_kind_with_no_lookup_key',
-         NATIVE + 'test_event_reference_conflict_is_withheld_on_native_snapshot',
-         NATIVE + 'test_event_requirement_without_lookup_key_withholds_native_kind')),
+         NATIVE + 'test_event_reference_conflict_is_withheld_on_native_snapshot')),
     'authority-keep-counting-after-revocation': (
         ENDPOINT, "if view['attestation'] != 'counts' and task in visible_decisions:",
         "if view['attestation'] == 'unknown' and task in visible_decisions:",
@@ -116,9 +115,9 @@ MUTANTS = {
         "if generation_known and answer['stale'] != 'partial':\n                    answer['stale'] = 'unknown'",
         ROUTE + 'test_decision_grant_is_read_again_before_returning_a_cursor'),
     'authority-keep-stamp-for-original-row': (
-        ENDPOINT, "decision_stamps.setdefault(row['id'], (row, decision_stamp(view)))",
-        "decision_stamps[row['id']] = (row, decision_stamp(view))",
-        ROUTE + 'test_authority_recheck_uses_the_decision_returned_before_source_change'),
+        ENDPOINT, 'decision_stamps[task] = (row, decision_stamps[task][1])',
+        'decision_stamps[task] = (row, decision_stamp(read_decision(row, decision_states[0])))',
+        ROUTE + 'test_authority_recheck_uses_the_fresh_decision_after_source_change'),
     'malformed-decision-row-counted': (
         FIND, DECISION_SKIP, DECISION_SKIP[:-1] + ' and valid_labels:',
         SEARCH + 'test_malformed_unselected_decisions_do_not_change_task_coverage'),
@@ -144,6 +143,40 @@ MUTANTS = {
     'NEON-6-unselected-anchor-budget': (
         FIND, '            if record_kind is not None and record_kind not in selected:\n                continue\n', '',
         SEARCH + 'test_unselected_anchors_do_not_exhaust_task_rows'),
+    'merge-slot-before-withholding': (
+        FIND, "if is_merge_slot(original) or original.get('issue_type') in ('event', 'gate'):",
+        "if is_merge_slot(original):\n                continue\n"
+        "            if original.get('issue_type') in ('event', 'gate'):",
+        (SEARCH + 'test_merge_slot_reference_capability_and_requirement_rows_are_withheld',
+         SEARCH + 'test_merge_slot_and_event_malformed_comments_mark_coverage_partial',
+         NATIVE + 'test_merge_slot_reference_capability_and_requirement_rows_are_withheld_on_native_snapshot')),
+    'duplicate-id-after-decision-selection': (
+        FIND, "            budget.check()\n            if original['id'] in known_ids:\n"
+        "                ambiguous_ids.add(original['id'])\n            known_ids.add(original['id'])\n"
+        "            if decision and 'decision' not in selected and not _may_have_selected_comments(original, decision_comments):\n"
+        "                continue",
+        "            if decision and 'decision' not in selected and not _may_have_selected_comments(original, decision_comments):\n"
+        "                continue\n            budget.check()\n            if original['id'] in known_ids:\n"
+        "                ambiguous_ids.add(original['id'])\n            known_ids.add(original['id'])",
+        SEARCH + 'test_unselected_decision_duplicate_native_id_marks_visible_task_ambiguous'),
+    'fresh-source-uses-original-decision': (
+        ENDPOINT, 'decision_stamps[task] = (row, decision_stamps[task][1])',
+        'decision_stamps[task] = (decision_stamps[task][0], decision_stamps[task][1])',
+        ROUTE + 'test_fresh_source_decision_is_used_for_final_authority_recheck'),
+    'P07-unselected-decision-fragment': (
+        FIND, "return any(not isinstance(comment, dict) or 'body_offset' in comment\n"
+        "               or _comment_read_kind(comment.get('text')) in kinds for comment in comments)",
+        "return any(not isinstance(comment, dict)\n"
+        "               or _comment_read_kind(comment.get('text')) in kinds for comment in comments)",
+        SEARCH + 'test_fragment_comments_on_unselected_decisions_are_partial'),
+    'P09-drop-generation-known': (
+        ENDPOINT, "if generation_known and answer['stale'] != 'partial':\n                    answer['stale'] = 'lagging'",
+        "if answer['stale'] != 'partial':\n                    answer['stale'] = 'lagging'",
+        ROUTE + 'test_unknown_generation_has_no_cursor'),
+    'P15-unselected-decision-malformed-comments': (
+        FIND, 'if not isinstance(comments, (list, tuple)):\n        return True',
+        'if not isinstance(comments, (list, tuple)):\n        return False',
+        SEARCH + 'test_non_list_comments_on_unselected_decisions_are_partial'),
 }
 
 

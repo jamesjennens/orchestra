@@ -127,6 +127,93 @@ class SearchTests(unittest.TestCase):
         answer = search([decision], args=['--kind', 'comment'])
         self.assertEqual(['comment:comment-1'], [item['pointer'] for item in answer['items']])
 
+    def test_merge_slot_reference_capability_and_requirement_rows_are_withheld(self):
+        import requirement_http
+        import test_capability_records as caps
+        import test_reference_records as refs
+        import test_requirement_records as requirements
+        from coordination import MERGE_SLOT_SUFFIX
+
+        def own(case):
+            self.addCleanup(case.doCleanups)
+            case.setUp()
+            return case
+
+        ref = own(refs.ReferenceCase('runTest'))
+        ref.propose(statement='orthogonal primary evidence')
+        cap = own(caps.CapabilityCase('runTest'))
+        cap.propose(summary='orthogonal primary evidence')
+        req = own(requirements.RequirementRecordTests('runTest'))
+        req.apply(req.draft(description='orthogonal primary evidence'))
+
+        def served_requirements(rows, check):
+            return requirement_http.read_snapshot(req.project, PROJECT, ['list'], rows,
+                                                  req.native, [refs.OPERATOR], check_budget=check)
+
+        sources = {
+            'ref': (ref.native.rows[0], ref.project, {}),
+            'cap': (cap.native.rows[0], cap.project, {}),
+            'requirement': (req.native.row('req-1'), req.project,
+                            {'requirement_reader': served_requirements}),
+        }
+        for kind, (anchor, project_path, extra) in sources.items():
+            with self.subTest(kind=kind):
+                excluded = dict(copy.deepcopy(anchor), id=PROJECT + MERGE_SLOT_SUFFIX)
+                options = dict(args=['--kind', kind], operators=[refs.OPERATOR],
+                               project_path=project_path, **extra)
+                self.assertEqual(1, search([anchor], **options)['total'])
+                answer = search([excluded, anchor], **options)
+                self.assertEqual([], answer['items'])
+                self.assertEqual('partial', answer['stale'])
+                self.assertIsNone(answer['cursor'])
+
+    def test_merge_slot_and_event_malformed_comments_mark_coverage_partial(self):
+        from coordination import MERGE_SLOT_SUFFIX
+        selected = ['--kind', 'ref', '--kind', 'cap', '--kind', 'requirement']
+        for task, issue_type in ((PROJECT + MERGE_SLOT_SUFFIX, 'task'), ('sample-event', 'event')):
+            for damaged_comments in ('not-a-list', [None]):
+                with self.subTest(task=task, damaged=damaged_comments):
+                    damaged = row(task, issue_type=issue_type)
+                    damaged['comments'] = damaged_comments
+                    answer = search([damaged], args=selected)
+                    self.assertEqual([], answer['items'])
+                    self.assertEqual('partial', answer['stale'])
+                    self.assertGreater(answer['coverage']['skipped_malformed'], 0)
+                    self.assertIsNone(answer['cursor'])
+
+    def test_unselected_decision_duplicate_native_id_marks_visible_task_ambiguous(self):
+        visible = row()
+        decision = row(issue_type='decision', text='A different decision body')
+        answer = search([visible, decision], args=['--kind', 'task'])
+        self.assertEqual([], answer['items'])
+        self.assertEqual('partial', answer['stale'])
+        self.assertIsNone(answer['cursor'])
+
+    def test_hidden_kind_duplicate_native_id_leaves_visible_answer_unchanged(self):
+        visible = row()
+        hidden = row(labels=['reference', 'reference-key:hidden'])
+        options = dict(args=['--kind', 'task'], kinds=['task'])
+        self.assert_same_projection(search([visible], **options), search([visible, hidden], **options))
+
+    def test_fragment_comments_on_unselected_decisions_are_partial(self):
+        fragment = comment('Kind: contribution-review-v1\nprotected fragment',
+                           body_offset=20, body_total_chars=100)
+        decision = row(issue_type='decision', comments=[fragment])
+        answer = search([decision], args=['--kind', 'comment'])
+        self.assertEqual([], answer['items'])
+        self.assertEqual('partial', answer['stale'])
+        self.assertGreater(answer['coverage']['skipped_malformed'], 0)
+        self.assertIsNone(answer['cursor'])
+
+    def test_non_list_comments_on_unselected_decisions_are_partial(self):
+        decision = row(issue_type='decision')
+        decision['comments'] = {'not': 'a list'}
+        answer = search([decision], args=['--kind', 'comment'])
+        self.assertEqual([], answer['items'])
+        self.assertEqual('partial', answer['stale'])
+        self.assertGreater(answer['coverage']['skipped_malformed'], 0)
+        self.assertIsNone(answer['cursor'])
+
     def test_unselected_anchors_do_not_exhaust_task_rows(self):
         visible = row()
         sources = [row('sample-ref', labels=['reference', 'reference-key:hidden']),

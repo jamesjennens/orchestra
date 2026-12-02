@@ -1646,14 +1646,17 @@ def find_read(root, path, name, request, key_projects=None, key_principal=None):
             return tuple(view.get(key) for key in ('attestation', 'attested_by', 'attestation_id'))
 
         decision_states, decision_stamps = [], {}
+        fresh_decision_rows = None
 
         def decision(row):
             if not decision_states:
                 decision_states.append(authority_state())
             view = read_decision(row, decision_states[0])
-            # A source recheck can read this ID again. The returned page still
-            # holds the original row, so keep its stamp for the authority check.
-            decision_stamps.setdefault(row['id'], (row, decision_stamp(view)))
+            if fresh_decision_rows is not None:
+                fresh_decision_rows[row['id']] = row
+            else:
+                # The returned page holds the original row and its authority stamp.
+                decision_stamps.setdefault(row['id'], (row, decision_stamp(view)))
             return view
 
         deadline = time.monotonic() + context_find.COMPUTE_SECONDS
@@ -1670,10 +1673,14 @@ def find_read(root, path, name, request, key_projects=None, key_principal=None):
             # not invalidate the caller's cursor or reveal a different watermark.
             fresh = read_cache.cached_export_snapshot(root, path, run, name)
             rows = fresh['rows']
+            fresh_decision_rows = {}
             checked = context_find.search(rows, name, actor, dict(options, cursor=None), scope,
                                           operators=operators, project_path=path,
                                           requirement_reader=requirements, decision_reader=decision,
                                           deadline=deadline)
+            for task, row in fresh_decision_rows.items():
+                if task in decision_stamps:
+                    decision_stamps[task] = (row, decision_stamps[task][1])
             if checked['stale'] == 'partial':
                 answer['stale'] = 'partial'
                 answer['total_is_lower_bound'] = True

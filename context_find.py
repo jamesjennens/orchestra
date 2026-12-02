@@ -657,21 +657,24 @@ def search(rows, project, actor, options, scope, *, operators=(), project_path=N
             record_kind = ('ref' if anchor_label == 'reference' else
                            'cap' if anchor_label == 'capability' else
                            'requirement' if is_requirement_row(classified) else None)
-            if is_merge_slot(original):
-                continue
-            if original.get('issue_type') in ('event', 'gate'):
-                # The own readers can see a labelled or record-bearing event.
+            if is_merge_slot(original) or original.get('issue_type') in ('event', 'gate'):
+                # The own readers can see a labelled or record-bearing excluded row.
                 # Excluding its body cannot establish that another anchor wins.
+                comments = original.get('comments')
+                if not isinstance(comments, (list, tuple)) or any(
+                        not isinstance(comment, dict) for comment in comments):
+                    if protected:
+                        budget.check()
+                        withheld_kinds.update(protected)
+                        coverage['skipped_malformed'] += 1
+                    continue
                 kinds = {record_kind}
                 for kind, label in (('ref', 'reference'), ('cap', 'capability')):
                     if label in labels and any(value.startswith(KEY_LABEL_PREFIX[kind]) for value in labels):
                         kinds.add(kind)
                 if is_requirement_row(classified):
                     kinds.add('requirement')
-                comments = original.get('comments')
-                if isinstance(comments, (list, tuple)):
-                    kinds.update(_comment_read_kind(comment.get('text')) for comment in comments
-                                 if isinstance(comment, dict))
+                kinds.update(_comment_read_kind(comment.get('text')) for comment in comments)
                 excluded = kinds & protected & {'ref', 'cap', 'requirement'}
                 if excluded:
                     budget.check()
@@ -681,13 +684,11 @@ def search(rows, project, actor, options, scope, *, operators=(), project_path=N
                 continue
             decision = not anchor and record_kind is None and decision_attest.is_decision(classified)
             protected_kind = 'decision' if decision else record_kind
-            if record_kind is not None and record_kind not in allowed:
-                continue
-            if decision and 'decision' not in selected and not _may_have_selected_comments(original, decision_comments):
-                continue
             valid_id = isinstance(original.get('id'), str) and TASK.fullmatch(original['id'])
             malformed = original.get('malformed') or not valid_labels or not valid_id
             unknown_kind = protected_kind is None and (original.get('malformed') or not valid_labels)
+            if record_kind is not None and record_kind not in allowed:
+                continue
             if record_kind is None and not allowed.intersection(
                     ('task', 'comment', 'checkpoint', 'review', 'decision')) and not (unknown_kind and protected):
                 continue
@@ -699,9 +700,12 @@ def search(rows, project, actor, options, scope, *, operators=(), project_path=N
                 budget.check()
                 coverage['skipped_malformed'] += 1
                 continue
+            budget.check()
             if original['id'] in known_ids:
                 ambiguous_ids.add(original['id'])
             known_ids.add(original['id'])
+            if decision and 'decision' not in selected and not _may_have_selected_comments(original, decision_comments):
+                continue
             if record_kind is not None and record_kind not in selected:
                 continue
             if anchor and record_kind is None:
@@ -710,7 +714,6 @@ def search(rows, project, actor, options, scope, *, operators=(), project_path=N
             if record_kind is None and regular_kind not in selected and not selected.intersection(
                     ('comment', 'checkpoint', 'review')) and not malformed:
                 continue
-            budget.check()
             if coverage['rows_examined'] >= MAX_ROWS:
                 coverage['cutoffs'].add('rows')
                 withheld_kinds.update(protected)
