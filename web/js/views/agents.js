@@ -567,12 +567,17 @@ export async function list(ctx) {
       load();
     } }), 'Show agents with inferred or unknown scopes') : null);
   // kittrial-5bb.630: one table of every agent the caller may read (the whole list, by the same paged route).
-  // Sorting, search and the filters work on the loaded rows; a row opens its details beneath it, built on open, and
-  // its history is read when the details open (cached for the page's life). Bulk actions go one key at a time
-  // through the existing extend and revoke routes.
-  const openRows = new Set();
-  const autoOpened = new Set();
-  const clickedOpen = new Set();
+  // Sorting, search and the filters work on the loaded rows. An agent's details open in one side panel (J2): the
+  // table is not rebuilt and no row grows, so the list keeps its place; closing puts the scroll and the focus back.
+  // The panel is built on open and its history is read then (cached for the page's life). A row that needs
+  // attention is marked, and nothing opens by itself. Bulk actions go one key at a time through the existing extend
+  // and revoke routes.
+  let panelId = null;
+  let panelFor = null;
+  let panelScroll = 0;
+  let panelClose = null;
+  const panelHost = h('div', { 'data-agent-panel-host': '', hidden: true });
+  const rowParts = new Map();
   const historyCache = new Map();
   const selected = new Set();
   let sort = { column: 'expires', direction: 'ascending' };
@@ -641,22 +646,26 @@ export async function list(ctx) {
     const role = f.project !== ALL ? roleIn(a, f.project) : null;
     return h('td', { class: 'col-projects', 'data-label': 'Projects' }, names.length ? names.join(', ') : '—', role ? h('div', { class: 'small muted' }, role === 'coordinator' ? 'coordinator here' : 'member here') : null);
   }
+  const needsAttention = (a) => needsDetails(a) || pendingReleases.has(a.id);
+  const rowClass = (a) => [panelId === a.id ? 'open' : null, needsAttention(a) ? 'needs-attention' : null].filter(Boolean).join(' ') || null;
   function agentRow(a) {
-    const open = openRows.has(a.id);
+    const open = panelId === a.id;
     const tick = keysManaged(a) ? h('input', { type: 'checkbox', 'aria-label': 'Select ' + (a.display_name || a.name), 'data-select': a.id,
       checked: selected.has(a.id) ? true : null, onchange: (event) => { if (event.target.checked) selected.add(a.id); else selected.delete(a.id); if (lastData) renderLoaded(lastData); } }) : null;
-    return h('tr', { 'data-agent': a.id, class: open ? 'open' : null },
+    const button = h('button', { type: 'button', class: 'link', 'aria-expanded': String(open), 'aria-controls': 'agent-panel', 'data-open-row': a.id,
+      onclick: () => (panelId === a.id ? closePanel() : openPanel(a.id)) }, a.display_name || a.name);
+    const row = h('tr', { 'data-agent': a.id, class: rowClass(a), 'data-needs-attention': needsAttention(a) ? a.id : null },
       h('td', { class: 'col-select' }, tick),
-      h('td', { class: 'col-name' }, h('button', { type: 'button', class: 'link', 'aria-expanded': String(open), 'data-open-row': a.id, onclick: () => {
-        if (openRows.has(a.id)) openRows.delete(a.id); else { openRows.add(a.id); clickedOpen.add(a.id); }
-        if (lastData) renderLoaded(lastData);
-      } }, a.display_name || a.name), a.tool ? h('div', { class: 'small muted' }, a.tool) : null),
+      h('td', { class: 'col-name' }, button, needsAttention(a) ? h('span', { class: 'visually-hidden' }, ' (needs attention)') : null,
+        a.tool ? h('div', { class: 'small muted' }, a.tool) : null),
       h('td', { class: 'col-owner', 'data-label': 'Owner', title: ownerId(a) || '' }, a.owner_display_name || a.owner_name || ownerId(a) || '—'),
       projectsCell(a),
       h('td', { class: 'col-machine', 'data-label': 'Machine' }, ownedBy(ctx, a) && presentText(a.machine) ? h('bdi', null, shownText(presentText(a.machine))) : '—'),
       h('td', { class: 'col-seen', 'data-label': 'Last seen', title: a.last_seen_at || '' }, a.last_seen_at ? time(a.last_seen_at) : 'never'),
       expiresCell(a), keysCell(a),
       h('td', { class: 'col-state', 'data-label': 'State' }, attentionChip((a.attention && a.attention.state) || a.attention), a.enabled === false ? [' ', h('span', { class: 'chip' }, 'Disabled')] : null));
+    rowParts.set(a.id, { row, button, agent: a });
+    return row;
   }
   function oldKeysBlock(a) {
     const entries = supersededKeys(a);
@@ -673,20 +682,65 @@ export async function list(ctx) {
       h('ul', { class: 'open-items' }, entries.map(line)),
       keysManaged(a) ? h('button', { type: 'button', 'data-action': 'revoke-old-keys', onclick: (event) => revokeOld(a, ticks, event.currentTarget) }, 'Revoke old keys') : null);
   }
-  function detailsRow(a) {
-    // Built only for an open row: the cost of the page no longer grows with every agent's details.
-    // History is read at once only for a row the reader opened; a row that opened by itself (it needs attention) keeps
-    // its history closed until asked, so a page of such rows does not read every agent's history at load.
-    const history = manages(ctx, a) ? historyPanel(() => historyOf(a.id), { open: clickedOpen.has(a.id) }) : null;
-    return h('tr', { 'data-agent-details-row': a.id }, h('td', { colspan: '9' },
+  function panel(a) {
+    // Built only when it opens: the cost of the page does not grow with every agent's details. Every open is the
+    // reader's, so the history is read at once (and kept for the page's life).
+    const name = a.display_name || a.name;
+    const history = manages(ctx, a) ? historyPanel(() => historyOf(a.id), { open: true }) : null;
+    return h('aside', { class: 'agent-panel', id: 'agent-panel', role: 'region', 'aria-label': `Details of ${name}`, 'data-agent-panel': a.id,
+      onkeydown: (event) => { if (event.key === 'Escape') { if (typeof event.preventDefault === 'function') event.preventDefault(); closePanel(); } } },
+      h('div', { class: 'agent-panel-head' }, h('h2', { class: 'small' }, name),
+        panelClose = h('button', { type: 'button', class: 'ghost', 'data-action': 'close-panel', 'aria-label': `Close the details of ${name}`, onclick: () => closePanel() }, 'Close')),
       h('div', { class: 'stack', 'data-agent': a.id }, agentCard(ctx, a, { lean: true }),
         f.project !== ALL ? inLine(a) : null,
-        h('div', { class: 'small muted only-narrow' }, `Machine: ${ownedBy(ctx, a) && presentText(a.machine) ? presentText(a.machine) : '—'} · Keys: ${credentialsOf(a).filter(works).length}`),
+        // Machine and Keys are always here; below 640 px they are only here (the table hides those columns).
+        h('p', { class: 'small muted', 'data-panel-machine-keys': a.id },
+          `Machine: ${ownedBy(ctx, a) && presentText(a.machine) ? shownText(presentText(a.machine)) : '—'} · Keys: ${credentialsOf(a).filter(works).length}`),
         oldKeysBlock(a),
         h('details', { class: 'agent-details', 'data-agent-details': a.id, open: true },
           h('summary', null, 'Details and settings'),
           h('div', { class: 'stack' }, ...agentCardMore(ctx, a), manages(ctx, a) ? editClaimLimit(a) : null, editFolder(a), manages(ctx, a) ? editProjects(a) : null, manages(ctx, a) ? editScopes(a) : null,
-            ownedBy(ctx, a) ? disableAndReleaseBlock(a) : null, history)))));
+            ownedBy(ctx, a) ? disableAndReleaseBlock(a) : null, history))));
+  }
+  // The panel is drawn again only when it shows another agent or a fresh read of this one, so a tick or a sort
+  // does not throw away what is being typed in it.
+  function renderPanel() {
+    const a = panelId === null ? null : loaded.items.find((x) => x.id === panelId) || null;
+    if (!a) {
+      panelId = null; panelFor = null; panelClose = null;
+      panelHost.hidden = true;
+      panelHost.replaceChildren();
+      return;
+    }
+    if (a === panelFor && panelHost.childElementCount) return;
+    panelFor = a;
+    panelHost.hidden = false;
+    panelHost.replaceChildren(panel(a));
+  }
+  function markRows() {
+    for (const [aid, parts] of rowParts) {
+      parts.button.setAttribute('aria-expanded', String(panelId === aid));
+      const cls = rowClass(parts.agent);
+      if (cls) parts.row.setAttribute('class', cls); else parts.row.removeAttribute('class');
+      parts.row.className = cls || '';
+    }
+  }
+  const scrollNow = () => { try { return (typeof window !== 'undefined' && Number(window.scrollY)) || 0; } catch { return 0; } };
+  function openPanel(aid) {
+    if (panelId === null) panelScroll = scrollNow();
+    panelId = aid;
+    renderPanel();
+    markRows();
+    if (panelClose && typeof panelClose.focus === 'function') panelClose.focus();
+  }
+  function closePanel() {
+    const aid = panelId;
+    panelId = null;
+    renderPanel();
+    markRows();
+    try { if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') window.scrollTo(0, panelScroll); } catch { /* no window */ }
+    const parts = aid ? rowParts.get(aid) : null;
+    if (parts && typeof parts.button.focus === 'function') parts.button.focus();
   }
   function bulkBar(shown) {
     const chosen = shown.filter((a) => selected.has(a.id) && keysManaged(a));
@@ -762,10 +816,9 @@ export async function list(ctx) {
     const scopeNote = (ctx.me && ctx.me.superuser && unconfirmedOnly)
       ? h('p', { class: 'small muted', 'data-audit-note': 'true' }, 'Showing every loaded agent (audit view): the Mine filter is off while this box is ticked.') : null;
     const ownerShown = showFilter && !(ctx.me && ctx.me.superuser && unconfirmedOnly);
-    // A row that needs attention opens by itself once; after that the reader's own open or close stands.
-    for (const a of shown) if ((needsDetails(a) || pendingReleases.has(a.id)) && !autoOpened.has(a.id)) { autoOpened.add(a.id); openRows.add(a.id); }
-    const rows = [];
-    for (const a of shown) { rows.push(agentRow(a)); if (openRows.has(a.id)) rows.push(detailsRow(a)); }
+    // A row that needs attention is marked (J2: nothing opens a panel by itself).
+    rowParts.clear();
+    const rows = shown.map(agentRow);
     // A null argument to replaceChildren is inserted as the text "null" by a browser: only real nodes go in.
     host.replaceChildren(...[showFilter ? mineFilter(loaded.items) : null, loaded.items.length ? filtersRow() : null, showingLine(ownerShown), scopeNote,
       accountNote(), projectOnlyPanel(), notInPanel(), countLine(data, shown, 'top'), reportPanel(), shown.length ? bulkBar(shown) : null,
@@ -776,7 +829,8 @@ export async function list(ctx) {
       h('div', { class: 'panel' }, searchText.trim()
         ? empty('No matching agents', 'No loaded agent matches this filter.')
         : empty('No agents yet', 'Add an agent for each assistant you run — for example a GitHub Copilot chat working in its own folder.')),
-      countLine(data, shown, 'bottom')].filter(Boolean));
+      countLine(data, shown, 'bottom'), panelHost].filter(Boolean));
+    renderPanel();
   }
   async function load() {
     let data;
