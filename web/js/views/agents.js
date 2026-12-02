@@ -573,6 +573,7 @@ export async function list(ctx) {
   // its history is read when the details open (cached for the page's life). Bulk actions go one key at a time
   // through the existing extend and revoke routes.
   const openRows = new Set();
+  const autoOpened = new Set();
   const historyCache = new Map();
   const selected = new Set();
   let sort = { column: 'expires', direction: 'ascending' };
@@ -675,8 +676,7 @@ export async function list(ctx) {
   }
   function detailsRow(a) {
     // Built only for an open row: the cost of the page no longer grows with every agent's details.
-    const history = manages(ctx, a) ? historyPanel(() => historyOf(a.id)) : null;
-    if (history) history.open = true;
+    const history = manages(ctx, a) ? historyPanel(() => historyOf(a.id), { open: true }) : null;
     return h('tr', { 'data-agent-details-row': a.id }, h('td', { colspan: '9' },
       h('div', { class: 'stack', 'data-agent': a.id }, agentCard(ctx, a, { lean: true }),
         f.project !== ALL ? inLine(a) : null,
@@ -701,7 +701,11 @@ export async function list(ctx) {
     if (!bulkReport) return null;
     const r = bulkReport;
     return h('section', { class: 'panel', 'data-bulk-result': r.kind, role: 'status' }, h('div', { class: 'panel-body stack' },
-      h('p', null, `${r.done} ${r.kind === 'revoke' ? 'revoked' : 'extended'}, ${r.refused} refused` + (r.notSent ? `, ${r.notSent} not sent` : '')),
+      h('p', null, (() => {
+        const gone = r.results.filter((x) => x.gone).length;
+        return `${r.done - gone} ${r.kind === 'revoke' ? 'revoked' : 'extended'}` + (gone ? `, ${gone} already gone` : '')
+          + `, ${r.refused} refused` + (r.notSent ? `, ${r.notSent} not sent` : '');
+      })()),
       r.stopped ? h('p', { class: 'small', 'data-bulk-stopped': '' }, `Stopped: ${r.stopped.message || 'not allowed'} (${r.stopped.status}). The rest were not sent.`) : null,
       h('ul', { class: 'open-items' }, r.results.map((x) => h('li', { 'data-bulk-item': x.entry.credential.id, 'data-bulk-state': x.state },
         `${x.entry.agent.display_name || x.entry.agent.name} · ${x.entry.credential.id}: `,
@@ -751,7 +755,8 @@ export async function list(ctx) {
     const scopeNote = (ctx.me && ctx.me.superuser && unconfirmedOnly)
       ? h('p', { class: 'small muted', 'data-audit-note': 'true' }, 'Showing every loaded agent (audit view): the Mine filter is off while this box is ticked.') : null;
     const ownerShown = showFilter && !(ctx.me && ctx.me.superuser && unconfirmedOnly);
-    for (const a of shown) if (needsDetails(a) || pendingReleases.has(a.id)) openRows.add(a.id);
+    // A row that needs attention opens by itself once; after that the reader's own open or close stands.
+    for (const a of shown) if ((needsDetails(a) || pendingReleases.has(a.id)) && !autoOpened.has(a.id)) { autoOpened.add(a.id); openRows.add(a.id); }
     const rows = [];
     for (const a of shown) { rows.push(agentRow(a)); if (openRows.has(a.id)) rows.push(detailsRow(a)); }
     // A null argument to replaceChildren is inserted as the text "null" by a browser: only real nodes go in.

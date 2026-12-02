@@ -1,0 +1,131 @@
+"""kittrial-5bb.630: the Agents table's actions under Node (tests/web_agents_table_630.mjs, tests/web_dom_shim.mjs).
+
+Plan 01a232f2, VERIFIED 2026-12-02 05:10Z with conditions C1-C9. Every request goes through the existing routes, one
+key at a time, and each carries its own Idempotency-Key (web/js/api.js mutate).
+- Extend selected: every working key of the ticked rows; a refusal is reported and the rest still run; the list is
+  read again after. A superuser's confirm names every owner affected (C2).
+- Extend all expiring: offered only when GET /v1/agents says extend_all_expiring (C4); only expires_soon keys.
+- Revoke old keys: a fresh read of the agent first; the ticked set of that read only, dead keys first (C2); an in-use
+  older key is listed unticked; a key that became the newest working key is never sent; a 404 is a key already gone
+  (C2); an older [nudges] key beside a newer work key is not old (C1).
+- A member: the two-account note; no tick and no revoke on a row it does not own.
+- Search: name, owner, and machine only on rows that show the machine (C8).
+- The count line names what hides rows, with a one-click clear.
+- Details are built on open; history is read when the details open and kept (not read again on reopen); a row that
+  opened by itself can be closed.
+KITTRIAL_630_WEB, when set, names another tree's web/js (failing first on the base, mutants).
+"""
+import json
+import os
+import shutil
+import subprocess
+import unittest
+from pathlib import Path
+
+TESTS = Path(__file__).resolve().parent
+WEB = Path(os.environ.get('KITTRIAL_630_WEB') or TESTS.parent / 'web' / 'js')
+_RESULT = None
+
+
+def seen(case, key):
+    global _RESULT
+    if _RESULT is None:
+        node = shutil.which('node')
+        if not node:
+            case.skipTest('node is not installed')
+        done = subprocess.run([node, str(TESTS / 'web_agents_table_630.mjs'), (TESTS / 'web_dom_shim.mjs').as_uri(),
+                               (WEB / 'app.js').as_uri(), (WEB / 'views' / 'agents.js').as_uri()],
+                              capture_output=True, text=True, timeout=300)
+        case.assertEqual(0, done.returncode, done.stderr[-3000:])
+        _RESULT = json.loads(done.stdout.strip().splitlines()[-1])
+    for name, error in _RESULT.get('errors', {}).items():
+        if key.startswith(name):
+            case.fail('section %s failed: %s' % (name, error))
+    return _RESULT.get(key)
+
+
+class BulkExtend(unittest.TestCase):
+    def test_extend_all_expiring_is_offered_only_when_the_installation_says_so(self):
+        got = seen(self, 'setting')
+        self.assertEqual((0, 1, 1), (got['off'], got['on'], got['selectedOffered']))
+        self.assertEqual('Extend all expiring (2)', got['onLabel'])
+
+    def test_extend_selected_sends_each_working_key_once_with_its_own_key_and_goes_on_after_a_refusal(self):
+        got = seen(self, 'extendSelected')
+        self.assertEqual(['c1', 'k1', 'k2'], got['paths'])          # k3 is dead: not sent
+        self.assertEqual(3, len(set(got['keys'])))
+        self.assertTrue(all(got['keys']))
+        self.assertEqual('2 extended, 1 refused', got['report'])
+        self.assertEqual([['c1', 'done'], ['k1', 'done'], ['k2', 'refused']], got['states'])
+        self.assertEqual(2, got['reread'])                         # the load, and the read after the batch
+        self.assertIn('Owners: Cora Lee, Admin', got['asked'])
+
+    def test_extend_all_expiring_takes_only_the_expiring_keys_and_cancel_sends_nothing(self):
+        got = seen(self, 'extendAll')
+        self.assertEqual(['/v1/agents/agt_kite/credentials/c1/extend', '/v1/agents/agt_heron/credentials/k1/extend'], got['paths'])
+        self.assertEqual(0, seen(self, 'extendAllCancel'))
+
+
+class RevokeOldKeys(unittest.TestCase):
+    def test_the_old_keys_are_listed_with_the_in_use_key_unticked(self):
+        self.assertEqual([['k2', 'b', False, True], ['k3', 'a', True, False]], seen(self, 'oldKeys'))
+        self.assertEqual('2 old keys', seen(self, 'oldKeysSummary'))
+
+    def test_a_fresh_read_comes_first_and_only_the_ticked_keys_are_revoked(self):
+        got = seen(self, 'revokeDefault')
+        self.assertEqual(('GET /v1/agents/agt_heron', 1, ['k3']), (got['firstCall'], got['fresh'], got['revoked']))
+        self.assertIn('Owner: Admin', got['asked'])
+
+    def test_dead_keys_go_first_each_with_its_own_key(self):
+        got = seen(self, 'revokeBoth')
+        self.assertEqual(['k3', 'k2'], got['revoked'])
+        self.assertEqual(2, len(set(got['keys'])))
+        self.assertIn('IN USE', got['asked'])
+
+    def test_a_404_is_a_key_already_gone(self):
+        self.assertEqual('0 revoked, 1 already gone, 0 refused', seen(self, 'revoke404'))
+
+    def test_a_key_that_became_the_newest_is_never_sent(self):
+        self.assertEqual(['k3'], seen(self, 'revokeNewestKept')['revoked'])
+
+    def test_an_older_nudges_key_beside_a_newer_work_key_is_not_old(self):
+        self.assertEqual(0, seen(self, 'larkOldKeys'))
+
+
+class WhoSeesWhat(unittest.TestCase):
+    def test_a_member_gets_the_note_and_no_action_on_a_row_it_does_not_own(self):
+        got = seen(self, 'member')
+        self.assertIn('Only agents owned by Alex are listed.', got['note'])
+        self.assertEqual(['agt_wren'], got['ticks'])
+        self.assertEqual((1, ['m0']), (got['revokeButtons'], got['oldKeyTicks']))
+        self.assertEqual(0, seen(self, 'superuserNote'))
+
+    def test_search_matches_the_machine_only_where_the_row_shows_it(self):
+        got = seen(self, 'search')
+        self.assertEqual(['agt_heron'], got['own'])
+        self.assertEqual([], got['others'])
+        self.assertEqual(['agt_kite'], got['owner'])
+        self.assertEqual(['agt_heron', 'agt_kite', 'agt_lark'], got['none'])
+
+    def test_the_count_line_names_what_hides_rows_and_clears_it(self):
+        got = seen(self, 'hidden')
+        self.assertEqual('2 of 3 agents shown', got['count'])
+        self.assertEqual(['· 1 hidden by the Owner filter (Mine) ·'], got['reasons'])
+        self.assertEqual((1, ['agt_heron', 'agt_lark']), (got['bottom'], got['rows']))
+        self.assertEqual({'rows': ['agt_heron', 'agt_kite', 'agt_lark'], 'count': '3 agents'}, seen(self, 'hiddenCleared'))
+
+
+class LazyDetails(unittest.TestCase):
+    def test_details_are_built_on_open_and_history_is_read_once(self):
+        got = seen(self, 'lazy')
+        self.assertEqual(['agt_heron'], got['detailsAtLoad'])     # only the row that needs attention
+        self.assertEqual(1, got['historyAtLoad'])
+        self.assertEqual({'details': 1, 'history': 2}, got['afterOpen'])
+        self.assertEqual(0, got['afterClose'])
+        self.assertEqual({'details': 1, 'history': 2}, got['afterReopen'])
+        self.assertEqual(0, got['attentionClosed'])
+        self.assertEqual(0, seen(self, 'nulls'))
+
+
+if __name__ == '__main__':
+    unittest.main()
