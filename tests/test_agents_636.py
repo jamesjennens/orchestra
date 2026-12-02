@@ -156,5 +156,16 @@ class TheAttentionChipNeverWraps(unittest.TestCase):
         self.assertRegex(css, r'\.agent-head\s*>\s*div:first-child\s*\{[^}]*min-width:\s*0')
 
 
+    def test_the_status_badge_has_a_minimum_width_in_the_card_and_the_table(self):
+        # kittrial-5bb.630 J4(b): James saw 'Blo / cke / d', one word over three lines. nowrap and a minimum width
+        # of its own content, wherever the badge sits.
+        css = CSS.read_text(encoding='utf-8')
+        for selector in (r'\.agent-head\s*>\s*\.chip', r'\.agent-table\s+\.chip'):
+            rule = re.search(selector + r'\s*\{([^}]*)\}', css)
+            self.assertIsNotNone(rule, selector)
+            body = re.sub(r'\s+', ' ', rule.group(1))
+            self.assertIn('white-space: nowrap', body, selector)
+            self.assertIn('min-width: max-content', body, selector)
+
 if __name__ == '__main__':
     unittest.main()
