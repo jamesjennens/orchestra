@@ -8,8 +8,8 @@ The rules:
 - 1a: the page reads the route's maximum page, 100, in one request per page; nothing else lists agents.
 - 1b: Owner defaults to All, for a superuser and for anyone else. All renders exactly what the server returned for
   the caller: no owner parameter, no other read. Mine is one click away and the Showing line names it.
-- 1c: where the list has more than one page, the count line and its Previous/Next controls are at the top as well
-  as the bottom.
+- 1c: the count line is at the top as well as the bottom. Since kittrial-5bb.630 the page reads the whole list
+  (every server page, limit 100), so there is no Previous/Next; a 120-agent list shows 120 rows.
 - 2: the rendered page never contains the text "null" (superuser, member, audit box, a clipped page).
 - 3: the attention chip in an agent card's head never wraps (CSS pin here; measured in a browser in
   tests/test_agents_636_look.py).
@@ -60,11 +60,13 @@ class NoHiddenAgents(unittest.TestCase):
         got = seen(self, 'fourteen')
         self.assertEqual(14, got['cards'])
         self.assertEqual(['usr_admin', 'usr_cora'], got['owners'])
-        self.assertEqual(['14 shown of 14 agents'], got['pagers'])
-        self.assertEqual([[]], got['buttons'])
+        # kittrial-5bb.630: the count line is "N agents" (nothing hidden) and sits top and bottom.
+        self.assertEqual(['14 agents'] * 2, got['pagers'])
+        self.assertEqual([[], []], got['buttons'])
         self.assertIsNone(got['showing'])
 
     def test_one_list_read_at_the_routes_maximum_page(self):
+        # kittrial-5bb.630: one request per server page; 14 and 3 agents are one page, so exactly one request.
         self.assertEqual([PAGE], seen(self, 'fourteen')['reads'])
         self.assertEqual([PAGE], seen(self, 'member')['reads'])
 
@@ -80,7 +82,8 @@ class NoHiddenAgents(unittest.TestCase):
         self.assertEqual(12, got['cards'])
         self.assertIn('your agents', got['showing'] or '')
         self.assertEqual({'owner': 'mine'}, (got['written'] or {}).get('params'))
-        self.assertIn('12 shown', got['pagers'][-1])
+        # kittrial-5bb.630: the count line now reads "S of N agents shown".
+        self.assertEqual(['12 of 14 agents shown'] * 2, got['pagers'])
         self.assertEqual(12, seen(self, 'fourteenMineReload'))
         self.assertEqual('mine', seen(self, 'mineOwner'))
         self.assertEqual('mine', seen(self, 'mineQuery').get('owner'))
@@ -95,7 +98,7 @@ class NoHiddenAgents(unittest.TestCase):
         self.assertEqual(got['returned'], got['cards'])
         self.assertEqual([], got['writes'])
         self.assertIsNone(got['showing'])
-        self.assertEqual(['3 shown of 3 agents'], got['pagers'])
+        self.assertEqual(['3 agents'] * 2, got['pagers'])  # kittrial-5bb.630: new count wording, top and bottom
 
 
     def test_a_member_choosing_online_writes_only_online_and_reads_nothing_more(self):
@@ -114,28 +117,25 @@ class NoHiddenAgents(unittest.TestCase):
 
 
 class TheCountAndNextAreAtTheTopToo(unittest.TestCase):
-    def test_a_clipped_first_page_has_the_count_and_next_at_the_top_and_the_bottom(self):
+    def test_more_than_one_server_page_is_read_whole_with_the_count_at_the_top_and_the_bottom(self):
+        # kittrial-5bb.630: the page follows next_cursor to the end (limit 100, then cursor 100), shows all 120 rows,
+        # has the count line top and bottom and no Next/Previous button.
         got = seen(self, 'hundredTwenty')
-        self.assertEqual(100, got['cards'])
+        self.assertEqual(120, got['cards'])
         self.assertEqual(['top', 'bottom'], got['placement'])
-        self.assertEqual(['100 shown of 120 agents'] * 2, got['pagers'])
-        self.assertEqual([['Next agents']] * 2, got['buttons'])
-        self.assertEqual([PAGE], got['reads'])
-
-    def test_the_top_next_reads_the_next_page_and_the_last_page_keeps_previous_at_the_top(self):
-        got = seen(self, 'hundredTwentyNext')
-        self.assertEqual(20, got['cards'])
-        self.assertEqual(['20 shown of 120 agents'] * 2, got['pagers'])
-        self.assertEqual([['Previous agents']] * 2, got['buttons'])
+        self.assertEqual(['120 agents'] * 2, got['pagers'])
+        self.assertEqual([[], []], got['buttons'])
         self.assertEqual([PAGE, dict(PAGE, cursor='100')], got['reads'])
+        self.assertEqual(0, seen(self, 'hundredTwentyNext')['nextButtons'])
 
-    def test_one_page_has_one_count_line_at_the_bottom(self):
-        self.assertEqual(['bottom'], seen(self, 'fourteen')['placement'])
+    def test_the_count_line_is_at_the_top_and_the_bottom(self):
+        # kittrial-5bb.630: was "one page has one count line at the bottom"; the table has both, always.
+        self.assertEqual(['top', 'bottom'], seen(self, 'fourteen')['placement'])
 
 
 class NoNullText(unittest.TestCase):
     def test_the_rendered_page_never_says_null(self):
-        # superuser, member, superuser with the audit box ticked, a clipped 120-agent page
+        # superuser, member, superuser with the audit box ticked, a 120-agent (two server pages) page
         self.assertEqual([0, 0, 0, 0], seen(self, 'nullTexts'))
         self.assertTrue(seen(self, 'auditNote'))
 

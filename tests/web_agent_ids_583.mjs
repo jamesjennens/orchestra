@@ -152,7 +152,13 @@ delete out.projectAgents.rows;
 const myAgentsPage = await agentsView.list(ownerCtx);
 await settle();
 const myFilter = myAgentsPage.all((e) => e.tagName === 'INPUT' && e.attributes['data-filter'] === 'agents')[0];
-const myAgentRows = () => myAgentsPage.all((e) => e.tagName === 'DIV' && e.attributes['data-agent']).map((d) => d.attributes['data-agent']);
+// kittrial-5bb.630: agents are table rows (`TR[data-agent]`), not cards. The id and owner chips are in the card, which
+// is in the row's details row: open every row first (click its name button), then collect the chips.
+const myAgentRows = () => myAgentsPage.all((e) => e.tagName === 'TR' && e.attributes['data-agent']).map((d) => d.attributes['data-agent']);
+for (const b of myAgentsPage.all((e) => e.tagName === 'BUTTON' && e.attributes['data-open-row'] !== undefined)) {
+  const id = b.attributes['data-open-row'];
+  if (!myAgentsPage.all((e) => e.attributes['data-agent-details-row'] === id).length) { await b.dispatch('click'); await settle(); }
+}
 out.myAgents = {
   text: myAgentsPage.textContent,
   chips: collectIdChips(myAgentsPage),
