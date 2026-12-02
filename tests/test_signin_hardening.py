@@ -174,6 +174,34 @@ class ResetLoginNameTests(ServerCase):
         return self.request('POST', '/v1/accounts/reset/redeem',
                             {'identifier': identifier, 'reset_value': value, 'new_password': new}, headers)
 
+    def token_states(self, user_id):
+        expired = self.issue(user_id)
+        expired_record = dict(self.service.state['reset_tokens'][http_auth.token_hash(expired)])
+        expired_record['expires_at'] = 0
+        used = self.issue(user_id)
+        status, body, _ = self.request('POST', '/v1/accounts/%s/reset/redeem' % user_id,
+                                      {'reset_value': used, 'new_password': 'used-password-1234'})
+        self.assertEqual(status, 200, body)
+        valid = self.issue(user_id)
+        self.service.state['reset_tokens'][http_auth.token_hash(expired)] = expired_record
+        return {'expired': expired, 'used': used, 'valid': valid}
+
+    def assert_throttled_answers(self, identifier, source, tokens):
+        answers = []
+        for label, value in tokens.items():
+            with self.subTest(identifier=identifier, token=label):
+                status, body, headers = self.redeem_body(identifier, value, source=source)
+                body = dict(body)
+                body.pop('request_id', None)
+                headers = {name: header for name, header in headers.items()
+                           if name.lower() not in ('date', 'x-request-id')}
+                answers.append((status, body, headers))
+                if label.startswith('valid'):
+                    self.assertFalse(self.service.state['reset_tokens'][http_auth.token_hash(value)]['used'])
+        self.assertTrue(all(answer == answers[0] for answer in answers), answers)
+        self.assertEqual(answers[0][0], 429)
+        self.assertTrue(answers[0][2].get('Retry-After'))
+
     def test_body_route_accepts_login_case_at_and_kelvin_fold(self):
         for username, supplied in (('alex', 'ALEX'), ('name@example', 'NAME@EXAMPLE'),
                                    ('Katherine', '\u212aatherine')):
@@ -202,6 +230,70 @@ class ResetLoginNameTests(ServerCase):
         self.assertEqual((status, body['id']), (200, second))
         status, body, _ = self.redeem_body(first, self.issue(first), source=self.address())
         self.assertEqual((status, body['id']), (200, first))
+
+    def test_a_colliding_login_and_id_are_throttled_together_before_token_matching(self):
+        first = self.make_account('first')
+        second = self.make_account(first)
+        first_states = self.token_states(first)
+        second_states = self.token_states(second)
+        wrong = self.issue(self.make_account('other'))
+        source = '198.51.100.78'
+        for _ in range(http_auth.LOGIN_MAX_ATTEMPTS):
+            status, _, _ = self.redeem_body(first, 'wrong-reset-code', source=source)
+            self.assertEqual(status, 401)
+        tokens = {'unknown': 'unknown-token', 'wrong': wrong}
+        for label, states in (('first', first_states), ('second', second_states)):
+            for state, value in states.items():
+                tokens['%s-%s' % (state, label)] = value
+        self.assert_throttled_answers(first, source, tokens)
+        self.assertEqual(len(self.service._failures_account['first']), http_auth.LOGIN_MAX_ATTEMPTS)
+        self.assertEqual(len(self.service._failures_account[first]), http_auth.LOGIN_MAX_ATTEMPTS)
+
+    def test_a_plain_account_throttle_refuses_every_token_state_uniformly(self):
+        plain = self.make_account('plain')
+        states = self.token_states(plain)
+        wrong = self.issue(self.make_account('other'))
+        source = '198.51.100.79'
+        for _ in range(http_auth.LOGIN_MAX_ATTEMPTS):
+            status, _, _ = self.redeem_body('plain', 'wrong-reset-code', source=source)
+            self.assertEqual(status, 401)
+        self.assert_throttled_answers('plain', source, dict(
+            {'unknown': 'unknown-token', 'wrong': wrong}, **states))
+
+    def test_known_and_unknown_logins_have_identical_throttled_answers_and_operation_counts(self):
+        known = self.make_account('known')
+        known_value = self.issue(known)
+        answers = {}
+        counts = {}
+        for kind, identifier, value in (('known', 'known', known_value),
+                                        ('unknown', 'nobody-here', 'unknown-token')):
+            source = self.address()
+            with mock.patch.object(self.service, '_check_throttle',
+                                   wraps=self.service._check_throttle) as checks, \
+                    mock.patch.object(self.service, '_record_failure',
+                                      wraps=self.service._record_failure) as failures, \
+                    mock.patch.object(self.service, 'audit', wraps=self.service.audit) as audits, \
+                    mock.patch.object(self.store, 'save_soon', wraps=self.store.save_soon) as saves:
+                for _ in range(http_auth.LOGIN_MAX_ATTEMPTS):
+                    status, _, _ = self.redeem_body(identifier, 'wrong-reset-code', source=source)
+                    self.assertEqual(status, 401)
+                answers[kind] = self.redeem_body(identifier, value, source=source)
+            counts[kind] = (checks.call_count, failures.call_count, audits.call_count, saves.call_count)
+        normalized = []
+        for status, body, headers in answers.values():
+            body = dict(body)
+            body.pop('request_id', None)
+            headers = {name: value for name, value in headers.items()
+                       if name.lower() not in ('date', 'x-request-id')}
+            normalized.append((status, body, headers))
+        self.assertEqual(normalized[0], normalized[1])
+        self.assertEqual(normalized[0][0], 429)
+        self.assertTrue(normalized[0][2].get('Retry-After'))
+        self.assertEqual(counts['known'], counts['unknown'])
+        self.assertEqual(counts['known'], (http_auth.LOGIN_MAX_ATTEMPTS + 1,
+                                           http_auth.LOGIN_MAX_ATTEMPTS,
+                                           http_auth.LOGIN_MAX_ATTEMPTS + 1,
+                                           http_auth.LOGIN_MAX_ATTEMPTS + 1))
 
     def test_failures_are_uniform_and_do_one_token_lookup_and_expiry_read(self):
         alex = self.make_account('alex', 'alex-password-1234')
@@ -282,6 +374,7 @@ class ResetLoginNameTests(ServerCase):
         status, _, _ = self.redeem_body(secrets_to_hide[0], secrets_to_hide[1], secrets_to_hide[2], self.address())
         self.assertEqual(status, 401)
         attempted = self.service.state['audit'][before:]
+        self.assertEqual(len(attempted), 1, attempted)
         failed = [event for event in attempted if event['action'] == 'accounts.reset.redeem']
         self.assertEqual(len(failed), 1, attempted)
         self.assertEqual((failed[0]['action'], failed[0]['outcome'], failed[0]['reason']),

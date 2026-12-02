@@ -9712,6 +9712,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                                        'denied' if error.status in (401, 403, 404, 429) else 'rejected',
                                        reason=error.code)
                     self.service.store.save_soon('the audit entry of a reset refusal')
+                    self._audited_refusal = True
             raise
         # Redemption is anonymous but token-authorized: record the resolved account, never the
         # supplied identifier, reset value or new password.

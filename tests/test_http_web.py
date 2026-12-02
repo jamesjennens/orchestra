@@ -2872,7 +2872,8 @@ class PasswordPageCase(unittest.TestCase):
 
     def test_reset_copy_and_javascript_client_use_the_login_name_route(self):
         admin = (WEB / 'js' / 'views' / 'admin.js').read_text(encoding='utf-8')
-        self.assertIn('Login name @${u.username}', admin)
+        self.assertIn('Login name ${u.username}', admin)
+        self.assertNotIn('Login name @${u.username}', admin)
         self.assertIn('Account ID ${u.id} also works', admin)
         api = (WEB / 'js' / 'api.js').read_text(encoding='utf-8')
         self.assertIn("call('POST', '/v1/accounts/reset/redeem'", api)

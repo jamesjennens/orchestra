@@ -1777,23 +1777,29 @@ class Service:
         digest = token_hash(reset_value)
         with self.store.lock:
             moment = self._expiry_now()
-            record = self.state['reset_tokens'].get(digest)
-            token_user_id = record.get('user_id') if isinstance(record, dict) else None
-            user = self.state['users'].get(token_user_id) if token_user_id else None
             named_user_id = self.state['usernames'].get(normalized)
             named_user = self.state['users'].get(named_user_id) if named_user_id else None
             direct_user = self.state['users'].get(supplied)
+            throttle_names = []
+            for candidate in (direct_user, None if exact_id else named_user):
+                if isinstance(candidate, dict) and candidate['username'] not in throttle_names:
+                    throttle_names.append(candidate['username'])
+            if not throttle_names:
+                throttle_names.append(normalized)
+            for throttle_name in throttle_names:
+                self._check_throttle(throttle_name, source, shared_source)
+            record = self.state['reset_tokens'].get(digest)
+            token_user_id = record.get('user_id') if isinstance(record, dict) else None
+            user = self.state['users'].get(token_user_id) if token_user_id else None
             matches = isinstance(user, dict) and (
                 supplied == token_user_id or (not exact_id and named_user_id == token_user_id))
-            known = user if matches else (direct_user or named_user)
-            throttle_name = known.get('username') if isinstance(known, dict) else normalized
-            self._check_throttle(throttle_name, source, shared_source)
             usable = isinstance(record, dict) and matches and not record['used'] and \
                 not self._expired(moment, expires_at=record['expires_at'],
                                   issued_raw=record.get('issued_raw'), lifetime=self.reset_ttl) and \
                 isinstance(user, dict) and not user.get('disabled')
             if not usable:
-                self._record_failure(throttle_name, source, shared_source)
+                for throttle_name in throttle_names:
+                    self._record_failure(throttle_name, source, shared_source)
                 raise unauthenticated('Invalid or expired reset value')
             try:
                 with self._widening() as change:
@@ -1805,7 +1811,7 @@ class Service:
                     user['password'] = hash_password(new_password, minimum=self.password_min_length)
                     self._revoke_sessions_for(token_user_id)
                     self._revoke_credentials_for(token_user_id)
-                    self._record_success(throttle_name, source, shared_source)
+                    self._record_success(user['username'], source, shared_source)
                     change.save(keeps_narrowing=True)
             except Exception as error:
                 if getattr(error, 'kept_narrowing', False):

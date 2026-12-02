@@ -286,6 +286,14 @@ class HttpContractCase(ServerHarness):
         ok_redeem = self.request('POST', '/v1/accounts/%s/reset/redeem' % uid,
                                  {'reset_value': reset.data['reset_value'], 'new_password': 'fghij'})
         self.assertEqual(200, ok_redeem.status, ok_redeem.data)
+        reset = self.request('POST', '/v1/accounts/%s/reset' % uid, token=token)
+        self.assertEqual(201, reset.status, reset.data)
+        body_redeem = self.request('POST', '/v1/accounts/reset/redeem',
+                                   {'identifier': 'ALEX', 'reset_value': reset.data['reset_value'],
+                                    'new_password': 'body-route-password'})
+        self.assertEqual(200, body_redeem.status, body_redeem.data)
+        self.assertEqual(uid, body_redeem.data['id'])
+        self.login('alex', 'body-route-password')
 
     def test_expired_session_and_logout(self):
         self.create_account(self.admin_token(), 'alex', 'alex-password-1')

@@ -27,7 +27,7 @@ export async function users(ctx) {
           h('button', { type: 'button', onclick: async (e) => {
             if (!(await confirmDialog({ title: `Issue a password reset for ${u.display_name}?`, body: 'You will see a single-use code, valid for 30 minutes, to pass to them through a trusted channel. Their current password keeps working until they use it.', confirmLabel: 'Issue reset code' }))) return;
             const r = await act(e.currentTarget, () => ctx.api.issueReset(u.id)).catch(() => null);
-            if (r) secretDialog({ title: 'Reset code for ' + u.display_name, body: `Login name @${u.username}. They choose “Set a new password” on the sign-in page and enter the login name and this code. Account ID ${u.id} also works. Shown once.`, secret: r.reset_value });
+            if (r) secretDialog({ title: 'Reset code for ' + u.display_name, body: `Login name ${u.username}. They choose “Set a new password” on the sign-in page and enter the login name and this code. Account ID ${u.id} also works. Shown once.`, secret: r.reset_value });
           } }, 'Reset password'),
           u.id === ctx.me.id ? null : h('button', { type: 'button', class: 'danger', onclick: async (e) => {
             if (!(await confirmDialog({ title: `Disable ${u.display_name}?`, body: 'They are signed out everywhere and their worker credentials stop working immediately. Their records and past work are kept.', confirmLabel: 'Disable account', danger: true }))) return;
