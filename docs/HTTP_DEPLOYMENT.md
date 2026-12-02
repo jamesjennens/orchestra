@@ -4450,6 +4450,16 @@ reservation, so reconcile the current credential instead of inventing a fresh ke
 The existing service-local HTTP receipt window applies (24 hours); an exact retry
 within it never performs another extension. This is not an indefinite retry contract.
 
+**Extend all expiring (kittrial-5bb.630).** The Agents page can extend every working key the
+server marks `expires_soon` among the agents it shows, one extend request per key through the route
+above (so the same authority, receipts and audit apply to each). It offers this only when the
+installation says so: `"agent_credential_extend_all": true` in `deployment.private.json`. Absent,
+false or any other value means off (a value that is not the JSON true or false is warned about on
+stderr); an unreadable file answers the agents list with the usual 503. The paged
+`GET /v1/agents` carries the answer as `extend_all_expiring`, read on every request, so a change
+needs no restart. "Extend selected" is always offered: it is the per-key extend, repeated. The
+setting's admin display and its change audit come with kittrial-5bb.629.
+
 The Agents page and the owner's project settings show expiry, the final seven-day
 warning and Extend existing credential. This action keeps the existing secret.
 Issuing a new secret is a separate action for the agent's own account or a
