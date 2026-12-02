@@ -98,6 +98,21 @@ class NoHiddenAgents(unittest.TestCase):
         self.assertEqual(['3 shown of 3 agents'], got['pagers'])
 
 
+    def test_a_member_choosing_online_writes_only_online_and_reads_nothing_more(self):
+        # r2, codexrev mutant M4 (Mine forced for a member with no owner in the query): the three member-owned rows
+        # look the same under Mine and All, so only the written query tells them apart.
+        got = seen(self, 'memberOnline')
+        self.assertEqual({'online': 'online'}, got['written'])
+        self.assertEqual([PAGE], got['reads'])
+
+    def test_an_owner_from_page_one_keeps_its_name_after_next(self):
+        # r2, codexrev SHOULD: the name is kept with the id when first seen; no extra request.
+        got = seen(self, 'ownerAcrossPages')
+        self.assertEqual(['One owner…', 'First Page Owner', 'Cora Lee'], got['first'])
+        self.assertEqual(['One owner…', 'First Page Owner', 'Cora Lee'], got['next'])
+        self.assertEqual((21, 2), (got['cards'], got['reads']))
+
+
 class TheCountAndNextAreAtTheTopToo(unittest.TestCase):
     def test_a_clipped_first_page_has_the_count_and_next_at_the_top_and_the_bottom(self):
         got = seen(self, 'hundredTwenty')
