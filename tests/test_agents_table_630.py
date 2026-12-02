@@ -145,5 +145,36 @@ class TheSidePanel(unittest.TestCase):
         self.assertEqual({'panels': [], 'rows': 0}, got['afterClose'])
         self.assertEqual(0, seen(self, 'nulls'))
 
+
+class FindAnAgent(unittest.TestCase):
+    """J3 (James, 2026-12-02: "I have to scroll all over to find an agent"): Runs in (the agent's tool field, as the
+    cards show it, 'Agent' when absent) and Status (the attention state, plus Disabled) beside Project, Owner, Online
+    and the search, applied in the browser over the whole loaded list; in the query so a reload keeps them."""
+
+    def test_runs_in_and_status_offer_what_the_loaded_agents_have(self):
+        got = seen(self, 'find')
+        self.assertEqual(['Any', 'Agent', 'Claude Code', 'VS Code'], got['kinds'])
+        self.assertEqual(['Any', 'Has feedback to act on', 'Could take more work', 'Working', 'Blocked', 'Disabled'], got['statuses'])
+
+    def test_the_state_cell_names_the_server_state_as_the_cards_do(self):
+        # changes-requested is 'Has feedback to act on' (attentionOf), not the raw server word.
+        self.assertEqual('Has feedback to act on', seen(self, 'find')['kiteChip'])
+
+    def test_each_filter_narrows_alone_and_together_and_is_written(self):
+        got = seen(self, 'find')
+        self.assertEqual(['agt_heron', 'agt_wren'], got['kind']['rows'])
+        self.assertEqual({'kind': 'VS Code'}, got['kind']['query'])
+        self.assertIn('the Runs in filter (VS Code)', got['kind']['reasons'])
+        self.assertEqual({'rows': ['agt_heron'], 'query': {'kind': 'VS Code', 'status': 'blocked'}}, got['both'])
+        self.assertEqual(['agt_kite'], got['feedback'])
+        self.assertEqual(['agt_lark'], got['disabled'])
+
+    def test_show_all_clears_them_a_reload_keeps_them_and_nothing_is_read_again(self):
+        got = seen(self, 'find')
+        self.assertEqual({'rows': ['agt_heron', 'agt_kite', 'agt_lark', 'agt_wren'], 'query': {}}, got['cleared'])
+        self.assertEqual(1, got['reads'])
+        self.assertEqual(['agt_heron'], got['reload'])
+        self.assertEqual(0, got['noneMatch'])
+
 if __name__ == '__main__':
     unittest.main()

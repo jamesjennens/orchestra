@@ -85,7 +85,7 @@ async function open({ su = true, items = roster(), extendAll = false, fail = {},
   const ctx = { api: createApi(transport), href: (p) => '#' + p, go() {}, render() {}, refreshProjects: async () => {},
     me: su ? { id: 'usr_admin', superuser: true, display_name: 'Admin' } : { id: 'usr_alex', superuser: false, display_name: 'Alex' },
     projects: [], query: new URLSearchParams(query), currentView: () => 'v', rememberedProject: () => null,
-    setQuery(params) { ctx.query = new URLSearchParams(params); } };
+    setQuery(params) { state.lastQuery = { ...params }; ctx.query = new URLSearchParams(params); } };
   const page = await view.list(ctx);
   await settle();
   return page;
@@ -252,6 +252,41 @@ await section('lazy', async () => {
   await by(page, 'data-action', 'close-panel')[0].dispatch('click'); await settle();
   out.lazy.afterClose = { panels: panels(), rows: trs() - trs0 };
   out.nulls = page.all((e) => e._childNodes.some((c) => !(c.tagName) && c.data === 'null')).length;
+});
+
+// -- J3: find an agent without scrolling: Runs in (the tool field), Status (attention, plus Disabled), with Project,
+// Owner, Online and the search, all in the browser over the whole loaded list --------------------------------------
+await section('find', async () => {
+  const four = () => [
+    agent('agt_heron', 'Heron', 'usr_admin', 'Admin', [key('h1')], { tool: 'VS Code', attention: { state: 'blocked', counts: {} }, projects: ['alpha'] }),
+    agent('agt_kite', 'Kite', 'usr_admin', 'Admin', [key('k1')], { tool: 'Claude Code', attention: { state: 'changes-requested', counts: {} }, projects: ['beta'] }),
+    agent('agt_lark', 'Lark', 'usr_admin', 'Admin', [key('l1')], { enabled: false, projects: ['alpha'] }),
+    agent('agt_wren', 'Wren', 'usr_admin', 'Admin', [key('w1')], { tool: 'VS Code', attention: { state: 'working', counts: {} } }),
+  ];
+  const control = (page, k) => page.all((e) => e.tagName === 'SELECT' && e.attributes['data-agent-filter'] === k)[0] || null;
+  const options = (page, k) => { const c = control(page, k); return c ? c.all((e) => e.tagName === 'OPTION').map((o) => o.textContent) : null; };
+  async function choose(page, k, v) { const c = control(page, k); c.value = v; await c.dispatch('change'); await settle(); }
+  const agentReads = () => calls.filter((c) => c.method === 'GET' && c.path === '/v1/agents').length;
+  const page = await open({ items: four() });
+  out.find = { kinds: options(page, 'kind'), statuses: options(page, 'status'),
+    kiteChip: (by(page, 'data-agent', 'agt_kite')[0].all((e) => e.tagName === 'TD' && e.attributes.class === 'col-state')[0] || { textContent: null }).textContent };
+  await choose(page, 'kind', 'VS Code');
+  out.find.kind = { rows: rows(page).sort(), query: state.lastQuery,
+    reasons: by(page, 'data-hidden-by').map((e) => e.attributes['data-hidden-by']).filter((v, i, a) => a.indexOf(v) === i) };
+  await choose(page, 'status', 'blocked');
+  out.find.both = { rows: rows(page).sort(), query: state.lastQuery };
+  await choose(page, 'kind', 'all');
+  await choose(page, 'status', 'feedback');
+  out.find.feedback = rows(page).sort();
+  await choose(page, 'status', 'disabled');
+  out.find.disabled = rows(page).sort();
+  const showAll = by(page, 'data-action', 'show-all')[0];
+  if (showAll) { await showAll.dispatch('click'); await settle(); }
+  out.find.cleared = { rows: rows(page).sort(), query: state.lastQuery };
+  out.find.reads = agentReads();
+  const again = await open({ items: four(), query: 'kind=VS+Code&status=blocked' });
+  out.find.reload = rows(again).sort();
+  out.find.noneMatch = (await open({ items: four(), query: 'kind=Nothing' }).then((pg) => rows(pg).length));
 });
 
 console.log(JSON.stringify(out));
