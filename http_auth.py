@@ -2967,6 +2967,8 @@ class Service:
         return (policy['profile'] == 'home' or policy['source'] == 'stored'
                 and (policy['agent_credential_warning_days'], policy['agent_credential_urgent_days']) != (7, 0))
 
+    AGENT_CREDENTIAL_WARNING_FIELDS = ('agent_credential_warning_days', 'agent_credential_urgent_days', 'expiry_warning')
+
     def agent_credential_expiry_view(self, credential, moment=None, *, policy=None):
         """Secret-free expiry metadata, also safe for a project's owner controls."""
         moment = self._expiry_now() if moment is None else moment
@@ -2992,37 +2994,27 @@ class Service:
                         expiry_warning=level)
         return view
 
-    def agent_credential_warnings(self, principal):
-        """One current warning per live key for its owner or the installation PM."""
+    def agent_credential_warnings(self, agents):
+        """Project current warnings from My work's authorized agent snapshot."""
+        warnings = []
         with self.store.lock:
-            if principal is None or principal.via != 'session':
-                raise forbidden('Session authority is required for agent credential warnings')
-            policy = self.agent_credential_policy()
-            if not self._extended_agent_warning_policy(policy):
-                return []
-            moment = self._expiry_now()
-            user = self._refresh_authority(principal, moment=moment)
-            warnings = []
-            for credential in self.state['credentials'].values():
-                if not isinstance(credential, dict):
+            for agent in agents:
+                owner = self.state['users'].get(agent['owner'])
+                if not agent['enabled'] or not owner or owner.get('disabled'):
                     continue
-                agent = self.state['agents'].get(credential.get('agent_id'))
-                if not isinstance(agent, dict) or not agent.get('enabled'):
-                    continue
-                owner = self.state['users'].get(agent.get('owner'))
-                if (not isinstance(owner, dict) or owner.get('disabled')
-                        or credential.get('user_id') != agent.get('owner') or credential.get('project_id') is not None
-                        or not (user.get('superuser') or agent['owner'] == principal.user_id)):
-                    continue
-                view = self.agent_credential_expiry_view(credential, moment=moment, policy=policy)
-                if view['expiry_warning']:
-                    warnings.append({'agent_id': agent['id'], 'agent_name': agent['name'],
-                                     'credential_id': credential['id'], 'expires_at': view['expires_at'],
-                                     'expiry_warning': view['expiry_warning'],
-                                     'agent_credential_warning_days': view['agent_credential_warning_days'],
-                                     'agent_credential_urgent_days': view['agent_credential_urgent_days']})
-            return sorted(warnings, key=lambda item: (item['expiry_warning'] != 'urgent', item['expires_at'],
-                                                       item['agent_id'], item['credential_id']))
+                for credential in agent['credentials']:
+                    if credential['agent'] != agent['id'] or credential['project'] is not None:
+                        continue
+                    if credential.get('expiry_warning'):
+                        warnings.append({
+                            'agent_id': agent['id'], 'agent_name': agent['name'],
+                            'credential_id': credential['id'], 'expires_at': credential['expires_at'],
+                            'expiry_warning': credential['expiry_warning'],
+                            'agent_credential_warning_days': credential['agent_credential_warning_days'],
+                            'agent_credential_urgent_days': credential['agent_credential_urgent_days'],
+                        })
+        return sorted(warnings, key=lambda item: (item['expiry_warning'] != 'urgent', item['expires_at'],
+                                                   item['agent_id'], item['credential_id']))
 
     def credential_view(self, credential, moment=None):
         view = {'id': credential['id'], 'project': credential['project_id'],
@@ -3670,7 +3662,14 @@ class Service:
         live = [c for c in rows if self._credential_live(c, moment)]
         dead = [c for c in rows if not self._credential_live(c, moment)][-AGENT_DEAD_CREDENTIALS_KEPT:]
         shown = sorted(live + dead, key=self._credential_age)
-        return [dict(self.credential_view(c, moment=moment), working=self._credential_live(c, moment)) for c in shown]
+        views = []
+        for credential in shown:
+            view = self.credential_view(credential, moment=moment)
+            if credential.get('user_id') != agent['owner'] or credential.get('project_id') is not None:
+                for field in self.AGENT_CREDENTIAL_WARNING_FIELDS:
+                    view.pop(field, None)
+            views.append(view)
+        return views
 
     # -- an agent's history (kittrial-5bb.365) ---------------------------------------
     #: The audit actions that make an agent's history, and the word each is shown as.
@@ -3857,7 +3856,7 @@ class Service:
         if principal.via == 'credential':
             for credential in view['credentials']:
                 if credential['id'] != principal.credential_id:
-                    for field in ('agent_credential_warning_days', 'agent_credential_urgent_days', 'expiry_warning'):
+                    for field in self.AGENT_CREDENTIAL_WARNING_FIELDS:
                         credential.pop(field, None)
         if agent.get('created_by'):
             view['created_by'] = agent['created_by']

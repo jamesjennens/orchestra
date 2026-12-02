@@ -17381,7 +17381,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                      'to_review_note': (self.ME_WORK_PARTY_NOTE
                                         if self.service.approval_by_another_party else None),
                      'agents': agents, 'agent_prompts': prompts,
-                     'agent_credential_warnings': self.service.agent_credential_warnings(principal),
+                     'agent_credential_warnings': self.service.agent_credential_warnings(agents),
                      'truncated': truncated, 'unavailable': unavailable,
                      'generated_at': generated_at}
 

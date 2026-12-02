@@ -294,6 +294,27 @@ class AgentCredentialPolicyAdminHttp(agents.AgentHarness):
         policy = reloaded.agent_credential_policy()
         self.assertEqual(('home', 'stored', 123), (policy['profile'], policy['source'], policy['agent_credential_days']))
 
+    def test_policy_rejects_incoherent_warning_bands_and_non_boolean_switches(self):
+        admin = self.admin_token()
+        invalid = [
+            {'agent_credential_warning_days': 31},
+            {'agent_credential_warning_days': 0, 'agent_credential_urgent_days': 1},
+            {'agent_credential_warning_days': 3, 'agent_credential_urgent_days': 3},
+            {'agent_credential_warning_days': True},
+            {'agent_credential_extend_all': 1},
+            {'revoke_agent_credentials_on_account_change': 'false'},
+        ]
+        for changes in invalid:
+            with self.subTest(changes=changes):
+                answer = self.request('PATCH', POLICY_PATH, dict(changes, reason='Synthetic bounds check'), token=admin)
+                self.assertEqual(422, answer.status, answer.data)
+                self.assertNotIn('agent_credential_policy', self.service.state)
+        answer = self.request('PATCH', POLICY_PATH, {
+            'reason': 'Disable both warning bands', 'agent_credential_warning_days': 0,
+            'agent_credential_urgent_days': 0}, token=admin)
+        self.assertEqual(200, answer.status, answer.data)
+        self.assertEqual(0, answer.data['policy']['agent_credential_warning_days'])
+
     def test_policy_edit_is_superuser_session_only_and_audits_each_change(self):
         admin = self.admin_token()
         changed = {'profile': 'home', 'agent_credential_warning_days': 15, 'reason': 'Notify owners earlier'}

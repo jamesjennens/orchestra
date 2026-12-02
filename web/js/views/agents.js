@@ -1234,7 +1234,7 @@ function secretLinesBlock(payload, secretValue, os, { noproxy = false, bridge = 
   const final = setupText.osSecretFile(payload.secretFile, os);
   const file = includeCert ? final + '.pending' : final;
   const nextRewriteNotice = certFirst
-    ? `Click Next to save and move the certificate, then create ${final} with the certificate’s full path.`
+    ? `Click Next for “${SCREEN_TITLES['cert-save']}”, then “${SCREEN_TITLES['cert-move']}” and “${SCREEN_TITLES.rewrite}”. The last step creates ${final} with the certificate’s full path.`
     : `Click Next for “${SCREEN_TITLES.rewrite}” to create ${final} with the certificate’s full path.`;
   return h('div', { class: 'stack', 'data-secret-lines': 'true' },
     includeCert && posix ? h('div', { class: 'stack' },
@@ -1514,7 +1514,7 @@ function setupDialog(ctx, source, { secret = null, certificate = null, created =
         const rewrite = setupText.credentialFileCommand(payload.secretFile, comments,
           { ...options, certFile: payload.certificateFile, fromPending: hasCertificate });
         const posix = setupText.osKind(state.os) === 'posix';
-        const body = setupText.credentialFileBody(null, payload.certificateFile, { ...options, windows: !posix, macos: state.os === 'macos' }).trimEnd();
+        const body = hasCertificate ? null : setupText.credentialFileBody(null, payload.certificateFile, { ...options, windows: !posix }).trimEnd();
         return [
           h('p', { class: 'small' }, hasCertificate
             ? `Run this in ${osWords(state.os).shell} to write the credential file with the certificate’s full path on this computer.`

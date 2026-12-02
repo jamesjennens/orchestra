@@ -1064,9 +1064,9 @@ out.pastedSecretRuleInTheGuideAndPrompt = setupText.agentGuide(rulePayload, {}).
   const nonSecretLines = (text) => text.split(/\r?\n/).filter((l) => l.length > 0 && !l.startsWith('header = '));
   const evalPsRewriteNonSecret = (cmd, userProfile) => {
     const unixProfile = userProfile.replace(/\\/g, '/');
-    const m = /\[IO\.File\]::WriteAllText\(\$p, \(([\s\S]*?)\) \+ \$c\)/.exec(cmd);
+    const m = /\[IO\.File\]::WriteAllText\(\$[pt], \(([\s\S]*?)\) \+ \$c\)/.exec(cmd);
     if (!m) return null;
-    const expr = m[1].replace(/\(\[Environment\]::GetFolderPath\('UserProfile'\) -replace '\\\\','\/'\)/g, JSON.stringify(unixProfile));
+    const expr = m[1].replace(/\(\$env:USERPROFILE -replace '\\\\','\/'\)/g, JSON.stringify(unixProfile));
     const parts = expr.split(/\s*\+\s*/);
     let outStr = '';
     for (const part of parts) {
@@ -1084,10 +1084,8 @@ out.pastedSecretRuleInTheGuideAndPrompt = setupText.agentGuide(rulePayload, {}).
   };
 
   try {
-    // (1) Windows curl agent keeps cacert (placeholder, NEVER guessed from working_directory)
-    // + ssl-no-revoke on rotation, shows visible instruction for Add the certificate path,
-    // passes strict Copy + containment scan, and Next advances to rewrite whose non-secret lines
-    // match credentialFileLines for the machine's real UserProfile.
+    // (1) Windows stages the one-time header, then the writer uses the local profile and keeps
+    // the usual Windows certificate options. Both copy buttons keep the secret contained.
     for (const open of openDialogs()) await open.close();
     store.clear();
     localStore.clear();
@@ -1110,18 +1108,12 @@ out.pastedSecretRuleInTheGuideAndPrompt = setupText.agentGuide(rulePayload, {}).
     // fails as a clean false fact instead of throwing TypeError.
     const winCurlSecretEl = attr(d, 'data-secret-file-text', 'true')[0];
     const winCurlSecretText = winCurlSecretEl ? winCurlSecretEl.textContent : '';
-    const expectedWinCurlText = [
-      '# server = https://127.0.0.1:8765',
-      '# server certificate sha256 = AB:CD:EF',
-      'cacert = "C:/Users/<your-name>/.orchestra-agent-kestrel.crt"',
-      'ssl-no-revoke',
-      'header = "Authorization: Bearer ' + SECRET + '"',
-    ].join('\n') + '\n';
+    const expectedCurlHeader = 'header = "Authorization: Bearer ' + SECRET + '"\n';
     const winRewriteNotice = attr(d, 'data-cert-rewrite-next', 'true')[0];
-    out.rotationCurlWindowsKeepsCacertAndSslNoRevoke = attr(d, 'data-connection-choice', 'true').length === 0
+    out.rotationCurlWindowsStagesPrivateHeader = attr(d, 'data-connection-choice', 'true').length === 0
       && Boolean(winCurlSecretEl)
-      && winCurlSecretText === expectedWinCurlText
-      && !winCurlSecretText.includes('Public')
+      && winCurlSecretText === expectedCurlHeader
+      && commandText(d, 'file name').endsWith('.orchestra-agent-kestrel.curlrc.pending')
       && Boolean(winRewriteNotice && winRewriteNotice.textContent.includes(SCREEN_TITLES.rewrite) && !winRewriteNotice.textContent.includes('Add the certificate path'));
     out.rotationWindowsSpacePathExactQuoting = setupText.credentialFileLines(
       'https://127.0.0.1:8765', 'AB:CD:EF', SECRET,
@@ -1169,12 +1161,11 @@ out.pastedSecretRuleInTheGuideAndPrompt = setupText.agentGuide(rulePayload, {}).
       'https://127.0.0.1:8765', 'AB:CD:EF', SECRET,
       { certFile: setupText.certificateFile('Kestrel'), hasCertificate: true, noproxy: true, windows: true, homeDir: 'C:\\Users\\Jane Doe' },
     );
-    out.rotationCurlWindowsWithNoProxyMatchesSetup = winCurlNoProxyText.includes('noproxy = "127.0.0.1"\ncacert = "C:/Users/<your-name>/.orchestra-agent-kestrel.crt"\nssl-no-revoke\n')
+    out.rotationCurlWindowsWithNoProxyMatchesSetup = winCurlNoProxyText === expectedCurlHeader
       && JSON.stringify(winSetupNoProxyNonSecret) === JSON.stringify(nonSecretLines(winLinesNoProxy));
 
-    // (3) POSIX (Linux & macOS) curl agent keeps cacert (/home/<your-name> on Linux,
-    // /Users/<your-name> on macOS, NEVER /Users/Shared or working_directory), NEVER includes
-    // ssl-no-revoke, and tells the user Next runs Update the credential options (chmod 600).
+    // (3) Linux and macOS stage the same private header. The local writer derives cacert from
+    // HOME and omits the Windows revocation option.
     for (const open of openDialogs()) await open.close();
     store.clear();
     server.workingDirectory = '/Users/Shared/agents/kestrel';
@@ -1189,38 +1180,28 @@ out.pastedSecretRuleInTheGuideAndPrompt = setupText.agentGuide(rulePayload, {}).
     await issueNew524; await tick(); await tick();
     const linuxCurlSecretEl = attr(d, 'data-secret-file-text', 'true')[0];
     const linuxCurlSecretText = linuxCurlSecretEl ? linuxCurlSecretEl.textContent : '';
-    const expectedLinuxCurlText = [
-      '# server = https://127.0.0.1:8765',
-      '# server certificate sha256 = AB:CD:EF',
-      'cacert = /home/<your-name>/.orchestra-agent-kestrel.crt',
-      'header = "Authorization: Bearer ' + SECRET + '"',
-    ].join('\n') + '\n';
     const posixRewriteNotice = attr(d, 'data-cert-rewrite-next', 'true')[0];
-    out.rotationCurlPosixKeepsCacertAndOmitsSslNoRevoke = attr(d, 'data-connection-choice', 'true').length === 0
+    out.rotationCurlPosixStagesPrivateHeader = attr(d, 'data-connection-choice', 'true').length === 0
       && Boolean(linuxCurlSecretEl)
-      && linuxCurlSecretText === expectedLinuxCurlText
-      && !linuxCurlSecretText.includes('ssl-no-revoke')
-      && !linuxCurlSecretText.includes('/Users/Shared')
-      && Boolean(posixRewriteNotice && posixRewriteNotice.textContent.includes(SCREEN_TITLES.rewrite) && posixRewriteNotice.textContent.includes('600'))
+      && linuxCurlSecretText === expectedCurlHeader
+      && commandText(d, 'file name').endsWith('.orchestra-agent-kestrel.curlrc.pending')
+      && commandText(d, 'prepare pending file command').includes('chmod 600')
+      && Boolean(posixRewriteNotice && posixRewriteNotice.textContent.includes(SCREEN_TITLES.rewrite))
       && await clickBothCopyButtonsAndScan(d, SECRET);
 
-    // (3b) N2: macOS curl agent uses /Users/<your-name> (both on secret screen and rewrite fallback).
+    // (3b) The macOS writer uses the actual HOME even when the project is under /Users/Shared.
     d.wizard.show('system');
     await windowsChoice(d, 'setup-os', 'macos').dispatch('change');
     d.wizard.show('secret');
     const macCurlSecretText = attr(d, 'data-secret-file-text', 'true')[0]?.textContent || '';
-    const expectedMacCurlText = [
-      '# server = https://127.0.0.1:8765',
-      '# server certificate sha256 = AB:CD:EF',
-      'cacert = /Users/<your-name>/.orchestra-agent-kestrel.crt',
-      'header = "Authorization: Bearer ' + SECRET + '"',
-    ].join('\n') + '\n';
     d.wizard.show('rewrite');
-    const macRewriteBody = d.all((e) => e.tagName === 'PRE')[0]?.textContent || '';
-    out.rotationCurlMacosUsesUsersPlaceholder = macCurlSecretText === expectedMacCurlText
-      && !macCurlSecretText.includes('ssl-no-revoke')
-      && !macCurlSecretText.includes('/home/<your-name>')
-      && macRewriteBody.includes('cacert = /Users/<your-name>/.orchestra-agent-kestrel.crt');
+    const macRewriteCmd = commandText(d, 'rewrite command');
+    out.rotationCurlMacosUsesProfile = macCurlSecretText === expectedCurlHeader
+      && macRewriteCmd.includes('cacert')
+      && macRewriteCmd.includes('$h/.orchestra-agent-kestrel.crt')
+      && !macRewriteCmd.includes("'ssl-no-revoke'")
+      && !macRewriteCmd.includes('/Users/Shared')
+      && !macRewriteCmd.includes('<your-name>');
 
     // (4) Bridge agent credential text is byte-identical to b1f2356c (even with a certificate).
     for (const open of openDialogs()) await open.close();
@@ -1326,15 +1307,15 @@ out.pastedSecretRuleInTheGuideAndPrompt = setupText.agentGuide(rulePayload, {}).
     };
 
     // (5a) Stored curl route in sessionStorage (even without routeChosen flag) -> opens on secret
-    // with placeholder cacert + ssl-no-revoke, never poisoned by working_directory.
+    // with the pending header and path.
     store.set(WIZARD_STORAGE_KEY, JSON.stringify({ agentId: 'agent_1', screen: 'resume', runs: 'none', bridge: false, os: 'windows', role: 'worker', noproxy: false }));
     let cardWizard = await openCardSecretDialog();
     const cardStoredCurlText = cardWizard ? attr(cardWizard, 'data-secret-file-text', 'true')[0]?.textContent : '';
     const cardStoredCopyOk = cardWizard ? await clickBothCopyButtonsAndScan(cardWizard, SECRET) : false;
-    out.cardNewSecretPathKeepsCacert = Boolean(cardWizard)
+    out.cardNewSecretPathUsesPendingFile = Boolean(cardWizard)
       && screenOf(cardWizard) === 'secret'
       && attr(cardWizard, 'data-connection-choice', 'true').length === 0
-      && cardStoredCurlText === expectedWinCurlText
+      && cardStoredCurlText === expectedCurlHeader
       && !cardStoredCurlText.includes('/Users/Shared')
       && attr(cardWizard, 'data-include-cert', 'true').length === 0
       && cardStoredCopyOk;
@@ -1391,7 +1372,7 @@ out.pastedSecretRuleInTheGuideAndPrompt = setupText.agentGuide(rulePayload, {}).
       cardFreshCurlText = attr(cardWizard, 'data-secret-file-text', 'true')[0]?.textContent || '';
       misClickRecoveredInPlace = misClickText === expectedBridgeB1f2356c
         && cardWizard.all((e) => e === noneRadio).length === 1
-        && cardFreshCurlText === expectedWinCurlText;
+        && cardFreshCurlText === expectedCurlHeader;
       const storedAfterNone = JSON.parse(store.get(WIZARD_STORAGE_KEY) || '{}');
       cardFreshCurlNoVscode = !cardWizard.wizard.plan().includes('vscode')
         && storedAfterNone.runs === 'none'
@@ -1401,7 +1382,7 @@ out.pastedSecretRuleInTheGuideAndPrompt = setupText.agentGuide(rulePayload, {}).
       cardFreshCurlNextScreen = screenOf(cardWizard);
       cardFreshCurlAfterNextContained = secretContainmentOk(SECRET, { expectPre: false });
     }
-    out.cardNewSecretFreshTabAsksAndCurlKeepsCacert = Boolean(cardWizard && choiceBlock)
+    out.cardNewSecretFreshTabAsksAndCurlStagesHeader = Boolean(cardWizard && choiceBlock)
       && choiceBlock.textContent.includes('How does this agent connect?')
       && allThreeUncheckedBefore
       && preBeforeChoice === 0
@@ -1412,15 +1393,14 @@ out.pastedSecretRuleInTheGuideAndPrompt = setupText.agentGuide(rulePayload, {}).
       && checkClearedAfterChoice
       && radioKeptMountedForFocus
       && misClickRecoveredInPlace
-      && cardFreshCurlText === expectedWinCurlText
+      && cardFreshCurlText === expectedCurlHeader
       && cardFreshCurlNoVscode
       && cardFreshCurlCopyOk
       && cardFreshCurlNextScreen === 'rewrite'
       && cardFreshCurlAfterNextContained;
     for (const open of openDialogs()) await open.close();
 
-    // (5b-older) SHOULD-2: choosing "VS Code with an older Bridge, or none yet" keeps cacert +
-    // ssl-no-revoke, includes 'vscode' in plan, and advances to 'rewrite'.
+    // (5b-older) The older Bridge route stages the header for curl and keeps the VS Code step.
     store.clear();
     localStore.clear();
     consoleMessages.length = 0;
@@ -1443,8 +1423,8 @@ out.pastedSecretRuleInTheGuideAndPrompt = setupText.agentGuide(rulePayload, {}).
       await cardWizard.wizard.next();
       cardOlderNextScreen = screenOf(cardWizard);
     }
-    out.cardNewSecretFreshTabOlderBridgeKeepsCacert = Boolean(cardWizard && olderRadio2)
-      && cardOlderText === expectedWinCurlText
+    out.cardNewSecretFreshTabOlderBridgeStagesHeader = Boolean(cardWizard && olderRadio2)
+      && cardOlderText === expectedCurlHeader
       && cardOlderHasVscode
       && cardOlderCopyOk
       && cardOlderNextScreen === 'rewrite';
@@ -1572,6 +1552,7 @@ out.pastedSecretRuleInTheGuideAndPrompt = setupText.agentGuide(rulePayload, {}).
       await tick();
       const createSecretText = attr(createWizard, 'data-secret-file-text', 'true')[0]?.textContent || '';
       const createNotice = attr(createWizard, 'data-cert-rewrite-next', 'true')[0]?.textContent || '';
+      const createPath = commandText(createWizard, 'file name');
       const createCopyOk = await clickBothCopyButtonsAndScan(createWizard, SECRET);
       await createWizard.wizard.next();
       const step1 = screenOf(createWizard);
@@ -1584,9 +1565,15 @@ out.pastedSecretRuleInTheGuideAndPrompt = setupText.agentGuide(rulePayload, {}).
       const step2 = screenOf(createWizard);
       await createWizard.wizard.next();
       const step3 = screenOf(createWizard);
+      const createWriter = commandText(createWizard, 'rewrite command');
       await createWizard.wizard.next();
       const step4 = screenOf(createWizard);
-      createFlowOk = createSecretText.includes('cacert = "C:/Users/<your-name>/.orchestra-agent-heron.crt"\nssl-no-revoke\n')
+      createFlowOk = createSecretText === expectedCurlHeader
+        && createPath.endsWith('.orchestra-agent-heron.curlrc.pending')
+        && createWriter.includes('$env:USERPROFILE')
+        && createWriter.includes('.orchestra-agent-heron.crt')
+        && createWriter.includes('ssl-no-revoke')
+        && !createWriter.includes('<your-name>')
         && createNotice.includes(SCREEN_TITLES['cert-save'])
         && createNotice.includes(SCREEN_TITLES['cert-move'])
         && createNotice.includes(SCREEN_TITLES.rewrite)
@@ -1884,7 +1871,8 @@ out.pastedSecretRuleInTheGuideAndPrompt = setupText.agentGuide(rulePayload, {}).
       const legacyFalseW = await openCardSecretDialog();
       const ok = Boolean(legacyFalseW)
         && attr(legacyFalseW, 'data-connection-choice', 'true').length === 0
-        && (attr(legacyFalseW, 'data-secret-file-text', 'true')[0]?.textContent || '').includes('cacert = "C:/Users/<your-name>/.orchestra-agent-kestrel.crt"');
+        && attr(legacyFalseW, 'data-secret-file-text', 'true')[0]?.textContent === expectedCurlHeader
+        && commandText(legacyFalseW, 'file name').endsWith('.orchestra-agent-kestrel.curlrc.pending');
       if (!ok) legacyFalseKeepsCurl = false;
       for (const open of openDialogs()) await open.close();
     }

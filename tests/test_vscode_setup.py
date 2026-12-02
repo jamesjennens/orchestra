@@ -681,10 +681,15 @@ class CredentialFileRewriteCase(unittest.TestCase):
         home.mkdir()
         final = home / '.orchestra-agent-kestrel.curlrc'
         pending = final.with_name(final.name + '.pending')
-        pending.write_text(self.HEADER + '\n', encoding='utf-8')
+        pending.touch()
         (home / '.orchestra-agent-kestrel.crt').write_text('Fixture certificate\n', encoding='utf-8')
         command = self.first_creation_commands()['posix']
+        missing = subprocess.run([BASH, '-c', command], env=dict(os.environ, HOME=str(home)),
+                                 capture_output=True, text=True, timeout=120)
+        self.assertNotEqual(0, missing.returncode)
+        self.assertIn('Save the pending header first', missing.stderr)
         self.assertFalse(final.exists())
+        pending.write_text(self.HEADER + '\n', encoding='utf-8')
         self.run_command(command, home)
         self.assertTrue(final.is_file(), 'the local writer did not create the usable curlrc')
         path = str(home / '.orchestra-agent-kestrel.crt').replace('\\', '\\\\').replace('"', '\\"')

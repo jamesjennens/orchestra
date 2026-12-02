@@ -1,5 +1,5 @@
 // Actual HTTP + DOM controls. Output contains observations, never credentials.
-const [shimUrl, apiUrl, agentsUrl, projectUrl, base, pid, aid, cid, ownerId, ownerToken, adminId, adminToken] = process.argv.slice(2);
+const [shimUrl, apiUrl, agentsUrl, projectUrl, base, pid, aid, cid, ownerId, ownerToken, adminId, adminToken, adminUrl] = process.argv.slice(2);
 const { Element, nodeList } = await import(shimUrl);
 const originalQueryAll = Element.prototype.querySelectorAll;
 Element.prototype.querySelectorAll = function (selector) {
@@ -74,4 +74,21 @@ const pc=panel.all((e)=>e.attributes['data-extend']===cid)[0];
 await confirm(pc,'Extend existing credential');
 out.projectExtension=sent.filter((x)=>x.path.includes('/projects/')&&x.path.endsWith('/extend')).map((x)=>({status:x.status,body:x.body}));
 out.projectPrivacy=!panel.textContent.includes('/synthetic/owned-folder');
+const admin = await import(adminUrl);
+const access = await admin.users(root);
+await settle();
+const source = () => access.all((e) => e.attributes['aria-labelledby'] === 'agent-policy-heading')[0];
+const lifetime = () => source().all((e) => e.attributes.name === 'agent_credential_days')[0];
+out.officeProfile = source().textContent.includes('Legacy launch lifetime and profile defaults') && lifetime().value === '90';
+const profile = source().querySelector('#agent-policy-profile');
+profile.value = 'home';
+await profile.dispatch('change');
+out.profileChangeDisablesCustom = source().querySelector('fieldset').disabled === true;
+source().querySelector('#agent-policy-reason').value = 'Activate the Home profile from the page';
+await source().querySelector('form').dispatch('submit');
+await settle();
+out.savedHomeProfile = source().textContent.includes('Saved policy') && lifetime().value === '365';
+out.policyWrite = sent.filter((row) => row.path === '/v1/admin/agent-credential-policy');
+const restricted = await admin.users(own);
+out.policyHiddenFromMember = !restricted.textContent.includes('Agent credential policy');
 console.log(JSON.stringify(out));

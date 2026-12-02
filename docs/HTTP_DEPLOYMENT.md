@@ -4490,8 +4490,9 @@ host user who can rewrite the state, and there is deliberately no HMAC tamper ev
 
 ### Stopped-service operator extension
 
-Run the host fallback from the installation’s operator account while the web service
-is stopped. Use an actor from `operators` in
+Run the host fallback on the Linux installation from the operator account while the
+web service is stopped. The command checks the runtime lock and the HTTP process.
+Use an actor from `operators` in
 `deployment.private.json` and the same reason for the preview and apply.
 
 ```sh
@@ -4507,7 +4508,8 @@ or 365 days from the current clocks. Repeat the dry run if the targets change. O
 atomic save records the extensions and a separate audit entry per key. A replay of
 the same preview uses the saved audit result and leaves the deadlines alone. The tool
 uses the installation’s configured state path and the same stopped-service guard as
-HTTP-state restore.
+HTTP-state restore. It refuses a batch too large to retain all its per-key audit entries.
+
 Rolling back to the released kit removes the cap entirely, because that kit does not
 know the write stamp.
 Project-owner credential rows expose only ID, expiry, working/revoked status and

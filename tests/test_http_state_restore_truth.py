@@ -957,9 +957,7 @@ print(admin.restore_http_state(Path(sys.argv[2]), credentials='keep'))
         self.assertIn('The live records file %s WAS there and is replaced' % records_live, out)
         self.assertIn(str(kept[0]), out)
 
-# ------------------------------------------------------------------------------------------------ F6
-@unittest.skipUnless(os.name == 'posix', 'SIGTERM semantics are POSIX')
-@unittest.skipUnless(os.name == 'posix', 'the offline operator command requires the runtime lock')
+@unittest.skipUnless(sys.platform.startswith('linux'), 'the offline operator command needs the Linux service check')
 class BulkAgentCredentialExtensionTests(unittest.TestCase):
     DAY = 86400
     OPERATOR = 'ops'
@@ -1055,6 +1053,28 @@ class BulkAgentCredentialExtensionTests(unittest.TestCase):
         self.assertEqual(first['extended'], repeated['extended'])
         self.assertEqual(after, self.path.read_bytes())
 
+    def test_agent_credential_bulk_apply_rechecks_an_outdated_preview(self):
+        agent, old = self.pair('Target changed since preview')
+        preview = self.result('--dry-run')
+        self.assertEqual([old], [row['credential_id'] for row in preview['eligible']])
+        new = self.another(agent)
+        before = self.path.read_bytes()
+        code, _, error = self.command('--apply', preview['preview'])
+        self.assertNotEqual(0, code)
+        self.assertIn('credential targets changed', error)
+        self.assertEqual(before, self.path.read_bytes())
+        self.assertEqual([new], [row['credential_id'] for row in self.result('--dry-run')['eligible']])
+
+    def test_agent_credential_bulk_refuses_a_batch_that_cannot_fit_the_audit_log(self):
+        self.pair('First of too many targets')
+        self.pair('Second of too many targets')
+        before = self.path.read_bytes()
+        with mock.patch.object(http_auth, 'AUDIT_LIMIT', 1):
+            code, _, error = self.command('--dry-run')
+        self.assertNotEqual(0, code)
+        self.assertIn('retained audit limit', error)
+        self.assertEqual(before, self.path.read_bytes())
+
     def test_agent_credential_bulk_refuses_ineligible_and_running_service(self):
         disabled, disabled_key = self.pair('Disabled target')
         _, revoked = self.pair('Revoked target')
@@ -1088,6 +1108,8 @@ class BulkAgentCredentialExtensionTests(unittest.TestCase):
         self.assertIn((old, 'cannot-order'), [(row['credential_id'], row['reason']) for row in preview['refused']])
 
 
+# ------------------------------------------------------------------------------------------------ F6
+@unittest.skipUnless(os.name == 'posix', 'SIGTERM semantics are POSIX')
 class SigtermTemporaryTests(unittest.TestCase):
     """SIGTERM while backup copies the last-complete sidecar leaves no ``*.restore`` temporary."""
 

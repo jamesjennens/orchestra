@@ -78,7 +78,9 @@ export function headerLine(secretValue = SECRET_PLACEHOLDER) {
 }
 
 export function preparePendingCredential(file) {
-  return `( umask 077; p="$HOME/${file.name}.pending"; [ ! -L "$p" ] && touch "$p" && chmod 600 "$p" )`;
+  return '( umask 077; case "$HOME" in /*) ;; *) exit 1 ;; esac; '
+    + `p="$HOME/${file.name}.pending"; `
+    + '[ ! -L "$p" ] && { [ ! -e "$p" ] || [ -f "$p" ]; } && touch "$p" && chmod 600 "$p" )';
 }
 
 // Validate an optional home/profile directory passed to certificateCurlLines: rejects C0/DEL/C1
@@ -243,17 +245,19 @@ export function credentialFileCommand(file, comments, { certFile = null, hasCert
       ? `if (-not [IO.File]::Exists("$env:USERPROFILE\\${certFile.name}")) { throw 'Save and move the certificate first.' }; ` : '';
     const powershell = `& { $p="${file.powershell}"; $pending="$p.pending"; $source=$p; if ([IO.File]::Exists($pending)) { $source=$pending }; `
       + `if (-not [IO.File]::Exists($source)) { Write-Output 'Save the pending header first, then run this again.'; return }; ${psCertRequirement}`
-      + 'if ([IO.File]::GetAttributes($source) -band [IO.FileAttributes]::ReparsePoint) { throw \'Use the regular credential file in your profile.\' }; '
-      + `$c=[IO.File]::ReadAllText($source); $c=[Text.RegularExpressions.Regex]::Replace($c,${POWERSHELL_MANAGED_PATTERN},''); `
+      + 'if (([IO.File]::GetAttributes($source) -band [IO.FileAttributes]::ReparsePoint) -or '
+      + '([IO.File]::Exists($p) -and ([IO.File]::GetAttributes($p) -band [IO.FileAttributes]::ReparsePoint))) { throw \'Use a regular file in your profile.\' }; '
+      + `$c=[IO.File]::ReadAllText($source); if ($source -eq $pending -and $c -notmatch '(?m)^header = "Authorization: Bearer [^"\\r\\n]+"\\r?$') { throw 'Save the pending header first, then run this again.' }; $c=[Text.RegularExpressions.Regex]::Replace($c,${POWERSHELL_MANAGED_PATTERN},''); `
       + 'if ($c -and -not $c.EndsWith("`n")) { $c = $c + "`r`n" }; '
       + `$t="$p.new." + [Guid]::NewGuid().ToString('N'); try { [IO.File]::WriteAllText($t, (${psPrefix}) + $c); `
       + 'if ([IO.File]::Exists($p)) { [IO.File]::Replace($t,$p,$null) } else { [IO.File]::Move($t,$p) }; '
       + 'if ($source -eq $pending) { [IO.File]::Delete($pending) } } finally { if ([IO.File]::Exists($t)) { [IO.File]::Delete($t) } } }';
     const posix = `( umask 077; ${posixHomeGuard}p="$HOME/${file.name}"; pending="$p.pending"; source="$p"; `
-      + 'if [ -L "$p" ] || [ -L "$pending" ]; then echo \'Use the regular credential file in your profile.\' >&2; exit 1; fi; '
+      + 'if [ -L "$p" ] || [ -L "$pending" ] || { [ -e "$p" ] && [ ! -f "$p" ]; }; then echo \'Use a regular file in your profile.\' >&2; exit 1; fi; '
       + 'if [ -f "$pending" ]; then source="$pending"; fi; '
       + `[ -f "$source" ] || { echo 'Save the pending header first, then run this again.'; exit 0; }; ${certRequirement}${posixHomePrefix}`
-      + 't=$(mktemp "$p.new.XXXXXX") || exit 1; trap \'rm -f "$t"\' EXIT; '
+      + `if [ "$source" = "$pending" ] && ! grep -qE '^header = "Authorization: Bearer [^"]+"$' "$source"; then echo 'Save the pending header first, then run this again.' >&2; exit 1; fi; `
+      + 't=$(mktemp "$p.new.XXXXXX") || exit 1; trap \'rm -f "$t"\' 0; '
       + `printf '%s\\n' ${quoted} > "$t" && grep -vE ${CREDENTIAL_MANAGED_PATTERN} "$source" >> "$t" && `
       + 'chmod 600 "$t" && mv -f "$t" "$p" && { if [ "$source" = "$pending" ]; then rm -f "$pending"; fi; } )';
     return Object.freeze({ powershell, posix });
@@ -357,12 +361,10 @@ export function testCommands(payload) {
   });
 }
 
-// The lines the person pastes into the credential file on the "Save your secret" screen: built
-// by the same credentialManagedLines() helper as credentialFileCommand() (server/fingerprint
-// comments, optional noproxy, and for curl/non-Bridge agents with a custom certificate, cacert
-// and Windows-only ssl-no-revoke; kittrial-5bb.524), followed by the header line. With the
-// address already in the file, Orchestra Bridge 0.14's Set up proposes the server and checks the
-// fingerprint itself, so the short Bridge path needs no rewrite command (kittrial-5bb.348).
+// Build a credential file from the managed lines and the header. The Bridge path puts the
+// address and fingerprint here so Orchestra Bridge 0.14 can set up the connection directly.
+// The curl wizard with a custom certificate stages its header and calls the local writer,
+// which fills in the same managed lines using the computer's profile directory.
 // `secretValue` is the fresh secret, passed in by the one screen that shows it; every other
 // caller gets the placeholder.
 export function credentialFileLines(server, fingerprint, secretValue = SECRET_PLACEHOLDER,

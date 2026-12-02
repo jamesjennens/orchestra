@@ -421,7 +421,8 @@ class LifetimePagesHttp(AgentHarness):
             (ROOT/'tests/web_agent_lifetime_screen.mjs').as_uri(),
             (ROOT/'tests/web_dom_shim.mjs').as_uri(),(web/'api.js').as_uri(),
             (web/'views/agents.js').as_uri(),(web/'views/project.js').as_uri(),
-            'http://127.0.0.1:%d'%self.port,pid,aid,cid,uid,owner,self.admin_user['id'],admin)
+            'http://127.0.0.1:%d'%self.port,pid,aid,cid,uid,owner,self.admin_user['id'],admin,
+            (web/'views/admin.js').as_uri())
         self.assertEqual(0,done.returncode,done.stderr[-4000:])
         self.assertNotIn(secret,done.stdout+done.stderr)
         seen=json.loads(done.stdout.strip().splitlines()[-1])
@@ -439,6 +440,14 @@ class LifetimePagesHttp(AgentHarness):
         self.assertTrue(seen['creatorDisclosure']);self.assertTrue(seen['projectExpiry'])
         self.assertEqual([{'status':200,'body':{}}],seen['projectExtension'])
         self.assertTrue(seen['projectPrivacy'])
+        self.assertTrue(seen['officeProfile'])
+        self.assertTrue(seen['profileChangeDisablesCustom'])
+        self.assertTrue(seen['savedHomeProfile'])
+        self.assertTrue(seen['policyHiddenFromMember'])
+        self.assertEqual(1, len(seen['policyWrite']))
+        write = seen['policyWrite'][0]
+        self.assertEqual(('PATCH', 200), (write['method'], write['status']))
+        self.assertEqual({'profile': 'home', 'reason': 'Activate the Home profile from the page'}, write['body'])
         self.assertEqual(2,sum(e['action']=='agents.credentials.extended' for e in self.service.state['audit']))
         self.assertEqual(2,len(self.service.state['agents']))
 
