@@ -629,19 +629,19 @@ export async function list(ctx) {
   }
   function expiresCell(a) {
     const soonest = soonestExpiry(a);
-    if (soonest === null) return h('td', { class: 'col-expires' }, '—');
+    if (soonest === null) return h('td', { class: 'col-expires', 'data-label': 'Expires' }, '—');
     const warn = credentialsOf(a).some((c) => c.expires_soon && works(c));
-    return h('td', { class: 'col-expires' }, time(new Date(soonest).toISOString()), warn ? [' ', h('span', { class: 'chip warn', 'data-expires-soon': a.id }, 'soon')] : null);
+    return h('td', { class: 'col-expires', 'data-label': 'Expires' }, time(new Date(soonest).toISOString()), warn ? [' ', h('span', { class: 'chip warn', 'data-expires-soon': a.id }, 'soon')] : null);
   }
   function keysCell(a) {
     const working = credentialsOf(a).filter(works).length;
     const old = supersededKeys(a).length;
-    return h('td', { class: 'col-keys' }, String(working), old ? h('span', { class: 'small muted', 'data-old-keys-count': a.id }, ` +${old} old`) : null);
+    return h('td', { class: 'col-keys', 'data-label': 'Keys' }, String(working), old ? h('span', { class: 'small muted', 'data-old-keys-count': a.id }, ` +${old} old`) : null);
   }
   function projectsCell(a) {
     const names = projectIdsOf(a).map((pid) => (projectById(pid) || {}).name || pid);
     const role = f.project !== ALL ? roleIn(a, f.project) : null;
-    return h('td', { class: 'col-projects' }, names.length ? names.join(', ') : '—', role ? h('div', { class: 'small muted' }, role === 'coordinator' ? 'coordinator here' : 'member here') : null);
+    return h('td', { class: 'col-projects', 'data-label': 'Projects' }, names.length ? names.join(', ') : '—', role ? h('div', { class: 'small muted' }, role === 'coordinator' ? 'coordinator here' : 'member here') : null);
   }
   function agentRow(a) {
     const open = openRows.has(a.id);
@@ -653,12 +653,12 @@ export async function list(ctx) {
         if (openRows.has(a.id)) openRows.delete(a.id); else { openRows.add(a.id); clickedOpen.add(a.id); }
         if (lastData) renderLoaded(lastData);
       } }, a.display_name || a.name), a.tool ? h('div', { class: 'small muted' }, a.tool) : null),
-      h('td', { class: 'col-owner', title: ownerId(a) || '' }, a.owner_display_name || a.owner_name || ownerId(a) || '—'),
+      h('td', { class: 'col-owner', 'data-label': 'Owner', title: ownerId(a) || '' }, a.owner_display_name || a.owner_name || ownerId(a) || '—'),
       projectsCell(a),
-      h('td', { class: 'col-machine' }, ownedBy(ctx, a) && presentText(a.machine) ? h('bdi', null, shownText(presentText(a.machine))) : '—'),
-      h('td', { class: 'col-seen', title: a.last_seen_at || '' }, a.last_seen_at ? time(a.last_seen_at) : 'never'),
+      h('td', { class: 'col-machine', 'data-label': 'Machine' }, ownedBy(ctx, a) && presentText(a.machine) ? h('bdi', null, shownText(presentText(a.machine))) : '—'),
+      h('td', { class: 'col-seen', 'data-label': 'Last seen', title: a.last_seen_at || '' }, a.last_seen_at ? time(a.last_seen_at) : 'never'),
       expiresCell(a), keysCell(a),
-      h('td', { class: 'col-state' }, attentionChip((a.attention && a.attention.state) || a.attention), a.enabled === false ? [' ', h('span', { class: 'chip' }, 'Disabled')] : null));
+      h('td', { class: 'col-state', 'data-label': 'State' }, attentionChip((a.attention && a.attention.state) || a.attention), a.enabled === false ? [' ', h('span', { class: 'chip' }, 'Disabled')] : null));
   }
   function oldKeysBlock(a) {
     const entries = supersededKeys(a);
