@@ -108,12 +108,12 @@ class NoHiddenAgents(unittest.TestCase):
         self.assertEqual({'online': 'online'}, got['written'])
         self.assertEqual([PAGE], got['reads'])
 
-    def test_an_owner_from_page_one_keeps_its_name_after_next(self):
-        # r2, codexrev SHOULD: the name is kept with the id when first seen; no extra request.
+    def test_an_owner_from_the_first_page_keeps_its_name_in_the_whole_list(self):
+        # .636 r2 SHOULD, carried into .630: with load-all there is no Next; the owner of the first 100 rows is
+        # still named, not shown by id, once both reads are in.
         got = seen(self, 'ownerAcrossPages')
-        self.assertEqual(['One owner…', 'First Page Owner', 'Cora Lee'], got['first'])
-        self.assertEqual(['One owner…', 'First Page Owner', 'Cora Lee'], got['next'])
-        self.assertEqual((21, 2), (got['cards'], got['reads']))
+        self.assertEqual(['One owner…', 'First Page Owner', 'Cora Lee'], got['options'])
+        self.assertEqual((121, 2), (got['cards'], got['reads']))
 
 
 class TheCountAndNextAreAtTheTopToo(unittest.TestCase):

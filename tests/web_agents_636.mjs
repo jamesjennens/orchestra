@@ -124,19 +124,15 @@ await section('memberOnline', async () => {
   out.memberOnline = { written: writes.slice(-1)[0] ? writes.slice(-1)[0].params : null, reads: agentReads() };
 });
 
-// -- r2 (codexrev SHOULD): an owner seen on page one keeps its name in the Owner select after Next -----------------
+// -- .636 r2 SHOULD, carried into .630 (load-all): an owner seen only in the first 100 rows keeps its name in the
+// Owner select once the whole list (two reads) is loaded ------------------------------------------------------------
 await section('ownerAcrossPages', async () => {
   const roster = [agent(1, 'usr_first', 'First Page Owner')]
     .concat(Array.from({ length: 120 }, (_, i) => agent(i + 2, i % 2 ? 'usr_admin' : 'usr_cora', i % 2 ? 'Admin' : 'Cora Lee')));
   const { page } = await open({ list: roster });
-  const options = () => (page.all((e) => e.attributes['data-agent-filter'] === 'owner')[0] || { all: () => [] })
+  const options = (page.all((e) => e.attributes['data-agent-filter'] === 'owner')[0] || { all: () => [] })
     .all((e) => e.tagName === 'OPTION').map((o) => o.textContent);
-  out.ownerAcrossPages = { first: options() };
-  const next = pagers(page)[0].all((e) => e.tagName === 'BUTTON' && e.textContent === 'Next agents')[0];
-  await next.dispatch('click'); await settle(); await settle();
-  out.ownerAcrossPages.next = options();
-  out.ownerAcrossPages.cards = cards(page).length;
-  out.ownerAcrossPages.reads = agentReads().length;
+  out.ownerAcrossPages = { options, cards: cards(page).length, reads: agentReads().length };
 });
 
 // -- the filters, as functions: All is the default and the bare query; Mine is written --------------------------

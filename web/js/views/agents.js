@@ -408,9 +408,7 @@ export async function list(ctx) {
   const pendingReleases = new Map();
   // .596 decides Mine/All from the server's multiple_owners; the Owner select (.522 s3) names the owners of the
   // pages read so far. No probe and no extra request (the .596 r2 + .522 s3 resolution, kittrial-5bb.596).
-  // ownerNames keeps each owner's name with its id when first seen, so the Owner select still names an owner whose
-  // rows are on another page (kittrial-5bb.636 r2).
-  const loaded = { items: [], owners: [], ownerNames: new Map(), multipleOwners: false };
+  const loaded = { items: [], owners: [], multipleOwners: false };
   function mineFilter(items) {
     return h('div', { class: 'copy-row', role: 'group', 'aria-label': 'Whose agents to show', 'data-mine-filter': '' },
       mineButton('Mine', f.owner === 'mine'), mineButton('All', f.owner === ALL), otherOwnerChoice());
@@ -423,7 +421,7 @@ export async function list(ctx) {
   // One owner's agents: every owner the caller may see, across pages (loaded.owners), named as the server names them.
   function ownerNameOf(uid) {
     const row = loaded.items.find((a) => ownerId(a) === uid) || [...projectRows.values()].flatMap((r) => r.items || []).find((a) => ownerId(a) === uid);
-    return (row && (row.owner_display_name || row.owner_name)) || loaded.ownerNames.get(uid) || uid;
+    return (row && (row.owner_display_name || row.owner_name)) || uid;
   }
   function otherOwnerChoice() {
     const others = loaded.owners.filter((uid) => !(ctx.me && uid === ctx.me.id));
@@ -791,10 +789,6 @@ export async function list(ctx) {
     // The response carries one decision for the caller's entire visible roster (.596).
     loaded.multipleOwners = typeof data.multipleOwners === 'boolean' ? data.multipleOwners : ownersOf(items).length > 1;
     loaded.owners = ownersOf(items);
-    for (const a of items) {
-      const name = a.owner_display_name || a.owner_name;
-      if (name && ownerId(a) && !loaded.ownerNames.has(ownerId(a))) loaded.ownerNames.set(ownerId(a), name);
-    }
     setPageKey(head, typeof data.total === 'number' ? { num: data.total,
       label: unconfirmedOnly ? 'with inferred or unknown scopes' : data.total === 1 ? 'agent' : 'agents', source: 'agents.total' } : null);
     host.removeAttribute('aria-busy');
