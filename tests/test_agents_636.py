@@ -85,6 +85,11 @@ class NoHiddenAgents(unittest.TestCase):
         self.assertEqual('mine', seen(self, 'mineOwner'))
         self.assertEqual('mine', seen(self, 'mineQuery').get('owner'))
 
+    def test_the_owner_select_names_the_other_owner_without_another_read(self):
+        # The merge onto .596 r2 keeps loaded.owners for this select (a plain s3 + .596 merge throws here).
+        self.assertEqual(['One owner…', 'Cora Lee'], seen(self, 'fourteen')['ownerOptions'])
+        self.assertEqual([PAGE], seen(self, 'fourteen')['reads'])
+
     def test_a_member_sees_exactly_what_the_server_returned(self):
         got = seen(self, 'member')
         self.assertEqual(got['returned'], got['cards'])
