@@ -8,7 +8,8 @@ Element.prototype.showModal = function showModal() { this.open = true; };
 Element.prototype.close = function close() { this.open = false; return this.dispatch('close'); };
 globalThis.location = { hash: '' };
 globalThis.history = { replaceState(_s, _t, url) { location.hash = url; } };
-globalThis.window = { isSecureContext: false, addEventListener() {}, scrollTo() {} };
+const scrolls = [];
+globalThis.window = { isSecureContext: false, addEventListener() {}, scrollY: 0, scrollTo(x, y) { scrolls.push([x, y]); this.scrollY = y; } };
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const settle = async () => { for (let i = 0; i < 20; i += 1) await pause(15); };
 
@@ -217,22 +218,39 @@ await section('hidden', async () => {
   out.hiddenCleared = { rows: rows(page).sort(), count: (by(by(page, 'data-agent-pages', 'top')[0], 'data-agent-count')[0] || {}).textContent || null };
 });
 
-// -- details and history are built on open; history is read once and kept -------------------------------------------------
+// -- J2: details open in one side panel; the table is not rebuilt, no row grows; history read once and kept ------------
 await section('lazy', async () => {
-  // Plain agents (one working key, nothing expiring): nothing opens by itself.
   const plain = (id, name) => agent(id, name, 'usr_admin', 'Admin', [key(id + '-k')]);
   const page = await open({ items: [plain('agt_rook', 'Rook'), plain('agt_tern', 'Tern'), roster()[0]] });
   const historyReads = () => calls.filter((c) => /\/history$/.test(c.path)).length;
-  out.lazy = { detailsAtLoad: by(page, 'data-agent-details-row').map((e) => e.attributes['data-agent-details-row']), historyAtLoad: historyReads() };
+  const panels = () => by(page, 'data-agent-panel').map((e) => e.attributes['data-agent-panel']);
+  const table = () => page.all((e) => e.tagName === 'TABLE')[0];
+  const trs = () => table().all((e) => e.tagName === 'TR').length;
+  const expanded = (id) => by(page, 'data-open-row', id)[0].attributes['aria-expanded'];
+  const table0 = table(); const trs0 = trs();
+  out.lazy = { panelsAtLoad: panels(), historyAtLoad: historyReads(), marked: by(page, 'data-needs-attention').map((e) => e.attributes['data-needs-attention']),
+    detailsRows: by(page, 'data-agent-details-row').length };
+  window.scrollY = 640;
   await openRow(page, 'agt_rook');
-  out.lazy.afterOpen = { details: by(page, 'data-agent-details-row', 'agt_rook').length, history: historyReads() };
-  await toggleRow(page, 'agt_rook');
-  out.lazy.afterClose = by(page, 'data-agent-details-row', 'agt_rook').length;
-  await toggleRow(page, 'agt_rook');
-  out.lazy.afterReopen = { details: by(page, 'data-agent-details-row', 'agt_rook').length, history: historyReads() };
-  // An attention row (Heron) opened by itself can be closed by the reader.
-  await toggleRow(page, 'agt_heron');
-  out.lazy.attentionClosed = by(page, 'data-agent-details-row', 'agt_heron').length;
+  const active = document.activeElement;
+  out.lazy.afterOpen = { panels: panels(), history: historyReads(), expanded: expanded('agt_rook'), sameTable: table() === table0, rowsAdded: trs() - trs0,
+    focus: active && active.attributes ? active.attributes['data-action'] || null : null,
+    machineKeys: by(page, 'data-panel-machine-keys', 'agt_rook').map((e) => e.textContent) };
+  // Another agent replaces it in the one panel.
+  await openRow(page, 'agt_heron');
+  out.lazy.another = { panels: panels(), history: historyReads(), rookExpanded: expanded('agt_rook'), heronExpanded: expanded('agt_heron'), sameTable: table() === table0 };
+  // Esc closes: the scroll and the focus go back.
+  window.scrollY = 9999;
+  const aside = page.all((e) => e.attributes['data-agent-panel'] === 'agt_heron')[0];
+  for (const handler of aside.listeners.keydown || []) await handler({ type: 'keydown', key: 'Escape', target: aside, preventDefault() {} });
+  await settle();
+  out.lazy.afterEsc = { panels: panels(), scroll: scrolls.slice(-1)[0] || null, expanded: expanded('agt_heron'),
+    focus: document.activeElement && document.activeElement.attributes ? document.activeElement.attributes['data-open-row'] || null : null, sameTable: table() === table0 };
+  // Reopen: history kept, not read again; the Close button closes too.
+  await openRow(page, 'agt_rook');
+  out.lazy.afterReopen = { panels: panels(), history: historyReads() };
+  await by(page, 'data-action', 'close-panel')[0].dispatch('click'); await settle();
+  out.lazy.afterClose = { panels: panels(), rows: trs() - trs0 };
   out.nulls = page.all((e) => e._childNodes.some((c) => !(c.tagName) && c.data === 'null')).length;
 });
 

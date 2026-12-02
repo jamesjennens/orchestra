@@ -115,19 +115,35 @@ class WhoSeesWhat(unittest.TestCase):
         self.assertEqual({'rows': ['agt_heron', 'agt_kite', 'agt_lark'], 'count': '3 agents'}, seen(self, 'hiddenCleared'))
 
 
-class LazyDetails(unittest.TestCase):
-    def test_details_are_built_on_open_and_history_is_read_once(self):
-        got = seen(self, 'lazy')
-        self.assertEqual(['agt_heron'], got['detailsAtLoad'])     # only the row that needs attention
-        # A row that opened by itself keeps its history closed: nothing is read at load (C3 timing: 14 such rows
-        # read 14 histories, 8-9 s). A row the reader opens reads its history at once, and once.
-        self.assertEqual(0, got['historyAtLoad'])
-        self.assertEqual({'details': 1, 'history': 1}, got['afterOpen'])
-        self.assertEqual(0, got['afterClose'])
-        self.assertEqual({'details': 1, 'history': 1}, got['afterReopen'])
-        self.assertEqual(0, got['attentionClosed'])
-        self.assertEqual(0, seen(self, 'nulls'))
+class TheSidePanel(unittest.TestCase):
+    """J2 (James, 2026-12-02): details never push the list down. They open in one side panel; the table keeps its place
+    (the same table element, no row added); closing returns the scroll and the focus. Nothing opens by itself: a row
+    that needs attention is marked (coordinator 23:34Z, Q2). History is read when the reader opens an agent, once."""
 
+    def test_nothing_opens_at_load_and_the_attention_row_is_marked(self):
+        got = seen(self, 'lazy')
+        self.assertEqual(([], 0, ['agt_heron'], 0), (got['panelsAtLoad'], got['historyAtLoad'], got['marked'], got['detailsRows']))
+
+    def test_opening_adds_no_row_and_keeps_the_table(self):
+        got = seen(self, 'lazy')['afterOpen']
+        self.assertEqual((['agt_rook'], 1, 'true', True, 0), (got['panels'], got['history'], got['expanded'], got['sameTable'], got['rowsAdded']))
+        self.assertEqual('close-panel', got['focus'])
+        self.assertEqual(['Machine: — · Keys: 1'], got['machineKeys'])
+
+    def test_one_panel_another_agent_replaces_it(self):
+        got = seen(self, 'lazy')['another']
+        self.assertEqual((['agt_heron'], 2, 'false', 'true', True),
+                         (got['panels'], got['history'], got['rookExpanded'], got['heronExpanded'], got['sameTable']))
+
+    def test_escape_closes_and_returns_the_scroll_and_the_focus(self):
+        got = seen(self, 'lazy')['afterEsc']
+        self.assertEqual(([], [0, 640], 'false', 'agt_heron', True), (got['panels'], got['scroll'], got['expanded'], got['focus'], got['sameTable']))
+
+    def test_history_is_kept_on_reopen_and_close_closes(self):
+        got = seen(self, 'lazy')
+        self.assertEqual({'panels': ['agt_rook'], 'history': 2}, got['afterReopen'])
+        self.assertEqual({'panels': [], 'rows': 0}, got['afterClose'])
+        self.assertEqual(0, seen(self, 'nulls'))
 
 if __name__ == '__main__':
     unittest.main()
