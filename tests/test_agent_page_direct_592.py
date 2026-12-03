@@ -74,6 +74,14 @@ class TheAnswer(unittest.TestCase):
         self.assertEqual([], parsed['alpha/issues'])
         self.assertEqual([{'id': 'beta-1'}], parsed['beta/issues'])
 
+    def test_a_server_mode_answer_carries_the_array_as_json_text(self):
+        # In server mode the dolt client prints a JSON column as JSON TEXT ("j":"[...]"); embedded mode embeds it.
+        text = json.dumps({'rows': [{'q': 'alpha/issues', 'j': json.dumps([{'id': 'alpha-1'}])}]})
+        self.assertEqual({'alpha/issues': [{'id': 'alpha-1'}]}, direct.parse_answer(text))
+        for bad in ('null', '{}', 'not json', '"x"'):
+            with self.subTest(text=bad), self.assertRaises(ValueError):
+                direct.parse_answer(json.dumps({'rows': [{'q': 'alpha/issues', 'j': bad}]}))
+
     def test_a_null_or_non_array_answer_is_refused_never_read_as_empty(self):
         # PM e: never a silently partial table. A real-shape probe returned an empty answer for a project with 180
         # active rows; the parser had turned a non-array into []. Only a JSON array is an answer.
