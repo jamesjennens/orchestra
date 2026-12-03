@@ -563,7 +563,12 @@ export async function list(ctx) {
       ? h('p', { class: 'small muted', 'data-audit-note': 'true' }, 'Showing every loaded agent (audit view): the Mine filter is off while this box is ticked.') : null;
     const ownerShown = showFilter && !(ctx.me && ctx.me.superuser && unconfirmedOnly);
     // A null argument to replaceChildren is inserted as the text "null" by a browser: only real nodes go in.
-    host.replaceChildren(...[showFilter ? mineFilter(loaded.items) : null, loaded.items.length ? filtersRow() : null, showingLine(ownerShown), scopeNote,
+    // kittrial-5bb.592 r5 (PM e): the server says complete:false when some project here was read the slower full way
+    // (its fast-read index was missing or out of date, or the fast read failed). What is shown is still that read's.
+    const incomplete = data && data.complete === false
+      ? h('p', { class: 'small banner', role: 'status', 'data-agents-incomplete': '' },
+        'Some projects on this page were read the slower, full way this time, so the page took longer to load. What is shown is current.') : null;
+    host.replaceChildren(...[incomplete, showFilter ? mineFilter(loaded.items) : null, loaded.items.length ? filtersRow() : null, showingLine(ownerShown), scopeNote,
       projectOnlyPanel(), notInPanel(), shown.length ? h('div', { class: 'agent-grid' }, shown.map((a) => h('div', { class: 'stack', 'data-agent': a.id }, agentCard(ctx, a, { lean: true }),
       f.project !== ALL ? inLine(a) : null,
       h('details', { class: 'agent-details', 'data-agent-details': a.id, open: needsDetails(a) || pendingReleases.has(a.id) ? true : null },
