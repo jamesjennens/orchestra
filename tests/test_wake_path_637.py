@@ -1012,7 +1012,7 @@ class WakePathR3Tests(ServerHarness):
             r_ws = self.request('POST', '/v1/agents/me/wake-status', {
                 'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
                 'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 6,
-                'poll_seconds': 60, 'status': 'awake', 'last_wake_at': '2099-01-01T00:00:00Z',
+                'poll_seconds': 60, 'status': 'awake', 'last_wake_at': http_service.now_iso(self.service._now() + 5),
             }, token=a_tok)
         self.assertEqual(200, r_ws.status, r_ws.data)
         self.assertNotIn(pid, seen_dirs, 'Former project directory must never be resolved on wake-status POST')
@@ -1543,6 +1543,238 @@ class WakePathR5Tests(unittest.TestCase):
                 {'working': False, 'revoked_at': '2026-12-10T11:45:00Z'}
             ]}, latest, now=dec10)
             self.assertEqual('2026-12-10T11:45:00Z', r_cred_ts['not_awake_since'])
+
+
+class WakePathR5HttpTests(ServerHarness):
+    """r5 HTTP regression pins for Opus full r4 review (R4-S1, R4-S2 KR5/KR1/KR3, N-A, N-F)."""
+
+    _setup_project_and_agents = WakePathProjectionTests._setup_project_and_agents
+
+    def test_r5_opus_s1_disable_and_revoke_after_long_awake_use_kit_owned_since(self):
+        """Opus R4-S1 + codexrev SHOULD (c): disabling or revoking after 1h awake reports Kit-owned disable/revoke time."""
+        import http_service
+        admin, pid, (w_aid, w_actor, w_tok), _, (c_aid, _c_actor, c_tok), _ = self._setup_project_and_agents()
+        self.assertEqual(200, self.request('PUT', f'/v1/projects/{pid}/agents/{c_aid}/coordinator', {}, token=admin).status)
+        tid = f'{pid}-r5-s1'
+        self.backend.state['tasks'][tid] = {
+            'id': tid, 'project_id': pid, 'title': 'Long awake then disable',
+            'status': 'in_progress', 'assignee': w_actor, 'review_state': 'none',
+        }
+        base_ts = int(self.service._now())
+        clock = [float(base_ts)]
+        orig_now = self.service._now
+        self.service._now = lambda: clock[0]
+        try:
+            body = {
+                'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+                'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 6,
+                'poll_seconds': 30, 'status': 'awake', 'reason': None,
+                'last_wake_at': None, 'last_wake_fp': None, 'last_tool_at': None,
+            }
+            awake_start_iso = http_service.now_iso(clock[0])
+            self.assertEqual(200, self.request('POST', '/v1/agents/me/wake-status', body, token=w_tok).status)
+            # Re-send awake 30 minutes later: Bridge status_since stays at awake_start_iso
+            clock[0] = float(base_ts + 1800)
+            self.assertEqual(200, self.request('POST', '/v1/agents/me/wake-status', body, token=w_tok).status)
+
+            # Owner disables the agent 1 hour after awake started
+            clock[0] = float(base_ts + 3600)
+            disable_iso = http_service.now_iso(clock[0])
+            r_dis = self.request('POST', f'/v1/agents/{w_aid}/disable', {}, token=admin)
+            self.assertEqual(200, r_dis.status, r_dis.data)
+
+            # Lanes, coordinator wait, and owner agent view all report agent-disabled at disable_iso (NOT awake_start_iso!)
+            lanes = self.request('GET', f'/v1/projects/{pid}/lanes', token=c_tok)
+            row = next(l for l in lanes.data['items'] if l.get('actor') == w_actor)
+            self.assertTrue(row.get('agent_not_awake'))
+            self.assertEqual('agent-disabled', row.get('wake_reason'))
+            self.assertEqual(disable_iso, row.get('not_awake_since'))
+            self.assertNotEqual(awake_start_iso, row.get('not_awake_since'))
+
+            owner_agent = self.request('GET', f'/v1/agents/{w_aid}', token=admin)
+            self.assertEqual('agent-disabled', owner_agent.data['wake']['wake_reason'])
+            self.assertEqual(disable_iso, owner_agent.data['wake']['not_awake_since'])
+
+            proj_agents = self.request('GET', f'/v1/projects/{pid}/agents', token=admin)
+            pa = next(a for a in proj_agents.data['items'] if a['id'] == w_aid)
+            self.assertEqual('agent-disabled', pa['wake_reason'])
+            self.assertEqual(disable_iso, pa['not_awake_since'])
+
+            # Re-enable with credentials still revoked -> no-working-credential since revoke time (disable_iso), NOT awake_start_iso
+            clock[0] = float(base_ts + 3660)
+            self.assertEqual(200, self.request('POST', f'/v1/agents/{w_aid}/enable', {}, token=admin).status)
+            owner_after = self.request('GET', f'/v1/agents/{w_aid}', token=admin)
+            self.assertEqual('no-working-credential', owner_after.data['wake']['wake_reason'])
+            self.assertEqual(disable_iso, owner_after.data['wake']['not_awake_since'])
+            self.assertNotEqual(awake_start_iso, owner_after.data['wake']['not_awake_since'])
+        finally:
+            self.service._now = orig_now
+
+    def test_r5_opus_s2_kr5_explicit_reason_change_moves_since_and_fingerprint(self):
+        """Opus R4-S2 KR5: changing between two EXPLICIT Bridge reasons moves not_awake_since and wait fingerprint."""
+        import http_service
+        admin, pid, (w_aid, w_actor, w_tok), _, (c_aid, _c_actor, c_tok), _ = self._setup_project_and_agents()
+        self.assertEqual(200, self.request('PUT', f'/v1/projects/{pid}/agents/{c_aid}/coordinator', {}, token=admin).status)
+        tid = f'{pid}-r5-kr5'
+        self.backend.state['tasks'][tid] = {
+            'id': tid, 'project_id': pid, 'title': 'KR5 explicit reason change',
+            'status': 'in_progress', 'assignee': w_actor, 'review_state': 'none',
+        }
+        base_ts = int(self.service._now())
+        clock = [float(base_ts)]
+        orig_now = self.service._now
+        self.service._now = lambda: clock[0]
+        try:
+            base = {
+                'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+                'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 6,
+                'poll_seconds': 30, 'status': 'not-awake', 'reason': 'window-closed',
+                'last_wake_at': None, 'last_wake_fp': None, 'last_tool_at': None,
+            }
+            t1_iso = http_service.now_iso(clock[0])
+            self.assertEqual(200, self.request('POST', '/v1/agents/me/wake-status', base, token=w_tok).status)
+            w1 = self.request('GET', '/v1/agents/me/wait?form=coordinator', token=c_tok)
+            fp1 = w1.data['fingerprint']
+            lanes1 = self.request('GET', f'/v1/projects/{pid}/lanes', token=c_tok)
+            row1 = next(l for l in lanes1.data['items'] if l.get('actor') == w_actor)
+            self.assertEqual('window-closed', row1.get('wake_reason'))
+            self.assertEqual(t1_iso, row1.get('not_awake_since'))
+
+            # Switch to a DIFFERENT explicit Bridge reason on the SAME status='not-awake'
+            clock[0] = float(base_ts + 120)
+            t2_iso = http_service.now_iso(clock[0])
+            r2 = self.request('POST', '/v1/agents/me/wake-status', dict(base, reason='watch-off'), token=w_tok)
+            self.assertEqual(200, r2.status, r2.data)
+            self.assertTrue(r2.data.get('wrote'))
+            lanes2 = self.request('GET', f'/v1/projects/{pid}/lanes', token=c_tok)
+            row2 = next(l for l in lanes2.data['items'] if l.get('actor') == w_actor)
+            self.assertEqual('watch-off', row2.get('wake_reason'))
+            self.assertEqual(t2_iso, row2.get('not_awake_since'),
+                             'Switching between two explicit Bridge reasons must advance not_awake_since (KR5)')
+            w2 = self.request('GET', f'/v1/agents/me/wait?form=coordinator&since={fp1}', token=c_tok)
+            self.assertTrue(w2.data.get('changed'))
+            self.assertNotEqual(fp1, w2.data['fingerprint'])
+        finally:
+            self.service._now = orig_now
+
+    def test_r5_opus_s2_kr1_eligibility_assignee_arm_for_reassigned_delivery(self):
+        """Opus R4-S2 KR1: when task is reassigned to C after B delivers, C and C's sibling D get same_party=True."""
+        admin = self.admin_token()
+        pid = self.create_project(admin, 'KR1AssigneeProj')
+        scopes = ['read', 'tasks', 'records', 'checkpoints', 'reviews']
+        toks = {}
+        for uname, pw in (('kr1-owner-o', 'OwnerOPass!12345'), ('kr1-owner-c', 'OwnerCPass!12345'),
+                          ('kr1-owner-e', 'OwnerEPass!12345')):
+            uid = self.create_account(admin, uname, pw)
+            self.assertEqual(200, self.request('PUT', f'/v1/projects/{pid}/members/{uid}',
+                                               {'role': 'contributor'}, token=admin).status)
+            toks[uname] = self.login(uname, pw)[0]
+
+        def mk_agent(owner_tok, name):
+            r = self.request('POST', '/v1/agents',
+                             {'name': name, 'role': 'worker', 'projects': [pid], 'scopes': scopes}, token=owner_tok)
+            self.assertEqual(201, r.status, r.data)
+            aid = r.data['agent']['id']
+            c = self.request('POST', f'/v1/agents/{aid}/credentials', {'label': 'k', 'scopes': scopes}, token=owner_tok)
+            self.assertEqual(201, c.status, c.data)
+            return r.data['agent']['actor'], c.data['credential']['secret']
+
+        b_actor, b_tok = mk_agent(toks['kr1-owner-o'], 'kr1-b')
+        c_actor, c_tok = mk_agent(toks['kr1-owner-c'], 'kr1-c')
+        _d_actor, d_tok = mk_agent(toks['kr1-owner-c'], 'kr1-d')
+        _e_actor, e_tok = mk_agent(toks['kr1-owner-e'], 'kr1-e')
+
+        made = self.request('POST', f'/v1/projects/{pid}/tasks', {'title': 'KR1 reassigned'}, token=admin, key='kr1-task-0001')
+        self.assertEqual(201, made.status, made.data)
+        tid = (made.data.get('task') or made.data)['id']
+        self.backend.state['tasks'][tid]['assignee'] = b_actor
+        self.backend.state['tasks'][tid]['status'] = 'in_progress'
+        rc = self.request('POST', f'/v1/projects/{pid}/tasks/{tid}/reviews', {
+            'operation': 'contribute', 'base_commit': '0' * 40, 'commit': '1' * 40,
+            'bundle_sha256': 'a' * 64, 'summary': 'B delivers', 'supersedes': None,
+        }, token=b_tok, key='kr1-contrib-1')
+        self.assertEqual(201, rc.status, rc.data)
+
+        # Reassign task to C (not the author B): C and sibling D must be same_party=True, independent=False
+        self.backend.state['tasks'][tid]['assignee'] = c_actor
+        for label, tok in (('assignee C', c_tok), ('sibling D', d_tok)):
+            br = self.request('GET', f'/v1/projects/{pid}/tasks/{tid}/brief', token=tok)
+            self.assertEqual(200, br.status, br.data)
+            elig = br.data['review']['caller_review_eligibility']
+            self.assertFalse(elig['independent'], f'{label} must NOT be independent on reassigned task (KR1): {elig}')
+            self.assertTrue(elig['same_party'], f'{label} must be same_party on reassigned task (KR1): {elig}')
+
+        # Independent E must be independent=True, same_party=False
+        br_e = self.request('GET', f'/v1/projects/{pid}/tasks/{tid}/brief', token=e_tok)
+        self.assertEqual(200, br_e.status, br_e.data)
+        elig_e = br_e.data['review']['caller_review_eligibility']
+        self.assertTrue(elig_e['independent'], elig_e)
+        self.assertFalse(elig_e['same_party'], elig_e)
+
+    def test_r5_opus_s2_kr3_project_agent_actionable_scoped_strictly_to_project(self):
+        """Opus R4-S2 KR3: GET /v1/projects/P1/agents ignores actionable work in another readable project P2."""
+        import http_service
+        admin = self.admin_token()
+        p1 = self.create_project(admin, 'KR3ProjOne')
+        p2 = self.create_project(admin, 'KR3ProjTwo')
+        scopes = ['read', 'tasks', 'records', 'checkpoints', 'reviews']
+        r_ag = self.request('POST', '/v1/agents',
+                            {'name': 'kr3-worker', 'role': 'worker', 'projects': [p1, p2], 'scopes': scopes},
+                            token=admin)
+        self.assertEqual(201, r_ag.status, r_ag.data)
+        aid = r_ag.data['agent']['id']
+        actor = r_ag.data['agent']['actor']
+        cred = self.request('POST', f'/v1/agents/{aid}/credentials', {'label': 'k', 'scopes': scopes}, token=admin)
+        a_tok = cred.data['credential']['secret']
+
+        # Seed actionable task ONLY in P2 (P1 has zero tasks)
+        t2 = f'{p2}-kr3-task'
+        self.backend.state['tasks'][t2] = {
+            'id': t2, 'project_id': p2, 'title': 'Actionable in P2 only',
+            'status': 'in_progress', 'assignee': actor, 'review_state': 'none',
+        }
+        # Report awake with last_wake_at 15 minutes ago and no write -> copilot-no-response ONLY where actionable!
+        old_wake = http_service.now_iso(self.service._now() - 900)
+        r_ws = self.request('POST', '/v1/agents/me/wake-status', {
+            'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+            'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 6,
+            'poll_seconds': 60, 'status': 'awake', 'reason': None,
+            'last_wake_at': old_wake, 'last_wake_fp': None, 'last_tool_at': None,
+        }, token=a_tok)
+        self.assertEqual(200, r_ws.status, r_ws.data)
+
+        # P2 has actionable work -> not-awake (copilot-no-response)
+        pa2 = next(a for a in self.request('GET', f'/v1/projects/{p2}/agents', token=admin).data['items'] if a['id'] == aid)
+        self.assertEqual('not-awake', pa2['wake_state'])
+        self.assertEqual('copilot-no-response', pa2['wake_reason'])
+
+        # P1 has NO actionable work (even though admin can also read P2!) -> MUST stay awake (KR3)
+        pa1 = next(a for a in self.request('GET', f'/v1/projects/{p1}/agents', token=admin).data['items'] if a['id'] == aid)
+        self.assertEqual('awake', pa1['wake_state'], f'P1 must not inherit P2 actionable work (KR3): {pa1}')
+        self.assertIsNone(pa1['wake_reason'])
+
+    def test_r5_opus_notes_na_lock_unsupported_501_and_nf_future_last_wake_422(self):
+        """Opus N-A (501 non-retryable on WakeStatusLockUnsupported) & N-F (422 on future last_wake_at)."""
+        from unittest.mock import patch
+        import wake_status as ws
+        _admin, _pid, (_w_aid, _w_actor, w_tok), _, _, _ = self._setup_project_and_agents()
+        # N-F: future-dated last_wake_at (>5 min ahead) is rejected with 422
+        r_fut = self.request('POST', '/v1/agents/me/wake-status', {
+            'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+            'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 6,
+            'poll_seconds': 60, 'status': 'awake', 'last_wake_at': '2099-01-01T00:00:00Z',
+        }, token=w_tok)
+        self.assertEqual(422, r_fut.status, r_fut.data)
+
+        # N-A: permanent WakeStatusLockUnsupported returns 501 (not retryable 503 with Retry-After)
+        with patch.object(ws.WakeStatusStore, 'write', side_effect=ws.WakeStatusLockUnsupported('no lock primitive')):
+            r_501 = self.request('POST', '/v1/agents/me/wake-status', {
+                'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+                'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 6,
+                'poll_seconds': 60, 'status': 'awake',
+            }, token=w_tok)
+        self.assertEqual(501, r_501.status, r_501.data)
+        self.assertNotIn('Retry-After', r_501.headers)
 
 
 if __name__ == '__main__':

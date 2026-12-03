@@ -37,6 +37,7 @@ LOCK_BUDGET_SECONDS = 1.0  # matches wake_log.py:66
 LOCK_POLL_SECONDS = 0.005
 WAKE_STATUS_MIN_INTERVAL = 300.0  # 5 min throttle for identical payloads
 NOT_AWAKE_THRESHOLD_SECONDS = 600  # 10 min (< 15 min SLO)
+MAX_FUTURE_SKEW_SECONDS = 300      # reject future-dated last_wake_at skewing p95 metrics (N-F)
 
 CLIENT_KINDS = frozenset({'vscode-bridge'})
 ON_WORK_VALUES = frozenset({'notify', 'prefill', 'submit'})
@@ -574,6 +575,10 @@ class WakeStatusStore:
         """
         norm = validate_payload(payload)
         now_dt = _now_dt(now)
+        if norm.get('last_wake_at'):
+            lw_dt = _parse_iso(norm['last_wake_at'])
+            if lw_dt is not None and lw_dt > now_dt + timedelta(seconds=MAX_FUTURE_SKEW_SECONDS):
+                raise ValueError('last_wake_at must not be more than %d seconds in the future' % MAX_FUTURE_SKEW_SECONDS)
         now_ts = now_dt.timestamp()
         now_iso = _iso_utc(now_dt)
         digest = _payload_digest(norm)

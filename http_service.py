@@ -11530,6 +11530,36 @@ class ApiHandler(BaseHTTPRequestHandler):
         with self.service.store.lock:
             return actor in (self.service.state.get('agents') or {})
 
+    def _wake_credentials_with_revoked_at(self, rec, moment):
+        """Internal credential snapshot for ``wake_status.evaluate`` (includes ``revoked_at`` without changing public views)."""
+        raw_creds = {c.get('id'): c for c in self.service._agent_credentials(rec) if isinstance(c, dict)}
+        out = []
+        for shown in self.service._agent_credentials_shown(rec, moment=moment):
+            item = dict(shown)
+            raw = raw_creds.get(item.get('id'))
+            if isinstance(raw, dict) and raw.get('revoked_at'):
+                item['revoked_at'] = raw['revoked_at']
+            out.append(item)
+        return out
+
+    def _wake_agent_view(self, agent_item, *, moment=None):
+        """Return an internal copy of ``agent_item`` carrying Kit-owned disable/revocation timestamps (R4-S1)."""
+        aid = agent_item.get('id') if isinstance(agent_item, dict) else None
+        if not aid:
+            return agent_item
+        moment = self.service._expiry_now() if moment is None else moment
+        with self.service.store.lock:
+            rec = (self.service.state.get('agents') or {}).get(aid)
+            if not isinstance(rec, dict):
+                return agent_item
+            disabled_at = rec.get('disabled_at')
+            creds = self._wake_credentials_with_revoked_at(rec, moment)
+        view = dict(agent_item)
+        if disabled_at is not None:
+            view['disabled_at'] = disabled_at
+        view['credentials'] = creds
+        return view
+
     def _wake_agent_snapshots(self, actors):
         wanted = {a for a in actors if isinstance(a, str) and a}
         if not wanted:
@@ -11544,12 +11574,13 @@ class ApiHandler(BaseHTTPRequestHandler):
                     snaps[actor] = {
                         'id': rec['id'],
                         'enabled': bool(rec.get('enabled')),
+                        'disabled_at': rec.get('disabled_at'),
                         'last_seen_at': rec.get('last_seen_at'),
-                        'credentials': self.service._agent_credentials_shown(rec, moment=moment),
+                        'credentials': self._wake_credentials_with_revoked_at(rec, moment),
                     }
         return snaps
 
-    def _attach_owner_wake(self, agent_item, attention):
+    def _attach_owner_wake(self, agent_item, attention, *, moment=None):
         """Attach owner-diagnostic ``wake`` object outside ``store.lock`` (kittrial-5bb.637)."""
         import wake_status
         aid = agent_item.get('id')
@@ -11557,7 +11588,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         has_actionable = bool((attention.get('counts') or {}).get('actionable')) if isinstance(attention, dict) else False
         last_write_at = (self.service.__dict__.get('_agent_last_write_at') or {}).get(aid)
         wake = wake_status.owner_wake_view(
-            agent_item, sidecar, now=self.service._now(),
+            self._wake_agent_view(agent_item, moment=moment), sidecar, now=self.service._now(),
             has_actionable_work=has_actionable, last_write_at=last_write_at,
         )
         agent_item['wake'] = wake
@@ -11568,14 +11599,14 @@ class ApiHandler(BaseHTTPRequestHandler):
             agent_item['attention'] = att
         return agent_item
 
-    def _attach_project_agent_wake(self, project_agent_item, *, has_actionable_work=False):
+    def _attach_project_agent_wake(self, project_agent_item, *, has_actionable_work=False, moment=None):
         """Attach strictly the 5 justified wake liveness/version fields outside ``store.lock``."""
         import wake_status
         aid = project_agent_item.get('id')
         sidecar = self._wake_status_store().read(aid) if aid else None
         last_write_at = (self.service.__dict__.get('_agent_last_write_at') or {}).get(aid)
         fields = wake_status.project_agent_wake_fields(
-            project_agent_item, sidecar, now=self.service._now(),
+            self._wake_agent_view(project_agent_item, moment=moment), sidecar, now=self.service._now(),
             has_actionable_work=has_actionable_work, last_write_at=last_write_at,
         )
         out = dict(project_agent_item)
@@ -11728,6 +11759,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             record, wrote = store.write(agent_id, payload, now=self.service._now())
         except ValueError as err:
             raise invalid(str(err)) from None
+        except wake_status.WakeStatusLockUnsupported as err:
+            raise not_implemented(str(err)) from None
         except wake_status.WakeStatusBusy:
             raise busy('Wake-status store is momentarily busy; retry shortly.', retry_after=15) from None
         if wrote and record.get('last_wake_at'):
@@ -12469,7 +12502,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             attention = self._agent_attention(principal, agent, many=True, moment=moment)
             item = dict(agent, attention=self._agent_attention_view(agent, attention),
                         resume_prompt=self._agent_resume_prompt(agent, attention))
-            items.append(self._attach_owner_wake(item, attention))
+            items.append(self._attach_owner_wake(item, attention, moment=moment))
         return items
 
     @route('GET', r'/v1/agents')
@@ -12511,7 +12544,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         item = dict(agent, attention=self._agent_attention_view(agent, attention),
                     resume_prompt=self._agent_resume_prompt(agent, attention),
                     generated_at=now_iso(self.service._now()))
-        return 200, self._attach_owner_wake(item, attention)
+        return 200, self._attach_owner_wake(item, attention, moment=moment)
 
     @route('PATCH', r'/v1/agents/(?P<aid>' + ID + r')')
     def agents_update(self, ctx):
@@ -12848,7 +12881,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         moment = self.service._expiry_now()
         items = [self._attach_project_agent_wake(
                      item, has_actionable_work=self._project_agent_has_actionable(
-                         ctx.principal, pid, item, moment=moment))
+                         ctx.principal, pid, item, moment=moment), moment=moment)
                  for item in raw_items]
         return 200, {'project': pid, 'items': items, 'total': len(items),
                      'generated_at': now_iso(self.service._now())}
@@ -12862,7 +12895,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         agent = self._attach_project_agent_wake(
             raw_agent,
             has_actionable_work=self._project_agent_has_actionable(
-                ctx.principal, pid, raw_agent, moment=moment))
+                ctx.principal, pid, raw_agent, moment=moment), moment=moment)
         return 200, {'project': pid, 'agent': agent,
                      'generated_at': now_iso(self.service._now())}
 
