@@ -1,0 +1,1916 @@
+"""kittrial-5bb.637 Slice 1 tests: named review requests, .606 scoping/actionable split,
+reassignment-away stop signal, last_write_at, dedicated wake-status sidecar & NOT AWAKE,
+non-widening field boundaries, and wake latency metrics.
+"""
+import json
+import threading
+import time
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from test_http_service import ServerHarness
+import waits
+
+
+class WakePathProjectionTests(ServerHarness):
+    """Fail-on-main tests #2-#5 + last_write_at (Slice 1 Commit 2)."""
+
+    def _setup_project_and_agents(self):
+        admin = self.admin_token()
+        pid = self.create_project(admin, 'WakeProj')
+
+        def make_agent(name, role='worker'):
+            ra = self.request('POST', '/v1/agents', {
+                'name': name, 'role': role, 'projects': [pid],
+                'scopes': ['read', 'tasks', 'records', 'checkpoints', 'reviews'],
+            }, token=admin)
+            self.assertEqual(201, ra.status, ra.data)
+            aid = ra.data['agent']['id']
+            actor = ra.data['agent']['actor']
+            rc = self.request('POST', f'/v1/agents/{aid}/credentials', {
+                'label': 'k', 'scopes': ['read', 'tasks', 'records', 'checkpoints', 'reviews'],
+            }, token=admin)
+            self.assertEqual(201, rc.status, rc.data)
+            tok = (rc.data.get('token') or rc.data.get('secret')
+                   or (rc.data.get('credential') or {}).get('token')
+                   or (rc.data.get('credential') or {}).get('secret'))
+            return aid, actor, tok
+
+        # Create a second human owner so independence checks pass for reviews
+        other_uid = self.create_account(admin, 'other-dev', 'OtherPass!12345')
+        rm = self.request('PUT', f'/v1/projects/{pid}/members/{other_uid}',
+                          {'role': 'contributor'}, token=admin)
+        self.assertEqual(200, rm.status, rm.data)
+        other_tok, _, _ = self.login('other-dev', 'OtherPass!12345')
+
+        w_aid, w_actor, w_tok = make_agent('w-lane', 'worker')
+        r_aid, r_actor, r_tok = make_agent('r-lane', 'reviewer')
+        o_aid, o_actor, o_tok = make_agent('opus-lane', 'reviewer')
+        return admin, pid, (w_aid, w_actor, w_tok), (r_aid, r_actor, r_tok), (o_aid, o_actor, o_tok), other_uid
+
+    def test_worker_me_next_and_wait_surface_named_review_request(self):
+        """Test #2: role='worker' receives named pending_review_requests on both /me/next and /me/wait."""
+        _admin, pid, (_, w_actor, w_tok), _, (_, o_actor, _), other_uid = self._setup_project_and_agents()
+        tid_w = f'{pid}-t-rev-w'
+        tid_o = f'{pid}-t-rev-o'
+        self.backend.state['tasks'][tid_w] = {
+            'id': tid_w, 'project_id': pid, 'title': 'Review for worker',
+            'status': 'in_progress', 'assignee': other_uid, 'review_state': 'awaiting-review',
+            'pending_review_requests': [{'request': 'rr-w', 'reviewer': w_actor, 'contribution': 'c1'}],
+        }
+        self.backend.state['tasks'][tid_o] = {
+            'id': tid_o, 'project_id': pid, 'title': 'Review for opus',
+            'status': 'in_progress', 'assignee': other_uid, 'review_state': 'awaiting-review',
+            'pending_review_requests': [{'request': 'rr-o', 'reviewer': o_actor, 'contribution': 'c2'}],
+        }
+
+        rn = self.request('GET', '/v1/agents/me/next', token=w_tok)
+        self.assertEqual(200, rn.status, rn.data)
+        named = [a for a in rn.data['next_actions'] if a['kind'] == 'review-requested']
+        self.assertEqual([tid_w], [a['task'] for a in named])
+        self.assertTrue(named[0]['actionable'])
+        self.assertEqual(1, rn.data['attention']['counts']['review_requested'])
+
+        rw = self.request('GET', '/v1/agents/me/wait', token=w_tok)
+        self.assertEqual(200, rw.status, rw.data)
+        self.assertEqual([tid_w], [i['task'] for i in rw.data['items']])
+        self.assertEqual('you', rw.data['items'][0]['whose_move'])
+
+    def test_reviewer_me_next_excludes_reviews_named_for_other_reviewers(self):
+        """Test #3 (.606): reviewer-role agent is NOT offered deliveries named for another reviewer."""
+        _admin, pid, (_, w_actor, _), (_, r_actor, r_tok), (_, o_actor, _), other_uid = self._setup_project_and_agents()
+        tid_o = f'{pid}-t-for-opus'
+        tid_r = f'{pid}-t-for-r'
+        tid_open = f'{pid}-t-unassigned-rev'
+        self.backend.state['tasks'][tid_o] = {
+            'id': tid_o, 'project_id': pid, 'title': 'Opus review',
+            'status': 'in_progress', 'assignee': other_uid, 'review_state': 'awaiting-review',
+            'pending_review_requests': [{'request': 'rr-o', 'reviewer': o_actor, 'contribution': 'c1'}],
+        }
+        self.backend.state['tasks'][tid_r] = {
+            'id': tid_r, 'project_id': pid, 'title': 'R review',
+            'status': 'in_progress', 'assignee': other_uid, 'review_state': 'awaiting-review',
+            'pending_review_requests': [{'request': 'rr-r', 'reviewer': r_actor, 'contribution': 'c2'}],
+        }
+        self.backend.state['tasks'][tid_open] = {
+            'id': tid_open, 'project_id': pid, 'title': 'Open review',
+            'status': 'in_progress', 'assignee': other_uid, 'review_state': 'awaiting-review',
+            'pending_review_requests': [],
+        }
+
+        rn = self.request('GET', '/v1/agents/me/next', token=r_tok)
+        self.assertEqual(200, rn.status, rn.data)
+        tasks = [a['task'] for a in rn.data['next_actions']]
+        self.assertIn(tid_r, tasks)
+        self.assertIn(tid_open, tasks)
+        self.assertNotIn(tid_o, tasks)
+
+    def test_me_next_actionable_vs_waiting_on_others_split_and_last_write_at(self):
+        """Test #4 (.606): held waiting-on-others tasks carry actionable=False; last_write_at updates on kit write."""
+        admin, pid, (_, w_actor, w_tok), _, _, _ = self._setup_project_and_agents()
+        self.backend.state['tasks'][f'{pid}-t-ar'] = {
+            'id': f'{pid}-t-ar', 'project_id': pid, 'title': 'Delivered awaiting review',
+            'status': 'in_progress', 'assignee': w_actor, 'review_state': 'awaiting-review',
+        }
+        self.backend.state['tasks'][f'{pid}-t-ai'] = {
+            'id': f'{pid}-t-ai', 'project_id': pid, 'title': 'Approved awaiting integration',
+            'status': 'in_progress', 'assignee': w_actor, 'review_state': 'awaiting-integration',
+        }
+        rn = self.request('GET', '/v1/agents/me/next', token=w_tok)
+        self.assertEqual(200, rn.status, rn.data)
+        by_task = {a['task']: a for a in rn.data['next_actions']}
+        self.assertIs(False, by_task[f'{pid}-t-ar']['actionable'])
+        self.assertIs(False, by_task[f'{pid}-t-ai']['actionable'])
+        self.assertEqual(0, rn.data['attention']['counts']['actionable'])
+        self.assertEqual(2, rn.data['attention']['counts']['waiting_on_others'])
+        self.assertIsNone(rn.data['last_write_at'])
+
+        # Worker posts a comment (as if via terminal curl/client.py) -> last_write_at advances
+        rc = self.request('POST', f'/v1/projects/{pid}/tasks/{pid}-t-ar/comments',
+                          {'text': 'Note from CLI'}, token=w_tok, key='cli-note-1')
+        self.assertEqual(201, rc.status, rc.data)
+        rn2 = self.request('GET', '/v1/agents/me/next', token=w_tok)
+        self.assertEqual(200, rn2.status, rn2.data)
+        self.assertIsInstance(rn2.data['last_write_at'], str)
+
+    def test_reassignment_away_surfaces_on_me_next_and_wait_and_clears_on_ack(self):
+        """Test #5: reassignment away wakes previous worker immediately and clears once acknowledged."""
+        _admin, pid, (_, w_actor, w_tok), _, (_, o_actor, _), _ = self._setup_project_and_agents()
+        tid = f'{pid}-t-reassigned'
+        self.backend.state['tasks'][tid] = {
+            'id': tid, 'project_id': pid, 'title': 'Moved task',
+            'status': 'in_progress', 'assignee': o_actor, 'review_state': 'none',
+            'assignment_notices': [{
+                'operation_id': 'assign-op-1',
+                'project': pid,
+                'task': tid,
+                'assigned_by': 'coord-1',
+                'from': w_actor,
+                'to': o_actor,
+                'at': '2026-12-01T10:00:00Z',
+                'reason': 'Reassigned for load balancing',
+            }],
+        }
+
+        rn = self.request('GET', '/v1/agents/me/next', token=w_tok)
+        self.assertEqual(200, rn.status, rn.data)
+        ra_acts = [a for a in rn.data['next_actions'] if a['kind'] == 'reassigned-away']
+        self.assertEqual([tid], [a['task'] for a in ra_acts])
+        self.assertTrue(ra_acts[0]['actionable'])
+        self.assertEqual('assign-op-1', ra_acts[0]['notice_id'])
+        self.assertEqual(1, rn.data['attention']['counts']['reassigned_away'])
+
+        rw = self.request('GET', '/v1/agents/me/wait', token=w_tok)
+        self.assertEqual(200, rw.status, rw.data)
+        self.assertEqual([tid], [i['task'] for i in rw.data['items']])
+        self.assertEqual('reassigned-away', rw.data['items'][0]['review_state'])
+
+        # Worker acknowledges stop with a comment -> notice clears from /me/next and /me/wait
+        ack = self.request('POST', f'/v1/projects/{pid}/tasks/{tid}/comments',
+                           {'text': 'Stopped work per reassignment'}, token=w_tok, key='ack-reassign-1')
+        self.assertEqual(201, ack.status, ack.data)
+        rn2 = self.request('GET', '/v1/agents/me/next', token=w_tok)
+        self.assertEqual([], [a for a in rn2.data['next_actions'] if a['kind'] == 'reassigned-away'])
+        rw2 = self.request('GET', '/v1/agents/me/wait', token=w_tok)
+        self.assertEqual([], rw2.data['items'])
+
+    def _wake_payload(self, **overrides):
+        base = {
+            'client_kind': 'vscode-bridge',
+            'bridge_version': '0.14.17',
+            'watching': True,
+            'on_work': 'submit',
+            'max_wakes_per_hour': 12,
+            'poll_seconds': 20,
+            'status': 'awake',
+            'reason': None,
+            'last_wake_at': None,
+            'last_wake_fp': None,
+            'last_tool_at': None,
+        }
+        base.update(overrides)
+        return base
+
+    def test_wake_status_sidecar_and_not_awake_all_reasons(self):
+        """Test #6: dedicated wake-status sidecar, no http-state.json bloat, 300s throttle,
+        503 on lock contention, and every NOT AWAKE reason incl. reused last_seen_at heartbeat-missing.
+        """
+        admin, pid, (w_aid, w_actor, w_tok), _, _, _ = self._setup_project_and_agents()
+        audit_before = len(self.service.state.get('audit') or [])
+
+        # 1. Valid POST writes dedicated sidecar outside http-state.json and emits zero audit events
+        r1 = self.request('POST', '/v1/agents/me/wake-status', self._wake_payload(), token=w_tok)
+        self.assertEqual(200, r1.status, r1.data)
+        self.assertIs(True, r1.data['wrote'])
+        sidecar_path = self.service.store.path.parent / 'wake-status' / f'{w_aid}.json'
+        self.assertTrue(sidecar_path.is_file(), f'Expected sidecar at {sidecar_path}')
+        self.assertEqual(audit_before, len(self.service.state.get('audit') or []))
+        state_disk = json.loads(self.service.store.path.read_text(encoding='utf-8'))
+        self.assertNotIn('wake_status', json.dumps(state_disk))
+
+        # 2. Identical payload within 300s is throttled (wrote=False)
+        r2 = self.request('POST', '/v1/agents/me/wake-status', self._wake_payload(), token=w_tok)
+        self.assertEqual(200, r2.status, r2.data)
+        self.assertIs(False, r2.data['wrote'])
+
+        # 3. Validation errors -> 422
+        rbad = self.request('POST', '/v1/agents/me/wake-status',
+                            self._wake_payload(extra_bogus=1), token=w_tok)
+        self.assertEqual(422, rbad.status, rbad.data)
+        rbad2 = self.request('POST', '/v1/agents/me/wake-status',
+                             self._wake_payload(status='not-awake', reason=None), token=w_tok)
+        self.assertEqual(422, rbad2.status, rbad2.data)
+
+        # 4. Lock contention -> 503 with Retry-After (capability-checked POSIX flock or Windows msvcrt)
+        try:
+            import fcntl as _fcntl
+            has_flock = all(hasattr(_fcntl, a) for a in ('flock', 'LOCK_EX', 'LOCK_NB', 'LOCK_UN'))
+        except ImportError:
+            _fcntl = None
+            has_flock = False
+        try:
+            import msvcrt as _msvcrt
+            has_msvcrt = all(hasattr(_msvcrt, a) for a in ('locking', 'LK_NBLCK', 'LK_UNLCK'))
+        except ImportError:
+            _msvcrt = None
+            has_msvcrt = False
+        if has_flock or has_msvcrt:
+            wstore = self.service.__dict__['_wake_status_store']
+            old_budget = wstore.lock_budget
+            wstore.lock_budget = 0.05
+            lock_path = self.service.store.path.parent / 'wake-status' / f'{w_aid}.lock'
+            lfd = open(lock_path, 'a+b')
+            locked = False
+            try:
+                if has_flock:
+                    _fcntl.flock(lfd.fileno(), _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+                    locked = True
+                else:
+                    lfd.seek(0)
+                    _msvcrt.locking(lfd.fileno(), _msvcrt.LK_NBLCK, 1)
+                    locked = True
+                rbusy = self.request('POST', '/v1/agents/me/wake-status',
+                                     self._wake_payload(watching=False, status='not-awake', reason='watch-off'),
+                                     token=w_tok)
+                self.assertEqual(503, rbusy.status, rbusy.data)
+                self.assertEqual('15', rbusy.headers.get('retry-after'))
+            finally:
+                if locked:
+                    if has_flock:
+                        _fcntl.flock(lfd.fileno(), _fcntl.LOCK_UN)
+                    else:
+                        lfd.seek(0)
+                        _msvcrt.locking(lfd.fileno(), _msvcrt.LK_UNLCK, 1)
+                lfd.close()
+                wstore.lock_budget = old_budget
+
+        # 5. Explicit & settings-derived NOT AWAKE reasons surface on GET /v1/agents/{aid}
+        for payload, expected_reason in [
+            (self._wake_payload(status='not-awake', reason='window-closed'), 'window-closed'),
+            (self._wake_payload(watching=False, status='awake', reason=None), 'watch-off'),
+            (self._wake_payload(on_work='notify', status='awake', reason=None), 'auto-wake-disabled'),
+            (self._wake_payload(max_wakes_per_hour=0, status='awake', reason=None), 'auto-wake-disabled'),
+            (self._wake_payload(status='not-awake', reason='wake-held-window-focused'), 'wake-held-window-focused'),
+            (self._wake_payload(status='not-awake', reason='wake-held-recent-focus'), 'wake-held-recent-focus'),
+            (self._wake_payload(status='not-awake', reason='copilot-unavailable'), 'copilot-unavailable'),
+            (self._wake_payload(status='not-awake', reason='chat-new-session-unavailable'), 'chat-new-session-unavailable'),
+            (self._wake_payload(status='not-awake', reason='copilot-no-response'), 'copilot-no-response'),
+        ]:
+            rp = self.request('POST', '/v1/agents/me/wake-status', payload, token=w_tok)
+            self.assertEqual(200, rp.status, rp.data)
+            rg = self.request('GET', f'/v1/agents/{w_aid}', token=admin)
+            self.assertEqual(200, rg.status, rg.data)
+            self.assertEqual('not-awake', rg.data['wake']['wake_state'], expected_reason)
+            self.assertEqual(expected_reason, rg.data['wake']['wake_reason'])
+            self.assertEqual('not-awake', rg.data['attention']['state'])
+            self.assertIsInstance(rg.data['wake']['not_awake_since'], str)
+
+        # 6. Server-detected copilot-no-response: actionable task + last_wake_at > 10 min ago + no write
+        stale_wake = (datetime.now(timezone.utc) - timedelta(minutes=12)).strftime('%Y-%m-%dT%H:%M:%SZ')
+        self.backend.state['tasks'][f'{pid}-t-stale'] = {
+            'id': f'{pid}-t-stale', 'project_id': pid, 'title': 'Needs response',
+            'status': 'in_progress', 'assignee': w_actor, 'review_state': 'none',
+        }
+        self.request('POST', '/v1/agents/me/wake-status',
+                     self._wake_payload(status='awake', reason=None, last_wake_at=stale_wake),
+                     token=w_tok)
+        rg_cnr = self.request('GET', f'/v1/agents/{w_aid}', token=admin)
+        self.assertEqual('not-awake', rg_cnr.data['wake']['wake_state'])
+        self.assertEqual('copilot-no-response', rg_cnr.data['wake']['wake_reason'])
+
+        # 7. Reused liveness signal (heartbeat-missing): last_seen_at & sidecar updated_at > 10 min ago
+        old_iso = (datetime.now(timezone.utc) - timedelta(minutes=15)).strftime('%Y-%m-%dT%H:%M:%SZ')
+        self.request('POST', '/v1/agents/me/wake-status',
+                     self._wake_payload(status='awake', reason=None, last_wake_at=None),
+                     token=w_tok)
+        # Age both last_seen_at and the sidecar's updated_at beyond 10 min
+        with self.service.store.lock:
+            self.service.state['agents'][w_aid]['last_seen_at'] = old_iso
+        rec = json.loads(sidecar_path.read_text(encoding='utf-8'))
+        rec['updated_at'] = old_iso
+        sidecar_path.write_text(json.dumps(rec) + '\n', encoding='utf-8')
+        wstore._cache.clear()
+        rg_hb = self.request('GET', f'/v1/agents/{w_aid}', token=admin)
+        self.assertEqual('not-awake', rg_hb.data['wake']['wake_state'])
+        self.assertEqual('heartbeat-missing', rg_hb.data['wake']['wake_reason'])
+
+    def test_not_awake_no_read_widening_and_project_agent_field_boundary(self):
+        """Test #7: NO read widening on /lanes (0-task agents absent, scope='own' preserved),
+        strict 5-field boundary on /projects/{pid}/agents (asserting 5 fields EXIST and private knobs ABSENT),
+        and coordinator wait agent-not-awake trigger fires on held lane only.
+        """
+        admin, pid, (w_aid, w_actor, w_tok), (idle_aid, idle_actor, idle_tok), (c_aid, c_actor, c_tok), _ = \
+            self._setup_project_and_agents()
+
+        # Project owner (NOT owner of w-lane or idle-lane) + plain contributor
+        po_uid = self.create_account(admin, 'proj-owner', 'ProjOwner!12345')
+        self.assertEqual(200, self.request('PUT', f'/v1/projects/{pid}/members/{po_uid}',
+                                           {'role': 'owner'}, token=admin).status)
+        po_tok, _, _ = self.login('proj-owner', 'ProjOwner!12345')
+
+        contrib_uid = self.create_account(admin, 'plain-contrib', 'Contrib!12345')
+        self.assertEqual(200, self.request('PUT', f'/v1/projects/{pid}/members/{contrib_uid}',
+                                           {'role': 'contributor'}, token=admin).status)
+        contrib_tok, _, _ = self.login('plain-contrib', 'Contrib!12345')
+
+        # Grant coordinator role to c_aid on pid so we can test coordinator wait
+        rgc = self.request('PUT', f'/v1/projects/{pid}/agents/{c_aid}/coordinator', {}, token=admin)
+        self.assertEqual(200, rgc.status, rgc.data)
+
+        # w_actor holds one task; idle_actor holds ZERO tasks
+        tid = f'{pid}-t-held'
+        self.backend.state['tasks'][tid] = {
+            'id': tid, 'project_id': pid, 'title': 'Held by w-lane',
+            'status': 'in_progress', 'assignee': w_actor, 'review_state': 'none',
+        }
+
+        # Baseline coordinator wait while both are awake
+        self.request('POST', '/v1/agents/me/wake-status', self._wake_payload(status='awake'), token=w_tok)
+        self.request('POST', '/v1/agents/me/wake-status', self._wake_payload(status='awake'), token=idle_tok)
+        cw_awake = self.request('GET', '/v1/agents/me/wait?form=coordinator', token=c_tok)
+        self.assertEqual(200, cw_awake.status, cw_awake.data)
+        self.assertEqual([], cw_awake.data['triggers'].get('agent-not-awake') or [])
+        fp_awake = cw_awake.data['fingerprint']
+
+        # Both w_lane (held task) and idle_lane (0 tasks) go NOT AWAKE (window-closed)
+        self.request('POST', '/v1/agents/me/wake-status',
+                     self._wake_payload(status='not-awake', reason='window-closed'), token=w_tok)
+        self.request('POST', '/v1/agents/me/wake-status',
+                     self._wake_payload(status='not-awake', reason='window-closed'), token=idle_tok)
+
+        # 1. /projects/{pid}/agents (as project owner): strictly the 5 fields EXIST; owner-private knobs ABSENT
+        expected_fields = ('wake_state', 'wake_reason', 'not_awake_since', 'last_wake_at', 'bridge_version')
+        rpa = self.request('GET', f'/v1/projects/{pid}/agents', token=po_tok)
+        self.assertEqual(200, rpa.status, rpa.data)
+        by_id = {item['id']: item for item in rpa.data['items']}
+        for aid in (w_aid, idle_aid):
+            item = by_id[aid]
+            for field in expected_fields:
+                self.assertIn(field, item, f'Missing justified field {field} on /projects/{{pid}}/agents')
+            self.assertEqual('not-awake', item['wake_state'])
+            self.assertEqual('window-closed', item['wake_reason'])
+            self.assertIsInstance(item['not_awake_since'], str)
+            self.assertEqual('0.14.17', item['bridge_version'])
+            for forbidden_knob in ('on_work', 'max_wakes_per_hour', 'poll_seconds', 'watching', 'last_wake_fp', 'wake'):
+                self.assertNotIn(forbidden_knob, item, f'Owner-private knob {forbidden_knob} leaked')
+
+        # Single-agent /projects/{pid}/agents/{aid} has same 5-field boundary
+        rpa1 = self.request('GET', f'/v1/projects/{pid}/agents/{w_aid}', token=po_tok)
+        self.assertEqual(200, rpa1.status, rpa1.data)
+        for field in expected_fields:
+            self.assertIn(field, rpa1.data['agent'])
+        self.assertNotIn('on_work', rpa1.data['agent'])
+
+        # 2. /projects/{pid}/lanes (as project owner): w_actor enriched, 0-task idle_actor ABSENT (no read widening!)
+        rl = self.request('GET', f'/v1/projects/{pid}/lanes', token=po_tok)
+        self.assertEqual(200, rl.status, rl.data)
+        lanes_by_actor = {row['actor']: row for row in rl.data['items']}
+        self.assertIn(w_actor, lanes_by_actor)
+        self.assertNotIn(idle_actor, lanes_by_actor, '0-task agent must NEVER be added to /lanes')
+        self.assertIs(True, lanes_by_actor[w_actor]['agent_not_awake'])
+        self.assertEqual('window-closed', lanes_by_actor[w_actor]['wake_reason'])
+        self.assertEqual(1, (rl.data.get('flags') or {}).get('agent_not_awake'))
+
+        # 3. /projects/{pid}/lanes (as plain contributor): scope='own' must NOT see w_actor
+        rl_c = self.request('GET', f'/v1/projects/{pid}/lanes', token=contrib_tok)
+        self.assertEqual(200, rl_c.status, rl_c.data)
+        self.assertEqual('own', rl_c.data['scope'])
+        self.assertNotIn(w_actor, [row['actor'] for row in rl_c.data['items']])
+
+        # 4. Coordinator wait surfaces agent-not-awake for held lane w_actor ONLY and moves fingerprint
+        cw_na = self.request('GET', f'/v1/agents/me/wait?form=coordinator&since={fp_awake}', token=c_tok)
+        self.assertEqual(200, cw_na.status, cw_na.data)
+        self.assertIs(True, cw_na.data['changed'])
+        na_rows = cw_na.data['triggers']['agent-not-awake']
+        self.assertEqual([w_actor], [r['actor'] for r in na_rows])
+        self.assertEqual('window-closed', na_rows[0]['reason'])
+
+        # Clearing w_lane back to awake restores exact baseline fingerprint
+        self.request('POST', '/v1/agents/me/wake-status', self._wake_payload(status='awake'), token=w_tok)
+        cw_back = self.request('GET', '/v1/agents/me/wait?form=coordinator', token=c_tok)
+        self.assertEqual(fp_awake, cw_back.data['fingerprint'])
+
+    def test_wake_latency_metrics_records_event_to_first_write(self):
+        """Test #8: live HTTP event->poll->dispatch->write episode + 20x5=100 episodes exact p50/p95/max + auth."""
+        admin, pid, (w_aid, w_actor, w_tok), _, _, other_uid = self._setup_project_and_agents()
+        tid = f'{pid}-t-lat'
+        self.backend.state['tasks'][tid] = {
+            'id': tid, 'project_id': pid, 'title': 'Latency tracked task',
+            'status': 'in_progress', 'assignee': w_actor, 'review_state': 'none',
+        }
+
+        # Live end-to-end episode via HTTP routes: comment -> /me/next -> /me/wake-status -> worker comment
+        r_ev = self.request('POST', f'/v1/projects/{pid}/tasks/{tid}/comments',
+                            {'text': 'Coordinator direction'}, token=admin, key='lat-dir-1')
+        self.assertEqual(201, r_ev.status, r_ev.data)
+        self.assertEqual(200, self.request('GET', '/v1/agents/me/next', token=w_tok).status)
+        now_z = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+        self.assertEqual(200, self.request('POST', '/v1/agents/me/wake-status',
+                                           self._wake_payload(last_wake_at=now_z), token=w_tok).status)
+        r_fw = self.request('POST', f'/v1/projects/{pid}/tasks/{tid}/comments',
+                            {'text': 'Worker ack'}, token=w_tok, key='lat-ack-1')
+        self.assertEqual(201, r_fw.status, r_fw.data)
+
+        rm1 = self.request('GET', f'/v1/projects/{pid}/wake-metrics', token=admin)
+        self.assertEqual(200, rm1.status, rm1.data)
+        self.assertEqual(1, rm1.data['by_kind']['comment-or-note']['completed'])
+        ep0 = rm1.data['recent'][-1]
+        self.assertEqual('completed', ep0['outcome'])
+        self.assertIsNotNone(ep0['t_event'])
+        self.assertIsNotNone(ep0['t_polled'])
+        self.assertIsNotNone(ep0['t_dispatched'])
+        self.assertIsNotNone(ep0['t_first_write'])
+        self.assertIsInstance(ep0['latency_ms'], int)
+
+        # Auth boundaries: plain worker gets 403 on project wake-metrics; non-owner gets 404 on agent wake-metrics
+        self.assertEqual(403, self.request('GET', f'/v1/projects/{pid}/wake-metrics', token=w_tok).status)
+        other_tok, _, _ = self.login('other-dev', 'OtherPass!12345')
+        self.assertEqual(403, self.request('GET', f'/v1/projects/{pid}/wake-metrics', token=other_tok).status)
+        self.assertEqual(404, self.request('GET', f'/v1/agents/{w_aid}/wake-metrics', token=other_tok).status)
+
+        # Record 20 deterministic episodes x 5 kinds = 100 episodes on a fresh project and verify exact percentiles
+        import wake_metrics
+        pid2 = self.create_project(admin, 'WakeMetrics100')
+        pdir2 = self.service.store.path.parent / 'wake-metrics' / pid2
+        base_dt = datetime(2026, 12, 1, 12, 0, 0, tzinfo=timezone.utc)
+        expected_durs = {}
+        for k_idx, kind in enumerate(wake_metrics.EVENT_KINDS):
+            durs = []
+            for i in range(1, 21):
+                dur_ms = (k_idx + 1) * 1000 + i * 250
+                durs.append(dur_ms)
+                t0 = base_dt + timedelta(seconds=k_idx * 100 + i)
+                t1 = t0 + timedelta(milliseconds=dur_ms)
+                task_id = f'{pid2}-t-{k_idx}-{i}'
+                wake_metrics.record_event(pdir2, project=pid2, task=task_id, agent_id=w_aid,
+                                          event_kind=kind, t_event=t0)
+                wake_metrics.mark_polled(pdir2, project=pid2, agent_id=w_aid, tasks=[task_id],
+                                         t_polled=t0 + timedelta(milliseconds=100))
+                wake_metrics.mark_dispatched(pdir2, project=pid2, agent_id=w_aid,
+                                             t_dispatched=t0 + timedelta(milliseconds=200))
+                wake_metrics.mark_first_write(pdir2, project=pid2, task=task_id, agent_id=w_aid,
+                                              t_first_write=t1)
+            expected_durs[kind] = durs
+
+        rm2 = self.request('GET', f'/v1/projects/{pid2}/wake-metrics', token=admin)
+        self.assertEqual(200, rm2.status, rm2.data)
+        self.assertEqual(100, rm2.data['total_episodes'])
+        self.assertEqual(100, rm2.data['completed_episodes'])
+        for kind, durs in expected_durs.items():
+            stats = rm2.data['by_kind'][kind]
+            self.assertEqual(20, stats['completed'])
+            self.assertEqual(waits.nearest_rank_percentile(durs, 50), stats['p50_ms'])
+            self.assertEqual(waits.nearest_rank_percentile(durs, 95), stats['p95_ms'])
+            self.assertEqual(max(durs), stats['max_ms'])
+
+        # Owner read of agent wake-metrics succeeds
+        rma = self.request('GET', f'/v1/agents/{w_aid}/wake-metrics', token=admin)
+        self.assertEqual(200, rma.status, rma.data)
+        self.assertGreaterEqual(rma.data['completed_episodes'], 1)
+
+
+class NearestRankPercentileTests(unittest.TestCase):
+    def test_nearest_rank_percentile_shared_helper(self):
+        self.assertIsNone(waits.nearest_rank_percentile([], 50))
+        self.assertEqual(42, waits.nearest_rank_percentile([42], 95))
+        vals = list(range(10, 210, 10))  # 20 values: 10..200
+        self.assertEqual(100, waits.nearest_rank_percentile(reversed(vals), 50))
+        self.assertEqual(190, waits.nearest_rank_percentile(reversed(vals), 95))
+        self.assertEqual(200, waits.nearest_rank_percentile(vals, 100))
+        # Non-exact ranks must use ceiling (nearest-rank), not floor:
+        self.assertEqual(30, waits.nearest_rank_percentile([10, 20, 30, 40, 50], 50))
+        self.assertEqual(100, waits.nearest_rank_percentile(list(range(10, 110, 10)), 95))
+
+
+class WakePathR2ReassignAndNamedReviewTests(ServerHarness):
+    """Fail-on-r1 regression tests for codexrev M7 (durable reassignment ack) and M11 (shared named-review predicate)."""
+
+    _setup_project_and_agents = WakePathProjectionTests._setup_project_and_agents
+
+    def test_m7_durable_history_clears_reassigned_away_notice(self):
+        import http_service
+        import task_assignment
+        from types import SimpleNamespace
+        notice = task_assignment.make_notice({
+            'schema_version': 1, 'operation_id': 'op-m7-1', 'task': 'p-t',
+            'expected_assignee': 'a', 'assignee': 'b', 'reason': 'handoff',
+            'allow_pending_review': False, 'allow_held_slot': False,
+        }, project='p', assigned_by='coord', at='2026-12-01T10:00:00Z')
+        issue = {
+            'id': 'p-t', 'assignee': 'b', 'status': 'in_progress',
+            'comments': [{'id': 'c1', 'author': 'coord', 'text': task_assignment.body(notice)}],
+        }
+        handler = SimpleNamespace(backend=http_service.EndpointBackend.__new__(http_service.EndpointBackend))
+        # Before former holder comments: notice is pending
+        row_before = dict(issue, assignment_notices=task_assignment.notices(issue, 'p', None))
+        self.assertIsNotNone(http_service.ApiHandler._reassigned_away_notice(handler, row_before, 'a'))
+        self.assertFalse(row_before['assignment_notices']['items'][0]['acked_by_from'])
+        # After former holder comments in durable history: BOTH acked_by_from AND direct comments clear STOP
+        issue['comments'].append({
+            'id': 'c2', 'author': 'a', 'text': 'Handoff acknowledged', 'created_at': '2026-12-01T10:05:00Z',
+        })
+        row_after = dict(issue, assignment_notices=task_assignment.notices(issue, 'p', None))
+        self.assertTrue(row_after['assignment_notices']['items'][0]['acked_by_from'])
+        self.assertIsNone(http_service.ApiHandler._reassigned_away_notice(handler, row_after, 'a'))
+        # Even when queue_item carries only assignment_notices (canonical work projection, no comments list):
+        row_queue_only = {
+            'id': 'p-t', 'assignee': 'b', 'status': 'in_progress',
+            'assignment_notices': row_after['assignment_notices']['items'],
+        }
+        self.assertIsNone(http_service.ApiHandler._reassigned_away_notice(handler, row_queue_only, 'a'))
+
+    def test_m11_named_review_wait_matches_next_independence_and_prior_rec(self):
+        admin, pid, (w_aid, w_actor, w_tok), (r_aid, r_actor, r_tok), _, other_uid = self._setup_project_and_agents()
+        # r_actor and w_actor are sibling agents of the SAME owner (admin): NOT independent!
+        t_sibling = f'{pid}-m11-sibling'
+        self.backend.state['tasks'][t_sibling] = {
+            'id': t_sibling, 'project_id': pid, 'title': 'Sibling delivery',
+            'status': 'in_progress', 'assignee': r_actor,
+            'review_state': 'awaiting-review',
+            'pending_review_requests': [{'request': 'rr-sib', 'reviewer': w_actor, 'contribution': 'c-sib'}],
+        }
+        # Independent delivery already recommended by w_actor's party: also suppressed on BOTH next and wait
+        other_tok, _, _ = self.login('other-dev', 'OtherPass!12345')
+        created = self.request('POST', f'/v1/projects/{pid}/tasks', {'title': 'Already recommended'}, token=admin, key='m11-create-1')
+        self.assertEqual(201, created.status, created.data)
+        t_recd = (created.data.get('task') or created.data)['id']
+        self.backend.state['tasks'][t_recd]['assignee'] = other_uid
+        self.backend.state['tasks'][t_recd]['status'] = 'in_progress'
+        r_c = self.request('POST', f'/v1/projects/{pid}/tasks/{t_recd}/reviews', {
+            'operation': 'contribute', 'base_commit': '0' * 40, 'commit': '1' * 40,
+            'bundle_sha256': 'a' * 64, 'summary': 'impl', 'supersedes': None,
+        }, token=other_tok, key='m11-contrib-1')
+        self.assertEqual(201, r_c.status, r_c.data)
+        cid = (r_c.data.get('contribution') or r_c.data.get('record') or r_c.data).get('id')
+        r_rec = self.request('POST', f'/v1/projects/{pid}/tasks/{t_recd}/reviews', {
+            'operation': 'recommend', 'contribution': cid, 'commit': '1' * 40,
+            'verdict': 'approve', 'summary': 'lgtm', 'items': [],
+        }, token=w_tok, key='m11-rec-1')
+        self.assertEqual(201, r_rec.status, r_rec.data)
+        self.backend.state['tasks'][t_recd]['pending_review_requests'] = [
+            {'request': 'rr-rec', 'reviewer': w_actor, 'contribution': cid}
+        ]
+        # Independent delivery with no prior recommendation: surfaced on BOTH next and wait
+        t_valid = f'{pid}-m11-valid'
+        self.backend.state['tasks'][t_valid] = {
+            'id': t_valid, 'project_id': pid, 'title': 'Independent review',
+            'status': 'in_progress', 'assignee': other_uid,
+            'review_state': 'awaiting-review',
+            'pending_review_requests': [{'request': 'rr-ok', 'reviewer': w_actor, 'contribution': 'c-ok'}],
+        }
+        nxt = self.request('GET', '/v1/agents/me/next', token=w_tok)
+        wt = self.request('GET', '/v1/agents/me/wait', token=w_tok)
+        self.assertEqual((nxt.status, wt.status), (200, 200))
+        nxt_rev = [a.get('task') for a in nxt.data['next_actions'] if a.get('kind') == 'review-requested']
+        wt_ids = [i.get('task') for i in wt.data['items']]
+        self.assertEqual(nxt_rev, [t_valid])
+        self.assertIn(t_valid, wt_ids)
+        self.assertNotIn(t_sibling, wt_ids)
+        self.assertNotIn(t_recd, wt_ids)
+
+
+class WakePathR2VisibilityAndPrivacyTests(ServerHarness):
+    """Fail-on-r1 regression tests for codexrev M3 (former-project metrics), M12 (project no-response), and S7 (CAP_READ queue)."""
+
+    _setup_project_and_agents = WakePathProjectionTests._setup_project_and_agents
+
+    def test_m3_agent_wake_metrics_intersects_caller_visible_projects(self):
+        import wake_metrics
+        admin = self.admin_token()
+        owner_uid = self.create_account(admin, 'owner-m3', 'OwnerM3!12345')
+        owner_tok, _, _ = self.login('owner-m3', 'OwnerM3!12345')
+        p_keep = self.create_project(admin, 'KeepProj')
+        p_lost = self.create_project(admin, 'LostProj')
+        for p in (p_keep, p_lost):
+            r = self.request('PUT', f'/v1/projects/{p}/members/{owner_uid}', {'role': 'owner'}, token=admin)
+            self.assertEqual(200, r.status, r.data)
+        # owner-m3 creates an agent with BOTH projects
+        r_ag = self.request('POST', '/v1/agents', {
+            'name': 'm3-agent', 'role': 'worker', 'projects': [p_keep, p_lost],
+            'scopes': ['read', 'tasks', 'records', 'checkpoints', 'reviews'],
+        }, token=owner_tok)
+        self.assertEqual(201, r_ag.status, r_ag.data)
+        aid = r_ag.data['agent']['id']
+        # Record 1 episode in p_keep and 1 episode in p_lost
+        for p in (p_keep, p_lost):
+            pdir = self.service.store.path.parent / 'wake-metrics' / p
+            wake_metrics.record_event(pdir, project=p, task=f'{p}-t1', agent_id=aid,
+                                      event_kind='assignment', t_event='2026-12-01T10:00:00Z')
+        # Before removal: owner sees both episodes (2)
+        m_before = self.request('GET', f'/v1/agents/{aid}/wake-metrics', token=owner_tok)
+        self.assertEqual(200, m_before.status, m_before.data)
+        self.assertEqual(2, m_before.data['total_episodes'])
+        # Remove owner-m3 from p_lost (agent's persisted projects list still holds p_lost!)
+        r_del = self.request('DELETE', f'/v1/projects/{p_lost}/members/{owner_uid}', token=admin)
+        self.assertEqual(200, r_del.status, r_del.data)
+        # After removal: owner MUST ONLY see p_keep's episode (1), NEVER p_lost!
+        m_after = self.request('GET', f'/v1/agents/{aid}/wake-metrics', token=owner_tok)
+        self.assertEqual(200, m_after.status, m_after.data)
+        self.assertEqual(1, m_after.data['total_episodes'])
+        self.assertEqual([p_keep], [e['project'] for e in m_after.data['recent']])
+
+    def test_m12_project_agent_views_match_owner_copilot_no_response(self):
+        admin, pid, (w_aid, w_actor, w_tok), _, _, _ = self._setup_project_and_agents()
+        po_uid = self.create_account(admin, 'po-m12', 'PoM12!12345')
+        po_tok, _, _ = self.login('po-m12', 'PoM12!12345')
+        r_po = self.request('PUT', f'/v1/projects/{pid}/members/{po_uid}', {'role': 'owner'}, token=admin)
+        self.assertEqual(200, r_po.status, r_po.data)
+        # Give w_actor actionable work in pid
+        tid = f'{pid}-m12-act'
+        self.backend.state['tasks'][tid] = {
+            'id': tid, 'project_id': pid, 'title': 'Actionable work',
+            'status': 'in_progress', 'assignee': w_actor, 'review_state': 'none',
+        }
+        now_dt = datetime.now(timezone.utc)
+        old_wake = (now_dt - timedelta(minutes=15)).strftime('%Y-%m-%dT%H:%M:%SZ')
+        r_ws = self.request('POST', '/v1/agents/me/wake-status', {
+            'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+            'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 12,
+            'poll_seconds': 30, 'status': 'awake', 'reason': None,
+            'last_wake_at': old_wake, 'last_wake_fp': None, 'last_tool_at': None,
+        }, token=w_tok)
+        self.assertEqual(200, r_ws.status, r_ws.data)
+        owner_view = self.request('GET', f'/v1/agents/{w_aid}', token=admin)
+        proj_list = self.request('GET', f'/v1/projects/{pid}/agents', token=po_tok)
+        proj_detail = self.request('GET', f'/v1/projects/{pid}/agents/{w_aid}', token=po_tok)
+        self.assertEqual((owner_view.status, proj_list.status, proj_detail.status), (200, 200, 200))
+        self.assertEqual('copilot-no-response', owner_view.data['wake']['wake_reason'])
+        item = next(x for x in proj_list.data['items'] if x['id'] == w_aid)
+        self.assertEqual('not-awake', item['wake_state'])
+        self.assertEqual('copilot-no-response', item['wake_reason'])
+        self.assertEqual('not-awake', proj_detail.data['agent']['wake_state'])
+        self.assertEqual('copilot-no-response', proj_detail.data['agent']['wake_reason'])
+        # Strict 5-field privacy boundary preserved
+        self.assertNotIn('on_work', item)
+        self.assertNotIn('watching', proj_detail.data['agent'])
+
+    def test_s7_public_project_queue_strips_routing_only_fields(self):
+        admin, pid, (_, w_actor, _), _, _, other_uid = self._setup_project_and_agents()
+        other_tok, _, _ = self.login('other-dev', 'OtherPass!12345')
+        tid = f'{pid}-s7-q'
+        self.backend.state['tasks'][tid] = {
+            'id': tid, 'project_id': pid, 'title': 'Queue task',
+            'status': 'in_progress', 'assignee': other_uid, 'review_state': 'awaiting-review',
+            'pending_review_requests': [{'request': 'rr-s7', 'reviewer': w_actor, 'contribution': 'c-s7', 'summary': 'private'}],
+            'assignment_notices': [{'operation_id': 'op-s7', 'from': w_actor, 'to': other_uid, 'reason': 'internal'}],
+        }
+        q = self.request('GET', f'/v1/projects/{pid}/queue', token=other_tok)
+        self.assertEqual(200, q.status, q.data)
+        row = next(x for x in q.data['items'] if x['id'] == tid)
+        self.assertNotIn('pending_review_requests', row)
+        self.assertNotIn('assignment_notices', row)
+
+
+class WakePathR2SidecarFilesTests(unittest.TestCase):
+    """Fail-on-r1 regression tests for codexrev M8 (short write + no-fcntl exclusion), M9 (dir boundary), S1 (422 enum types), S2 (cache coherence)."""
+
+    def _payload(self, **overrides):
+        base = {
+            'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+            'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 6,
+            'poll_seconds': 60, 'status': 'awake',
+        }
+        base.update(overrides)
+        return base
+
+    def test_m8_short_write_loops_and_failed_write_discards_temp(self):
+        import tempfile, os, wake_status as ws, wake_metrics as wm
+        from unittest.mock import patch
+        real_write = os.write
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            s = ws.WakeStatusStore(root)
+            s.write('a', self._payload())
+            wm.record_event(root, project='p', task='t1', agent_id='a', event_kind='assignment')
+            # Partial os.write (half buffer per call) MUST loop and publish complete valid JSON
+            with patch.object(os, 'write', side_effect=lambda fd, b: real_write(fd, b[:max(1, len(b) // 2)])):
+                s.write('a', self._payload(watching=False))
+                wm.record_event(root, project='p', task='t2', agent_id='a', event_kind='assignment')
+            rec = ws.WakeStatusStore(root).read('a')
+            self.assertIsNotNone(rec)
+            self.assertFalse(rec['watching'])
+            self.assertEqual(2, len(wm.load_entries(root, 'p')))
+            # Zero-byte os.write MUST fail cleanly, discard temp file, and keep previous valid sidecar intact
+            with patch.object(os, 'write', return_value=0):
+                with self.assertRaises(OSError):
+                    s.write('a', self._payload(watching=True))
+                with self.assertRaises(OSError):
+                    wm.record_event(root, project='p', task='t3', agent_id='a', event_kind='assignment')
+            self.assertFalse(ws.WakeStatusStore(root).read('a')['watching'])
+            self.assertEqual(2, len(wm.load_entries(root, 'p')))
+            self.assertEqual([], list((root / ws.DIRECTORY).glob('*.tmp')))
+            self.assertEqual([], list((root / wm.DIRECTORY).glob('*.tmp')))
+
+    def test_m8_no_fcntl_concurrent_writers_preserve_all_events(self):
+        import os, tempfile, sys, subprocess, types, wake_status as ws, wake_metrics as wm
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1. Without EITHER fcntl OR msvcrt: refuse BEFORE acknowledging any write and
+            # leave zero cwd-relative or sidecar .excl markers (r3 M8).
+            cwd_before = os.getcwd()
+            other_cwd = root / 'other_cwd'
+            other_cwd.mkdir()
+            try:
+                os.chdir(other_cwd)
+                with patch.dict(sys.modules, {'fcntl': None, 'msvcrt': None}):
+                    with self.assertRaises(ws.WakeStatusLockUnsupported):
+                        ws.WakeStatusStore(root).write('a', self._payload())
+                    with self.assertRaises(TimeoutError):
+                        wm.record_event(root, project='p', task='t1', agent_id='a', event_kind='assignment')
+                self.assertEqual([], list(other_cwd.iterdir()), 'No lock marker may be created in process cwd')
+                self.assertEqual([], list((root / ws.DIRECTORY).glob('*.excl')))
+                self.assertEqual([], list((root / wm.DIRECTORY).glob('*.excl')))
+            finally:
+                os.chdir(cwd_before)
+
+            # 2. Windows msvcrt path (fcntl=None OR stub fcntl lacking flock/LOCK_NB, msvcrt present):
+            # capability check ignores stub fcntl and locks actual sidecar file, never cwd (ci-windows).
+            locked_fds = []
+            fake_msvcrt = types.SimpleNamespace(
+                LK_NBLCK=1,
+                LK_UNLCK=0,
+                locking=lambda fd, mode, nbytes: locked_fds.append((fd, mode, nbytes)),
+            )
+            stub_fcntl = types.SimpleNamespace()  # simulates stub fcntl injected by other tests on Windows
+            for fake_fcntl in (None, stub_fcntl):
+                locked_fds.clear()
+                with patch.dict(sys.modules, {'fcntl': fake_fcntl, 'msvcrt': fake_msvcrt}):
+                    rec, wrote = ws.WakeStatusStore(root).write(
+                        'a', self._payload(watching=(fake_fcntl is None)),
+                    )
+                    self.assertTrue(wrote)
+                self.assertEqual(2, len(locked_fds))
+                self.assertEqual((1, 1), (locked_fds[0][1], locked_fds[0][2]))
+                self.assertEqual((0, 1), (locked_fds[1][1], locked_fds[1][2]))
+
+            # 3. Real 2-process OS lock concurrency (flock on POSIX, msvcrt on Windows) + crash release.
+            root2 = root / 'p2_dir'
+            root2.mkdir()
+            code = (
+                "import sys, wake_metrics as wm; from pathlib import Path; "
+                "wm.LOCK_BUDGET_SECONDS = 10.0; "
+                "root, pfx = Path(sys.argv[1]), sys.argv[2]; "
+                "[wm.record_event(root, project='p2', task=f'{pfx}-{i}', agent_id='a', event_kind='assignment') for i in range(4)]"
+            )
+            env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parent.parent))
+            procs = [
+                (
+                    pfx,
+                    subprocess.Popen(
+                        [sys.executable, '-c', code, str(root2), pfx],
+                        env=env,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                    ),
+                )
+                for pfx in ('p1', 'p2')
+            ]
+            for pfx, proc in procs:
+                out, err = proc.communicate(timeout=30)
+                self.assertEqual(
+                    0,
+                    proc.returncode,
+                    f'concurrent writer child {pfx} exited {proc.returncode}; stdout={out!r}; stderr={err!r}',
+                )
+            self.assertEqual(8, len(wm.load_entries(root2, 'p2')))
+
+            # Crash release: child holds lock and calls os._exit(0); parent immediately reacquires.
+            crash_code = (
+                "import os, sys, wake_status as ws\n"
+                "from pathlib import Path\n"
+                "p = Path(sys.argv[1])\n"
+                "with ws._open_verified_dir(p, ws.DIRECTORY, create=True) as (d, dfd):\n"
+                "    with ws._agent_file_lock(d / 'c.lock', dir_fd=dfd, leaf_name='c.lock', budget=0.5):\n"
+                "        os._exit(0)\n"
+            )
+            cproc = subprocess.run(
+                [sys.executable, '-c', crash_code, str(root2)],
+                env=env,
+                timeout=15,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(
+                0,
+                cproc.returncode,
+                f'crash-release child exited {cproc.returncode}; stdout={cproc.stdout!r}; stderr={cproc.stderr!r}',
+            )
+            rec2, wrote2 = ws.WakeStatusStore(root2).write('c', self._payload())
+            self.assertTrue(wrote2)
+            self.assertEqual('c', rec2['agent_id'])
+
+    def test_r3_m9_dir_fd_anchored_and_private_permissions_enforced(self):
+        import os, stat as stat_mod, tempfile, wake_status as ws
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dest = root / ws.DIRECTORY
+            dest.mkdir(mode=0o755)
+            os.chmod(dest, 0o755)
+            if os.name == 'posix':
+                self.assertTrue(ws._SUPPORTS_DIR_FD, 'POSIX host must detect dir_fd support')
+                with ws._open_verified_dir(root, ws.DIRECTORY, create=True) as (target, dfd):
+                    self.assertEqual(dest, target)
+                    self.assertIsInstance(dfd, int)
+                    self.assertEqual(0o700, stat_mod.S_IMODE(os.fstat(dfd).st_mode))
+                self.assertEqual(0o700, stat_mod.S_IMODE(dest.stat().st_mode))
+                # fchmod failure MUST refuse the write (never swallowed).
+                with patch.object(os, 'fchmod', side_effect=PermissionError('denied')):
+                    with self.assertRaises(PermissionError):
+                        ws.WakeStatusStore(root).write('a', self._payload())
+            else:
+                with ws._open_verified_dir(root, ws.DIRECTORY, create=True) as (target, dfd):
+                    self.assertEqual(dest, target)
+                    self.assertIsNone(dfd)
+
+    def test_m9_refuses_symlinked_sidecar_directory_without_chmod(self):
+        import tempfile, os, stat as stat_mod, wake_status as ws, wake_metrics as wm
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            outside = root / 'outside'
+            outside.mkdir()
+            os.chmod(outside, 0o755)
+            before_mode = stat_mod.S_IMODE(os.stat(outside).st_mode)
+            store_dir = root / 'store'
+            store_dir.mkdir()
+            try:
+                (store_dir / ws.DIRECTORY).symlink_to(outside, target_is_directory=True)
+                (store_dir / wm.DIRECTORY).symlink_to(outside, target_is_directory=True)
+            except OSError as exc:
+                self.skipTest(f'symlink creation not permitted in this environment: {exc}')
+            s = ws.WakeStatusStore(store_dir)
+            with self.assertRaises(OSError):
+                s.write('a', self._payload())
+            # Outside directory permissions MUST NOT be modified!
+            self.assertEqual(before_mode, stat_mod.S_IMODE(os.stat(outside).st_mode))
+            self.assertIsNone(s.read('a'))
+            with self.assertRaises(OSError):
+                wm.record_event(store_dir, project='p', task='t1', agent_id='a', event_kind='assignment')
+            self.assertEqual([], wm.load_entries(store_dir, 'p'))
+
+    def test_s1_non_scalar_enum_fields_raise_value_error(self):
+        import wake_status as ws
+        for field in ('client_kind', 'on_work', 'status'):
+            for bad in ([], {}, 123):
+                with self.subTest(field=field, bad=bad):
+                    with self.assertRaises(ValueError):
+                        ws.validate_payload(self._payload(**{field: bad}))
+
+    def test_s2_instance_cache_coherent_across_concurrent_stores(self):
+        import tempfile, wake_status as ws
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            a = ws.WakeStatusStore(root)
+            b = ws.WakeStatusStore(root)
+            a.write('a', self._payload(watching=True), now=1800000000)
+            b.write('a', self._payload(watching=False), now=1800000001)
+            # Instance A MUST immediately observe instance B's write
+            self.assertFalse(a.read('a')['watching'])
+            # And an identical write to A with watching=True MUST NOT falsely throttle against stale cache
+            rec, wrote = a.write('a', self._payload(watching=True), now=1800000002)
+            self.assertTrue(wrote)
+            self.assertTrue(rec['watching'])
+            self.assertTrue(b.read('a')['watching'])
+
+
+class WakePathR2MetricsAndUpgradeTests(ServerHarness):
+    """Fail-on-r1 regression tests for codexrev M10 (committed dedup + polled dispatch), M13 (mixed upgrade wait), and S3 (no-op skips write)."""
+
+    _setup_project_and_agents = WakePathProjectionTests._setup_project_and_agents
+
+    def test_m10_idempotent_comment_replay_records_once_and_dispatch_requires_poll(self):
+        import tempfile, wake_metrics as wm
+        admin, pid, (w_aid, w_actor, w_tok), _, _, _ = self._setup_project_and_agents()
+        tid = f'{pid}-m10-c'
+        self.backend.state['tasks'][tid] = {
+            'id': tid, 'project_id': pid, 'title': 'M10 task',
+            'status': 'in_progress', 'assignee': w_actor, 'review_state': 'none',
+        }
+        replies = [
+            self.request('POST', f'/v1/projects/{pid}/tasks/{tid}/comments',
+                         {'text': 'Idempotent direction'}, token=admin, key='m10-idem-1')
+            for _ in range(2)
+        ]
+        self.assertEqual([201, 201], [r.status for r in replies])
+        self.assertEqual(replies[0].data['comment']['id'], replies[1].data['comment']['id'])
+        ms = self.request('GET', f'/v1/projects/{pid}/wake-metrics', token=admin)
+        self.assertEqual(200, ms.status, ms.data)
+        self.assertEqual(1, ms.data['by_kind']['comment-or-note']['count'])
+
+        # Dispatch must NOT stamp unpolled episode or pre-event timestamp; MUST stamp polled episode in order
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            wm.record_event(root, project='p', task='t1', agent_id='a', event_kind='assignment',
+                            t_event='2026-12-01T10:00:00Z', episode_id='ep-1')
+            # Deduplication on identical episode_id
+            wm.record_event(root, project='p', task='t1', agent_id='a', event_kind='assignment',
+                            t_event='2026-12-01T10:00:00Z', episode_id='ep-1')
+            self.assertEqual(1, len(wm.load_entries(root, 'p')))
+            # Unpolled + old timestamp -> 0 stamped
+            self.assertEqual(0, wm.mark_dispatched(root, project='p', agent_id='a', t_dispatched='2026-12-01T09:55:00Z'))
+            self.assertEqual(0, wm.mark_dispatched(root, project='p', agent_id='a', t_dispatched='2026-12-01T10:05:00Z'))
+            self.assertIsNone(wm.load_entries(root, 'p')[0]['t_dispatched'])
+            # Poll at 10:01 -> old dispatch at 10:00:30 still ignored, dispatch at 10:02 stamps!
+            self.assertEqual(1, wm.mark_polled(root, project='p', agent_id='a', tasks=['t1'], t_polled='2026-12-01T10:01:00Z'))
+            self.assertEqual(0, wm.mark_dispatched(root, project='p', agent_id='a', t_dispatched='2026-12-01T10:00:30Z'))
+            self.assertEqual(1, wm.mark_dispatched(root, project='p', agent_id='a', t_dispatched='2026-12-01T10:02:00Z'))
+            self.assertEqual('2026-12-01T10:02:00.000Z', wm.load_entries(root, 'p')[0]['t_dispatched'])
+
+    def test_m13_mixed_upgrade_multi_project_coordinator_wait(self):
+        import http_service, waiting
+        from types import SimpleNamespace
+        # Baseline 4e3e4c79 coordinator_view omits optional 'agent-not-awake' group
+        base_triggers = {k: [] for k in waiting.COORDINATOR_TRIGGERS if k != 'agent-not-awake'}
+        base_view = {'schema': waiting.WAIT_SCHEMA, 'form': 'coordinator',
+                     'triggers': base_triggers, 'items': [], 'fingerprint': waiting.digest({'triggers': {}})}
+        handler = SimpleNamespace(
+            backend=SimpleNamespace(coordinator_wait=lambda *a, **kw: dict(base_view)),
+            service=SimpleNamespace(check_authority=lambda *a: None, _now=lambda: 1800000000),
+            _notes_waking=lambda p: [], _fold_notes=lambda *a: None, WAIT_TIMEOUT_MAX=60,
+        )
+        ctx = SimpleNamespace(principal=None)
+        for projects in (['p'], ['p', 'q']):
+            with self.subTest(projects=projects):
+                view = http_service.ApiHandler._coordinator_pass(handler, ctx, {'id': 'a', 'projects': projects}, 15, False, None)
+                self.assertEqual([], view['items'])
+        # Missing a REQUIRED group MUST still raise KeyError
+        broken = dict(base_view, triggers={k: v for k, v in base_triggers.items() if k != 'awaiting-review'})
+        handler_bad = SimpleNamespace(
+            backend=SimpleNamespace(coordinator_wait=lambda *a, **kw: dict(broken)),
+            service=handler.service, _notes_waking=lambda p: [], _fold_notes=lambda *a: None, WAIT_TIMEOUT_MAX=60,
+        )
+        with self.assertRaises(KeyError):
+            http_service.ApiHandler._coordinator_pass(handler_bad, ctx, {'id': 'a', 'projects': ['p', 'q']}, 15, False, None)
+
+    def test_s3_throttled_status_and_noop_metrics_skip_disk_writes(self):
+        import os, tempfile, wake_metrics as wm
+        from unittest.mock import patch
+        _, pid, (_, _, w_tok), _, _, _ = self._setup_project_and_agents()
+        body = {
+            'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+            'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 6,
+            'poll_seconds': 60, 'status': 'awake', 'last_wake_at': '2026-12-01T10:05:00Z',
+        }
+        with patch.object(wm, 'mark_dispatched', return_value=0) as mark:
+            r1 = self.request('POST', '/v1/agents/me/wake-status', body, token=w_tok)
+            r2 = self.request('POST', '/v1/agents/me/wake-status', body, token=w_tok)
+        self.assertEqual([200, 200], [r1.status, r2.status])
+        self.assertEqual([True, False], [r1.data['wrote'], r2.data['wrote']])
+        self.assertEqual(1, mark.call_count)
+
+        # Direct no-op metrics mutations MUST NOT call os.replace
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            wm.record_event(root, project='p', task='t1', agent_id='a', event_kind='assignment',
+                            t_event='2026-12-01T10:00:00Z', episode_id='ep-s3')
+            with patch.object(os, 'replace', wraps=os.replace) as rep:
+                self.assertEqual(0, wm.mark_polled(root, project='p', agent_id='a', tasks=['other'], t_polled='2026-12-01T10:01:00Z'))
+                self.assertEqual(0, wm.mark_dispatched(root, project='p', agent_id='a', t_dispatched='2026-12-01T10:02:00Z'))
+                wm.record_event(root, project='p', task='t1', agent_id='a', event_kind='assignment',
+                                t_event='2026-12-01T10:00:00Z', episode_id='ep-s3')
+                self.assertEqual(0, rep.call_count)
+
+
+class WakePathR3Tests(ServerHarness):
+    """r3 regression tests for codexrev r2 REQUEST CHANGES 01a239c1-9212."""
+
+    _setup_project_and_agents = WakePathProjectionTests._setup_project_and_agents
+
+    def test_r3_item7_dispatch_accounting_reauthorizes_removed_member(self):
+        """Item 7 (authorization): wake-status POST must not stamp episodes in a former project."""
+        from unittest.mock import patch
+        import http_service, wake_metrics as wm
+        admin, pid, _, _, _, _ = self._setup_project_and_agents()
+        u_id = self.create_account(admin, 'm7owner', 'M7Owner!12345')
+        u_tok, _, _ = self.login('m7owner', 'M7Owner!12345')
+        self.assertEqual(200, self.request('PUT', f'/v1/projects/{pid}/members/{u_id}', {'role': 'contributor'}, token=admin).status)
+        r_a = self.request('POST', '/v1/agents', {'name': 'm7-w', 'projects': [pid], 'role': 'worker'}, token=u_tok)
+        self.assertEqual(201, r_a.status, r_a.data)
+        aid = r_a.data['agent']['id']
+        a_actor = r_a.data['agent']['actor']
+        a_tok = r_a.data['credential']['secret']
+        # Seed task held by a_actor -> comment records episode, then agent polls -> marks t_polled
+        tid = f'{pid}-m7-ep'
+        self.backend.state['tasks'][tid] = {
+            'id': tid, 'project_id': pid, 'title': 'Former project episode',
+            'status': 'in_progress', 'assignee': a_actor, 'review_state': 'none',
+        }
+        r_ev = self.request('POST', f'/v1/projects/{pid}/tasks/{tid}/comments',
+                            {'text': 'Coordinator ping'}, token=admin, key='m7-ep-0001')
+        self.assertEqual(201, r_ev.status, r_ev.data)
+        self.assertEqual(200, self.request('GET', '/v1/agents/me/next', token=a_tok).status)
+        before = self.request('GET', f'/v1/projects/{pid}/wake-metrics', token=admin).data['recent']
+        polled = [e for e in before if e.get('agent_id') == aid and e.get('task') == tid]
+        self.assertTrue(polled and polled[-1]['t_polled'] is not None and polled[-1]['t_dispatched'] is None, before)
+
+        # Remove owner's membership while leaving pid in the agent's stored projects list
+        self.assertEqual(200, self.request('DELETE', f'/v1/projects/{pid}/members/{u_id}', token=admin).status)
+        self.assertIn(pid, self.service.state['agents'][aid]['projects'])
+
+        # Agent posts a changed wake-status with last_wake_at: must NOT open or stamp pid's metrics!
+        seen_dirs = []
+        orig_dir = http_service.ApiHandler._wake_metrics_dir
+        def track_dir(handler_self, p):
+            seen_dirs.append(p)
+            return orig_dir(handler_self, p)
+        with patch.object(http_service.ApiHandler, '_wake_metrics_dir', track_dir):
+            r_ws = self.request('POST', '/v1/agents/me/wake-status', {
+                'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+                'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 6,
+                'poll_seconds': 60, 'status': 'awake', 'last_wake_at': http_service.now_iso(self.service._now() + 5),
+            }, token=a_tok)
+        self.assertEqual(200, r_ws.status, r_ws.data)
+        self.assertNotIn(pid, seen_dirs, 'Former project directory must never be resolved on wake-status POST')
+        after = self.request('GET', f'/v1/projects/{pid}/wake-metrics', token=admin).data['recent']
+        polled_after = [e for e in after if e.get('agent_id') == aid and e.get('task') == tid]
+        self.assertIsNone(polled_after[-1]['t_dispatched'], 'Former project episode must remain unstamped')
+
+    def test_r3_m10_mark_dispatched_rejects_legacy_poll_before_event(self):
+        """M10: require full event <= poll <= dispatch chronology even on legacy r1 records on disk."""
+        import json, tempfile, wake_metrics as wm
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Seed a legacy r1-shaped record on disk where t_polled < t_event
+            wm.record_event(root, project='p', task='t_bad', agent_id='a', event_kind='assignment',
+                            t_event=200, episode_id='ep-bad')
+            wm.record_event(root, project='p', task='t_ok', agent_id='a', event_kind='assignment',
+                            t_event=200, episode_id='ep-ok')
+            ep_file = root / wm.DIRECTORY / wm.FILENAME
+            doc = json.loads(ep_file.read_text(encoding='utf-8'))
+            for e in doc['entries']:
+                if e['task'] == 't_bad':
+                    e['t_polled'] = wm._iso_utc(100)  # legacy r1 poll < event
+                else:
+                    e['t_polled'] = wm._iso_utc(250)  # valid event <= poll
+            ep_file.write_text(json.dumps(doc), encoding='utf-8')
+
+            n = wm.mark_dispatched(root, project='p', agent_id='a', t_dispatched=300)
+            self.assertEqual(1, n, 'Only the record satisfying event <= poll <= dispatch may be stamped')
+            by_task = {e['task']: e for e in wm.load_entries(root, 'p')}
+            self.assertIsNone(by_task['t_bad']['t_dispatched'])
+            self.assertIsNotNone(by_task['t_ok']['t_dispatched'])
+
+    def test_r3_m12_claimable_work_project_agent_views_agree_with_owner(self):
+        """M12: open claimable task with spare claim capacity gives copilot-no-response in BOTH owner and project views."""
+        admin, pid, (w_aid, _w_actor, w_tok), _, _, _ = self._setup_project_and_agents()
+        po_uid = self.create_account(admin, 'po-r3-m12', 'PoR3M12!12345')
+        po_tok, _, _ = self.login('po-r3-m12', 'PoR3M12!12345')
+        self.assertEqual(200, self.request('PUT', f'/v1/projects/{pid}/members/{po_uid}', {'role': 'owner'}, token=admin).status)
+        tid = f'{pid}-r3-claimable'
+        self.backend.state['tasks'][tid] = {
+            'id': tid, 'project_id': pid, 'title': 'Open claimable work',
+            'status': 'open', 'assignee': None, 'claimable': True, 'review_state': 'none',
+        }
+        old_wake = (datetime.now(timezone.utc) - timedelta(minutes=15)).strftime('%Y-%m-%dT%H:%M:%SZ')
+        r_ws = self.request('POST', '/v1/agents/me/wake-status', {
+            'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+            'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 12,
+            'poll_seconds': 30, 'status': 'awake', 'reason': None,
+            'last_wake_at': old_wake, 'last_wake_fp': None, 'last_tool_at': None,
+        }, token=w_tok)
+        self.assertEqual(200, r_ws.status, r_ws.data)
+        owner_view = self.request('GET', f'/v1/agents/{w_aid}', token=admin)
+        proj_list = self.request('GET', f'/v1/projects/{pid}/agents', token=po_tok)
+        proj_detail = self.request('GET', f'/v1/projects/{pid}/agents/{w_aid}', token=po_tok)
+        self.assertEqual([200, 200, 200], [owner_view.status, proj_list.status, proj_detail.status])
+        list_row = next(a for a in proj_list.data['items'] if a['id'] == w_aid)
+        self.assertEqual('not-awake', owner_view.data['wake']['wake_state'])
+        self.assertEqual('copilot-no-response', owner_view.data['wake']['wake_reason'])
+        self.assertEqual('not-awake', list_row['wake_state'])
+        self.assertEqual('copilot-no-response', list_row['wake_reason'])
+        self.assertEqual('not-awake', proj_detail.data['agent']['wake_state'])
+        self.assertEqual('copilot-no-response', proj_detail.data['agent']['wake_reason'])
+        # Field boundary preserved (no owner-private knobs)
+        for bad in ('on_work', 'max_wakes_per_hour', 'poll_seconds', 'watching', 'last_wake_fp'):
+            self.assertNotIn(bad, list_row)
+            self.assertNotIn(bad, proj_detail.data['agent'])
+
+    def test_r3_m6_brief_caller_review_eligibility_for_self_sibling_and_independent(self):
+        """M6 (Kit contract): brief.review.caller_review_eligibility resolves self, same-owner sibling, and independent agent."""
+        admin, pid, (_w_aid, w_actor, w_tok), (_r_aid, _r_actor, r_tok), _, other_uid = self._setup_project_and_agents()
+        # Create a sibling agent owned by the SAME user as w_tok (admin)
+        r_sib = self.request('POST', '/v1/agents', {'name': 'w-sibling-m6', 'projects': [pid], 'role': 'worker'}, token=admin)
+        self.assertEqual(201, r_sib.status, r_sib.data)
+        sib_tok = r_sib.data['credential']['secret']
+        # Create an independent agent owned by a different user
+        ind_uid = self.create_account(admin, 'ind-owner-m6', 'IndOwnerM6!12345')
+        other_tok, _, _ = self.login('ind-owner-m6', 'IndOwnerM6!12345')
+        self.assertEqual(200, self.request('PUT', f'/v1/projects/{pid}/members/{ind_uid}', {'role': 'contributor'}, token=admin).status)
+        r_ind = self.request('POST', '/v1/agents', {'name': 'ind-worker-m6', 'projects': [pid], 'role': 'worker'}, token=other_tok)
+        self.assertEqual(201, r_ind.status, r_ind.data)
+        ind_tok = r_ind.data['credential']['secret']
+
+        # Create task assigned to w_actor and deliver a contribution
+        r_t = self.request('POST', f'/v1/projects/{pid}/tasks', {'title': 'M6 party test'}, token=admin)
+        self.assertEqual(201, r_t.status, r_t.data)
+        tid = (r_t.data.get('task') or r_t.data)['id']
+        self.backend.state['tasks'][tid]['assignee'] = w_actor
+        self.backend.state['tasks'][tid]['status'] = 'in_progress'
+        r_c = self.request('POST', f'/v1/projects/{pid}/tasks/{tid}/reviews', {
+            'operation': 'contribute', 'operation_id': 'm6-contrib-0001',
+            'repository': 'orchestra', 'base_commit': 'a' * 40, 'commit': 'b' * 40,
+            'delivery': {'kind': 'bundle', 'path': '/tmp/x.bundle', 'sha256': 'c' * 64},
+            'summary': 'Deliver M6 test contribution', 'supersedes': None, 'previous': None,
+        }, token=w_tok, key='m6-contrib-0001')
+        self.assertEqual(201, r_c.status, r_c.data)
+        cid = (r_c.data.get('contribution') or r_c.data.get('review') or {}).get('id') or r_c.data.get('comment_id')
+        self.assertTrue(cid, r_c.data)
+
+        # Self, sibling (same owner), and independent (different owner) read GET .../brief
+        b_self = self.request('GET', f'/v1/projects/{pid}/tasks/{tid}/brief', token=w_tok)
+        b_sib = self.request('GET', f'/v1/projects/{pid}/tasks/{tid}/brief', token=sib_tok)
+        b_ind = self.request('GET', f'/v1/projects/{pid}/tasks/{tid}/brief', token=ind_tok)
+        self.assertEqual([200, 200, 200], [b_self.status, b_sib.status, b_ind.status])
+        self.assertEqual({'contribution': cid, 'independent': False, 'same_party': True},
+                         b_self.data['review']['caller_review_eligibility'])
+        self.assertEqual({'contribution': cid, 'independent': False, 'same_party': True},
+                         b_sib.data['review']['caller_review_eligibility'])
+        self.assertEqual({'contribution': cid, 'independent': True, 'same_party': False},
+                         b_ind.data['review']['caller_review_eligibility'])
+
+    def test_r3_ci_contract_inline_wait_agent_not_awake_parity_and_fingerprint_change(self):
+        """PM ruling (ci-contract): server waiting.coordinator_view and standalone client._InlineWait agree on agent-not-awake."""
+        import client
+        import waiting
+        # 1. Payload WITHOUT agent-not-awake (older server / quiet board) -> identical empty-group view & fingerprint
+        empty_lanes = {'items': [{'lane': 'lane-a', 'actor': 'agent-a', 'held': []}]}
+        srv_empty = waiting.coordinator_view([], empty_lanes)
+        cli_empty = client._InlineWait.coordinator_view([], empty_lanes)
+        self.assertEqual(srv_empty, cli_empty)
+        self.assertEqual(srv_empty['fingerprint'], cli_empty['fingerprint'])
+        self.assertEqual([], cli_empty['triggers']['agent-not-awake'])
+
+        # 2. Payload WITH an agent-not-awake row -> identical view & fingerprint, AND standalone fingerprint CHANGES!
+        na_lanes = {
+            'items': [{
+                'lane': 'lane-a',
+                'actor': 'agent-a',
+                'held': [{'task': 'p1-t1', 'state': 'working'}],
+                'agent_not_awake': True,
+                'wake_reason': 'watch-off',
+                'not_awake_since': '2026-12-03T01:00:00Z',
+            }]
+        }
+        srv_na = waiting.coordinator_view([], na_lanes)
+        cli_na = client._InlineWait.coordinator_view([], na_lanes)
+        self.assertEqual(srv_na, cli_na)
+        self.assertEqual(srv_na['fingerprint'], cli_na['fingerprint'])
+        self.assertEqual(1, len(cli_na['triggers']['agent-not-awake']))
+        self.assertEqual('watch-off', cli_na['triggers']['agent-not-awake'][0]['reason'])
+        self.assertNotEqual(cli_empty['fingerprint'], cli_na['fingerprint'],
+                            'Standalone client fingerprint must change when agent-not-awake row appears')
+
+
+class WakePathR4Tests(ServerHarness):
+    """r4 regression pins for Opus review items (SHOULD-4/6/7, N8, MUST-2 TOCTOU)."""
+
+    _setup_project_and_agents = WakePathProjectionTests._setup_project_and_agents
+
+    def test_r4_should6_unchanged_resend_keeps_not_awake_since_and_wait_fingerprint_stable(self):
+        """MUST (PM ruling on Opus SHOULD-6): 300s unchanged re-sends keep not_awake_since and wait fingerprint fixed."""
+        import client
+        import waiting
+        admin, pid, (w_aid, w_actor, w_tok), _, (c_aid, _c_actor, c_tok), _ = self._setup_project_and_agents()
+        self.assertEqual(200, self.request('PUT', f'/v1/projects/{pid}/agents/{c_aid}/coordinator', {}, token=admin).status)
+        tid = f'{pid}-r4-s6'
+        self.backend.state['tasks'][tid] = {
+            'id': tid, 'project_id': pid, 'title': 'Stable not_awake_since task',
+            'status': 'in_progress', 'assignee': w_actor, 'review_state': 'none',
+        }
+        base_ts = datetime(2026, 12, 3, 1, 0, 0, tzinfo=timezone.utc).timestamp()
+        clock = [base_ts]
+        orig_now = self.service._now
+        self.service._now = lambda: clock[0]
+        try:
+            body = {
+                'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+                'watching': True, 'on_work': 'notify', 'max_wakes_per_hour': 6,
+                'poll_seconds': 30, 'status': 'awake', 'reason': None,
+                'last_wake_at': None, 'last_wake_fp': None, 'last_tool_at': None,
+            }
+            sinces_lanes = []
+            sinces_agents = []
+            fps = []
+            changed_flags = []
+            first_fp = None
+            for step in range(4):
+                clock[0] = base_ts + step * 301
+                r_ws = self.request('POST', '/v1/agents/me/wake-status', body, token=w_tok)
+                self.assertEqual(200, r_ws.status, r_ws.data)
+                lanes = self.request('GET', f'/v1/projects/{pid}/lanes', token=c_tok)
+                self.assertEqual(200, lanes.status, lanes.data)
+                row = next(l for l in lanes.data['items'] if l.get('actor') == w_actor)
+                self.assertTrue(row.get('agent_not_awake'))
+                self.assertEqual('auto-wake-disabled', row.get('wake_reason'))
+                sinces_lanes.append(row.get('not_awake_since'))
+
+                agents = self.request('GET', f'/v1/projects/{pid}/agents', token=admin)
+                self.assertEqual(200, agents.status, agents.data)
+                arow = next(a for a in agents.data['items'] if a['id'] == w_aid)
+                sinces_agents.append(arow.get('not_awake_since'))
+
+                q = '/v1/agents/me/wait?form=coordinator' + (f'&since={first_fp}' if first_fp else '')
+                w_res = self.request('GET', q, token=c_tok)
+                self.assertEqual(200, w_res.status, w_res.data)
+                fps.append(w_res.data['fingerprint'])
+                if first_fp is None:
+                    first_fp = w_res.data['fingerprint']
+                else:
+                    changed_flags.append(w_res.data.get('changed'))
+
+            self.assertEqual(['2026-12-03T01:00:00Z'] * 4, sinces_lanes)
+            self.assertEqual(['2026-12-03T01:00:00Z'] * 4, sinces_agents)
+            self.assertEqual(1, len(set(fps)), f'wait fingerprint must stay fixed across unchanged re-sends: {fps}')
+            self.assertEqual([False, False, False], changed_flags)
+
+            # A genuine reason change DOES advance not_awake_since and flips coordinator wait changed=True
+            clock[0] = base_ts + 1204
+            r_chg = self.request('POST', '/v1/agents/me/wake-status', dict(body, status='not-awake', reason='watch-off', watching=False), token=w_tok)
+            self.assertEqual(200, r_chg.status, r_chg.data)
+            lanes_after = self.request('GET', f'/v1/projects/{pid}/lanes', token=c_tok)
+            row_after = next(l for l in lanes_after.data['items'] if l.get('actor') == w_actor)
+            self.assertEqual('watch-off', row_after.get('wake_reason'))
+            self.assertEqual('2026-12-03T01:20:04Z', row_after.get('not_awake_since'))
+            w_after = self.request('GET', f'/v1/agents/me/wait?form=coordinator&since={first_fp}', token=c_tok)
+            self.assertTrue(w_after.data.get('changed'))
+            self.assertNotEqual(first_fp, w_after.data['fingerprint'])
+        finally:
+            self.service._now = orig_now
+
+        # Also pin server waiting.coordinator_view vs client._InlineWait parity when only `since` differs
+        l1 = {'items': [{'lane': 'l1', 'actor': 'a1', 'held': [{'task': 'p-1', 'state': 'working'}],
+                         'agent_not_awake': True, 'wake_reason': 'auto-wake-disabled',
+                         'not_awake_since': '2026-12-03T01:00:00Z'}]}
+        l2 = {'items': [{'lane': 'l1', 'actor': 'a1', 'held': [{'task': 'p-1', 'state': 'working'}],
+                         'agent_not_awake': True, 'wake_reason': 'auto-wake-disabled',
+                         'not_awake_since': '2026-12-03T01:05:01Z'}]}
+        self.assertEqual(waiting.coordinator_view([], l1)['fingerprint'], waiting.coordinator_view([], l2)['fingerprint'])
+        self.assertEqual(client._InlineWait.coordinator_view([], l1)['fingerprint'],
+                         client._InlineWait.coordinator_view([], l2)['fingerprint'])
+        self.assertEqual(waiting.coordinator_view([], l1)['fingerprint'],
+                         client._InlineWait.coordinator_view([], l1)['fingerprint'])
+
+    def test_r4_should4_awaiting_first_confirmation_reason_accepted_and_surfaces(self):
+        """MUST (PM ruling on Opus SHOULD-4): awaiting-first-confirmation is accepted and surfaces as NOT AWAKE."""
+        admin, pid, (w_aid, w_actor, w_tok), _, (c_aid, _c_actor, c_tok), _ = self._setup_project_and_agents()
+        self.assertEqual(200, self.request('PUT', f'/v1/projects/{pid}/agents/{c_aid}/coordinator', {}, token=admin).status)
+        tid = f'{pid}-r4-s4'
+        self.backend.state['tasks'][tid] = {
+            'id': tid, 'project_id': pid, 'title': 'Fresh workspace unconfirmed',
+            'status': 'in_progress', 'assignee': w_actor, 'review_state': 'none',
+        }
+        r_ws = self.request('POST', '/v1/agents/me/wake-status', {
+            'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+            'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 6,
+            'poll_seconds': 30, 'status': 'not-awake', 'reason': 'awaiting-first-confirmation',
+            'last_wake_at': None, 'last_wake_fp': None, 'last_tool_at': None,
+        }, token=w_tok)
+        self.assertEqual(200, r_ws.status, r_ws.data)
+        lanes = self.request('GET', f'/v1/projects/{pid}/lanes', token=c_tok)
+        row = next(l for l in lanes.data['items'] if l.get('actor') == w_actor)
+        self.assertTrue(row.get('agent_not_awake'))
+        self.assertEqual('awaiting-first-confirmation', row.get('wake_reason'))
+        w_res = self.request('GET', '/v1/agents/me/wait?form=coordinator', token=c_tok)
+        self.assertEqual(200, w_res.status, w_res.data)
+        na = w_res.data['triggers'].get('agent-not-awake') or []
+        self.assertEqual(1, len(na))
+        self.assertEqual('awaiting-first-confirmation', na[0]['reason'])
+
+    def test_r4_should7_k1_agent_metrics_filters_to_target_agent_only(self):
+        """Opus SHOULD-7 (K1): GET /v1/agents/{aid}/wake-metrics returns ONLY target agent's episodes."""
+        import wake_metrics as wm
+        admin, pid, (w_aid, _w_actor, _w_tok), (r_aid, _r_actor, _r_tok), _, _ = self._setup_project_and_agents()
+        mdir = self.service.store.path.parent / 'wake-metrics' / str(pid)
+        wm.record_event(mdir, project=pid, task=f'{pid}-k1-w', agent_id=w_aid, event_kind='assignment',
+                        t_event='2026-12-03T01:00:00Z', episode_id='ep-k1-w')
+        wm.record_event(mdir, project=pid, task=f'{pid}-k1-r', agent_id=r_aid, event_kind='assignment',
+                        t_event='2026-12-03T01:00:00Z', episode_id='ep-k1-r')
+        res = self.request('GET', f'/v1/agents/{w_aid}/wake-metrics', token=admin)
+        self.assertEqual(200, res.status, res.data)
+        self.assertEqual(w_aid, res.data['agent'])
+        self.assertEqual(1, res.data['total_episodes'])
+        self.assertEqual([w_aid], [e['agent_id'] for e in res.data['recent']])
+
+    def test_r4_should7_k3_coordinator_wait_not_awake_excludes_ungranted_stored_project(self):
+        """Opus SHOULD-7 (K3): coordinator wait agent-not-awake reads only granted projects, never ungranted stored ones."""
+        admin, pid1, (_w1_aid, _w1_actor, _w1_tok), _, _, _ = self._setup_project_and_agents()
+        pid2 = self.create_project(admin, 'UngrantedProjK3')
+        # Coordinator agent has [pid1, pid2] stored, but coordinator grant ONLY on pid1
+        r_c = self.request('POST', '/v1/agents', {'name': 'coord-k3', 'projects': [pid1, pid2], 'role': 'worker'}, token=admin)
+        self.assertEqual(201, r_c.status, r_c.data)
+        c_aid = r_c.data['agent']['id']
+        c_tok = r_c.data['credential']['secret']
+        self.assertEqual(200, self.request('PUT', f'/v1/projects/{pid1}/agents/{c_aid}/coordinator', {}, token=admin).status)
+
+        # Worker in pid2 holds an in_progress task and is NOT AWAKE (watch-off)
+        r_w2 = self.request('POST', '/v1/agents', {'name': 'worker-p2-k3', 'projects': [pid2], 'role': 'worker'}, token=admin)
+        self.assertEqual(201, r_w2.status, r_w2.data)
+        w2_actor = r_w2.data['agent']['actor']
+        w2_tok = r_w2.data['credential']['secret']
+        tid2 = f'{pid2}-k3-held'
+        self.backend.state['tasks'][tid2] = {
+            'id': tid2, 'project_id': pid2, 'title': 'Ungranted project task',
+            'status': 'in_progress', 'assignee': w2_actor, 'review_state': 'none',
+        }
+        self.assertEqual(200, self.request('POST', '/v1/agents/me/wake-status', {
+            'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+            'watching': False, 'on_work': 'submit', 'max_wakes_per_hour': 6,
+            'poll_seconds': 30, 'status': 'not-awake', 'reason': 'watch-off',
+            'last_wake_at': None, 'last_wake_fp': None, 'last_tool_at': None,
+        }, token=w2_tok).status)
+
+        w_res = self.request('GET', '/v1/agents/me/wait?form=coordinator', token=c_tok)
+        self.assertEqual(200, w_res.status, w_res.data)
+        self.assertEqual([pid1], w_res.data['projects'])
+        self.assertEqual([], w_res.data['triggers'].get('agent-not-awake') or [],
+                         f'Ungranted project {pid2} must not leak into coordinator wait agent-not-awake')
+
+    def test_r4_n8_k8_parent_symlink_refused_and_k9_flock_exclusive(self):
+        """Opus N8 (K8 + K9): symlinked parent store_dir refused; flock uses exclusive LOCK_EX (contends with LOCK_SH)."""
+        import os, subprocess, sys, tempfile, wake_metrics as wm, wake_status as ws
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            real_root = base / 'real-root'
+            real_root.mkdir(mode=0o700)
+            link_root = base / 'link-root'
+            try:
+                os.symlink(real_root, link_root)
+            except (OSError, NotImplementedError):
+                self.skipTest('os.symlink unavailable')
+            # K8: symlinked parent root must be refused on both wake_status and wake_metrics
+            payload = {
+                'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+                'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 6,
+                'poll_seconds': 30, 'status': 'awake', 'reason': None,
+                'last_wake_at': None, 'last_wake_fp': None, 'last_tool_at': None,
+            }
+            with self.assertRaises(OSError):
+                ws.WakeStatusStore(link_root).write('agent_k8', payload)
+            with self.assertRaises(OSError):
+                wm.record_event(link_root, project='p', task='t1', agent_id='agent_k8', event_kind='assignment')
+            self.assertEqual([], list(real_root.iterdir()), 'Nothing may be written through a symlinked parent')
+
+            # K9: child holds LOCK_SH on sidecar lock file; parent LOCK_EX must raise WakeStatusBusy
+            try:
+                import fcntl as _f
+                has_flock = all(hasattr(_f, a) for a in ('flock', 'LOCK_EX', 'LOCK_SH', 'LOCK_NB', 'LOCK_UN'))
+            except ImportError:
+                has_flock = False
+            if has_flock:
+                store = ws.WakeStatusStore(real_root, lock_budget=0.12)
+                store.write('agent_k9', payload)
+                lock_file = real_root / ws.DIRECTORY / 'agent_k9.lock'
+                helper = (
+                    'import fcntl, sys; '
+                    'f = open(sys.argv[1], "a+b"); '
+                    'fcntl.flock(f.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB); '
+                    'print("LOCKED", flush=True); '
+                    'sys.stdin.read()'
+                )
+                proc = subprocess.Popen([sys.executable, '-c', helper, str(lock_file)],
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+                try:
+                    self.assertEqual('LOCKED', proc.stdout.readline().strip())
+                    with self.assertRaises(ws.WakeStatusBusy):
+                        store.write('agent_k9', dict(payload, status='not-awake', reason='watch-off'))
+                finally:
+                    for pipe in (proc.stdin, proc.stdout):
+                        try:
+                            if pipe:
+                                pipe.close()
+                        except Exception:
+                            pass
+                    proc.wait(timeout=5)
+
+    def test_r4_must2_dir_fd_toctou_swap_resists_redirect(self):
+        """Opus MUST-2 TOCTOU: swapping wake-status dir to a symlink after dir_fd open still writes to original dir."""
+        import os, tempfile, wake_status as ws
+        from unittest.mock import patch
+        if not ws._SUPPORTS_DIR_FD:
+            self.skipTest('dir_fd anchoring unavailable on this platform')
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            decoy = root / 'decoy'
+            decoy.mkdir(mode=0o700)
+            store = ws.WakeStatusStore(root)
+            orig_lock = ws._agent_file_lock
+            swapped = [False]
+
+            from contextlib import contextmanager
+            @contextmanager
+            def swap_after_open(lock_path, budget=ws.LOCK_BUDGET_SECONDS, *, dir_fd=None, leaf_name=None):
+                if not swapped[0]:
+                    ws_dir = root / ws.DIRECTORY
+                    moved = root / (ws.DIRECTORY + '.orig')
+                    os.rename(ws_dir, moved)
+                    os.symlink(decoy, ws_dir)
+                    swapped[0] = True
+                with orig_lock(lock_path, budget, dir_fd=dir_fd, leaf_name=leaf_name):
+                    yield
+
+            payload = {
+                'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+                'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 6,
+                'poll_seconds': 30, 'status': 'awake', 'reason': None,
+                'last_wake_at': None, 'last_wake_fp': None, 'last_tool_at': None,
+            }
+            with patch.object(ws, '_agent_file_lock', swap_after_open):
+                store.write('agent_toctou', payload)
+            self.assertTrue(swapped[0])
+            self.assertEqual([], list(decoy.iterdir()), 'TOCTOU symlink target must receive zero files')
+            self.assertTrue((root / (ws.DIRECTORY + '.orig') / 'agent_toctou.json').is_file())
+
+
+class WakePathR5Tests(unittest.TestCase):
+    """r5 regression pins for codexrev r4 REQUEST CHANGES (01a23afe-ced1)."""
+
+    def test_r5_must1_windows_dir_handle_held_across_writes_without_delete_sharing_and_plain_posix_chmod(self):
+        """codexrev r4 MUST-1 (windows-dir-lifetime): Windows handles stay open without FILE_SHARE_DELETE across writes; plain POSIX tightens 0755->0700."""
+        import ctypes, os, tempfile, wake_status as ws
+        from unittest.mock import patch
+
+        class RecordingWinAPI:
+            def __init__(self, attrs=0x10):
+                self.attrs = attrs
+                self.opened = []
+                self.closed = []
+
+            def CreateFileW(self, path, access, sharing, *_):
+                self.opened.append((str(path), int(sharing)))
+                return len(self.opened)
+
+            def GetFileInformationByHandle(self, handle, info):
+                info._obj.dwFileAttributes = self.attrs
+                return 1
+
+            def CloseHandle(self, handle):
+                self.closed.append(handle)
+                return 1
+
+        # Part A: Windows handle lifetime across _open_verified_dir AND full WakeStatusStore.write()
+        orig_path_cls = type(Path('.'))
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            api = RecordingWinAPI(attrs=0x10)
+            seen_during_write = []
+            orig_write_all = ws._write_all
+
+            def spy_write(fd, data):
+                seen_during_write.append((len(api.opened), len(api.closed), [s for _, s in api.opened]))
+                return orig_write_all(fd, data)
+
+            payload = {
+                'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+                'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 6,
+                'poll_seconds': 30, 'status': 'awake', 'reason': None,
+                'last_wake_at': None, 'last_wake_fp': None, 'last_tool_at': None,
+            }
+            store = ws.WakeStatusStore(root)
+            with patch.object(ws, '_SUPPORTS_DIR_FD', False), \
+                 patch.object(ws, 'Path', orig_path_cls), \
+                 patch.object(ws.os, 'name', 'nt'), \
+                 patch.object(ctypes, 'WinDLL', create=True, return_value=api), \
+                 patch.object(ws, '_write_all', spy_write):
+                store.write('agent_win_r5', payload)
+
+            # On both Linux (fcntl) and native Windows (msvcrt), _write_all runs once (sidecar JSON;
+            # msvcrt locks byte [0, 1) on the 0-byte lock file without writing). EVERY write must occur
+            # while BOTH parent and sidecar Windows directory handles are open without FILE_SHARE_DELETE.
+            self.assertEqual(1, len(seen_during_write), 'Expected single sidecar write inside held Windows directory handles')
+            for opened_at_write, closed_at_write, sharings in seen_during_write:
+                self.assertEqual(2, opened_at_write, 'Both parent and sidecar handles must be open during every write')
+                self.assertEqual(0, closed_at_write, 'Neither Windows directory handle may close before writes finish')
+                self.assertTrue(all((sh & 0x4) == 0 for sh in sharings),
+                                f'Windows directory handles must deny FILE_SHARE_DELETE (0x4), got {sharings}')
+            self.assertEqual(2, len(api.closed), 'Both Windows directory handles must close after write exits')
+
+            # Also simulate native Windows msvcrt locking (must NOT write to lock file; 1 sidecar JSON write)
+            import sys, types
+            msvcrt_api = RecordingWinAPI(attrs=0x10)
+            seen_msvcrt = []
+            def spy_write_msvcrt(fd, data):
+                seen_msvcrt.append((len(msvcrt_api.opened), len(msvcrt_api.closed), [s for _, s in msvcrt_api.opened]))
+                return orig_write_all(fd, data)
+            fake_msvcrt = types.SimpleNamespace(LK_NBLCK=1, LK_UNLCK=2, locking=lambda fd, mode, n: None)
+            with patch.object(ws, '_SUPPORTS_DIR_FD', False), \
+                 patch.object(ws, 'Path', orig_path_cls), \
+                 patch.object(ws.os, 'name', 'nt'), \
+                 patch.object(ctypes, 'WinDLL', create=True, return_value=msvcrt_api), \
+                 patch.object(ws, '_write_all', spy_write_msvcrt), \
+                 patch.dict(sys.modules, {'fcntl': None, 'msvcrt': fake_msvcrt}):
+                store.write('agent_win_r6_msvcrt', payload)
+            self.assertEqual(1, len(seen_msvcrt), 'Native Windows msvcrt path must write only sidecar JSON, never the lock file')
+            for opened_at_write, closed_at_write, sharings in seen_msvcrt:
+                self.assertEqual(2, opened_at_write)
+                self.assertEqual(0, closed_at_write)
+                self.assertTrue(all((sh & 0x4) == 0 for sh in sharings))
+            self.assertEqual(2, len(msvcrt_api.closed))
+
+            # Reparse point (0x410) is rejected and handle closed immediately
+            reparse_api = RecordingWinAPI(attrs=0x410)
+            with patch.object(ws, '_SUPPORTS_DIR_FD', False), \
+                 patch.object(ws, 'Path', orig_path_cls), \
+                 patch.object(ws.os, 'name', 'nt'), \
+                 patch.object(ctypes, 'WinDLL', create=True, return_value=reparse_api):
+                with self.assertRaises(OSError):
+                    with ws._open_verified_dir(root, ws.DIRECTORY):
+                        pass
+            self.assertEqual(len(reparse_api.opened), len(reparse_api.closed))
+
+        # Part B: Plain POSIX fallback (dir_fd support disabled) tightens 0755 -> 0700 and refuses if untightenable
+        if os.name != 'nt':
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                sdir = root / ws.DIRECTORY
+                sdir.mkdir(mode=0o755)
+                sdir.chmod(0o755)
+                with patch.object(ws, '_SUPPORTS_DIR_FD', False):
+                    with ws._open_verified_dir(root, ws.DIRECTORY) as (base, fd):
+                        self.assertIsNone(fd)
+                        self.assertEqual(0o700, base.stat().st_mode & 0o777,
+                                         'Plain POSIX fallback must tighten pre-existing 0755 dir to 0700')
+                sdir.chmod(0o755)
+                with patch.object(ws, '_SUPPORTS_DIR_FD', False), \
+                     patch.object(ws.os, 'chmod', lambda *a, **k: None):
+                    with self.assertRaises(OSError):
+                        with ws._open_verified_dir(root, ws.DIRECTORY):
+                            pass
+
+    def test_r5_should_c_server_derived_reasons_never_reuse_unrelated_bridge_status_since(self):
+        """codexrev r4 SHOULD (c): server-derived agent-disabled & no-working-credential never report unrelated Bridge onset."""
+        import tempfile, wake_status as ws
+        dec1 = datetime(2026, 12, 1, 12, 0, 0, tzinfo=timezone.utc)
+        dec10 = datetime(2026, 12, 10, 12, 0, 0, tzinfo=timezone.utc)
+        payload = {
+            'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+            'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 6,
+            'poll_seconds': 60, 'status': 'awake', 'reason': None,
+            'last_wake_at': None, 'last_wake_fp': None, 'last_tool_at': None,
+        }
+        with tempfile.TemporaryDirectory() as td:
+            store = ws.WakeStatusStore(Path(td))
+            store.write('agent1', payload, now=dec1)
+            latest, _ = store.write('agent1', payload, now=dec10)
+            self.assertEqual('2026-12-01T12:00:00Z', latest['status_since'])
+
+            # Without explicit server transition timestamp -> unknown onset (None), NEVER Dec 1!
+            r_dis = ws.evaluate({'enabled': False, 'credentials': [{'working': True}]}, latest, now=dec10)
+            self.assertEqual('not-awake', r_dis['wake_state'])
+            self.assertEqual('agent-disabled', r_dis['wake_reason'])
+            self.assertIsNone(r_dis['not_awake_since'])
+
+            r_cred = ws.evaluate({'enabled': True, 'credentials': [{'working': False}]}, latest, now=dec10)
+            self.assertEqual('not-awake', r_cred['wake_state'])
+            self.assertEqual('no-working-credential', r_cred['wake_reason'])
+            self.assertIsNone(r_cred['not_awake_since'])
+
+            # With explicit server transition timestamp -> uses that server timestamp!
+            r_dis_ts = ws.evaluate({'enabled': False, 'disabled_at': '2026-12-10T11:30:00Z',
+                                    'credentials': [{'working': True}]}, latest, now=dec10)
+            self.assertEqual('2026-12-10T11:30:00Z', r_dis_ts['not_awake_since'])
+
+            r_cred_ts = ws.evaluate({'enabled': True, 'credentials': [
+                {'working': False, 'revoked_at': '2026-12-10T11:45:00Z'}
+            ]}, latest, now=dec10)
+            self.assertEqual('2026-12-10T11:45:00Z', r_cred_ts['not_awake_since'])
+
+    def test_r7_windows_msvcrt_lock_never_writes_byte0_and_retries_atomic_replace(self):
+        """r7 CI pin: msvcrt lock must never write byte 0 pre-lock (WinError 33 race) and _atomic_replace retries transient Windows sharing errors."""
+        import errno, os, sys, tempfile, types, wake_metrics as wm, wake_status as ws
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Part 1: Simulate Windows mandatory byte-range lock on byte 0 of a brand-new 0-byte
+            # episodes.lock held by another process while a second process enters _agent_file_lock.
+            # On r6, _agent_file_lock saw st_size==0 and called _write_all(fd, b'0') BEFORE locking,
+            # hitting PermissionError (WinError 33) outside the retry loop and dropping the event.
+            orig_open = os.open
+            orig_write = os.write
+            lock_fds = set()
+            lock_attempts = {'n': 0}
+
+            def tracking_open(path, flags, mode=0o777, *args, **kwargs):
+                fd = orig_open(path, flags, mode, *args, **kwargs)
+                if str(path).endswith('.lock'):
+                    lock_fds.add(fd)
+                return fd
+
+            def mandatory_lock_write(fd, data):
+                if fd in lock_fds:
+                    err = PermissionError(
+                        errno.EACCES,
+                        'The process cannot access the file because another process has locked a portion of the file',
+                    )
+                    err.winerror = 33
+                    raise err
+                return orig_write(fd, data)
+
+            def contended_locking(fd, mode, nbytes):
+                if mode == 1:  # LK_NBLCK
+                    lock_attempts['n'] += 1
+                    if lock_attempts['n'] < 3:
+                        err = PermissionError(errno.EACCES, 'lock held by concurrent process')
+                        err.winerror = 33
+                        raise err
+
+            fake_msvcrt = types.SimpleNamespace(LK_NBLCK=1, LK_UNLCK=2, locking=contended_locking)
+            with patch.object(ws, '_SUPPORTS_DIR_FD', False), \
+                 patch.object(os, 'open', tracking_open), \
+                 patch.object(os, 'write', mandatory_lock_write), \
+                 patch.dict(sys.modules, {'fcntl': None, 'msvcrt': fake_msvcrt}):
+                ev = wm.record_event(
+                    root, project='p_win', task='t-r7-1', agent_id='a', event_kind='assignment',
+                )
+            self.assertEqual('t-r7-1', ev['task'])
+            self.assertEqual(3, lock_attempts['n'], 'msvcrt path must retry LK_NBLCK without writing to lock file')
+            self.assertEqual(1, len(wm.load_entries(root, 'p_win')))
+
+            # Part 2: Windows _atomic_replace retries transient WinError 32/5/33 and still raises on persistent error.
+            src = root / 'a.tmp'
+            dst = root / 'a.json'
+            src.write_text('{"ok":1}\n', encoding='utf-8')
+            dst.write_text('{"ok":0}\n', encoding='utf-8')
+            orig_replace = os.replace
+            rep_attempts = {'n': 0}
+
+            def flaky_replace(s, d, **kw):
+                rep_attempts['n'] += 1
+                if rep_attempts['n'] <= 2:
+                    err = PermissionError(errno.EACCES, 'sharing violation')
+                    err.winerror = 32
+                    raise err
+                return orig_replace(s, d, **kw)
+
+            with patch.object(ws.os, 'name', 'nt'), patch.object(os, 'replace', flaky_replace):
+                ws._atomic_replace(str(src), str(dst), budget=0.5)
+            self.assertEqual(3, rep_attempts['n'])
+            self.assertEqual('{"ok":1}\n', dst.read_text(encoding='utf-8'))
+
+            src2 = root / 'b.tmp'
+            src2.write_text('{"ok":2}\n', encoding='utf-8')
+            def always_denied(s, d, **kw):
+                err = PermissionError(errno.EACCES, 'access denied')
+                err.winerror = 5
+                raise err
+            with patch.object(ws.os, 'name', 'nt'), patch.object(os, 'replace', always_denied):
+                with self.assertRaises(PermissionError):
+                    ws._atomic_replace(str(src2), str(dst), budget=0.02)
+
+
+class WakePathR5HttpTests(ServerHarness):
+    """r5 HTTP regression pins for Opus full r4 review (R4-S1, R4-S2 KR5/KR1/KR3, N-A, N-F)."""
+
+    _setup_project_and_agents = WakePathProjectionTests._setup_project_and_agents
+
+    def test_r5_opus_s1_disable_and_revoke_after_long_awake_use_kit_owned_since(self):
+        """Opus R4-S1 + codexrev SHOULD (c): disabling or revoking after 1h awake reports Kit-owned disable/revoke time."""
+        import http_service
+        admin, pid, (w_aid, w_actor, w_tok), _, (c_aid, _c_actor, c_tok), _ = self._setup_project_and_agents()
+        self.assertEqual(200, self.request('PUT', f'/v1/projects/{pid}/agents/{c_aid}/coordinator', {}, token=admin).status)
+        tid = f'{pid}-r5-s1'
+        self.backend.state['tasks'][tid] = {
+            'id': tid, 'project_id': pid, 'title': 'Long awake then disable',
+            'status': 'in_progress', 'assignee': w_actor, 'review_state': 'none',
+        }
+        base_ts = int(self.service._now())
+        clock = [float(base_ts)]
+        orig_now = self.service._now
+        self.service._now = lambda: clock[0]
+        try:
+            body = {
+                'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+                'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 6,
+                'poll_seconds': 30, 'status': 'awake', 'reason': None,
+                'last_wake_at': None, 'last_wake_fp': None, 'last_tool_at': None,
+            }
+            awake_start_iso = http_service.now_iso(clock[0])
+            self.assertEqual(200, self.request('POST', '/v1/agents/me/wake-status', body, token=w_tok).status)
+            # Re-send awake 30 minutes later: Bridge status_since stays at awake_start_iso
+            clock[0] = float(base_ts + 1800)
+            self.assertEqual(200, self.request('POST', '/v1/agents/me/wake-status', body, token=w_tok).status)
+
+            # Owner disables the agent 1 hour after awake started
+            clock[0] = float(base_ts + 3600)
+            disable_iso = http_service.now_iso(clock[0])
+            r_dis = self.request('POST', f'/v1/agents/{w_aid}/disable', {}, token=admin)
+            self.assertEqual(200, r_dis.status, r_dis.data)
+
+            # Lanes, coordinator wait, and owner agent view all report agent-disabled at disable_iso (NOT awake_start_iso!)
+            lanes = self.request('GET', f'/v1/projects/{pid}/lanes', token=c_tok)
+            row = next(l for l in lanes.data['items'] if l.get('actor') == w_actor)
+            self.assertTrue(row.get('agent_not_awake'))
+            self.assertEqual('agent-disabled', row.get('wake_reason'))
+            self.assertEqual(disable_iso, row.get('not_awake_since'))
+            self.assertNotEqual(awake_start_iso, row.get('not_awake_since'))
+
+            owner_agent = self.request('GET', f'/v1/agents/{w_aid}', token=admin)
+            self.assertEqual('agent-disabled', owner_agent.data['wake']['wake_reason'])
+            self.assertEqual(disable_iso, owner_agent.data['wake']['not_awake_since'])
+
+            proj_agents = self.request('GET', f'/v1/projects/{pid}/agents', token=admin)
+            pa = next(a for a in proj_agents.data['items'] if a['id'] == w_aid)
+            self.assertEqual('agent-disabled', pa['wake_reason'])
+            self.assertEqual(disable_iso, pa['not_awake_since'])
+
+            # Re-enable with credentials still revoked -> no-working-credential since revoke time (disable_iso), NOT awake_start_iso
+            clock[0] = float(base_ts + 3660)
+            self.assertEqual(200, self.request('POST', f'/v1/agents/{w_aid}/enable', {}, token=admin).status)
+            owner_after = self.request('GET', f'/v1/agents/{w_aid}', token=admin)
+            self.assertEqual('no-working-credential', owner_after.data['wake']['wake_reason'])
+            self.assertEqual(disable_iso, owner_after.data['wake']['not_awake_since'])
+            self.assertNotEqual(awake_start_iso, owner_after.data['wake']['not_awake_since'])
+        finally:
+            self.service._now = orig_now
+
+    def test_r5_opus_s2_kr5_explicit_reason_change_moves_since_and_fingerprint(self):
+        """Opus R4-S2 KR5: changing between two EXPLICIT Bridge reasons moves not_awake_since and wait fingerprint."""
+        import http_service
+        admin, pid, (w_aid, w_actor, w_tok), _, (c_aid, _c_actor, c_tok), _ = self._setup_project_and_agents()
+        self.assertEqual(200, self.request('PUT', f'/v1/projects/{pid}/agents/{c_aid}/coordinator', {}, token=admin).status)
+        tid = f'{pid}-r5-kr5'
+        self.backend.state['tasks'][tid] = {
+            'id': tid, 'project_id': pid, 'title': 'KR5 explicit reason change',
+            'status': 'in_progress', 'assignee': w_actor, 'review_state': 'none',
+        }
+        base_ts = int(self.service._now())
+        clock = [float(base_ts)]
+        orig_now = self.service._now
+        self.service._now = lambda: clock[0]
+        try:
+            base = {
+                'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+                'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 6,
+                'poll_seconds': 30, 'status': 'not-awake', 'reason': 'window-closed',
+                'last_wake_at': None, 'last_wake_fp': None, 'last_tool_at': None,
+            }
+            t1_iso = http_service.now_iso(clock[0])
+            self.assertEqual(200, self.request('POST', '/v1/agents/me/wake-status', base, token=w_tok).status)
+            w1 = self.request('GET', '/v1/agents/me/wait?form=coordinator', token=c_tok)
+            fp1 = w1.data['fingerprint']
+            lanes1 = self.request('GET', f'/v1/projects/{pid}/lanes', token=c_tok)
+            row1 = next(l for l in lanes1.data['items'] if l.get('actor') == w_actor)
+            self.assertEqual('window-closed', row1.get('wake_reason'))
+            self.assertEqual(t1_iso, row1.get('not_awake_since'))
+
+            # Switch to a DIFFERENT explicit Bridge reason on the SAME status='not-awake'
+            clock[0] = float(base_ts + 120)
+            t2_iso = http_service.now_iso(clock[0])
+            r2 = self.request('POST', '/v1/agents/me/wake-status', dict(base, reason='watch-off'), token=w_tok)
+            self.assertEqual(200, r2.status, r2.data)
+            self.assertTrue(r2.data.get('wrote'))
+            lanes2 = self.request('GET', f'/v1/projects/{pid}/lanes', token=c_tok)
+            row2 = next(l for l in lanes2.data['items'] if l.get('actor') == w_actor)
+            self.assertEqual('watch-off', row2.get('wake_reason'))
+            self.assertEqual(t2_iso, row2.get('not_awake_since'),
+                             'Switching between two explicit Bridge reasons must advance not_awake_since (KR5)')
+            w2 = self.request('GET', f'/v1/agents/me/wait?form=coordinator&since={fp1}', token=c_tok)
+            self.assertTrue(w2.data.get('changed'))
+            self.assertNotEqual(fp1, w2.data['fingerprint'])
+        finally:
+            self.service._now = orig_now
+
+    def test_r5_opus_s2_kr1_eligibility_assignee_arm_for_reassigned_delivery(self):
+        """Opus R4-S2 KR1: when task is reassigned to C after B delivers, C and C's sibling D get same_party=True."""
+        admin = self.admin_token()
+        pid = self.create_project(admin, 'KR1AssigneeProj')
+        scopes = ['read', 'tasks', 'records', 'checkpoints', 'reviews']
+        toks = {}
+        for uname, pw in (('kr1-owner-o', 'OwnerOPass!12345'), ('kr1-owner-c', 'OwnerCPass!12345'),
+                          ('kr1-owner-e', 'OwnerEPass!12345')):
+            uid = self.create_account(admin, uname, pw)
+            self.assertEqual(200, self.request('PUT', f'/v1/projects/{pid}/members/{uid}',
+                                               {'role': 'contributor'}, token=admin).status)
+            toks[uname] = self.login(uname, pw)[0]
+
+        def mk_agent(owner_tok, name):
+            r = self.request('POST', '/v1/agents',
+                             {'name': name, 'role': 'worker', 'projects': [pid], 'scopes': scopes}, token=owner_tok)
+            self.assertEqual(201, r.status, r.data)
+            aid = r.data['agent']['id']
+            c = self.request('POST', f'/v1/agents/{aid}/credentials', {'label': 'k', 'scopes': scopes}, token=owner_tok)
+            self.assertEqual(201, c.status, c.data)
+            return r.data['agent']['actor'], c.data['credential']['secret']
+
+        b_actor, b_tok = mk_agent(toks['kr1-owner-o'], 'kr1-b')
+        c_actor, c_tok = mk_agent(toks['kr1-owner-c'], 'kr1-c')
+        _d_actor, d_tok = mk_agent(toks['kr1-owner-c'], 'kr1-d')
+        _e_actor, e_tok = mk_agent(toks['kr1-owner-e'], 'kr1-e')
+
+        made = self.request('POST', f'/v1/projects/{pid}/tasks', {'title': 'KR1 reassigned'}, token=admin, key='kr1-task-0001')
+        self.assertEqual(201, made.status, made.data)
+        tid = (made.data.get('task') or made.data)['id']
+        self.backend.state['tasks'][tid]['assignee'] = b_actor
+        self.backend.state['tasks'][tid]['status'] = 'in_progress'
+        rc = self.request('POST', f'/v1/projects/{pid}/tasks/{tid}/reviews', {
+            'operation': 'contribute', 'base_commit': '0' * 40, 'commit': '1' * 40,
+            'bundle_sha256': 'a' * 64, 'summary': 'B delivers', 'supersedes': None,
+        }, token=b_tok, key='kr1-contrib-1')
+        self.assertEqual(201, rc.status, rc.data)
+
+        # Reassign task to C (not the author B): C and sibling D must be same_party=True, independent=False
+        self.backend.state['tasks'][tid]['assignee'] = c_actor
+        for label, tok in (('assignee C', c_tok), ('sibling D', d_tok)):
+            br = self.request('GET', f'/v1/projects/{pid}/tasks/{tid}/brief', token=tok)
+            self.assertEqual(200, br.status, br.data)
+            elig = br.data['review']['caller_review_eligibility']
+            self.assertFalse(elig['independent'], f'{label} must NOT be independent on reassigned task (KR1): {elig}')
+            self.assertTrue(elig['same_party'], f'{label} must be same_party on reassigned task (KR1): {elig}')
+
+        # Independent E must be independent=True, same_party=False
+        br_e = self.request('GET', f'/v1/projects/{pid}/tasks/{tid}/brief', token=e_tok)
+        self.assertEqual(200, br_e.status, br_e.data)
+        elig_e = br_e.data['review']['caller_review_eligibility']
+        self.assertTrue(elig_e['independent'], elig_e)
+        self.assertFalse(elig_e['same_party'], elig_e)
+
+    def test_r5_opus_s2_kr3_project_agent_actionable_scoped_strictly_to_project(self):
+        """Opus R4-S2 KR3: GET /v1/projects/P1/agents ignores actionable work in another readable project P2."""
+        import http_service
+        admin = self.admin_token()
+        p1 = self.create_project(admin, 'KR3ProjOne')
+        p2 = self.create_project(admin, 'KR3ProjTwo')
+        scopes = ['read', 'tasks', 'records', 'checkpoints', 'reviews']
+        r_ag = self.request('POST', '/v1/agents',
+                            {'name': 'kr3-worker', 'role': 'worker', 'projects': [p1, p2], 'scopes': scopes},
+                            token=admin)
+        self.assertEqual(201, r_ag.status, r_ag.data)
+        aid = r_ag.data['agent']['id']
+        actor = r_ag.data['agent']['actor']
+        cred = self.request('POST', f'/v1/agents/{aid}/credentials', {'label': 'k', 'scopes': scopes}, token=admin)
+        a_tok = cred.data['credential']['secret']
+
+        # Seed actionable task ONLY in P2 (P1 has zero tasks)
+        t2 = f'{p2}-kr3-task'
+        self.backend.state['tasks'][t2] = {
+            'id': t2, 'project_id': p2, 'title': 'Actionable in P2 only',
+            'status': 'in_progress', 'assignee': actor, 'review_state': 'none',
+        }
+        # Report awake with last_wake_at 15 minutes ago and no write -> copilot-no-response ONLY where actionable!
+        old_wake = http_service.now_iso(self.service._now() - 900)
+        r_ws = self.request('POST', '/v1/agents/me/wake-status', {
+            'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+            'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 6,
+            'poll_seconds': 60, 'status': 'awake', 'reason': None,
+            'last_wake_at': old_wake, 'last_wake_fp': None, 'last_tool_at': None,
+        }, token=a_tok)
+        self.assertEqual(200, r_ws.status, r_ws.data)
+
+        # P2 has actionable work -> not-awake (copilot-no-response)
+        pa2 = next(a for a in self.request('GET', f'/v1/projects/{p2}/agents', token=admin).data['items'] if a['id'] == aid)
+        self.assertEqual('not-awake', pa2['wake_state'])
+        self.assertEqual('copilot-no-response', pa2['wake_reason'])
+
+        # P1 has NO actionable work (even though admin can also read P2!) -> MUST stay awake (KR3)
+        pa1 = next(a for a in self.request('GET', f'/v1/projects/{p1}/agents', token=admin).data['items'] if a['id'] == aid)
+        self.assertEqual('awake', pa1['wake_state'], f'P1 must not inherit P2 actionable work (KR3): {pa1}')
+        self.assertIsNone(pa1['wake_reason'])
+
+    def test_r5_opus_notes_na_lock_unsupported_501_and_nf_future_last_wake_422(self):
+        """Opus N-A (501 non-retryable on WakeStatusLockUnsupported) & N-F (422 on future last_wake_at)."""
+        from unittest.mock import patch
+        import wake_status as ws
+        _admin, _pid, (_w_aid, _w_actor, w_tok), _, _, _ = self._setup_project_and_agents()
+        # N-F: future-dated last_wake_at (>5 min ahead) is rejected with 422
+        r_fut = self.request('POST', '/v1/agents/me/wake-status', {
+            'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+            'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 6,
+            'poll_seconds': 60, 'status': 'awake', 'last_wake_at': '2099-01-01T00:00:00Z',
+        }, token=w_tok)
+        self.assertEqual(422, r_fut.status, r_fut.data)
+
+        # N-A: permanent WakeStatusLockUnsupported returns 501 (not retryable 503 with Retry-After)
+        with patch.object(ws.WakeStatusStore, 'write', side_effect=ws.WakeStatusLockUnsupported('no lock primitive')):
+            r_501 = self.request('POST', '/v1/agents/me/wake-status', {
+                'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+                'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 6,
+                'poll_seconds': 60, 'status': 'awake',
+            }, token=w_tok)
+        self.assertEqual(501, r_501.status, r_501.data)
+        self.assertNotIn('Retry-After', r_501.headers)
+
+
+if __name__ == '__main__':
+    unittest.main()
