@@ -6061,39 +6061,9 @@ class EndpointBackend:
             if not isinstance(page, dict):
                 raise uncertain('Canonical work queue returned an unexpected shape')
             for row in page.get('items') or []:
-                if not isinstance(row, dict):
-                    continue
-                if row.get('task') == '%s%s' % (project_id, MERGE_SLOT_SUFFIX):
-                    # The row bd keeps as the project's merge slot. This kit's `work` never
-                    # lists it; an older endpoint did, and a slot that lost its label would
-                    # be listed again. It is never offered here (kittrial-5bb.113 review).
-                    continue
-                contribution = ({'id': row.get('contribution_id'), 'commit': row.get('commit'),
-                                 'revision': None, 'at': None}
-                                if row.get('contribution_id') else None)
-                task = {'id': row.get('task'), 'title': row.get('title'),
-                        'status': row.get('status'), 'assignee': row.get('owner')}
-                row_warnings = [w for w in row.get('integration_warnings') or []
-                                if isinstance(w, str)]
-                for warning in row_warnings:
-                    if warning not in warnings:
-                        warnings.append(warning)
-                items.append(queue_item(project_id, task, row.get('review_state'),
-                                        contribution, row.get('pending_review_items') or 0,
-                                        integration=row.get('integration'),
-                                        integration_warnings=row_warnings,
-                                        attention=self._attention_fields(row),
-                                        recommended_by=[name for name in row.get('recommended_by') or []
-                                                        if isinstance(name, str)],
-                                        contribution_author=row.get('contribution_author')
-                                        if isinstance(row.get('contribution_author'), str) else None,
-                                        claimable=row.get('claimable')
-                                        if isinstance(row.get('claimable'), bool) else None,
-                                        followon=row.get('followon')
-                                        if isinstance(row.get('followon'), dict) else None,
-                                        requirement_record=row.get('requirement_record') is True,
-                                        requirement_state=row.get('requirement_state')
-                                        if isinstance(row.get('requirement_state'), str) else None))
+                item = self._queue_item_from_row(project_id, row, warnings)
+                if item is not None:
+                    items.append(item)
             offset = page.get('next_offset')
             if offset is None:
                 complete = True
@@ -6111,6 +6081,165 @@ class EndpointBackend:
 
     def agent_snapshot(self,project_id):
         return self.review_queue(project_id,stop_if_over_bound=True)
+
+    def _queue_item_from_row(self, project_id, row, warnings):
+        """One `work` row as the service's queue item (shared by the work path and the direct read), or None."""
+        if not isinstance(row, dict):
+            return None
+        if row.get('task') == '%s%s' % (project_id, MERGE_SLOT_SUFFIX):
+            # The row bd keeps as the project's merge slot. This kit's `work` never
+            # lists it; an older endpoint did, and a slot that lost its label would
+            # be listed again. It is never offered here (kittrial-5bb.113 review).
+            return None
+        contribution = ({'id': row.get('contribution_id'), 'commit': row.get('commit'),
+                         'revision': None, 'at': None}
+                        if row.get('contribution_id') else None)
+        task = {'id': row.get('task'), 'title': row.get('title'),
+                'status': row.get('status'), 'assignee': row.get('owner')}
+        row_warnings = [w for w in row.get('integration_warnings') or []
+                        if isinstance(w, str)]
+        for warning in row_warnings:
+            if warning not in warnings:
+                warnings.append(warning)
+        return queue_item(project_id, task, row.get('review_state'),
+                          contribution, row.get('pending_review_items') or 0,
+                          integration=row.get('integration'),
+                          integration_warnings=row_warnings,
+                          attention=self._attention_fields(row),
+                          recommended_by=[name for name in row.get('recommended_by') or []
+                                          if isinstance(name, str)],
+                          contribution_author=row.get('contribution_author')
+                          if isinstance(row.get('contribution_author'), str) else None,
+                          claimable=row.get('claimable')
+                          if isinstance(row.get('claimable'), bool) else None,
+                          followon=row.get('followon')
+                          if isinstance(row.get('followon'), dict) else None,
+                          requirement_record=row.get('requirement_record') is True,
+                          requirement_state=row.get('requirement_state')
+                          if isinstance(row.get('requirement_state'), str) else None)
+
+    # -- kittrial-5bb.592 r5: the Agents page's direct read ------------------------------------------------------
+    def _project_database(self, project_id):
+        """V2: the project's dolt database from ITS OWN .beads metadata, validated (agent_page_direct.DATABASE_NAME)."""
+        import admin
+        import agent_page_direct as direct
+        document = admin.project_metadata_document(Path(self.root), project_id)
+        name = document.get('dolt_database') if isinstance(document, dict) else None
+        if not isinstance(name, str) or not direct.DATABASE_NAME.fullmatch(name):
+            raise ValueError('No valid project database')
+        return name
+
+    def _direct_candidates(self, project_ids):
+        """{pid: (path, database, fingerprint)} for the authorized projects whose database is valid and named by one
+        project only (V2). A project left out takes the work path."""
+        import admin
+        import agent_page_direct as direct
+        root = Path(self.root)
+        found, owners = {}, {}
+        for pid in project_ids:
+            try:
+                path = admin.project_dir(root, pid)
+                database = self._project_database(pid)
+            except (ValueError, OSError):
+                continue
+            owners.setdefault(database, []).append(pid)
+            found[pid] = (path, database, direct.context_fingerprint(root, path))
+        return {pid: entry for pid, entry in found.items() if len(owners[entry[1]]) == 1}
+
+    def _direct_snapshot(self, project_id, rows):
+        """The queue snapshot over the direct read's rows, by the work code (endpoint.work_over_rows), and the closed
+        rows it kept. Paged as review_queue pages, within the same bound."""
+        import endpoint
+        from http_authority import AuthorityConfig
+        config = AuthorityConfig(self.authority_store, self.authority_lock, self.actor_namespace)
+        items, warnings, kept = [], [], []
+        offset, complete = 0, False
+        for _ in range(self.QUEUE_MAX_PAGES):
+            page = endpoint.work_over_rows(Path(self.root), project_id, self.actor_namespace + '/read',
+                                           ['--limit', str(MAX_PAGE), '--offset', str(offset), '--json'], rows,
+                                           authority_config=config)
+            if not isinstance(page, dict):
+                raise ValueError('The direct read answered an unexpected shape')
+            for row in page.get('items') or []:
+                if isinstance(row, dict) and row.get('status') == 'closed' and isinstance(row.get('task'), str):
+                    kept.append(row['task'])
+                item = self._queue_item_from_row(project_id, row, warnings)
+                if item is not None:
+                    items.append(item)
+            offset = page.get('next_offset')
+            if offset is None:
+                complete = True
+                break
+        items.sort(key=queue_order)
+        return {'items': items, 'complete': complete, 'warnings': sorted(warnings)}, kept
+
+    def agent_page_direct(self, project_ids):
+        """kittrial-5bb.592 r5: the authorized projects' queues in ONE read-only dolt process (PM a-f, V1-V6, R1-R5).
+
+        {pid: snapshot or None}; None means that project takes the work path for this request. A project is read
+        here only with a usable index (same database, same host fingerprints) and a guard that still matches; after a
+        read its index rolls forward to this batch's own moment.
+        """
+        import agent_page_direct as direct
+        results = {pid: None for pid in project_ids}
+        candidates = self._direct_candidates(project_ids)
+        chosen, index = [], {}
+        for pid, (path, database, fingerprint) in candidates.items():
+            entry = direct.read_index(path)
+            if direct.index_usable(entry, database, fingerprint):
+                chosen.append((pid, database))
+                index[pid] = entry
+        if not chosen:
+            return results
+        try:
+            answer = direct.run_batch(Path(self.root), direct.build_batch(chosen, index))
+            clock = answer['_/clock'][0]['t']
+        except (direct.DirectReadFailed, KeyError, IndexError, TypeError):
+            return results
+        for pid, database in chosen:
+            guard = answer.get('%s/guard' % pid)
+            if not direct.guard_matches(index[pid], guard):
+                continue
+            try:
+                snapshot, kept = self._direct_snapshot(pid, direct.export_rows(answer, pid))
+            except Exception:                   # noqa: BLE001 - any failure: the work path for this project
+                continue
+            results[pid] = snapshot
+            path, database, fingerprint = candidates[pid]
+            try:
+                direct.write_index(path, direct.new_index(database, clock, kept, guard[0], fingerprint))
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+        return results
+
+    def agent_page_prepare(self, project_ids):
+        """Before the work path reads these projects: the clock and the guards, for their index rebuild."""
+        import agent_page_direct as direct
+        candidates = self._direct_candidates(project_ids)
+        if not candidates:
+            return {}
+        try:
+            answer = direct.run_batch(Path(self.root), direct.build_guard_batch(
+                [(pid, entry[1]) for pid, entry in candidates.items()]))
+            clock = answer['_/clock'][0]['t']
+        except (direct.DirectReadFailed, KeyError, IndexError, TypeError):
+            return {}
+        return {pid: (path, database, fingerprint, clock, answer.get('%s/guard' % pid))
+                for pid, (path, database, fingerprint) in candidates.items()
+                if isinstance(answer.get('%s/guard' % pid), list) and len(answer['%s/guard' % pid]) == 1}
+
+    def agent_page_record(self, prepared, snapshot):
+        """After the work path read a project: write its index from that read's kept closed rows."""
+        import agent_page_direct as direct
+        path, database, fingerprint, clock, guard = prepared
+        if not isinstance(snapshot, dict) or not snapshot.get('complete'):
+            return
+        kept = [item.get('id') for item in snapshot.get('items') or []
+                if isinstance(item, dict) and item.get('status') == 'closed' and isinstance(item.get('id'), str)]
+        try:
+            direct.write_index(path, direct.new_index(database, clock, kept, guard[0], fingerprint))
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
 
 
 #: What a row that cannot be read is called, in the words of the endpoint's readers
@@ -6802,6 +6931,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             self.server.unwatch(self.connection)        # the request line and headers are here: the service's time now
         self._written_at = None                         # one connection serves request after request
         self._agents_page_timing = None
+        self._agents_page_fallback = None
+        self._agents_page_direct_ms = None
         request_id = self._request_id()
         self._current_request_id = request_id
         # A keep-alive connection reuses this handler. All three read memos
@@ -12129,9 +12260,34 @@ class ApiHandler(BaseHTTPRequestHandler):
         """Read each page project once, then re-authorize the completed batch."""
         projects = dict.fromkeys(pid for agent in agents for pid in agent['projects'])
         was_superuser = principal.superuser
+        # kittrial-5bb.592 r5: the caller's authorized projects are fixed BEFORE any read (PM b, V1); their queues come
+        # from ONE read-only direct read where the backend has it, and a project it cannot vouch for takes the work
+        # path below, visibly (complete:false). The re-authorization under the store lock after the reads is unchanged.
+        authorized = [pid for pid in projects if self._agent_may_read(principal, pid, moment=moment)]
+        self._agents_page_fallback = []
+        prepared = {}
+        if authorized and hasattr(self.backend, 'agent_page_direct'):
+            started = time.perf_counter()
+            try:
+                direct_reads = self.backend.agent_page_direct(authorized) or {}
+            except Exception:                   # noqa: BLE001 - the work path for every project
+                direct_reads = {}
+            self._agents_page_direct_ms = (time.perf_counter() - started) * 1000
+            memo = getattr(self, '_request_reads', None)
+            if memo is None:
+                memo = self._request_reads = {}
+            for pid, snapshot in direct_reads.items():
+                if pid in authorized and snapshot is not None:
+                    memo[('queue', pid)] = self._independent_queue(snapshot, pid)
+            self._agents_page_fallback = [pid for pid in authorized if direct_reads.get(pid) is None]
+            if self._agents_page_fallback:
+                try:
+                    prepared = self.backend.agent_page_prepare(self._agents_page_fallback) or {}
+                except Exception:               # noqa: BLE001 - no rebuild this time
+                    prepared = {}
         loaded = {}
         for project_id in projects:
-            if not self._agent_may_read(principal, project_id, moment=moment):
+            if project_id not in authorized:
                 continue
             timings = {}
 
@@ -12148,6 +12304,12 @@ class ApiHandler(BaseHTTPRequestHandler):
                 own = timed('own', self._agent_own_snapshot, project_id, None, many=True)
             except HttpError:
                 work = own = None
+            if project_id in prepared and work is not None:
+                try:
+                    self.backend.agent_page_record(prepared[project_id],
+                                                   (getattr(self, '_request_reads', None) or {}).get(('queue', project_id)))
+                except Exception:               # noqa: BLE001 - the next read rebuilds again
+                    pass
             loaded[project_id] = {'claiming': claiming, 'work': work, 'own': own, 'timings': timings}
         # Native reads are finished before taking the authority lock. A lost
         # project contributes neither an attention result nor a timing sample.
@@ -12161,6 +12323,8 @@ class ApiHandler(BaseHTTPRequestHandler):
     def _agent_page_timing(self, count, page_reads):
         phases = ['%s;dur=%.3f' % (phase, sum(read['timings'].get(phase, 0.0) for read in page_reads.values()))
                   for phase in self.AGENT_PAGE_PHASES]
+        if getattr(self, '_agents_page_direct_ms', None) is not None:
+            phases.append('direct;dur=%.3f' % self._agents_page_direct_ms)
         phases.extend(('agents;desc="%d"' % count, 'projects;desc="%d"' % len(page_reads)))
         return ', '.join(phases)
 
@@ -12178,7 +12342,11 @@ class ApiHandler(BaseHTTPRequestHandler):
             page_reads = self._agent_page_project_reads(ctx.principal, agents, moment)
             items = self._agent_items(ctx.principal, agents, moment=moment, page_reads=page_reads)
             self._agents_page_timing = self._agent_page_timing(len(items), page_reads)
+            # kittrial-5bb.592 r5 (PM e): complete is false when any project on this page took the work path instead
+            # of the direct read (no usable index yet, a guard that moved, or a failed read); the web page shows it.
+            fallback = getattr(self, '_agents_page_fallback', None) or []
             return 200, {'items': items, 'total': total, 'multiple_owners': multiple_owners,
+                         'complete': not fallback,
                          'next_cursor': make_cursor(ctx.principal, None, ctx.query, state['o'] + limit,
                                                     key=self.service.cursor_key())
                          if state['o'] + limit < total else None,
