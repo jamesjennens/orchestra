@@ -1010,6 +1010,41 @@ class WakePathR3Tests(ServerHarness):
             self.assertIsNone(by_task['t_bad']['t_dispatched'])
             self.assertIsNotNone(by_task['t_ok']['t_dispatched'])
 
+    def test_r3_m12_claimable_work_project_agent_views_agree_with_owner(self):
+        """M12: open claimable task with spare claim capacity gives copilot-no-response in BOTH owner and project views."""
+        admin, pid, (w_aid, _w_actor, w_tok), _, _, _ = self._setup_project_and_agents()
+        po_uid = self.create_account(admin, 'po-r3-m12', 'PoR3M12!12345')
+        po_tok, _, _ = self.login('po-r3-m12', 'PoR3M12!12345')
+        self.assertEqual(200, self.request('PUT', f'/v1/projects/{pid}/members/{po_uid}', {'role': 'owner'}, token=admin).status)
+        tid = f'{pid}-r3-claimable'
+        self.backend.state['tasks'][tid] = {
+            'id': tid, 'project_id': pid, 'title': 'Open claimable work',
+            'status': 'open', 'assignee': None, 'claimable': True, 'review_state': 'none',
+        }
+        old_wake = (datetime.now(timezone.utc) - timedelta(minutes=15)).strftime('%Y-%m-%dT%H:%M:%SZ')
+        r_ws = self.request('POST', '/v1/agents/me/wake-status', {
+            'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+            'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 12,
+            'poll_seconds': 30, 'status': 'awake', 'reason': None,
+            'last_wake_at': old_wake, 'last_wake_fp': None, 'last_tool_at': None,
+        }, token=w_tok)
+        self.assertEqual(200, r_ws.status, r_ws.data)
+        owner_view = self.request('GET', f'/v1/agents/{w_aid}', token=admin)
+        proj_list = self.request('GET', f'/v1/projects/{pid}/agents', token=po_tok)
+        proj_detail = self.request('GET', f'/v1/projects/{pid}/agents/{w_aid}', token=po_tok)
+        self.assertEqual([200, 200, 200], [owner_view.status, proj_list.status, proj_detail.status])
+        list_row = next(a for a in proj_list.data['items'] if a['id'] == w_aid)
+        self.assertEqual('not-awake', owner_view.data['wake']['wake_state'])
+        self.assertEqual('copilot-no-response', owner_view.data['wake']['wake_reason'])
+        self.assertEqual('not-awake', list_row['wake_state'])
+        self.assertEqual('copilot-no-response', list_row['wake_reason'])
+        self.assertEqual('not-awake', proj_detail.data['agent']['wake_state'])
+        self.assertEqual('copilot-no-response', proj_detail.data['agent']['wake_reason'])
+        # Field boundary preserved (no owner-private knobs)
+        for bad in ('on_work', 'max_wakes_per_hour', 'poll_seconds', 'watching', 'last_wake_fp'):
+            self.assertNotIn(bad, list_row)
+            self.assertNotIn(bad, proj_detail.data['agent'])
+
 
 if __name__ == '__main__':
     unittest.main()

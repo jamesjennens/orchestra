@@ -11582,39 +11582,24 @@ class ApiHandler(BaseHTTPRequestHandler):
         out.update(fields)
         return out
 
-    def _project_agent_has_actionable(self, project_id, agent_item, queue_tasks, moment=None):
-        """Whether ``agent_item`` has actionable work in ``project_id`` (M12, kittrial-5bb.637)."""
-        from work import move_decision
-        actor = agent_item.get('actor') or agent_item.get('id')
-        aid = agent_item.get('id')
-        if not actor or not aid or not queue_tasks:
+    def _project_agent_has_actionable(self, principal, project_id, agent_item, *, moment=None):
+        """Whether ``agent_item`` has actionable work in ``project_id`` (M12, kittrial-5bb.637).
+
+        Reuses :meth:`_agent_attention` scoped strictly to ``[project_id]`` so held tasks,
+        reassignment notices, eligible named reviews, and available claimable work follow the
+        exact same actionability rules as the owner view while staying within ``project_id``.
+        """
+        aid = agent_item.get('id') if isinstance(agent_item, dict) else None
+        if not aid:
             return False
-        may_review, _ = self.service.agent_review_standing(aid, project_id, moment=moment)
-        for task in queue_tasks:
-            if not isinstance(task, dict):
-                continue
-            holds = claim_limit.actor_holds(task.get('assignee'), actor)
-            if holds:
-                pending = task.get('pending_review_items')
-                if not isinstance(pending, int):
-                    pending = task.get('open_requests')
-                if not isinstance(pending, int):
-                    pending = 0
-                move, _text, _next_actor = move_decision(
-                    task.get('review_state'), task.get('id'), True,
-                    pending_items=pending, redelivered=bool(task.get('redelivered')),
-                    assignee=task.get('assignee'), closed=task.get('status') == 'closed',
-                    claimable=task.get('claimable') if isinstance(task.get('claimable'), bool) else None,
-                    comment_pending=attention_field(task, 'assignee_comment_pending') is True)
-                if move == 'you':
-                    return True
+        with self.service.store.lock:
+            rec = (self.service.state.get('agents') or {}).get(aid)
+            if isinstance(rec, dict):
+                scoped = dict(rec, projects=[project_id])
             else:
-                if self._reassigned_away_notice(task, actor) is not None:
-                    return True
-                if may_review and self._eligible_named_review_requests(
-                        agent_item, project_id, task, moment=moment, may_review=may_review):
-                    return True
-        return False
+                scoped = dict(agent_item, projects=[project_id])
+        att = self._agent_attention(principal, scoped, many=True, moment=moment)
+        return bool((att.get('counts') or {}).get('actionable'))
 
     def _attach_lanes_wake(self, rows, project_id):
         """Enrich existing held-task lane rows with ``agent_not_awake`` outside ``store.lock``.
@@ -12858,15 +12843,10 @@ class ApiHandler(BaseHTTPRequestHandler):
         self._project(ctx, CAP_PROJECT_ADMIN)
         pid = ctx.params['pid']
         raw_items = self.service.list_project_agents(ctx.principal, pid)
-        queue_tasks = []
-        if raw_items:
-            try:
-                queue_tasks = self._agent_project_tasks(pid, many=True).get('tasks') or []
-            except Exception:
-                queue_tasks = []
         moment = self.service._expiry_now()
         items = [self._attach_project_agent_wake(
-                     item, has_actionable_work=self._project_agent_has_actionable(pid, item, queue_tasks, moment=moment))
+                     item, has_actionable_work=self._project_agent_has_actionable(
+                         ctx.principal, pid, item, moment=moment))
                  for item in raw_items]
         return 200, {'project': pid, 'items': items, 'total': len(items),
                      'generated_at': now_iso(self.service._now())}
@@ -12876,15 +12856,11 @@ class ApiHandler(BaseHTTPRequestHandler):
         self._project(ctx, CAP_PROJECT_ADMIN)
         pid = ctx.params['pid']
         raw_agent = self.service.get_project_agent(ctx.principal, pid, ctx.params['aid'])
-        queue_tasks = []
-        try:
-            queue_tasks = self._agent_project_tasks(pid, many=True).get('tasks') or []
-        except Exception:
-            queue_tasks = []
         moment = self.service._expiry_now()
         agent = self._attach_project_agent_wake(
             raw_agent,
-            has_actionable_work=self._project_agent_has_actionable(pid, raw_agent, queue_tasks, moment=moment))
+            has_actionable_work=self._project_agent_has_actionable(
+                ctx.principal, pid, raw_agent, moment=moment))
         return 200, {'project': pid, 'agent': agent,
                      'generated_at': now_iso(self.service._now())}
 
