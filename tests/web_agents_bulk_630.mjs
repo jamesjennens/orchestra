@@ -44,6 +44,8 @@ await section('superseded', async () => {
     key('gone', { revoked: true, working: false, created_at: at(800) }),
   ] };
   out.superseded = ids(bulk.supersededKeys(agent, NOW));
+  // codexrev M4: an older working key names the key it keeps (the newest working key of its scopes); a dead one none.
+  out.supersededKeep = bulk.supersededKeys(agent, NOW).map((e) => [e.credential.id, e.keep || null]);
   out.newest = bulk.newestWorkingKeys(agent);
   // C1: an older [nudges] carrier key beside a newer work key is not superseded; nor the reverse.
   const carrier = { credentials: [key('nudge', { scopes: ['nudges'], created_at: at(500) }), key('work', { scopes: ['tasks'], created_at: at(10) })] };

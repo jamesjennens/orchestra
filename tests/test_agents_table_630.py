@@ -94,6 +94,10 @@ class RevokeOldKeys(unittest.TestCase):
         self.assertEqual([['r2', True], ['r3', True]], seen(self, 'noWidenShown'))
         self.assertEqual({'revoked': ['r3'], 'askedR2': False, 'askedR4': False}, seen(self, 'noWiden'))
 
+    def test_the_older_working_key_is_revoked_naming_the_key_it_keeps(self):
+        # codexrev M4: k2 (older working) names k1, the newest working key of its scopes; k3 (dead) names none.
+        self.assertEqual([{}, {'keep': 'k1'}], seen(self, 'revokeBoth')['bodies'])
+
     def test_a_404_is_a_key_already_gone(self):
         self.assertEqual('0 revoked, 1 already gone, 0 refused', seen(self, 'revoke404'))
 

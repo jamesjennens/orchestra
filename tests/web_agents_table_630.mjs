@@ -41,7 +41,8 @@ let state = { su: true, items: roster(), extendAll: false, fail: {}, fresh: null
 let calls = [];
 function transport(method, path, headers, body) {
   const [p] = path.split('?');
-  calls.push({ method, path: p, query: path.includes('?') ? path.split('?')[1] : '', key: (headers || {})['Idempotency-Key'] || null });
+  calls.push({ method, path: p, query: path.includes('?') ? path.split('?')[1] : '', key: (headers || {})['Idempotency-Key'] || null,
+    body: body === undefined || body === null ? null : (typeof body === 'string' ? JSON.parse(body) : body) });
   const fail = state.fail[method + ' ' + p];
   if (fail) return Promise.resolve({ status: fail.status, data: { error: { code: 'refused', message: fail.message } } });
   let data = { items: [] };
@@ -166,7 +167,8 @@ await section('revoke', async () => {
   const p2 = by(block2, 'data-action', 'revoke-old-keys')[0].dispatch('click');
   const asked2 = await answer('Revoke');
   await p2; await settle();
-  out.revokeBoth = { asked: asked2, revoked: posts().map((c) => c.path.split('/')[5]), keys: posts().map((c) => c.key) };
+  out.revokeBoth = { asked: asked2, revoked: posts().map((c) => c.path.split('/')[5]), keys: posts().map((c) => c.key),
+    bodies: posts().map((c) => c.body) };
   // A 404 on a key of the set is a key already pruned: done.
   const page3 = await open({ fail: { 'POST /v1/agents/agt_heron/credentials/k3/revoke': { status: 404, message: 'Unknown credential' } } });
   await openRow(page3, 'agt_heron');

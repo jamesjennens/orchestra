@@ -66,6 +66,10 @@ class SupersededKeys(unittest.TestCase):
                          seen(self, 'superseded'))
         self.assertEqual(['new'], seen(self, 'newest'))
 
+    def test_an_older_working_key_names_the_newest_working_key_it_keeps(self):
+        # codexrev M4: the revoke sends it; the server verifies it.
+        self.assertEqual([['dead', None], ['old', 'new'], ['busy', 'new']], seen(self, 'supersededKeep'))
+
     def test_an_older_nudges_key_beside_a_newer_work_key_is_not_superseded(self):
         self.assertEqual([], seen(self, 'carrier'))
         self.assertEqual(['nudge', 'work'], seen(self, 'carrierNewest'))
