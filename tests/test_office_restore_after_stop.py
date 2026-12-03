@@ -49,6 +49,11 @@ PID_FILE = os.path.join(ROOT, 'fake-dolt.pid')
 PIDS_LOG = os.path.join(ROOT, 'fake-dolt-pids.txt')
 SIGTERM_FLAG = os.path.join(ROOT, 'fake-dolt-sigterm.flag')
 SIGINT_SENT_FLAG = os.path.join(ROOT, 'fake-dolt-sigint-sent.flag')
+# kittrial-5bb.643 r7: the gate releases on the RESTORE's acknowledgment of the
+# SIGINT (this flag, written by the runner where the KeyboardInterrupt unwinds
+# the Dolt stop), not on the sent marker above - sent and received are
+# different events and koopa window 1 proved the gap between them is real.
+SIGINT_ACK_FLAG = os.path.join(ROOT, 'fake-dolt-sigint-ack.flag')
 CLEAN_EXIT_FLAG = os.path.join(ROOT, 'fake-dolt-clean-exit.flag')
 GATE_ARMED_FLAG = os.path.join(ROOT, 'fake-dolt-gate-armed.flag')
 
@@ -71,14 +76,15 @@ behavior = load_behavior()
 if 'sql-server' in args:
     ignore_sigterm = float(behavior.get('ignore_sigterm_seconds', 0))
     if ignore_sigterm > 0:
-        # kittrial-5bb.643 r4: a stale sigint-sent marker left in this root
-        # would release the gate below the instant it arms; the fixture clears
-        # its own stop-window marker at startup, so every fake's gate starts
-        # closed by construction.
-        try:
-            os.unlink(SIGINT_SENT_FLAG)
-        except OSError:
-            pass
+        # kittrial-5bb.643 r4/r7: a stale sigint-sent marker or ack left in
+        # this root would release the gate below the instant it arms; the
+        # fixture clears its own stop-window flags at startup, so every fake's
+        # gate starts closed by construction.
+        for stale_gate_flag in (SIGINT_SENT_FLAG, SIGINT_ACK_FLAG):
+            try:
+                os.unlink(stale_gate_flag)
+            except OSError:
+                pass
         stopping = {'active': False}
         ppid_at_start = os.getppid()
         owner_pid = int(behavior.get('gate_owner_pid', 0) or 0)
@@ -88,12 +94,14 @@ if 'sql-server' in args:
             stopping['active'] = True
             with open(SIGTERM_FLAG, 'w', encoding='utf-8') as f:
                 f.write(str(os.getpid()))
-            # kittrial-5bb.643 r2: bounded handshake - hold the stop window open
-            # until the test confirms SIGINT was sent, so the restore cannot
-            # finish before the signal lands (a signal to an exited child is
-            # silently discarded). Only tests that opt in via
-            # sigint_gate_seconds wait; on timeout the stop proceeds anyway
-            # (fail-visible, never a hang).
+            # kittrial-5bb.643 r2/r7: bounded handshake - hold the stop window
+            # open until the restore ACKNOWLEDGES the SIGINT (r2 held it for
+            # the test's sent marker; r7 orders it on the restore's own ack,
+            # because the marker only proves the test called send_signal), so
+            # the restore cannot finish before the signal lands (a signal to
+            # an exited child is silently discarded). Only tests that opt in
+            # via sigint_gate_seconds wait; on timeout the stop proceeds
+            # anyway (fail-visible, never a hang).
             gate_setting = behavior.get('sigint_gate_seconds', 0)
             gate_unbounded = (gate_setting == 'unbounded')
             gate_seconds = 0.0 if gate_unbounded else float(gate_setting or 0)
@@ -101,14 +109,14 @@ if 'sql-server' in args:
             # waiting, so the test can refuse to send SIGINT into a stop
             # window the fixture never armed - a defeated gate fails named,
             # never as the discarded-signal exit-3 shape. r5 publishes
-            # 'unbounded' when the gate holds until the marker handshake. r6
-            # also records both ppid readings and the gate owner, so a host
-            # whose spawn lineage differs (koopa saw a clean exit before the
-            # SIGINT while the runner still lived) names its own parentage in
-            # the record instead of leaving us to guess.
+            # 'unbounded' when the gate holds until the handshake. r6 also
+            # records both ppid readings and the gate owner, so a host whose
+            # spawn lineage differs names its own parentage in the record
+            # instead of leaving us to guess.
             gate_record = {
                 'pid': os.getpid(),
                 'gate_seconds': 'unbounded' if gate_unbounded else gate_seconds,
+                'gate_release': 'ack',
                 'gate_owner_pid': owner_pid,
                 'ppid_at_start': ppid_at_start,
                 'ppid_at_arm': os.getppid(),
@@ -116,19 +124,26 @@ if 'sql-server' in args:
             with open(GATE_ARMED_FLAG, 'w', encoding='utf-8') as f:
                 f.write(json.dumps(gate_record))
             if gate_unbounded:
-                # kittrial-5bb.643 r6: load- AND lineage-independent window.
+                # kittrial-5bb.643 r6/r7: load- AND lineage-independent window.
                 # r5 keyed the leak-break on getppid(); koopa then produced a
                 # clean exit before the SIGINT with the runner still alive,
                 # so the fake's parentage is an environment detail the gate
-                # must not depend on. The gate now closes ONLY on the test's
-                # marker, plus the death of the marker's AUTHOR (the test
-                # process, gate_owner_pid): while the author lives the marker
-                # can still arrive no matter how starved this process is, and
-                # once it dies nobody will ever write the marker, so ending
-                # the window lets the runner's own escalation finish the
-                # stop. No wall clock is consulted at all. A zombie author
-                # counts as dead: it exited, so it can never write the
-                # marker, unreaped /proc entry or not.
+                # must not depend on. r6 keyed the break to the handshake
+                # author's death (the test process, gate_owner_pid, zombie
+                # aware): while the author lives the ack can still arrive no
+                # matter how starved this process is, and once it dies nobody
+                # will ever write it, so ending the window lets the runner's
+                # own escalation finish the stop. No wall clock is consulted
+                # at all. r7 changed WHAT the gate waits for: koopa window 1
+                # (CI 47175126326, merge 4fdcbd2a) failed r6 3/3 with
+                # gate_end_reason=marker, owner alive, ppid unchanged - the
+                # marker means SENT, not RECEIVED. The fake released on it,
+                # clean-exited, the stop completed, and the SIGINT reached
+                # the restore only after the window had closed. The gate now
+                # releases only on the restore's ack (the runner writes it
+                # where the KeyboardInterrupt unwinds the Dolt stop), so the
+                # window is open by construction whenever the signal is
+                # finally handled.
                 def _owner_alive(pid):
                     try:
                         with open('/proc/%d/stat' % pid, encoding='utf-8') as f:
@@ -139,17 +154,20 @@ if 'sql-server' in args:
                         return stat[stat.rindex(')') + 2] != 'Z'
                     except ValueError:
                         return False
-                while (not os.path.exists(SIGINT_SENT_FLAG)
+                while (not os.path.exists(SIGINT_ACK_FLAG)
                        and (owner_pid <= 0 or _owner_alive(owner_pid))):
                     time.sleep(0.02)
-                # kittrial-5bb.643 r6 (request find-the-clean-exit): rewrite
-                # the armed record with WHY the gate ended and the parentage
-                # at both ends, so a koopa-shaped early exit names its own
-                # mechanism instead of leaving it to inference - and a
-                # passing run's record shows reason 'marker'.
+                # kittrial-5bb.643 r6/r7 (request find-the-clean-exit):
+                # rewrite the armed record with WHY the gate ended and the
+                # parentage at both ends, so a koopa-shaped early exit names
+                # its own mechanism instead of leaving it to inference - and
+                # a passing run's record shows reason 'ack'. r7 also records
+                # whether the sent marker was seen: marker seen with any
+                # other reason is exactly the sent-but-never-received gap.
                 gate_record['gate_end_reason'] = (
-                    'marker' if os.path.exists(SIGINT_SENT_FLAG)
+                    'ack' if os.path.exists(SIGINT_ACK_FLAG)
                     else ('owner-dead' if owner_pid > 0 else 'no-owner'))
+                gate_record['marker_seen_at_end'] = os.path.exists(SIGINT_SENT_FLAG)
                 gate_record['owner_state_at_end'] = (
                     'unconfigured' if owner_pid <= 0
                     else ('alive' if _owner_alive(owner_pid) else 'dead'))
@@ -158,7 +176,7 @@ if 'sql-server' in args:
                     f.write(json.dumps(gate_record))
             elif gate_seconds > 0:
                 gate_until = time.monotonic() + gate_seconds
-                while not os.path.exists(SIGINT_SENT_FLAG) and time.monotonic() < gate_until:
+                while not os.path.exists(SIGINT_ACK_FLAG) and time.monotonic() < gate_until:
                     time.sleep(0.02)
             time.sleep(ignore_sigterm)
             with open(CLEAN_EXIT_FLAG, 'w', encoding='utf-8') as f:
@@ -363,15 +381,20 @@ def processes_matching(needle):
 
 
 def sigint_late_exit_note(root, dolt_pid, err):
-    """kittrial-5bb.643 r2/r5/r6: name the late-exit shape after SIGINT was sent.
+    """kittrial-5bb.643 r2/r5/r6/r7: name the late-exit shape after SIGINT was sent.
 
     Empty when stderr already carries the stop-window notice; otherwise the
-    signal never reached a live restore - it was discarded on an exited child
-    (the stop then completed and the runner's own clocks ran it to exit 3:
+    restore never acknowledged the signal inside its stop window (the stop
+    then completed and the runner's own clocks ran it to exit 3:
     finish_restore's 10 s .review-writes.lock wait included). r5 removed both
-    wall clocks that could close the window under load; r6 removed the r5
-    getppid leak-break that koopa showed firing while the runner lived, so a
-    recurrence here names a fixture death, not a schedule or lineage race.
+    wall clocks that could close the window under load; r6 removed the getppid
+    leak-break; r7 orders the gate on the restore's own acknowledgment (the
+    runner writes fake-dolt-sigint-ack.flag where the KeyboardInterrupt
+    unwinds the Dolt stop), so this shape now means the acknowledgment never
+    happened before the process ended - and the gate record's
+    gate_end_reason and marker_seen_at_end say which side broke: marker seen
+    with any non-ack reason is exactly the sent-but-never-received gap koopa
+    window 1 showed on r6.
     """
     if 'was stopped while its temporary Dolt was being stopped' in err:
         return ''
@@ -379,12 +402,10 @@ def sigint_late_exit_note(root, dolt_pid, err):
     armed = Path(root) / 'fake-dolt-gate-armed.flag'
     armed_text = (armed.read_text(encoding='utf-8').strip()
                   if armed.is_file() else 'no-armed-record')
-    return (' [kittrial-5bb.643 r2/r5/r6 late-exit shape: stderr has no stop-window notice, '
-            'so SIGINT never reached the live restore - discarded on the exited child '
-            'despite the unbounded gate, the 300 s escalation horizon and the '
-            'author-keyed leak break; the stop completed and the runner ran on '
-            '(10 s .review-writes.lock wait, exit 3) '
-            '(fake clean-exit flag=%s, fake pid alive=%s, gate record=%s)'
+    return (' [kittrial-5bb.643 r2/r5/r6/r7 late-exit shape: stderr has no stop-window notice, '
+            'so the restore never acknowledged the SIGINT inside its stop window; '
+            'the stop completed and the runner ran on (10 s .review-writes.lock wait, '
+            'exit 3) (fake clean-exit flag=%s, fake pid alive=%s, gate record=%s)'
             % (clean, pid_alive(dolt_pid), armed_text))
 
 
@@ -1227,10 +1248,28 @@ except admin.TerminatedBySignal as exc:
         # the fake's PPid IS the runner (verified live during a held gate),
         # so r5's getppid leak-break is the only exit that fits - the fake's
         # parentage differs on koopa and is not ours to depend on. The leak
-        # break now tracks the marker's AUTHOR (this process, gate_owner_pid
-        # in the behavior): alive by construction whenever the marker can
-        # still arrive, dead exactly when it never will. The armed record
-        # publishes both ppid readings so any recurrence names its lineage.
+        # break now tracks the handshake's AUTHOR (this process,
+        # gate_owner_pid in the behavior): alive by construction whenever
+        # the ack can still arrive, dead exactly when it never will. The
+        # armed record publishes both ppid readings so any recurrence names
+        # its lineage.
+        # r7: koopa window 1 (18:33-18:35Z, load 6-11, merge 4fdcbd2a, CI
+        # 47175126326) failed r6 3/3 and the r6 record finally named the
+        # mechanism: gate_end_reason=marker, owner alive, ppid unchanged
+        # (762624 at start, arm and exit) - no reparent, no lineage break.
+        # The marker means SENT, not RECEIVED: the test writes it right
+        # after send_signal, the fake released on it and clean-exited, the
+        # stop completed, and the SIGINT reached the restore only after the
+        # stop window had closed (no notice; the 10 s lock wait; exit 3).
+        # The handshake is now ordered on the RESTORE's own acknowledgment:
+        # the runner wraps office_dolt.stop_process and writes
+        # fake-dolt-sigint-ack.flag exactly where the KeyboardInterrupt
+        # unwinds the stop call, and the fake's gate releases only on that
+        # ack - so the window is open by construction whenever the signal
+        # is finally handled, however late its delivery. The sent marker
+        # stays as a diagnostic (marker_seen_at_end in the record), and the
+        # delayed-delivery pin below fails on r6's marker-released gate by
+        # construction.
         self.set_fake_dolt_behavior(ignore_sigterm_seconds=3.5, sigint_gate_seconds='unbounded',
                                     gate_owner_pid=os.getpid())
         before_http = self.state_path.read_bytes()
@@ -1255,13 +1294,25 @@ except admin.TerminatedBySignal as exc:
         self.addCleanup(restore_backup_status)
 
         runner = self.base / 'run_sigint_stop.py'
-        runner.write_text('''import sys
+        runner.write_text('''import os, sys
 from pathlib import Path
 from unittest import mock
 sys.path.insert(0, %r)
 import admin
 import office_dolt
 root = %r
+# kittrial-5bb.643 r7: the restore acknowledges the SIGINT exactly where it
+# receives it - the KeyboardInterrupt unwinding the Dolt stop call - so the
+# ack flag is written there and nowhere else; the fake's gate releases only
+# on this, never on the test's sent marker.
+ack_flag = Path(root) / 'fake-dolt-sigint-ack.flag'
+_real_stop = office_dolt.stop_process
+def _ack_stop(child, deadline):
+    try:
+        return _real_stop(child, deadline)
+    except KeyboardInterrupt:
+        ack_flag.write_text(str(os.getpid()), encoding='utf-8')
+        raise
 def fake_add(r, name, **kw):
     (r / 'projects' / name).mkdir(parents=True, exist_ok=True)
     return {'project': name, 'database': name, 'prefix': name}
@@ -1273,7 +1324,8 @@ sys.argv = ['admin.py', '--root', root, 'restore-new', 'src', 'dstsigint',
 with mock.patch.object(admin, 'add_project', side_effect=fake_add), \\
      mock.patch.object(admin, 'native_restore', return_value='restored'), \\
      mock.patch.object(admin, 'finish_restore', side_effect=fake_finish), \\
-     mock.patch.object(office_dolt, 'DOLT_STOP_SECONDS', 300):
+     mock.patch.object(office_dolt, 'DOLT_STOP_SECONDS', 300), \\
+     mock.patch.object(office_dolt, 'stop_process', side_effect=_ack_stop):
     admin.run_main()
 ''' % (str(KIT), str(self.root)), encoding='utf-8')
         proc = subprocess.Popen(
@@ -1366,6 +1418,14 @@ with mock.patch.object(admin, 'add_project', side_effect=fake_add), \\
         self.assertEqual(self.state_path.read_bytes(), before_http)
         self.assertTrue(wait_for(lambda: not pid_alive(dolt_pid), timeout=8))
         self.assertEqual(list(self.root.glob('.restore-dolt-*.log')), [])
+        # kittrial-5bb.643 r7: the gate must have ended on the restore's
+        # acknowledgment, not on the sent marker - the whole r7 handshake.
+        gate_final = json.loads(gate_armed.read_text(encoding='utf-8'))
+        self.assertEqual(gate_final.get('gate_end_reason'), 'ack',
+                         "stop-window gate ended without the restore's SIGINT acknowledgment "
+                         '(kittrial-5bb.643 r7 handshake): %r' % (gate_final,))
+        self.assertTrue((self.root / 'fake-dolt-sigint-ack.flag').is_file(),
+                        'the restore never wrote its SIGINT ack (kittrial-5bb.643 r7 handshake)')
 
         # Clear degraded backup-status before plain restore-new check so expected stderr is exact.
         restore_backup_status()
@@ -1373,6 +1433,7 @@ with mock.patch.object(admin, 'add_project', side_effect=fake_add), \\
         # Plain restore-new (without --restore-http-state) on SIGINT during Dolt stop.
         # Clear the first phase's stop-window flags so the second fake's gate starts closed.
         for stale_name in ('fake-dolt-sigterm.flag', 'fake-dolt-sigint-sent.flag',
+                           'fake-dolt-sigint-ack.flag',
                            'fake-dolt-clean-exit.flag', 'fake-dolt-gate-armed.flag'):
             stale = self.root / stale_name
             if stale.exists():
@@ -1383,12 +1444,22 @@ with mock.patch.object(admin, 'add_project', side_effect=fake_add), \\
         self.set_fake_dolt_behavior(ignore_sigterm_seconds=3.5, sigint_gate_seconds='unbounded',
                                     gate_owner_pid=os.getpid())
         runner_plain = self.base / 'run_sigint_stop_plain.py'
-        runner_plain.write_text('''import sys
+        runner_plain.write_text('''import os, sys
+from pathlib import Path
 from unittest import mock
 sys.path.insert(0, %r)
 import admin
 import office_dolt
 root = %r
+# kittrial-5bb.643 r7: same acknowledgment handshake as the first runner.
+ack_flag = Path(root) / 'fake-dolt-sigint-ack.flag'
+_real_stop = office_dolt.stop_process
+def _ack_stop(child, deadline):
+    try:
+        return _real_stop(child, deadline)
+    except KeyboardInterrupt:
+        ack_flag.write_text(str(os.getpid()), encoding='utf-8')
+        raise
 def fake_add(r, name, **kw):
     (r / 'projects' / name).mkdir(parents=True, exist_ok=True)
     return {'project': name, 'database': name, 'prefix': name}
@@ -1396,7 +1467,8 @@ sys.argv = ['admin.py', '--root', root, 'restore-new', 'src', 'dstsigintplain']
 with mock.patch.object(admin, 'add_project', side_effect=fake_add), \\
      mock.patch.object(admin, 'native_restore', return_value='restored'), \\
      mock.patch.object(admin, 'finish_restore', return_value=None), \\
-     mock.patch.object(office_dolt, 'DOLT_STOP_SECONDS', 300):
+     mock.patch.object(office_dolt, 'DOLT_STOP_SECONDS', 300), \\
+     mock.patch.object(office_dolt, 'stop_process', side_effect=_ack_stop):
     admin.run_main()
 ''' % (str(KIT), str(self.root)), encoding='utf-8')
         proc2 = subprocess.Popen(
@@ -1428,6 +1500,140 @@ with mock.patch.object(admin, 'add_project', side_effect=fake_add), \\
         )
         self.assertNotIn('()', err2)
         self.assertTrue(wait_for(lambda: not pid_alive(dolt_pid2), timeout=8))
+        # kittrial-5bb.643 r7: same handshake check as phase 1.
+        gate_final2 = json.loads(gate_armed.read_text(encoding='utf-8'))
+        self.assertEqual(gate_final2.get('gate_end_reason'), 'ack',
+                         "second stop-window gate ended without the restore's SIGINT "
+                         'acknowledgment (kittrial-5bb.643 r7 handshake): %r' % (gate_final2,))
+
+    def test_pin_sigint_delayed_after_marker_still_lands_in_open_stop_window(self):
+        """r7 NOTE: SIGINT whose delivery is delayed past the sent marker still lands inside the open stop window."""
+        # kittrial-5bb.643 r7 (coordinator direction after CI 47175126326):
+        # the r6 record showed gate_end_reason=marker with the owner alive and
+        # ppid unchanged - the fixture released the fake on the SENT marker,
+        # the stop completed, and the restore only received the SIGINT after
+        # the window had closed (exit 3, no notice). This pin reproduces that
+        # delivery gap deterministically: the runner blocks SIGINT at the
+        # kernel level in every thread before the restore starts, so the
+        # signal the test sends sits pending while the process runs on, and a
+        # helper thread releases the block 15 s later. On the r6 gate
+        # (marker-released) the fake exits at once, the restore completes with
+        # exit 3, and the still-pending signal dies with the process - the
+        # koopa window-1 shape. On the r7 gate the fake holds until the
+        # restore's ack, which is written exactly when the delayed
+        # KeyboardInterrupt unwinds the Dolt stop, so the signal lands inside
+        # the open window no matter how late it came.
+        self.set_fake_dolt_behavior(ignore_sigterm_seconds=3.5, sigint_gate_seconds='unbounded',
+                                    gate_owner_pid=os.getpid())
+        runner = self.base / 'run_sigint_stop_delayed.py'
+        runner.write_text('''import os, signal, sys, threading, time
+from pathlib import Path
+from unittest import mock
+sys.path.insert(0, %r)
+import admin
+import office_dolt
+root = %r
+# kittrial-5bb.643 r7: same acknowledgment handshake as the other runners -
+# the ack is written where the KeyboardInterrupt unwinds the Dolt stop.
+ack_flag = Path(root) / 'fake-dolt-sigint-ack.flag'
+_real_stop = office_dolt.stop_process
+def _ack_stop(child, deadline):
+    try:
+        return _real_stop(child, deadline)
+    except KeyboardInterrupt:
+        ack_flag.write_text(str(os.getpid()), encoding='utf-8')
+        raise
+# kittrial-5bb.643 r7: hold SIGINT kernel-pending in every thread (the
+# helper below inherits the blocked mask), then release it DELAY_SECONDS
+# later - delivery genuinely after the test's sent marker, not a
+# handler-side sleep, which would freeze the restore's own progress and
+# hide the window-closing race this pin exists to expose.
+DELAY_SECONDS = 15.0
+def _release_sigint():
+    time.sleep(DELAY_SECONDS)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT})
+signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+threading.Thread(target=_release_sigint, daemon=True).start()
+def fake_add(r, name, **kw):
+    (r / 'projects' / name).mkdir(parents=True, exist_ok=True)
+    return {'project': name, 'database': name, 'prefix': name}
+def fake_finish(r, args, snapshot, step):
+    args.task_files_warning = 'task files of dstsigintdelay: mismatch warning'
+    return admin.authority_not_regranted(Path(r), 'src', ['alice'], [], actor='op1', reason='restore')
+sys.argv = ['admin.py', '--root', root, 'restore-new', 'src', 'dstsigintdelay',
+            '--restore-http-state', '--credentials', 'keep']
+with mock.patch.object(admin, 'add_project', side_effect=fake_add), \\
+     mock.patch.object(admin, 'native_restore', return_value='restored'), \\
+     mock.patch.object(admin, 'finish_restore', side_effect=fake_finish), \\
+     mock.patch.object(office_dolt, 'DOLT_STOP_SECONDS', 300), \\
+     mock.patch.object(office_dolt, 'stop_process', side_effect=_ack_stop):
+    admin.run_main()
+''' % (str(KIT), str(self.root)), encoding='utf-8')
+        proc = subprocess.Popen(
+            [sys.executable, str(runner)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding='utf-8',
+        )
+        self.addCleanup(self.stop_proc, proc)
+        sigterm_flag = self.root / 'fake-dolt-sigterm.flag'
+        gate_armed = self.root / 'fake-dolt-gate-armed.flag'
+
+        def stop_window_armed():
+            pid_text = (sigterm_flag.read_text(encoding='utf-8').strip()
+                        if sigterm_flag.is_file() else '')
+            if not pid_text or not gate_armed.is_file():
+                return False
+            try:
+                armed = json.loads(gate_armed.read_text(encoding='utf-8'))
+            except ValueError:
+                return False
+            bound = armed.get('gate_seconds')
+            return (armed.get('pid') == int(pid_text)
+                    and (bound == 'unbounded' or float(bound or 0) > 0))
+
+        self.assertTrue(wait_for(stop_window_armed, timeout=90),
+                        'delayed-delivery temporary Dolt did not arm its stop-window gate '
+                        '(behavior=%r armed=%r flags=%r)'
+                        % ((self.root / 'fake-dolt-behavior.json').read_text(encoding='utf-8')
+                           if (self.root / 'fake-dolt-behavior.json').is_file() else None,
+                           gate_armed.read_text(encoding='utf-8')
+                           if gate_armed.is_file() else None,
+                           sorted(p.name for p in self.root.glob('fake-dolt-*'))))
+        dolt_pid = int(sigterm_flag.read_text(encoding='utf-8').strip())
+        self.addCleanup(self.kill_fake_dolt, dolt_pid)
+        self.assertIsNone(proc.poll(),
+                          'the delayed-delivery restore exited before SIGINT was sent (%r); '
+                          'with an unbounded ack gate the stop window cannot close first '
+                          '(kittrial-5bb.643 r7 shape)' % proc.returncode)
+        proc.send_signal(signal.SIGINT)
+        sigint_sent = self.root / 'fake-dolt-sigint-sent.flag'
+        sigint_sent.write_text(str(time.time()), encoding='utf-8')
+        # The delivery is released by the runner's helper thread 15 s after
+        # the send; the gate holds until the restore's ack, so the stop
+        # window is still open when the KeyboardInterrupt finally unwinds it.
+        _, err = proc.communicate(timeout=90)
+        self.assertEqual(proc.returncode, 130, 'expected SIGINT exit 130, got %r (stderr=%r)%s'
+                         % (proc.returncode, err, sigint_late_exit_note(self.root, dolt_pid, err)))
+        err_lines = err.strip().splitlines()
+        self.assertEqual(
+            err_lines[0],
+            'The project dstsigintdelay was restored, but restore-new was stopped while its temporary Dolt '
+            'was being stopped (SIGINT): the HTTP state was NOT restored. To restore it, run '
+            'restore-new src NEWNAME --restore-http-state --credentials keep into a NEW name; '
+            'the clone dstsigintdelay can then be retired (admin.py retire-project dstsigintdelay '
+            '--actor OPERATOR --reason REASON, with --force when it holds issues), and its name stays reserved: '
+            'a retired name is never reused.')
+        # On the r6 gate this same test fails with the koopa window-1 shape:
+        # exit 3, the authority warning, no notice - the marker-released gate
+        # closed the window before the delayed delivery arrived.
+        self.assertNotIn('()', err)
+        self.assertTrue(wait_for(lambda: not pid_alive(dolt_pid), timeout=8))
+        gate_final = json.loads(gate_armed.read_text(encoding='utf-8'))
+        self.assertEqual(gate_final.get('gate_end_reason'), 'ack',
+                         'delayed-delivery gate ended without the restore\'s acknowledgment '
+                         '(kittrial-5bb.643 r7 handshake): %r' % (gate_final,))
+        self.assertTrue(gate_final.get('marker_seen_at_end'),
+                        'the sent marker must precede the delayed delivery '
+                        '(kittrial-5bb.643 r7 ordering): %r' % (gate_final,))
 
     def test_pin_cleanup_stale_restore_logs_keeps_symlinks_dirs_subfolders_and_other_logs(self):
         """r4 SHOULD-1 (C1, C1b, C2, C2b): cleanup_stale_restore_logs removes only regular root .restore-dolt-*.log files."""
