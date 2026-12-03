@@ -156,7 +156,9 @@ def parse_answer(text):
         tag, value = rows[0]['q'], rows[0].get('j')
         if tag in found:
             raise ValueError('A tag answered twice')
-        found[tag] = value if isinstance(value, list) else []
+        if not isinstance(value, list):
+            raise ValueError('An answer that is not an array')      # never read as empty (PM e)
+        found[tag] = value
     return found
 
 

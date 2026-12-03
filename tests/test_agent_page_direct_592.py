@@ -74,6 +74,13 @@ class TheAnswer(unittest.TestCase):
         self.assertEqual([], parsed['alpha/issues'])
         self.assertEqual([{'id': 'beta-1'}], parsed['beta/issues'])
 
+    def test_a_null_or_non_array_answer_is_refused_never_read_as_empty(self):
+        # PM e: never a silently partial table. A real-shape probe returned an empty answer for a project with 180
+        # active rows; the parser had turned a non-array into []. Only a JSON array is an answer.
+        for value in ('null', '{}', '"x"', '7'):
+            with self.subTest(j=value), self.assertRaises(ValueError):
+                direct.parse_answer('{"rows": [{"j":%s,"q":"alpha/issues"}]}' % value)
+
     def test_a_missing_or_repeated_tag_is_refused(self):
         with self.assertRaises(ValueError):
             direct.parse_answer('{"rows": [{"j":[],"q":"alpha/issues"}]}\n{"rows": [{"j":[],"q":"alpha/issues"}]}')
