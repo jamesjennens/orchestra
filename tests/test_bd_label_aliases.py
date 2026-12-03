@@ -22,7 +22,9 @@ inside the fixture, so its writes stay there and never touch the runner's own
 `~/.dolt`, and the class stops it on SIGTERM/SIGINT as well as at the end
 (kittrial-5bb.166 item 2).
 """
+import atexit
 import csv
+import functools
 import io
 import json
 import os
@@ -87,6 +89,60 @@ def remove_scratch(folder):
             time.sleep(0.25)
 
 
+def _stop_popen(server):
+    """Signal one spawned server: its process group when it leads one, else itself.
+
+    kittrial-5bb.641 r2 (review item killpg-fallback): a ``killpg`` whose
+    ``ProcessLookupError`` is only swallowed stops nothing when the server does NOT
+    lead its own process group - the 15 s waits run out and it is left running. Such
+    a server (a restart that omitted ``start_new_session``) gets the signal to its
+    pid alone; signalling the group it shares, here the test runner's own, is exactly
+    what must not happen. A module-level function, so no class shadow can replace it.
+    """
+    def _send(signum):
+        leader = False
+        try:
+            leader = os.getpgid(server.pid) == server.pid
+        except OSError:
+            leader = False       # already reaped: nothing left to signal by group
+        if leader:
+            try:
+                os.killpg(server.pid, signum)
+                return
+            except (ProcessLookupError, PermissionError):
+                pass             # the group is gone; fall through to the pid itself
+        if server.poll() is None:
+            try:
+                server.send_signal(signum)
+            except OSError:
+                pass
+    _send(signal.SIGTERM)
+    try:
+        server.wait(timeout=15)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    _send(signal.SIGKILL)
+    try:
+        server.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def stop_server_for(cls):
+    """Stop the scratch server a fixture class started, subclass or borrower alike.
+
+    kittrial-5bb.641 r2 (review item borrowers-crash): the stop used to be reached
+    through a class attribute, which a borrower that copies the fixture's methods one
+    by one (``test_credential_actor.RealBdTrackerActorTests``,
+    ``test_checkpoint_real_bd``) does not have - its ``setUpClass`` died with
+    ``AttributeError`` after the server had already started. Every internal caller
+    goes through this module-level function instead, so no class that ran the
+    fixture's ``setUpClass`` can be missing the stop.
+    """
+    RealBdLabelAliasTests.__dict__['_stop_server'].__func__(cls)
+
+
 @unittest.skipIf(endpoint is None, 'endpoint imports fcntl (POSIX-only)')
 @unittest.skipIf(BD is None, 'no real bd binary (set ORCHESTRA_BD_BIN or put bd on PATH)')
 class RealBdLabelAliasTests(unittest.TestCase):
@@ -111,15 +167,20 @@ class RealBdLabelAliasTests(unittest.TestCase):
 
     @classmethod
     def _stop_server(cls):
+        """Stop the scratch server's whole process group, bounded, and idempotently.
+
+        The server is started with ``start_new_session=True``, so it leads its own
+        process group and ``os.killpg`` reaches anything it spawned without touching
+        the test runner's group; a server that does not lead one is stopped through
+        its pid alone (``_stop_popen``, kittrial-5bb.641 r2). ``cls.server`` is
+        cleared on the way in so a second call (``tearDownClass`` after the signal
+        handler, ``atexit`` after either) is a no-op.
+        """
         server = getattr(cls, 'server', None)
         if server is None:
             return
-        server.terminate()
-        try:
-            server.wait(timeout=15)
-        except subprocess.TimeoutExpired:
-            server.kill()
-            server.wait(timeout=15)
+        cls.server = None
+        _stop_popen(server)
 
     @classmethod
     def _signalled(cls, signum, frame):
@@ -129,7 +190,7 @@ class RealBdLabelAliasTests(unittest.TestCase):
         stopping the runner used to leave both the server and its ``bd-alias-*`` folder behind.
         ``tearDownClass`` cannot run on a signal, so the handler does its work and re-raises.
         """
-        cls._stop_server()
+        stop_server_for(cls)
         cls._tmp.cleanup()
         signal.signal(signum, signal.SIG_DFL)
         os.kill(os.getpid(), signum)
@@ -209,7 +270,18 @@ class RealBdLabelAliasTests(unittest.TestCase):
             [str(cls.root / 'bin' / 'dolt'), 'sql-server', '-H', '127.0.0.1', '-P', str(cls.port),
              '--data-dir', str(cls.root / 'data')],
             cwd=str(cls.root), env=server_env,
+            # Own session and process group: a group stop reaches anything the
+            # server spawned, and a stray group signal aimed at the runner cannot
+            # hit the server (kittrial-5bb.641).
+            start_new_session=True,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # Stop on EVERY interpreter exit path, not only the orderly ones: a run that
+        # dies between setUpClass and tearDownClass (a setUpClass failure after this
+        # point, a sys.exit from a test) still stops the server. Idempotent with the
+        # tearDownClass and signal paths through _stop_server's server-is-None guard
+        # (kittrial-5bb.641); registered through the module-level helper so a borrower
+        # without the class attributes still gets the stop (kittrial-5bb.641 r2).
+        cls._atexit_stop = atexit.register(functools.partial(stop_server_for, cls))
         try:
             cls._await_server()
             cls._set_root_password()
@@ -229,7 +301,8 @@ class RealBdLabelAliasTests(unittest.TestCase):
                 raise unittest.SkipTest('bd server-mode init failed: %s'
                                         % (init.stderr or init.stdout).strip()[:200])
         except BaseException:
-            cls._stop_server()
+            stop_server_for(cls)
+            atexit.unregister(cls._atexit_stop)
             cls._tmp.cleanup()
             raise
 
@@ -238,8 +311,10 @@ class RealBdLabelAliasTests(unittest.TestCase):
         for signum, previous in getattr(cls, '_signals', {}).items():
             signal.signal(signum, previous)
         cls._signals = {}
-        cls._stop_server()
+        stop_server_for(cls)
         remove_scratch(cls._tmp)
+        # The orderly path happened; keep the exit hook from firing a stale no-op.
+        atexit.unregister(cls._atexit_stop)
 
     def bd(self, *args, actor='op'):
         """Run one native bd command with a bound, failing clearly if it hangs.
