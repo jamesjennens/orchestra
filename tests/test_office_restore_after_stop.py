@@ -271,6 +271,25 @@ def kill_pid(pid, marker=None):
         pass
 
 
+def cmdline_has(pid, needle):
+    try:
+        with open('/proc/%d/cmdline' % pid, 'rb') as fh:
+            return needle.encode('utf-8') in fh.read()
+    except OSError:
+        return False
+
+
+def processes_matching(needle):
+    """kittrial-5bb.643 r3: pids whose /proc cmdline still names our scratch path."""
+    pids = []
+    if not os.path.isdir('/proc'):
+        return pids
+    for entry in os.listdir('/proc'):
+        if entry.isdigit() and cmdline_has(int(entry), needle):
+            pids.append(int(entry))
+    return pids
+
+
 def sigint_late_exit_note(root, dolt_pid, err):
     """kittrial-5bb.643 r2: name the late-exit shape after SIGINT was sent.
 
@@ -674,13 +693,21 @@ class OfficeRestoreAfterStopTests(OfficeRuntimeMixin, unittest.TestCase):
         dolt_pid = int((self.root / 'fake-dolt.pid').read_text(encoding='utf-8').strip())
         self.addCleanup(self.kill_fake_dolt, dolt_pid)
         self.assertTrue(pid_alive(dolt_pid))
+        # kittrial-5bb.643 r3: the fake bd is a plain child with no death
+        # signal, so it outlives the runner (koopa counted one leftover bd per
+        # module run); stop it after the runner dies and prove none is left.
+        bd_pid = int(marker.read_text(encoding='utf-8').strip())
+        self.addCleanup(kill_pid, bd_pid, str(self.root / 'bin' / 'bd'))
 
         proc.terminate()
         proc.wait(timeout=15)
+        kill_pid(bd_pid, str(self.root / 'bin' / 'bd'))
         self.assertTrue(wait_for(lambda: not pid_alive(dolt_pid), timeout=10),
                         'temporary Dolt survived SIGTERM of restore-new')
         self.assertFalse(port_up(self.db_port))
         self.assertFalse(list(self.root.glob('.restore-dolt-*.log')))
+        self.assertTrue(wait_for(lambda: not processes_matching(str(self.root / 'bin' / 'bd')), timeout=8),
+                        'fake bd from the fixture outlived the test (leftover process)')
 
     def test_sigkill_of_restore_new_leaves_no_temporary_dolt_running(self):
         """Condition 6(a): SIGKILL of restore-new kills temporary Dolt via PR_SET_PDEATHSIG."""
@@ -698,12 +725,19 @@ class OfficeRestoreAfterStopTests(OfficeRuntimeMixin, unittest.TestCase):
         self.addCleanup(self.kill_fake_dolt, dolt_pid)
         self.assertTrue(pid_alive(dolt_pid))
         self.assertTrue(office_service._database_ready(self.root))
+        # kittrial-5bb.643 r3: same leftover-bd guard as the SIGTERM test - the
+        # fake bd has no death signal, so stop it and assert none is left.
+        bd_pid = int(marker.read_text(encoding='utf-8').strip())
+        self.addCleanup(kill_pid, bd_pid, str(self.root / 'bin' / 'bd'))
 
         os.kill(proc.pid, signal.SIGKILL)
         proc.wait(timeout=10)
+        kill_pid(bd_pid, str(self.root / 'bin' / 'bd'))
         self.assertTrue(wait_for(lambda: not pid_alive(dolt_pid), timeout=5),
                         'temporary Dolt PID %d survived SIGKILL of restore-new' % dolt_pid)
         self.assertFalse(port_up(self.db_port))
+        self.assertTrue(wait_for(lambda: not processes_matching(str(self.root / 'bin' / 'bd')), timeout=8),
+                        'fake bd from the fixture outlived the test (leftover process)')
 
     def test_non_dolt_listener_on_db_port_is_refused_and_never_starts_second_server(self):
         """Condition 3 & 6(b): a non-Dolt TCP listener on the DB port is refused without spawning Dolt."""
@@ -1081,10 +1115,15 @@ except admin.TerminatedBySignal as exc:
 
     def test_pin_sigint_during_temporary_dolt_stop_names_sigint_and_keeps_warnings(self):
         """r3/r4 NOTE-C, NOTE-G, NOTE-A, NOTE-E: Ctrl-C during Dolt stop names (SIGINT), rewrites exit-3 authority text, and keeps end notes."""
-        # kittrial-5bb.643 r2: sigint_gate_seconds arms the fake's bounded
+        # kittrial-5bb.643 r2/r3: sigint_gate_seconds arms the fake's bounded
         # handshake - its SIGTERM handler holds the stop window open until the
         # test writes the sigint-sent marker right after send_signal(SIGINT).
-        self.set_fake_dolt_behavior(ignore_sigterm_seconds=3.5, sigint_gate_seconds=10)
+        # r3: gate widened to 25 s and the runner (test code) patches
+        # office_dolt.DOLT_STOP_SECONDS to 30 for this child, so under load the
+        # handshake - not the runner's own 5 s SIGKILL escalation - ends the
+        # stop window; the graceful-exit shape the koopa load run hit cannot
+        # preempt the signal any more.
+        self.set_fake_dolt_behavior(ignore_sigterm_seconds=3.5, sigint_gate_seconds=25)
         before_http = self.state_path.read_bytes()
         # Plant a valid degraded backup-status.json to also pin NOTE-E (restore_degraded_note kept in stop window).
         backup_status = self.root / 'backups' / 'backup-status.json'
@@ -1112,6 +1151,7 @@ from pathlib import Path
 from unittest import mock
 sys.path.insert(0, %r)
 import admin
+import office_dolt
 root = %r
 def fake_add(r, name, **kw):
     (r / 'projects' / name).mkdir(parents=True, exist_ok=True)
@@ -1123,7 +1163,8 @@ sys.argv = ['admin.py', '--root', root, 'restore-new', 'src', 'dstsigint',
             '--restore-http-state', '--credentials', 'keep']
 with mock.patch.object(admin, 'add_project', side_effect=fake_add), \\
      mock.patch.object(admin, 'native_restore', return_value='restored'), \\
-     mock.patch.object(admin, 'finish_restore', side_effect=fake_finish):
+     mock.patch.object(admin, 'finish_restore', side_effect=fake_finish), \\
+     mock.patch.object(office_dolt, 'DOLT_STOP_SECONDS', 30):
     admin.run_main()
 ''' % (str(KIT), str(self.root)), encoding='utf-8')
         proc = subprocess.Popen(
@@ -1157,7 +1198,7 @@ with mock.patch.object(admin, 'add_project', side_effect=fake_add), \\
         proc.send_signal(signal.SIGINT)
         sigint_sent = self.root / 'fake-dolt-sigint-sent.flag'
         sigint_sent.write_text(str(time.time()), encoding='utf-8')
-        _, err = proc.communicate(timeout=15)
+        _, err = proc.communicate(timeout=45)
         self.assertEqual(proc.returncode, 130, 'expected SIGINT exit 130, got %r (stderr=%r)%s'
                          % (proc.returncode, err, sigint_late_exit_note(self.root, dolt_pid, err)))
         expected_notice = (
@@ -1197,6 +1238,7 @@ with mock.patch.object(admin, 'add_project', side_effect=fake_add), \\
 from unittest import mock
 sys.path.insert(0, %r)
 import admin
+import office_dolt
 root = %r
 def fake_add(r, name, **kw):
     (r / 'projects' / name).mkdir(parents=True, exist_ok=True)
@@ -1204,7 +1246,8 @@ def fake_add(r, name, **kw):
 sys.argv = ['admin.py', '--root', root, 'restore-new', 'src', 'dstsigintplain']
 with mock.patch.object(admin, 'add_project', side_effect=fake_add), \\
      mock.patch.object(admin, 'native_restore', return_value='restored'), \\
-     mock.patch.object(admin, 'finish_restore', return_value=None):
+     mock.patch.object(admin, 'finish_restore', return_value=None), \\
+     mock.patch.object(office_dolt, 'DOLT_STOP_SECONDS', 30):
     admin.run_main()
 ''' % (str(KIT), str(self.root)), encoding='utf-8')
         proc2 = subprocess.Popen(
@@ -1225,7 +1268,7 @@ with mock.patch.object(admin, 'add_project', side_effect=fake_add), \\
         proc2.send_signal(signal.SIGINT)
         sigint_sent2 = self.root / 'fake-dolt-sigint-sent.flag'
         sigint_sent2.write_text(str(time.time()), encoding='utf-8')
-        _, err2 = proc2.communicate(timeout=15)
+        _, err2 = proc2.communicate(timeout=45)
         self.assertEqual(proc2.returncode, 130, 'expected SIGINT exit 130, got %r (stderr=%r)%s'
                          % (proc2.returncode, err2, sigint_late_exit_note(self.root, dolt_pid2, err2)))
         self.assertEqual(
