@@ -931,8 +931,84 @@ class WakePathR2MetricsAndUpgradeTests(ServerHarness):
                 self.assertEqual(0, rep.call_count)
 
 
+class WakePathR3Tests(ServerHarness):
+    """r3 regression tests for codexrev r2 REQUEST CHANGES 01a239c1-9212."""
 
+    _setup_project_and_agents = WakePathProjectionTests._setup_project_and_agents
 
+    def test_r3_item7_dispatch_accounting_reauthorizes_removed_member(self):
+        """Item 7 (authorization): wake-status POST must not stamp episodes in a former project."""
+        from unittest.mock import patch
+        import http_service, wake_metrics as wm
+        admin, pid, _, _, _, _ = self._setup_project_and_agents()
+        u_id = self.create_account(admin, 'm7owner', 'M7Owner!12345')
+        u_tok, _, _ = self.login('m7owner', 'M7Owner!12345')
+        self.assertEqual(200, self.request('PUT', f'/v1/projects/{pid}/members/{u_id}', {'role': 'contributor'}, token=admin).status)
+        r_a = self.request('POST', '/v1/agents', {'name': 'm7-w', 'projects': [pid], 'role': 'worker'}, token=u_tok)
+        self.assertEqual(201, r_a.status, r_a.data)
+        aid = r_a.data['agent']['id']
+        a_actor = r_a.data['agent']['actor']
+        a_tok = r_a.data['credential']['secret']
+        # Seed task held by a_actor -> comment records episode, then agent polls -> marks t_polled
+        tid = f'{pid}-m7-ep'
+        self.backend.state['tasks'][tid] = {
+            'id': tid, 'project_id': pid, 'title': 'Former project episode',
+            'status': 'in_progress', 'assignee': a_actor, 'review_state': 'none',
+        }
+        r_ev = self.request('POST', f'/v1/projects/{pid}/tasks/{tid}/comments',
+                            {'text': 'Coordinator ping'}, token=admin, key='m7-ep-0001')
+        self.assertEqual(201, r_ev.status, r_ev.data)
+        self.assertEqual(200, self.request('GET', '/v1/agents/me/next', token=a_tok).status)
+        before = self.request('GET', f'/v1/projects/{pid}/wake-metrics', token=admin).data['recent']
+        polled = [e for e in before if e.get('agent_id') == aid and e.get('task') == tid]
+        self.assertTrue(polled and polled[-1]['t_polled'] is not None and polled[-1]['t_dispatched'] is None, before)
+
+        # Remove owner's membership while leaving pid in the agent's stored projects list
+        self.assertEqual(200, self.request('DELETE', f'/v1/projects/{pid}/members/{u_id}', token=admin).status)
+        self.assertIn(pid, self.service.state['agents'][aid]['projects'])
+
+        # Agent posts a changed wake-status with last_wake_at: must NOT open or stamp pid's metrics!
+        seen_dirs = []
+        orig_dir = http_service.ApiHandler._wake_metrics_dir
+        def track_dir(handler_self, p):
+            seen_dirs.append(p)
+            return orig_dir(handler_self, p)
+        with patch.object(http_service.ApiHandler, '_wake_metrics_dir', track_dir):
+            r_ws = self.request('POST', '/v1/agents/me/wake-status', {
+                'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+                'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 6,
+                'poll_seconds': 60, 'status': 'awake', 'last_wake_at': '2099-01-01T00:00:00Z',
+            }, token=a_tok)
+        self.assertEqual(200, r_ws.status, r_ws.data)
+        self.assertNotIn(pid, seen_dirs, 'Former project directory must never be resolved on wake-status POST')
+        after = self.request('GET', f'/v1/projects/{pid}/wake-metrics', token=admin).data['recent']
+        polled_after = [e for e in after if e.get('agent_id') == aid and e.get('task') == tid]
+        self.assertIsNone(polled_after[-1]['t_dispatched'], 'Former project episode must remain unstamped')
+
+    def test_r3_m10_mark_dispatched_rejects_legacy_poll_before_event(self):
+        """M10: require full event <= poll <= dispatch chronology even on legacy r1 records on disk."""
+        import json, tempfile, wake_metrics as wm
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Seed a legacy r1-shaped record on disk where t_polled < t_event
+            wm.record_event(root, project='p', task='t_bad', agent_id='a', event_kind='assignment',
+                            t_event=200, episode_id='ep-bad')
+            wm.record_event(root, project='p', task='t_ok', agent_id='a', event_kind='assignment',
+                            t_event=200, episode_id='ep-ok')
+            ep_file = root / wm.DIRECTORY / wm.FILENAME
+            doc = json.loads(ep_file.read_text(encoding='utf-8'))
+            for e in doc['entries']:
+                if e['task'] == 't_bad':
+                    e['t_polled'] = wm._iso_utc(100)  # legacy r1 poll < event
+                else:
+                    e['t_polled'] = wm._iso_utc(250)  # valid event <= poll
+            ep_file.write_text(json.dumps(doc), encoding='utf-8')
+
+            n = wm.mark_dispatched(root, project='p', agent_id='a', t_dispatched=300)
+            self.assertEqual(1, n, 'Only the record satisfying event <= poll <= dispatch may be stamped')
+            by_task = {e['task']: e for e in wm.load_entries(root, 'p')}
+            self.assertIsNone(by_task['t_bad']['t_dispatched'])
+            self.assertIsNotNone(by_task['t_ok']['t_dispatched'])
 
 
 if __name__ == '__main__':

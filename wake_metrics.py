@@ -275,7 +275,7 @@ def mark_dispatched(project_dir, *, project, agent_id, t_dispatched=None):
                     and e.get('t_dispatched') is None and e.get('t_polled') is not None):
                 ev_dt = _parse_iso(e.get('t_event'))
                 polled_dt = _parse_iso(e.get('t_polled'))
-                if ev_dt is not None and polled_dt is not None and disp_dt >= ev_dt and disp_dt >= polled_dt:
+                if ev_dt is not None and polled_dt is not None and ev_dt <= polled_dt <= disp_dt:
                     eligible.append((ev_dt, idx, e))
         eligible.sort(key=lambda item: (item[0], item[1]))
         for _ev_dt, _idx, e in eligible:

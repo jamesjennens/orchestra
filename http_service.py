@@ -11689,16 +11689,21 @@ class ApiHandler(BaseHTTPRequestHandler):
             pass
 
     def _wake_metrics_mark_dispatched(self, principal, agent_id, last_wake_at):
-        if not agent_id or not last_wake_at:
+        if not agent_id or not last_wake_at or principal is None:
             return
         try:
             import wake_metrics
+            moment = self.service._expiry_now()
             projects = []
             with self.service.store.lock:
                 rec = (self.service.state.get('agents') or {}).get(agent_id)
                 if isinstance(rec, dict):
                     projects = list(rec.get('projects') or [])
             for pid in projects:
+                # r3 item 7 (authorization): reauthorize live per-project access BEFORE resolving
+                # any project directory or opening a metrics store (never stamp a former project).
+                if not self._agent_may_read(principal, pid, moment=moment):
+                    continue
                 wake_metrics.mark_dispatched(
                     self._wake_metrics_dir(pid),
                     project=pid, agent_id=agent_id, t_dispatched=last_wake_at,
