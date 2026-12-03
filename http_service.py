@@ -12322,10 +12322,13 @@ class ApiHandler(BaseHTTPRequestHandler):
                     if self._agent_may_read(principal, pid, moment=moment if read['work'] is not None else None)}
 
     def _agent_page_timing(self, count, page_reads):
-        phases = ['%s;dur=%.3f' % (phase, sum(read['timings'].get(phase, 0.0) for read in page_reads.values()))
+        # kittrial-5bb.592 r5: the direct read IS the queue read for the projects it answered, so its time is counted
+        # in the work phase (the header's shape is unchanged), and only when a project's read survived: a lost project
+        # contributes no timing sample.
+        direct_ms = (getattr(self, '_agents_page_direct_ms', None) or 0.0) if page_reads else 0.0
+        phases = ['%s;dur=%.3f' % (phase, sum(read['timings'].get(phase, 0.0) for read in page_reads.values())
+                                   + (direct_ms if phase == 'work' else 0.0))
                   for phase in self.AGENT_PAGE_PHASES]
-        if getattr(self, '_agents_page_direct_ms', None) is not None:
-            phases.append('direct;dur=%.3f' % self._agents_page_direct_ms)
         phases.extend(('agents;desc="%d"' % count, 'projects;desc="%d"' % len(page_reads)))
         return ', '.join(phases)
 
