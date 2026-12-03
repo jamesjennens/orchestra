@@ -4207,6 +4207,9 @@ The wrapper refuses an unreadable deployment configuration at launch. On the
 running endpoint, an unreadable configured roster is reported in the assignment
 reply. With no configured or default state, known native identities remain
 assignable. HTTP IDs and unresolved targets require a readable live roster.
+The raw assignment path uses one complete tracker export for the history lookup
+when an assignee is explicitly named. Omitting the assignee or clearing it skips
+the roster and export.
 
 An assignment body carries exactly `expected_assignee`, `assignee`, `reason`,
 `allow_pending_review` and `allow_held_slot`. Unassigned means JSON `null`, not an

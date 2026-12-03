@@ -607,6 +607,20 @@ class EndpointSingleDispatchTests(_EndpointRootMixin, unittest.TestCase):
 
 @unittest.skipIf(endpoint is None, 'endpoint imports fcntl (POSIX-only)')
 class EndpointAssignmentTargetTests(_EndpointRootMixin, unittest.TestCase):
+    def test_raw_update_without_a_target_or_with_a_clear_skips_roster_and_export(self):
+        row = {'id': 'pp-1', 'title': 'Fixture task', 'issue_type': 'task',
+               'status': 'open', 'assignee': 'fixture-worker', 'labels': [], 'comments': []}
+        with mock.patch.object(endpoint, '_assignment_rosters') as roster, \
+             mock.patch.object(endpoint, '_assignee_export_rows', return_value=[]) as export, \
+             mock.patch.object(endpoint.subprocess, 'run', _rows_run([row])):
+            for options in (['--description', 'Updated description'], ['--assignee', ''],
+                            ['--assignee='], ['-a', ''], ['-a='], ['-qa=']):
+                with self.subTest(options=options):
+                    reply = self.bd(['update', 'pp-1', *options])
+                    self.assertEqual(0, reply['returncode'], reply)
+            roster.assert_not_called()
+            export.assert_not_called()
+
     def test_disabled_agent_still_counts_as_a_display_name_collision(self):
         import assignee_names
 

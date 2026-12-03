@@ -996,11 +996,11 @@ def _listed_operator(actor,root,path):
 def _resolved_bd_assignee(root,path,authority_config,args):
     """Resolve an explicit native create or update assignee before the write.
 
-    The shared flag scanner handles all long and short spellings. Every caller
-    uses the same roster and the same complete tracker export for exact IDs in
-    history. An exact eligible actor ID is stored unchanged. A unique name can
-    resolve only to an eligible actor. Explicit assignment therefore adds one
-    tracker export to the raw write path.
+    Every caller uses the same roster and complete tracker export for exact
+    IDs in history. One export serves all assignee values in a write. An exact
+    eligible ID is stored unchanged, and a unique name must resolve to an
+    eligible actor. Writes with an omitted assignee or only explicit clears
+    skip the roster and export.
     """
     if not args or args[0] not in ('create', 'update'):
         return args,None
