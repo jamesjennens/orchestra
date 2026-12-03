@@ -658,15 +658,26 @@ class EndpointAttentionTests(fixes.EndpointCase):
     def test_agents_page_bounds_roster_scans_and_project_reads(self):
         second = self.create_project(self.people['alex'], 'Beta')
         projects = [self.project, second]
-        # Worker agents skip review recommendations, which have separate authority checks.
+        owner = self.service.authenticate(self.people['alex']).user_id
+        promoted = self.request('PUT', '/v1/projects/%s/members/%s' % (self.project, owner),
+                                {'role': 'coordinator'}, token=self.admin)
+        self.assertEqual(promoted.status, 200, promoted.data)
+        # Exactly one reviewer/project pair exercises both standing checks. Workers
+        # still cover reads of the second project.
         changed = self.request('PATCH', '/v1/agents/' + self.agent_id,
-                               {'projects': projects, 'role': 'worker'}, token=self.people['alex'])
+                               {'role': 'reviewer'}, token=self.people['alex'])
         self.assertEqual(changed.status, 200, changed.data)
+        granted = self.request('PUT', '/v1/projects/%s/agents/%s/coordinator' % (self.project, self.agent_id),
+                               {}, token=self.people['blair'])
+        self.assertEqual(granted.status, 200, granted.data)
+        self.assertTrue(self.service.agent_approves(self.agent_id, self.project))
+        worker_tokens = []
         for name in ('Merlin', 'Osprey'):
             made = self.request('POST', '/v1/agents',
                                 {'name': name, 'working_directory': '/home/alex/' + name,
                                  'projects': projects, 'role': 'worker'}, token=self.people['alex'])
             self.assertEqual(made.status, 201, made.data)
+            worker_tokens.append(made.data['credential']['secret'])
 
         class CredentialStore(dict):
             scans = 0
@@ -686,6 +697,7 @@ class EndpointAttentionTests(fixes.EndpointCase):
             reply = self.request('GET', '/v1/agents?limit=20', token=self.people['alex'])
 
         self.assertEqual((reply.status, reply.data['total']), (200, 3), reply.data)
+        self.assertEqual(credentials.scans, 1, 'credential store scans with a reviewer that may approve')
         for agent in reply.data['items']:
             self.assertEqual(agent['owner_grantable_projects'], sorted(projects))
             self.assertEqual(len(agent['credentials']), 1)
@@ -694,7 +706,6 @@ class EndpointAttentionTests(fixes.EndpointCase):
             self.assertEqual(agent['attention']['counts']['read_errors'], 0)
         for phase, calls, budget in (
             ('caller project visibility', visible.call_count, 1),
-            ('credential store scans', credentials.scans, 1),
             ('claiming file reads', claiming.call_count, len(projects)),
             # One check admits each project's read; one rechecks the result
             # before the response. Neither is repeated for each agent.
@@ -702,6 +713,65 @@ class EndpointAttentionTests(fixes.EndpointCase):
         ):
             with self.subTest(phase=phase):
                 self.assertLessEqual(calls, budget)
+
+        # An actual review action for another agent of the same owner also runs
+        # the by-agent approval checks that produce the hint.
+        task = self.tasks[0]
+        self.assertEqual(200, self.request('POST', self.base(task) + '/claim', {}, token=worker_tokens[0]).status)
+        self.review(worker_tokens[0], task, 'contribute', previous=None, **fixes.CONTRIBUTION)
+        credentials = CredentialStore(self.service.state['credentials'])
+        with patch.dict(self.service.state, {'credentials': credentials}):
+            reply = self.request('GET', '/v1/agents?limit=20', token=self.people['alex'])
+        self.assertEqual(200, reply.status, reply.data)
+        reviewer = next(item for item in reply.data['items'] if item['id'] == self.agent_id)
+        self.assertEqual(1, reviewer['attention']['counts']['to_review'])
+        self.assertEqual(credentials.scans, 1, 'credential store scans with an approval hint')
+
+    def test_indexed_reviewer_standing_checks_live_authority(self):
+        service = self.service
+        project, agent_id = self.project, self.agent_id
+        agent = service.state['agents'][agent_id]
+        owner = service.state['users'][agent['owner']]
+        grant_issuer = service.authenticate(self.people['blair']).user_id
+        members = service.state['memberships'][project]
+        moment = service._expiry_now()
+        with service.store.lock:
+            ids = service._roster_credential_ids([agent])[agent_id]
+            self.assertEqual(1, len(ids))
+            key = service.state['credentials'][ids[0]]
+            grant = {project: {agent_id: {'granted_by': grant_issuer}}}
+            cases = (
+                ('live owner', 'owner', {}, {}, {}, (True, True, True)),
+                ('revoked key', 'owner', {'revoked': True}, {}, {}, (False, True, False)),
+                ('expired key', 'owner', {'expires_at': moment}, {}, {}, (False, True, False)),
+                ('raw-expired key', 'owner', {'agent_raw_expires_at': service._raw_now()}, {}, {},
+                 (True, True, False)),
+                ('key too old', 'owner', {'created_at': '2000-01-01T00:00:00Z'}, {}, {},
+                 (True, True, False)),
+                ('read-only scope', 'owner', {'scopes': ['read']}, {}, {}, (False, True, True)),
+                ('carrier-only scope', 'owner', {'scopes': ['nudges']}, {}, {}, (False, True, False)),
+                ('disabled owner', 'owner', {}, {'disabled': True}, {}, (False, False, False)),
+                ('demoted owner', 'viewer', {}, {}, {}, (False, False, False)),
+                ('superuser owner', 'viewer', {}, {'superuser': True}, {}, (True, True, True)),
+                ('disabled agent', 'owner', {}, {}, {'enabled': False}, (False, False, False)),
+                ('removed project', 'owner', {}, {}, {'projects': []}, (False, False, False)),
+                ('key from another owner', 'owner', {'user_id': grant_issuer}, {}, {}, (True, True, False)),
+            )
+            with patch.dict(service.state, {'coordinator_grants': grant}):
+                for label, role, change_key, change_owner, change_agent, expected in cases:
+                    with self.subTest(case=label), patch.dict(members, {owner['id']: role}), \
+                            patch.dict(key, change_key), patch.dict(owner, change_owner), patch.dict(agent, change_agent):
+                        full = (*service.agent_review_standing(agent_id, project, moment=moment),
+                                service.agent_approves(agent_id, project, moment=moment))
+                        indexed = (*service.agent_review_standing(agent_id, project, moment=moment, credential_ids=ids),
+                                   service.agent_approves(agent_id, project, moment=moment, credential_ids=ids))
+                        self.assertEqual(expected, indexed)
+                        self.assertEqual(full, indexed)
+                with patch.dict(members, {owner['id']: 'owner'}), patch.dict(service.state['credentials']):
+                    del service.state['credentials'][ids[0]]
+                    self.assertEqual((False, True),
+                                     service.agent_review_standing(agent_id, project, moment=moment, credential_ids=ids))
+                    self.assertFalse(service.agent_approves(agent_id, project, moment=moment, credential_ids=ids))
 
     def test_paged_roster_resolves_grouped_credential_ids_again_after_revoke(self):
         owner = self.service.authenticate(self.people['alex'])
