@@ -63,6 +63,14 @@ class AssigneeNameEndpointTests(RulesHelpers, unittest.TestCase):
         self.assertIn(actor, reply['stderr'])
         self.assertEqual(actor, self.row(task)['assignee'])
 
+    def test_non_operator_host_assigns_a_registered_display_name_as_its_actor(self):
+        actor = self.a_session()
+        self.write_registry([(actor, self.NAME)])
+        task = self.task('Normal assignment by registered name')
+        reply = self.endpoint('bd', 'w2', ['update', task, '-a', self.NAME])
+        self.assertEqual(0, reply['returncode'], reply)
+        self.assertEqual(actor, self.row(task)['assignee'])
+
     def test_raw_operator_assign_reports_missing_roster_for_an_unknown_name(self):
         self.write_registry([(self.a_session(), self.NAME)])
         task = self.task('unchanged holder', assignee='w1')

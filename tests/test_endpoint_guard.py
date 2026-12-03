@@ -600,6 +600,37 @@ class EndpointSingleDispatchTests(_EndpointRootMixin, unittest.TestCase):
 
 
 @unittest.skipIf(endpoint is None, 'endpoint imports fcntl (POSIX-only)')
+class EndpointAssignmentTargetTests(_EndpointRootMixin, unittest.TestCase):
+    def test_disabled_agent_still_counts_as_a_display_name_collision(self):
+        import assignee_names
+
+        enabled = 'agent_1111111111111111'
+        disabled = 'agent_2222222222222222'
+        name = 'Shared agent name'
+        state = {'memberships': {'pp': {'owner-one': 'contributor', 'owner-two': 'contributor'}},
+                 'agents': {enabled: {'name': name, 'owner': 'owner-one', 'projects': ['pp'], 'enabled': True},
+                            disabled: {'name': name, 'owner': 'owner-two', 'projects': ['pp'], 'enabled': False}}}
+        entries = endpoint._assignee_identity_entries('pp', {}, state, include_ineligible=True)
+        index = assignee_names.index(entries)
+        with self.assertRaisesRegex(assignee_names.NameRefusal, 'More than one actor') as refused:
+            assignee_names.resolve(name, index)
+        self.assertIn(enabled, str(refused.exception))
+        self.assertIn(disabled, str(refused.exception))
+
+    def test_known_http_id_in_history_requires_a_live_roster(self):
+        from task_assignment import AssignmentError
+
+        actor = 'agent_0123456789abcdef'
+        args = ['update', 'pp-1', '--assignee=' + actor]
+        with mock.patch.object(endpoint, '_assignment_rosters', return_value=([], None)), \
+             mock.patch.object(endpoint, '_assignee_export_rows', return_value=[{'assignee': actor}]), \
+             mock.patch.object(endpoint, '_listed_operator', return_value=True):
+            with self.assertRaisesRegex(AssignmentError, 'the web roster could not be read') as refused:
+                endpoint._resolved_bd_assignee(self.root, self.root / 'projects' / 'pp', 'ops', None, args)
+        self.assertEqual(503, refused.exception.status)
+
+
+@unittest.skipIf(endpoint is None, 'endpoint imports fcntl (POSIX-only)')
 class EndpointLabelAliasGuardTests(_EndpointRootMixin, unittest.TestCase):
     """kittrial-pth.26 rev3 P1 hidden-label-alias at the endpoint seam."""
 
