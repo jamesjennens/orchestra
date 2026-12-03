@@ -53,11 +53,19 @@ class RevokeKeep(agents.AgentHarness):
         return [e for e in self.service.state['audit'] if e.get('action') == 'agents.credentials.revoked'
                 and e.get('outcome') == 'committed' and e.get('target_credential_id') == credential]
 
+    def rejected(self, credential):
+        # The route's refusal record names the route action and the reason, not the target credential.
+        return [e for e in self.service.state['audit'] if e.get('outcome') == 'rejected'
+                and e.get('action') == 'agents.credentials.revoke' and e.get('reason') == 'conflict']
+
     def refused(self, keep, key):
+        before = len(self.rejected(self.old))
         answer = self.revoke(self.old, {'keep': keep}, key)
         self.assertEqual(409, answer.status, answer.data)
         self.assertFalse(self.revoked(self.old))
         self.assertEqual([], self.audits(self.old))
+        # docs/HTTP_DEPLOYMENT.md (r3): the refused request is recorded once, as a rejected route audit record.
+        self.assertEqual(before + 1, len(self.rejected(self.old)), self.service.state['audit'][-3:])
 
     def test_the_newer_working_key_of_the_same_scopes_is_kept_and_the_old_one_revoked(self):
         self.assertIn(self.revoke(self.old, {'keep': self.new}, 'k-ok').status, (200, 204))

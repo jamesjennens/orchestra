@@ -2900,8 +2900,8 @@ table uses it for an **older working** key, and names the newest working key of 
 The service checks `keep` under the store lock, before anything changes, and also before the no-op answer for a key
 that is already revoked. The kept key must be the same agent's, not the key being revoked, not revoked, working now,
 of the same scope set, and newer. Otherwise the answer is `409`. The target stays live; no
-`agents.credentials.revoked` event is committed; and the refused request is recorded once, as a `rejected` route
-audit record. So a key that stopped working while the confirmation was open never takes the last working key with it.
+`agents.credentials.revoked` event is committed; and the refused request is recorded once, as a route audit record
+(action `agents.credentials.revoke`, outcome `rejected`, reason `conflict`). So a key that stopped working while the confirmation was open never takes the last working key with it.
 A supplied `keep` must be a credential id: `null`, an empty string or any other type is refused (`422`). Only an
 **absent** `keep` is a manual revoke. Any other body field is refused.
 
