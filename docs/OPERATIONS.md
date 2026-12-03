@@ -3475,6 +3475,9 @@ such a file by hand is equally safe: it is a temporary, never a record.
 
 Local checks: `python -m unittest discover -s tests -v`.
 
+The [native bd test inventory](REAL_BD_TESTS.md) lists the test targets skipped
+without the native tracker and gives the koopa operator's command to run them.
+
 Create two disposable projects and run the integration suite with an unused restore destination:
 
 ```sh

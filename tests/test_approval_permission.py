@@ -6,13 +6,16 @@ of the tree it was built on, .516 + .519 (the approve POST of a granted coordina
 settings x the installation's setting on and off = 36 cells) as literal expectations, and checks in every cell that
 ``may_approve`` equals the POST and that the reason is the route's own sentence.
 
-Through the real routes of the web service (the in-process backend); one real-bd path is in
+The permission matrix uses HTTP routes with the in-process backend. ApprovalReadCounts invokes the
+read handlers directly with a stub service and in-memory rows. The real-bd permission path is in
 tests/test_coordinator_grant_real.py.
 """
 import sys
+import time
 import unittest
 import unittest.mock
 from pathlib import Path
+from types import SimpleNamespace
 
 KIT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(KIT))
@@ -301,58 +304,6 @@ class Reads(approval_matrix.MatrixFixture):
                                                     token=self.agent).data['items'] if item['id'] == task)
         self.assertFalse(listed['approval_permission']['may_approve'])
 
-    def test_a_queue_of_200_awaiting_rows_reads_the_setting_once(self):
-        self.deliver(self.other)
-        rows = [{'id': 'task-%03d' % n, 'title': 'row %d' % n, 'status': 'open', 'review_state': 'awaiting-review',
-                 'assignee': self.other_id, 'contribution_author': self.other_id, 'priority': 2} for n in range(200)]
-
-        def counted(rows, path):
-            with unittest.mock.patch.object(http_service.ApiHandler, '_review_queue',
-                                            return_value={'items': rows, 'complete': True}):
-                with unittest.mock.patch.object(self.service, 'agent_approval', wraps=self.service.agent_approval) as setting, \
-                        unittest.mock.patch.object(self.service, 'capabilities_for',
-                                                   wraps=self.service.capabilities_for) as caps:
-                    answer = self.request('GET', path, token=self.agent)
-            self.assertEqual(200, answer.status, answer.data)
-            return answer.data['items'], setting.call_count, caps.call_count
-        queue = '/v1/projects/%s/queue?limit=100' % self.project
-        few, setting_few, caps_few = counted(rows[:2], queue)
-        many, setting_many, caps_many = counted(rows, queue)
-        self.assertEqual((2, 100), (len(few), len(many)))
-        self.assertTrue(all(item['approval_permission']['may_approve'] for item in many))
-        # One read of the setting for the request, and the same reads for 2 rows as for 200: none per row.
-        self.assertEqual(1, setting_few)
-        self.assertEqual((setting_few, caps_few), (setting_many, caps_many))
-        # The second page of the 200 reads it once too.
-        with unittest.mock.patch.object(http_service.ApiHandler, '_review_queue',
-                                        return_value={'items': rows, 'complete': True}):
-            first = self.request('GET', queue, token=self.agent).data
-            self.assertTrue(first['next_cursor'])
-            with unittest.mock.patch.object(self.service, 'agent_approval', wraps=self.service.agent_approval) as setting:
-                second = self.request('GET', queue + '&cursor=' + first['next_cursor'], token=self.agent).data
-        self.assertEqual((100, 1), (len(second['items']), setting.call_count))
-        self.assertEqual(200, len({item['id'] for item in first['items'] + second['items']}))
-
-    def test_my_work_with_200_awaiting_rows_reads_the_setting_as_often_as_with_2(self):
-        self.deliver(self.tokens['carl'])
-
-        def counted(count):
-            rows = [{'id': 'task-%03d' % n, 'title': 'row %d' % n, 'status': 'open', 'review_state': 'awaiting-review',
-                     'assignee': self.ids['carl'], 'contribution_author': self.ids['carl'], 'priority': 2}
-                    for n in range(count)]
-            with unittest.mock.patch.object(http_service.ApiHandler, '_review_queue',
-                                            return_value={'items': rows, 'complete': True}):
-                with unittest.mock.patch.object(self.service, 'agent_approval',
-                                                wraps=self.service.agent_approval) as setting:
-                    answer = self.request('GET', '/v1/me/work', token=self.tokens['cora'])
-            self.assertEqual(200, answer.status, answer.data)
-            return answer.data['to_review'], setting.call_count
-        few, reads_few = counted(2)
-        many, reads_many = counted(200)
-        self.assertEqual((2, 100), (len(few), len(many)))              # the page is cut at 100
-        self.assertTrue(all(row['approval_permission']['may_approve'] for row in many))
-        self.assertEqual(reads_few, reads_many)
-
     def test_next_actions_name_the_setting_and_the_case(self):
         task, _ = self.deliver(self.other)
         reason = self.next_reason(task)[0]
@@ -395,6 +346,71 @@ class Reads(approval_matrix.MatrixFixture):
             "If your .orchestra/AGENT.md has no version line or an older one, it predates current guidance. The "
             "server's reads are authoritative over it: the brief's approval_permission decides whether you may "
             "approve. Ask your owner to re-run set-up from My agents to refresh the file.")}, found)
+
+
+class ApprovalReadCounts(unittest.TestCase):
+    """Count the route's setting reads with an in-memory queue and no HTTP client."""
+
+    def setUp(self):
+        self.project = {'id': 'pp', 'name': 'Project', 'members': ['coordinator']}
+        self.person = http_service.Principal('coordinator', 'Coordinator', False, 'session', 'coordinator')
+        self.agent = http_service.Principal('coordinator', 'Coordinator', False, 'credential',
+                                            'agent-coordinator', agent_id='agent-coordinator')
+        self.now = time.time()
+        self.service = SimpleNamespace(
+            agent_approval=unittest.mock.Mock(return_value={'mode': 'by-agent'}),
+            capabilities_for=unittest.mock.Mock(return_value={http_service.CAP_READ, http_service.CAP_APPROVE}),
+            check_authority=lambda *_: None,
+            actor_names=lambda actors: {},
+            actor_parties=lambda actor, *_: {self.person.actor if actor == self.agent.actor else actor},
+            list_projects=lambda principal: [self.project],
+            list_agents=lambda principal, moment: [],
+            approval_by_another_party=True,
+            cursor_key=lambda: b'approval-count-cursor-key',
+            public_url=None,
+            _now=lambda: self.now,
+            _expiry_now=lambda: self.now,
+        )
+
+    def read(self, route, principal, count, query=None):
+        handler = API.__new__(API)
+        handler.service = self.service
+        handler.backend = SimpleNamespace()
+        rows = [{'id': 'task-%03d' % n, 'title': 'row %d' % n, 'status': 'open',
+                 'review_state': 'awaiting-review', 'assignee': 'contributor',
+                 'contribution_author': 'contributor', 'priority': 2} for n in range(count)]
+        handler._review_queue = lambda *args, **kwargs: {'items': rows, 'complete': True}
+        ctx = http_service.RouteContext(
+            principal, None, query or {}, {'pid': self.project['id']} if query else {},
+            'approval-count', None, None, 'bearer', False, None,
+        )
+        self.service.agent_approval.reset_mock()
+        self.service.capabilities_for.reset_mock()
+        status, response = route(handler, ctx)
+        self.assertEqual(200, status, response)
+        self.service.agent_approval.assert_called_once_with(self.project['id'])
+        return response, self.service.capabilities_for.call_count
+
+    def test_a_queue_of_200_awaiting_rows_reads_the_setting_once(self):
+        query = {'limit': '100'}
+        few, caps_few = self.read(API.project_queue, self.agent, 2, query)
+        many, caps_many = self.read(API.project_queue, self.agent, 200, query)
+        self.assertEqual((2, 100), (len(few['items']), len(many['items'])))
+        self.assertEqual(caps_few, caps_many)
+        self.assertTrue(many['next_cursor'])
+        second, caps_second = self.read(API.project_queue, self.agent, 200,
+                                        dict(query, cursor=many['next_cursor']))
+        self.assertEqual(100, len(second['items']))
+        self.assertEqual(caps_many, caps_second)
+        items = many['items'] + second['items']
+        self.assertEqual(200, len({item['id'] for item in items}))
+        self.assertTrue(all(item['approval_permission']['may_approve'] for item in items))
+
+    def test_my_work_with_200_awaiting_rows_reads_the_setting_as_often_as_with_2(self):
+        few, _ = self.read(API.me_work, self.person, 2)
+        many, _ = self.read(API.me_work, self.person, 200)
+        self.assertEqual((2, 100), (len(few['to_review']), len(many['to_review'])))
+        self.assertTrue(all(row['approval_permission']['may_approve'] for row in many['to_review']))
 
 
 if __name__ == '__main__':
