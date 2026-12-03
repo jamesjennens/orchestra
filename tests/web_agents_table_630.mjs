@@ -143,6 +143,9 @@ await section('revoke', async () => {
   out.oldKeys = block ? by(block, 'data-old-key').map((li) => [li.attributes['data-old-key'], li.attributes['data-old-kind'],
     Boolean(by(li, 'data-old-key-tick')[0] && by(li, 'data-old-key-tick')[0].checked), by(li, 'data-in-use').length > 0]) : null;
   out.oldKeysSummary = block ? block.all((e) => e.tagName === 'SUMMARY')[0].textContent : null;
+  // Neon SHOULD-1 (r1 review): each time is a real <time> child, never a stringified element in the text.
+  out.oldKeysTimes = block ? by(block, 'data-old-key').map((li) => [li.attributes['data-old-key'],
+    li.textContent.includes('[object'), li.all((e) => e.tagName === 'TIME').length]) : null;
   calls = [];
   const pending = by(block, 'data-action', 'revoke-old-keys')[0].dispatch('click');
   const asked = await answer('Revoke');
