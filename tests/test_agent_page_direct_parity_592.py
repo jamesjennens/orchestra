@@ -1,0 +1,101 @@
+"""kittrial-5bb.592 r5: the parity guard (PM d), on a REAL pinned bd in server mode.
+
+The direct read (one read-only batch, rows assembled in `bd export`'s shape, then `work` over them with the
+endpoint's own settings: endpoint.work_over_rows) must answer EXACTLY what the endpoint's `work` read answers over
+`bd export --all`: the same rows in the same queue order, every field. Cases:
+- open, claimed and blocked tasks; a dependency on a CLOSED blocker; labels;
+- a closed task with a pending change request (kept), and a closed approved task (not kept);
+- after the index time T: a new change request on ANOTHER closed task is found through its comment's created_at (R1).
+"""
+import json
+import secrets
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import tests.test_coordinator_rules_endpoint as rules  # noqa: E402
+import agent_page_direct as direct  # noqa: E402
+
+ARGS = ['--limit', '100', '--offset', '0', '--json']
+READER = 'http/read'
+
+
+@unittest.skipIf(rules.fixture.endpoint is None, 'endpoint imports fcntl (POSIX-only)')
+@unittest.skipIf(rules.fixture.BD is None, 'no real bd binary (set ORCHESTRA_BD_BIN or put bd on PATH)')
+class Parity(rules.RulesHelpers, unittest.TestCase):
+    def work_path(self):
+        reply = self.endpoint('work', READER, list(ARGS))
+        self.assertEqual(0, reply['returncode'], reply.get('stderr'))
+        return json.loads(reply['stdout'])
+
+    def direct_path(self, index_entry):
+        answer = direct.run_batch(self.root, direct.build_batch([('pp', 'pp')], {'pp': index_entry}))
+        rows = direct.export_rows(answer, 'pp')
+        return rows, rules.fixture.endpoint.work_over_rows(self.root, 'pp', READER, list(ARGS), rows), answer
+
+    def request_changes(self, task, actor='worker'):
+        made = json.loads(self.contribute(task, actor)['stdout'])['comment_id']
+        reply = self.post_review(task, 'reviewer', {
+            'schema_version': 1, 'operation': 'request-changes', 'operation_id': 'rc-' + secrets.token_hex(8),
+            'task': task, 'previous': made, 'contribution': made, 'items': [{'id': 'fix', 'text': 'Fix it'}]})
+        self.assertEqual(0, reply['returncode'], reply.get('stderr'))
+        return made
+
+    def approve(self, task, actor='worker'):
+        made = json.loads(self.contribute(task, actor)['stdout'])['comment_id']
+        reply = self.post_review(task, 'reviewer', {
+            'schema_version': 1, 'operation': 'approve', 'operation_id': 'ok-' + secrets.token_hex(8),
+            'task': task, 'previous': made, 'contribution': made, 'summary': 'Approved'})
+        self.assertEqual(0, reply['returncode'], reply.get('stderr'))
+
+    def close(self, task):
+        done = self.r.bd('close', task)
+        self.assertEqual(0, done.returncode, done.stderr)
+
+    def assert_same(self, worked, direct_payload):
+        # Every field of every row, in the same order; the page-level counts too.
+        self.assertEqual([r.get('task') for r in worked['items']], [r.get('task') for r in direct_payload['items']])
+        self.assertEqual(json.dumps(worked, sort_keys=True), json.dumps(direct_payload, sort_keys=True))
+
+    def test_the_direct_read_answers_what_work_answers(self):
+        self.deployment(review_workflow_writes=True)
+        open_task = self.task('Parity open')
+        claimed = self.task('Parity claimed', assignee='worker')
+        self.assertEqual(0, self.r.bd('update', claimed, '--status', 'in_progress').returncode)
+        blocker = self.task('Parity blocker')
+        blocked = self.task('Parity blocked on a closed blocker')
+        self.assertEqual(0, self.r.bd('dep', 'add', blocked, blocker).returncode)
+        self.close(blocker)
+        self.assertEqual(0, self.r.bd('label', 'add', open_task, 'parity-label').returncode)
+        kept = self.task('Parity closed with a pending change request', assignee='worker')
+        self.request_changes(kept)
+        self.close(kept)
+        dropped = self.task('Parity closed and approved', assignee='worker')
+        self.approve(dropped)
+        self.close(dropped)
+
+        worked = self.work_path()
+        self.assertIn(kept, [r['task'] for r in worked['items']])
+        self.assertNotIn(dropped, [r['task'] for r in worked['items']])
+        # The first index re-judges every closed row (T at the epoch): the full baseline.
+        rows, via_direct, answer = self.direct_path({'t': '1970-01-01 00:00:00', 'closed_open': []})
+        self.assert_same(worked, via_direct)
+
+        # Roll forward (T from this batch's clock, the kept closed rows), then a new change request lands on ANOTHER
+        # closed task after T: R1 finds it through its comment's created_at.
+        t = direct.index_time(answer['_/clock'][0]['t'])
+        closed_kept = [r['task'] for r in worked['items'] if r.get('status') == 'closed']
+        later = self.task('Parity closed earlier, a request after T', assignee='worker')
+        self.close(later)
+        rows, via_direct, _ = self.direct_path({'t': t, 'closed_open': closed_kept})
+        self.assert_same(self.work_path(), via_direct)
+        self.request_changes(later)
+        worked = self.work_path()
+        self.assertIn(later, [r['task'] for r in worked['items']])
+        rows, via_direct, _ = self.direct_path({'t': t, 'closed_open': closed_kept})
+        self.assert_same(worked, via_direct)
+
+
+if __name__ == '__main__':
+    unittest.main()
