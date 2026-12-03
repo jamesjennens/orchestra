@@ -80,6 +80,7 @@ if 'sql-server' in args:
         except OSError:
             pass
         stopping = {'active': False}
+        parent_pid = os.getppid()
         def _slow_term(_signum, _frame):
             if stopping['active']:
                 return
@@ -92,14 +93,29 @@ if 'sql-server' in args:
             # silently discarded). Only tests that opt in via
             # sigint_gate_seconds wait; on timeout the stop proceeds anyway
             # (fail-visible, never a hang).
-            gate_seconds = float(behavior.get('sigint_gate_seconds', 0) or 0)
-            # kittrial-5bb.643 r4: announce the gate (pid + bound) before
+            gate_setting = behavior.get('sigint_gate_seconds', 0)
+            gate_unbounded = (gate_setting == 'unbounded')
+            gate_seconds = 0.0 if gate_unbounded else float(gate_setting or 0)
+            # kittrial-5bb.643 r4/r5: announce the gate (pid + bound) before
             # waiting, so the test can refuse to send SIGINT into a stop
             # window the fixture never armed - a defeated gate fails named,
-            # never as the discarded-signal exit-3 shape.
+            # never as the discarded-signal exit-3 shape. r5 publishes
+            # 'unbounded' when the gate holds until the marker handshake.
             with open(GATE_ARMED_FLAG, 'w', encoding='utf-8') as f:
-                f.write(json.dumps({'pid': os.getpid(), 'gate_seconds': gate_seconds}))
-            if gate_seconds > 0:
+                f.write(json.dumps({
+                    'pid': os.getpid(),
+                    'gate_seconds': 'unbounded' if gate_unbounded else gate_seconds,
+                }))
+            if gate_unbounded:
+                # kittrial-5bb.643 r5: load-independent window - the gate
+                # closes ONLY on the test's marker (or on the spawning
+                # runner dying, so a leaked fake cannot outlive its stop).
+                # No wall clock the host's load could expire between starved
+                # poll slices ends the window while the SIGINT is in flight.
+                while (not os.path.exists(SIGINT_SENT_FLAG)
+                       and os.getppid() == parent_pid):
+                    time.sleep(0.02)
+            elif gate_seconds > 0:
                 gate_until = time.monotonic() + gate_seconds
                 while not os.path.exists(SIGINT_SENT_FLAG) and time.monotonic() < gate_until:
                     time.sleep(0.02)
@@ -306,18 +322,20 @@ def processes_matching(needle):
 
 
 def sigint_late_exit_note(root, dolt_pid, err):
-    """kittrial-5bb.643 r2: name the late-exit shape after SIGINT was sent.
+    """kittrial-5bb.643 r2/r5: name the late-exit shape after SIGINT was sent.
 
     Empty when stderr already carries the stop-window notice; otherwise the
-    signal never reached a live restore - it was discarded on an exited child
-    (test-process starvation past the DOLT_STOP_SECONDS SIGKILL escalation).
+    signal never reached a live restore - it was discarded on an exited child.
+    r5 removed both wall clocks that could close the window under load (the
+    gate bound and the runner-side SIGKILL escalation horizon), so this shape
+    now names a genuine fixture death rather than scheduler starvation.
     """
     if 'was stopped while its temporary Dolt was being stopped' in err:
         return ''
     clean = (Path(root) / 'fake-dolt-clean-exit.flag').is_file()
-    return (' [kittrial-5bb.643 r2 late-exit shape: stderr has no stop-window notice, '
+    return (' [kittrial-5bb.643 r2/r5 late-exit shape: stderr has no stop-window notice, '
             'so SIGINT never reached the live restore - discarded on the exited child '
-            'after starvation past the DOLT_STOP_SECONDS SIGKILL escalation '
+            'despite the unbounded gate and the 300 s escalation horizon '
             '(fake clean-exit flag=%s, fake pid alive=%s)]' % (clean, pid_alive(dolt_pid)))
 
 
@@ -1143,7 +1161,17 @@ except admin.TerminatedBySignal as exc:
         # pid + bound); the test waits for that record, so a gate defeated by
         # leftover state fails NAMED - with the behaviour file and flags it
         # saw - instead of discarding SIGINT on an exited child (exit 3).
-        self.set_fake_dolt_behavior(ignore_sigterm_seconds=3.5, sigint_gate_seconds=25)
+        # r5: load-independent window. koopa hit the r4 pin 3/3 inside the
+        # tail of a heavy job (passed 6/6 minutes later; order bisect clean):
+        # under starvation the fake's 25 s gate bound expired between poll
+        # slices while the send was still pending, the fake self-exited
+        # (clean-exit flag set, pid dead) and the late SIGINT was discarded
+        # (exit 3). The gate is now closed only by the marker handshake
+        # ('unbounded'), the runner's DOLT stop deadline is 300 s so the
+        # SIGKILL escalation cannot end the window under the signal either,
+        # and the test's own latch/communicate patience (90 s) is the only
+        # clock left - its expiry fails named, never as a changed exit shape.
+        self.set_fake_dolt_behavior(ignore_sigterm_seconds=3.5, sigint_gate_seconds='unbounded')
         before_http = self.state_path.read_bytes()
         # Plant a valid degraded backup-status.json to also pin NOTE-E (restore_degraded_note kept in stop window).
         backup_status = self.root / 'backups' / 'backup-status.json'
@@ -1184,7 +1212,7 @@ sys.argv = ['admin.py', '--root', root, 'restore-new', 'src', 'dstsigint',
 with mock.patch.object(admin, 'add_project', side_effect=fake_add), \\
      mock.patch.object(admin, 'native_restore', return_value='restored'), \\
      mock.patch.object(admin, 'finish_restore', side_effect=fake_finish), \\
-     mock.patch.object(office_dolt, 'DOLT_STOP_SECONDS', 30):
+     mock.patch.object(office_dolt, 'DOLT_STOP_SECONDS', 300):
     admin.run_main()
 ''' % (str(KIT), str(self.root)), encoding='utf-8')
         proc = subprocess.Popen(
@@ -1196,10 +1224,11 @@ with mock.patch.object(admin, 'add_project', side_effect=fake_add), \\
         gate_armed = self.root / 'fake-dolt-gate-armed.flag'
 
         def stop_window_armed():
-            # kittrial-5bb.643 r4: the stop window counts as open only when the
-            # fake that announced it (sigterm flag pid) also confirmed its gate
-            # is armed with a positive bound; a defeated or stale fixture fails
-            # here, named, instead of discarding SIGINT on an exited child.
+            # kittrial-5bb.643 r4/r5: the stop window counts as open only when
+            # the fake that announced it (sigterm flag pid) also confirmed its
+            # gate is armed with a positive or unbounded bound; a defeated or
+            # stale fixture fails here, named, instead of discarding SIGINT on
+            # an exited child.
             pid_text = (sigterm_flag.read_text(encoding='utf-8').strip()
                         if sigterm_flag.is_file() else '')
             if not pid_text:
@@ -1210,8 +1239,9 @@ with mock.patch.object(admin, 'add_project', side_effect=fake_add), \\
                 armed = json.loads(gate_armed.read_text(encoding='utf-8'))
             except ValueError:
                 return False
+            bound = armed.get('gate_seconds')
             return (armed.get('pid') == int(pid_text)
-                    and float(armed.get('gate_seconds') or 0) > 0)
+                    and (bound == 'unbounded' or float(bound or 0) > 0))
 
         def gate_failure_note():
             behavior_file = self.root / 'fake-dolt-behavior.json'
@@ -1226,28 +1256,32 @@ with mock.patch.object(admin, 'add_project', side_effect=fake_add), \\
         # entry, so waiting for its CONTENT (not only its existence) is waiting for
         # the child's explicit signal that the stop window is open; r4 additionally
         # requires the fake's gate-armed record for the same pid.
-        self.assertTrue(wait_for(stop_window_armed, timeout=15),
+        # r5: 90 s latch patience - under load the armed record can sit
+        # unread while this process waits for a slice; the latch itself must
+        # not be the clock that false-fails.
+        self.assertTrue(wait_for(stop_window_armed, timeout=90),
                         'temporary Dolt did not arm its stop-window gate (%s)'
                         % gate_failure_note())
         dolt_pid = int(sigterm_flag.read_text(encoding='utf-8').strip())
         self.addCleanup(self.kill_fake_dolt, dolt_pid)
         # kittrial-5bb.643: no fixed sleep before SIGINT - it only burned stop-window
         # margin. A signal sent to a restore that already exited is silently discarded
-        # on a dead child (the observed exit-3 flake). r2 closes the residual
-        # send-window race with the fake's bounded sigint gate: the restore cannot
-        # finish before the signal lands for any starvation the DOLT stop deadline
-        # itself outlives; this check now names only a restore that died before the
-        # stop window even opened, and the note after the send names the past-deadline
-        # shape, so every failure is a named one.
+        # on a dead child (the observed exit-3 flake). r5: with the unbounded gate
+        # the stop window cannot close before the test's marker, and the runner's
+        # 300 s escalation horizon keeps it blocked in the stop, so a non-None poll
+        # here names a temporary Dolt that died before the handshake - not a
+        # schedule race - and the note after the send names the discarded shape,
+        # so every failure is a named one.
         self.assertIsNone(proc.poll(),
-                          'the restore exited before SIGINT was sent (%r); the test '
-                          'process was starved past the stop window (kittrial-5bb.643 '
-                          'flake shape) - rerun on a quieter host'
+                          'the restore exited before SIGINT was sent (%r); with an '
+                          'unbounded gate the stop window cannot close first, so the '
+                          'temporary Dolt died before the marker handshake '
+                          '(kittrial-5bb.643 r5 shape)'
                           % proc.returncode)
         proc.send_signal(signal.SIGINT)
         sigint_sent = self.root / 'fake-dolt-sigint-sent.flag'
         sigint_sent.write_text(str(time.time()), encoding='utf-8')
-        _, err = proc.communicate(timeout=45)
+        _, err = proc.communicate(timeout=90)
         self.assertEqual(proc.returncode, 130, 'expected SIGINT exit 130, got %r (stderr=%r)%s'
                          % (proc.returncode, err, sigint_late_exit_note(self.root, dolt_pid, err)))
         expected_notice = (
@@ -1284,8 +1318,8 @@ with mock.patch.object(admin, 'add_project', side_effect=fake_add), \\
                 stale.unlink()
         # kittrial-5bb.643 r4: re-assert the fixture behaviour before the second
         # restore, so no mid-test writer can hand the second fake a gateless
-        # stop window.
-        self.set_fake_dolt_behavior(ignore_sigterm_seconds=3.5, sigint_gate_seconds=25)
+        # stop window (r5: same unbounded gate as phase 1).
+        self.set_fake_dolt_behavior(ignore_sigterm_seconds=3.5, sigint_gate_seconds='unbounded')
         runner_plain = self.base / 'run_sigint_stop_plain.py'
         runner_plain.write_text('''import sys
 from unittest import mock
@@ -1300,7 +1334,7 @@ sys.argv = ['admin.py', '--root', root, 'restore-new', 'src', 'dstsigintplain']
 with mock.patch.object(admin, 'add_project', side_effect=fake_add), \\
      mock.patch.object(admin, 'native_restore', return_value='restored'), \\
      mock.patch.object(admin, 'finish_restore', return_value=None), \\
-     mock.patch.object(office_dolt, 'DOLT_STOP_SECONDS', 30):
+     mock.patch.object(office_dolt, 'DOLT_STOP_SECONDS', 300):
     admin.run_main()
 ''' % (str(KIT), str(self.root)), encoding='utf-8')
         proc2 = subprocess.Popen(
@@ -1308,20 +1342,21 @@ with mock.patch.object(admin, 'add_project', side_effect=fake_add), \\
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding='utf-8',
         )
         self.addCleanup(self.stop_proc, proc2)
-        self.assertTrue(wait_for(stop_window_armed, timeout=15),
+        self.assertTrue(wait_for(stop_window_armed, timeout=90),
                         'second temporary Dolt did not arm its stop-window gate (%s)'
                         % gate_failure_note())
         dolt_pid2 = int(sigterm_flag.read_text(encoding='utf-8').strip())
         self.addCleanup(self.kill_fake_dolt, dolt_pid2)
         self.assertIsNone(proc2.poll(),
-                          'the second restore exited before SIGINT was sent (%r); the '
-                          'test process was starved past the stop window '
-                          '(kittrial-5bb.643 flake shape) - rerun on a quieter host'
+                          'the second restore exited before SIGINT was sent (%r); with '
+                          'an unbounded gate the stop window cannot close first, so the '
+                          'second temporary Dolt died before the marker handshake '
+                          '(kittrial-5bb.643 r5 shape)'
                           % proc2.returncode)
         proc2.send_signal(signal.SIGINT)
         sigint_sent2 = self.root / 'fake-dolt-sigint-sent.flag'
         sigint_sent2.write_text(str(time.time()), encoding='utf-8')
-        _, err2 = proc2.communicate(timeout=45)
+        _, err2 = proc2.communicate(timeout=90)
         self.assertEqual(proc2.returncode, 130, 'expected SIGINT exit 130, got %r (stderr=%r)%s'
                          % (proc2.returncode, err2, sigint_late_exit_note(self.root, dolt_pid2, err2)))
         self.assertEqual(
