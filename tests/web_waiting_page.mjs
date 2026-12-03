@@ -498,6 +498,28 @@ const cleanEmptyPage = await waitingView.waitingPage(ctx, { pid: 'alpha' });
 await settle();
 const cleanEmptyText = cleanEmptyPage.textContent;
 const cleanEmptyUnreadableBanners = byAttr(cleanEmptyPage, 'div', 'data-banner', 'unreadable-tasks');
+function countLiteralNullTextNodes(root) {
+  let count = 0;
+  function walk(node) {
+    if (!node) return;
+    const kids = node._childNodes || node.childNodes || node.children || [];
+    for (const c of kids) {
+      if (typeof c === 'string') {
+        if (c === 'null' || c === 'undefined') count++;
+      } else if (c && (c.nodeType === 3 || c.constructor?.name === 'Text')) {
+        const txt = String(c.data ?? c.textContent ?? '');
+        if (txt === 'null' || txt === 'undefined') count++;
+      } else {
+        walk(c);
+      }
+    }
+  }
+  walk(root);
+  return count;
+}
+const cleanEmptyNullNodes = countLiteralNullTextNodes(cleanEmptyPage);
+const unreadableOnlyNullNodes = countLiteralNullTextNodes(unreadableOnlyPage);
+const defaultPageNullNodes = countLiteralNullTextNodes(page);
 waitingExtra = null;
 
 // Project overview banner with unreadable task (0 overdue, partial=true, distinct from snooze journal)
@@ -582,6 +604,9 @@ console.log(JSON.stringify({
   unreadableSectionCount: unreadableSections.length,
   cleanEmptyText,
   cleanEmptyUnreadableBannerCount: cleanEmptyUnreadableBanners.length,
+  cleanEmptyNullNodes,
+  unreadableOnlyNullNodes,
+  defaultPageNullNodes,
   overviewUnreadableBannerText: overviewUnreadableBanners.length ? overviewUnreadableBanners[0].textContent : '',
   overviewUnreadablePartialAttr: overviewUnreadableBanners.length ? overviewUnreadableBanners[0].getAttribute('data-partial') : null,
   homeUnreadableHasPanel: homeUnreadablePanel.length === 1,

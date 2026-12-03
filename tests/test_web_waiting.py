@@ -409,6 +409,13 @@ class WaitingWebPageNodeTests(unittest.TestCase):
         self.assertEqual(1, obs['unreadableSectionCount'])
         self.assertIn('No open waits', obs['cleanEmptyText'])
         self.assertEqual(0, obs['cleanEmptyUnreadableBannerCount'])
+        # r13 REQUIRED (no-literal-null / .630 J5): zero literal 'null'/'undefined' text nodes on clean, unreadable, and default Waiting panels
+        self.assertEqual(0, obs['cleanEmptyNullNodes'])
+        self.assertEqual(0, obs['unreadableOnlyNullNodes'])
+        self.assertEqual(0, obs['defaultPageNullNodes'])
+        self.assertNotIn('null', obs['cleanEmptyText'].lower())
+        self.assertNotIn('undefined', obs['cleanEmptyText'].lower())
+        self.assertNotIn('null', obs['unreadableOnlyText'].lower())
         self.assertEqual('true', obs['overviewUnreadablePartialAttr'])
         self.assertIn('1 unreadable task(s)', obs['overviewUnreadableBannerText'])
         self.assertNotIn('Snooze history', obs['overviewUnreadableBannerText'])

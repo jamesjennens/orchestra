@@ -406,7 +406,7 @@ export async function waitingPage(ctx, { pid }) {
           }, 'Next')))
       : null;
 
-    openPanel.replaceChildren(
+    openPanel.replaceChildren(...[
       h('div', { class: 'panel-head' },
         h('h2', { class: 'small' }, 'Open waits'),
         filterSeg),
@@ -420,7 +420,8 @@ export async function waitingPage(ctx, { pid }) {
       waitsList,
       pager,
       silentSection,
-      unreadableSection);
+      unreadableSection,
+    ].filter((node) => node != null && node !== false));
   }
 
   let metricsReads = 0;
