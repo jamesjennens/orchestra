@@ -7,6 +7,7 @@ timeout to 0.5 s and hold each clock write 0.15 s, so eight concurrent observers
 """
 import sqlite3
 import sys
+from contextlib import closing
 import tempfile
 import threading
 import time
@@ -106,7 +107,9 @@ class ClockWriterTests(unittest.TestCase):
         self.assertEqual(len(results), 8)
         for moment, result in zip(sorted(moments), sorted(results)):
             self.assertGreaterEqual(result, moment)
-        with sqlite3.connect(str(self.path)) as connection:
+        # closing(): sqlite3's own context manager commits but never closes, and on Windows the open file then
+        # cannot be removed at cleanup (WinError 32; CI 47067819983, windows 3.13).
+        with closing(sqlite3.connect(str(self.path))) as connection:
             self.assertEqual(clock_state(connection)['high_water'], max(moments))
 
     def test_an_observation_already_persisted_by_another_thread_is_not_written_again(self):

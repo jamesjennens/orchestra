@@ -73,9 +73,12 @@ class WindowsIdentity(LimitedHarness):
 
     def test_the_fast_path_is_linux_only(self):
         # C2: the fast path compares a path stat with a handle fstat, which agree only where they read the same inode.
+        # The rule is a function of the platform name: a Store is never built under a pretended platform (on Windows,
+        # pretending 'linux' made the store's own load take the Linux path; CI 47067819983, windows 3.13).
         for platform, fast in (('linux', True), ('win32', False), ('darwin', False)):
-            with self.subTest(platform=platform), mock.patch.object(sys, 'platform', platform):
-                self.assertIs(fast, http_auth.Store(self.store.path)._stat_fast_path)
+            with self.subTest(platform=platform):
+                self.assertIs(fast, http_auth.stat_fast_path(platform))
+        self.assertIs(http_auth.stat_fast_path(sys.platform), http_auth.Store(self.store.path)._stat_fast_path)
 
 
 class BackwardDeferred(LimitedHarness):

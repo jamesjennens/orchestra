@@ -1082,6 +1082,15 @@ def reconcile_states(base, mine, theirs, appended=None):
     return carried, dropped
 
 
+
+def stat_fast_path(platform=None):
+    """Whether a path stat and a handle fstat name the same file identity here (kittrial-5bb.592 r3 C2).
+
+    Only on Linux do they read the same inode fields; elsewhere a load proves its generation by reading the file.
+    A function of the platform name, so the rule is tested without building a Store under a pretended platform.
+    """
+    return (sys.platform if platform is None else platform).startswith('linux')
+
 class Store:
     """Atomic JSON persistence and the cross-process authority snapshot."""
 
@@ -1094,7 +1103,7 @@ class Store:
         #: Since when the state in memory holds something the file does not, on this store's
         #: clock: a save could not have the state lock. None when the file is current.
         self.unsaved_since = None
-        self._stat_fast_path = sys.platform.startswith('linux')
+        self._stat_fast_path = stat_fast_path()
         self._generation = None
         self._state_pin = None
         self._refreshing_generation = False
