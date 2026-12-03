@@ -11543,17 +11543,34 @@ class ApiHandler(BaseHTTPRequestHandler):
         return out
 
     def _wake_agent_view(self, agent_item, *, moment=None):
-        """Return an internal copy of ``agent_item`` carrying Kit-owned disable/revocation timestamps (R4-S1)."""
+        """Return an internal copy of ``agent_item`` carrying Kit-owned disable/revocation timestamps (R4-S1).
+
+        Reuses already-loaded ``agent_item['credentials']`` via O(1) dict key lookups so listing
+        the Agents page never rescans ``state['credentials'].values()`` (.596 budget).
+        """
         aid = agent_item.get('id') if isinstance(agent_item, dict) else None
         if not aid:
             return agent_item
-        moment = self.service._expiry_now() if moment is None else moment
+        shown_creds = agent_item.get('credentials') if isinstance(agent_item.get('credentials'), list) else None
+        moment = self.service._expiry_now() if (shown_creds is None and moment is None) else moment
         with self.service.store.lock:
             rec = (self.service.state.get('agents') or {}).get(aid)
             if not isinstance(rec, dict):
                 return agent_item
             disabled_at = rec.get('disabled_at')
-            creds = self._wake_credentials_with_revoked_at(rec, moment)
+            if shown_creds is not None:
+                creds_map = self.service.state.get('credentials') or {}
+                creds = []
+                for shown in shown_creds:
+                    if not isinstance(shown, dict):
+                        continue
+                    item = dict(shown)
+                    raw = creds_map.get(item.get('id'))
+                    if isinstance(raw, dict) and raw.get('revoked_at'):
+                        item['revoked_at'] = raw['revoked_at']
+                    creds.append(item)
+            else:
+                creds = self._wake_credentials_with_revoked_at(rec, moment)
         view = dict(agent_item)
         if disabled_at is not None:
             view['disabled_at'] = disabled_at
@@ -13112,13 +13129,20 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     def _agent_named_review_actions(self, principal, agent, project_id, rows, counts, moment=None):
         """Explicitly named review requests for THIS agent across ALL roles including worker (kittrial-5bb.637)."""
+        actor = agent.get('actor') or agent.get('id')
+        candidates = [row for row in rows if self._matching_review_requests(row, actor)]
+        if not candidates:
+            return [], set()
         agent_id = agent.get('id')
-        may_review, _owner_approves = self.service.agent_review_standing(agent_id, project_id, moment=moment)
+        cred_ids = ([c['id'] for c in agent['credentials'] if isinstance(c, dict) and c.get('id')]
+                    if isinstance(agent.get('credentials'), list) else None)
+        may_review, _owner_approves = self.service.agent_review_standing(
+            agent_id, project_id, moment=moment, credential_ids=cred_ids)
         if not may_review:
             return [], set()
         actions = []
         matched_ids = set()
-        for row in rows:
+        for row in candidates:
             matched = self._eligible_named_review_requests(agent, project_id, row, moment=moment, may_review=may_review)
             if not matched:
                 continue

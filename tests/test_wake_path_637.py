@@ -1468,13 +1468,38 @@ class WakePathR5Tests(unittest.TestCase):
                  patch.object(ws, '_write_all', spy_write):
                 store.write('agent_win_r5', payload)
 
-            self.assertEqual(1, len(seen_during_write), 'Expected write inside held Windows directory handles')
-            opened_at_write, closed_at_write, sharings = seen_during_write[0]
-            self.assertEqual(2, opened_at_write, 'Both parent and sidecar handles must be open during write')
-            self.assertEqual(0, closed_at_write, 'Neither Windows directory handle may close before write finishes')
-            self.assertTrue(all((sh & 0x4) == 0 for sh in sharings),
-                            f'Windows directory handles must deny FILE_SHARE_DELETE (0x4), got {sharings}')
+            # On Linux (fcntl), _write_all runs once (sidecar JSON); on native Windows (msvcrt),
+            # _write_all runs twice (lock-file 1-byte init + sidecar JSON). EVERY write must occur
+            # while BOTH parent and sidecar Windows directory handles are open without FILE_SHARE_DELETE.
+            self.assertGreaterEqual(len(seen_during_write), 1, 'Expected write inside held Windows directory handles')
+            for opened_at_write, closed_at_write, sharings in seen_during_write:
+                self.assertEqual(2, opened_at_write, 'Both parent and sidecar handles must be open during every write')
+                self.assertEqual(0, closed_at_write, 'Neither Windows directory handle may close before writes finish')
+                self.assertTrue(all((sh & 0x4) == 0 for sh in sharings),
+                                f'Windows directory handles must deny FILE_SHARE_DELETE (0x4), got {sharings}')
             self.assertEqual(2, len(api.closed), 'Both Windows directory handles must close after write exits')
+
+            # Also simulate native Windows msvcrt locking (2 _write_all calls: lock init + sidecar JSON)
+            import sys, types
+            msvcrt_api = RecordingWinAPI(attrs=0x10)
+            seen_msvcrt = []
+            def spy_write_msvcrt(fd, data):
+                seen_msvcrt.append((len(msvcrt_api.opened), len(msvcrt_api.closed), [s for _, s in msvcrt_api.opened]))
+                return orig_write_all(fd, data)
+            fake_msvcrt = types.SimpleNamespace(LK_NBLCK=1, LK_UNLCK=2, locking=lambda fd, mode, n: None)
+            with patch.object(ws, '_SUPPORTS_DIR_FD', False), \
+                 patch.object(ws, 'Path', orig_path_cls), \
+                 patch.object(ws.os, 'name', 'nt'), \
+                 patch.object(ctypes, 'WinDLL', create=True, return_value=msvcrt_api), \
+                 patch.object(ws, '_write_all', spy_write_msvcrt), \
+                 patch.dict(sys.modules, {'fcntl': None, 'msvcrt': fake_msvcrt}):
+                store.write('agent_win_r6_msvcrt', payload)
+            self.assertEqual(2, len(seen_msvcrt), 'Native Windows msvcrt path writes lock byte and sidecar JSON')
+            for opened_at_write, closed_at_write, sharings in seen_msvcrt:
+                self.assertEqual(2, opened_at_write)
+                self.assertEqual(0, closed_at_write)
+                self.assertTrue(all((sh & 0x4) == 0 for sh in sharings))
+            self.assertEqual(2, len(msvcrt_api.closed))
 
             # Reparse point (0x410) is rejected and handle closed immediately
             reparse_api = RecordingWinAPI(attrs=0x410)
