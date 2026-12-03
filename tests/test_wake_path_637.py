@@ -2247,6 +2247,7 @@ class WakePathR8HttpTests(ServerHarness):
             }, token=w_tok)
             # 4. mark_first_write via worker task comment
             self.request('POST', f'/v1/projects/{pid}/tasks/{tid}/comments', {'text': 'working'}, token=w_tok)
+            wm.flush_retries(timeout=5.0)
 
         logged = buf.getvalue()
         for op in ('record_event', 'mark_polled', 'mark_dispatched', 'mark_first_write'):
@@ -2464,6 +2465,175 @@ class WakePathR8HttpTests(ServerHarness):
                                      'poll_seconds': 60, 'status': 'awake', 'updated_at': rev_iso}, now=rev_ts)
         self.assertEqual('no-working-credential', ev['wake_reason'])
         self.assertEqual(rev_iso, ev['not_awake_since'])
+
+
+class WakePathR9HttpTests(ServerHarness):
+    """r9 regression pins for codexrev r8 REQUEST CHANGES (01a23e0e: R8-1, R8-2, R8-3)."""
+
+    _setup_project_and_agents = WakePathProjectionTests._setup_project_and_agents
+
+    def test_r9_r8_1_held_metrics_lock_does_not_delay_close_post_and_event_still_lands(self):
+        """R8-1: a 2.5s held wake-metrics lock must not delay window-closed POST past Bridge's 2s deadline, and t_dispatched still lands."""
+        import http_service, tempfile, threading, time, wake_metrics as wm, wake_status as ws
+        from unittest.mock import patch
+
+        admin, pid, (w_aid, w_actor, w_tok), _, _, _ = self._setup_project_and_agents()
+        tid = f'{pid}-r9-r81'
+        with tempfile.TemporaryDirectory() as td:
+            pdir = Path(td)
+            t0 = int(self.service._now())
+            self.service._now = lambda: float(t0 + 10)
+            wm.record_event(pdir, project=pid, task=tid, agent_id=w_aid, event_kind='assignment', t_event=t0)
+            wm.mark_polled(pdir, project=pid, agent_id=w_aid, tasks=[tid], t_polled=t0 + 5)
+
+            acquired = threading.Event()
+            holder_err = []
+
+            def hold_metrics_lock():
+                try:
+                    with ws._open_verified_dir(pdir, wm.DIRECTORY, create=True) as (mdir, dfd):
+                        with wm._file_lock(mdir / 'episodes.lock', dir_fd=dfd, leaf_name='episodes.lock'):
+                            acquired.set()
+                            time.sleep(2.5)
+                except BaseException as exc:
+                    holder_err.append(exc)
+
+            with patch.object(http_service.ApiHandler, '_wake_metrics_dir', lambda _self, _p: pdir):
+                t = threading.Thread(target=hold_metrics_lock)
+                t.start()
+                self.assertTrue(acquired.wait(timeout=5.0))
+                try:
+                    start = time.monotonic()
+                    resp = self.request('POST', '/v1/agents/me/wake-status', {
+                        'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+                        'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 6,
+                        'poll_seconds': 60, 'status': 'not-awake', 'reason': 'window-closed',
+                        'last_wake_at': http_service.now_iso(t0 + 10),
+                    }, token=w_tok)
+                    elapsed = time.monotonic() - start
+                finally:
+                    t.join(timeout=5.0)
+                self.assertEqual(200, resp.status, resp.data)
+                self.assertLess(elapsed, 1.5, f'window-closed POST took {elapsed:.3f}s (>= Bridge 2s deadline)')
+                self.assertTrue(wm.flush_retries(timeout=5.0), 'Background wake-metrics retry must finish cleanly')
+
+            self.assertEqual([], holder_err)
+            entries = wm.load_entries(pdir, pid)
+            self.assertEqual(1, len(entries))
+            self.assertEqual(wm._iso_utc(t0 + 10), entries[0]['t_dispatched'],
+                             f'Queued metrics event must land after lock release: {entries}')
+
+    def test_r9_r8_2_capped_366d_expiry_reports_cap_date_in_full_and_indexed_views_and_prune(self):
+        """R8-2: a key ended by the 366-day cap (cap Dec 1, stored Dec 4, read Dec 3) reports Dec 1 on full view, indexed view, and after pruning."""
+        import http_auth, http_authority, http_service
+
+        admin, pid, (w_aid, w_actor, w_tok), _, (c_aid, _c_actor, c_tok), _ = self._setup_project_and_agents()
+        self.assertEqual(200, self.request('PUT', f'/v1/projects/{pid}/agents/{c_aid}/coordinator', {}, token=admin).status)
+        tid = f'{pid}-r9-r82'
+        self.backend.state['tasks'][tid] = {
+            'id': tid, 'project_id': pid, 'title': 'Capped expiry lane',
+            'status': 'in_progress', 'assignee': w_actor, 'review_state': 'none',
+        }
+        # Keep admin session live by anchoring Dec-1/Dec-3/Dec-4 offsets to current service clock
+        read_ts = float(int(self.service._now()))
+        cap_ts = read_ts - 2 * 86400
+        stored_ts = read_ts + 86400
+        cap_iso = http_service.now_iso(cap_ts)
+        written_ts = cap_ts - http_authority.CREDENTIAL_MAX_AGE_SECONDS
+
+        # Post awake sidecar while w_tok is still live (at read_ts)
+        self.assertEqual(200, self.request('POST', '/v1/agents/me/wake-status', {
+            'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+            'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 6,
+            'poll_seconds': 60, 'status': 'awake',
+        }, token=w_tok).status)
+
+        # Keep only one credential whose 366-day cap ended 2 days ago while stored expires_at is +1 day ahead
+        with self.service.store.lock:
+            creds = self.service._agent_credentials(self.service.state['agents'][w_aid])
+            keep = creds[0]
+            for extra in creds[1:]:
+                self.service.state['credentials'].pop(extra['id'], None)
+                self.service.state['credential_tokens'].pop(extra.get('token_hash'), None)
+            keep['revoked'] = False
+            keep.pop('revoked_at', None)
+            keep['agent_written_raw'] = written_ts
+            keep['agent_issued_raw'] = written_ts
+            keep['expires_at'] = stored_ts
+            keep['agent_raw_expires_at'] = stored_ts
+            self.service.state['agents'][w_aid].pop('last_credential_ended_at', None)
+            self.service.store.save()
+
+        self.service._now = lambda: read_ts
+        self.service._expiry_now = lambda: read_ts
+
+        # 1. Indexed view: GET /v1/agents?limit=20
+        ag_indexed = next(a for a in self.request('GET', '/v1/agents?limit=20', token=admin).data['items'] if a['id'] == w_aid)
+        self.assertEqual('no-working-credential', ag_indexed['wake']['wake_reason'])
+        self.assertEqual(cap_iso, ag_indexed['wake']['not_awake_since'], f'Indexed view must use 366d cap end: {ag_indexed["wake"]}')
+
+        # 2. Full / raw view: GET /v1/projects/{pid}/agents and GET /v1/projects/{pid}/lanes
+        pa_raw = next(a for a in self.request('GET', f'/v1/projects/{pid}/agents', token=admin).data['items'] if a['id'] == w_aid)
+        self.assertEqual('no-working-credential', pa_raw['wake_reason'])
+        self.assertEqual(cap_iso, pa_raw['not_awake_since'], f'Raw project-agents view must use 366d cap end: {pa_raw}')
+
+        lane = next(l for l in self.request('GET', f'/v1/projects/{pid}/lanes', token=c_tok).data['items'] if l.get('actor') == w_actor)
+        self.assertEqual('no-working-credential', lane['wake_reason'])
+        self.assertEqual(cap_iso, lane['not_awake_since'], f'Lanes snapshot view must use 366d cap end: {lane}')
+
+        # 3. Pruning accumulator: 5 newer dead keys revoked 16 days ago prune the 2-day-ago capped key -> cap_iso still preserved!
+        earlier_iso = http_service.now_iso(cap_ts - 16 * 86400)
+        with self.service.store.lock:
+            for i in range(http_auth.AGENT_DEAD_CREDENTIALS_KEPT):
+                cid = f'cred_r9_newer_{i}'
+                self.service.state['credentials'][cid] = {
+                    'id': cid, 'user_id': self.service.state['agents'][w_aid]['owner'],
+                    'project_id': None, 'agent_id': w_aid, 'label': f'newer-{i}',
+                    'scopes': ['read'], 'actor': w_actor, 'token_hash': f'h_{cid}',
+                    'created_at': earlier_iso, 'last_used': None,
+                    'revoked': True, 'revoked_at': earlier_iso,
+                    'agent_issued_raw': cap_ts + i, 'agent_written_raw': cap_ts + i,
+                    'expires_at': stored_ts, 'agent_raw_expires_at': stored_ts,
+                }
+            self.service._prune_agent_credentials(self.service.state['agents'][w_aid], moment=read_ts)
+            self.assertNotIn(keep['id'], self.service.state['credentials'])
+            self.assertEqual(cap_iso, self.service.state['agents'][w_aid].get('last_credential_ended_at'))
+            self.service.store.save()
+
+        ag_pruned = next(a for a in self.request('GET', '/v1/agents?limit=20', token=admin).data['items'] if a['id'] == w_aid)
+        self.assertEqual(cap_iso, ag_pruned['wake']['not_awake_since'])
+
+    def test_r9_r8_3_revoking_workers_last_keys_adds_zero_extra_credential_scans(self):
+        """R8-3: revoking 1, 2, or all 3 workers' last keys adds ZERO extra credential-store scans on GET /v1/agents?limit=20."""
+        from unittest.mock import patch
+
+        admin, pid, (w1_aid, _, _), (w2_aid, _, _), (w3_aid, _, _), _ = self._setup_project_and_agents()
+        # Ensure all 3 agents are role='worker'
+        for aid in (w1_aid, w2_aid, w3_aid):
+            self.assertEqual(200, self.request('PATCH', f'/v1/agents/{aid}', {'role': 'worker'}, token=admin).status)
+
+        class CountingCreds(dict):
+            scans = 0
+            def values(self):
+                self.scans += 1
+                return super().values()
+
+        def measure_scans():
+            wrapped = CountingCreds(self.service.state['credentials'])
+            with patch.dict(self.service.state, {'credentials': wrapped}):
+                resp = self.request('GET', '/v1/agents?limit=20', token=admin)
+            self.assertEqual(200, resp.status, resp.data)
+            return wrapped.scans
+
+        scans_0 = measure_scans()
+        for idx, aid in enumerate((w1_aid, w2_aid, w3_aid), start=1):
+            with self.service.store.lock:
+                cids = [c['id'] for c in self.service._agent_credentials(self.service.state['agents'][aid])]
+            for cid in cids:
+                self.assertIn(self.request('POST', f'/v1/agents/{aid}/credentials/{cid}/revoke', {}, token=admin).status, (200, 204))
+            scans_n = measure_scans()
+            self.assertEqual(scans_0, scans_n,
+                             f'After revoking {idx} dead worker(s), credential scans grew from {scans_0} to {scans_n}')
 
 
 if __name__ == '__main__':

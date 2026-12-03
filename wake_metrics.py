@@ -10,6 +10,7 @@ identical quantile math.
 
 Records zero free text: only bounded IDs, closed event kinds, and UTC timestamps.
 """
+import collections
 import contextlib
 import json
 import os
@@ -27,11 +28,72 @@ FILENAME = 'episodes.json'
 MAX_ENTRIES = 500
 MAX_BYTES = 131072
 LOCK_BUDGET_SECONDS = 10.0  # withstands multi-second fsync stalls under load (kittrial-5bb.637 r8)
+FOREGROUND_LOCK_BUDGET_SECONDS = 0.2  # keeps wake-status close POST well inside Bridge's 2s timeout (r9)
 LOCK_POLL_SECONDS = 0.005
+RETRY_QUEUE_MAX = 256
 
 
 class WakeMetricsUnreadable(OSError):
     """Raised when an existing episodes.json cannot be read/parsed cleanly (never clobber history)."""
+
+
+_RETRY_LOCK = threading.Lock()
+_RETRY_QUEUE = collections.deque()
+_RETRY_WORKER = None
+
+
+def _drain_retries():
+    global _RETRY_WORKER
+    while True:
+        with _RETRY_LOCK:
+            if not _RETRY_QUEUE:
+                _RETRY_WORKER = None
+                return
+            fn, on_error = _RETRY_QUEUE.popleft()
+        try:
+            fn()
+        except Exception as err:
+            if on_error is not None:
+                try:
+                    on_error(err)
+                except Exception:
+                    pass
+
+
+def enqueue_retry(fn, *, on_error=None):
+    """Queue a contended wake-metrics write off the request critical path (r9 R8-1)."""
+    global _RETRY_WORKER
+    full = False
+    with _RETRY_LOCK:
+        if len(_RETRY_QUEUE) >= RETRY_QUEUE_MAX:
+            full = True
+        else:
+            _RETRY_QUEUE.append((fn, on_error))
+            if _RETRY_WORKER is None or not _RETRY_WORKER.is_alive():
+                worker = threading.Thread(target=_drain_retries, name='wake-metrics-retry', daemon=True)
+                _RETRY_WORKER = worker
+                worker.start()
+    if full and on_error is not None:
+        on_error(RuntimeError('wake-metrics retry queue full (%d)' % RETRY_QUEUE_MAX))
+
+
+def flush_retries(timeout=5.0):
+    """Wait for any queued wake-metrics background retries to drain (used by tests)."""
+    deadline = time.monotonic() + float(timeout)
+    while time.monotonic() < deadline:
+        with _RETRY_LOCK:
+            worker = _RETRY_WORKER
+            empty = not _RETRY_QUEUE
+        if worker is None or not worker.is_alive():
+            if empty:
+                return True
+        else:
+            remaining = max(0.01, deadline - time.monotonic())
+            worker.join(timeout=min(0.05, remaining))
+            continue
+        time.sleep(0.005)
+    with _RETRY_LOCK:
+        return not _RETRY_QUEUE and (_RETRY_WORKER is None or not _RETRY_WORKER.is_alive())
 
 EVENT_KINDS = (
     'assignment',
@@ -153,7 +215,7 @@ def _read_file_entries(path, *, dir_fd=None, leaf_name=None, strict=False):
     return []
 
 
-def _mutate_entries(project_dir, project_id, fn):
+def _mutate_entries(project_dir, project_id, fn, *, budget=None):
     """Apply ``fn(entries) -> (result, changed)`` under lock; skip disk write when ``not changed`` (S3)."""
     if project_dir is None:
         key = str(project_id)
@@ -169,7 +231,7 @@ def _mutate_entries(project_dir, project_id, fn):
         path = mdir / FILENAME
         lock_leaf = 'episodes.lock'
         lock_path = mdir / lock_leaf
-        with _file_lock(lock_path, dir_fd=dir_fd, leaf_name=lock_leaf):
+        with _file_lock(lock_path, budget=budget, dir_fd=dir_fd, leaf_name=lock_leaf):
             entries = _read_file_entries(path, dir_fd=dir_fd, leaf_name=FILENAME, strict=True)
             res, changed = fn(entries)
             if not changed:
@@ -224,7 +286,7 @@ def clear_memory_store(project_id=None):
             _MEM_STORES.pop(str(project_id), None)
 
 
-def record_event(project_dir, *, project, task, agent_id, event_kind, t_event=None, episode_id=None):
+def record_event(project_dir, *, project, task, agent_id, event_kind, t_event=None, episode_id=None, budget=None):
     """Open a wake-latency episode when an event commits for ``agent_id`` (deduplicated by ``episode_id``, M10)."""
     if event_kind not in EVENT_KIND_SET:
         raise ValueError('Unknown wake event_kind: %r' % (event_kind,))
@@ -254,10 +316,10 @@ def record_event(project_dir, *, project, task, agent_id, event_kind, t_event=No
         entries.append(entry)
         return dict(entry), True
 
-    return _mutate_entries(project_dir, project, apply)
+    return _mutate_entries(project_dir, project, apply, budget=budget)
 
 
-def mark_polled(project_dir, *, project, agent_id, tasks, t_polled=None):
+def mark_polled(project_dir, *, project, agent_id, tasks, t_polled=None, budget=None):
     """Stamp ``t_polled`` on open episodes for ``agent_id`` whose task was served in /me/next or /wait."""
     task_set = {str(t) for t in (tasks or []) if t}
     if not task_set:
@@ -276,10 +338,10 @@ def mark_polled(project_dir, *, project, agent_id, tasks, t_polled=None):
                     count += 1
         return count, count > 0
 
-    return _mutate_entries(project_dir, project, apply)
+    return _mutate_entries(project_dir, project, apply, budget=budget)
 
 
-def mark_dispatched(project_dir, *, project, agent_id, t_dispatched=None):
+def mark_dispatched(project_dir, *, project, agent_id, t_dispatched=None, budget=None):
     """Stamp ``t_dispatched`` only on open, ALREADY-POLLED episodes in time order where ``t_dispatched >= t_polled >= t_event`` (M10)."""
     ts = _iso_utc(t_dispatched)
     disp_dt = _parse_iso(ts)
@@ -301,10 +363,10 @@ def mark_dispatched(project_dir, *, project, agent_id, t_dispatched=None):
         count = len(eligible)
         return count, count > 0
 
-    return _mutate_entries(project_dir, project, apply)
+    return _mutate_entries(project_dir, project, apply, budget=budget)
 
 
-def mark_first_write(project_dir, *, project, task, agent_id, t_first_write=None):
+def mark_first_write(project_dir, *, project, task, agent_id, t_first_write=None, budget=None):
     """Complete open episodes for ``(agent_id, task)`` on the agent's first accepted kit write."""
     ts = _iso_utc(t_first_write)
     write_dt = _parse_iso(ts)
@@ -322,7 +384,7 @@ def mark_first_write(project_dir, *, project, task, agent_id, t_first_write=None
                     completed += 1
         return completed, completed > 0
 
-    return _mutate_entries(project_dir, project, apply)
+    return _mutate_entries(project_dir, project, apply, budget=budget)
 
 
 def summarize(entries, *, agent_id=None):

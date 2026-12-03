@@ -11530,30 +11530,30 @@ class ApiHandler(BaseHTTPRequestHandler):
         with self.service.store.lock:
             return actor in (self.service.state.get('agents') or {})
 
+    def _wake_credential_record(self, raw, moment):
+        """Internal wake-status credential summary with capped 366-day expiry (r9 R8-2)."""
+        item = {
+            'id': raw.get('id'),
+            'working': bool(self.service._credential_live(raw, moment)),
+            'revoked': bool(raw.get('revoked')),
+            'expires_at': self.service.credential_effective_expiry(raw),
+        }
+        if raw.get('revoked_at') is not None:
+            item['revoked_at'] = raw.get('revoked_at')
+        return item
+
     def _wake_credentials_with_revoked_at(self, rec, moment):
-        """Internal credential snapshot for ``wake_status.evaluate`` (includes ALL dead keys + ``revoked_at``)."""
-        out = []
-        for raw in self.service._agent_credentials(rec):
-            if not isinstance(raw, dict):
-                continue
-            item = {
-                'id': raw.get('id'),
-                'working': bool(self.service._credential_live(raw, moment)),
-                'revoked': bool(raw.get('revoked')),
-                'expires_at': raw.get('expires_at'),
-            }
-            if raw.get('revoked_at') is not None:
-                item['revoked_at'] = raw.get('revoked_at')
-            out.append(item)
-        return out
+        """Internal credential snapshot for ``wake_status.evaluate`` (includes ALL dead keys + capped expiry + ``revoked_at``)."""
+        return [self._wake_credential_record(raw, moment)
+                for raw in self.service._agent_credentials(rec) if isinstance(raw, dict)]
 
-    def _wake_agent_view(self, agent_item, *, moment=None):
-        """Return an internal copy of ``agent_item`` carrying Kit-owned disable/revocation timestamps (R4-S1, r8).
+    def _wake_agent_view(self, agent_item, *, moment=None, credential_ids=None):
+        """Return an internal copy of ``agent_item`` carrying Kit-owned disable/revocation timestamps (R4-S1, r8, r9).
 
-        Reuses already-loaded ``agent_item['credentials']`` via O(1) dict key lookups for working
-        agents so listing the Agents page never rescans ``state['credentials'].values()`` (.596 budget),
-        re-verifying live status against concurrent revokes (codexrev S3) and reading all stored
-        dead keys only when an agent has no working credential (r8 item 3).
+        When ``credential_ids`` is supplied (grouped once by the roster scan), resolves EVERY
+        credential of the agent via O(1) ``creds_map.get(cid)`` lookups — zero extra scans of
+        ``state['credentials'].values()`` even when every worker's last key is revoked (r9 R8-3)
+        — while re-verifying live status (codexrev S3) and applying the 366-day cap (r9 R8-2).
         """
         aid = agent_item.get('id') if isinstance(agent_item, dict) else None
         if not aid:
@@ -11567,8 +11567,14 @@ class ApiHandler(BaseHTTPRequestHandler):
             disabled_at = rec.get('disabled_at')
             last_cred_ended_at = rec.get('last_credential_ended_at')
             last_cred_end_unknown = bool(rec.get('last_credential_end_unknown'))
-            if shown_creds is not None:
-                creds_map = self.service.state.get('credentials') or {}
+            creds_map = self.service.state.get('credentials') or {}
+            if credential_ids is not None:
+                creds = []
+                for cid in credential_ids:
+                    raw = creds_map.get(cid)
+                    if isinstance(raw, dict) and raw.get('agent_id') == aid:
+                        creds.append(self._wake_credential_record(raw, moment))
+            elif shown_creds is not None:
                 creds = []
                 for shown in shown_creds:
                     if not isinstance(shown, dict):
@@ -11578,6 +11584,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                     if isinstance(raw, dict):
                         item['working'] = bool(self.service._credential_live(raw, moment))
                         item['revoked'] = bool(raw.get('revoked'))
+                        item['expires_at'] = self.service.credential_effective_expiry(raw)
                         if raw.get('revoked_at') is not None:
                             item['revoked_at'] = raw.get('revoked_at')
                     elif item.get('id'):
@@ -11619,7 +11626,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                     }
         return snaps
 
-    def _attach_owner_wake(self, agent_item, attention, *, moment=None):
+    def _attach_owner_wake(self, agent_item, attention, *, moment=None, credential_ids=None):
         """Attach owner-diagnostic ``wake`` object outside ``store.lock`` (kittrial-5bb.637)."""
         import wake_status
         aid = agent_item.get('id')
@@ -11627,7 +11634,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         has_actionable = bool((attention.get('counts') or {}).get('actionable')) if isinstance(attention, dict) else False
         last_write_at = (self.service.__dict__.get('_agent_last_write_at') or {}).get(aid)
         wake = wake_status.owner_wake_view(
-            self._wake_agent_view(agent_item, moment=moment), sidecar, now=self.service._now(),
+            self._wake_agent_view(agent_item, moment=moment, credential_ids=credential_ids),
+            sidecar, now=self.service._now(),
             has_actionable_work=has_actionable, last_write_at=last_write_at,
         )
         agent_item['wake'] = wake
@@ -11721,23 +11729,40 @@ class ApiHandler(BaseHTTPRequestHandler):
             flush=True,
         )
 
+    def _run_wake_metrics_write(self, operation, detail, fn_with_budget, *, fg_budget=None):
+        """Run a wake-metrics write with a short foreground budget; on contention enqueue a full-budget background retry (r9 R8-1)."""
+        import wake_metrics
+        budget = wake_metrics.FOREGROUND_LOCK_BUDGET_SECONDS if fg_budget is None else fg_budget
+        try:
+            fn_with_budget(budget)
+        except TimeoutError:
+            wake_metrics.enqueue_retry(
+                lambda: fn_with_budget(wake_metrics.LOCK_BUDGET_SECONDS),
+                on_error=lambda err: self._log_wake_metrics_drop(operation, detail, err),
+            )
+        except Exception as err:
+            self._log_wake_metrics_drop(operation, detail, err)
+
     def _wake_metrics_record_event(self, project_id, task_id, agent_id, event_kind, t_event=None, episode_id=None):
         if not project_id or not task_id or not agent_id:
             return
         if not self._is_registered_agent(agent_id):
             return
+        detail = 'project=%s task=%s agent=%s kind=%s' % (project_id, task_id, agent_id, event_kind)
         try:
             import wake_metrics
-            wake_metrics.record_event(
-                self._wake_metrics_dir(project_id),
-                project=project_id, task=task_id, agent_id=agent_id,
-                event_kind=event_kind, t_event=t_event or now_iso(self.service._now()),
-                episode_id=episode_id,
-            )
+            mdir = self._wake_metrics_dir(project_id)
+            ts = t_event or now_iso(self.service._now())
         except Exception as err:
-            self._log_wake_metrics_drop(
-                'record_event', 'project=%s task=%s agent=%s kind=%s' % (project_id, task_id, agent_id, event_kind), err,
-            )
+            self._log_wake_metrics_drop('record_event', detail, err)
+            return
+        self._run_wake_metrics_write(
+            'record_event', detail,
+            lambda budget: wake_metrics.record_event(
+                mdir, project=project_id, task=task_id, agent_id=agent_id,
+                event_kind=event_kind, t_event=ts, episode_id=episode_id, budget=budget,
+            ),
+        )
 
     def _wake_metrics_mark_polled(self, agent_id, project_tasks):
         if not agent_id or not project_tasks:
@@ -11748,16 +11773,25 @@ class ApiHandler(BaseHTTPRequestHandler):
         except Exception as err:
             self._log_wake_metrics_drop('mark_polled', 'agent=%s' % agent_id, err)
             return
+        fg_deadline = time.monotonic() + wake_metrics.FOREGROUND_LOCK_BUDGET_SECONDS
         for pid, tasks in project_tasks.items():
             if not tasks:
                 continue
+            detail = 'project=%s agent=%s' % (pid, agent_id)
             try:
-                wake_metrics.mark_polled(
-                    self._wake_metrics_dir(pid),
-                    project=pid, agent_id=agent_id, tasks=tasks, t_polled=ts,
-                )
+                mdir = self._wake_metrics_dir(pid)
             except Exception as err:
-                self._log_wake_metrics_drop('mark_polled', 'project=%s agent=%s' % (pid, agent_id), err)
+                self._log_wake_metrics_drop('mark_polled', detail, err)
+                continue
+            rem = max(0.0, fg_deadline - time.monotonic())
+            tasks_copy = list(tasks)
+            self._run_wake_metrics_write(
+                'mark_polled', detail,
+                lambda budget, _mdir=mdir, _pid=pid, _tasks=tasks_copy: wake_metrics.mark_polled(
+                    _mdir, project=_pid, agent_id=agent_id, tasks=_tasks, t_polled=ts, budget=budget,
+                ),
+                fg_budget=rem,
+            )
 
     def _wake_metrics_mark_dispatched(self, principal, agent_id, last_wake_at):
         if not agent_id or not last_wake_at or principal is None:
@@ -11773,33 +11807,44 @@ class ApiHandler(BaseHTTPRequestHandler):
         except Exception as err:
             self._log_wake_metrics_drop('mark_dispatched', 'agent=%s' % agent_id, err)
             return
+        fg_deadline = time.monotonic() + wake_metrics.FOREGROUND_LOCK_BUDGET_SECONDS
         for pid in projects:
+            detail = 'project=%s agent=%s' % (pid, agent_id)
             try:
                 # r3 item 7 (authorization): reauthorize live per-project access BEFORE resolving
                 # any project directory or opening a metrics store (never stamp a former project).
                 if not self._agent_may_read(principal, pid, moment=moment):
                     continue
-                wake_metrics.mark_dispatched(
-                    self._wake_metrics_dir(pid),
-                    project=pid, agent_id=agent_id, t_dispatched=last_wake_at,
-                )
+                mdir = self._wake_metrics_dir(pid)
             except Exception as err:
-                self._log_wake_metrics_drop('mark_dispatched', 'project=%s agent=%s' % (pid, agent_id), err)
+                self._log_wake_metrics_drop('mark_dispatched', detail, err)
+                continue
+            rem = max(0.0, fg_deadline - time.monotonic())
+            self._run_wake_metrics_write(
+                'mark_dispatched', detail,
+                lambda budget, _mdir=mdir, _pid=pid: wake_metrics.mark_dispatched(
+                    _mdir, project=_pid, agent_id=agent_id, t_dispatched=last_wake_at, budget=budget,
+                ),
+                fg_budget=rem,
+            )
 
     def _wake_metrics_mark_first_write(self, project_id, task_id, agent_id, t_first_write):
         if not project_id or not task_id or not agent_id:
             return
+        detail = 'project=%s task=%s agent=%s' % (project_id, task_id, agent_id)
         try:
             import wake_metrics
-            wake_metrics.mark_first_write(
-                self._wake_metrics_dir(project_id),
-                project=project_id, task=task_id, agent_id=agent_id,
-                t_first_write=t_first_write,
-            )
+            mdir = self._wake_metrics_dir(project_id)
         except Exception as err:
-            self._log_wake_metrics_drop(
-                'mark_first_write', 'project=%s task=%s agent=%s' % (project_id, task_id, agent_id), err,
-            )
+            self._log_wake_metrics_drop('mark_first_write', detail, err)
+            return
+        self._run_wake_metrics_write(
+            'mark_first_write', detail,
+            lambda budget: wake_metrics.mark_first_write(
+                mdir, project=project_id, task=task_id, agent_id=agent_id,
+                t_first_write=t_first_write, budget=budget,
+            ),
+        )
 
     @route('POST', r'/v1/agents/me/wake-status')
     def agents_me_wake_status(self, ctx):
@@ -12555,15 +12600,19 @@ class ApiHandler(BaseHTTPRequestHandler):
         return self._mutate(ctx, 'agents.create', None, create, status=201,
                             capability=CAP_AGENTS, replay_status=200, replay_check=replay_check)
 
-    def _agent_items(self, principal, agents=None, moment=None):
+    def _agent_items(self, principal, agents=None, moment=None, *, wake_cred_ids=None):
         moment = self.service._expiry_now() if moment is None else moment
+        if agents is None:
+            wake_cred_ids = {} if wake_cred_ids is None else wake_cred_ids
+            agents = self.service.list_agents(principal, moment=moment, wake_cred_ids=wake_cred_ids)
         items = []
-        for agent in self.service.list_agents(principal, moment=moment) if agents is None else agents:
+        for agent in agents:
             # One read per project for all the agents listed, not one per agent.
             attention = self._agent_attention(principal, agent, many=True, moment=moment)
             item = dict(agent, attention=self._agent_attention_view(agent, attention),
                         resume_prompt=self._agent_resume_prompt(agent, attention))
-            items.append(self._attach_owner_wake(item, attention, moment=moment))
+            cids = wake_cred_ids.get(item['id']) if isinstance(wake_cred_ids, dict) else None
+            items.append(self._attach_owner_wake(item, attention, moment=moment, credential_ids=cids))
         return items
 
     @route('GET', r'/v1/agents')
@@ -12575,9 +12624,12 @@ class ApiHandler(BaseHTTPRequestHandler):
             unconfirmed = ctx.query.get('unconfirmed', 'false')
             if unconfirmed not in ('true', 'false'):
                 raise invalid('unconfirmed must be true or false')
+            wake_cred_ids = {}
             agents, total = self.service.agent_page(ctx.principal, state['o'], limit,
-                                                  unconfirmed=unconfirmed == 'true', moment=moment)
-            return 200, {'items': self._agent_items(ctx.principal, agents, moment=moment), 'total': total,
+                                                  unconfirmed=unconfirmed == 'true', moment=moment,
+                                                  wake_cred_ids=wake_cred_ids)
+            return 200, {'items': self._agent_items(ctx.principal, agents, moment=moment,
+                                                    wake_cred_ids=wake_cred_ids), 'total': total,
                          'next_cursor': make_cursor(ctx.principal, None, ctx.query, state['o'] + limit,
                                                     key=self.service.cursor_key())
                          if state['o'] + limit < total else None,

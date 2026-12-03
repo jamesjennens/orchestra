@@ -6846,7 +6846,7 @@ def _restore_http_state(root, named=None, credentials='keep', now=None):
     stored=document.get('credentials',{})
     revoked_before=sum(1 for record in stored.values() if record.get('revoked'))
     if credentials=='revoke':
-        import wake_status
+        import http_authority,math,wake_status
         revoked_iso=time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime(now))
         agents=document.get('agents',{})
         for record in stored.values():
@@ -6856,7 +6856,12 @@ def _restore_http_state(root, named=None, credentials='keep', now=None):
                 aid=record.get('agent_id')
                 agent=agents.get(aid) if isinstance(agents,dict) and aid else None
                 if isinstance(agent,dict):
-                    end_dt,unknown=wake_status._credential_effective_end(record)
+                    exp=record.get('expires_at')
+                    cap=http_authority.credential_expiry_cap(record)
+                    if (cap is not None and type(exp) is not bool and isinstance(exp,(int,float))
+                            and math.isfinite(exp)):
+                        exp=min(float(exp),cap)
+                    end_dt,unknown=wake_status._credential_effective_end(dict(record,expires_at=exp))
                     if unknown:
                         agent['last_credential_end_unknown']=True
                     elif end_dt is not None:
