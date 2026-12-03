@@ -77,36 +77,14 @@ def _iso_utc(dt):
 
 
 @contextlib.contextmanager
-def _file_lock(lock_path, budget=LOCK_BUDGET_SECONDS):
+def _file_lock(lock_path, budget=LOCK_BUDGET_SECONDS, *, dir_fd=None, leaf_name=None):
+    """Cross-thread and cross-process non-blocking lock reusing wake_status's Windows/no-fcntl safe lock (M8)."""
+    import wake_status
     try:
-        import fcntl
-    except ImportError:
-        yield
-        return
-    flags = os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0)
-    fd = os.open(str(lock_path), flags, 0o600)
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise OSError('wake-metrics lock is not a regular file')
-        deadline = time.monotonic() + float(budget)
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    raise TimeoutError('wake-metrics lock busy') from None
-                time.sleep(LOCK_POLL_SECONDS)
-        try:
+        with wake_status._agent_file_lock(lock_path, budget=budget, dir_fd=dir_fd, leaf_name=leaf_name):
             yield
-        finally:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
-    finally:
-        os.close(fd)
+    except wake_status.WakeStatusBusy as err:
+        raise TimeoutError(str(err)) from None
 
 
 def _trim_entries(entries):
@@ -120,15 +98,30 @@ def _trim_entries(entries):
     return [], blob
 
 
-def _read_file_entries(path):
+def _read_file_entries(path, *, dir_fd=None, leaf_name=None):
+    import wake_status
     try:
+        target = leaf_name if dir_fd is not None else str(path)
+        if dir_fd is None and os.path.lexists(str(path)):
+            wake_status._check_not_link(path)
         flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
-        fd = os.open(str(path), flags)
+        fd = os.open(target, flags, **({'dir_fd': dir_fd} if dir_fd is not None else {}))
         try:
             st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_BYTES * 2:
+            if wake_status._is_reparse_or_link(st) or not stat.S_ISREG(st.st_mode) or st.st_size > MAX_BYTES * 2:
                 return []
-            raw = os.read(fd, MAX_BYTES * 2 + 1)
+            chunks = []
+            total = 0
+            limit = MAX_BYTES * 2 + 1
+            while total < limit:
+                chunk = os.read(fd, limit - total)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            raw = b''.join(chunks)
+            if len(raw) > MAX_BYTES * 2:
+                return []
         finally:
             os.close(fd)
         import record_json
@@ -150,32 +143,51 @@ def _mutate_entries(project_dir, project_id, fn):
             kept, _ = _trim_entries(entries)
             _MEM_STORES[key] = kept
             return res
-    mdir = Path(project_dir) / DIRECTORY
-    mdir.mkdir(parents=True, exist_ok=True)
-    path = mdir / FILENAME
-    lock_path = mdir / 'episodes.lock'
-    with _file_lock(lock_path):
-        entries = _read_file_entries(path)
-        res = fn(entries)
-        _kept, blob = _trim_entries(entries)
-        tmp = mdir / ('.episodes.%d.%d.tmp' % (os.getpid(), threading.get_ident()))
-        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_NOFOLLOW', 0)
-        fd = os.open(str(tmp), flags, 0o600)
-        try:
-            os.write(fd, blob)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.replace(str(tmp), str(path))
-        return res
+    import wake_status
+    with wake_status._open_verified_dir(project_dir, DIRECTORY, create=True) as (mdir, dir_fd):
+        path = mdir / FILENAME
+        lock_leaf = 'episodes.lock'
+        lock_path = mdir / lock_leaf
+        with _file_lock(lock_path, dir_fd=dir_fd, leaf_name=lock_leaf):
+            entries = _read_file_entries(path, dir_fd=dir_fd, leaf_name=FILENAME)
+            res = fn(entries)
+            _kept, blob = _trim_entries(entries)
+            tmp_leaf = '.episodes.%d.%d.tmp' % (os.getpid(), threading.get_ident())
+            tmp_target = tmp_leaf if dir_fd is not None else str(mdir / tmp_leaf)
+            dst_target = FILENAME if dir_fd is not None else str(path)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_NOFOLLOW', 0)
+            fd = os.open(tmp_target, flags, 0o600, **({'dir_fd': dir_fd} if dir_fd is not None else {}))
+            try:
+                wake_status._write_all(fd, blob)
+                os.fsync(fd)
+                os.close(fd)
+                fd = None
+                os.replace(tmp_target, dst_target,
+                           **({'src_dir_fd': dir_fd, 'dst_dir_fd': dir_fd} if dir_fd is not None else {}))
+            except BaseException:
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                try:
+                    os.unlink(tmp_target, **({'dir_fd': dir_fd} if dir_fd is not None else {}))
+                except OSError:
+                    pass
+                raise
+            return res
 
 
 def load_entries(project_dir, project_id):
     if project_dir is None:
         with _MEM_LOCK:
             return [dict(e) for e in (_MEM_STORES.get(str(project_id)) or [])]
-    path = Path(project_dir) / DIRECTORY / FILENAME
-    return _read_file_entries(path)
+    import wake_status
+    try:
+        with wake_status._open_verified_dir(project_dir, DIRECTORY, create=False) as (mdir, dir_fd):
+            return _read_file_entries(mdir / FILENAME, dir_fd=dir_fd, leaf_name=FILENAME)
+    except OSError:
+        return []
 
 
 def clear_memory_store(project_id=None):

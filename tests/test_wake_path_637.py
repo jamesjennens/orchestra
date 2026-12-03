@@ -657,6 +657,128 @@ class WakePathR2VisibilityAndPrivacyTests(ServerHarness):
         self.assertNotIn('assignment_notices', row)
 
 
+class WakePathR2SidecarFilesTests(unittest.TestCase):
+    """Fail-on-r1 regression tests for codexrev M8 (short write + no-fcntl exclusion), M9 (dir boundary), S1 (422 enum types), S2 (cache coherence)."""
+
+    def _payload(self, **overrides):
+        base = {
+            'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+            'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 6,
+            'poll_seconds': 60, 'status': 'awake',
+        }
+        base.update(overrides)
+        return base
+
+    def test_m8_short_write_loops_and_failed_write_discards_temp(self):
+        import tempfile, os, wake_status as ws, wake_metrics as wm
+        from unittest.mock import patch
+        real_write = os.write
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            s = ws.WakeStatusStore(root)
+            s.write('a', self._payload())
+            wm.record_event(root, project='p', task='t1', agent_id='a', event_kind='assignment')
+            # Partial os.write (half buffer per call) MUST loop and publish complete valid JSON
+            with patch.object(os, 'write', side_effect=lambda fd, b: real_write(fd, b[:max(1, len(b) // 2)])):
+                s.write('a', self._payload(watching=False))
+                wm.record_event(root, project='p', task='t2', agent_id='a', event_kind='assignment')
+            rec = ws.WakeStatusStore(root).read('a')
+            self.assertIsNotNone(rec)
+            self.assertFalse(rec['watching'])
+            self.assertEqual(2, len(wm.load_entries(root, 'p')))
+            # Zero-byte os.write MUST fail cleanly, discard temp file, and keep previous valid sidecar intact
+            with patch.object(os, 'write', return_value=0):
+                with self.assertRaises(OSError):
+                    s.write('a', self._payload(watching=True))
+                with self.assertRaises(OSError):
+                    wm.record_event(root, project='p', task='t3', agent_id='a', event_kind='assignment')
+            self.assertFalse(ws.WakeStatusStore(root).read('a')['watching'])
+            self.assertEqual(2, len(wm.load_entries(root, 'p')))
+            self.assertEqual([], list((root / ws.DIRECTORY).glob('*.tmp')))
+            self.assertEqual([], list((root / wm.DIRECTORY).glob('*.tmp')))
+
+    def test_m8_no_fcntl_concurrent_writers_preserve_all_events(self):
+        import os, tempfile, sys, threading, subprocess, wake_metrics as wm
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            errors = []
+            def worker(prefix):
+                try:
+                    for i in range(5):
+                        wm.record_event(root, project='p', task=f'{prefix}-{i}', agent_id='a', event_kind='assignment')
+                except Exception as exc:
+                    errors.append(f'{type(exc).__name__}: {exc}')
+            with patch.dict(sys.modules, {'fcntl': None}):
+                threads = [threading.Thread(target=worker, args=(pfx,)) for pfx in ('th1', 'th2')]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(10)
+            self.assertEqual([], errors)
+            self.assertEqual(10, len(wm.load_entries(root, 'p')))
+            # Also verify cross-process exclusion with fcntl disabled (Windows / non-fcntl path)
+            root2 = root / 'p2_dir'
+            root2.mkdir()
+            code = (
+                "import sys; sys.modules['fcntl'] = None; "
+                "import wake_metrics as wm; from pathlib import Path; "
+                "root, pfx = Path(sys.argv[1]), sys.argv[2]; "
+                "[wm.record_event(root, project='p2', task=f'{pfx}-{i}', agent_id='a', event_kind='assignment') for i in range(4)]"
+            )
+            env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parent.parent))
+            procs = [subprocess.Popen([sys.executable, '-c', code, str(root2), pfx], env=env) for pfx in ('p1', 'p2')]
+            for proc in procs:
+                self.assertEqual(0, proc.wait(timeout=15))
+            self.assertEqual(8, len(wm.load_entries(root2, 'p2')))
+
+    def test_m9_refuses_symlinked_sidecar_directory_without_chmod(self):
+        import tempfile, os, stat as stat_mod, wake_status as ws, wake_metrics as wm
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            outside = root / 'outside'
+            outside.mkdir()
+            os.chmod(outside, 0o755)
+            store_dir = root / 'store'
+            store_dir.mkdir()
+            (store_dir / ws.DIRECTORY).symlink_to(outside)
+            (store_dir / wm.DIRECTORY).symlink_to(outside)
+            s = ws.WakeStatusStore(store_dir)
+            with self.assertRaises(OSError):
+                s.write('a', self._payload())
+            # Outside directory permissions MUST NOT be modified!
+            self.assertEqual(0o755, stat_mod.S_IMODE(os.stat(outside).st_mode))
+            self.assertIsNone(s.read('a'))
+            with self.assertRaises(OSError):
+                wm.record_event(store_dir, project='p', task='t1', agent_id='a', event_kind='assignment')
+            self.assertEqual([], wm.load_entries(store_dir, 'p'))
+
+    def test_s1_non_scalar_enum_fields_raise_value_error(self):
+        import wake_status as ws
+        for field in ('client_kind', 'on_work', 'status'):
+            for bad in ([], {}, 123):
+                with self.subTest(field=field, bad=bad):
+                    with self.assertRaises(ValueError):
+                        ws.validate_payload(self._payload(**{field: bad}))
+
+    def test_s2_instance_cache_coherent_across_concurrent_stores(self):
+        import tempfile, wake_status as ws
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            a = ws.WakeStatusStore(root)
+            b = ws.WakeStatusStore(root)
+            a.write('a', self._payload(watching=True), now=1800000000)
+            b.write('a', self._payload(watching=False), now=1800000001)
+            # Instance A MUST immediately observe instance B's write
+            self.assertFalse(a.read('a')['watching'])
+            # And an identical write to A with watching=True MUST NOT falsely throttle against stale cache
+            rec, wrote = a.write('a', self._payload(watching=True), now=1800000002)
+            self.assertTrue(wrote)
+            self.assertTrue(rec['watching'])
+            self.assertTrue(b.read('a')['watching'])
+
+
+
 
 
 if __name__ == '__main__':

@@ -142,14 +142,15 @@ def validate_payload(payload):
     if missing:
         raise ValueError('wake-status missing fields: ' + ', '.join(missing))
     client_kind = payload['client_kind']
-    if client_kind not in CLIENT_KINDS:
+    if not isinstance(client_kind, str) or client_kind not in CLIENT_KINDS:
         raise ValueError('client_kind must be one of: ' + ', '.join(sorted(CLIENT_KINDS)))
     bridge_version = payload['bridge_version']
     if not isinstance(bridge_version, str) or not _SEMVER.fullmatch(bridge_version):
         raise ValueError('bridge_version must be a valid version token (<= 32 chars)')
     if type(payload['watching']) is not bool:
         raise ValueError('watching must be a boolean')
-    if payload['on_work'] not in ON_WORK_VALUES:
+    on_work = payload['on_work']
+    if not isinstance(on_work, str) or on_work not in ON_WORK_VALUES:
         raise ValueError('on_work must be notify, prefill or submit')
     max_w = payload['max_wakes_per_hour']
     if type(max_w) is not int or not (0 <= max_w <= 1000):
@@ -158,7 +159,7 @@ def validate_payload(payload):
     if type(poll_s) is not int or not (1 <= poll_s <= 3600):
         raise ValueError('poll_seconds must be an integer 1..3600')
     status = payload['status']
-    if status not in STATUS_VALUES:
+    if not isinstance(status, str) or status not in STATUS_VALUES:
         raise ValueError('status must be awake or not-awake')
     reason = payload.get('reason')
     if reason is not None:
@@ -201,60 +202,260 @@ def _payload_digest(record):
     return hashlib.sha256(json.dumps(core, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
 
 
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+_SUPPORTS_DIR_FD = (
+    os.open in getattr(os, 'supports_dir_fd', set())
+    and os.replace in getattr(os, 'supports_dir_fd', set())
+    and os.unlink in getattr(os, 'supports_dir_fd', set())
+    and hasattr(os, 'O_DIRECTORY')
+    and hasattr(os, 'O_NOFOLLOW')
+)
+_THREAD_LOCKS_GUARD = threading.Lock()
+_THREAD_LOCKS = {}
+
+
+def _thread_lock_for(key):
+    with _THREAD_LOCKS_GUARD:
+        lock = _THREAD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _THREAD_LOCKS[key] = lock
+        return lock
+
+
+def _is_reparse_or_link(st):
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    attrs = getattr(st, 'st_file_attributes', 0)
+    return bool(attrs & _FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _check_not_link(path):
+    st = os.lstat(str(path))
+    if _is_reparse_or_link(st):
+        raise OSError('Refusing symlink or reparse component: %s' % (path,))
+    return st
+
+
+def _write_all(fd, data):
+    """Write every byte of ``data`` to ``fd`` or raise OSError (M8, kittrial-5bb.637)."""
+    view = memoryview(data)
+    written = 0
+    total = len(view)
+    while written < total:
+        n = os.write(fd, view[written:])
+        if n <= 0:
+            raise OSError('Short/zero write to sidecar file')
+        written += n
+
+
 @contextlib.contextmanager
-def _agent_file_lock(lock_path, budget=LOCK_BUDGET_SECONDS):
-    try:
-        import fcntl
-    except ImportError:
-        yield
-        return
-    flags = os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0)
-    fd = os.open(str(lock_path), flags, 0o600)
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise WakeStatusBusy('wake-status lock is not a regular file')
-        deadline = time.monotonic() + float(budget)
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    raise WakeStatusBusy('wake-status lock busy') from None
-                time.sleep(LOCK_POLL_SECONDS)
+def _open_verified_dir(parent_dir, subdir_name, *, create=True):
+    """Verify parent and sidecar directory against symlink/reparse substitution (M9, kittrial-5bb.637).
+
+    Yields ``(dir_path, dir_fd)`` where ``dir_fd`` is an open ``O_DIRECTORY | O_NOFOLLOW`` fd on
+    POSIX (with ``fchmod(0o700)`` when ``create=True``) or ``None`` on platforms without ``dir_fd``.
+    """
+    parent = Path(parent_dir)
+    if create:
+        if parent.exists():
+            pst = _check_not_link(parent)
+            if not stat.S_ISDIR(pst.st_mode):
+                raise OSError('Sidecar parent is not a directory')
+        else:
+            parent.mkdir(parents=True, exist_ok=True)
+            pst = _check_not_link(parent)
+            if not stat.S_ISDIR(pst.st_mode):
+                raise OSError('Sidecar parent is not a directory')
+    else:
+        pst = _check_not_link(parent)
+        if not stat.S_ISDIR(pst.st_mode):
+            raise OSError('Sidecar parent is not a directory')
+
+    target = parent / subdir_name
+    if create:
         try:
-            yield
-        finally:
+            st = os.lstat(str(target))
+        except FileNotFoundError:
             try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            except OSError:
+                os.mkdir(str(target), 0o700)
+            except FileExistsError:
                 pass
+            st = os.lstat(str(target))
+        if _is_reparse_or_link(st) or not stat.S_ISDIR(st.st_mode):
+            raise OSError('Refusing non-directory or symlink sidecar directory')
+    else:
+        st = _check_not_link(target)
+        if not stat.S_ISDIR(st.st_mode):
+            raise OSError('Sidecar directory is not a directory')
+
+    if _SUPPORTS_DIR_FD:
+        dir_fd = os.open(str(target), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fst = os.fstat(dir_fd)
+            if not stat.S_ISDIR(fst.st_mode):
+                raise OSError('Opened sidecar directory fd is not a directory')
+            if create:
+                try:
+                    os.fchmod(dir_fd, 0o700)
+                except OSError:
+                    pass
+            yield target, dir_fd
+        finally:
+            os.close(dir_fd)
+    else:
+        yield target, None
+
+
+def _stat_sig(st):
+    return (st.st_ino, st.st_mtime_ns, st.st_size)
+
+
+@contextlib.contextmanager
+def _agent_file_lock(lock_path, budget=LOCK_BUDGET_SECONDS, *, dir_fd=None, leaf_name=None):
+    """Cross-thread and cross-process non-blocking lock with Windows/no-fcntl support (M8)."""
+    key = os.path.abspath(str(lock_path))
+    tlock = _thread_lock_for(key)
+    deadline = time.monotonic() + float(budget)
+    if not tlock.acquire(timeout=max(0.0, float(budget))):
+        raise WakeStatusBusy('wake-status lock busy')
+    try:
+        fcntl_mod = None
+        msvcrt_mod = None
+        try:
+            import fcntl as fcntl_mod
+        except ImportError:
+            try:
+                import msvcrt as msvcrt_mod
+            except ImportError:
+                pass
+
+        if fcntl_mod is not None:
+            flags = os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0)
+            fd = os.open(leaf_name if dir_fd is not None else str(lock_path), flags, 0o600,
+                         **({'dir_fd': dir_fd} if dir_fd is not None else {}))
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise WakeStatusBusy('wake-status lock is not a regular file')
+                while True:
+                    try:
+                        fcntl_mod.flock(fd, fcntl_mod.LOCK_EX | fcntl_mod.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= deadline:
+                            raise WakeStatusBusy('wake-status lock busy') from None
+                        time.sleep(LOCK_POLL_SECONDS)
+                try:
+                    yield
+                finally:
+                    try:
+                        fcntl_mod.flock(fd, fcntl_mod.LOCK_UN)
+                    except OSError:
+                        pass
+            finally:
+                os.close(fd)
+        elif msvcrt_mod is not None:
+            if os.path.lexists(str(lock_path)):
+                _check_not_link(lock_path)
+            flags = os.O_CREAT | os.O_RDWR | getattr(os, 'O_BINARY', 0)
+            fd = os.open(str(lock_path), flags, 0o600)
+            try:
+                if os.fstat(fd).st_size == 0:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    _write_all(fd, b'0')
+                while True:
+                    try:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt_mod.locking(fd, msvcrt_mod.LK_NBLCK, 1)
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            raise WakeStatusBusy('wake-status lock busy') from None
+                        time.sleep(LOCK_POLL_SECONDS)
+                try:
+                    yield
+                finally:
+                    try:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt_mod.locking(fd, msvcrt_mod.LK_UNLCK, 1)
+                    except OSError:
+                        pass
+            finally:
+                os.close(fd)
+        else:
+            # Cross-process atomic lockfile fallback when neither fcntl nor msvcrt is available.
+            excl_name = (leaf_name + '.excl') if leaf_name is not None else (str(lock_path) + '.excl')
+            flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, 'O_NOFOLLOW', 0)
+            fd = None
+            while True:
+                try:
+                    fd = os.open(excl_name if dir_fd is not None else excl_name, flags, 0o600,
+                                 **({'dir_fd': dir_fd} if dir_fd is not None else {}))
+                    break
+                except FileExistsError:
+                    if time.monotonic() >= deadline:
+                        raise WakeStatusBusy('wake-status lock busy') from None
+                    time.sleep(LOCK_POLL_SECONDS)
+            try:
+                os.close(fd)
+                fd = None
+                yield
+            finally:
+                if fd is not None:
+                    os.close(fd)
+                try:
+                    os.unlink(excl_name, **({'dir_fd': dir_fd} if dir_fd is not None else {}))
+                except OSError:
+                    pass
     finally:
-        os.close(fd)
+        tlock.release()
 
 
 class WakeStatusStore:
     """Dedicated per-agent sidecar store under ``<store_dir>/wake-status/<agent_id>.json``."""
 
     def __init__(self, store_dir, *, min_interval=WAKE_STATUS_MIN_INTERVAL, lock_budget=LOCK_BUDGET_SECONDS):
-        self.base_dir = Path(store_dir) / DIRECTORY
+        self.store_dir = Path(store_dir)
+        self.base_dir = self.store_dir / DIRECTORY
         self.min_interval = float(min_interval)
         self.lock_budget = float(lock_budget)
         self._mem_lock = threading.Lock()
-        self._cache = {}  # agent_id -> (digest, write_epoch, record_copy)
+        self._cache = {}  # agent_id -> (digest, write_epoch, record_copy, stat_sig)
 
-    def _path_for(self, agent_id):
+    def _leaf_for(self, agent_id):
         if not isinstance(agent_id, str) or not _SAFE_ID.fullmatch(agent_id):
             raise ValueError('Invalid agent_id for wake-status')
-        return self.base_dir / (agent_id + '.json')
+        return agent_id + '.json'
 
-    def _ensure_dir(self):
-        self.base_dir.mkdir(parents=True, exist_ok=True)
+    def _path_for(self, agent_id):
+        return self.base_dir / self._leaf_for(agent_id)
+
+    def _read_locked_or_disk(self, agent_id, dir_fd, leaf):
+        """Read sidecar anchored to ``dir_fd``; returns ``(data, stat_sig)`` or ``(None, None)``."""
         try:
-            os.chmod(self.base_dir, 0o700)
-        except OSError:
-            pass
+            if dir_fd is None and os.path.lexists(str(self.base_dir / leaf)):
+                _check_not_link(self.base_dir / leaf)
+            flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+            fd = os.open(leaf if dir_fd is not None else str(self.base_dir / leaf), flags,
+                         **({'dir_fd': dir_fd} if dir_fd is not None else {}))
+            try:
+                st = os.fstat(fd)
+                if _is_reparse_or_link(st) or not stat.S_ISREG(st.st_mode) or st.st_size > MAX_BYTES * 2:
+                    return None, None
+                raw = os.read(fd, MAX_BYTES * 2 + 1)
+                sig = _stat_sig(st)
+            finally:
+                os.close(fd)
+            import record_json
+            data = record_json.loads(raw.decode('utf-8'))
+            if not isinstance(data, dict) or data.get('schema_version') != SCHEMA_VERSION:
+                return None, None
+            if data.get('agent_id') != agent_id:
+                return None, None
+            return data, sig
+        except (OSError, ValueError, UnicodeError):
+            return None, None
 
     def write(self, agent_id, payload, *, now=None):
         """Validate, throttle identical payloads (< min_interval), and atomically persist sidecar.
@@ -265,70 +466,110 @@ class WakeStatusStore:
         now_dt = _now_dt(now)
         now_ts = now_dt.timestamp()
         digest = _payload_digest(norm)
-        with self._mem_lock:
-            cached = self._cache.get(agent_id)
-            if cached is not None:
-                prev_digest, prev_ts, prev_rec = cached
-                if prev_digest == digest and 0 <= (now_ts - prev_ts) < self.min_interval:
-                    return dict(prev_rec), False
-
-        path = self._path_for(agent_id)
-        self._ensure_dir()
-        lock_path = self.base_dir / (agent_id + '.lock')
+        leaf = self._leaf_for(agent_id)
         record = dict(norm, agent_id=agent_id, updated_at=_iso_utc(now_dt))
         raw = (json.dumps(record, sort_keys=True, separators=(',', ':')) + '\n').encode('utf-8')
         if len(raw) > MAX_BYTES:
             raise ValueError('wake-status record exceeds %d bytes' % MAX_BYTES)
 
-        with _agent_file_lock(lock_path, budget=self.lock_budget):
-            tmp_path = self.base_dir / ('.%s.%d.%d.tmp' % (agent_id, os.getpid(), threading.get_ident()))
-            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_NOFOLLOW', 0)
-            fd = os.open(str(tmp_path), flags, 0o600)
+        with _open_verified_dir(self.store_dir, DIRECTORY, create=True) as (base_dir, dir_fd):
+            # Fast cache check: only trust cached throttle if on-disk file stat still matches (S2).
             try:
-                os.write(fd, raw)
-                os.fsync(fd)
-            finally:
-                os.close(fd)
-            os.replace(str(tmp_path), str(path))
+                st = os.stat(leaf if dir_fd is not None else str(base_dir / leaf),
+                             follow_symlinks=False,
+                             **({'dir_fd': dir_fd} if dir_fd is not None else {}))
+                cur_sig = _stat_sig(st) if not _is_reparse_or_link(st) and stat.S_ISREG(st.st_mode) else None
+            except OSError:
+                cur_sig = None
+            with self._mem_lock:
+                cached = self._cache.get(agent_id)
+                if cached is not None and cur_sig is not None and cached[3] == cur_sig:
+                    prev_digest, prev_ts, prev_rec, _ = cached
+                    if prev_digest == digest and 0 <= (now_ts - prev_ts) < self.min_interval:
+                        return dict(prev_rec), False
 
-        with self._mem_lock:
-            self._cache[agent_id] = (digest, now_ts, dict(record))
+            lock_leaf = agent_id + '.lock'
+            lock_path = base_dir / lock_leaf
+            with _agent_file_lock(lock_path, budget=self.lock_budget, dir_fd=dir_fd, leaf_name=lock_leaf):
+                # Re-check disk under lock for cross-instance/process throttle coherence (S2).
+                disk_rec, disk_sig = self._read_locked_or_disk(agent_id, dir_fd, leaf)
+                if disk_rec is not None and disk_sig is not None:
+                    disk_digest = _payload_digest(disk_rec)
+                    disk_dt = _parse_iso(disk_rec.get('updated_at'))
+                    disk_ts = disk_dt.timestamp() if disk_dt else 0.0
+                    if disk_digest == digest and 0 <= (now_ts - disk_ts) < self.min_interval:
+                        with self._mem_lock:
+                            self._cache[agent_id] = (disk_digest, disk_ts, dict(disk_rec), disk_sig)
+                        return dict(disk_rec), False
+
+                tmp_leaf = '.%s.%d.%d.tmp' % (agent_id, os.getpid(), threading.get_ident())
+                tmp_target = tmp_leaf if dir_fd is not None else str(base_dir / tmp_leaf)
+                dst_target = leaf if dir_fd is not None else str(base_dir / leaf)
+                flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_NOFOLLOW', 0)
+                fd = os.open(tmp_target, flags, 0o600, **({'dir_fd': dir_fd} if dir_fd is not None else {}))
+                try:
+                    _write_all(fd, raw)
+                    os.fsync(fd)
+                    os.close(fd)
+                    fd = None
+                    os.replace(tmp_target, dst_target,
+                               **({'src_dir_fd': dir_fd, 'dst_dir_fd': dir_fd} if dir_fd is not None else {}))
+                except BaseException:
+                    if fd is not None:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                    try:
+                        os.unlink(tmp_target, **({'dir_fd': dir_fd} if dir_fd is not None else {}))
+                    except OSError:
+                        pass
+                    raise
+                try:
+                    new_st = os.stat(dst_target, follow_symlinks=False,
+                                     **({'dir_fd': dir_fd} if dir_fd is not None else {}))
+                    new_sig = _stat_sig(new_st)
+                except OSError:
+                    new_sig = None
+                with self._mem_lock:
+                    self._cache[agent_id] = (digest, now_ts, dict(record), new_sig)
         return record, True
 
     def read(self, agent_id):
-        """Read one agent's sidecar (from in-memory cache first, else disk); never raises on missing/corrupt."""
-        with self._mem_lock:
-            cached = self._cache.get(agent_id)
-            if cached is not None:
-                return dict(cached[2])
+        """Read one agent's sidecar (coherent with disk across instances/processes); never raises."""
         try:
-            path = self._path_for(agent_id)
+            leaf = self._leaf_for(agent_id)
         except ValueError:
             return None
         try:
-            flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
-            fd = os.open(str(path), flags)
-            try:
-                st = os.fstat(fd)
-                if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_BYTES * 2:
+            with _open_verified_dir(self.store_dir, DIRECTORY, create=False) as (base_dir, dir_fd):
+                st = os.stat(leaf if dir_fd is not None else str(base_dir / leaf),
+                             follow_symlinks=False,
+                             **({'dir_fd': dir_fd} if dir_fd is not None else {}))
+                if _is_reparse_or_link(st) or not stat.S_ISREG(st.st_mode) or st.st_size > MAX_BYTES * 2:
+                    with self._mem_lock:
+                        self._cache.pop(agent_id, None)
                     return None
-                raw = os.read(fd, MAX_BYTES * 2 + 1)
-            finally:
-                os.close(fd)
-            import record_json
-            data = record_json.loads(raw.decode('utf-8'))
-            if not isinstance(data, dict) or data.get('schema_version') != SCHEMA_VERSION:
-                return None
-            if data.get('agent_id') != agent_id:
-                return None
-        except (OSError, ValueError, UnicodeError):
+                sig = _stat_sig(st)
+                with self._mem_lock:
+                    cached = self._cache.get(agent_id)
+                    if cached is not None and cached[3] == sig:
+                        return dict(cached[2])
+                data, read_sig = self._read_locked_or_disk(agent_id, dir_fd, leaf)
+                if data is None:
+                    with self._mem_lock:
+                        self._cache.pop(agent_id, None)
+                    return None
+                digest = _payload_digest(data)
+                updated_dt = _parse_iso(data.get('updated_at'))
+                ts = updated_dt.timestamp() if updated_dt else 0.0
+                with self._mem_lock:
+                    self._cache[agent_id] = (digest, ts, dict(data), read_sig)
+                return dict(data)
+        except OSError:
+            with self._mem_lock:
+                self._cache.pop(agent_id, None)
             return None
-        digest = _payload_digest(data)
-        updated_dt = _parse_iso(data.get('updated_at'))
-        ts = updated_dt.timestamp() if updated_dt else 0.0
-        with self._mem_lock:
-            self._cache[agent_id] = (digest, ts, dict(data))
-        return dict(data)
 
 
 def _has_working_credential(agent_view):
