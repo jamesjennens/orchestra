@@ -5,7 +5,8 @@ endpoint's own settings: endpoint.work_over_rows) must answer EXACTLY what the e
 `bd export --all`: the same rows in the same queue order, every field. Cases:
 - open, claimed and blocked tasks; a dependency on a CLOSED blocker; labels;
 - a closed task with a pending change request (kept), and a closed approved task (not kept);
-- after the index time T: a new change request on ANOTHER closed task is found through its comment's created_at (R1).
+- after the index time T: a native comment on ANOTHER closed task (a malformed review record: 'error' keeps a
+  closed row) is found through its created_at, though it does not move updated_at (R1).
 """
 import json
 import secrets
@@ -18,6 +19,8 @@ import tests.test_coordinator_rules_endpoint as rules  # noqa: E402
 import agent_page_direct as direct  # noqa: E402
 
 ARGS = ['--limit', '100', '--offset', '0', '--json']
+#: The only payload values that may differ: the wall-clock moment each read was computed at (`computed_at`, stamped
+#: from time.gmtime() at read time: capability_records.py, proposal_records.py), not data.
 READER = 'http/read'
 
 
@@ -56,7 +59,18 @@ class Parity(rules.RulesHelpers, unittest.TestCase):
     def assert_same(self, worked, direct_payload):
         # Every field of every row, in the same order; the page-level counts too.
         self.assertEqual([r.get('task') for r in worked['items']], [r.get('task') for r in direct_payload['items']])
-        self.assertEqual(json.dumps(worked, sort_keys=True), json.dumps(direct_payload, sort_keys=True))
+        def diff(a, b, path=''):
+            if isinstance(a, dict) and isinstance(b, dict):
+                for k in sorted(set(a) | set(b)):
+                    yield from diff(a.get(k), b.get(k), path + '/' + str(k))
+            elif isinstance(a, list) and isinstance(b, list) and len(a) == len(b):
+                for i, (x, y) in enumerate(zip(a, b)):
+                    yield from diff(x, y, path + '/' + str(i))
+            elif a != b:
+                yield path, a, b
+        found = list(diff(worked, direct_payload))
+        # Only the wall-clock moment each read was computed at may differ.
+        self.assertEqual([], [d for d in found if not d[0].endswith('/computed_at')], found[:10])
 
     def test_the_direct_read_answers_what_work_answers(self):
         self.deployment(review_workflow_writes=True)
@@ -90,7 +104,11 @@ class Parity(rules.RulesHelpers, unittest.TestCase):
         self.close(later)
         rows, via_direct, _ = self.direct_path({'t': t, 'closed_open': closed_kept})
         self.assert_same(self.work_path(), via_direct)
-        self.request_changes(later)
+        # The kit refuses a change request on a closed task (reopen first, which moves updated_at). What CAN reach a
+        # closed task without moving updated_at is a native comment: a malformed review record makes the row 'error',
+        # and 'error' keeps a closed row. R1 must find it through the comment's created_at.
+        noted = self.r.bd('comments', 'add', later, 'Kind: contribution-review-v1\n{not a record')
+        self.assertEqual(0, noted.returncode, noted.stderr)
         worked = self.work_path()
         self.assertIn(later, [r['task'] for r in worked['items']])
         rows, via_direct, _ = self.direct_path({'t': t, 'closed_open': closed_kept})
