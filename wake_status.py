@@ -295,6 +295,16 @@ def _hold_windows_dir_handle(path):
         ]
 
     kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    if isinstance(kernel32, ctypes.CDLL):
+        kernel32.CreateFileW.argtypes = [
+            wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+            wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+        ]
+        kernel32.CreateFileW.restype = wintypes.HANDLE
+        kernel32.GetFileInformationByHandle.argtypes = [wintypes.HANDLE, wintypes.LPVOID]
+        kernel32.GetFileInformationByHandle.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
     INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
     # FILE_SHARE_READ | FILE_SHARE_WRITE ONLY — explicitly omit FILE_SHARE_DELETE (0x4)
     FILE_SHARE_NO_DELETE = 0x00000001 | 0x00000002
@@ -305,12 +315,14 @@ def _hold_windows_dir_handle(path):
         str(path), 0, FILE_SHARE_NO_DELETE, None, OPEN_EXISTING,
         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, None,
     )
-    if handle == INVALID_HANDLE_VALUE:
-        raise OSError('Unable to open verified Windows directory handle: %s' % (path,))
+    if handle in (INVALID_HANDLE_VALUE, -1, 0, None):
+        err = getattr(ctypes, 'get_last_error', lambda: None)()
+        raise OSError('Unable to open verified Windows directory handle (err=%r): %s' % (err, path))
     try:
         info = _BY_HANDLE_FILE_INFORMATION()
         if not kernel32.GetFileInformationByHandle(handle, ctypes.byref(info)):
-            raise OSError('Unable to inspect Windows directory handle: %s' % (path,))
+            err = getattr(ctypes, 'get_last_error', lambda: None)()
+            raise OSError('Unable to inspect Windows directory handle (err=%r): %s' % (err, path))
         attrs = int(info.dwFileAttributes)
         if (attrs & _FILE_ATTRIBUTE_REPARSE_POINT) or not (attrs & _FILE_ATTRIBUTE_DIRECTORY):
             raise OSError('Refusing Windows reparse point or non-directory sidecar dir: %s' % (path,))
@@ -334,6 +346,24 @@ def _write_all(fd, data):
         if n <= 0:
             raise OSError('Short/zero write to sidecar file')
         written += n
+
+
+def _atomic_replace(src, dst, *, dir_fd=None, budget=0.5):
+    """Atomically replace ``dst`` with ``src``; on Windows retry transient sharing/lock errors (r7)."""
+    kw = {'src_dir_fd': dir_fd, 'dst_dir_fd': dir_fd} if dir_fd is not None else {}
+    if os.name != 'nt':
+        os.replace(src, dst, **kw)
+        return
+    deadline = time.monotonic() + float(budget)
+    while True:
+        try:
+            os.replace(src, dst, **kw)
+            return
+        except OSError as err:
+            winerr = getattr(err, 'winerror', None)
+            if winerr not in (5, 32, 33) or time.monotonic() >= deadline:
+                raise
+            time.sleep(LOCK_POLL_SECONDS)
 
 
 @contextlib.contextmanager
@@ -493,9 +523,10 @@ def _agent_file_lock(lock_path, budget=LOCK_BUDGET_SECONDS, *, dir_fd=None, leaf
                 st = os.fstat(fd)
                 if _is_reparse_or_link(st) or not stat.S_ISREG(st.st_mode):
                     raise WakeStatusBusy('wake-status lock is not a regular file')
-                if st.st_size == 0:
-                    os.lseek(fd, 0, os.SEEK_SET)
-                    _write_all(fd, b'0')
+                # Never write to byte 0 before locking: Windows msvcrt.locking is a mandatory
+                # byte-range lock (Win32 LockFile) that locks [0, 1) cleanly on a 0-byte file
+                # (matching http_authority.py); writing byte 0 pre-lock races with a concurrent
+                # holder and raises PermissionError (WinError 33 / ERROR_LOCK_VIOLATION).
                 while True:
                     try:
                         os.lseek(fd, 0, os.SEEK_SET)
@@ -547,7 +578,7 @@ class WakeStatusStore:
         try:
             if dir_fd is None and os.path.lexists(str(self.base_dir / leaf)):
                 _check_not_link(self.base_dir / leaf)
-            flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+            flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0)
             fd = os.open(leaf if dir_fd is not None else str(self.base_dir / leaf), flags,
                          **({'dir_fd': dir_fd} if dir_fd is not None else {}))
             try:
@@ -628,7 +659,7 @@ class WakeStatusStore:
                 tmp_leaf = '.%s.%d.%d.%s.tmp' % (agent_id, os.getpid(), threading.get_ident(), secrets.token_hex(6))
                 tmp_target = tmp_leaf if dir_fd is not None else str(base_dir / tmp_leaf)
                 dst_target = leaf if dir_fd is not None else str(base_dir / leaf)
-                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0)
                 fd = os.open(tmp_target, flags, 0o600, **({'dir_fd': dir_fd} if dir_fd is not None else {}))
                 try:
                     tst = os.fstat(fd)
@@ -638,8 +669,7 @@ class WakeStatusStore:
                     os.fsync(fd)
                     os.close(fd)
                     fd = None
-                    os.replace(tmp_target, dst_target,
-                               **({'src_dir_fd': dir_fd, 'dst_dir_fd': dir_fd} if dir_fd is not None else {}))
+                    _atomic_replace(tmp_target, dst_target, dir_fd=dir_fd)
                 except BaseException:
                     if fd is not None:
                         try:

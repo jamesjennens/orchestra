@@ -764,19 +764,36 @@ class WakePathR2SidecarFilesTests(unittest.TestCase):
                 self.assertEqual((1, 1), (locked_fds[0][1], locked_fds[0][2]))
                 self.assertEqual((0, 1), (locked_fds[1][1], locked_fds[1][2]))
 
-            # 3. Real 2-process POSIX flock concurrency + crash release (os._exit while holding lock).
+            # 3. Real 2-process OS lock concurrency (flock on POSIX, msvcrt on Windows) + crash release.
             root2 = root / 'p2_dir'
             root2.mkdir()
             code = (
                 "import sys, wake_metrics as wm; from pathlib import Path; "
-                "wm.LOCK_BUDGET_SECONDS = 5.0; "
+                "wm.LOCK_BUDGET_SECONDS = 10.0; "
                 "root, pfx = Path(sys.argv[1]), sys.argv[2]; "
                 "[wm.record_event(root, project='p2', task=f'{pfx}-{i}', agent_id='a', event_kind='assignment') for i in range(4)]"
             )
             env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parent.parent))
-            procs = [subprocess.Popen([sys.executable, '-c', code, str(root2), pfx], env=env) for pfx in ('p1', 'p2')]
-            for proc in procs:
-                self.assertEqual(0, proc.wait(timeout=15))
+            procs = [
+                (
+                    pfx,
+                    subprocess.Popen(
+                        [sys.executable, '-c', code, str(root2), pfx],
+                        env=env,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                    ),
+                )
+                for pfx in ('p1', 'p2')
+            ]
+            for pfx, proc in procs:
+                out, err = proc.communicate(timeout=30)
+                self.assertEqual(
+                    0,
+                    proc.returncode,
+                    f'concurrent writer child {pfx} exited {proc.returncode}; stdout={out!r}; stderr={err!r}',
+                )
             self.assertEqual(8, len(wm.load_entries(root2, 'p2')))
 
             # Crash release: child holds lock and calls os._exit(0); parent immediately reacquires.
@@ -788,8 +805,18 @@ class WakePathR2SidecarFilesTests(unittest.TestCase):
                 "    with ws._agent_file_lock(d / 'c.lock', dir_fd=dfd, leaf_name='c.lock', budget=0.5):\n"
                 "        os._exit(0)\n"
             )
-            cproc = subprocess.run([sys.executable, '-c', crash_code, str(root2)], env=env, timeout=10, check=True)
-            self.assertEqual(0, cproc.returncode)
+            cproc = subprocess.run(
+                [sys.executable, '-c', crash_code, str(root2)],
+                env=env,
+                timeout=15,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(
+                0,
+                cproc.returncode,
+                f'crash-release child exited {cproc.returncode}; stdout={cproc.stdout!r}; stderr={cproc.stderr!r}',
+            )
             rec2, wrote2 = ws.WakeStatusStore(root2).write('c', self._payload())
             self.assertTrue(wrote2)
             self.assertEqual('c', rec2['agent_id'])
@@ -1468,10 +1495,10 @@ class WakePathR5Tests(unittest.TestCase):
                  patch.object(ws, '_write_all', spy_write):
                 store.write('agent_win_r5', payload)
 
-            # On Linux (fcntl), _write_all runs once (sidecar JSON); on native Windows (msvcrt),
-            # _write_all runs twice (lock-file 1-byte init + sidecar JSON). EVERY write must occur
+            # On both Linux (fcntl) and native Windows (msvcrt), _write_all runs once (sidecar JSON;
+            # msvcrt locks byte [0, 1) on the 0-byte lock file without writing). EVERY write must occur
             # while BOTH parent and sidecar Windows directory handles are open without FILE_SHARE_DELETE.
-            self.assertGreaterEqual(len(seen_during_write), 1, 'Expected write inside held Windows directory handles')
+            self.assertEqual(1, len(seen_during_write), 'Expected single sidecar write inside held Windows directory handles')
             for opened_at_write, closed_at_write, sharings in seen_during_write:
                 self.assertEqual(2, opened_at_write, 'Both parent and sidecar handles must be open during every write')
                 self.assertEqual(0, closed_at_write, 'Neither Windows directory handle may close before writes finish')
@@ -1479,7 +1506,7 @@ class WakePathR5Tests(unittest.TestCase):
                                 f'Windows directory handles must deny FILE_SHARE_DELETE (0x4), got {sharings}')
             self.assertEqual(2, len(api.closed), 'Both Windows directory handles must close after write exits')
 
-            # Also simulate native Windows msvcrt locking (2 _write_all calls: lock init + sidecar JSON)
+            # Also simulate native Windows msvcrt locking (must NOT write to lock file; 1 sidecar JSON write)
             import sys, types
             msvcrt_api = RecordingWinAPI(attrs=0x10)
             seen_msvcrt = []
@@ -1494,7 +1521,7 @@ class WakePathR5Tests(unittest.TestCase):
                  patch.object(ws, '_write_all', spy_write_msvcrt), \
                  patch.dict(sys.modules, {'fcntl': None, 'msvcrt': fake_msvcrt}):
                 store.write('agent_win_r6_msvcrt', payload)
-            self.assertEqual(2, len(seen_msvcrt), 'Native Windows msvcrt path writes lock byte and sidecar JSON')
+            self.assertEqual(1, len(seen_msvcrt), 'Native Windows msvcrt path must write only sidecar JSON, never the lock file')
             for opened_at_write, closed_at_write, sharings in seen_msvcrt:
                 self.assertEqual(2, opened_at_write)
                 self.assertEqual(0, closed_at_write)
@@ -1568,6 +1595,89 @@ class WakePathR5Tests(unittest.TestCase):
                 {'working': False, 'revoked_at': '2026-12-10T11:45:00Z'}
             ]}, latest, now=dec10)
             self.assertEqual('2026-12-10T11:45:00Z', r_cred_ts['not_awake_since'])
+
+    def test_r7_windows_msvcrt_lock_never_writes_byte0_and_retries_atomic_replace(self):
+        """r7 CI pin: msvcrt lock must never write byte 0 pre-lock (WinError 33 race) and _atomic_replace retries transient Windows sharing errors."""
+        import errno, os, sys, tempfile, types, wake_metrics as wm, wake_status as ws
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Part 1: Simulate Windows mandatory byte-range lock on byte 0 of a brand-new 0-byte
+            # episodes.lock held by another process while a second process enters _agent_file_lock.
+            # On r6, _agent_file_lock saw st_size==0 and called _write_all(fd, b'0') BEFORE locking,
+            # hitting PermissionError (WinError 33) outside the retry loop and dropping the event.
+            orig_open = os.open
+            orig_write = os.write
+            lock_fds = set()
+            lock_attempts = {'n': 0}
+
+            def tracking_open(path, flags, mode=0o777, *args, **kwargs):
+                fd = orig_open(path, flags, mode, *args, **kwargs)
+                if str(path).endswith('.lock'):
+                    lock_fds.add(fd)
+                return fd
+
+            def mandatory_lock_write(fd, data):
+                if fd in lock_fds:
+                    err = PermissionError(
+                        errno.EACCES,
+                        'The process cannot access the file because another process has locked a portion of the file',
+                    )
+                    err.winerror = 33
+                    raise err
+                return orig_write(fd, data)
+
+            def contended_locking(fd, mode, nbytes):
+                if mode == 1:  # LK_NBLCK
+                    lock_attempts['n'] += 1
+                    if lock_attempts['n'] < 3:
+                        err = PermissionError(errno.EACCES, 'lock held by concurrent process')
+                        err.winerror = 33
+                        raise err
+
+            fake_msvcrt = types.SimpleNamespace(LK_NBLCK=1, LK_UNLCK=2, locking=contended_locking)
+            with patch.object(ws, '_SUPPORTS_DIR_FD', False), \
+                 patch.object(os, 'open', tracking_open), \
+                 patch.object(os, 'write', mandatory_lock_write), \
+                 patch.dict(sys.modules, {'fcntl': None, 'msvcrt': fake_msvcrt}):
+                ev = wm.record_event(
+                    root, project='p_win', task='t-r7-1', agent_id='a', event_kind='assignment',
+                )
+            self.assertEqual('t-r7-1', ev['task'])
+            self.assertEqual(3, lock_attempts['n'], 'msvcrt path must retry LK_NBLCK without writing to lock file')
+            self.assertEqual(1, len(wm.load_entries(root, 'p_win')))
+
+            # Part 2: Windows _atomic_replace retries transient WinError 32/5/33 and still raises on persistent error.
+            src = root / 'a.tmp'
+            dst = root / 'a.json'
+            src.write_text('{"ok":1}\n', encoding='utf-8')
+            dst.write_text('{"ok":0}\n', encoding='utf-8')
+            orig_replace = os.replace
+            rep_attempts = {'n': 0}
+
+            def flaky_replace(s, d, **kw):
+                rep_attempts['n'] += 1
+                if rep_attempts['n'] <= 2:
+                    err = PermissionError(errno.EACCES, 'sharing violation')
+                    err.winerror = 32
+                    raise err
+                return orig_replace(s, d, **kw)
+
+            with patch.object(ws.os, 'name', 'nt'), patch.object(os, 'replace', flaky_replace):
+                ws._atomic_replace(str(src), str(dst), budget=0.5)
+            self.assertEqual(3, rep_attempts['n'])
+            self.assertEqual('{"ok":1}\n', dst.read_text(encoding='utf-8'))
+
+            src2 = root / 'b.tmp'
+            src2.write_text('{"ok":2}\n', encoding='utf-8')
+            def always_denied(s, d, **kw):
+                err = PermissionError(errno.EACCES, 'access denied')
+                err.winerror = 5
+                raise err
+            with patch.object(ws.os, 'name', 'nt'), patch.object(os, 'replace', always_denied):
+                with self.assertRaises(PermissionError):
+                    ws._atomic_replace(str(src2), str(dst), budget=0.02)
 
 
 class WakePathR5HttpTests(ServerHarness):

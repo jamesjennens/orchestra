@@ -107,7 +107,7 @@ def _read_file_entries(path, *, dir_fd=None, leaf_name=None):
         target = leaf_name if dir_fd is not None else str(path)
         if dir_fd is None and os.path.lexists(str(path)):
             wake_status._check_not_link(path)
-        flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+        flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0)
         fd = os.open(target, flags, **({'dir_fd': dir_fd} if dir_fd is not None else {}))
         try:
             st = os.fstat(fd)
@@ -161,7 +161,7 @@ def _mutate_entries(project_dir, project_id, fn):
             tmp_leaf = '.episodes.%d.%d.%s.tmp' % (os.getpid(), threading.get_ident(), secrets.token_hex(6))
             tmp_target = tmp_leaf if dir_fd is not None else str(mdir / tmp_leaf)
             dst_target = FILENAME if dir_fd is not None else str(path)
-            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0)
             fd = os.open(tmp_target, flags, 0o600, **({'dir_fd': dir_fd} if dir_fd is not None else {}))
             try:
                 tst = os.fstat(fd)
@@ -171,8 +171,7 @@ def _mutate_entries(project_dir, project_id, fn):
                 os.fsync(fd)
                 os.close(fd)
                 fd = None
-                os.replace(tmp_target, dst_target,
-                           **({'src_dir_fd': dir_fd, 'dst_dir_fd': dir_fd} if dir_fd is not None else {}))
+                wake_status._atomic_replace(tmp_target, dst_target, dir_fd=dir_fd)
             except BaseException:
                 if fd is not None:
                     try:
