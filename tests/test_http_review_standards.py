@@ -2902,7 +2902,14 @@ class RealEndpointBdStandardsR7Tests(unittest.TestCase):
             self.skipTest('bd is not installed on this host')
 
         class _RealStack(held.Members, fixes.Harness, rb.RealBdLabelAliasTests):
-            _stop_server = rb.RealBdLabelAliasTests._stop_server
+            # kittrial-5bb.641: this used to be `_stop_server = rb.RealBdLabelAliasTests._stop_server`,
+            # which copies the classmethod ALREADY BOUND to the base, so every stop ran with the
+            # base as cls (server None) and the scratch Dolt server was never terminated - a green
+            # run left one orphan per suite run. Indirect through the base's own function with THIS
+            # class, the same idiom test_claim_held.py spells out in its tearDownClass.
+            @classmethod
+            def _stop_server(cls):
+                rb.RealBdLabelAliasTests.__dict__['_stop_server'].__func__(cls)
 
             def make_backend(self):
                 return http_service.EndpointBackend(

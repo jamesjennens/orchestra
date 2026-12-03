@@ -22,6 +22,7 @@ inside the fixture, so its writes stay there and never touch the runner's own
 `~/.dolt`, and the class stops it on SIGTERM/SIGINT as well as at the end
 (kittrial-5bb.166 item 2).
 """
+import atexit
 import csv
 import io
 import json
@@ -111,15 +112,46 @@ class RealBdLabelAliasTests(unittest.TestCase):
 
     @classmethod
     def _stop_server(cls):
+        """Stop the scratch server's whole process group, bounded, and idempotently.
+
+        The server is started with ``start_new_session=True``, so it leads its own
+        process group and ``os.killpg`` reaches anything it spawned without touching
+        the test runner's group. ``cls.server`` is cleared on the way in so a second
+        call (``tearDownClass`` after the signal handler, ``atexit`` after either) is
+        a no-op.
+        """
         server = getattr(cls, 'server', None)
         if server is None:
             return
-        server.terminate()
+        cls.server = None
+        try:
+            os.killpg(server.pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+        try:
+            server.wait(timeout=15)
+            return
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(server.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
         try:
             server.wait(timeout=15)
         except subprocess.TimeoutExpired:
-            server.kill()
-            server.wait(timeout=15)
+            pass
+
+    @classmethod
+    def _stop_server_bound(cls):
+        """The stop through the base's own function, not the shadowable class attribute.
+
+        kittrial-5bb.641: ``_stop_server = rb.RealBdLabelAliasTests._stop_server`` in a
+        subclass body copies the classmethod ALREADY BOUND to this base, so calling it
+        runs with the base as ``cls`` - whose ``server`` is ``None`` - and never stops
+        the subclass's live server. Every internal caller goes through here instead, so
+        a subclass's shadow of the attribute cannot disable the stop.
+        """
+        RealBdLabelAliasTests.__dict__['_stop_server'].__func__(cls)
 
     @classmethod
     def _signalled(cls, signum, frame):
@@ -129,7 +161,7 @@ class RealBdLabelAliasTests(unittest.TestCase):
         stopping the runner used to leave both the server and its ``bd-alias-*`` folder behind.
         ``tearDownClass`` cannot run on a signal, so the handler does its work and re-raises.
         """
-        cls._stop_server()
+        cls._stop_server_bound()
         cls._tmp.cleanup()
         signal.signal(signum, signal.SIG_DFL)
         os.kill(os.getpid(), signum)
@@ -209,7 +241,17 @@ class RealBdLabelAliasTests(unittest.TestCase):
             [str(cls.root / 'bin' / 'dolt'), 'sql-server', '-H', '127.0.0.1', '-P', str(cls.port),
              '--data-dir', str(cls.root / 'data')],
             cwd=str(cls.root), env=server_env,
+            # Own session and process group: a group stop reaches anything the
+            # server spawned, and a stray group signal aimed at the runner cannot
+            # hit the server (kittrial-5bb.641).
+            start_new_session=True,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # Stop on EVERY interpreter exit path, not only the orderly ones: a run that
+        # dies between setUpClass and tearDownClass (a setUpClass failure after this
+        # point, a sys.exit from a test) still stops the server. Idempotent with the
+        # tearDownClass and signal paths through _stop_server's server-is-None guard
+        # (kittrial-5bb.641).
+        cls._atexit_stop = atexit.register(cls._stop_server_bound)
         try:
             cls._await_server()
             cls._set_root_password()
@@ -229,7 +271,8 @@ class RealBdLabelAliasTests(unittest.TestCase):
                 raise unittest.SkipTest('bd server-mode init failed: %s'
                                         % (init.stderr or init.stdout).strip()[:200])
         except BaseException:
-            cls._stop_server()
+            cls._stop_server_bound()
+            atexit.unregister(cls._stop_server_bound)
             cls._tmp.cleanup()
             raise
 
@@ -238,8 +281,10 @@ class RealBdLabelAliasTests(unittest.TestCase):
         for signum, previous in getattr(cls, '_signals', {}).items():
             signal.signal(signum, previous)
         cls._signals = {}
-        cls._stop_server()
+        cls._stop_server_bound()
         remove_scratch(cls._tmp)
+        # The orderly path happened; keep the exit hook from firing a stale no-op.
+        atexit.unregister(cls._stop_server_bound)
 
     def bd(self, *args, actor='op'):
         """Run one native bd command with a bound, failing clearly if it hangs.
