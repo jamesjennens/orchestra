@@ -98,5 +98,42 @@ class RevokeKeep(agents.AgentHarness):
                 self.assertFalse(self.revoked(self.old))
 
 
+    # -- r3 (RC 01a23c..., codexrev M1/M2, Neon N1) -------------------------------------------------------------------
+    def test_an_explicit_null_or_empty_keep_is_refused_not_a_manual_revoke(self):
+        # codexrev M1: a SUPPLIED keep must be a credential id; only an ABSENT keep means a manual revoke.
+        for n, body in enumerate(({'keep': None}, {'keep': ''})):
+            with self.subTest(body=body):
+                answer = self.revoke(self.old, body, 'k-null-%d' % n)
+                self.assertIn(answer.status, (400, 422), answer.data)
+                self.assertFalse(self.revoked(self.old))
+                self.assertEqual([], self.audits(self.old))
+
+    def test_a_guarded_revoke_of_an_already_revoked_key_still_checks_keep(self):
+        # codexrev M2: the no-op success for an already revoked target must not skip the keep check.
+        self.assertIn(self.revoke(self.old, {}, 'k-first').status, (200, 204))          # revoked manually
+        self.assertIn(self.revoke(self.new, {}, 'k-new-gone').status, (200, 204))       # the newer one too
+        refused = self.revoke(self.old, {'keep': self.new}, 'k-guarded-after')
+        self.assertEqual(409, refused.status, refused.data)
+        # With a valid keep the no-op success stands, and a manual retry of a revoked key is unchanged.
+        third = self.issue(self.alice, self.agent, ['read'])
+        self.assertIn(self.revoke(self.old, {'keep': third}, 'k-guarded-ok').status, (200, 204))
+        self.assertIn(self.revoke(self.old, {}, 'k-manual-again').status, (200, 204))
+        self.assertEqual(1, len(self.audits(self.old)))
+
+    def test_the_keep_check_runs_under_the_store_lock(self):
+        # Neon N1: the kept key is revoked while the guarded request waits for the store lock; the check, made under
+        # the lock, sees it and refuses.
+        import threading
+        box = {}
+        with self.service.store.lock:
+            worker = threading.Thread(target=lambda: box.setdefault('answer', self.revoke(self.old, {'keep': self.new}, 'k-locked')))
+            worker.start()
+            worker.join(1.0)
+            self.assertTrue(worker.is_alive(), 'the guarded request should be waiting for the store lock')
+            self.service.state['credentials'][self.new]['revoked'] = True
+        worker.join(60)
+        self.assertEqual(409, box['answer'].status, box['answer'].data)
+        self.assertFalse(self.revoked(self.old))
+
 if __name__ == '__main__':
     unittest.main()
