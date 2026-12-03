@@ -16467,6 +16467,17 @@ class ApiHandler(BaseHTTPRequestHandler):
             if not (ctx.principal.via == 'credential' and permission and permission['may_approve']):
                 text=APPROVAL_WAIT
         review['waiting_for_approval']=text
+        # kittrial-5bb.637 (M6): server-computed party independence bound to the current contribution,
+        # so clients (e.g. Bridge worker review tools) resolve same-owner sibling agents authoritatively.
+        if isinstance(contribution, dict):
+            cid_cur = contribution.get('id') or contribution.get('comment_id')
+            caller_indep = bool(self._independent_all(
+                [caller, ctx.principal.user_id], [author, assignee], pid))
+            review['caller_review_eligibility'] = {
+                'contribution': cid_cur,
+                'independent': caller_indep,
+                'same_party': not caller_indep,
+            }
         actors = [brief['task'].get('assignee')]
         actors += [checkpoint.get('author', {}).get('text') if checkpoint and isinstance(checkpoint.get('author'), dict)
                    else checkpoint.get('author')] if checkpoint else []

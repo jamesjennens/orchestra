@@ -1045,6 +1045,49 @@ class WakePathR3Tests(ServerHarness):
             self.assertNotIn(bad, list_row)
             self.assertNotIn(bad, proj_detail.data['agent'])
 
+    def test_r3_m6_brief_caller_review_eligibility_for_self_sibling_and_independent(self):
+        """M6 (Kit contract): brief.review.caller_review_eligibility resolves self, same-owner sibling, and independent agent."""
+        admin, pid, (_w_aid, w_actor, w_tok), (_r_aid, _r_actor, r_tok), _, other_uid = self._setup_project_and_agents()
+        # Create a sibling agent owned by the SAME user as w_tok (admin)
+        r_sib = self.request('POST', '/v1/agents', {'name': 'w-sibling-m6', 'projects': [pid], 'role': 'worker'}, token=admin)
+        self.assertEqual(201, r_sib.status, r_sib.data)
+        sib_tok = r_sib.data['credential']['secret']
+        # Create an independent agent owned by a different user
+        ind_uid = self.create_account(admin, 'ind-owner-m6', 'IndOwnerM6!12345')
+        other_tok, _, _ = self.login('ind-owner-m6', 'IndOwnerM6!12345')
+        self.assertEqual(200, self.request('PUT', f'/v1/projects/{pid}/members/{ind_uid}', {'role': 'contributor'}, token=admin).status)
+        r_ind = self.request('POST', '/v1/agents', {'name': 'ind-worker-m6', 'projects': [pid], 'role': 'worker'}, token=other_tok)
+        self.assertEqual(201, r_ind.status, r_ind.data)
+        ind_tok = r_ind.data['credential']['secret']
+
+        # Create task assigned to w_actor and deliver a contribution
+        r_t = self.request('POST', f'/v1/projects/{pid}/tasks', {'title': 'M6 party test'}, token=admin)
+        self.assertEqual(201, r_t.status, r_t.data)
+        tid = (r_t.data.get('task') or r_t.data)['id']
+        self.backend.state['tasks'][tid]['assignee'] = w_actor
+        self.backend.state['tasks'][tid]['status'] = 'in_progress'
+        r_c = self.request('POST', f'/v1/projects/{pid}/tasks/{tid}/reviews', {
+            'operation': 'contribute', 'operation_id': 'm6-contrib-0001',
+            'repository': 'orchestra', 'base_commit': 'a' * 40, 'commit': 'b' * 40,
+            'delivery': {'kind': 'bundle', 'path': '/tmp/x.bundle', 'sha256': 'c' * 64},
+            'summary': 'Deliver M6 test contribution', 'supersedes': None, 'previous': None,
+        }, token=w_tok, key='m6-contrib-0001')
+        self.assertEqual(201, r_c.status, r_c.data)
+        cid = (r_c.data.get('contribution') or r_c.data.get('review') or {}).get('id') or r_c.data.get('comment_id')
+        self.assertTrue(cid, r_c.data)
+
+        # Self, sibling (same owner), and independent (different owner) read GET .../brief
+        b_self = self.request('GET', f'/v1/projects/{pid}/tasks/{tid}/brief', token=w_tok)
+        b_sib = self.request('GET', f'/v1/projects/{pid}/tasks/{tid}/brief', token=sib_tok)
+        b_ind = self.request('GET', f'/v1/projects/{pid}/tasks/{tid}/brief', token=ind_tok)
+        self.assertEqual([200, 200, 200], [b_self.status, b_sib.status, b_ind.status])
+        self.assertEqual({'contribution': cid, 'independent': False, 'same_party': True},
+                         b_self.data['review']['caller_review_eligibility'])
+        self.assertEqual({'contribution': cid, 'independent': False, 'same_party': True},
+                         b_sib.data['review']['caller_review_eligibility'])
+        self.assertEqual({'contribution': cid, 'independent': True, 'same_party': False},
+                         b_ind.data['review']['caller_review_eligibility'])
+
 
 if __name__ == '__main__':
     unittest.main()
