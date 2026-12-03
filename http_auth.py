@@ -6179,12 +6179,14 @@ class Service:
             if not isinstance(credential, dict) or \
                     credential.get('agent_id') != agent['id']:
                 raise not_found('Credential not found')
+            # codexrev M2 (r2 review): a supplied keep is verified BEFORE the already-revoked no-op, so success on a
+            # guarded revoke always means the kept key held at that moment.
+            if keep is not None:
+                self._require_kept_credential(agent, credential, keep)
             if credential.get('revoked'):
                 # A retry after a failed save can persist the pending revocation,
                 # without claiming another revocation or appending a second event.
                 return {'id': credential_id, 'agent': agent['id'], 'revoked': True}
-            if keep is not None:
-                self._require_kept_credential(agent, credential, keep)
             before = self.agent_scopes(agent)
             credential['revoked'] = True
             self._prune_agent_credentials(agent)

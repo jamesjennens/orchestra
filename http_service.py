@@ -12476,9 +12476,13 @@ class ApiHandler(BaseHTTPRequestHandler):
         # superseded-key revoke keeps; the service verifies it under the lock. Anything else is refused, not dropped.
         payload = dict(ctx.payload or {})
         refuse_unknown_fields(payload, {'keep'}, 'A credential revoke')
-        keep = payload.get('keep')
-        if keep is not None and (not isinstance(keep, str) or not keep):
-            raise invalid('keep must be a credential id')
+        # codexrev M1 (r2 review): a SUPPLIED keep must be a credential id, null and empty included; only an ABSENT
+        # keep is a manual revoke.
+        keep = None
+        if 'keep' in payload:
+            keep = payload['keep']
+            if not isinstance(keep, str) or not keep:
+                raise invalid('keep must be a credential id')
 
         def revoke():
             result = self.service.revoke_agent_credential(
