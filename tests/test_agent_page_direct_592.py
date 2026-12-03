@@ -131,6 +131,15 @@ class TheRows(unittest.TestCase):
             'created_at': '2026-12-03T18:47:38Z', 'created_by': 'opusw', 'updated_at': '2026-12-03T18:47:38Z',
             'dependency_count': 0, 'dependent_count': 1, 'comment_count': 0}], rows)
 
+    def test_the_integer_flags_bd_export_omits_at_zero_are_omitted(self):
+        # The real-shape probe against `bd export --all`: these six were the only difference (0 here, absent there).
+        flags = {'compaction_level': 0, 'ephemeral': 0, 'is_template': 0, 'no_history': 0, 'pinned': 0, 'timeout_ns': 0}
+        row = direct.export_rows({'alpha/rows': [dict(id='alpha-1', status='open', priority=0, **flags)]}, 'alpha')[0]
+        self.assertEqual([], [k for k in flags if k in row])
+        self.assertEqual(0, row['priority'])                   # priority 0 is written by bd export: kept
+        kept = direct.export_rows({'alpha/rows': [dict(id='alpha-1', status='open', pinned=1, timeout_ns=5)]}, 'alpha')[0]
+        self.assertEqual((1, 5), (kept['pinned'], kept['timeout_ns']))
+
     def test_each_project_is_two_statements_its_rows_and_its_guard(self):
         sql = direct.build_batch([('alpha', 'alpha')], {'alpha': {'t': '2026-12-03 16:00:00', 'closed_open': []}})
         tags = [line.split("'")[1] for line in sql.split('\n') if line.startswith('SELECT')]
