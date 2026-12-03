@@ -68,7 +68,12 @@ await createForm.dispatch('submit');await settle();
 out.creationTargets=sent.filter((x)=>x.path==='/v1/agents').map((x)=>x.body.owner);
 for(const dialog of document.body.all((e)=>e.tagName==='DIALOG')){dialog.close();dialog.remove();}
 const ownerAfter=await agents.list(own);await settle();
-out.creatorDisclosure=ownerAfter.textContent.includes('Created by ')&&ownerAfter.textContent.includes('saw the first secret');
+// kittrial-5bb.630 J2: the note is in the new agent's side panel (its row is marked, not opened by itself).
+const madeRow=ownerAfter.all((e)=>e.attributes['data-open-row']!==undefined&&e.textContent==='Created by superuser page')[0];
+out.creatorMarked=Boolean(madeRow)&&ownerAfter.all((e)=>e.tagName==='TR'&&e.attributes['data-needs-attention']===madeRow.attributes['data-open-row']).length===1;
+if(madeRow){await madeRow.dispatch('click');await settle();}
+const madePanel=madeRow?ownerAfter.all((e)=>e.attributes['data-agent-panel']===madeRow.attributes['data-open-row'])[0]:null;
+out.creatorDisclosure=Boolean(madePanel)&&out.creatorMarked&&madePanel.textContent.includes('Created by ')&&madePanel.textContent.includes('saw the first secret');
 const settings=await project.projectAgents(root,{pid});await settle();
 const panel=settings.all((e)=>e.attributes['data-panel']==='project-agents')[0];
 out.projectExpiry=panel.textContent.includes('Expires ');
