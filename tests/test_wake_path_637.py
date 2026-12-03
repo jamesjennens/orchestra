@@ -1416,5 +1416,134 @@ class WakePathR4Tests(ServerHarness):
             self.assertTrue((root / (ws.DIRECTORY + '.orig') / 'agent_toctou.json').is_file())
 
 
+class WakePathR5Tests(unittest.TestCase):
+    """r5 regression pins for codexrev r4 REQUEST CHANGES (01a23afe-ced1)."""
+
+    def test_r5_must1_windows_dir_handle_held_across_writes_without_delete_sharing_and_plain_posix_chmod(self):
+        """codexrev r4 MUST-1 (windows-dir-lifetime): Windows handles stay open without FILE_SHARE_DELETE across writes; plain POSIX tightens 0755->0700."""
+        import ctypes, os, tempfile, wake_status as ws
+        from unittest.mock import patch
+
+        class RecordingWinAPI:
+            def __init__(self, attrs=0x10):
+                self.attrs = attrs
+                self.opened = []
+                self.closed = []
+
+            def CreateFileW(self, path, access, sharing, *_):
+                self.opened.append((str(path), int(sharing)))
+                return len(self.opened)
+
+            def GetFileInformationByHandle(self, handle, info):
+                info._obj.dwFileAttributes = self.attrs
+                return 1
+
+            def CloseHandle(self, handle):
+                self.closed.append(handle)
+                return 1
+
+        # Part A: Windows handle lifetime across _open_verified_dir AND full WakeStatusStore.write()
+        orig_path_cls = type(Path('.'))
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            api = RecordingWinAPI(attrs=0x10)
+            seen_during_write = []
+            orig_write_all = ws._write_all
+
+            def spy_write(fd, data):
+                seen_during_write.append((len(api.opened), len(api.closed), [s for _, s in api.opened]))
+                return orig_write_all(fd, data)
+
+            payload = {
+                'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+                'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 6,
+                'poll_seconds': 30, 'status': 'awake', 'reason': None,
+                'last_wake_at': None, 'last_wake_fp': None, 'last_tool_at': None,
+            }
+            store = ws.WakeStatusStore(root)
+            with patch.object(ws, '_SUPPORTS_DIR_FD', False), \
+                 patch.object(ws, 'Path', orig_path_cls), \
+                 patch.object(ws.os, 'name', 'nt'), \
+                 patch.object(ctypes, 'WinDLL', create=True, return_value=api), \
+                 patch.object(ws, '_write_all', spy_write):
+                store.write('agent_win_r5', payload)
+
+            self.assertEqual(1, len(seen_during_write), 'Expected write inside held Windows directory handles')
+            opened_at_write, closed_at_write, sharings = seen_during_write[0]
+            self.assertEqual(2, opened_at_write, 'Both parent and sidecar handles must be open during write')
+            self.assertEqual(0, closed_at_write, 'Neither Windows directory handle may close before write finishes')
+            self.assertTrue(all((sh & 0x4) == 0 for sh in sharings),
+                            f'Windows directory handles must deny FILE_SHARE_DELETE (0x4), got {sharings}')
+            self.assertEqual(2, len(api.closed), 'Both Windows directory handles must close after write exits')
+
+            # Reparse point (0x410) is rejected and handle closed immediately
+            reparse_api = RecordingWinAPI(attrs=0x410)
+            with patch.object(ws, '_SUPPORTS_DIR_FD', False), \
+                 patch.object(ws, 'Path', orig_path_cls), \
+                 patch.object(ws.os, 'name', 'nt'), \
+                 patch.object(ctypes, 'WinDLL', create=True, return_value=reparse_api):
+                with self.assertRaises(OSError):
+                    with ws._open_verified_dir(root, ws.DIRECTORY):
+                        pass
+            self.assertEqual(len(reparse_api.opened), len(reparse_api.closed))
+
+        # Part B: Plain POSIX fallback (dir_fd support disabled) tightens 0755 -> 0700 and refuses if untightenable
+        if os.name != 'nt':
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                sdir = root / ws.DIRECTORY
+                sdir.mkdir(mode=0o755)
+                sdir.chmod(0o755)
+                with patch.object(ws, '_SUPPORTS_DIR_FD', False):
+                    with ws._open_verified_dir(root, ws.DIRECTORY) as (base, fd):
+                        self.assertIsNone(fd)
+                        self.assertEqual(0o700, base.stat().st_mode & 0o777,
+                                         'Plain POSIX fallback must tighten pre-existing 0755 dir to 0700')
+                sdir.chmod(0o755)
+                with patch.object(ws, '_SUPPORTS_DIR_FD', False), \
+                     patch.object(ws.os, 'chmod', lambda *a, **k: None):
+                    with self.assertRaises(OSError):
+                        with ws._open_verified_dir(root, ws.DIRECTORY):
+                            pass
+
+    def test_r5_should_c_server_derived_reasons_never_reuse_unrelated_bridge_status_since(self):
+        """codexrev r4 SHOULD (c): server-derived agent-disabled & no-working-credential never report unrelated Bridge onset."""
+        import tempfile, wake_status as ws
+        dec1 = datetime(2026, 12, 1, 12, 0, 0, tzinfo=timezone.utc)
+        dec10 = datetime(2026, 12, 10, 12, 0, 0, tzinfo=timezone.utc)
+        payload = {
+            'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+            'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 6,
+            'poll_seconds': 60, 'status': 'awake', 'reason': None,
+            'last_wake_at': None, 'last_wake_fp': None, 'last_tool_at': None,
+        }
+        with tempfile.TemporaryDirectory() as td:
+            store = ws.WakeStatusStore(Path(td))
+            store.write('agent1', payload, now=dec1)
+            latest, _ = store.write('agent1', payload, now=dec10)
+            self.assertEqual('2026-12-01T12:00:00Z', latest['status_since'])
+
+            # Without explicit server transition timestamp -> unknown onset (None), NEVER Dec 1!
+            r_dis = ws.evaluate({'enabled': False, 'credentials': [{'working': True}]}, latest, now=dec10)
+            self.assertEqual('not-awake', r_dis['wake_state'])
+            self.assertEqual('agent-disabled', r_dis['wake_reason'])
+            self.assertIsNone(r_dis['not_awake_since'])
+
+            r_cred = ws.evaluate({'enabled': True, 'credentials': [{'working': False}]}, latest, now=dec10)
+            self.assertEqual('not-awake', r_cred['wake_state'])
+            self.assertEqual('no-working-credential', r_cred['wake_reason'])
+            self.assertIsNone(r_cred['not_awake_since'])
+
+            # With explicit server transition timestamp -> uses that server timestamp!
+            r_dis_ts = ws.evaluate({'enabled': False, 'disabled_at': '2026-12-10T11:30:00Z',
+                                    'credentials': [{'working': True}]}, latest, now=dec10)
+            self.assertEqual('2026-12-10T11:30:00Z', r_dis_ts['not_awake_since'])
+
+            r_cred_ts = ws.evaluate({'enabled': True, 'credentials': [
+                {'working': False, 'revoked_at': '2026-12-10T11:45:00Z'}
+            ]}, latest, now=dec10)
+            self.assertEqual('2026-12-10T11:45:00Z', r_cred_ts['not_awake_since'])
+
+
 if __name__ == '__main__':
     unittest.main()

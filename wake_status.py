@@ -265,9 +265,16 @@ def _check_not_link(path):
     return st
 
 
-def _verify_windows_dir_handle(path):
-    """Open a non-following Windows directory handle and reject reparse points (M9)."""
+@contextlib.contextmanager
+def _hold_windows_dir_handle(path):
+    """Open and hold a non-following Windows directory handle denying delete sharing (r5 MUST-1).
+
+    Denying ``FILE_SHARE_DELETE`` (0x4) while keeping the handle open across the caller's writes
+    prevents another process from renaming, deleting, or swapping the directory into a reparse point
+    for the entire lifetime of the sidecar operation.
+    """
     if os.name != 'nt':
+        yield None
         return
     import ctypes
     from ctypes import wintypes
@@ -288,12 +295,13 @@ def _verify_windows_dir_handle(path):
 
     kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
     INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
-    FILE_SHARE_ALL = 0x00000001 | 0x00000002 | 0x00000004
+    # FILE_SHARE_READ | FILE_SHARE_WRITE ONLY — explicitly omit FILE_SHARE_DELETE (0x4)
+    FILE_SHARE_NO_DELETE = 0x00000001 | 0x00000002
     OPEN_EXISTING = 3
     FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
     FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
     handle = kernel32.CreateFileW(
-        str(path), 0, FILE_SHARE_ALL, None, OPEN_EXISTING,
+        str(path), 0, FILE_SHARE_NO_DELETE, None, OPEN_EXISTING,
         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, None,
     )
     if handle == INVALID_HANDLE_VALUE:
@@ -305,8 +313,14 @@ def _verify_windows_dir_handle(path):
         attrs = int(info.dwFileAttributes)
         if (attrs & _FILE_ATTRIBUTE_REPARSE_POINT) or not (attrs & _FILE_ATTRIBUTE_DIRECTORY):
             raise OSError('Refusing Windows reparse point or non-directory sidecar dir: %s' % (path,))
+        yield handle
     finally:
         kernel32.CloseHandle(handle)
+
+
+def _verify_windows_dir_handle(path):
+    """Context manager alias kept for callers/probes inspecting the Windows directory verifier."""
+    return _hold_windows_dir_handle(path)
 
 
 def _write_all(fd, data):
@@ -332,7 +346,7 @@ def _open_verified_dir(parent_dir, subdir_name, *, create=True):
     """
     if not isinstance(subdir_name, str) or not subdir_name or '/' in subdir_name or '\\' in subdir_name or subdir_name in ('.', '..'):
         raise ValueError('Invalid sidecar subdirectory name: %r' % (subdir_name,))
-    parent = Path(parent_dir)
+    parent = parent_dir if isinstance(parent_dir, Path) else Path(parent_dir)
     if create:
         if os.path.lexists(str(parent)):
             pst = _check_not_link(parent)
@@ -376,24 +390,31 @@ def _open_verified_dir(parent_dir, subdir_name, *, create=True):
         finally:
             os.close(dir_fd)
     else:
-        if create:
-            try:
-                st = os.lstat(str(target))
-            except FileNotFoundError:
+        with _hold_windows_dir_handle(parent):
+            if create:
                 try:
-                    os.mkdir(str(target), 0o700)
-                except FileExistsError:
-                    pass
-                st = os.lstat(str(target))
-            if _is_reparse_or_link(st) or not stat.S_ISDIR(st.st_mode):
-                raise OSError('Refusing non-directory or symlink sidecar directory')
-        else:
-            st = _check_not_link(target)
-            if not stat.S_ISDIR(st.st_mode):
-                raise OSError('Sidecar directory is not a directory')
-        _verify_windows_dir_handle(parent)
-        _verify_windows_dir_handle(target)
-        yield target, None
+                    st = os.lstat(str(target))
+                except FileNotFoundError:
+                    try:
+                        os.mkdir(str(target), 0o700)
+                    except FileExistsError:
+                        pass
+                    st = os.lstat(str(target))
+                if _is_reparse_or_link(st) or not stat.S_ISDIR(st.st_mode):
+                    raise OSError('Refusing non-directory or symlink sidecar directory')
+                if os.name != 'nt':
+                    os.chmod(str(target), 0o700)
+                    st = os.lstat(str(target))
+                    if _is_reparse_or_link(st) or not stat.S_ISDIR(st.st_mode):
+                        raise OSError('Refusing non-directory or symlink sidecar directory')
+                    if (st.st_mode & 0o077) != 0:
+                        raise OSError('Sidecar directory permissions are not private: %s' % oct(st.st_mode & 0o777))
+            else:
+                st = _check_not_link(target)
+                if not stat.S_ISDIR(st.st_mode):
+                    raise OSError('Sidecar directory is not a directory')
+            with _hold_windows_dir_handle(target):
+                yield target, None
 
 
 def _stat_sig(st):
@@ -679,6 +700,31 @@ def _has_working_credential(agent_view):
     return any(isinstance(c, dict) and c.get('working') is True for c in creds)
 
 
+def _server_derived_since(agent_view, reason, now_dt):
+    """Server-side transition onset for server-derived NOT AWAKE reasons (r5 SHOULD c).
+
+    Never reuses an unrelated Bridge ``status_since`` timestamp; returns ``None`` (unknown onset)
+    when the server view carries no explicit transition timestamp.
+    """
+    if not isinstance(agent_view, dict):
+        return None
+    if reason == 'agent-disabled':
+        return _parse_iso(agent_view.get('disabled_at'))
+    if reason == 'no-working-credential':
+        ends = []
+        for cred in agent_view.get('credentials') or []:
+            if not isinstance(cred, dict):
+                continue
+            rev = _parse_iso(cred.get('revoked_at'))
+            if rev is not None:
+                ends.append(rev)
+            exp = _parse_iso(cred.get('expires_at'))
+            if exp is not None and exp <= now_dt:
+                ends.append(exp)
+        return max(ends) if ends else None
+    return None
+
+
 def evaluate(agent_view, sidecar, *, now=None, has_actionable_work=False, last_write_at=None):
     """Compute server-side wake state from agent view + sidecar (reusing ``last_seen_at``).
 
@@ -712,11 +758,11 @@ def evaluate(agent_view, sidecar, *, now=None, has_actionable_work=False, last_w
             'bridge_version': bridge_version,
         }
 
-    # 1. Agent disabled or no working credential (immediate)
+    # 1. Agent disabled or no working credential (immediate; server-derived onset, never unrelated Bridge status_since)
     if isinstance(agent_view, dict) and agent_view.get('enabled') is False:
-        return result('not-awake', 'agent-disabled', status_since_dt)
+        return result('not-awake', 'agent-disabled', _server_derived_since(agent_view, 'agent-disabled', now_dt))
     if isinstance(agent_view, dict) and not _has_working_credential(agent_view):
-        return result('not-awake', 'no-working-credential', status_since_dt)
+        return result('not-awake', 'no-working-credential', _server_derived_since(agent_view, 'no-working-credential', now_dt))
 
     # 2. Explicit Bridge-reported not-awake reason (immediate: window-closed, watch-off,
     #    restricted-mode, copilot-unavailable, chat-new-session-unavailable,
