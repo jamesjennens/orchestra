@@ -154,6 +154,8 @@ def parse_answer(text):
         if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict) or 'q' not in rows[0]:
             raise ValueError('An answer that is not one tagged row')
         tag, value = rows[0]['q'], rows[0].get('j')
+        if isinstance(value, str):
+            value = json.loads(value)           # server mode prints a JSON column as JSON text; ValueError if not
         if tag in found:
             raise ValueError('A tag answered twice')
         if not isinstance(value, list):
