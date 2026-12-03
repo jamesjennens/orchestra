@@ -11,7 +11,20 @@ const credentialsOf = (raw) => (raw && Array.isArray(raw.credentials) ? raw.cred
 // An older service sends no `working`: then a credential that is not revoked counts.
 const works = (c) => (c.working === undefined ? !c.revoked : Boolean(c.working));
 const sameScopes = (a, b) => Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((s) => b.includes(s));
-const stamp = (value) => { const t = Date.parse(value || ''); return Number.isFinite(t) ? t : null; };
+// A moment as the service sends it (codexrev M1): last_used is epoch SECONDS (a number); created_at and expires_at
+// are ISO strings. Either becomes epoch milliseconds, or null when absent or unreadable.
+export function momentOf(value) {
+  if (typeof value === 'number') return Number.isFinite(value) ? value * 1000 : null;
+  if (typeof value !== 'string' || !value) return null;
+  const t = Date.parse(value);
+  return Number.isFinite(t) ? t : null;
+}
+// The same moment as an ISO string, for display (time() takes ISO).
+export function isoOf(value) {
+  const t = momentOf(value);
+  return t === null ? null : new Date(t).toISOString();
+}
+const stamp = momentOf;
 
 // The whole list the caller may read: limit 100 pages, following next_cursor. The cursor is an offset, so a page may
 // repeat a row another write moved (http_auth.py agents listing): rows are kept once, by id, and the result says when

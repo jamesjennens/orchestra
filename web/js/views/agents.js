@@ -7,7 +7,7 @@ import * as setupText from '../agentSetup.js';
 import { expiryLine, extensionButton } from '../credentialLifetime.js';
 import { SESSION_IDLE_WARNING_EVENT } from '../api.js';
 import { historyPanel } from '../agentHistory.js';
-import { loadAllAgents, supersededKeys, newestWorkingKeys, revokeOrder, extendTargets, runBatch, sortAgents, soonestExpiry } from '../agentsBulk.js';
+import { loadAllAgents, supersededKeys, newestWorkingKeys, revokeOrder, extendTargets, runBatch, sortAgents, soonestExpiry, isoOf } from '../agentsBulk.js';
 
 export const ATTENTION = {
   feedback: ['Has feedback to act on', 'warn'],
@@ -697,10 +697,10 @@ export async function list(ctx) {
       keysManaged(a) ? h('input', { type: 'checkbox', 'aria-label': 'Revoke ' + e.credential.id, 'data-old-key-tick': e.credential.id, checked: e.ticked ? true : null,
         onchange: (event) => ticks.set(e.credential.id, event.target.checked) }) : null, ' ',
       h('code', null, e.credential.id), ' · created ', e.credential.created_at ? time(e.credential.created_at) : 'unknown',
-      ' · last used ', e.credential.last_used ? time(e.credential.last_used) : 'never',
+      ' · last used ', isoOf(e.credential.last_used) ? time(isoOf(e.credential.last_used)) : 'never',
       // time() returns a <time> element: it goes in as a child, never into a template string (Neon SHOULD-1).
       ' · ', e.kind === 'a' ? 'no longer works' : ['expires ', e.credential.expires_at ? time(e.credential.expires_at) : 'unknown'],
-      e.inUse ? h('span', { class: 'chip warn', 'data-in-use': e.credential.id }, ' in use (last used ', time(e.credential.last_used), ')') : null);
+      e.inUse ? h('span', { class: 'chip warn', 'data-in-use': e.credential.id }, ' in use (last used ', time(isoOf(e.credential.last_used)), ')') : null);
     return h('details', { class: 'deliver', 'data-old-keys': a.id }, h('summary', null, `${entries.length} old ${entries.length === 1 ? 'key' : 'keys'}`),
       h('ul', { class: 'open-items' }, entries.map(line)),
       keysManaged(a) ? h('button', { type: 'button', 'data-action': 'revoke-old-keys', onclick: (event) => revokeOld(a, ticks, event.currentTarget) }, 'Revoke old keys') : null);
