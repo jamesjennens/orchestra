@@ -692,7 +692,9 @@ class EndpointAttentionTests(fixes.EndpointCase):
             worker_tokens.append(made.data['credential']['secret'])
 
         credentials = CredentialStore(self.service.state['credentials'])
+        # Count credential lookups independently of the session's whole-state save.
         with patch.dict(self.service.state, {'credentials': credentials}), \
+                patch.object(self.store, 'save_soon', return_value=True), \
                 patch.object(self.service, '_visible_project_ids',
                              wraps=self.service._visible_project_ids) as visible, \
                 patch.object(self.backend, 'claiming_state',
@@ -725,7 +727,8 @@ class EndpointAttentionTests(fixes.EndpointCase):
         self.assertEqual(200, self.request('POST', self.base(task) + '/claim', {}, token=worker_tokens[0]).status)
         self.review(worker_tokens[0], task, 'contribute', previous=None, **fixes.CONTRIBUTION)
         credentials = CredentialStore(self.service.state['credentials'])
-        with patch.dict(self.service.state, {'credentials': credentials}):
+        with patch.dict(self.service.state, {'credentials': credentials}), \
+                patch.object(self.store, 'save_soon', return_value=True):
             reply = self.request('GET', '/v1/agents?limit=20', token=self.people['alex'])
         self.assertEqual(200, reply.status, reply.data)
         reviewer = next(item for item in reply.data['items'] if item['id'] == self.agent_id)
@@ -793,6 +796,7 @@ class EndpointAttentionTests(fixes.EndpointCase):
             return rows
 
         with patch.dict(self.service.state, {'credentials': credentials}), \
+                patch.object(self.store, 'save_soon', return_value=True), \
                 patch.object(http_service.ApiHandler, '_agent_review_actions', autospec=True, side_effect=capture):
             page = self.request('GET', '/v1/agents?limit=3', token=alex)
         self.assertEqual(page.status, 200, page.data)
