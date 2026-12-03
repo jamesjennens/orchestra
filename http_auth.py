@@ -3139,7 +3139,7 @@ class Service:
                                                         self._expiry_now() if moment is None else moment,
                                                         self._raw_now())
 
-    def agent_review_standing(self, agent_id, project_id, moment=None):
+    def agent_review_standing(self, agent_id, project_id, moment=None, *, credential_ids=None):
         """``(may_review, owner_approves)`` for one agent in one project, from live state.
 
         ``may_review``: a live credential of the agent holds the reviews capability there
@@ -3159,7 +3159,9 @@ class Service:
             role = self.state.get('memberships', {}).get(project_id, {}).get(owner['id'])
             approves = bool(owner.get('superuser')) or CAP_APPROVE in ROLE_CAPABILITIES.get(role, frozenset())
             moment = self._expiry_now() if moment is None else moment
-            for credential in self.state.get('credentials', {}).values():
+            creds_map = self.state.get('credentials', {})
+            creds_iter = (creds_map.get(cid) for cid in credential_ids) if credential_ids is not None else creds_map.values()
+            for credential in creds_iter:
                 if not isinstance(credential, dict) or credential.get('agent_id') != agent_id or \
                         credential.get('revoked') or credential.get('expires_at', 0) <= moment:
                     continue
@@ -3486,8 +3488,13 @@ class Service:
         return None, 'unknown'
 
     def _revoke_agent_credentials(self, agent):
+        revoked_iso = now_iso(self._now())
         for credential in self._agent_credentials(agent):
-            credential['revoked'] = True
+            if not credential.get('revoked'):
+                credential['revoked'] = True
+                credential['revoked_at'] = revoked_iso
+            elif not credential.get('revoked_at'):
+                credential['revoked_at'] = revoked_iso
         self._prune_agent_credentials(agent)
 
     @staticmethod
@@ -5910,7 +5917,11 @@ class Service:
                 self._end_coordinator_grants(agent, left, principal, request_id,
                                              'the agent\'s projects were changed (PATCH /v1/agents)')
                 if changes.get('enabled') is False:
+                    if agent_before.get('enabled') is not False or not agent.get('disabled_at'):
+                        agent['disabled_at'] = now_iso(self._now())
                     self._revoke_agent_credentials(agent)
+                elif enabling:
+                    agent.pop('disabled_at', None)
                 if not (added or enabling or raising):
                     self._save_narrowing()
                     return self.agent_view(agent, principal)
@@ -5923,6 +5934,10 @@ class Service:
                             agent['enabled'] = agent_before['enabled']
                         else:
                             agent.pop('enabled', None)
+                        if 'disabled_at' in agent_before:
+                            agent['disabled_at'] = agent_before['disabled_at']
+                        else:
+                            agent.pop('disabled_at', None)
                     if raising:
                         if 'claim_limit' in agent_before:
                             agent['claim_limit'] = agent_before['claim_limit']
@@ -6041,6 +6056,8 @@ class Service:
         with self.store.lock:
             self._refresh_authority(principal)
             agent = self._agent_owned(principal, agent_id)
+            if agent.get('enabled') is not False or not agent.get('disabled_at'):
+                agent['disabled_at'] = now_iso(self._now())
             agent['enabled'] = False
             self._revoke_agent_credentials(agent)
             self._save_narrowing()
@@ -6055,7 +6072,9 @@ class Service:
             agent = self._agent_owned(principal, agent_id)
             with self._widening() as change:
                 change.remember(agent, 'enabled')
+                change.remember(agent, 'disabled_at')
                 agent['enabled'] = True
+                agent.pop('disabled_at', None)
                 change.save()
             return self.agent_view(agent, principal)
 
@@ -6179,6 +6198,7 @@ class Service:
                 return {'id': credential_id, 'agent': agent['id'], 'revoked': True}
             before = self.agent_scopes(agent)
             credential['revoked'] = True
+            credential['revoked_at'] = now_iso(self._now())
             self._prune_agent_credentials(agent)
             self._audit_agent_credential(principal, agent, credential, 'agents.credentials.revoked',
                                          before, request_id)
