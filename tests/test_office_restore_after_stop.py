@@ -80,7 +80,8 @@ if 'sql-server' in args:
         except OSError:
             pass
         stopping = {'active': False}
-        parent_pid = os.getppid()
+        ppid_at_start = os.getppid()
+        owner_pid = int(behavior.get('gate_owner_pid', 0) or 0)
         def _slow_term(_signum, _frame):
             if stopping['active']:
                 return
@@ -96,25 +97,65 @@ if 'sql-server' in args:
             gate_setting = behavior.get('sigint_gate_seconds', 0)
             gate_unbounded = (gate_setting == 'unbounded')
             gate_seconds = 0.0 if gate_unbounded else float(gate_setting or 0)
-            # kittrial-5bb.643 r4/r5: announce the gate (pid + bound) before
+            # kittrial-5bb.643 r4/r5/r6: announce the gate (pid + bound) before
             # waiting, so the test can refuse to send SIGINT into a stop
             # window the fixture never armed - a defeated gate fails named,
             # never as the discarded-signal exit-3 shape. r5 publishes
-            # 'unbounded' when the gate holds until the marker handshake.
+            # 'unbounded' when the gate holds until the marker handshake. r6
+            # also records both ppid readings and the gate owner, so a host
+            # whose spawn lineage differs (koopa saw a clean exit before the
+            # SIGINT while the runner still lived) names its own parentage in
+            # the record instead of leaving us to guess.
+            gate_record = {
+                'pid': os.getpid(),
+                'gate_seconds': 'unbounded' if gate_unbounded else gate_seconds,
+                'gate_owner_pid': owner_pid,
+                'ppid_at_start': ppid_at_start,
+                'ppid_at_arm': os.getppid(),
+            }
             with open(GATE_ARMED_FLAG, 'w', encoding='utf-8') as f:
-                f.write(json.dumps({
-                    'pid': os.getpid(),
-                    'gate_seconds': 'unbounded' if gate_unbounded else gate_seconds,
-                }))
+                f.write(json.dumps(gate_record))
             if gate_unbounded:
-                # kittrial-5bb.643 r5: load-independent window - the gate
-                # closes ONLY on the test's marker (or on the spawning
-                # runner dying, so a leaked fake cannot outlive its stop).
-                # No wall clock the host's load could expire between starved
-                # poll slices ends the window while the SIGINT is in flight.
+                # kittrial-5bb.643 r6: load- AND lineage-independent window.
+                # r5 keyed the leak-break on getppid(); koopa then produced a
+                # clean exit before the SIGINT with the runner still alive,
+                # so the fake's parentage is an environment detail the gate
+                # must not depend on. The gate now closes ONLY on the test's
+                # marker, plus the death of the marker's AUTHOR (the test
+                # process, gate_owner_pid): while the author lives the marker
+                # can still arrive no matter how starved this process is, and
+                # once it dies nobody will ever write the marker, so ending
+                # the window lets the runner's own escalation finish the
+                # stop. No wall clock is consulted at all. A zombie author
+                # counts as dead: it exited, so it can never write the
+                # marker, unreaped /proc entry or not.
+                def _owner_alive(pid):
+                    try:
+                        with open('/proc/%d/stat' % pid, encoding='utf-8') as f:
+                            stat = f.read()
+                    except OSError:
+                        return False
+                    try:
+                        return stat[stat.rindex(')') + 2] != 'Z'
+                    except ValueError:
+                        return False
                 while (not os.path.exists(SIGINT_SENT_FLAG)
-                       and os.getppid() == parent_pid):
+                       and (owner_pid <= 0 or _owner_alive(owner_pid))):
                     time.sleep(0.02)
+                # kittrial-5bb.643 r6 (request find-the-clean-exit): rewrite
+                # the armed record with WHY the gate ended and the parentage
+                # at both ends, so a koopa-shaped early exit names its own
+                # mechanism instead of leaving it to inference - and a
+                # passing run's record shows reason 'marker'.
+                gate_record['gate_end_reason'] = (
+                    'marker' if os.path.exists(SIGINT_SENT_FLAG)
+                    else ('owner-dead' if owner_pid > 0 else 'no-owner'))
+                gate_record['owner_state_at_end'] = (
+                    'unconfigured' if owner_pid <= 0
+                    else ('alive' if _owner_alive(owner_pid) else 'dead'))
+                gate_record['ppid_at_exit'] = os.getppid()
+                with open(GATE_ARMED_FLAG, 'w', encoding='utf-8') as f:
+                    f.write(json.dumps(gate_record))
             elif gate_seconds > 0:
                 gate_until = time.monotonic() + gate_seconds
                 while not os.path.exists(SIGINT_SENT_FLAG) and time.monotonic() < gate_until:
@@ -322,21 +363,29 @@ def processes_matching(needle):
 
 
 def sigint_late_exit_note(root, dolt_pid, err):
-    """kittrial-5bb.643 r2/r5: name the late-exit shape after SIGINT was sent.
+    """kittrial-5bb.643 r2/r5/r6: name the late-exit shape after SIGINT was sent.
 
     Empty when stderr already carries the stop-window notice; otherwise the
-    signal never reached a live restore - it was discarded on an exited child.
-    r5 removed both wall clocks that could close the window under load (the
-    gate bound and the runner-side SIGKILL escalation horizon), so this shape
-    now names a genuine fixture death rather than scheduler starvation.
+    signal never reached a live restore - it was discarded on an exited child
+    (the stop then completed and the runner's own clocks ran it to exit 3:
+    finish_restore's 10 s .review-writes.lock wait included). r5 removed both
+    wall clocks that could close the window under load; r6 removed the r5
+    getppid leak-break that koopa showed firing while the runner lived, so a
+    recurrence here names a fixture death, not a schedule or lineage race.
     """
     if 'was stopped while its temporary Dolt was being stopped' in err:
         return ''
     clean = (Path(root) / 'fake-dolt-clean-exit.flag').is_file()
-    return (' [kittrial-5bb.643 r2/r5 late-exit shape: stderr has no stop-window notice, '
+    armed = Path(root) / 'fake-dolt-gate-armed.flag'
+    armed_text = (armed.read_text(encoding='utf-8').strip()
+                  if armed.is_file() else 'no-armed-record')
+    return (' [kittrial-5bb.643 r2/r5/r6 late-exit shape: stderr has no stop-window notice, '
             'so SIGINT never reached the live restore - discarded on the exited child '
-            'despite the unbounded gate and the 300 s escalation horizon '
-            '(fake clean-exit flag=%s, fake pid alive=%s)]' % (clean, pid_alive(dolt_pid)))
+            'despite the unbounded gate, the 300 s escalation horizon and the '
+            'author-keyed leak break; the stop completed and the runner ran on '
+            '(10 s .review-writes.lock wait, exit 3) '
+            '(fake clean-exit flag=%s, fake pid alive=%s, gate record=%s)'
+            % (clean, pid_alive(dolt_pid), armed_text))
 
 
 def wait_for(predicate, timeout=15.0, interval=0.05):
@@ -1171,7 +1220,19 @@ except admin.TerminatedBySignal as exc:
         # SIGKILL escalation cannot end the window under the signal either,
         # and the test's own latch/communicate patience (90 s) is the only
         # clock left - its expiry fails named, never as a changed exit shape.
-        self.set_fake_dolt_behavior(ignore_sigterm_seconds=3.5, sigint_gate_seconds='unbounded')
+        # r6: koopa then failed r5 3/3 in the SAME early-clean-exit shape at
+        # load 9-11 with no burners (passing minutes later): the unbounded
+        # gate ended before the SIGINT while the runner demonstrably lived
+        # on into the 10 s .review-writes.lock wait and exit 3. On goomba
+        # the fake's PPid IS the runner (verified live during a held gate),
+        # so r5's getppid leak-break is the only exit that fits - the fake's
+        # parentage differs on koopa and is not ours to depend on. The leak
+        # break now tracks the marker's AUTHOR (this process, gate_owner_pid
+        # in the behavior): alive by construction whenever the marker can
+        # still arrive, dead exactly when it never will. The armed record
+        # publishes both ppid readings so any recurrence names its lineage.
+        self.set_fake_dolt_behavior(ignore_sigterm_seconds=3.5, sigint_gate_seconds='unbounded',
+                                    gate_owner_pid=os.getpid())
         before_http = self.state_path.read_bytes()
         # Plant a valid degraded backup-status.json to also pin NOTE-E (restore_degraded_note kept in stop window).
         backup_status = self.root / 'backups' / 'backup-status.json'
@@ -1319,7 +1380,8 @@ with mock.patch.object(admin, 'add_project', side_effect=fake_add), \\
         # kittrial-5bb.643 r4: re-assert the fixture behaviour before the second
         # restore, so no mid-test writer can hand the second fake a gateless
         # stop window (r5: same unbounded gate as phase 1).
-        self.set_fake_dolt_behavior(ignore_sigterm_seconds=3.5, sigint_gate_seconds='unbounded')
+        self.set_fake_dolt_behavior(ignore_sigterm_seconds=3.5, sigint_gate_seconds='unbounded',
+                                    gate_owner_pid=os.getpid())
         runner_plain = self.base / 'run_sigint_stop_plain.py'
         runner_plain.write_text('''import sys
 from unittest import mock
