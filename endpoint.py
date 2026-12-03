@@ -942,7 +942,7 @@ def _assignment_rosters(root, path, authority_config, *, now=None):
     native_route = authority_config is None
     try:
         if native_route:
-            store, _ = resolve_http_state_path(root)
+            store, _ = resolve_http_state_path(root, strict=True)
             if store is None:
                 return _assignee_identity_entries(path.name, registry, None), None
             authority_config = AuthorityConfig(str(store))
@@ -981,36 +981,29 @@ def assignee_name_index(root, path, entries):
         actors.update(used_actors(row))
     return assignee_names.index(entries, actors)
 
-def _listed_operator(actor,root,path,*, require_configuration=False):
+def _listed_operator(actor,root,path):
     """Whether ``actor`` is a listed operator of this installation (the host assignment case)."""
     from review_workflow import listed_operator_actor, operator_owners
     try:
         operators = configured_operators(root)
     except (ValueError,OSError):
-        if require_configuration:
-            raise
         return False
     try:
         return bool(listed_operator_actor(actor,operators,operator_owners(path)))
     except (ValueError,OSError):
         return False
 
-def _resolved_bd_assignee(root,path,actor,authority_config,args):
-    """Resolve one raw ``create``/``update --assignee NAME`` at assignment time, or refuse.
+def _resolved_bd_assignee(root,path,authority_config,args):
+    """Resolve an explicit native create or update assignee before the write.
 
-    Returns ``(argv, note)``. The shared bd flag scanner locates assignment values in
-    long, short and combined forms. An exact actor id is stored
-    unchanged (that is what stops P5, a listed operator's ``--assignee w1`` being
-    redirected to a session that later registers the name ``w1``); a display name that
-    exactly one identity of this project carries is stored as that identity's actor id.
-
-    Strictness follows the review of kittrial-5bb.333: the web route and a LISTED
-    OPERATOR refuse a value that is neither a known actor nor exactly one identity's
-    display name, before the native write. Any other host caller keeps the pre-.333
-    pass-through: the value is written exactly as given and no roster is read first, so
-    a plain host reassignment costs no extra native call. A value that is a known actor
-    is never rewritten, whoever writes it.
+    The shared flag scanner handles all long and short spellings. Every caller
+    uses the same roster and the same complete tracker export for exact IDs in
+    history. An exact eligible actor ID is stored unchanged. A unique name can
+    resolve only to an eligible actor. Explicit assignment therefore adds one
+    tracker export to the raw write path.
     """
+    if not args or args[0] not in ('create', 'update'):
+        return args,None
     slots = [(position, offset) for flag, position, offset in bd_flag_value_slots(args)
              if flag in _ASSIGNEE_FLAGS and args[position][offset:]]
     if not slots:
@@ -1018,15 +1011,6 @@ def _resolved_bd_assignee(root,path,actor,authority_config,args):
     import assignee_names
     from http_authority import http_actor_id
     from task_assignment import AssignmentError
-    try:
-        strict=authority_config is not None or _listed_operator(actor,root,path,require_configuration=True)
-    except (ConfigurationUnreadable, OSError):
-        raise ValueError(_WEB_ASSIGNMENT_ROSTER_UNAVAILABLE) from None
-    if not strict:
-        # Other host callers keep the pre-.333 pass-through: the assignment is written
-        # exactly as given, and no roster is read before a plain host reassignment (the
-        # kit-wide endpoint guard counts one native call per mutation; .333 r3).
-        return args,None
     entries, roster = _assignment_rosters(root, path, authority_config)
     try:
         index=assignee_name_index(root, path, entries)
@@ -3551,11 +3535,11 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                 from coordination import apply_native as coordinate
                 def create_assignment(args):
                     import assignee_names
+                    _guard_claiming_on_assignment(root,path,actor,authority_config,request,args)
                     try:
-                        resolved,note=_resolved_bd_assignee(root,path,actor,authority_config,args)
+                        resolved,note=_resolved_bd_assignee(root,path,authority_config,args)
                     except assignee_names.NameRefusal as error:
                         raise ValueError('Invalid child assignee: '+str(error)) from None
-                    _guard_claiming_on_assignment(root,path,actor,authority_config,request,resolved)
                     if note:run_warnings.append(note)
                     return resolved
                 result=coordinate(payload,actor,runner,path,operators=coordinate_operators,
@@ -3673,17 +3657,10 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
     with tempfile.TemporaryDirectory(prefix='request-',dir=root) as tmp:
         final=_expand_bd_argv(args,attachments,tmp)
         with held_coordination_lock(path,shared=coordination_lock_shared(request,'bd',args)):
-            # kittrial-5bb.333: a NEW assignment's display name is resolved to the actor id
-            # before bd sees it, and only here. A value that is already an actor that has
-            # acted in this project is left exactly as it is (P5: an operator's
-            # `--assignee w1` must keep w1, not a session that later registers the name w1).
-            final,assignment_note=_resolved_bd_assignee(root,path,actor,authority_config,final)
-            # kittrial-5bb.352 review item B1: under 'assigned' only a coordinator hands
-            # work out, so an assignee spelling on create/update is refused unless the
-            # caller is a listed operator or holds live coordinate authority here. This
-            # is checked BEFORE the guards below (which may read the rows) and uses the
-            # resolved argv, so every spelling the resolver knows is covered.
+            # Refuse assignment on an assigned-mode project before reading the
+            # destination roster. Both checks see the same parsed flag spellings.
             _guard_claiming_on_assignment(root,path,actor,authority_config,request,final)
+            final,assignment_note=_resolved_bd_assignee(root,path,authority_config,final)
             # First the rows the write names (an existing id given to create, a write that names
             # none, the merge slot); then the guards that read what those rows carry.
             from review_workflow import listed_operator_actor, operator_owners

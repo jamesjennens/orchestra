@@ -928,6 +928,44 @@ class NativeAssignmentTests(RulesHelpers,unittest.TestCase):
                 self.assertIn(agent, message)
                 self.assertEqual(before, self.rows())
 
+    def test_http_id_shape_requires_an_exact_id_on_host_ssh_and_web(self):
+        harness, owner = self.web()
+        ssh_actor = self.fresh_assignment_session('Exact assignment coordinator')
+        self.use_assignment_store(harness.store.path, ssh_actor)
+        for identity in ('usr_0123456789abcdef', 'agent_0123456789abcdef'):
+            with self.subTest(identity=identity):
+                made = self.create_assignment_agent(harness, owner, identity)
+                self.assertNotEqual(made['agent']['id'], identity)
+                target = self.task('Exact ID lookup')
+                before = self.rows()
+                for route in ('host', 'ssh', 'web'):
+                    with self.subTest(route=route):
+                        ok, message = self.try_assignment(route, harness, owner, ssh_actor, target, identity)
+                        self.assertFalse(ok, message)
+                        self.assertIn('cannot be stored', message)
+                        self.assertEqual(before, self.rows())
+
+    def test_disabled_agent_keeps_a_project_display_name_ambiguous(self):
+        harness, owner = self.web()
+        ssh_actor = self.fresh_assignment_session('Collision assignment coordinator')
+        self.use_assignment_store(harness.store.path, ssh_actor)
+        name = 'Shared disabled agent'
+        _, second_owner = self.member(harness, owner, 'disabled-assignment-owner')
+        enabled = self.create_assignment_agent(harness, owner, name)['agent']['id']
+        disabled = self.create_assignment_agent(harness, second_owner, name)['agent']['id']
+        reply = harness.request('POST', '/v1/agents/' + disabled + '/disable', token=second_owner)
+        self.assertEqual(200, reply.status, reply.data)
+        target = self.task('Ambiguous display name')
+        before = self.rows()
+        for route in ('host', 'ssh', 'web'):
+            with self.subTest(route=route):
+                ok, message = self.try_assignment(route, harness, owner, ssh_actor, target, name)
+                self.assertFalse(ok, message)
+                self.assertIn('More than one actor in this project', message)
+                self.assertIn(enabled, message)
+                self.assertIn(disabled, message)
+                self.assertEqual(before, self.rows())
+
     def test_native_assignment_resolves_long_short_and_combined_flag_values(self):
         harness, owner = self.web()
         ssh_actor = self.fresh_assignment_session('Assignment coordinator')

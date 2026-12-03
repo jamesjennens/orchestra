@@ -338,8 +338,13 @@ class NativeLabelResolutionTests(unittest.TestCase):
                                'created_at': '2026-10-02T00:00:00Z',
                                'text': 'Kind: requirement-acceptance-v1\n{"id": "pp-req.1"}'}]}]
         writes = []
+        exports = []
 
         def run(argv, **kwargs):
+            if 'export' in argv:
+                exports.append(list(argv))
+                return _Proc(0, '\n'.join(json.dumps(row) for row in
+                                          rows + [{'id': 'pp-other', 'assignee': 'lane-b'}]))
             if 'show' in argv:
                 tokens = [token for token in argv[argv.index('show') + 1:]
                           if not token.startswith('--')]
@@ -357,6 +362,7 @@ class NativeLabelResolutionTests(unittest.TestCase):
                                                       'action': 'bd', 'args': args})
                 self.assertEqual(answer['returncode'], 0, answer.get('stderr'))
         self.assertEqual(len(writes), 5)
+        self.assertEqual(len(exports), 1)
 
     def test_status_guard_reads_every_target_in_one_native_read(self):
         # kittrial-5bb.92 review item 1: keep the read-before-write to one read per
@@ -617,16 +623,27 @@ class EndpointAssignmentTargetTests(_EndpointRootMixin, unittest.TestCase):
         self.assertIn(enabled, str(refused.exception))
         self.assertIn(disabled, str(refused.exception))
 
+    def test_damaged_deployment_fails_closed_before_a_roster_fallback(self):
+        from task_assignment import AssignmentError
+
+        marker = self.root / 'deployment.private.json'
+        marker.write_text('invalid deployment document', encoding='utf-8')
+        with mock.patch('http_authority.read_state') as read:
+            with self.assertRaisesRegex(AssignmentError, 'the web roster could not be read') as refused:
+                endpoint._assignment_rosters(self.root, self.root / 'projects' / 'pp', None)
+        self.assertEqual(503, refused.exception.status)
+        self.assertNotIn(str(marker), str(refused.exception))
+        read.assert_not_called()
+
     def test_known_http_id_in_history_requires_a_live_roster(self):
         from task_assignment import AssignmentError
 
         actor = 'agent_0123456789abcdef'
         args = ['update', 'pp-1', '--assignee=' + actor]
         with mock.patch.object(endpoint, '_assignment_rosters', return_value=([], None)), \
-             mock.patch.object(endpoint, '_assignee_export_rows', return_value=[{'assignee': actor}]), \
-             mock.patch.object(endpoint, '_listed_operator', return_value=True):
+             mock.patch.object(endpoint, '_assignee_export_rows', return_value=[{'assignee': actor}]):
             with self.assertRaisesRegex(AssignmentError, 'the web roster could not be read') as refused:
-                endpoint._resolved_bd_assignee(self.root, self.root / 'projects' / 'pp', 'ops', None, args)
+                endpoint._resolved_bd_assignee(self.root, self.root / 'projects' / 'pp', None, args)
         self.assertEqual(503, refused.exception.status)
 
 
