@@ -1077,11 +1077,26 @@ with mock.patch.object(admin, 'add_project', side_effect=fake_add), \\
         )
         self.addCleanup(self.stop_proc, proc)
         sigterm_flag = self.root / 'fake-dolt-sigterm.flag'
-        self.assertTrue(wait_for(lambda: sigterm_flag.is_file(), timeout=15),
+        # kittrial-5bb.643: the flag is written at the fake Dolt's SIGTERM-handler
+        # entry, so waiting for its CONTENT (not only its existence) is waiting for
+        # the child's explicit signal that the stop window is open.
+        self.assertTrue(wait_for(lambda: sigterm_flag.is_file()
+                                 and sigterm_flag.read_text(encoding='utf-8').strip(),
+                                 timeout=15),
                         'temporary Dolt did not enter its stop phase')
         dolt_pid = int(sigterm_flag.read_text(encoding='utf-8').strip())
         self.addCleanup(kill_pid, dolt_pid)
-        time.sleep(0.2)
+        # kittrial-5bb.643: no fixed sleep before SIGINT - it only burned stop-window
+        # margin. A signal sent to a restore that already exited is silently discarded
+        # on a dead child (the observed exit-3 flake), so that shape is named instead
+        # of misreporting a wrong pin; a repetition on a quiet host would mean the
+        # restore finishes its own stop before any signal can land - a product
+        # question, not test timing.
+        self.assertIsNone(proc.poll(),
+                          'the restore exited before SIGINT was sent (%r); the test '
+                          'process was starved past the stop window (kittrial-5bb.643 '
+                          'flake shape) - rerun on a quieter host'
+                          % proc.returncode)
         proc.send_signal(signal.SIGINT)
         _, err = proc.communicate(timeout=15)
         self.assertEqual(proc.returncode, 130, 'expected SIGINT exit 130, got %r (stderr=%r)' % (proc.returncode, err))
@@ -1132,10 +1147,16 @@ with mock.patch.object(admin, 'add_project', side_effect=fake_add), \\
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding='utf-8',
         )
         self.addCleanup(self.stop_proc, proc2)
-        self.assertTrue(wait_for(lambda: sigterm_flag.is_file(), timeout=15))
+        self.assertTrue(wait_for(lambda: sigterm_flag.is_file()
+                                 and sigterm_flag.read_text(encoding='utf-8').strip(),
+                                 timeout=15))
         dolt_pid2 = int(sigterm_flag.read_text(encoding='utf-8').strip())
         self.addCleanup(kill_pid, dolt_pid2)
-        time.sleep(0.2)
+        self.assertIsNone(proc2.poll(),
+                          'the second restore exited before SIGINT was sent (%r); the '
+                          'test process was starved past the stop window '
+                          '(kittrial-5bb.643 flake shape) - rerun on a quieter host'
+                          % proc2.returncode)
         proc2.send_signal(signal.SIGINT)
         _, err2 = proc2.communicate(timeout=15)
         self.assertEqual(proc2.returncode, 130, 'expected SIGINT exit 130, got %r (stderr=%r)' % (proc2.returncode, err2))
