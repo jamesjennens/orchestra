@@ -6051,13 +6051,18 @@ class EndpointBackend:
         legacy labels, a closed task stays listed only while its review is active,
         and rows come highest-attention first.
         """
+        return self._paged_queue(project_id, lambda args: self._run('work', project_id, self.actor_namespace + '/read',
+                                                                    args), stop_if_over_bound)
+
+    def _paged_queue(self, project_id, read_page, stop_if_over_bound):
+        """The paging loop over `work` pages (``read_page(args)``), shared by the work path and the direct read
+        (kittrial-5bb.592 r5) so the two page and stop alike."""
         items = []
         warnings = []
         offset = 0
         complete = False
         for _ in range(self.QUEUE_MAX_PAGES):
-            page = self._run('work', project_id, self.actor_namespace + '/read',
-                             ['--limit', str(MAX_PAGE), '--offset', str(offset), '--json'])
+            page = read_page(['--limit', str(MAX_PAGE), '--offset', str(offset), '--json'])
             if not isinstance(page, dict):
                 raise uncertain('Canonical work queue returned an unexpected shape')
             for row in page.get('items') or []:
@@ -6147,31 +6152,16 @@ class EndpointBackend:
         return {pid: entry for pid, entry in found.items() if len(owners[entry[1]]) == 1}
 
     def _direct_snapshot(self, project_id, rows):
-        """The queue snapshot over the direct read's rows, by the work code (endpoint.work_over_rows), and the closed
-        rows it kept. Paged as review_queue pages, within the same bound."""
+        """The queue snapshot over the direct read's rows, by the work code (endpoint.work_over_rows), paged and
+        bounded exactly as agent_snapshot pages the work path (the same loop), and the closed rows it kept."""
         import endpoint
         from http_authority import AuthorityConfig
         config = AuthorityConfig(self.authority_store, self.authority_lock, self.actor_namespace)
-        items, warnings, kept = [], [], []
-        offset, complete = 0, False
-        for _ in range(self.QUEUE_MAX_PAGES):
-            page = endpoint.work_over_rows(Path(self.root), project_id, self.actor_namespace + '/read',
-                                           ['--limit', str(MAX_PAGE), '--offset', str(offset), '--json'], rows,
-                                           authority_config=config)
-            if not isinstance(page, dict):
-                raise ValueError('The direct read answered an unexpected shape')
-            for row in page.get('items') or []:
-                if isinstance(row, dict) and row.get('status') == 'closed' and isinstance(row.get('task'), str):
-                    kept.append(row['task'])
-                item = self._queue_item_from_row(project_id, row, warnings)
-                if item is not None:
-                    items.append(item)
-            offset = page.get('next_offset')
-            if offset is None:
-                complete = True
-                break
-        items.sort(key=queue_order)
-        return {'items': items, 'complete': complete, 'warnings': sorted(warnings)}, kept
+        snapshot = self._paged_queue(project_id, lambda args: endpoint.work_over_rows(
+            Path(self.root), project_id, self.actor_namespace + '/read', args, rows, authority_config=config), True)
+        kept = [item['id'] for item in snapshot['items']
+                if item.get('status') == 'closed' and isinstance(item.get('id'), str)]
+        return snapshot, kept
 
     def agent_page_direct(self, project_ids):
         """kittrial-5bb.592 r5: the authorized projects' queues in ONE read-only dolt process (PM a-f, V1-V6, R1-R5).
