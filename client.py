@@ -1034,6 +1034,13 @@ class _InlineWait:
                 'since': _InlineWait._scalar(lane.get('not_awake_since'))}
 
     @staticmethod
+    def _not_awake_fingerprinted(row):
+        out = {name: row.get(name) for name in ('lane', 'actor', 'reason')}
+        if 'project' in row:
+            out['project'] = row.get('project')
+        return out
+
+    @staticmethod
     def _fault_fingerprinted(row):
         return {name: row.get(name) for name in ('lane', 'actor', 'task', 'raised_on', 'record', 'since')}
 
@@ -1085,7 +1092,8 @@ class _InlineWait:
                 for row in grouped[name]]
         fingerprinted = {name: _InlineWait._sorted_rows(
             [_InlineWait._fault_fingerprinted(row) if name == 'needs-investigation'
-             else _InlineWait._fingerprinted(row) for row in rows])
+             else (_InlineWait._not_awake_fingerprinted(row) if name == 'agent-not-awake'
+                   else _InlineWait._fingerprinted(row)) for row in rows])
             for name, rows in triggers.items() if rows or name not in _InlineWait.OPTIONAL_TRIGGERS}
         return {'schema': _InlineWait.WAIT_SCHEMA, 'form': 'coordinator', 'triggers': grouped,
                 'items': flat, 'fingerprint': _InlineWait.digest(fingerprinted)}

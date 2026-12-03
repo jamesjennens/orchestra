@@ -1136,5 +1136,121 @@ class WakePathR3Tests(ServerHarness):
                             'Standalone client fingerprint must change when agent-not-awake row appears')
 
 
+class WakePathR4Tests(ServerHarness):
+    """r4 regression pins for Opus review items (SHOULD-4/6/7, N8, MUST-2 TOCTOU)."""
+
+    _setup_project_and_agents = WakePathProjectionTests._setup_project_and_agents
+
+    def test_r4_should6_unchanged_resend_keeps_not_awake_since_and_wait_fingerprint_stable(self):
+        """MUST (PM ruling on Opus SHOULD-6): 300s unchanged re-sends keep not_awake_since and wait fingerprint fixed."""
+        import client
+        import waiting
+        admin, pid, (w_aid, w_actor, w_tok), _, (c_aid, _c_actor, c_tok), _ = self._setup_project_and_agents()
+        self.assertEqual(200, self.request('PUT', f'/v1/projects/{pid}/agents/{c_aid}/coordinator', {}, token=admin).status)
+        tid = f'{pid}-r4-s6'
+        self.backend.state['tasks'][tid] = {
+            'id': tid, 'project_id': pid, 'title': 'Stable not_awake_since task',
+            'status': 'in_progress', 'assignee': w_actor, 'review_state': 'none',
+        }
+        base_ts = datetime(2026, 12, 3, 1, 0, 0, tzinfo=timezone.utc).timestamp()
+        clock = [base_ts]
+        orig_now = self.service._now
+        self.service._now = lambda: clock[0]
+        try:
+            body = {
+                'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+                'watching': True, 'on_work': 'notify', 'max_wakes_per_hour': 6,
+                'poll_seconds': 30, 'status': 'awake', 'reason': None,
+                'last_wake_at': None, 'last_wake_fp': None, 'last_tool_at': None,
+            }
+            sinces_lanes = []
+            sinces_agents = []
+            fps = []
+            changed_flags = []
+            first_fp = None
+            for step in range(4):
+                clock[0] = base_ts + step * 301
+                r_ws = self.request('POST', '/v1/agents/me/wake-status', body, token=w_tok)
+                self.assertEqual(200, r_ws.status, r_ws.data)
+                lanes = self.request('GET', f'/v1/projects/{pid}/lanes', token=c_tok)
+                self.assertEqual(200, lanes.status, lanes.data)
+                row = next(l for l in lanes.data['items'] if l.get('actor') == w_actor)
+                self.assertTrue(row.get('agent_not_awake'))
+                self.assertEqual('auto-wake-disabled', row.get('wake_reason'))
+                sinces_lanes.append(row.get('not_awake_since'))
+
+                agents = self.request('GET', f'/v1/projects/{pid}/agents', token=admin)
+                self.assertEqual(200, agents.status, agents.data)
+                arow = next(a for a in agents.data['items'] if a['id'] == w_aid)
+                sinces_agents.append(arow.get('not_awake_since'))
+
+                q = '/v1/agents/me/wait?form=coordinator' + (f'&since={first_fp}' if first_fp else '')
+                w_res = self.request('GET', q, token=c_tok)
+                self.assertEqual(200, w_res.status, w_res.data)
+                fps.append(w_res.data['fingerprint'])
+                if first_fp is None:
+                    first_fp = w_res.data['fingerprint']
+                else:
+                    changed_flags.append(w_res.data.get('changed'))
+
+            self.assertEqual(['2026-12-03T01:00:00Z'] * 4, sinces_lanes)
+            self.assertEqual(['2026-12-03T01:00:00Z'] * 4, sinces_agents)
+            self.assertEqual(1, len(set(fps)), f'wait fingerprint must stay fixed across unchanged re-sends: {fps}')
+            self.assertEqual([False, False, False], changed_flags)
+
+            # A genuine reason change DOES advance not_awake_since and flips coordinator wait changed=True
+            clock[0] = base_ts + 1204
+            r_chg = self.request('POST', '/v1/agents/me/wake-status', dict(body, status='not-awake', reason='watch-off', watching=False), token=w_tok)
+            self.assertEqual(200, r_chg.status, r_chg.data)
+            lanes_after = self.request('GET', f'/v1/projects/{pid}/lanes', token=c_tok)
+            row_after = next(l for l in lanes_after.data['items'] if l.get('actor') == w_actor)
+            self.assertEqual('watch-off', row_after.get('wake_reason'))
+            self.assertEqual('2026-12-03T01:20:04Z', row_after.get('not_awake_since'))
+            w_after = self.request('GET', f'/v1/agents/me/wait?form=coordinator&since={first_fp}', token=c_tok)
+            self.assertTrue(w_after.data.get('changed'))
+            self.assertNotEqual(first_fp, w_after.data['fingerprint'])
+        finally:
+            self.service._now = orig_now
+
+        # Also pin server waiting.coordinator_view vs client._InlineWait parity when only `since` differs
+        l1 = {'items': [{'lane': 'l1', 'actor': 'a1', 'held': [{'task': 'p-1', 'state': 'working'}],
+                         'agent_not_awake': True, 'wake_reason': 'auto-wake-disabled',
+                         'not_awake_since': '2026-12-03T01:00:00Z'}]}
+        l2 = {'items': [{'lane': 'l1', 'actor': 'a1', 'held': [{'task': 'p-1', 'state': 'working'}],
+                         'agent_not_awake': True, 'wake_reason': 'auto-wake-disabled',
+                         'not_awake_since': '2026-12-03T01:05:01Z'}]}
+        self.assertEqual(waiting.coordinator_view([], l1)['fingerprint'], waiting.coordinator_view([], l2)['fingerprint'])
+        self.assertEqual(client._InlineWait.coordinator_view([], l1)['fingerprint'],
+                         client._InlineWait.coordinator_view([], l2)['fingerprint'])
+        self.assertEqual(waiting.coordinator_view([], l1)['fingerprint'],
+                         client._InlineWait.coordinator_view([], l1)['fingerprint'])
+
+    def test_r4_should4_awaiting_first_confirmation_reason_accepted_and_surfaces(self):
+        """MUST (PM ruling on Opus SHOULD-4): awaiting-first-confirmation is accepted and surfaces as NOT AWAKE."""
+        admin, pid, (w_aid, w_actor, w_tok), _, (c_aid, _c_actor, c_tok), _ = self._setup_project_and_agents()
+        self.assertEqual(200, self.request('PUT', f'/v1/projects/{pid}/agents/{c_aid}/coordinator', {}, token=admin).status)
+        tid = f'{pid}-r4-s4'
+        self.backend.state['tasks'][tid] = {
+            'id': tid, 'project_id': pid, 'title': 'Fresh workspace unconfirmed',
+            'status': 'in_progress', 'assignee': w_actor, 'review_state': 'none',
+        }
+        r_ws = self.request('POST', '/v1/agents/me/wake-status', {
+            'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+            'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 6,
+            'poll_seconds': 30, 'status': 'not-awake', 'reason': 'awaiting-first-confirmation',
+            'last_wake_at': None, 'last_wake_fp': None, 'last_tool_at': None,
+        }, token=w_tok)
+        self.assertEqual(200, r_ws.status, r_ws.data)
+        lanes = self.request('GET', f'/v1/projects/{pid}/lanes', token=c_tok)
+        row = next(l for l in lanes.data['items'] if l.get('actor') == w_actor)
+        self.assertTrue(row.get('agent_not_awake'))
+        self.assertEqual('awaiting-first-confirmation', row.get('wake_reason'))
+        w_res = self.request('GET', '/v1/agents/me/wait?form=coordinator', token=c_tok)
+        self.assertEqual(200, w_res.status, w_res.data)
+        na = w_res.data['triggers'].get('agent-not-awake') or []
+        self.assertEqual(1, len(na))
+        self.assertEqual('awaiting-first-confirmation', na[0]['reason'])
+
+
 if __name__ == '__main__':
     unittest.main()

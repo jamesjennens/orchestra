@@ -50,6 +50,7 @@ REASONS = frozenset({
     'chat-new-session-unavailable',
     'wake-held-window-focused',
     'wake-held-recent-focus',
+    'awaiting-first-confirmation',
     'heartbeat-missing',
     'copilot-no-response',
     'agent-disabled',
@@ -205,6 +206,19 @@ def validate_payload(payload):
 def _payload_digest(record):
     core = {k: record.get(k) for k in sorted(ALLOWED_FIELDS)}
     return hashlib.sha256(json.dumps(core, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
+
+
+def _effective_status_key(rec):
+    """Effective ``(wake_state, wake_reason)`` for a Bridge sidecar (SHOULD-6: stable ``status_since``)."""
+    if not isinstance(rec, dict):
+        return None
+    if rec.get('status') == 'not-awake' and rec.get('reason') in REASONS:
+        return ('not-awake', rec['reason'])
+    if rec.get('watching') is False:
+        return ('not-awake', 'watch-off')
+    if rec.get('on_work') == 'notify' or rec.get('max_wakes_per_hour') == 0:
+        return ('not-awake', 'auto-wake-disabled')
+    return ('awake', None)
 
 
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
@@ -540,12 +554,9 @@ class WakeStatusStore:
         norm = validate_payload(payload)
         now_dt = _now_dt(now)
         now_ts = now_dt.timestamp()
+        now_iso = _iso_utc(now_dt)
         digest = _payload_digest(norm)
         leaf = self._leaf_for(agent_id)
-        record = dict(norm, agent_id=agent_id, updated_at=_iso_utc(now_dt))
-        raw = (json.dumps(record, sort_keys=True, separators=(',', ':')) + '\n').encode('utf-8')
-        if len(raw) > MAX_BYTES:
-            raise ValueError('wake-status record exceeds %d bytes' % MAX_BYTES)
 
         with _open_verified_dir(self.store_dir, DIRECTORY, create=True) as (base_dir, dir_fd):
             # Fast cache check: only trust cached throttle if on-disk file stat still matches (S2).
@@ -576,6 +587,17 @@ class WakeStatusStore:
                         with self._mem_lock:
                             self._cache[agent_id] = (disk_digest, disk_ts, dict(disk_rec), disk_sig)
                         return dict(disk_rec), False
+
+                # SHOULD-6 (kittrial-5bb.637 r4): preserve status_since across unchanged re-sends so
+                # not_awake_since only moves when status or reason actually changes.
+                if disk_rec is not None and _effective_status_key(disk_rec) == _effective_status_key(norm):
+                    status_since = disk_rec.get('status_since') or disk_rec.get('updated_at') or now_iso
+                else:
+                    status_since = now_iso
+                record = dict(norm, agent_id=agent_id, updated_at=now_iso, status_since=status_since)
+                raw = (json.dumps(record, sort_keys=True, separators=(',', ':')) + '\n').encode('utf-8')
+                if len(raw) > MAX_BYTES:
+                    raise ValueError('wake-status record exceeds %d bytes' % MAX_BYTES)
 
                 tmp_leaf = '.%s.%d.%d.%s.tmp' % (agent_id, os.getpid(), threading.get_ident(), secrets.token_hex(6))
                 tmp_target = tmp_leaf if dir_fd is not None else str(base_dir / tmp_leaf)
@@ -675,6 +697,7 @@ def evaluate(agent_view, sidecar, *, now=None, has_actionable_work=False, last_w
     now_dt = _now_dt(now)
     updated_iso = sidecar.get('updated_at')
     updated_dt = _parse_iso(updated_iso)
+    status_since_dt = _parse_iso(sidecar.get('status_since')) or updated_dt or now_dt
     last_seen_dt = _parse_iso(agent_view.get('last_seen_at')) if isinstance(agent_view, dict) else None
     last_wake_iso = sidecar.get('last_wake_at')
     last_wake_dt = _parse_iso(last_wake_iso)
@@ -691,23 +714,24 @@ def evaluate(agent_view, sidecar, *, now=None, has_actionable_work=False, last_w
 
     # 1. Agent disabled or no working credential (immediate)
     if isinstance(agent_view, dict) and agent_view.get('enabled') is False:
-        return result('not-awake', 'agent-disabled', updated_dt or now_dt)
+        return result('not-awake', 'agent-disabled', status_since_dt)
     if isinstance(agent_view, dict) and not _has_working_credential(agent_view):
-        return result('not-awake', 'no-working-credential', updated_dt or now_dt)
+        return result('not-awake', 'no-working-credential', status_since_dt)
 
     # 2. Explicit Bridge-reported not-awake reason (immediate: window-closed, watch-off,
     #    restricted-mode, copilot-unavailable, chat-new-session-unavailable,
-    #    wake-held-window-focused, wake-held-recent-focus, copilot-no-response)
+    #    wake-held-window-focused, wake-held-recent-focus, awaiting-first-confirmation,
+    #    copilot-no-response)
     if sidecar.get('status') == 'not-awake' and sidecar.get('reason') in REASONS:
-        return result('not-awake', sidecar['reason'], updated_dt or now_dt)
+        return result('not-awake', sidecar['reason'], status_since_dt)
 
     # 3. Watch off (immediate)
     if sidecar.get('watching') is False:
-        return result('not-awake', 'watch-off', updated_dt or now_dt)
+        return result('not-awake', 'watch-off', status_since_dt)
 
     # 4. Auto-wake disabled by client settings (immediate)
     if sidecar.get('on_work') == 'notify' or sidecar.get('max_wakes_per_hour') == 0:
-        return result('not-awake', 'auto-wake-disabled', updated_dt or now_dt)
+        return result('not-awake', 'auto-wake-disabled', status_since_dt)
 
     # 5. Reused liveness signal (Item 4): max(agent.last_seen_at, sidecar.updated_at) > 600s
     contacts = [dt for dt in (last_seen_dt, updated_dt) if dt is not None]

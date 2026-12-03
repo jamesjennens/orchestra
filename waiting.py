@@ -746,6 +746,14 @@ def _not_awake_row(lane):
             'since': _scalar(lane.get('not_awake_since'))}
 
 
+def _not_awake_fingerprinted(row):
+    """Stable identity of an ``agent-not-awake`` row for fingerprinting (SHOULD-6: excludes ``since``)."""
+    out = {name: row.get(name) for name in ('lane', 'actor', 'reason')}
+    if 'project' in row:
+        out['project'] = row.get('project')
+    return out
+
+
 def _fault_row(lane, fault):
     """One raised fault, reduced to stable fields: no age, and the reason as already escaped."""
     return {'lane': _scalar(lane.get('lane')), 'actor': _scalar(lane.get('actor')),
@@ -872,7 +880,8 @@ def coordinator_view(queue_items, lanes_payload, comment_pointers=None):
     # enters the fingerprint, so a quiet answer keeps its OLD fingerprint; a raised fault is
     # fingerprinted by its stable identity, never its prose.
     fingerprinted = {name: _sorted_rows([_fault_fingerprinted(row) if name == 'needs-investigation'
-                                         else _fingerprinted(row) for row in rows])
+                                         else (_not_awake_fingerprinted(row) if name == 'agent-not-awake'
+                                               else _fingerprinted(row)) for row in rows])
                      for name, rows in triggers.items() if rows or name not in OPTIONAL_TRIGGERS}
     answer = {'schema': WAIT_SCHEMA, 'form': 'coordinator', 'triggers': grouped, 'items': flat}
     if comment_pointers is not None:

@@ -12177,7 +12177,9 @@ class ApiHandler(BaseHTTPRequestHandler):
             view['items'] = [it for it in (view.get('items') or []) if it.get('trigger') != 'agent-not-awake'] + [
                 dict(r, trigger='agent-not-awake') for r in sorted_na
             ]
-            view['fingerprint'] = waiting.digest([view['fingerprint'], ['agent-not-awake', sorted_na]])
+            view['fingerprint'] = waiting.digest(
+                [view['fingerprint'], ['agent-not-awake', [waiting._not_awake_fingerprinted(r) for r in sorted_na]]]
+            )
         self._fold_notes(view, self._notes_waking(ctx.principal), since)
         if since is not None:
             view['changed'] = since != view['fingerprint']
