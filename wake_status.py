@@ -19,6 +19,7 @@ Write-load hygiene (REVISE items 4 & 5):
   so the HTTP route returns ``503`` with ``Retry-After`` instead of stalling.
 """
 import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -306,13 +307,17 @@ def _hold_windows_dir_handle(path):
         kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
         kernel32.CloseHandle.restype = wintypes.BOOL
     INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+    # Request FILE_LIST_DIRECTORY (0x1, non-zero access) so Windows IoSetShareAccess actively
+    # registers ShareAccess and omitting FILE_SHARE_DELETE (0x4) actually blocks rename/delete
+    # of the held directory and its parent on NTFS (r8 item windows-errors-and-pins c).
+    FILE_LIST_DIRECTORY = 0x00000001
     # FILE_SHARE_READ | FILE_SHARE_WRITE ONLY — explicitly omit FILE_SHARE_DELETE (0x4)
     FILE_SHARE_NO_DELETE = 0x00000001 | 0x00000002
     OPEN_EXISTING = 3
     FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
     FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
     handle = kernel32.CreateFileW(
-        str(path), 0, FILE_SHARE_NO_DELETE, None, OPEN_EXISTING,
+        str(path), FILE_LIST_DIRECTORY, FILE_SHARE_NO_DELETE, None, OPEN_EXISTING,
         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, None,
     )
     if handle in (INVALID_HANDLE_VALUE, -1, 0, None):
@@ -348,8 +353,16 @@ def _write_all(fd, data):
         written += n
 
 
+def _is_msvcrt_lock_contention(err):
+    """True ONLY for recognized Windows CRT/Win32 lock contention, never WinError 5/6/etc. (r8)."""
+    winerr = getattr(err, 'winerror', None)
+    if winerr is not None:
+        return winerr in (32, 33, 36)
+    return getattr(err, 'errno', None) in (errno.EACCES, errno.EAGAIN, errno.EDEADLK)
+
+
 def _atomic_replace(src, dst, *, dir_fd=None, budget=0.5):
-    """Atomically replace ``dst`` with ``src``; on Windows retry transient sharing/lock errors (r7)."""
+    """Atomically replace ``dst`` with ``src``; on Windows retry ONLY sharing/lock violations 32/33 (r8)."""
     kw = {'src_dir_fd': dir_fd, 'dst_dir_fd': dir_fd} if dir_fd is not None else {}
     if os.name != 'nt':
         os.replace(src, dst, **kw)
@@ -361,7 +374,7 @@ def _atomic_replace(src, dst, *, dir_fd=None, budget=0.5):
             return
         except OSError as err:
             winerr = getattr(err, 'winerror', None)
-            if winerr not in (5, 32, 33) or time.monotonic() >= deadline:
+            if winerr not in (32, 33) or time.monotonic() >= deadline:
                 raise
             time.sleep(LOCK_POLL_SECONDS)
 
@@ -532,7 +545,9 @@ def _agent_file_lock(lock_path, budget=LOCK_BUDGET_SECONDS, *, dir_fd=None, leaf
                         os.lseek(fd, 0, os.SEEK_SET)
                         msvcrt_mod.locking(fd, msvcrt_mod.LK_NBLCK, 1)
                         break
-                    except OSError:
+                    except OSError as err:
+                        if not _is_msvcrt_lock_contention(err):
+                            raise
                         if time.monotonic() >= deadline:
                             raise WakeStatusBusy('wake-status lock busy') from None
                         time.sleep(LOCK_POLL_SECONDS)
@@ -606,12 +621,14 @@ class WakeStatusStore:
         """
         norm = validate_payload(payload)
         now_dt = _now_dt(now)
-        if norm.get('last_wake_at'):
-            lw_dt = _parse_iso(norm['last_wake_at'])
-            if lw_dt is not None and lw_dt > now_dt + timedelta(seconds=MAX_FUTURE_SKEW_SECONDS):
-                raise ValueError('last_wake_at must not be more than %d seconds in the future' % MAX_FUTURE_SKEW_SECONDS)
         now_ts = now_dt.timestamp()
         now_iso = _iso_utc(now_dt)
+        if norm.get('last_wake_at'):
+            lw_dt = _parse_iso(norm['last_wake_at'])
+            if lw_dt is not None and lw_dt > now_dt:
+                # Clamp future-skewed Bridge clocks (WSL2/VM sleep, Opus S-2) to server now
+                # so status/reason reports (window-closed, watch-off) are never lost with 422.
+                norm['last_wake_at'] = now_iso
         digest = _payload_digest(norm)
         leaf = self._leaf_for(agent_id)
 
@@ -735,27 +752,63 @@ def _has_working_credential(agent_view):
     return any(isinstance(c, dict) and c.get('working') is True for c in creds)
 
 
+def _parse_expiry_moment(value):
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            return datetime.fromtimestamp(float(value), timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
+    return _parse_iso(value)
+
+
+def _credential_effective_end(cred, now_dt=None):
+    """Earliest effective end of one dead credential (codexrev S2 / Opus S-1).
+
+    Returns ``(dt, unknown)``:
+    - If revoked and ``revoked_at`` is absent or unparseable -> ``(None, True)`` (fail closed).
+    - If revoked with valid ``revoked_at`` -> ``(min(revoked_at, expires_at), False)`` so the
+      original expiry never shifts onset forward after an earlier revocation.
+    - If not revoked -> ``(expires_at, False)`` when expired at ``now_dt``, else ``(None, False)``.
+    """
+    if not isinstance(cred, dict):
+        return None, False
+    is_revoked = bool(cred.get('revoked')) or ('revoked_at' in cred and cred.get('revoked_at') is not None)
+    if is_revoked:
+        rev = _parse_iso(cred.get('revoked_at'))
+        if rev is None:
+            return None, True
+        exp = _parse_expiry_moment(cred.get('expires_at'))
+        return (min(rev, exp) if exp is not None else rev), False
+    exp = _parse_expiry_moment(cred.get('expires_at'))
+    if exp is not None and (now_dt is None or exp <= now_dt):
+        return exp, False
+    return None, False
+
+
 def _server_derived_since(agent_view, reason, now_dt):
-    """Server-side transition onset for server-derived NOT AWAKE reasons (r5 SHOULD c).
+    """Server-side transition onset for server-derived NOT AWAKE reasons (r5 SHOULD c, r8 item 3).
 
     Never reuses an unrelated Bridge ``status_since`` timestamp; returns ``None`` (unknown onset)
-    when the server view carries no explicit transition timestamp.
+    when the server view carries no explicit transition timestamp or a revoked key lacks a
+    readable ``revoked_at``.
     """
     if not isinstance(agent_view, dict):
         return None
     if reason == 'agent-disabled':
         return _parse_iso(agent_view.get('disabled_at'))
     if reason == 'no-working-credential':
+        if agent_view.get('last_credential_end_unknown'):
+            return None
         ends = []
         for cred in agent_view.get('credentials') or []:
-            if not isinstance(cred, dict):
-                continue
-            rev = _parse_iso(cred.get('revoked_at'))
-            if rev is not None:
-                ends.append(rev)
-            exp = _parse_iso(cred.get('expires_at'))
-            if exp is not None and exp <= now_dt:
-                ends.append(exp)
+            end_dt, unknown = _credential_effective_end(cred, now_dt)
+            if unknown:
+                return None
+            if end_dt is not None:
+                ends.append(end_dt)
+        persisted = _parse_iso(agent_view.get('last_credential_ended_at'))
+        if persisted is not None and persisted <= now_dt:
+            ends.append(persisted)
         return max(ends) if ends else None
     return None
 

@@ -11531,33 +11531,42 @@ class ApiHandler(BaseHTTPRequestHandler):
             return actor in (self.service.state.get('agents') or {})
 
     def _wake_credentials_with_revoked_at(self, rec, moment):
-        """Internal credential snapshot for ``wake_status.evaluate`` (includes ``revoked_at`` without changing public views)."""
-        raw_creds = {c.get('id'): c for c in self.service._agent_credentials(rec) if isinstance(c, dict)}
+        """Internal credential snapshot for ``wake_status.evaluate`` (includes ALL dead keys + ``revoked_at``)."""
         out = []
-        for shown in self.service._agent_credentials_shown(rec, moment=moment):
-            item = dict(shown)
-            raw = raw_creds.get(item.get('id'))
-            if isinstance(raw, dict) and raw.get('revoked_at'):
-                item['revoked_at'] = raw['revoked_at']
+        for raw in self.service._agent_credentials(rec):
+            if not isinstance(raw, dict):
+                continue
+            item = {
+                'id': raw.get('id'),
+                'working': bool(self.service._credential_live(raw, moment)),
+                'revoked': bool(raw.get('revoked')),
+                'expires_at': raw.get('expires_at'),
+            }
+            if raw.get('revoked_at') is not None:
+                item['revoked_at'] = raw.get('revoked_at')
             out.append(item)
         return out
 
     def _wake_agent_view(self, agent_item, *, moment=None):
-        """Return an internal copy of ``agent_item`` carrying Kit-owned disable/revocation timestamps (R4-S1).
+        """Return an internal copy of ``agent_item`` carrying Kit-owned disable/revocation timestamps (R4-S1, r8).
 
-        Reuses already-loaded ``agent_item['credentials']`` via O(1) dict key lookups so listing
-        the Agents page never rescans ``state['credentials'].values()`` (.596 budget).
+        Reuses already-loaded ``agent_item['credentials']`` via O(1) dict key lookups for working
+        agents so listing the Agents page never rescans ``state['credentials'].values()`` (.596 budget),
+        re-verifying live status against concurrent revokes (codexrev S3) and reading all stored
+        dead keys only when an agent has no working credential (r8 item 3).
         """
         aid = agent_item.get('id') if isinstance(agent_item, dict) else None
         if not aid:
             return agent_item
         shown_creds = agent_item.get('credentials') if isinstance(agent_item.get('credentials'), list) else None
-        moment = self.service._expiry_now() if (shown_creds is None and moment is None) else moment
+        moment = self.service._expiry_now() if moment is None else moment
         with self.service.store.lock:
             rec = (self.service.state.get('agents') or {}).get(aid)
             if not isinstance(rec, dict):
                 return agent_item
             disabled_at = rec.get('disabled_at')
+            last_cred_ended_at = rec.get('last_credential_ended_at')
+            last_cred_end_unknown = bool(rec.get('last_credential_end_unknown'))
             if shown_creds is not None:
                 creds_map = self.service.state.get('credentials') or {}
                 creds = []
@@ -11566,14 +11575,25 @@ class ApiHandler(BaseHTTPRequestHandler):
                         continue
                     item = dict(shown)
                     raw = creds_map.get(item.get('id'))
-                    if isinstance(raw, dict) and raw.get('revoked_at'):
-                        item['revoked_at'] = raw['revoked_at']
+                    if isinstance(raw, dict):
+                        item['working'] = bool(self.service._credential_live(raw, moment))
+                        item['revoked'] = bool(raw.get('revoked'))
+                        if raw.get('revoked_at') is not None:
+                            item['revoked_at'] = raw.get('revoked_at')
+                    elif item.get('id'):
+                        item['working'] = False
                     creds.append(item)
+                if not any(c.get('working') is True for c in creds):
+                    creds = self._wake_credentials_with_revoked_at(rec, moment)
             else:
                 creds = self._wake_credentials_with_revoked_at(rec, moment)
         view = dict(agent_item)
         if disabled_at is not None:
             view['disabled_at'] = disabled_at
+        if last_cred_ended_at is not None:
+            view['last_credential_ended_at'] = last_cred_ended_at
+        if last_cred_end_unknown:
+            view['last_credential_end_unknown'] = True
         view['credentials'] = creds
         return view
 
@@ -11592,6 +11612,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                         'id': rec['id'],
                         'enabled': bool(rec.get('enabled')),
                         'disabled_at': rec.get('disabled_at'),
+                        'last_credential_ended_at': rec.get('last_credential_ended_at'),
+                        'last_credential_end_unknown': bool(rec.get('last_credential_end_unknown')),
                         'last_seen_at': rec.get('last_seen_at'),
                         'credentials': self._wake_credentials_with_revoked_at(rec, moment),
                     }
@@ -11690,6 +11712,15 @@ class ApiHandler(BaseHTTPRequestHandler):
             enriched.append(updated)
         return enriched
 
+    @staticmethod
+    def _log_wake_metrics_drop(operation, detail, err):
+        print(
+            'wake-metrics: dropped %s (%s): %s'
+            % (operation, detail, ascii(str(err)[:200]) or type(err).__name__),
+            file=sys.stderr,
+            flush=True,
+        )
+
     def _wake_metrics_record_event(self, project_id, task_id, agent_id, event_kind, t_event=None, episode_id=None):
         if not project_id or not task_id or not agent_id:
             return
@@ -11703,8 +11734,10 @@ class ApiHandler(BaseHTTPRequestHandler):
                 event_kind=event_kind, t_event=t_event or now_iso(self.service._now()),
                 episode_id=episode_id,
             )
-        except Exception:
-            pass
+        except Exception as err:
+            self._log_wake_metrics_drop(
+                'record_event', 'project=%s task=%s agent=%s kind=%s' % (project_id, task_id, agent_id, event_kind), err,
+            )
 
     def _wake_metrics_mark_polled(self, agent_id, project_tasks):
         if not agent_id or not project_tasks:
@@ -11712,14 +11745,19 @@ class ApiHandler(BaseHTTPRequestHandler):
         try:
             import wake_metrics
             ts = now_iso(self.service._now())
-            for pid, tasks in project_tasks.items():
-                if tasks:
-                    wake_metrics.mark_polled(
-                        self._wake_metrics_dir(pid),
-                        project=pid, agent_id=agent_id, tasks=tasks, t_polled=ts,
-                    )
-        except Exception:
-            pass
+        except Exception as err:
+            self._log_wake_metrics_drop('mark_polled', 'agent=%s' % agent_id, err)
+            return
+        for pid, tasks in project_tasks.items():
+            if not tasks:
+                continue
+            try:
+                wake_metrics.mark_polled(
+                    self._wake_metrics_dir(pid),
+                    project=pid, agent_id=agent_id, tasks=tasks, t_polled=ts,
+                )
+            except Exception as err:
+                self._log_wake_metrics_drop('mark_polled', 'project=%s agent=%s' % (pid, agent_id), err)
 
     def _wake_metrics_mark_dispatched(self, principal, agent_id, last_wake_at):
         if not agent_id or not last_wake_at or principal is None:
@@ -11732,7 +11770,11 @@ class ApiHandler(BaseHTTPRequestHandler):
                 rec = (self.service.state.get('agents') or {}).get(agent_id)
                 if isinstance(rec, dict):
                     projects = list(rec.get('projects') or [])
-            for pid in projects:
+        except Exception as err:
+            self._log_wake_metrics_drop('mark_dispatched', 'agent=%s' % agent_id, err)
+            return
+        for pid in projects:
+            try:
                 # r3 item 7 (authorization): reauthorize live per-project access BEFORE resolving
                 # any project directory or opening a metrics store (never stamp a former project).
                 if not self._agent_may_read(principal, pid, moment=moment):
@@ -11741,8 +11783,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                     self._wake_metrics_dir(pid),
                     project=pid, agent_id=agent_id, t_dispatched=last_wake_at,
                 )
-        except Exception:
-            pass
+            except Exception as err:
+                self._log_wake_metrics_drop('mark_dispatched', 'project=%s agent=%s' % (pid, agent_id), err)
 
     def _wake_metrics_mark_first_write(self, project_id, task_id, agent_id, t_first_write):
         if not project_id or not task_id or not agent_id:
@@ -11754,8 +11796,10 @@ class ApiHandler(BaseHTTPRequestHandler):
                 project=project_id, task=task_id, agent_id=agent_id,
                 t_first_write=t_first_write,
             )
-        except Exception:
-            pass
+        except Exception as err:
+            self._log_wake_metrics_drop(
+                'mark_first_write', 'project=%s task=%s agent=%s' % (project_id, task_id, agent_id), err,
+            )
 
     @route('POST', r'/v1/agents/me/wake-status')
     def agents_me_wake_status(self, ctx):

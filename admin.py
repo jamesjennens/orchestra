@@ -6846,7 +6846,23 @@ def _restore_http_state(root, named=None, credentials='keep', now=None):
     stored=document.get('credentials',{})
     revoked_before=sum(1 for record in stored.values() if record.get('revoked'))
     if credentials=='revoke':
-        for record in stored.values():record['revoked']=True
+        import wake_status
+        revoked_iso=time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime(now))
+        agents=document.get('agents',{})
+        for record in stored.values():
+            if not record.get('revoked'):
+                record['revoked']=True
+                record['revoked_at']=revoked_iso
+                aid=record.get('agent_id')
+                agent=agents.get(aid) if isinstance(agents,dict) and aid else None
+                if isinstance(agent,dict):
+                    end_dt,unknown=wake_status._credential_effective_end(record)
+                    if unknown:
+                        agent['last_credential_end_unknown']=True
+                    elif end_dt is not None:
+                        prev=wake_status._parse_iso(agent.get('last_credential_ended_at'))
+                        if prev is None or end_dt>prev:
+                            agent['last_credential_ended_at']=wake_status._iso_utc(end_dt)
     live,origin=resolve_http_state_path(root,named)
     if live is None:
         # The disaster this restores from is exactly the live file being GONE, so the

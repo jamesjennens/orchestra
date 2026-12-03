@@ -1846,9 +1846,17 @@ class Service:
                 session['revoked'] = True
 
     def _revoke_credentials_for(self, user_id):
+        revoked_iso = now_iso(self._now())
+        agents = self.state.get('agents') or {}
         for credential in self.state['credentials'].values():
             if credential['user_id'] == user_id:
-                credential['revoked'] = True
+                if not credential.get('revoked'):
+                    credential['revoked'] = True
+                    credential['revoked_at'] = revoked_iso
+                    aid = credential.get('agent_id')
+                    agent = agents.get(aid) if aid else None
+                    if isinstance(agent, dict):
+                        self._record_agent_credential_end(agent, credential)
 
     # -- login, sessions and credentials ---------------------------------------
     def _throttle_key(self, username, source, shared_source=False):
@@ -3470,14 +3478,26 @@ class Service:
             return next(iter(lists)), 'inferred'
         return None, 'unknown'
 
+    def _record_agent_credential_end(self, agent, credential, now_dt=None):
+        """Persist a dead credential's earliest effective end on ``agent`` so pruning cannot lose it (r8 item 3)."""
+        import wake_status
+        end_dt, unknown = wake_status._credential_effective_end(credential, now_dt=now_dt)
+        if unknown:
+            agent['last_credential_end_unknown'] = True
+            return
+        if end_dt is None:
+            return
+        prev = wake_status._parse_iso(agent.get('last_credential_ended_at'))
+        if prev is None or end_dt > prev:
+            agent['last_credential_ended_at'] = wake_status._iso_utc(end_dt)
+
     def _revoke_agent_credentials(self, agent):
         revoked_iso = now_iso(self._now())
         for credential in self._agent_credentials(agent):
             if not credential.get('revoked'):
                 credential['revoked'] = True
                 credential['revoked_at'] = revoked_iso
-            elif not credential.get('revoked_at'):
-                credential['revoked_at'] = revoked_iso
+                self._record_agent_credential_end(agent, credential)
         self._prune_agent_credentials(agent)
 
     @staticmethod
@@ -3495,9 +3515,12 @@ class Service:
         fixed AUDIT_LIMIT retention evicts it.
         """
         moment = self._expiry_now() if moment is None else moment
+        import wake_status
+        now_dt = wake_status._now_dt(self._now())
         dead = sorted((c for c in self._agent_credentials(agent) if not self._credential_live(c, moment)),
                       key=self._credential_age)
         for credential in dead[:max(0, len(dead) - AGENT_DEAD_CREDENTIALS_KEPT)]:
+            self._record_agent_credential_end(agent, credential, now_dt=now_dt)
             self.state['credentials'].pop(credential['id'], None)
             self.state['credential_tokens'].pop(credential.get('token_hash'), None)
 
@@ -5686,6 +5709,7 @@ class Service:
         self.state['credentials'][credential['id']] = credential
         self.state['credential_tokens'][token_hash(secret)] = credential['id']
         self._prune_agent_credentials(agent, moment=moment)
+        agent.pop('last_credential_end_unknown', None)
         return credential, secret
 
     def agent_creation_owner(self, principal, owner, moment=None):
@@ -6162,6 +6186,7 @@ class Service:
             before = self.agent_scopes(agent)
             credential['revoked'] = True
             credential['revoked_at'] = now_iso(self._now())
+            self._record_agent_credential_end(agent, credential)
             self._prune_agent_credentials(agent)
             self._audit_agent_credential(principal, agent, credential, 'agents.credentials.revoked',
                                          before, request_id)

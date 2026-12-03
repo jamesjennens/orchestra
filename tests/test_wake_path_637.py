@@ -764,12 +764,11 @@ class WakePathR2SidecarFilesTests(unittest.TestCase):
                 self.assertEqual((1, 1), (locked_fds[0][1], locked_fds[0][2]))
                 self.assertEqual((0, 1), (locked_fds[1][1], locked_fds[1][2]))
 
-            # 3. Real 2-process OS lock concurrency (flock on POSIX, msvcrt on Windows) + crash release.
+            # 3. Real 2-process OS lock concurrency using PRODUCTION wm.LOCK_BUDGET_SECONDS + crash release.
             root2 = root / 'p2_dir'
             root2.mkdir()
             code = (
                 "import sys, wake_metrics as wm; from pathlib import Path; "
-                "wm.LOCK_BUDGET_SECONDS = 10.0; "
                 "root, pfx = Path(sys.argv[1]), sys.argv[2]; "
                 "[wm.record_event(root, project='p2', task=f'{pfx}-{i}', agent_id='a', event_kind='assignment') for i in range(4)]"
             )
@@ -1671,13 +1670,16 @@ class WakePathR5Tests(unittest.TestCase):
 
             src2 = root / 'b.tmp'
             src2.write_text('{"ok":2}\n', encoding='utf-8')
+            denied_calls = {'n': 0}
             def always_denied(s, d, **kw):
+                denied_calls['n'] += 1
                 err = PermissionError(errno.EACCES, 'access denied')
                 err.winerror = 5
                 raise err
             with patch.object(ws.os, 'name', 'nt'), patch.object(os, 'replace', always_denied):
                 with self.assertRaises(PermissionError):
-                    ws._atomic_replace(str(src2), str(dst), budget=0.02)
+                    ws._atomic_replace(str(src2), str(dst), budget=0.2)
+            self.assertEqual(1, denied_calls['n'], 'WinError 5 must fail on the first attempt without retry')
 
 
 class WakePathR5HttpTests(ServerHarness):
@@ -1889,17 +1891,18 @@ class WakePathR5HttpTests(ServerHarness):
         self.assertIsNone(pa1['wake_reason'])
 
     def test_r5_opus_notes_na_lock_unsupported_501_and_nf_future_last_wake_422(self):
-        """Opus N-A (501 non-retryable on WakeStatusLockUnsupported) & N-F (422 on future last_wake_at)."""
+        """Opus N-A (501 non-retryable on WakeStatusLockUnsupported) & r8 Item 4 (future last_wake_at clamped, never 422)."""
         from unittest.mock import patch
         import wake_status as ws
         _admin, _pid, (_w_aid, _w_actor, w_tok), _, _, _ = self._setup_project_and_agents()
-        # N-F: future-dated last_wake_at (>5 min ahead) is rejected with 422
+        # r8 Item 4 (Opus S-2): future-dated last_wake_at is clamped to server now; report stays 200
         r_fut = self.request('POST', '/v1/agents/me/wake-status', {
             'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
             'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 6,
             'poll_seconds': 60, 'status': 'awake', 'last_wake_at': '2099-01-01T00:00:00Z',
         }, token=w_tok)
-        self.assertEqual(422, r_fut.status, r_fut.data)
+        self.assertEqual(200, r_fut.status, r_fut.data)
+        self.assertNotEqual('2099-01-01T00:00:00Z', (r_fut.data.get('wake_status') or {}).get('last_wake_at'))
 
         # N-A: permanent WakeStatusLockUnsupported returns 501 (not retryable 503 with Retry-After)
         with patch.object(ws.WakeStatusStore, 'write', side_effect=ws.WakeStatusLockUnsupported('no lock primitive')):
@@ -1910,6 +1913,557 @@ class WakePathR5HttpTests(ServerHarness):
             }, token=w_tok)
         self.assertEqual(501, r_501.status, r_501.data)
         self.assertNotIn('Retry-After', r_501.headers)
+
+
+class WakePathR8Tests(unittest.TestCase):
+    """r8 regression pins for codexrev + Opus r7 REQUEST CHANGES (01a23d74)."""
+
+    def test_r8_item1_unreadable_metrics_file_never_clobbers_history(self):
+        """Item 1(1): unreadable or corrupt episodes.json raises WakeMetricsUnreadable and preserves disk file."""
+        import errno, os, tempfile, wake_metrics as wm
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            wm.record_event(root, project='p', task='t-1', agent_id='a', event_kind='assignment')
+            wm.record_event(root, project='p', task='t-2', agent_id='a', event_kind='assignment')
+            ep_file = root / wm.DIRECTORY / wm.FILENAME
+            before_bytes = ep_file.read_bytes()
+            self.assertEqual(2, len(wm.load_entries(root, 'p')))
+
+            # 1. Inject sharing/permission error when reading episodes.json during a write
+            orig_open = os.open
+            def fail_episodes_read(path, flags, *args, **kwargs):
+                if str(path).endswith(wm.FILENAME) and (flags & os.O_WRONLY) == 0 and (flags & os.O_RDWR) == 0:
+                    err = PermissionError(errno.EACCES, 'sharing violation reading episodes.json')
+                    err.winerror = 32
+                    raise err
+                return orig_open(path, flags, *args, **kwargs)
+
+            with patch.object(os, 'open', fail_episodes_read), \
+                 patch.object(os, 'replace', wraps=os.replace) as rep:
+                with self.assertRaises(wm.WakeMetricsUnreadable):
+                    wm.record_event(root, project='p', task='t-3', agent_id='a', event_kind='assignment')
+                self.assertEqual(0, rep.call_count, 'Unreadable read must never replace existing episodes.json')
+            self.assertEqual(before_bytes, ep_file.read_bytes(), 'Existing metrics history must remain intact on disk')
+            self.assertEqual(2, len(wm.load_entries(root, 'p')))
+
+            # 2. Corrupt JSON on disk must also refuse write rather than silently resetting to 1 event
+            ep_file.write_text('{corrupt-json', encoding='utf-8')
+            with self.assertRaises(wm.WakeMetricsUnreadable):
+                wm.record_event(root, project='p', task='t-4', agent_id='a', event_kind='assignment')
+            self.assertEqual('{corrupt-json', ep_file.read_text(encoding='utf-8'))
+
+    def test_r8_item1_production_lock_budget_survives_slow_fsync(self):
+        """Item 1(2) / Opus W3: production wake_metrics.LOCK_BUDGET_SECONDS survives a 1.5s holder fsync stall."""
+        import tempfile, threading, time, wake_metrics as wm, wake_status as ws
+
+        self.assertGreaterEqual(wm.LOCK_BUDGET_SECONDS, 5.0, 'Production wake_metrics lock budget must survive fsync load')
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            wm.record_event(root, project='p', task='seed', agent_id='a', event_kind='assignment')
+            acquired = threading.Event()
+            holder_err = []
+
+            def slow_holder():
+                try:
+                    with ws._open_verified_dir(root, wm.DIRECTORY, create=True) as (mdir, dfd):
+                        with wm._file_lock(mdir / 'episodes.lock', dir_fd=dfd, leaf_name='episodes.lock'):
+                            acquired.set()
+                            time.sleep(1.5)
+                except BaseException as exc:
+                    holder_err.append(exc)
+
+            t = threading.Thread(target=slow_holder)
+            t.start()
+            self.assertTrue(acquired.wait(timeout=5.0))
+            try:
+                # Writer B uses PRODUCTION wm.LOCK_BUDGET_SECONDS (no override!) -> must NOT lose event!
+                ev = wm.record_event(root, project='p', task='w3-survivor', agent_id='a', event_kind='assignment')
+                self.assertEqual('w3-survivor', ev['task'])
+            finally:
+                t.join(timeout=5.0)
+            self.assertEqual([], holder_err)
+            tasks = [e['task'] for e in wm.load_entries(root, 'p')]
+            self.assertEqual(['seed', 'w3-survivor'], tasks)
+
+    def test_r8_item2_windows_retry_only_contention_fail_fast_and_replace_time_bound(self):
+        """Item 2(a)&(d): retry ONLY recognized contention; WinError 5/6/other raise on attempt 1; replace retry bounded."""
+        import errno, os, sys, tempfile, time, types, wake_status as ws
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            lock_path = root / 'test.lock'
+
+            # (a1) _agent_file_lock msvcrt: WinError 5, WinError 6, EIO must each fail on attempt 1 (NOT WakeStatusBusy)
+            for label, make_err in (
+                ('winerror-5', lambda: self._winerr(errno.EACCES, 5, 'access denied')),
+                ('winerror-6', lambda: self._winerr(errno.EBADF, 6, 'invalid handle')),
+                ('eio', lambda: OSError(errno.EIO, 'disk io error')),
+            ):
+                calls = {'n': 0}
+                def fail_lock(fd, mode, nbytes, _mk=make_err, _c=calls):
+                    if mode == 1:
+                        _c['n'] += 1
+                        raise _mk()
+                fake_msvcrt = types.SimpleNamespace(LK_NBLCK=1, LK_UNLCK=2, locking=fail_lock)
+                with patch.dict(sys.modules, {'fcntl': None, 'msvcrt': fake_msvcrt}):
+                    with self.assertRaises(OSError) as ctx:
+                        with ws._agent_file_lock(lock_path, budget=0.2):
+                            pass
+                self.assertNotIsInstance(ctx.exception, ws.WakeStatusBusy, f'{label} must not be converted to WakeStatusBusy')
+                self.assertEqual(1, calls['n'], f'{label} must fail on attempt 1 without retry')
+
+            # (a2) _agent_file_lock msvcrt: CRT EACCES (winerror=None) and WinError 33 retry & succeed; exhaustion bounded
+            for label, make_err in (
+                ('crt-eacces', lambda: PermissionError(errno.EACCES, 'locked')),
+                ('winerror-33', lambda: self._winerr(errno.EACCES, 33, 'lock violation')),
+            ):
+                calls = {'n': 0}
+                def retry_then_ok(fd, mode, nbytes, _mk=make_err, _c=calls):
+                    if mode == 1:
+                        _c['n'] += 1
+                        if _c['n'] < 3:
+                            raise _mk()
+                fake_msvcrt = types.SimpleNamespace(LK_NBLCK=1, LK_UNLCK=2, locking=retry_then_ok)
+                with patch.dict(sys.modules, {'fcntl': None, 'msvcrt': fake_msvcrt}):
+                    with ws._agent_file_lock(lock_path, budget=0.5):
+                        pass
+                self.assertEqual(3, calls['n'], f'{label} must retry contention until acquired')
+
+            # (a3) _atomic_replace: WinError 5, WinError 6, ENOENT must each fail on attempt 1
+            src = root / 'r.tmp'
+            dst = root / 'r.json'
+            src.write_text('x', encoding='utf-8')
+            for label, make_err in (
+                ('replace-winerror-5', lambda: self._winerr(errno.EACCES, 5, 'access denied')),
+                ('replace-winerror-6', lambda: self._winerr(errno.EBADF, 6, 'invalid handle')),
+                ('replace-enoent', lambda: FileNotFoundError(errno.ENOENT, 'missing')),
+            ):
+                calls = {'n': 0}
+                def fail_rep(s, d, _mk=make_err, _c=calls, **kw):
+                    _c['n'] += 1
+                    raise _mk()
+                with patch.object(ws.os, 'name', 'nt'), patch.object(os, 'replace', fail_rep):
+                    with self.assertRaises(OSError):
+                        ws._atomic_replace(str(src), str(dst), budget=0.2)
+                self.assertEqual(1, calls['n'], f'{label} must fail on attempt 1 without retry')
+
+            # (d) _atomic_replace time bound pin (kills Opus mutant L3 without hanging CI!)
+            calls = {'n': 0}
+            def always_sharing_violation(s, d, **kw):
+                calls['n'] += 1
+                if calls['n'] > 100:
+                    raise AssertionError('_atomic_replace exceeded bounded retry cap (deadline broken)')
+                raise self._winerr(errno.EACCES, 32, 'sharing violation')
+
+            t0 = time.monotonic()
+            with patch.object(ws.os, 'name', 'nt'), patch.object(os, 'replace', always_sharing_violation):
+                with self.assertRaises(PermissionError):
+                    ws._atomic_replace(str(src), str(dst), budget=0.03)
+            elapsed = time.monotonic() - t0
+            self.assertGreaterEqual(calls['n'], 2, 'WinError 32 must retry before exhausting budget')
+            self.assertLess(elapsed, 0.5, f'_atomic_replace retry exceeded expected bound: {elapsed:.3f}s')
+
+    @staticmethod
+    def _winerr(err_no, winerror, msg):
+        import errno
+        cls = PermissionError if err_no == errno.EACCES else OSError
+        err = cls(err_no, msg)
+        err.winerror = winerror
+        return err
+
+    def test_r8_item2_metrics_writer_dir_handle_lifetime_and_real_windows_rename_refusal(self):
+        """Item 2(b)&(c): metrics writer holds non-delete Windows dir handles with non-zero access (H4); real Windows blocks rename/delete."""
+        import ctypes, os, tempfile, wake_metrics as wm, wake_status as ws
+        from unittest.mock import patch
+
+        class RecordingWinAPI:
+            def __init__(self, attrs=0x10):
+                self.attrs = attrs
+                self.opened = []
+                self.closed = []
+
+            def CreateFileW(self, path, access, sharing, *_):
+                self.opened.append((str(path), int(access), int(sharing)))
+                return len(self.opened)
+
+            def GetFileInformationByHandle(self, handle, info):
+                info._obj.dwFileAttributes = self.attrs
+                return 1
+
+            def CloseHandle(self, handle):
+                self.closed.append(handle)
+                return 1
+
+        orig_path_cls = type(Path('.'))
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            api = RecordingWinAPI(attrs=0x10)
+            seen = []
+            orig_write_all = ws._write_all
+
+            def spy_write(fd, data):
+                seen.append((len(api.opened), len(api.closed), list(api.opened)))
+                return orig_write_all(fd, data)
+
+            with patch.object(ws, '_SUPPORTS_DIR_FD', False), \
+                 patch.object(ws, 'Path', orig_path_cls), \
+                 patch.object(ws.os, 'name', 'nt'), \
+                 patch.object(ctypes, 'WinDLL', create=True, return_value=api), \
+                 patch.object(ws, '_write_all', spy_write):
+                wm.record_event(root, project='p', task='t-h4', agent_id='a', event_kind='assignment')
+
+            self.assertEqual(1, len(seen), 'Metrics writer must perform sidecar write inside held Windows dir handles')
+            opened_n, closed_n, opened_rows = seen[0]
+            self.assertEqual(2, opened_n, 'Both parent and .wake-metrics handles must be open during metrics write (H4)')
+            self.assertEqual(0, closed_n, 'Neither Windows dir handle may close before metrics write completes (H4)')
+            for _path, access, sharing in opened_rows:
+                self.assertNotEqual(0, access, 'CreateFileW must request non-zero access (FILE_LIST_DIRECTORY) so ShareAccess is enforced')
+                self.assertEqual(0, sharing & 0x4, f'Windows dir handle must omit FILE_SHARE_DELETE (0x4), got {sharing}')
+            self.assertEqual(2, len(api.closed), 'Both Windows dir handles must close after metrics write exits')
+
+        # Item 2(c): real Windows NTFS verification — renaming or deleting held dir or parent raises PermissionError
+        if os.name == 'nt':
+            with tempfile.TemporaryDirectory() as td:
+                outer = Path(td)
+                parent = outer / 'store_parent'
+                parent.mkdir()
+                with ws._open_verified_dir(parent, ws.DIRECTORY, create=True) as (target, _dfd):
+                    with self.assertRaises(PermissionError):
+                        os.rename(str(target), str(parent / 'renamed_sidecar'))
+                    with self.assertRaises(PermissionError):
+                        os.rmdir(str(target))
+                    with self.assertRaises(PermissionError):
+                        os.rename(str(parent), str(outer / 'renamed_parent'))
+
+    def test_r8_item3_per_key_min_end_missing_revoked_at_null_and_restore_revoke(self):
+        """Item 3 (codexrev S2 + Opus S-1): per-key min(rev, exp), missing revoked_at -> None, admin restore --revoke stamps revoked_at."""
+        import admin, json, tempfile, wake_status as ws
+
+        dec10_14 = datetime(2026, 12, 10, 14, 0, 0, tzinfo=timezone.utc)
+        latest = {
+            'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+            'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 6,
+            'poll_seconds': 60, 'status': 'awake', 'reason': None,
+            'updated_at': '2026-12-10T13:59:00Z', 'status_since': '2026-12-10T08:00:00Z',
+            'last_wake_at': None, 'last_wake_fp': None, 'last_tool_at': None,
+        }
+
+        # 1. codexrev S2: revoked at 10:00, original expires_at 12:00 (now 14:00) -> MUST report 10:00, NOT 12:00!
+        r_rev = ws.evaluate({'enabled': True, 'credentials': [
+            {'working': False, 'revoked': True, 'revoked_at': '2026-12-10T10:00:00Z', 'expires_at': '2026-12-10T12:00:00Z'},
+        ]}, latest, now=dec10_14)
+        self.assertEqual('2026-12-10T10:00:00Z', r_rev['not_awake_since'])
+
+        # 2. Expired at 09:00, then revoked at 11:00 -> earliest effective end is 09:00!
+        r_exp_first = ws.evaluate({'enabled': True, 'credentials': [
+            {'working': False, 'revoked': True, 'revoked_at': '2026-12-10T11:00:00Z', 'expires_at': '2026-12-10T09:00:00Z'},
+        ]}, latest, now=dec10_14)
+        self.assertEqual('2026-12-10T09:00:00Z', r_exp_first['not_awake_since'])
+
+        # 3. Revoked key with missing or unparseable revoked_at -> MUST return None even if another key has revoked_at!
+        r_missing = ws.evaluate({'enabled': True, 'credentials': [
+            {'working': False, 'revoked': True, 'revoked_at': '2026-12-10T09:00:00Z', 'expires_at': '2026-12-10T12:00:00Z'},
+            {'working': False, 'revoked': True, 'expires_at': '2026-12-10T11:00:00Z'},
+        ]}, latest, now=dec10_14)
+        self.assertIsNone(r_missing['not_awake_since'], 'Missing revoked_at on a revoked key must return null')
+
+        r_bad = ws.evaluate({'enabled': True, 'credentials': [
+            {'working': False, 'revoked': True, 'revoked_at': 'not-a-timestamp'},
+        ]}, latest, now=dec10_14)
+        self.assertIsNone(r_bad['not_awake_since'])
+
+        # 4. Persisted last_credential_ended_at survives pruning (>5 newer dead keys)
+        r_pruned = ws.evaluate({
+            'enabled': True,
+            'last_credential_ended_at': '2026-12-10T12:30:00Z',
+            'credentials': [
+                {'working': False, 'revoked': True, 'revoked_at': '2026-12-10T10:00:00Z', 'expires_at': '2026-12-10T15:00:00Z'},
+            ],
+        }, latest, now=dec10_14)
+        self.assertEqual('2026-12-10T12:30:00Z', r_pruned['not_awake_since'])
+
+        # 5. admin.py restore --revoke stamps revoked_at and agent.last_credential_ended_at
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            backups = root / 'backups'
+            backups.mkdir()
+            backup_doc = {
+                'schema_version': 1,
+                'users': {'u1': {'id': 'u1', 'username': 'owner', 'disabled': False}},
+                'sessions': {},
+                'reset_tokens': {},
+                'invites': {},
+                'agents': {'agent_a': {'id': 'agent_a', 'owner': 'u1', 'name': 'A', 'enabled': True}},
+                'credentials': {
+                    'c_old': {'id': 'c_old', 'user_id': 'u1', 'agent_id': 'agent_a', 'revoked': True,
+                              'revoked_at': '2026-12-01T10:00:00Z', 'expires_at': 1900000000},
+                    'c_live': {'id': 'c_live', 'user_id': 'u1', 'agent_id': 'agent_a', 'revoked': False,
+                               'expires_at': 1900000000},
+                },
+            }
+            (backups / admin.HTTP_STATE_JSON).write_text(json.dumps(backup_doc), encoding='utf-8')
+            restore_ts = datetime(2026, 12, 10, 15, 0, 0, tzinfo=timezone.utc).timestamp()
+            admin.restore_http_state(root, credentials='revoke', now=restore_ts)
+            restored = json.loads((root / admin.HTTP_STATE_JSON).read_text(encoding='utf-8'))
+            self.assertEqual('2026-12-01T10:00:00Z', restored['credentials']['c_old']['revoked_at'])
+            self.assertEqual('2026-12-10T15:00:00Z', restored['credentials']['c_live']['revoked_at'])
+            self.assertEqual('2026-12-10T15:00:00Z', restored['agents']['agent_a']['last_credential_ended_at'])
+
+
+class WakePathR8HttpTests(ServerHarness):
+    """r8 HTTP regression pins for Items 1, 3, 4, and 6 (codexrev + Opus r7)."""
+
+    _setup_project_and_agents = WakePathProjectionTests._setup_project_and_agents
+
+    def test_r8_item1_http_wrappers_log_every_dropped_metrics_event(self):
+        """Item 1(2): all 4 http_service wake_metrics wrappers log dropped events to stderr (never silent pass)."""
+        import io, sys, wake_metrics as wm
+        from unittest.mock import patch
+
+        admin, pid, (w_aid, w_actor, w_tok), _, _, _ = self._setup_project_and_agents()
+        tid = f'{pid}-r8-drop'
+        self.backend.state['tasks'][tid] = {
+            'id': tid, 'project_id': pid, 'title': 'Drop log pin',
+            'status': 'in_progress', 'assignee': w_actor, 'review_state': 'none',
+        }
+        buf = io.StringIO()
+        with patch.object(sys, 'stderr', buf), \
+             patch.object(wm, 'record_event', side_effect=wm.WakeMetricsUnreadable('disk unreadable')), \
+             patch.object(wm, 'mark_polled', side_effect=TimeoutError('lock busy')), \
+             patch.object(wm, 'mark_dispatched', side_effect=TimeoutError('lock busy')), \
+             patch.object(wm, 'mark_first_write', side_effect=wm.WakeMetricsUnreadable('disk unreadable')):
+            # 1. record_event via task comment
+            self.request('POST', f'/v1/projects/{pid}/tasks/{tid}/comments', {'text': 'ping'}, token=admin)
+            # 2. mark_polled via /me/next
+            self.request('GET', '/v1/agents/me/next', token=w_tok)
+            # 3. mark_dispatched via /me/wake-status with last_wake_at
+            self.request('POST', '/v1/agents/me/wake-status', {
+                'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+                'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 6,
+                'poll_seconds': 60, 'status': 'awake', 'last_wake_at': '2026-12-03T10:00:00Z',
+            }, token=w_tok)
+            # 4. mark_first_write via worker task comment
+            self.request('POST', f'/v1/projects/{pid}/tasks/{tid}/comments', {'text': 'working'}, token=w_tok)
+
+        logged = buf.getvalue()
+        for op in ('record_event', 'mark_polled', 'mark_dispatched', 'mark_first_write'):
+            self.assertIn(f'wake-metrics: dropped {op}', logged, f'Expected drop log for {op}, got: {logged!r}')
+
+    def test_r8_item3_account_disable_pruned_keys_and_disable_enable_lifecycle(self):
+        """Item 3 (Opus S-1 + mutants S2/S3/S4/S6/S7): account disable stamps revoked_at, >5 dead keys preserve loss time, disable/enable/update_agent lifecycle."""
+        import http_auth, http_service
+        from unittest.mock import patch
+
+        admin, pid, (w_aid, w_actor, w_tok), _, (c_aid, _c_actor, c_tok), _ = self._setup_project_and_agents()
+        self.assertEqual(200, self.request('PUT', f'/v1/projects/{pid}/agents/{c_aid}/coordinator', {}, token=admin).status)
+        # Assign w_aid (and its credentials) to a dedicated non-superuser owner account so admin can disable it
+        owner_id = 'user_r8_owner'
+        with self.service.store.lock:
+            orig_owner = self.service.state['users'][self.service.state['agents'][w_aid]['owner']]
+            self.service.state['users'][owner_id] = dict(
+                orig_owner, id=owner_id, username='r8owner', display_name='R8 Owner',
+                disabled=False, superuser=False,
+            )
+            self.service.state['usernames']['r8owner'] = owner_id
+            self.service.state['memberships'][pid][owner_id] = 'contributor'
+            self.service.state['agents'][w_aid]['owner'] = owner_id
+            for c in self.service._agent_credentials(self.service.state['agents'][w_aid]):
+                c['user_id'] = owner_id
+            self.service.store.save()
+        base_ts = int(self.service._now())
+        clock = [float(base_ts)]
+        self.service._now = lambda: clock[0]
+
+        body = {
+            'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+            'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 6,
+            'poll_seconds': 60, 'status': 'awake', 'reason': None,
+            'last_wake_at': None, 'last_wake_fp': None, 'last_tool_at': None,
+        }
+        self.assertEqual(200, self.request('POST', '/v1/agents/me/wake-status', body, token=w_tok).status)
+
+        # (a) Issue and revoke 6 newer dead credentials at T+600s while keeping K_orig working until T+3600s!
+        clock[0] = float(base_ts + 600)
+        early_iso = http_service.now_iso(clock[0])
+        with self.service.store.lock:
+            k_orig_ids = [c['id'] for c in self.service._agent_credentials(self.service.state['agents'][w_aid])]
+        for i in range(http_auth.AGENT_DEAD_CREDENTIALS_KEPT + 1):
+            issued = self.request('POST', f'/v1/agents/{w_aid}/credentials', {'label': f'dead-{i}'}, token=admin)
+            self.assertEqual(201, issued.status, issued.data)
+            cid = issued.data['credential']['id']
+            self.assertIn(self.request('POST', f'/v1/agents/{w_aid}/credentials/{cid}/revoke', {}, token=admin).status, (200, 204))
+
+        # At T+3600s, disable the OWNER account -> _revoke_credentials_for revokes K_orig (which is OLDER than the 5 shown dead keys!)
+        clock[0] = float(base_ts + 3600)
+        acct_disable_iso = http_service.now_iso(clock[0])
+        r_udis = self.request('POST', f'/v1/accounts/{owner_id}/disable', {}, token=admin)
+        self.assertEqual(200, r_udis.status, r_udis.data)
+
+        # K_orig MUST have revoked_at == acct_disable_iso, and agent.last_credential_ended_at == acct_disable_iso!
+        with self.service.store.lock:
+            for k_orig_id in k_orig_ids:
+                k_orig = self.service.state['credentials'].get(k_orig_id)
+                if k_orig is not None:
+                    self.assertEqual(acct_disable_iso, k_orig.get('revoked_at'))
+            self.assertEqual(acct_disable_iso, self.service.state['agents'][w_aid].get('last_credential_ended_at'))
+
+        # Force pruning so K_orig is deleted from state['credentials'] (leaving only the 5 newer T+600s dead keys!)
+        with self.service.store.lock:
+            self.service._prune_agent_credentials(self.service.state['agents'][w_aid])
+            for k_orig_id in k_orig_ids:
+                self.assertNotIn(k_orig_id, self.service.state['credentials'], 'K_orig should be pruned behind 5 newer dead keys')
+            self.service.store.save()
+
+        # GET /v1/agents and GET /v1/projects/{pid}/agents MUST still report acct_disable_iso (NOT early_iso!)
+        ag_owner = next(a for a in self.request('GET', '/v1/agents?limit=20', token=admin).data['items'] if a['id'] == w_aid)
+        self.assertEqual('not-awake', ag_owner['wake']['wake_state'])
+        self.assertEqual('no-working-credential', ag_owner['wake']['wake_reason'])
+        self.assertEqual(acct_disable_iso, ag_owner['wake']['not_awake_since'])
+        self.assertNotEqual(early_iso, ag_owner['wake']['not_awake_since'])
+
+        pa = next(a for a in self.request('GET', f'/v1/projects/{pid}/agents', token=admin).data['items'] if a['id'] == w_aid)
+        self.assertEqual('no-working-credential', pa['wake_reason'])
+        self.assertEqual(acct_disable_iso, pa['not_awake_since'])
+
+        # (b) Agent disable idempotence, enable clearing disabled_at, and PATCH enabled=False/True + rollback (Opus S2/S3/S4/S6/S7)
+        clock[0] = float(base_ts + 4200)
+        d1_iso = http_service.now_iso(clock[0])
+        self.assertEqual(200, self.request('POST', f'/v1/agents/{w_aid}/disable', {}, token=admin).status)
+        self.assertEqual(d1_iso, self.service.state['agents'][w_aid]['disabled_at'])
+
+        # Re-disabling later MUST NOT move disabled_at forward
+        clock[0] = float(base_ts + 4800)
+        self.assertEqual(200, self.request('POST', f'/v1/agents/{w_aid}/disable', {}, token=admin).status)
+        self.assertEqual(d1_iso, self.service.state['agents'][w_aid]['disabled_at'])
+
+        # Failed save during enable_agent MUST roll back disabled_at
+        with patch.object(self.service.store, 'save', side_effect=OSError('disk full')):
+            self.assertEqual(500, self.request('POST', f'/v1/agents/{w_aid}/enable', {}, token=admin).status)
+        self.assertEqual(d1_iso, self.service.state['agents'][w_aid]['disabled_at'])
+        self.assertFalse(self.service.state['agents'][w_aid]['enabled'])
+
+        # Successful enable clears disabled_at; PATCH enabled=False stamps new disabled_at; PATCH enabled=True clears it
+        self.assertEqual(200, self.request('POST', f'/v1/agents/{w_aid}/enable', {}, token=admin).status)
+        self.assertNotIn('disabled_at', self.service.state['agents'][w_aid])
+
+        clock[0] = float(base_ts + 5400)
+        d2_iso = http_service.now_iso(clock[0])
+        self.assertEqual(200, self.request('PATCH', f'/v1/agents/{w_aid}', {'enabled': False}, token=admin).status)
+        self.assertEqual(d2_iso, self.service.state['agents'][w_aid]['disabled_at'])
+        self.assertEqual(200, self.request('PATCH', f'/v1/agents/{w_aid}', {'enabled': True}, token=admin).status)
+        self.assertNotIn('disabled_at', self.service.state['agents'][w_aid])
+
+    def test_r8_item4_future_last_wake_at_clamped_delivers_window_closed_and_watch_off(self):
+        """Item 4 (Opus S-2, test_probe637r7_skew repro): Bridge clock +600s still delivers window-closed and watch-off (HTTP 200)."""
+        import http_service
+        admin, _pid, (w_aid, _w_actor, w_tok), _, _, _ = self._setup_project_and_agents()
+        now_s = int(self.service._now())
+        self.service._now = lambda: float(now_s)
+        skewed_iso = http_service.now_iso(now_s + 600)
+        now_iso_s = http_service.now_iso(now_s)
+
+        # 1. window-closed with last_wake_at +600s in future -> HTTP 200, reason preserved, last_wake_at clamped <= now
+        r1 = self.request('POST', '/v1/agents/me/wake-status', {
+            'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+            'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 6,
+            'poll_seconds': 60, 'status': 'not-awake', 'reason': 'window-closed',
+            'last_wake_at': skewed_iso,
+        }, token=w_tok)
+        self.assertEqual(200, r1.status, r1.data)
+        ag1 = next(a for a in self.request('GET', '/v1/agents?limit=20', token=admin).data['items'] if a['id'] == w_aid)
+        self.assertEqual('not-awake', ag1['wake']['wake_state'])
+        self.assertEqual('window-closed', ag1['wake']['wake_reason'])
+        self.assertEqual(now_iso_s, ag1['wake']['last_wake_at'])
+
+        # 2. watch-off with last_wake_at +600s in future -> HTTP 200, watch-off delivered
+        r2 = self.request('POST', '/v1/agents/me/wake-status', {
+            'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+            'watching': False, 'on_work': 'submit', 'max_wakes_per_hour': 6,
+            'poll_seconds': 60, 'status': 'not-awake', 'reason': 'watch-off',
+            'last_wake_at': skewed_iso,
+        }, token=w_tok)
+        self.assertEqual(200, r2.status, r2.data)
+        ag2 = next(a for a in self.request('GET', '/v1/agents?limit=20', token=admin).data['items'] if a['id'] == w_aid)
+        self.assertEqual('watch-off', ag2['wake']['wake_reason'])
+        self.assertEqual(now_iso_s, ag2['wake']['last_wake_at'])
+
+    def test_r8_item6_named_review_c5_project_agents_raw_c2_and_concurrent_revoke_s3(self):
+        """Item 6 (Opus S-5 C5 & C2 + codexrev S3): named review present on worker card, project-agents raw path, concurrent revoke."""
+        import http_service
+
+        admin, pid, (w_aid, w_actor, w_tok), (w2_aid, w2_actor, _w2_tok), _, _ = self._setup_project_and_agents()
+        # Give w2 a distinct owner so w_aid is an independent reviewer for w2's contribution
+        other_u = self.service.state['users'].get('other_owner')
+        if other_u is None:
+            self.service.state['users']['other_owner'] = {
+                'id': 'other_owner', 'username': 'other_owner', 'disabled': False, 'superuser': False,
+            }
+            self.service.state['agents'][w2_aid]['owner'] = 'other_owner'
+            self.service.store.save()
+
+        tid = f'{pid}-r8-c5'
+        self.backend.state['tasks'][tid] = {
+            'id': tid, 'project_id': pid, 'title': 'Named review C5 pin',
+            'status': 'in_progress', 'assignee': w2_actor, 'review_state': 'awaiting-review',
+            'contribution': {'id': 'c-r8-1', 'commit': 'abc1234', 'author': w2_actor},
+            'pending_review_requests': [{'id': 'rr-1', 'reviewer': w_actor, 'contribution': 'c-r8-1'}],
+        }
+        # C5: GET /v1/agents?limit=20 surfaces named review count on worker card when reviews scope is held
+        page = self.request('GET', '/v1/agents?limit=20', token=admin)
+        self.assertEqual(200, page.status, page.data)
+        w_card = next(a for a in page.data['items'] if a['id'] == w_aid)
+        self.assertEqual(1, w_card['attention']['counts']['review_requested'], w_card['attention'])
+        self.assertEqual(1, w_card['attention']['counts']['to_review'], w_card['attention'])
+        self.assertEqual(1, w_card['attention']['counts']['actionable'], w_card['attention'])
+        # And GET /v1/agents/me/next returns the full review-requested action for tid
+        nxt = self.request('GET', '/v1/agents/me/next', token=w_tok)
+        self.assertEqual(200, nxt.status, nxt.data)
+        self.assertTrue(any(act.get('kind') == 'review-requested' and act.get('task') == tid
+                            for act in nxt.data.get('next_actions') or ()), nxt.data)
+
+        # C2: GET /v1/projects/{pid}/agents uses raw-record _wake_agent_view path and surfaces revoke timestamp
+        base_ts = int(self.service._now())
+        self.service._now = lambda: float(base_ts)
+        self.assertEqual(200, self.request('POST', '/v1/agents/me/wake-status', {
+            'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+            'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 6,
+            'poll_seconds': 60, 'status': 'awake',
+        }, token=w_tok).status)
+
+        rev_ts = float(base_ts + 900)
+        self.service._now = lambda: rev_ts
+        rev_iso = http_service.now_iso(rev_ts)
+        with self.service.store.lock:
+            cids = [c['id'] for c in self.service._agent_credentials(self.service.state['agents'][w_aid])]
+        for cid in cids:
+            self.assertIn(self.request('POST', f'/v1/agents/{w_aid}/credentials/{cid}/revoke', {}, token=admin).status, (200, 204))
+        cid = cids[0]
+
+        pa_resp = self.request('GET', f'/v1/projects/{pid}/agents', token=admin)
+        self.assertEqual(200, pa_resp.status, pa_resp.data)
+        pa_row = next(a for a in pa_resp.data['items'] if a['id'] == w_aid)
+        self.assertEqual('not-awake', pa_row['wake_state'])
+        self.assertEqual('no-working-credential', pa_row['wake_reason'])
+        self.assertEqual(rev_iso, pa_row['not_awake_since'])
+
+        # codexrev S3: stale shown_creds claiming working=True is corrected against live creds_map on concurrent revoke
+        stale_item = {
+            'id': w_aid, 'enabled': True, 'last_seen_at': http_service.now_iso(base_ts),
+            'credentials': [{'id': cid, 'working': True, 'revoked': False}],
+        }
+        handler = http_service.ApiHandler.__new__(http_service.ApiHandler)
+        handler.service = self.service
+        refreshed = handler._wake_agent_view(stale_item)
+        self.assertFalse(any(c.get('working') is True for c in refreshed['credentials']))
+        import wake_status as ws
+        ev = ws.evaluate(refreshed, {'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+                                     'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 6,
+                                     'poll_seconds': 60, 'status': 'awake', 'updated_at': rev_iso}, now=rev_ts)
+        self.assertEqual('no-working-credential', ev['wake_reason'])
+        self.assertEqual(rev_iso, ev['not_awake_since'])
 
 
 if __name__ == '__main__':

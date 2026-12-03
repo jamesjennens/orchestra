@@ -26,8 +26,12 @@ DIRECTORY = '.wake-metrics'
 FILENAME = 'episodes.json'
 MAX_ENTRIES = 500
 MAX_BYTES = 131072
-LOCK_BUDGET_SECONDS = 1.0  # matches wake_log.py:66
+LOCK_BUDGET_SECONDS = 10.0  # withstands multi-second fsync stalls under load (kittrial-5bb.637 r8)
 LOCK_POLL_SECONDS = 0.005
+
+
+class WakeMetricsUnreadable(OSError):
+    """Raised when an existing episodes.json cannot be read/parsed cleanly (never clobber history)."""
 
 EVENT_KINDS = (
     'assignment',
@@ -101,17 +105,22 @@ def _trim_entries(entries):
     return [], blob
 
 
-def _read_file_entries(path, *, dir_fd=None, leaf_name=None):
+def _read_file_entries(path, *, dir_fd=None, leaf_name=None, strict=False):
     import wake_status
     try:
         target = leaf_name if dir_fd is not None else str(path)
         if dir_fd is None and os.path.lexists(str(path)):
             wake_status._check_not_link(path)
         flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0)
-        fd = os.open(target, flags, **({'dir_fd': dir_fd} if dir_fd is not None else {}))
+        try:
+            fd = os.open(target, flags, **({'dir_fd': dir_fd} if dir_fd is not None else {}))
+        except FileNotFoundError:
+            return []
         try:
             st = os.fstat(fd)
             if wake_status._is_reparse_or_link(st) or not stat.S_ISREG(st.st_mode) or st.st_size > MAX_BYTES * 2:
+                if strict:
+                    raise WakeMetricsUnreadable('Refusing unreadable or oversized wake-metrics file: %s' % (path,))
                 return []
             chunks = []
             total = 0
@@ -124,6 +133,8 @@ def _read_file_entries(path, *, dir_fd=None, leaf_name=None):
                 total += len(chunk)
             raw = b''.join(chunks)
             if len(raw) > MAX_BYTES * 2:
+                if strict:
+                    raise WakeMetricsUnreadable('Wake-metrics file exceeds size limit: %s' % (path,))
                 return []
         finally:
             os.close(fd)
@@ -131,8 +142,14 @@ def _read_file_entries(path, *, dir_fd=None, leaf_name=None):
         doc = record_json.loads(raw.decode('utf-8'))
         if isinstance(doc, dict) and doc.get('schema') == SCHEMA and isinstance(doc.get('entries'), list):
             return [e for e in doc['entries'] if isinstance(e, dict)]
-    except (OSError, ValueError, UnicodeError):
-        pass
+        if strict:
+            raise WakeMetricsUnreadable('Malformed wake-metrics document: %s' % (path,))
+    except WakeMetricsUnreadable:
+        if strict:
+            raise
+    except (OSError, ValueError, UnicodeError) as err:
+        if strict:
+            raise WakeMetricsUnreadable('Unable to read wake-metrics file %s: %s' % (path, err)) from err
     return []
 
 
@@ -153,7 +170,7 @@ def _mutate_entries(project_dir, project_id, fn):
         lock_leaf = 'episodes.lock'
         lock_path = mdir / lock_leaf
         with _file_lock(lock_path, dir_fd=dir_fd, leaf_name=lock_leaf):
-            entries = _read_file_entries(path, dir_fd=dir_fd, leaf_name=FILENAME)
+            entries = _read_file_entries(path, dir_fd=dir_fd, leaf_name=FILENAME, strict=True)
             res, changed = fn(entries)
             if not changed:
                 return res
