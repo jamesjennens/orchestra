@@ -1476,7 +1476,7 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
 def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None,review_writes=None,
             independent_approval=False,coordinator_writes=False,owners=None,verified_web_authority=False,
             lanes_scope='all',provenance_writes=True,identity_names=None,comment_authority=None,
-            authority_state=None,git_observation=None,standards_context=None):
+            authority_state=None,git_observation=None,standards_context=None,rows=None):
     """``independent_approval``, ``coordinator_writes`` and ``owners`` are the slices
     6 and 7 settings and the project's actor -> principal map (kittrial-5bb.197),
     supplied by the endpoint; all default OFF/absent, so nothing changes for an
@@ -1507,8 +1507,14 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
         # kittrial-5bb.339: the export rows come from the generation-keyed cache when
         # the tracker has not committed since they were parsed (a write IS visible to
         # the next read: every write commits, so the key moves and the cache misses).
-        from read_cache import cached_export_rows
-        rows=cached_export_rows(path.parent.parent, path, run)
+        # kittrial-5bb.592 r5: ``rows`` given (the Agents page's direct read) skip ONLY the export read, and never
+        # touch the export cache (a partial set must not be cached as the project's export). Everything below is
+        # the same code over them.
+        if rows is None:
+            from read_cache import cached_export_rows
+            rows=cached_export_rows(path.parent.parent, path, run)
+        else:
+            rows=list(rows)
         from reserved_comments import RECORD_ANCHOR_LABELS
         rows=record_json.classify(rows,run,sorted(RECORD_ANCHOR_LABELS)+['gt:slot'], ['event','gate'])
         if summary_ids is not None:
