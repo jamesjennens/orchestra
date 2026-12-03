@@ -207,6 +207,20 @@ await section('latestLoad', async () => {
   out.latestLoad = { rows: rows(page).sort(), auditNote: by(page, 'data-audit-note').length, busy: page.attributes['aria-busy'] || null };
 });
 
+// -- codexrev S2: a batch drops the cached history of every agent it changed ----------------------------------------
+await section('historyAfterBatch', async () => {
+  const page = await open();
+  const historyReads = (aid) => calls.filter((c) => c.path === '/v1/agents/' + aid + '/history').length;
+  await openRow(page, 'agt_heron');
+  const before = historyReads('agt_heron');
+  const block = by(page, 'data-old-keys', 'agt_heron')[0];
+  const pending = by(block, 'data-action', 'revoke-old-keys')[0].dispatch('click');
+  await answer('Revoke'); await pending; await settle();
+  await by(page, 'data-action', 'close-panel')[0].dispatch('click'); await settle();
+  await openRow(page, 'agt_heron');
+  out.historyAfterBatch = { before, after: historyReads('agt_heron') };
+});
+
 // -- codexrev M2: a refresh never widens the revoke set ---------------------------------------------------------------
 await section('noWiden', async () => {
   const rook = () => agent('agt_rook', 'Rook', 'usr_admin', 'Admin', [

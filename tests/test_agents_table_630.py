@@ -98,6 +98,10 @@ class RevokeOldKeys(unittest.TestCase):
         # codexrev M4: k2 (older working) names k1, the newest working key of its scopes; k3 (dead) names none.
         self.assertEqual([{}, {'keep': 'k1'}], seen(self, 'revokeBoth')['bodies'])
 
+    def test_a_batch_drops_the_cached_history_of_the_agents_it_changed(self):
+        # codexrev S2: reopening the agent after its old keys were revoked reads its history again.
+        self.assertEqual({'before': 1, 'after': 2}, seen(self, 'historyAfterBatch'))
+
     def test_a_404_is_a_key_already_gone(self):
         self.assertEqual('0 revoked, 1 already gone, 0 refused', seen(self, 'revoke404'))
 
