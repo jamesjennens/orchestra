@@ -22,6 +22,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 KIT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(KIT))
@@ -194,7 +195,13 @@ class LanesRouteCase(ServerHarness):
     # -- the threshold is the page's argument ----------------------------------
     def test_the_threshold_reaches_the_one_read_and_the_flags_change_with_it(self):
         self.plant_coordination(operators=[self.ids['olive']])
-        self.plant_declared_wait(self.carl_task, self.ids['carl'])
+        age = 2 * 86400
+        stamp = self.plant_declared_wait(self.carl_task, self.ids['carl'], age_seconds=age)
+        instant = datetime.fromisoformat(stamp) + timedelta(seconds=age)
+        # The in-process backend passes the service clock to the board on each read.
+        clock = patch.object(self.service, '_now', return_value=instant.timestamp())
+        clock.start()
+        self.addCleanup(clock.stop)
 
         narrow = self.lanes(self.olive)
         self.assertEqual(200, narrow.status, narrow.data)

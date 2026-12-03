@@ -504,7 +504,9 @@ try {{
     machine: 'build-agent-0001.eu-west-1.compute.internal.example',
     notes: 'https://teams.microsoft.com/l/meetup-join/19%3ameeting_' + 'a'.repeat(90) + ' ' + 'a' + '\\u20dd'.repeat(60),
   }});
-  ctx.go('/agents'); await wait(600);
+  // kittrial-5bb.522 slice 3: Agents starts on the remembered project (Customer portal, visited above); Wren works
+  // in Invoice, so the check asks for every project.
+  ctx.go('/agents?project=all'); await wait(600);
   const wrenCard = document.querySelector('[data-agent="usr_wren"]');
   if (wrenCard) wrenCard.querySelectorAll('details').forEach((d) => {{ d.open = true; }});
   await wait(50);

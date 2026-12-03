@@ -1383,11 +1383,13 @@ class AgentPromptRouteCase(TeamHarness):
         work = (WEB / 'js' / 'views' / 'work.js').read_text(encoding='utf-8')
         self.assertIn("'Copy prompt for my agent'", work)
         self.assertIn('copyButton(p.label, p.text', work)
-        self.assertIn("'Add one on My agents'", work)
+        self.assertIn("'Add one on Agents'", work)            # kittrial-5bb.522 slice 3: My agents is Agents
         self.assertIn('agentPromptPanel(ctx, data)', work)
-        self.assertIn("'Grant one on My agents'", work)
+        self.assertIn("'Grant one on Agents'", work)
         agents = (WEB / 'js' / 'views' / 'agents.js').read_text(encoding='utf-8')
-        self.assertIn('ctx.api.updateAgent(agent.id, { projects: chosen })', agents)
+        # kittrial-5bb.522 slice 3 (R6): the projects form saves through the one helper, ctx.api.updateAgent(agentId, { projects }).
+        self.assertIn('saveAgentProjects(ctx, agent.id, chosen)', agents)
+        self.assertIn('ctx.api.updateAgent(agentId, { projects })', agents)
 
     def test_the_task_page_offers_the_respond_step(self):
         task = (WEB / 'js' / 'views' / 'task.js').read_text(encoding='utf-8')

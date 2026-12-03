@@ -120,6 +120,25 @@ export function suggestionsTable(suggestions) {
 // sentence says so); every cell is a text node, so a name or meaning with markup or bidi controls shows as written.
 const roles = (list) => (list || []).map((u) => `${u.area}@${u.minimum}`).join(', ');
 
+function attributionText(text, verified) {
+  if (!text) return '';
+  return verified === true ? text : `${text} [unverified]`;
+}
+
+function interfaceState(row) {
+  const parts = [`${row.lifecycle || ''} r${row.revision}`];
+  if (row.attribution) {
+    parts.push(`(${attributionText(row.attribution, row.attribution_verified)})`);
+  }
+  const pending = row.pending_draft;
+  if (pending && pending.revision !== undefined && pending.revision !== null
+      && (pending.revision !== row.revision || row.lifecycle !== 'draft')) {
+    const attr = attributionText(pending.attribution, pending.attribution_verified);
+    parts.push(`(pending draft r${pending.revision}${attr ? `: ${attr}` : ''})`);
+  }
+  return parts.join(' ');
+}
+
 export function interfacesTable(interfaces) {
   const part = interfaces || {};
   if (part.state !== 'ok') {
@@ -127,7 +146,7 @@ export function interfacesTable(interfaces) {
   }
   const items = part.items || [];
   const rows = items.map((row) => h('tr', { 'data-interface': row.key },
-    h('td', null, row.key), h('td', null, row.name || ''), h('td', null, `${row.lifecycle || ''} r${row.revision}`),
+    h('td', null, row.key), h('td', null, row.name || ''), h('td', null, interfaceState(row)),
     h('td', null, roles(row.providers)), h('td', null, roles(row.consumers)),
     h('td', null, (row.flags || []).join(', '))));
   return h('div', { class: 'stack' },

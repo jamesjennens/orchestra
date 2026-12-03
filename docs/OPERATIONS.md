@@ -3555,18 +3555,219 @@ feature does not authorize deployment or restoration of a live project.
 The program interface register uses native closed anchors and the shared record
 journal, not a second database. A configured operator may use
 `admin.py --root ROOT interface-apply PROGRAM --actor OPERATOR --file payload.json
-[--state PRIVATE_HTTP_STATE]`. Payloads are the shared `draft`
-(direct accepted first entry) or `accept` shapes, with interface content and F3
-acceptance. `--state` supplies current membership/accounts when program links were
-accepted by web owners; without it only operator-backed sides can be established.
+[--state PRIVATE_HTTP_STATE]`. Payloads are:
+
+- `draft`: direct-accepted revision 1 with interface content and F3 acceptance
+  (`acceptance_state: "accepted"` and `acceptance`). On an existing key or
+  `revision != 1`, `draft` is refused and directs the operator to `operation: "revise"`.
+- `revise`: draft revision `N+1` (`revision >= 2` and `expected_sha256` of the
+  latest stored revision, closed content shape with no F3 `acceptance`/
+  `acceptance_state` fields and no caller-supplied `author`/`attribution`). The
+  host operator writes the draft on behalf of the stored defining area; both the
+  native revision comment and the draft record record
+  `attribution: "written by host operator <OPERATOR> on behalf of area <AREA>"`,
+  visible in the register (`interface get`/`list`), the program view
+  (`interfaces` section `attribution`/`pending_draft`), and native history.
+  Unverified attribution (mismatching native author, area, or eligible host
+  operator standing) is flagged with an `unverified-attribution` warning in
+  register views and refused at acceptance. The active accepted revision remains
+  visible while the newer draft is pending; accepting the draft requires a
+  separate `accept` call with F3 evidence naming the draft's `revision` and
+  `record_sha256`.
+- `accept`: accepts a reviewed draft revision with F3 acceptance evidence,
+  producing the accepted successor revision (`revision + 1`).
+
+The acting `--actor` must be a plain (non-HTTP-shaped) configured host operator
+on `deployment.private.json`'s strict operator allowlist before any native read
+and again inside the final mutation lock. `admin.py` refuses reserved
+HTTP-shaped (`usr_*` / `agent_*`) and HTTP-look-alike `--actor` values before
+dispatch (`reserved_comments.refuse_http_actor`); live defining-area roles and
+`--state` apply to owner-backed program links and to stored drafts in the active
+unaccepted cycle that were proposed by web coordinators (who must still hold
+defining-area coordination authority at acceptance). Within the host operator
+trust boundary, a single configured host operator may run both `revise` and
+`accept` on the host (just as `draft` writes a direct-accepted revision 1 with
+F3 evidence); unlike web acceptance, `admin.py interface-apply` does not enforce
+two-person separation between host `revise` and host `accept`. `interface-apply`
+requires an initialized project (`.beads/metadata.json` present), refuses
+duplicate JSON keys in `--file`, and when `--state` is passed requires an
+existing regular file (never a symlink). In addition, `read_json_file`
+translates `RecursionError` on deeply nested JSON payloads to a clean
+`ValueError` before any write across all `admin.py` commands that read JSON
+through it (including `reference-apply` and `capability-apply`, while strict
+duplicate-key decoding remains scoped to `interface-apply`; other routes are
+tracked under `kittrial-5bb.627`). No new web, SSH, or cross-project grant is
+added. Exact retries with the same `operation_id`, actor, and bytes reconcile
+idempotently; fresh `operation_id`s targeting an already-written revision are
+refused without writing a new receipt, **except** for `accept` under
+`kittrial-5bb.424`:
+- **Lost receipt with matching live acceptance evidence:** a fresh `accept`
+  with matching `record_sha256` reconciles with **no native write** and writes
+  a replacement receipt.
+- **Inert earlier acceptance evidence** (for example after an acceptor
+  rotation): an eligible acceptor **appends a new acceptance comment**
+  (`interface-acceptance-v1` or the kind's acceptance record) for the existing
+  revision and writes a receipt — this is not a native no-op.
+
+By contrast, `retire` has no receipt-lost recovery exception: a fresh
+`operation_id`, a stale `record_sha256`, or a receipt-lost retry of an
+already-recorded retirement is refused, and the operator confirms the recorded
+retirement via `get`. Stuck receipts use
+`admin.py --root ROOT interface-reconcile`. Register views and the program
+view carry `attribution_verified` / `proposed_attribution_verified` (and
+`[unverified]` in the web table), which reflect whether the already-named
+attribution author is currently on the host operator allowlist without exposing
+the allowlist itself.
+
+### Interface attribution: one-way format, upgrade and rollback
+
+`attribution` on `interface-entry-v1` is a **one-way format addition** once the
+first host-operator `revise` is written in a program:
+
+1. **Before the first host-operator `revise` write:** take a coordinated backup
+   with `admin.py --root ROOT backup PROGRAM` and **copy that backup generation
+   aside** while preserving file timestamps (`cp -a`, or via
+   `admin.py --root ROOT backup-copy SAVED_DIR`). When copying manually, copy
+   only the exact directory `backups/PROGRAM` and its exact dot-suffixed
+   sidecars (whichever of `.coordination.json`,
+   `.coordination.last-complete.json`, `.http-operations.sqlite3`,
+   `.rooms.json`, `.rooms.last-complete.json`, `.standards.json`,
+   `.standards.last-complete.json`, and `.task-files` exist) — **never** use
+   `backups/PROGRAM*`, which also matches any sibling project whose name starts
+   with `PROGRAM` (for example `PROGRAM2`):
+   ```sh
+   mkdir -p "$SAVED_DIR"
+   cp -a "$ROOT/backups/$PROGRAM" "$SAVED_DIR/"
+   for suf in .coordination.json .coordination.last-complete.json \
+              .http-operations.sqlite3 .rooms.json .rooms.last-complete.json \
+              .standards.json .standards.last-complete.json .task-files; do
+     [ -e "$ROOT/backups/$PROGRAM$suf" ] && cp -a "$ROOT/backups/$PROGRAM$suf" "$SAVED_DIR/"
+   done
+   ```
+   Note that `backups/PROGRAM` holds only a single generation that every later
+   `backup` or `backup --all` run overwrites (see the backup section above), so
+   an uncopied pre-revise backup will be replaced by routine backups.
+2. **What breaks on downgrade:** A pre-`kittrial-pscp` kit enforces a closed
+   `ENTRY_FIELDS` set and fails closed on any anchor carrying `attribution`. It
+   classifies that anchor as `malformed`, drops the key from `interface list`,
+   and **refuses EVERY interface write in that program, including writes on
+   unrelated interface keys** (`stored_owner`/`accept` fail closed whenever any
+   anchor in the catalog is malformed).
+3. **Rollback choices:** Once an attributed revision exists in a program, an
+   operator has exactly two options:
+   - **Option A (keep this kit):** Stay on this kit (or upgrade back to it).
+   - **Option B (restore the preserved pre-revise backup into a new project,
+     BEFORE downgrading the kit):** Perform the restore, link re-pointing,
+     client cutover, and retirement of `PROGRAM` **before** downgrading the kit
+     binaries (so `restore-new` runs against the same kit generation that wrote
+     the sidecar and no live client or area points at the attributed `PROGRAM`
+     database after downgrade):
+     1. Pause routine backup timers and writes to `PROGRAM`. Because
+        `restore-new PROGRAM NEW_PROJECT` always restores from
+        `ROOT/backups/PROGRAM` — which by then holds a newer post-revise
+        generation — move aside the post-revise `backups/PROGRAM` and its exact
+        dot-suffixed sidecars (never `backups/PROGRAM*`, leaving sibling
+        projects such as `PROGRAM2` and lock files untouched), then copy the
+        saved pre-revise backup back into `ROOT/backups/` with `cp -a`
+        (preserving file timestamps so `restore-new`'s `mtime_ns` manifest
+        check matches cleanly):
+        ```sh
+        mkdir -p "$POST_REVISE_ASIDE"
+        mv "$ROOT/backups/$PROGRAM" "$POST_REVISE_ASIDE/"
+        for suf in .coordination.json .coordination.last-complete.json \
+                   .http-operations.sqlite3 .rooms.json .rooms.last-complete.json \
+                   .standards.json .standards.last-complete.json .task-files; do
+          [ -e "$ROOT/backups/$PROGRAM$suf" ] && mv "$ROOT/backups/$PROGRAM$suf" "$POST_REVISE_ASIDE/"
+        done
+        cp -a "$SAVED_DIR/$PROGRAM" "$ROOT/backups/"
+        for suf in .coordination.json .coordination.last-complete.json \
+                   .http-operations.sqlite3 .rooms.json .rooms.last-complete.json \
+                   .standards.json .standards.last-complete.json .task-files; do
+          [ -e "$SAVED_DIR/$PROGRAM$suf" ] && cp -a "$SAVED_DIR/$PROGRAM$suf" "$ROOT/backups/"
+        done
+        ```
+     2. Restore into a **new, unused project name** (`NEW_PROJECT`; a retired
+        project name is never reused), verify `interface get` / `interface list`
+        on `NEW_PROJECT` shows no attributed revision, and take a fresh backup
+        of `NEW_PROJECT`:
+        ```sh
+        python3 admin.py --root "$ROOT" restore-new "$PROGRAM" "$NEW_PROJECT"
+        python3 admin.py --root "$ROOT" backup "$NEW_PROJECT"
+        ```
+     3. Re-point every area's `program.member-of` link (`Program: NEW_PROJECT`)
+        — for example via `client.py ... --project AREA --actor OPERATOR ref revise --file ...`
+        followed by `admin.py --root "$ROOT" reference-apply AREA --actor OPERATOR --file ...`
+        with `operation: "accept"` (or via the web UI) — verify or re-apply any
+        `program.area.*` links added after the pre-revise backup, register
+        `NEW_PROJECT` in the web service if used, and point clients at
+        `NEW_PROJECT`.
+     4. **Retire the old project `PROGRAM`:** `PROGRAM` remains intact with the
+        attributed revision and its Dolt database is never deleted. Do **not**
+        run `PROGRAM` and `NEW_PROJECT` as two live trackers. Retire `PROGRAM`
+        so it is no longer served or backed up (`--force` is required because
+        `PROGRAM` is a working tracker; archive it in the web UI as well if
+        registered) and never reuse `PROGRAM`:
+        ```sh
+        python3 admin.py --root "$ROOT" retire-project \
+          --actor "$OPERATOR" \
+          --reason "Rolled back attributed interface revision into $NEW_PROJECT" \
+          --force "$PROGRAM"
+        ```
+     5. **Only after** steps 1–4 succeed and `NEW_PROJECT` is live with
+        `PROGRAM` retired, downgrade the kit binaries if needed.
+
+     **Restoring that backup loses every coordination write — including every
+     interface write — recorded in that program after that pre-revise backup.**
+4. **Why `void-record` cannot roll back an attributed revision:** The current
+   kit routes `interface-entry` and `interface-acceptance` comments to the
+   interface kind so `admin.py void-record` can void malformed interface
+   entries, but a well-formed attributed `interface-entry-v1` revision (and any
+   live acceptance evidence) is protected and cannot be stripped with
+   `void-record` to downgrade to a pre-`kittrial-pscp` kit.
+
+Example host `revise` payload (followed by a separate `accept` naming the draft's
+`revision` and `sha256` as `record_sha256`):
+
+```json
+{
+  "schema_version": 1,
+  "operation": "revise",
+  "operation_id": "iface-quotes-rev2",
+  "key": "iface.quotes.v1",
+  "revision": 2,
+  "expected_sha256": "<sha256-of-revision-1>",
+  "name": "Quotes",
+  "meaning": "Additive revision on behalf of area",
+  "owner_project": "area",
+  "owner": "person:maintainer",
+  "schema": {
+    "type": "repo-path",
+    "path": "schema.json",
+    "commit": "<40-hex-commit>",
+    "anchor": null,
+    "media_type": "application/schema+json",
+    "sha256": "<64-hex-schema-sha256>"
+  },
+  "compatibility": {"rule": "additive-within-major", "change": "additive"},
+  "replaces": null,
+  "state": "accepted",
+  "review_by": "2027-06-01",
+  "tags": []
+}
+```
+
+`--state` supplies current membership/accounts when program links were
+accepted by web owners or when stored proposers have HTTP-shaped actor ids;
+without it only operator-backed sides can be established.
 An otherwise active owner-backed admission with no loaded current authority
 view makes coverage incomplete and blocks retirement; it is not an inactive side.
 An accepted side whose acceptor is no longer an enabled owner also makes coverage incomplete; only a side actually withdrawn or never accepted is outside scope. The program project itself is included in the consumer inventory.
-The defining area is immutable for an existing entry, including its first and subsequent pending drafts. Revisions authorize against that stored area. Every acceptance and retirement, including receipt retries, rechecks all stored draft proposers against live defining-area roles, enabled accounts and, for agents, their current grant and its issuer. Web writes recheck the principal's own authority; a host actor label never grants
+The defining area is immutable for an existing entry, including its first and subsequent pending drafts. Revisions authorize against that stored area. Every acceptance and retirement, including receipt retries, rechecks all stored draft proposers against live operator allowlist membership or live defining-area roles, enabled accounts and, for agents, their current grant and its issuer. Web writes recheck the principal's own authority; a host actor label never grants
 coordinator permission. The new delegation scope is `interfaces`, not an expansion
 of an older reference/capability grant. Acceptance/retirement cannot fetch a URL or
-run a schema. Compatibility is unverified until the separately reviewed verifier
-slice ships.
+run a schema. Compatibility remains unverified unless a current configured verifier
+check proves the supported subset described in the compatibility hook section below.
+Acceptance itself never computes or promotes a schema compatibility claim.
 
 **One kit-wide lock order:** optional deployment semantic mutex
 (`.interface-mutations.lock`), then a project coordination lock, then the live
@@ -3638,9 +3839,176 @@ plans instead of pretending only the first entry exists. Keep normal private
 sidecar permissions. The deployment mutex file needs no restoration of ownership
 state. No schema cache, interface verifier or runtime registry is introduced here.
 
+### Offline interface compatibility checks
+
+An interface's declared `compatibility.change: additive` is contributor data. A
+trusted check compares the pinned schema bytes of two exact revisions; it does
+not promote the declaration. The register exposes the derived result as
+`compatibility` and `compatibility_evidence`. A supported break inside the same
+interface major reads `breaking-without-version`; an incomplete proof reads
+`compatibility-unverified`.
+
+Merge the following fields into this installation's existing
+`deployment.private.json` (the paths and identities below are examples):
+
+```json
+{
+  "verifiers": ["schema-checker"],
+  "interface_schema_repositories": {
+    "billing-area": "/srv/schema-repositories/billing"
+  },
+  "interface_verifier_bindings": {
+    "agent_0123456789abcdef": "schema-checker"
+  }
+}
+```
+
+The repository map is keyed by the interface's defining `owner_project`, not the
+calling program. It names a configured absolute local repository path. A report
+cannot choose that root. The verifier reads raw Git commit/tree/blob objects,
+checks their hash chain and the schema's SHA-256, and reads only the pinned
+relative path. It does not check out the tree, run schema extensions, filters or
+hooks, fetch objects, or follow a schema reference or URL. Partial/promisor clones,
+Git symlink/submodule entries, schema anchors/fragments and unavailable objects
+are unverified. Existing checkout edits do not change a pinned object.
+
+`operators` and `verifiers` remain native identity lists. An HTTP account/agent id
+belongs in `interface_verifier_bindings`, whose value names an eligible native
+verifier/operator. The authenticated service binds the actual HTTP author; the
+host CLI cannot impersonate that id. An agent additionally needs its current
+project grant, a live `interfaces` delegation, an enabled account/agent and the
+normal proposer/party checks. A delegation does not lift independence policy or
+allow an agent to verify a draft it wrote itself. An ambiguous party attribution
+under independence policy remains unverified. Removing the binding or its native
+issuer's authority invalidates the derived trust; transferring the binding to a
+different issuer needs a new check.
+The existing `verifiers remove` impact preview lists capability verification
+changes only; it does not enumerate these interface checks. Removing an issuer
+also makes checks through its interface bindings unverified unless that issuer
+still has operator authority. Review interface compatibility after a revocation.
+Local schema repositories and `interface_verifier_bindings` are installation
+configuration, outside the coordination sidecar's operators/verifiers lists.
+Retained native check records survive native backup, but a restored installation
+must deliberately configure its source roots and HTTP bindings before they can
+establish trust; restoring a record alone grants no authority.
+
+The check request contains exactly these fields:
+
+| Field | Value |
+| --- | --- |
+| `operation_id` | Stable identity for this attempt; use a new one for a new check |
+| `key` | One `iface.<name>.v<major>` key |
+| `old_revision`, `old_record_sha256` | The preceding reader-approved revision and its exact interface record hash |
+| `new_revision`, `new_record_sha256` | The current accepted record or current draft, and its exact interface record hash |
+| `direction` | `request` or `response` |
+| `decision_id` | The agent's delegation decision, otherwise `null` |
+
+The record hashes differ from the schema byte hashes in the schema pointers.
+A caller cannot skip an intervening approved revision to choose a more favourable
+baseline. A check of a draft is bound to that draft's hash; accepting it creates a
+new revision/hash and needs a new check. Public compatibility describes the
+accepted record when one exists. Neither a reported pass nor a check of another
+revision clears its drift.
+
+A native verifier/operator runs:
+
+```sh
+python3 admin.py --root ROOT interface-verify PROGRAM --actor schema-checker --file check.json
+```
+
+The host hook computes its result from the configured repository. It accepts no
+caller-supplied trusted classification. For an ordinary reported claim use
+`interface-report` with the same request and `--claimed additive|breaking|unknown`;
+that route always records untrusted data.
+
+The authenticated HTTP equivalents are
+`POST /v1/projects/PROGRAM/interfaces/KEY/verify` and `/report`. The route supplies
+`key` and the operation identity from the normal Idempotency-Key; submit the other
+request fields. `/report` additionally accepts `claimed`. `/verify` needs current
+coordination authority plus the configured verifier binding; an agent names its
+delegation in `decision_id`. `/report` needs ordinary record-writing membership
+and cannot grant trust. Neither route accepts actor, repository, result, proof or
+trusted-status overrides.
+
+An exact retry returns its existing immutable check record without a native
+write. Both HTTP replay caches run a read-only native evidence/current-caller-authority
+check first. Missing or voided evidence, stale revision hashes or an obsolete
+algorithm refuses the old success. Trusted checks additionally recheck source
+configuration, the exact verifier binding, and current verifier/delegation/party
+authority. Reports grant no verifier authority and remain untrusted. The read-only
+guard does not repair evidence. Use a new operation identity for
+a new authorized assessment; a lost delegation restriction is repaired by a fresh
+owner decision, as in the delegation recovery section. Existing damaged decisions
+stay inert.
+
+A trusted route can still report `unknown`: missing source objects/configuration
+or an unsupported schema never becomes additive. Configure a usable pinned local
+repository and retry with a new operation identity. URL pointers require a normal
+reviewed revision to a supported repo-path pointer before this hook can prove
+them. Reads inspect retained evidence and current authority/configuration; they
+do not fetch schemas or continuously reread Git object contents. Evidence binds
+algorithm version, both interface revision hashes, both schema digests/source
+commits, source proof and verifier binding. A changed pin/version/binding remains
+unverified until rechecked. Raw record `trusted` marks the producer route; the
+derived compatibility block is the current trust decision.
+
+#### Supported comparison subset
+
+For standalone `application/schema+json`, both roots explicitly name JSON Schema
+draft 2020-12. Supported assertions are one simple `type`, object
+`properties`/`required`/boolean `additionalProperties`, `enum` or `const`, homogeneous
+array `items`, numeric minimum/maximum and exclusive bounds, and string/array
+minimum/maximum lengths. Metadata is limited to `$schema`, title, description and
+`$comment`. Numeric comparisons accept JSON integers and finite binary-exact
+fractions such as `0.5`. An inexact decimal such as `0.1`, or a lexeme whose float
+conversion would change its value or turn it into an integer, is unknown.
+
+Request comparison proves that NEW accepts every value OLD accepted. Response
+comparison proves that OLD accepts every value NEW may return. An unqualified
+standalone JSON Schema additive flag requires both directions. A single directional
+proof remains visible as scoped evidence while the overall flag stays unverified.
+A break requires a checked bounded counterexample; failure to prove containment
+alone is unknown. Reasons include the direction and, for value counterexamples,
+a SHA-256 of the deterministic checked witness.
+
+For OpenAPI 3.1.0/3.1.1 JSON (`application/vnd.oai.openapi+json` or
+`application/vnd.oai.openapi`), the subset is static ASCII paths (letters, digits, slash, underscore, dot and hyphen), explicit HTTP methods,
+inline application/json request and response schemas from the subset above, and
+explicit numeric response status codes. Each operation is checked in both request
+and response directions. Added operations are supported; removed operations,
+new response statuses and newly required bodies are breaking where the supported
+contract proves that result. Parameters, templated paths, components, security,
+servers, headers, links, callbacks and other operation contexts are unknown.
+Duplicate operation IDs and changed SDK operation identifiers are also unknown.
+HEAD/TRACE, bodies on methods other than POST/PUT/PATCH, interim/no-body
+response statuses, repeated slashes and dot path segments remain unknown; this
+subset does not infer ambiguous HTTP body or path normalization semantics.
+Removing an explicit response status, including a non-2xx status, is breaking
+when the old request is reachable and a bounded witness satisfies that exact old
+response schema.
+Structural removals/new statuses need a bounded reachable value witness; an empty
+or unproved domain never invents a break.
+
+All `$ref`/`$dynamicRef` constructs, including local references, YAML, unknown
+assertions, unions/composition, mismatched dialects, duplicate JSON keys and
+ambiguous or invalid constructs remain unverified, even when otherwise unchanged.
+The whole pair is validated before a positive inference. Limits are 1 MiB per
+schema, 32 JSON nesting levels, 10,000 JSON nodes, 1,000 combined paths/operations
+and 10,000 comparison steps. Source proof additionally bounds path depth, object
+bytes/total bytes and elapsed Git-read time. Evidence text is bounded. Exhaustion
+is unknown, not an additive inference.
+
+The hook writes evidence and flags. Existing acceptance, retirement and program
+coverage rules continue to govern lifecycle changes.
+
 ## Review standards sidecar, `serving_repos`, and host trust boundary
 
 - **Deployment git object store (`serving_repos`):** In `deployment.private.json`, configure optional `"serving_repos": {"<pid>": "/abs/path/to/repo.git"}` (and optional `"serving_target_ref": {"<pid>": "refs/heads/main"}`) so R4 path/language applicability computes `git merge-base <target_ref_sha> <commit>` against `<commit>` without relying on author-supplied `base_commit`. Bundle deliveries validate `file:line` citations in a temporary bare repo serialized one-at-a-time via `<root>/.standards-bundle-fetch.lock` (and in-process semaphore) outside `<project>/.coordination.lock`, capped at `delivery_serve_max_bytes` with `protocol.allow=never` / `protocol.file.allow=always` and a 60-second git timeout.
 - **Sidecar backup and restore (`backups/<pid>.standards.json`):** `admin.py backup` writes `<project>/.standards/` into `backups/<pid>.standards.json` (keeping `.coordination.json`'s frozen path allowlist rollback-compatible), and `admin.py restore-new` restores it unless `--without-standards` is supplied.
 - **Host operator trust boundary:** `admin.py standards ...` (`put`, `rule-edit`, `draft-decide`, `set-gate`, `record-commit`, `waive`, `owner-departed`) trusts the host shell and checks `--actor` against configured operators. Agent worker lanes must never run as the kit user on the coordination host; connect agents only via the confined SSH `endpoint.py` or HTTP credentials.
+
+## Waiting list unreadable-task handling (`waits-unreadable`)
+
+- **Shared fail-visible reporting across `work lanes` and `waiting` (kittrial-5bb.613):** When a single task holds a comment with an unparseable `created_at` or a missing comment `id`, neither `work lanes` nor `waiting` / `waiting --metrics` fails the whole project read. Both surfaces use the same flag (`waits-unreadable`) and sanitized reason (`<task> comment <cid>: created_at is not ISO-8601` or `<task>: waits could not be read`, one printable line <=240 chars, never emitting the raw malformed timestamp). On `waiting` and `waiting --metrics`, unreadable tasks appear in the additive top-level `unreadable` list (`unreadable_count`, each entry carrying `task`, `title`, `status`, `lane`, `actor`, `flags`, and `waits_unreadable_reason`) outside `items`, `total`, `silent`, and metrics buckets; `waiting` excludes closed tasks while `waiting --metrics` includes closed tasks in `unreadable` because daily metrics span closed episodes. `own` scope sees only its own tasks (not broken tasks held by another lane), `--on-me` surfaces them to coordinators, the lane's owner, and the holder, `--all`/`--metrics` show all in scope, and `--role coordinator` shows them while other roles return `[]`.
+
 

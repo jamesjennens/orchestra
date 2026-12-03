@@ -2682,7 +2682,31 @@ person owner's live `record-acceptance` delegation scoped to **interfaces**;
 reference/capability delegations do not grant it. Both authority checks run again
 at the endpoint under its canonical write guard. A self-declared host actor is
 not proof of coordinator standing: SSH interface writes are refused. A configured
-operator uses `admin.py interface-apply` instead. The HTTP SDK provides
+host operator uses `admin.py interface-apply` instead: `operation: "draft"`
+writes a direct-accepted revision 1 with F3 evidence, `operation: "revise"`
+writes a draft revision `N+1` (`revision >= 2`, `expected_sha256` of the newest
+stored revision, no F3 fields) attributed
+`"written by host operator <OPERATOR> on behalf of area <AREA>"` in both the
+native revision comment and the draft record (visible in the register, the
+program view `interfaces` section as `attribution`/`pending_draft`, and native
+history), and `operation: "accept"` separately accepts a reviewed draft revision
+with F3 evidence naming `revision` and `record_sha256` (rechecking all stored
+draft proposers in the active unaccepted cycle against the current operator
+allowlist and defining-area authority, and requiring eligible non-HTTP host
+operator standing for any host-attributed draft). Only plain non-HTTP configured
+host operators run `admin.py interface-apply` (`usr_*`/`agent_*` actors are
+refused before dispatch). No new web, SSH, or cross-project grant is added;
+duplicate JSON keys are refused before any write, exact retries with the same
+`operation_id`, actor, and bytes reconcile idempotently while fresh operation
+IDs for an already-written revision are refused with no new receipt — except
+for `accept` under `kittrial-5bb.424`: when no prior accept receipt survives
+but matching live acceptance evidence exists, a fresh `accept` with matching
+`record_sha256` reconciles with no native write and writes a replacement
+receipt; when earlier acceptance evidence is inert (for example after acceptor
+rotation), an eligible acceptor appends a new acceptance comment for the
+existing revision and writes a receipt. By contrast, `retire` has no
+receipt-lost exception and refuses with a pointer to `get` — and stuck
+receipts use `admin.py interface-reconcile`. The HTTP SDK provides
 `list_interfaces`, `get_interface`, `propose_interface`, `revise_interface` and
 `accept_interface`; the SSH client recognizes `interface` and its read/help forms.
 
@@ -2744,4 +2768,12 @@ When a project has a standards register (`head.json` or `versions/` entry), `bri
   - `GET /v1/projects/{pid}/standards[?version=N]`, `PUT /v1/projects/{pid}/standards` (person session), `GET /v1/projects/{pid}/standards/versions`, `PATCH /v1/projects/{pid}/standards/rules/{rid}` (person session), `GET /v1/projects/{pid}/standards/drafts[?status=...]`, `POST /v1/projects/{pid}/standards/drafts` (`CAP_REVIEWS` or `CAP_TASKS`), `POST /v1/projects/{pid}/standards/drafts/{did}/decision` (person session), `PUT /v1/projects/{pid}/standards/gate` (person session + `CAP_COORDINATE`), `GET /v1/projects/{pid}/standards/commits/{commit}`, `POST /v1/projects/{pid}/standards/commits/{commit}` (`verify` credential or coordinator person session), `GET /v1/projects/{pid}/tasks/{tid}/waivers`, `POST /v1/projects/{pid}/tasks/{tid}/waivers` (person session), `GET /v1/projects/{pid}/tasks/{tid}/sign-off`, and `GET /v1/projects/{pid}/tasks/{tid}/sign-off.md`.
   - `POST /v1/projects/{pid}/worker-credentials` accepts `scopes: ["verify"]` from `owner` or `coordinator` (`CAP_COORDINATE`); a `verify` credential is closed to every route except `POST /v1/projects/{pid}/standards/commits/{commit}`.
   - `review` payloads (`request-changes`, `recommend`, `approve`) accept optional `checks`, `declared_tool`, `declared_model`, and (on `approve`) `adopt_recommendation`; `Kind: contribution-review-v1` and `Kind: review-recommendation-v1` tracker comments remain unchanged.
+
+## Waiting list and metrics (`waiting`)
+
+`waiting [--on-me | --all | --role ROLE] [--silent-hours N] [--limit N] [--offset N] [--json]` returns a JSON object (`schema_version: 1`) containing `project`, `actor`, `scope`, `filter`, `computed_at`, `silent_hours`, `total`, `overdue_count`, `silent_count`, `unreadable_count`, `items`, `silent`, `unreadable`, and `next_offset`. `waiting --metrics [--days N] [--json]` returns `schema_version`, `scope`, `days`, `computed_at`, `by_target`, `by_actor`, `unreadable_count`, and `unreadable`.
+
+- **Unreadable tasks (`waits-unreadable`, kittrial-5bb.613):** If a single task has an unparseable comment timestamp or a comment without an `id`, `waiting` and `waiting --metrics` still answer for all healthy tasks instead of raising. The unreadable task is excluded from `items`, `total`, `silent`, `by_target`, and `by_actor`, and is reported in the additive top-level `unreadable` list (with `unreadable_count`; each entry carries `task`, `title`, `status`, `lane`, `actor`, `flags`, and `waits_unreadable_reason`, matching the lanes board `work lanes` with `flags: ["waits-unreadable"]` and sanitized `waits_unreadable_reason` `<task> comment <cid>: created_at is not ISO-8601` or `<task>: waits could not be read`, one printable line <=240 chars, never the raw value). `waiting` excludes closed tasks, whereas `waiting --metrics` includes closed tasks in `unreadable` because daily metrics cover closed-task episodes (`include_closed_episodes=True`).
+- **Scoping of `unreadable`:** `scope: "own"` includes only the caller's own tasks (the waited-on lane does not see a broken task held by another lane); `--on-me` shows unreadable tasks to coordinators, the lane's owner, and the task holder; `--all` and `--metrics` show all unreadable tasks in scope; `--role coordinator` shows them, while other `--role` filters return `[]`.
+
 

@@ -109,6 +109,9 @@ class RecordSpec:
         self.read_receipt = values.pop('read_receipt', read_host_json)
         # Optional kind-specific check with the existing operation's replay context.
         self.check_accept_request = values.pop('check_accept_request', lambda *args: None)
+        # Optional opt-in so AnchoredKind.check_revision receives `reconciled` without
+        # changing proposal_records or requirement_records (kittrial-5bb.624).
+        self.check_revision_reconciled = values.pop('check_revision_reconciled', False)
         missing = [name for name in self.VALUES + self.HOOKS if name not in values]
         extra = sorted(set(values) - set(self.VALUES + self.HOOKS))
         if missing or extra:
@@ -543,7 +546,10 @@ def apply_native(payload, actor, run, project, spec, operator=False, operators=N
             raise ValueError('Native %s content mismatch' % spec.noun)
     revision, record = spec.build_record(payload, task, existing)
     spec.require_bound_key(task, payload, existing)
-    spec.check_revision(payload, revision, existing, record, task)
+    if getattr(spec, 'check_revision_reconciled', False):
+        spec.check_revision(payload, revision, existing, record, task, reconciled=reconciled)
+    else:
+        spec.check_revision(payload, revision, existing, record, task)
     spec.check_accept_request(payload, task, revision, existing, record, journal, prior, reconciled, row)
     bound = spec.check_acceptance(payload, existing, record, operator, row)
     # Durable F3 acceptance evidence: a second reserved machine record bound to the

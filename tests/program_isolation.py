@@ -44,6 +44,7 @@ PERSONAL_READS = (
 #: Every route handler whose pattern mentions "program", with the read above that covers it.
 PROGRAM_ROUTES = {'interfaces_list':'interfaces','interfaces_get':'interface-detail',
                   'interfaces_propose':'interfaces','interfaces_revise':'interfaces','interfaces_accept':'interfaces',
+                  'interfaces_verify':'interface-detail','interfaces_report':'interface-detail',
                   'program_links_read': 'program-links', 'notes_read': 'notes', 'notes_write': 'notes',
                   'notes_noted': 'notes', 'me_notes': 'me-notes', 'program_view_read': 'program'}
 
@@ -134,7 +135,8 @@ def assert_adoptions_hidden(test, request, program, area, missing, callers):
 #: What an interfaces section may carry (kittrial-5bb.467). A count of the areas left out is not among them: with one
 #: other area a count would name it.
 INTERFACES_KEYS = {'state', 'items', 'total', 'next_offset', 'complete', 'scope', 'note'}
-INTERFACE_ROW_KEYS = {'key', 'name', 'lifecycle', 'revision', 'replacement', 'flags', 'providers', 'consumers'}
+INTERFACE_ROW_KEYS = {'key', 'name', 'lifecycle', 'revision', 'replacement', 'attribution', 'attribution_verified', 'pending_draft', 'flags', 'providers', 'consumers'}
+PENDING_DRAFT_KEYS = {'revision', 'attribution', 'attribution_verified'}
 
 
 def assert_interfaces_section_hidden(test, section, hidden, label=''):
@@ -144,6 +146,8 @@ def assert_interfaces_section_hidden(test, section, hidden, label=''):
     test.assertLessEqual(set(section), INTERFACES_KEYS, label)
     for row in section.get('items') or []:
         test.assertEqual(INTERFACE_ROW_KEYS, set(row), label)
+        if row['pending_draft'] is not None:
+            test.assertEqual(PENDING_DRAFT_KEYS, set(row['pending_draft']), (label, row['key']))
         for side in ('providers', 'consumers'):
             for use in row[side]:
                 test.assertNotIn(use['area'], hidden, (label, row['key']))

@@ -3194,8 +3194,17 @@ revoked one that was wider then seeded the next renewal once nothing worked).
   `unconfirmed=true|false`. Filtering is applied on the service before building the
   bounded card response; Previous/Next controls fetch one page at a time. An existing
   client requesting `/v1/agents` without those parameters retains the full-list response.
+  Each paged response's `multiple_owners` flag describes the caller's whole visible
+  roster, independent of the page and scopes filter.
   The owning account's Save form and confirmation, and Set up folder confirmation, say when issuing a
   secret will confirm inferred scopes as stored scopes.
+- To measure the agents page, open the browser's Network panel and inspect
+  `Server-Timing` on the successful, authenticated `GET /v1/agents?limit=20`
+  response. The header reports milliseconds for `claiming` (the claiming setting),
+  `work` (the work snapshot) and `own` (the own-task projection). Each phase sums
+  distinct projects that passed the caller's live read checks. The header also shows
+  its reader the number of agent cards and authorized projects for that page.
+  Timing is available on paged 200 responses only.
 - The carried `agents.renewal-keeps-scopes` revision 3 proposal's `expected_sha256`
   identifies the accepted canonical revision 2 record
   (`382ef27503f577919935912952151d5b16576db13b44ec1827d183306fa63cd7`),
@@ -3858,10 +3867,20 @@ line separately and unconfined.
   in its detail, and it carries the
   same bounded `candidates` fall-through an ordinary held refusal carries. Claims made
   under a `<agent>/<label>` sub-label resolve to the owning `<agent>` record and count
-  together with `<agent>`'s own claims against its `claim_limit` and `hard_cap`. A
-  delivered
-  task (awaiting review or beyond) does not count, and the agent's own re-claim of a task
-  it already holds is not counted again. A person's own session actor is not limited.
+  together with `<agent>`'s own claims against its `claim_limit` and `hard_cap`. For a
+  claim or self-assignment of a task already assigned to the agent or its sub-label,
+  the stored assignment establishes that the request adds no held task. The gate
+  passes without reading the held set, and the tracker still decides whether the
+  operation is valid. For a new claim, a failed held read refuses it. If any
+  project's held read reports an incomplete result, one unknown row is added to
+  the active and total counts. Delivered work (awaiting review or beyond) stays
+  outside the count. A person's own session actor is exempt from the limit.
+  The per-agent gate applies only to HTTP claims and agent self-assignments. Host
+  and principal-bound SSH starts use the native bd update
+  ([`bd_dispatch`](../endpoint.py#L3707-L3708)).
+  The SSH wrapper prepares the endpoint launch with project and principal bindings
+  ([`endpoint_argv`](../ssh_forced_command.py#L325-L334)). HTTP PATCH accepts the statuses
+  `open` and `closed`, and HTTP clients claim through the claim route.
   A task whose latest checkpoint left an open blocker or dependency does not count
   against `claim_limit` itself: the documented order sends a lane the checkpoint left
   stuck on to other work, and that order has to be possible to follow. Blocked tasks DO

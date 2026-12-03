@@ -95,6 +95,24 @@ const boxes = (page, name) => { const root = block(page, name); return root ? Ob
 const shownNames = (page) => page.all((e) => e.tagName === 'H3').map((e) => e.textContent);
 async function open(ctx) { const page = await view.list(ctx); await settle(); return page; }
 
+// A caller with more than one page gets the filter answer in that page.
+// No speculative full-roster request and no reload.
+{
+  const me = who.alex.me;
+  const paged = [];
+  const ctx = { ...who.alex, api: { ...who.alex.api, agents: async (query) => {
+    paged.push(query || null);
+    return {
+      items: [{ id: 'agent_synthetic', owner: me.id, name: 'First page', projects: [],
+        enabled: true, scopes: ['read'], credentials: [] }],
+      total: 25, next_cursor: 'later', multiple_owners: false,
+    };
+  } } };
+  const page = await open(ctx);
+  out.pagedOwnerRequests = paged;
+  out.pagedOwnerMineFilter = page.all((element) => element.attributes['data-mine-filter'] !== undefined).length;
+}
+
 // kittrial-5bb.561: rows show their owner account plus the agent id; the Mine/All filter
 // (default Mine) shows only when the loaded rows carry more than one owner or the viewer
 // is a superuser; the disable hint needs has-act (last_seen_at), not history.
