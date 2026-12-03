@@ -1150,8 +1150,11 @@ class ProxyAwareSelfCheckCase(unittest.TestCase):
     def serve(self, kind, requests=None, certificate=None):
         import http.server
         page = self.PAGE
+        chunked = kind == 'chunked-oversize'
 
         class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1' if chunked else 'HTTP/1.0'
+
             def log_message(self, *args):
                 pass
 
@@ -1165,19 +1168,28 @@ class ProxyAwareSelfCheckCase(unittest.TestCase):
                     body, status, ctype = page, 503 if kind == 'html503' else 200, 'text/html'
                 elif kind == 'kit503':
                     body, status, ctype = b'{"error": {"code": "busy", "message": "The service is busy"}}', 503, 'application/json'
-                elif kind == 'oversize':
+                elif kind in ('oversize', 'chunked-oversize'):
                     body = json.dumps({'agent': {'id': 'a', 'name': 'Z' * (70 * 1024)}}).encode()
                     status, ctype = 200, 'application/json'
                 else:
                     body, status, ctype = b'{"agent": {"id": "a", "name": "Kestrel"}}', 200, 'application/json'
                 self.send_response(status)
                 self.send_header('Content-Type', ctype)
-                self.send_header('Content-Length', str(len(body)))
+                if chunked:
+                    self.send_header('Transfer-Encoding', 'chunked')
+                else:
+                    self.send_header('Content-Length', str(len(body)))
                 self.end_headers()
                 try:
-                    self.wfile.write(body)
+                    if chunked:
+                        for offset in range(0, len(body), 4096):
+                            chunk = body[offset:offset + 4096]
+                            self.wfile.write(('%x\r\n' % len(chunk)).encode('ascii') + chunk + b'\r\n')
+                        self.wfile.write(b'0\r\n\r\n')
+                    else:
+                        self.wfile.write(body)
                 except (BrokenPipeError, ConnectionResetError):
-                    if kind != 'oversize':
+                    if kind not in ('oversize', 'chunked-oversize'):
                         raise
 
         server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
@@ -1273,6 +1285,24 @@ class ProxyAwareSelfCheckCase(unittest.TestCase):
                     self.assertNotEqual(0, done.returncode)
                     self.assertIn('curl exit 63', done.stderr)
                     self.assertLess(len(done.stdout + done.stderr), 1024)
+
+    @unittest.skipUnless(os.name == 'posix' and BASH and shutil.which('curl'), 'needs local bash and curl')
+    def test_setup_documents_curl_limit_for_a_chunked_reply(self):
+        requests = []
+        done, _ = self.run_check('bash', self.serve('chunked-oversize', requests))
+        self.assertEqual([('/v1/agents/me', 'Bearer SECRET-XYZ-123')], requests)
+        self.assertNotIn('SECRET-XYZ-123', done.stdout + done.stderr)
+        version_line = subprocess.check_output(['curl', '--version'], text=True).splitlines()[0]
+        version = tuple(map(int, version_line.split()[1].split('.')[:2]))
+        if version >= (8, 4):
+            self.assertNotEqual(0, done.returncode)
+            self.assertIn('curl exit 63', done.stderr)
+        else:
+            self.assertEqual(0, done.returncode, done.stderr)
+            self.assertEqual(70 * 1024, len(json.loads(done.stdout)['agent']['name']))
+        docs = (ROOT / 'docs' / 'HTTP_DEPLOYMENT.md').read_text(encoding='utf-8')
+        self.assertTrue('Curl versions before 8.4 cannot enforce that size limit on a chunked reply.' in docs,
+                        'The curl diagnostic documentation must state the legacy chunked-response limit.')
 
     @unittest.skipUnless(os.name == 'posix' and BASH and OPENSSL and shutil.which('curl'),
                          'needs a POSIX shell, curl and OpenSSL')
