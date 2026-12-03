@@ -1054,7 +1054,7 @@ def wait_activity_marker(data,row):
     return activity_marker(newest,fields_digest(row))
 
 def comment_author_allowed(author, operators=None, owners=None, authority=None, project=None):
-    """Current coordinator/owner membership or configured host operator, never history."""
+    """Current coordinator/owner/superuser membership or configured host operator, never history."""
     from review_workflow import listed_operator_actor
     if listed_operator_actor(author, operators, owners):
         return True
@@ -1065,7 +1065,8 @@ def comment_author_allowed(author, operators=None, owners=None, authority=None, 
     members = (state.get('memberships') or {}).get(project) or {}
     user = users.get(author)
     if isinstance(user, dict):
-        return not user.get('disabled') and members.get(author) in ('owner', 'coordinator')
+        return (not user.get('disabled')
+                and (bool(user.get('superuser')) or members.get(author) in ('owner', 'coordinator')))
     agent_id = author.split('/', 1)[0]
     agent = agents.get(agent_id)
     if not isinstance(agent, dict) or not agent.get('enabled') or project not in (agent.get('projects') or []):
@@ -1075,7 +1076,8 @@ def comment_author_allowed(author, operators=None, owners=None, authority=None, 
     if not isinstance(user, dict) or user.get('disabled'):
         return False
     from http_authority import coordinator_grant_capabilities, ROLE_CAPABILITIES, CAP_COORDINATE
-    held = ROLE_CAPABILITIES.get(members.get(account), frozenset())
+    held = (ROLE_CAPABILITIES['owner'] if user.get('superuser')
+            else ROLE_CAPABILITIES.get(members.get(account), frozenset()))
     return CAP_COORDINATE in coordinator_grant_capabilities(state, {'agent_id': agent_id}, project, held)
 
 
