@@ -58,12 +58,15 @@ export function supersededKeys(raw, now = Date.now()) {
   for (const c of keys) {
     if (!works(c)) { out.push({ credential: c, kind: 'a', inUse: false, ticked: true }); continue; }
     const created = stamp(c.created_at);
-    const newer = working.some((n) => n !== c && sameScopes(n.scopes, c.scopes) && created !== null
+    const newer = working.filter((n) => n !== c && sameScopes(n.scopes, c.scopes) && created !== null
       && stamp(n.created_at) !== null && stamp(n.created_at) > created);
-    if (!newer) continue;
+    if (!newer.length) continue;
     const used = stamp(c.last_used);
     const inUse = used !== null && now - used < IN_USE_HOURS * 3600 * 1000;
-    out.push({ credential: c, kind: 'b', inUse, ticked: !inUse });
+    // codexrev M4: the key this revoke keeps, the newest working key of the same scopes. The revoke sends it and the
+    // server verifies it under its lock, so a key that stopped working meanwhile refuses the revoke (409).
+    const keep = newer.reduce((best, n) => (stamp(n.created_at) > stamp(best.created_at) ? n : best));
+    out.push({ credential: c, kind: 'b', inUse, ticked: !inUse, keep: keep.id });
   }
   return out;
 }

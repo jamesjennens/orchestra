@@ -828,8 +828,8 @@ export async function list(ctx) {
     if (button) button.disabled = true;
     const progress = h('span', { class: 'small muted', role: 'status', 'data-bulk-progress': 'revoke' });
     if (button && button.parentNode) button.parentNode.append(progress);
-    const report = await runBatch(entries.map((e) => ({ agent: fresh, credential: e.credential })),
-      (t) => ctx.api.revokeAgentCredential(t.agent.id, t.credential.id), { kind: 'revoke',
+    const report = await runBatch(entries.map((e) => ({ agent: fresh, credential: e.credential, keep: e.keep || null })),
+      (t) => ctx.api.revokeAgentCredential(t.agent.id, t.credential.id, t.keep), { kind: 'revoke',
         onProgress: (n, of) => { progress.textContent = `Revoking ${n} of ${of}…`; } });
     bulkReport = { kind: 'revoke', ...report };
     await load();
