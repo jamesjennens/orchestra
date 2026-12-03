@@ -221,3 +221,48 @@ def index_time(database_utc):
     from datetime import datetime, timedelta
     moment = datetime.strptime(database_utc[:19], '%Y-%m-%d %H:%M:%S') - timedelta(seconds=1)
     return moment.strftime('%Y-%m-%d %H:%M:%S')
+
+
+# -- running the batch (V3, PM a and f) ------------------------------------------------------------------------------
+class DirectReadFailed(Exception):
+    """One fixed sentence: the reason stays out of the message, because dolt's own text can name a DSN or worse."""
+
+    def __init__(self):
+        super().__init__('The direct read failed')
+
+
+#: The longest a direct read may take before the project falls back to the work path.
+READ_TIMEOUT_SECONDS = 20
+
+
+def dolt_argv(root):
+    """The dolt client's argv, as admin.sql builds it but with json results. The password is NOT here (V3)."""
+    import admin
+    port = str(admin.config(root).get('port') or '')
+    if not port.isdigit():
+        raise ValueError('The deployment port is not a number')
+    return [str(root / 'bin' / 'dolt'), '--host', '127.0.0.1', '--port', port, '--no-tls', '--user', 'root',
+            'sql', '--result-format', 'json']
+
+
+def run_batch(root, sql, timeout=READ_TIMEOUT_SECONDS):
+    """Run ``sql`` (on stdin) with the kit's own credentials (admin.environment: DOLT_CLI_PASSWORD) and parse the
+    tagged answers. Any failure raises DirectReadFailed and nothing of dolt's output or the cause travels with it."""
+    import subprocess
+    from pathlib import Path
+    root = Path(root)
+    failed = False
+    answer = None
+    try:
+        import admin
+        done = subprocess.run(dolt_argv(root), input=sql, env=admin.environment(root), cwd=str(root),
+                              capture_output=True, text=True, timeout=timeout)
+        if done.returncode != 0:
+            failed = True
+        else:
+            answer = parse_answer(done.stdout)
+    except Exception:                       # noqa: BLE001 - every cause becomes the same fixed refusal
+        failed = True
+    if failed or answer is None:
+        raise DirectReadFailed() from None
+    return answer
