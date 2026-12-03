@@ -1337,6 +1337,51 @@ def held_coordination_lock(path,shared=False):
         yield
 
 
+class RowsOnly(RuntimeError):
+    """A step of the direct read asked for native state; the caller falls back to the work path."""
+
+
+def work_over_rows(root,name,actor,args,rows,authority_config=None):
+    """The `work` read's answer over ROWS the caller already holds (kittrial-5bb.592 r5, the Agents page's direct read).
+
+    The settings are built as ``work_effect`` builds them for a `work` read without a bound key: the review-workflow
+    and provenance switches, the coordinator rules (and the owner registry only when a rule needs it), the operators,
+    the verifiers, the assignee display names and the comment-contact authority. The read holds the project's
+    coordination lock exactly as the `work` action does (``coordination_lock_shared``). The rows replace only the
+    export read (``work.execute(..., rows=...)``); a step that would need native state refuses (RowsOnly), and the
+    caller then uses the work path for this project.
+    """
+    path=project_dir(root,name)
+    if not path.is_dir():raise ValueError('Unknown project')
+    def run(argv):
+        raise RowsOnly('The direct read holds no native state')
+    runner=NativeRunner(run, project=path)
+    switch_warnings=[]
+    review_writes=configured_review_writes(root,warnings=switch_warnings)
+    from briefing import checkpoint_writes_enabled
+    provenance_writes=checkpoint_writes_enabled(root)
+    rules=configured_coordinator_rules(root,warnings=switch_warnings)
+    registry_rule='coordinator_writes' if rules['coordinator_writes'] else 'independent_approval'
+    owners=owner_loader(path,registry_rule) if (rules['coordinator_writes'] or rules['independent_approval']) else None
+    operators=configured_operators(root)
+    request={'project':name,'actor':actor,'action':'work','args':list(args)}
+    from work import execute as work_execute
+    with held_coordination_lock(path,shared=coordination_lock_shared(request,'work',list(args))):
+        return work_execute(path,actor,'work',list(args),{},runner,
+                            operators=operators,
+                            verifiers=configured_verifiers(root),
+                            review_writes=review_writes,
+                            provenance_writes=provenance_writes,
+                            independent_approval=rules['independent_approval'],
+                            coordinator_writes=rules['coordinator_writes'],
+                            owners=owners,
+                            verified_web_authority=False,
+                            lanes_scope='all',
+                            identity_names=assignee_display_names(root,path,authority_config),
+                            comment_authority=comment_contact_authority(root,path,operators,authority_config),
+                            rows=rows)
+
+
 def trace_answer(root,path,name,args,actor,authority_config=None,key_projects=None,by_service=False,project_path=None):
     """(answer, warnings) of one trace page (kittrial-5bb.425). Under a shared lock: the export from the read
     cache, the live membership (whose lines count: the round's publication line, the owner-only decision
