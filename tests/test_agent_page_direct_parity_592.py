@@ -19,8 +19,6 @@ import tests.test_coordinator_rules_endpoint as rules  # noqa: E402
 import agent_page_direct as direct  # noqa: E402
 
 ARGS = ['--limit', '100', '--offset', '0', '--json']
-#: The only payload values that may differ: the wall-clock moment each read was computed at (`computed_at`, stamped
-#: from time.gmtime() at read time: capability_records.py, proposal_records.py), not data.
 READER = 'http/read'
 
 
@@ -69,7 +67,8 @@ class Parity(rules.RulesHelpers, unittest.TestCase):
             elif a != b:
                 yield path, a, b
         found = list(diff(worked, direct_payload))
-        # Only the wall-clock moment each read was computed at may differ.
+        # Only the wall-clock moment each read was computed at may differ (`computed_at`, stamped from time.gmtime()
+        # at read time: capability_records.py, proposal_records.py); it is not data.
         self.assertEqual([], [d for d in found if not d[0].endswith('/computed_at')], found[:10])
 
     def test_the_direct_read_answers_what_work_answers(self):
