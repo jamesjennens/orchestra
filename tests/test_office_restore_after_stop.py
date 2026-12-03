@@ -48,6 +48,7 @@ BOOTSTRAP_LOG = os.path.join(ROOT, 'fake-dolt-bootstrap.jsonl')
 PID_FILE = os.path.join(ROOT, 'fake-dolt.pid')
 PIDS_LOG = os.path.join(ROOT, 'fake-dolt-pids.txt')
 SIGTERM_FLAG = os.path.join(ROOT, 'fake-dolt-sigterm.flag')
+SIGINT_SENT_FLAG = os.path.join(ROOT, 'fake-dolt-sigint-sent.flag')
 CLEAN_EXIT_FLAG = os.path.join(ROOT, 'fake-dolt-clean-exit.flag')
 
 
@@ -76,6 +77,17 @@ if 'sql-server' in args:
             stopping['active'] = True
             with open(SIGTERM_FLAG, 'w', encoding='utf-8') as f:
                 f.write(str(os.getpid()))
+            # kittrial-5bb.643 r2: bounded handshake - hold the stop window open
+            # until the test confirms SIGINT was sent, so the restore cannot
+            # finish before the signal lands (a signal to an exited child is
+            # silently discarded). Only tests that opt in via
+            # sigint_gate_seconds wait; on timeout the stop proceeds anyway
+            # (fail-visible, never a hang).
+            gate_seconds = float(behavior.get('sigint_gate_seconds', 0) or 0)
+            if gate_seconds > 0:
+                gate_until = time.monotonic() + gate_seconds
+                while not os.path.exists(SIGINT_SENT_FLAG) and time.monotonic() < gate_until:
+                    time.sleep(0.02)
             time.sleep(ignore_sigterm)
             with open(CLEAN_EXIT_FLAG, 'w', encoding='utf-8') as f:
                 f.write(str(os.getpid()))
@@ -230,13 +242,49 @@ def pid_alive(pid):
         return True
 
 
-def kill_pid(pid):
+def kill_pid(pid, marker=None):
+    """kittrial-5bb.643 r2: SIGKILL a leftover fake pid, but never a recycled one.
+
+    A pid the test watched exit can be reused by cleanup time; skip the signal
+    once the pid is confirmed gone, and when a marker is given only signal pids
+    whose /proc cmdline still names our fake (the scratch script path).
+    """
     if pid is None:
         return
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return
+    except PermissionError:
+        pass
+    if marker is not None:
+        try:
+            with open('/proc/%d/cmdline' % pid, 'rb') as fh:
+                cmdline = fh.read()
+        except OSError:
+            return  # cannot prove the pid is still our fake
+        if marker.encode('utf-8') not in cmdline:
+            return  # pid was recycled or never was the fake
     try:
         os.kill(pid, signal.SIGKILL)
     except OSError:
         pass
+
+
+def sigint_late_exit_note(root, dolt_pid, err):
+    """kittrial-5bb.643 r2: name the late-exit shape after SIGINT was sent.
+
+    Empty when stderr already carries the stop-window notice; otherwise the
+    signal never reached a live restore - it was discarded on an exited child
+    (test-process starvation past the DOLT_STOP_SECONDS SIGKILL escalation).
+    """
+    if 'was stopped while its temporary Dolt was being stopped' in err:
+        return ''
+    clean = (Path(root) / 'fake-dolt-clean-exit.flag').is_file()
+    return (' [kittrial-5bb.643 r2 late-exit shape: stderr has no stop-window notice, '
+            'so SIGINT never reached the live restore - discarded on the exited child '
+            'after starvation past the DOLT_STOP_SECONDS SIGKILL escalation '
+            '(fake clean-exit flag=%s, fake pid alive=%s)]' % (clean, pid_alive(dolt_pid)))
 
 
 def wait_for(predicate, timeout=15.0, interval=0.05):
@@ -333,6 +381,10 @@ class OfficeRuntimeMixin:
         script = self.root / 'bin' / 'dolt'
         script.write_text(FAKE_DOLT_SCRIPT.replace('__PYTHON__', sys.executable), encoding='utf-8')
         script.chmod(0o755)
+
+    def kill_fake_dolt(self, pid):
+        """kittrial-5bb.643 r2: cleanup kill scoped to our own fake's pid."""
+        kill_pid(pid, str(self.root / 'bin' / 'dolt'))
 
     def install_blocking_bd(self):
         script = self.root / 'bin' / 'bd'
@@ -620,7 +672,7 @@ class OfficeRestoreAfterStopTests(OfficeRuntimeMixin, unittest.TestCase):
         self.assertTrue(wait_for(lambda: marker.is_file() and (self.root / 'fake-dolt.pid').is_file(), timeout=15),
                         'restore-new did not reach add-project with temporary Dolt running')
         dolt_pid = int((self.root / 'fake-dolt.pid').read_text(encoding='utf-8').strip())
-        self.addCleanup(kill_pid, dolt_pid)
+        self.addCleanup(self.kill_fake_dolt, dolt_pid)
         self.assertTrue(pid_alive(dolt_pid))
 
         proc.terminate()
@@ -643,7 +695,7 @@ class OfficeRestoreAfterStopTests(OfficeRuntimeMixin, unittest.TestCase):
         self.assertTrue(wait_for(lambda: marker.is_file() and (self.root / 'fake-dolt.pid').is_file(), timeout=15),
                         'restore-new did not start temporary Dolt before SIGKILL')
         dolt_pid = int((self.root / 'fake-dolt.pid').read_text(encoding='utf-8').strip())
-        self.addCleanup(kill_pid, dolt_pid)
+        self.addCleanup(self.kill_fake_dolt, dolt_pid)
         self.assertTrue(pid_alive(dolt_pid))
         self.assertTrue(office_service._database_ready(self.root))
 
@@ -797,7 +849,7 @@ with mock.patch.object(admin, 'add_project', side_effect=fake_add), \\
         self.assertTrue(wait_for(lambda: sigterm_flag.is_file(), timeout=15),
                         'temporary Dolt did not enter its stop phase')
         dolt_pid = int(sigterm_flag.read_text(encoding='utf-8').strip())
-        self.addCleanup(kill_pid, dolt_pid)
+        self.addCleanup(self.kill_fake_dolt, dolt_pid)
         time.sleep(0.2)
         proc.terminate()
         out, err = proc.communicate(timeout=15)
@@ -869,7 +921,7 @@ with mock.patch.object(admin, 'add_project', side_effect=fake_add), \\
                                  and bool(list(self.root.glob('.restore-dolt-*.log'))), timeout=15),
                         'restore-new did not enter startup wait')
         dolt_pid = int((self.root / 'fake-dolt.pid').read_text(encoding='utf-8').strip())
-        self.addCleanup(kill_pid, dolt_pid)
+        self.addCleanup(self.kill_fake_dolt, dolt_pid)
         proc.terminate()
         proc.communicate(timeout=15)
         self.assertEqual(proc.returncode, 143)
@@ -900,7 +952,7 @@ except admin.TerminatedBySignal as exc:
                                  and bool(list(self.root.glob('.restore-dolt-*.log'))), timeout=15),
                         'direct temporary_office_dolt did not enter startup wait')
         dolt_pid = int((self.root / 'fake-dolt.pid').read_text(encoding='utf-8').strip())
-        self.addCleanup(kill_pid, dolt_pid)
+        self.addCleanup(self.kill_fake_dolt, dolt_pid)
         proc.terminate()
         proc.communicate(timeout=15)
         self.assertEqual(proc.returncode, 143)
@@ -1029,7 +1081,10 @@ except admin.TerminatedBySignal as exc:
 
     def test_pin_sigint_during_temporary_dolt_stop_names_sigint_and_keeps_warnings(self):
         """r3/r4 NOTE-C, NOTE-G, NOTE-A, NOTE-E: Ctrl-C during Dolt stop names (SIGINT), rewrites exit-3 authority text, and keeps end notes."""
-        self.set_fake_dolt_behavior(ignore_sigterm_seconds=3.5)
+        # kittrial-5bb.643 r2: sigint_gate_seconds arms the fake's bounded
+        # handshake - its SIGTERM handler holds the stop window open until the
+        # test writes the sigint-sent marker right after send_signal(SIGINT).
+        self.set_fake_dolt_behavior(ignore_sigterm_seconds=3.5, sigint_gate_seconds=10)
         before_http = self.state_path.read_bytes()
         # Plant a valid degraded backup-status.json to also pin NOTE-E (restore_degraded_note kept in stop window).
         backup_status = self.root / 'backups' / 'backup-status.json'
@@ -1085,21 +1140,26 @@ with mock.patch.object(admin, 'add_project', side_effect=fake_add), \\
                                  timeout=15),
                         'temporary Dolt did not enter its stop phase')
         dolt_pid = int(sigterm_flag.read_text(encoding='utf-8').strip())
-        self.addCleanup(kill_pid, dolt_pid)
+        self.addCleanup(self.kill_fake_dolt, dolt_pid)
         # kittrial-5bb.643: no fixed sleep before SIGINT - it only burned stop-window
         # margin. A signal sent to a restore that already exited is silently discarded
-        # on a dead child (the observed exit-3 flake), so that shape is named instead
-        # of misreporting a wrong pin; a repetition on a quiet host would mean the
-        # restore finishes its own stop before any signal can land - a product
-        # question, not test timing.
+        # on a dead child (the observed exit-3 flake). r2 closes the residual
+        # send-window race with the fake's bounded sigint gate: the restore cannot
+        # finish before the signal lands for any starvation the DOLT stop deadline
+        # itself outlives; this check now names only a restore that died before the
+        # stop window even opened, and the note after the send names the past-deadline
+        # shape, so every failure is a named one.
         self.assertIsNone(proc.poll(),
                           'the restore exited before SIGINT was sent (%r); the test '
                           'process was starved past the stop window (kittrial-5bb.643 '
                           'flake shape) - rerun on a quieter host'
                           % proc.returncode)
         proc.send_signal(signal.SIGINT)
+        sigint_sent = self.root / 'fake-dolt-sigint-sent.flag'
+        sigint_sent.write_text(str(time.time()), encoding='utf-8')
         _, err = proc.communicate(timeout=15)
-        self.assertEqual(proc.returncode, 130, 'expected SIGINT exit 130, got %r (stderr=%r)' % (proc.returncode, err))
+        self.assertEqual(proc.returncode, 130, 'expected SIGINT exit 130, got %r (stderr=%r)%s'
+                         % (proc.returncode, err, sigint_late_exit_note(self.root, dolt_pid, err)))
         expected_notice = (
             'The project dstsigint was restored, but restore-new was stopped while its temporary Dolt '
             'was being stopped (SIGINT): the HTTP state was NOT restored. To restore it, run '
@@ -1125,8 +1185,13 @@ with mock.patch.object(admin, 'add_project', side_effect=fake_add), \\
         # Clear degraded backup-status before plain restore-new check so expected stderr is exact.
         restore_backup_status()
 
-        # Plain restore-new (without --restore-http-state) on SIGINT during Dolt stop
-        (self.root / 'fake-dolt-sigterm.flag').unlink()
+        # Plain restore-new (without --restore-http-state) on SIGINT during Dolt stop.
+        # Clear the first phase's stop-window flags so the second fake's gate starts closed.
+        for stale_name in ('fake-dolt-sigterm.flag', 'fake-dolt-sigint-sent.flag',
+                           'fake-dolt-clean-exit.flag'):
+            stale = self.root / stale_name
+            if stale.exists():
+                stale.unlink()
         runner_plain = self.base / 'run_sigint_stop_plain.py'
         runner_plain.write_text('''import sys
 from unittest import mock
@@ -1151,15 +1216,18 @@ with mock.patch.object(admin, 'add_project', side_effect=fake_add), \\
                                  and sigterm_flag.read_text(encoding='utf-8').strip(),
                                  timeout=15))
         dolt_pid2 = int(sigterm_flag.read_text(encoding='utf-8').strip())
-        self.addCleanup(kill_pid, dolt_pid2)
+        self.addCleanup(self.kill_fake_dolt, dolt_pid2)
         self.assertIsNone(proc2.poll(),
                           'the second restore exited before SIGINT was sent (%r); the '
                           'test process was starved past the stop window '
                           '(kittrial-5bb.643 flake shape) - rerun on a quieter host'
                           % proc2.returncode)
         proc2.send_signal(signal.SIGINT)
+        sigint_sent2 = self.root / 'fake-dolt-sigint-sent.flag'
+        sigint_sent2.write_text(str(time.time()), encoding='utf-8')
         _, err2 = proc2.communicate(timeout=15)
-        self.assertEqual(proc2.returncode, 130, 'expected SIGINT exit 130, got %r (stderr=%r)' % (proc2.returncode, err2))
+        self.assertEqual(proc2.returncode, 130, 'expected SIGINT exit 130, got %r (stderr=%r)%s'
+                         % (proc2.returncode, err2, sigint_late_exit_note(self.root, dolt_pid2, err2)))
         self.assertEqual(
             err2.strip(),
             'The project dstsigintplain was restored, but restore-new was stopped while its temporary Dolt '
