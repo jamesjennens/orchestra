@@ -46,6 +46,9 @@ COMMENT_COLUMNS = ('id', 'issue_id', 'author', 'text', 'created_at')
 DEPENDENCY_COLUMNS = ('id', 'issue_id', 'type', 'created_at', 'created_by', 'metadata', 'thread_id',
                       'depends_on_issue_id', 'depends_on_wisp_id', 'depends_on_external')
 LABEL_COLUMNS = ('issue_id', 'label')
+#: Integer columns `bd export` leaves out when they are 0 (measured against `bd export --all` at the real shape).
+#: priority is NOT here: bd export writes priority 0.
+ZERO_OMITTED = frozenset(('compaction_level', 'ephemeral', 'is_template', 'no_history', 'pinned', 'timeout_ns'))
 DATETIME_COLUMNS = frozenset(('created_at', 'updated_at', 'closed_at', 'compacted_at', 'last_activity', 'due_at',
                               'defer_until', 'started_at'))
 
@@ -175,7 +178,7 @@ def _clean(record, columns, datetimes=DATETIME_COLUMNS):
     out = {}
     for column in columns:
         value = record.get(column)
-        if value is None or value == '':
+        if value is None or value == '' or (column in ZERO_OMITTED and value in (0, '0')):
             continue
         out[column] = _when(value) if column in datetimes else value
     return out
