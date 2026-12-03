@@ -2279,6 +2279,8 @@ class AgentsPageTests(RenewalScopeTests):
         self.assertEqual(0, done.returncode, done.stderr[-3000:])
         seen = json.loads(done.stdout.strip().splitlines()[-1])
         first = seen['first']
+        self.assertEqual([{'limit': 20, 'cursor': None, 'unconfirmed': 'false'}], seen['pagedOwnerRequests'])
+        self.assertEqual(0, seen['pagedOwnerMineFilter'])
         # kittrial-5bb.511: machine and notes are the owner's; empty fields show nothing; Notes is
         # a single-line input with the required hint; the folder form sends only changes, clears
         # stale errors, and shows refusals under the offending field; values render as text in <bdi>.
