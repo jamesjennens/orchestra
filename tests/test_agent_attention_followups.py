@@ -702,8 +702,11 @@ class NativeAttentionFollowups(held_stack.RealStackTests):
         for data, calls in self.native_scale_reads(self.seed_native_scale()):
             view = data['attention']
             self.assertEqual((250, 250), (view['counts']['claimed'], view['counts']['in_progress']))
-            self.assertEqual(4, len(calls))
-            self.assertEqual([False, True, True, True], ['--owner' in row['args'] for row in calls])
+            # kittrial-5bb.592 r4 (codexrev M2): one unfiltered `work --whole` read at offset 0 (up to 1,000 rows),
+            # then ONE owner-filtered read for the own tasks the truncated snapshot cannot vouch for.
+            self.assertEqual(2, len(calls))
+            self.assertEqual([False, True], ['--owner' in row['args'] for row in calls])
+            self.assertTrue(all('--whole' in row['args'] for row in calls))
             self.assertTrue(view['snapshot_truncated']); self.assertFalse(view['own_tasks_truncated'])
             self.assertTrue(view['actions_truncated']); self.assertEqual(h.AGENT_ACTION_LIMIT, len(data['next_actions']))
 
@@ -736,9 +739,13 @@ class NativeAttentionHiddenScale(NativeAttentionFollowups):
             return value
         with patch.object(self.backend,'_run',side_effect=recording):
             data=self.next();view=data['attention']
-        self.assertEqual(len(first),100)
-        self.assertTrue(all(x['review_state']=='awaiting-review' for x in first))
-        self.assertEqual([int(x[x.index('--offset')+1]) for x in calls if '--owner' not in x],[0,100])
+        # kittrial-5bb.592 r4 (codexrev M2): ONE unfiltered read at offset 0 holds the whole bound (1,000 rows); the
+        # 100 delivered rows come first (highest attention), and the unclaimed work follows in the same read.
+        self.assertEqual(len(first),1000)
+        self.assertTrue(all(x['review_state']=='awaiting-review' for x in first[:100]))
+        self.assertTrue(any(x.get('claimable') for x in first[100:]))
+        self.assertEqual([int(x[x.index('--offset')+1]) for x in calls if '--owner' not in x],[0])
+        self.assertTrue(all('--whole' in x for x in calls))
         self.assertEqual(sum('--owner' in x for x in calls),1)
         self.assertEqual(view['counts']['claimed'],0)
         self.assertGreaterEqual(view['counts']['claimable'],30)
