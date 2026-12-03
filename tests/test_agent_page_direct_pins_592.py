@@ -133,7 +133,7 @@ class DirectPins(attention.EndpointAttentionTests):
                 def run(action, project_id, actor, args, *rest, **kwargs):
                     return page(args[args.index('--offset') + 1])
 
-                def over_rows(root, name, actor, args, rows, authority_config=None):
+                def over_rows(root, name, actor, args, rows, authority_config=None, authority_state=None):
                     return page(args[args.index('--offset') + 1])
                 with patch.object(self.backend, '_run', side_effect=run):
                     worked = self.backend.review_queue(self.project, stop_if_over_bound=True)

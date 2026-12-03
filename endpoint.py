@@ -77,9 +77,10 @@ def owner_loader(path,rule):
     return load
 
 
-def comment_contact_authority(root, path, operators, authority_config=None):
-    """A lazy, per-read current membership/operator view for comment attention."""
-    cached = {}
+def comment_contact_authority(root, path, operators, authority_config=None, state=None):
+    """A lazy, per-read current membership/operator view for comment attention. ``state``: the authority document the
+    caller already parsed for this read (kittrial-5bb.592 r5), used instead of reading it again."""
+    cached = {} if state is None else {'state': state}
     def ownership():
         if 'owners' not in cached:
             try:
@@ -841,7 +842,7 @@ def reserved_actors(root,path,rows=False,own=()):
         names['authors']=sorted(tracker_actors(root,path,None if rows is True else rows,own))
     return names
 
-def assignee_identities(root,path,authority_config=None,web_state=True):
+def assignee_identities(root,path,authority_config=None,web_state=True,state=None):
     """The identities an assignee display name may be resolved against (kittrial-5bb.333).
 
     ``{'entries': [{'actor', 'name', 'kind'}, ...], 'complete': bool}``. The project's
@@ -860,8 +861,10 @@ def assignee_identities(root,path,authority_config=None,web_state=True):
     for record in ((registry or {}).get('records') or {}).values():
         if isinstance(record,dict):
             entries.append({'actor':record.get('actor'),'name':record.get('name'),'kind':'session'})
-    state=None
-    if web_state:
+    # ``state``: the authority document the caller already parsed for this read (kittrial-5bb.592 r5).
+    if not web_state:
+        state=None
+    elif state is None:
         store=authority_config.store if authority_config is not None else (root/'http-state.json')
         try:
             import http_authority
@@ -892,14 +895,14 @@ def assignee_identities(root,path,authority_config=None,web_state=True):
                             'name':credential.get('name'),'kind':'worker'})
     return {'entries':entries,'complete':complete}
 
-def assignee_display_names(root,path,authority_config=None):
+def assignee_display_names(root,path,authority_config=None,state=None):
     """``{actor id: display name}`` for LABELS only (kittrial-5bb.333).
 
     Actor -> name. It is used to render ``NAME (ACTOR id)`` now that an assignment stores
     the actor id; it is never consulted for an ownership, claim or move decision. No
     tracker read: the identities come from the registry and the live authority document.
     """
-    found=assignee_identities(root,path,authority_config)
+    found=assignee_identities(root,path,authority_config,state=state)
     return {entry['actor']:entry['name'] for entry in found['entries']
             if isinstance(entry.get('actor'),str) and entry.get('actor')
             and isinstance(entry.get('name'),str) and entry.get('name')}
@@ -1341,7 +1344,7 @@ class RowsOnly(RuntimeError):
     """A step of the direct read asked for native state; the caller falls back to the work path."""
 
 
-def work_over_rows(root,name,actor,args,rows,authority_config=None):
+def work_over_rows(root,name,actor,args,rows,authority_config=None,authority_state=None):
     """The `work` read's answer over ROWS the caller already holds (kittrial-5bb.592 r5, the Agents page's direct read).
 
     The settings are built as ``work_effect`` builds them for a `work` read without a bound key: the review-workflow
@@ -1349,7 +1352,8 @@ def work_over_rows(root,name,actor,args,rows,authority_config=None):
     the verifiers, the assignee display names and the comment-contact authority. The read holds the project's
     coordination lock exactly as the `work` action does (``coordination_lock_shared``). The rows replace only the
     export read (``work.execute(..., rows=...)``); a step that would need native state refuses (RowsOnly), and the
-    caller then uses the work path for this project.
+    caller then uses the work path for this project. ``authority_state``: the live authority document the caller
+    parsed ONCE for the whole page, used here instead of a parse per project.
     """
     path=project_dir(root,name)
     if not path.is_dir():raise ValueError('Unknown project')
@@ -1377,8 +1381,9 @@ def work_over_rows(root,name,actor,args,rows,authority_config=None):
                             owners=owners,
                             verified_web_authority=False,
                             lanes_scope='all',
-                            identity_names=assignee_display_names(root,path,authority_config),
-                            comment_authority=comment_contact_authority(root,path,operators,authority_config),
+                            identity_names=assignee_display_names(root,path,authority_config,state=authority_state),
+                            comment_authority=comment_contact_authority(root,path,operators,authority_config,
+                                                                        state=authority_state),
                             rows=rows)
 
 

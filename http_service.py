@@ -6151,14 +6151,15 @@ class EndpointBackend:
             found[pid] = (path, database, direct.context_fingerprint(root, path))
         return {pid: entry for pid, entry in found.items() if len(owners[entry[1]]) == 1}
 
-    def _direct_snapshot(self, project_id, rows):
+    def _direct_snapshot(self, project_id, rows, authority_state=None):
         """The queue snapshot over the direct read's rows, by the work code (endpoint.work_over_rows), paged and
         bounded exactly as agent_snapshot pages the work path (the same loop), and the closed rows it kept."""
         import endpoint
         from http_authority import AuthorityConfig
         config = AuthorityConfig(self.authority_store, self.authority_lock, self.actor_namespace)
         snapshot = self._paged_queue(project_id, lambda args: endpoint.work_over_rows(
-            Path(self.root), project_id, self.actor_namespace + '/read', args, rows, authority_config=config), True)
+            Path(self.root), project_id, self.actor_namespace + '/read', args, rows, authority_config=config,
+            authority_state=authority_state), True)
         kept = [item['id'] for item in snapshot['items']
                 if item.get('status') == 'closed' and isinstance(item.get('id'), str)]
         return snapshot, kept
@@ -6186,12 +6187,20 @@ class EndpointBackend:
             clock = answer['_/clock'][0]['t']
         except (direct.DirectReadFailed, KeyError, IndexError, TypeError):
             return results
+        # The live authority document, parsed ONCE for every project's work read (not up to twice per project).
+        try:
+            import http_authority
+            authority_state = http_authority.read_state(self.authority_store)
+        except Exception:                       # noqa: BLE001 - each read then reads it itself, as the work path does
+            authority_state = None
+        if not isinstance(authority_state, dict):
+            authority_state = None
         for pid, database in chosen:
             guard = answer.get('%s/guard' % pid)
             if not direct.guard_matches(index[pid], guard):
                 continue
             try:
-                snapshot, kept = self._direct_snapshot(pid, direct.export_rows(answer, pid))
+                snapshot, kept = self._direct_snapshot(pid, direct.export_rows(answer, pid), authority_state)
             except Exception:                   # noqa: BLE001 - any failure: the work path for this project
                 continue
             results[pid] = snapshot
