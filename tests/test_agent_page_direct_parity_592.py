@@ -12,6 +12,7 @@ import json
 import secrets
 import sys
 import unittest
+import unittest.mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -113,6 +114,20 @@ class Parity(rules.RulesHelpers, unittest.TestCase):
         rows, via_direct, _ = self.direct_path({'t': t, 'closed_open': closed_kept})
         self.assert_same(worked, via_direct)
 
+
+    def test_a_given_authority_state_is_used_and_not_read_again(self):
+        import http_authority
+        self.deployment(review_workflow_writes=True)
+        self.task('Given state, open', assignee='worker')
+        answer = direct.run_batch(self.root, direct.build_batch([('pp', 'pp')], {'pp': {'t': '1970-01-01 00:00:00',
+                                                                                      'closed_open': []}}))
+        rows = direct.export_rows(answer, 'pp')
+        endpoint = rules.fixture.endpoint
+        plain = endpoint.work_over_rows(self.root, 'pp', READER, list(ARGS), rows)
+        state = http_authority.read_state(self.root / 'http-state.json') if (self.root / 'http-state.json').exists() else {}
+        with unittest.mock.patch.object(http_authority, 'read_state', side_effect=AssertionError('read again')):
+            given = endpoint.work_over_rows(self.root, 'pp', READER, list(ARGS), rows, authority_state=state)
+        self.assertEqual([r['task'] for r in plain['items']], [r['task'] for r in given['items']])
 
 if __name__ == '__main__':
     unittest.main()

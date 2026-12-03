@@ -11,6 +11,7 @@
 import json
 import sys
 import unittest
+import unittest.mock
 from collections import Counter
 from pathlib import Path
 
@@ -112,6 +113,30 @@ class DirectPage(held.Members, fixes.Harness, rb.RealBdLabelAliasTests):
         self.assertIs(False, damaged['complete'])
         self.assertGreaterEqual(counts.get('work', 0), 1)
         self.assertIs(True, self.page()[0]['complete'])
+
+    def test_a_direct_read_parses_the_authority_document_once(self):
+        # The display names and the comment-contact check each read the live authority document (3 MB at the real
+        # shape, 0.03 s a parse; 18 parses for ten projects). A direct read parses it once and hands that one state to
+        # every project's work read.
+        import endpoint
+        import http_authority
+        self.page()
+        real_read, real_over = http_authority.read_state, endpoint.work_over_rows
+        calls, given = [], []
+
+        def over(*args, **kwargs):
+            given.append(kwargs.get('authority_state'))
+            return real_over(*args, **kwargs)
+        with unittest.mock.patch.object(http_authority, 'read_state',
+                                        side_effect=lambda *a, **k: calls.append(a) or real_read(*a, **k)), \
+                unittest.mock.patch.object(endpoint, 'work_over_rows', side_effect=over):
+            data, counts = self.page()
+        self.assertIs(True, data['complete'])
+        self.assertEqual(0, counts.get('work', 0), counts)
+        self.assertLessEqual(len(calls), 1, calls)
+        self.assertTrue(given)
+        self.assertTrue(all(isinstance(state, dict) for state in given), given)
+        self.assertEqual(1, len({id(state) for state in given}))
 
     def sql(self, statement):
         done = self.bd('sql', statement)
