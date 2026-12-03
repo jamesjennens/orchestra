@@ -221,24 +221,28 @@ class WakePathProjectionTests(ServerHarness):
                              self._wake_payload(status='not-awake', reason=None), token=w_tok)
         self.assertEqual(422, rbad2.status, rbad2.data)
 
-        # 4. Lock contention -> 503 with Retry-After
-        wstore = self.service.__dict__['_wake_status_store']
-        old_budget = wstore.lock_budget
-        wstore.lock_budget = 0.05
-        lock_path = self.service.store.path.parent / 'wake-status' / f'{w_aid}.lock'
-        import fcntl
-        lfd = open(lock_path, 'a+b')
+        # 4. Lock contention -> 503 with Retry-After (POSIX flock)
         try:
-            fcntl.flock(lfd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            rbusy = self.request('POST', '/v1/agents/me/wake-status',
-                                 self._wake_payload(watching=False, status='not-awake', reason='watch-off'),
-                                 token=w_tok)
-            self.assertEqual(503, rbusy.status, rbusy.data)
-            self.assertEqual('15', rbusy.headers.get('retry-after'))
-        finally:
-            fcntl.flock(lfd.fileno(), fcntl.LOCK_UN)
-            lfd.close()
-            wstore.lock_budget = old_budget
+            import fcntl
+        except ImportError:
+            fcntl = None
+        if fcntl is not None:
+            wstore = self.service.__dict__['_wake_status_store']
+            old_budget = wstore.lock_budget
+            wstore.lock_budget = 0.05
+            lock_path = self.service.store.path.parent / 'wake-status' / f'{w_aid}.lock'
+            lfd = open(lock_path, 'a+b')
+            try:
+                fcntl.flock(lfd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                rbusy = self.request('POST', '/v1/agents/me/wake-status',
+                                     self._wake_payload(watching=False, status='not-awake', reason='watch-off'),
+                                     token=w_tok)
+                self.assertEqual(503, rbusy.status, rbusy.data)
+                self.assertEqual('15', rbusy.headers.get('retry-after'))
+            finally:
+                fcntl.flock(lfd.fileno(), fcntl.LOCK_UN)
+                lfd.close()
+                wstore.lock_budget = old_budget
 
         # 5. Explicit & settings-derived NOT AWAKE reasons surface on GET /v1/agents/{aid}
         for payload, expected_reason in [
@@ -776,6 +780,105 @@ class WakePathR2SidecarFilesTests(unittest.TestCase):
             self.assertTrue(wrote)
             self.assertTrue(rec['watching'])
             self.assertTrue(b.read('a')['watching'])
+
+
+class WakePathR2MetricsAndUpgradeTests(ServerHarness):
+    """Fail-on-r1 regression tests for codexrev M10 (committed dedup + polled dispatch), M13 (mixed upgrade wait), and S3 (no-op skips write)."""
+
+    _setup_project_and_agents = WakePathProjectionTests._setup_project_and_agents
+
+    def test_m10_idempotent_comment_replay_records_once_and_dispatch_requires_poll(self):
+        import tempfile, wake_metrics as wm
+        admin, pid, (w_aid, w_actor, w_tok), _, _, _ = self._setup_project_and_agents()
+        tid = f'{pid}-m10-c'
+        self.backend.state['tasks'][tid] = {
+            'id': tid, 'project_id': pid, 'title': 'M10 task',
+            'status': 'in_progress', 'assignee': w_actor, 'review_state': 'none',
+        }
+        replies = [
+            self.request('POST', f'/v1/projects/{pid}/tasks/{tid}/comments',
+                         {'text': 'Idempotent direction'}, token=admin, key='m10-idem-1')
+            for _ in range(2)
+        ]
+        self.assertEqual([201, 201], [r.status for r in replies])
+        self.assertEqual(replies[0].data['comment']['id'], replies[1].data['comment']['id'])
+        ms = self.request('GET', f'/v1/projects/{pid}/wake-metrics', token=admin)
+        self.assertEqual(200, ms.status, ms.data)
+        self.assertEqual(1, ms.data['by_kind']['comment-or-note']['count'])
+
+        # Dispatch must NOT stamp unpolled episode or pre-event timestamp; MUST stamp polled episode in order
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            wm.record_event(root, project='p', task='t1', agent_id='a', event_kind='assignment',
+                            t_event='2026-12-01T10:00:00Z', episode_id='ep-1')
+            # Deduplication on identical episode_id
+            wm.record_event(root, project='p', task='t1', agent_id='a', event_kind='assignment',
+                            t_event='2026-12-01T10:00:00Z', episode_id='ep-1')
+            self.assertEqual(1, len(wm.load_entries(root, 'p')))
+            # Unpolled + old timestamp -> 0 stamped
+            self.assertEqual(0, wm.mark_dispatched(root, project='p', agent_id='a', t_dispatched='2026-12-01T09:55:00Z'))
+            self.assertEqual(0, wm.mark_dispatched(root, project='p', agent_id='a', t_dispatched='2026-12-01T10:05:00Z'))
+            self.assertIsNone(wm.load_entries(root, 'p')[0]['t_dispatched'])
+            # Poll at 10:01 -> old dispatch at 10:00:30 still ignored, dispatch at 10:02 stamps!
+            self.assertEqual(1, wm.mark_polled(root, project='p', agent_id='a', tasks=['t1'], t_polled='2026-12-01T10:01:00Z'))
+            self.assertEqual(0, wm.mark_dispatched(root, project='p', agent_id='a', t_dispatched='2026-12-01T10:00:30Z'))
+            self.assertEqual(1, wm.mark_dispatched(root, project='p', agent_id='a', t_dispatched='2026-12-01T10:02:00Z'))
+            self.assertEqual('2026-12-01T10:02:00.000Z', wm.load_entries(root, 'p')[0]['t_dispatched'])
+
+    def test_m13_mixed_upgrade_multi_project_coordinator_wait(self):
+        import http_service, waiting
+        from types import SimpleNamespace
+        # Baseline 4e3e4c79 coordinator_view omits optional 'agent-not-awake' group
+        base_triggers = {k: [] for k in waiting.COORDINATOR_TRIGGERS if k != 'agent-not-awake'}
+        base_view = {'schema': waiting.WAIT_SCHEMA, 'form': 'coordinator',
+                     'triggers': base_triggers, 'items': [], 'fingerprint': waiting.digest({'triggers': {}})}
+        handler = SimpleNamespace(
+            backend=SimpleNamespace(coordinator_wait=lambda *a, **kw: dict(base_view)),
+            service=SimpleNamespace(check_authority=lambda *a: None, _now=lambda: 1800000000),
+            _notes_waking=lambda p: [], _fold_notes=lambda *a: None, WAIT_TIMEOUT_MAX=60,
+        )
+        ctx = SimpleNamespace(principal=None)
+        for projects in (['p'], ['p', 'q']):
+            with self.subTest(projects=projects):
+                view = http_service.ApiHandler._coordinator_pass(handler, ctx, {'id': 'a', 'projects': projects}, 15, False, None)
+                self.assertEqual([], view['items'])
+        # Missing a REQUIRED group MUST still raise KeyError
+        broken = dict(base_view, triggers={k: v for k, v in base_triggers.items() if k != 'awaiting-review'})
+        handler_bad = SimpleNamespace(
+            backend=SimpleNamespace(coordinator_wait=lambda *a, **kw: dict(broken)),
+            service=handler.service, _notes_waking=lambda p: [], _fold_notes=lambda *a: None, WAIT_TIMEOUT_MAX=60,
+        )
+        with self.assertRaises(KeyError):
+            http_service.ApiHandler._coordinator_pass(handler_bad, ctx, {'id': 'a', 'projects': ['p', 'q']}, 15, False, None)
+
+    def test_s3_throttled_status_and_noop_metrics_skip_disk_writes(self):
+        import os, tempfile, wake_metrics as wm
+        from unittest.mock import patch
+        _, pid, (_, _, w_tok), _, _, _ = self._setup_project_and_agents()
+        body = {
+            'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+            'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 6,
+            'poll_seconds': 60, 'status': 'awake', 'last_wake_at': '2026-12-01T10:05:00Z',
+        }
+        with patch.object(wm, 'mark_dispatched', return_value=0) as mark:
+            r1 = self.request('POST', '/v1/agents/me/wake-status', body, token=w_tok)
+            r2 = self.request('POST', '/v1/agents/me/wake-status', body, token=w_tok)
+        self.assertEqual([200, 200], [r1.status, r2.status])
+        self.assertEqual([True, False], [r1.data['wrote'], r2.data['wrote']])
+        self.assertEqual(1, mark.call_count)
+
+        # Direct no-op metrics mutations MUST NOT call os.replace
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            wm.record_event(root, project='p', task='t1', agent_id='a', event_kind='assignment',
+                            t_event='2026-12-01T10:00:00Z', episode_id='ep-s3')
+            with patch.object(os, 'replace', wraps=os.replace) as rep:
+                self.assertEqual(0, wm.mark_polled(root, project='p', agent_id='a', tasks=['other'], t_polled='2026-12-01T10:01:00Z'))
+                self.assertEqual(0, wm.mark_dispatched(root, project='p', agent_id='a', t_dispatched='2026-12-01T10:02:00Z'))
+                wm.record_event(root, project='p', task='t1', agent_id='a', event_kind='assignment',
+                                t_event='2026-12-01T10:00:00Z', episode_id='ep-s3')
+                self.assertEqual(0, rep.call_count)
+
 
 
 

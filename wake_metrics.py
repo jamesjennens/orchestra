@@ -134,14 +134,15 @@ def _read_file_entries(path, *, dir_fd=None, leaf_name=None):
 
 
 def _mutate_entries(project_dir, project_id, fn):
-    """Apply ``fn(entries) -> result`` under lock to disk (if ``project_dir``) or in-memory store."""
+    """Apply ``fn(entries) -> (result, changed)`` under lock; skip disk write when ``not changed`` (S3)."""
     if project_dir is None:
         key = str(project_id)
         with _MEM_LOCK:
             entries = list(_MEM_STORES.get(key) or [])
-            res = fn(entries)
-            kept, _ = _trim_entries(entries)
-            _MEM_STORES[key] = kept
+            res, changed = fn(entries)
+            if changed:
+                kept, _ = _trim_entries(entries)
+                _MEM_STORES[key] = kept
             return res
     import wake_status
     with wake_status._open_verified_dir(project_dir, DIRECTORY, create=True) as (mdir, dir_fd):
@@ -150,7 +151,9 @@ def _mutate_entries(project_dir, project_id, fn):
         lock_path = mdir / lock_leaf
         with _file_lock(lock_path, dir_fd=dir_fd, leaf_name=lock_leaf):
             entries = _read_file_entries(path, dir_fd=dir_fd, leaf_name=FILENAME)
-            res = fn(entries)
+            res, changed = fn(entries)
+            if not changed:
+                return res
             _kept, blob = _trim_entries(entries)
             tmp_leaf = '.episodes.%d.%d.tmp' % (os.getpid(), threading.get_ident())
             tmp_target = tmp_leaf if dir_fd is not None else str(mdir / tmp_leaf)
@@ -200,17 +203,21 @@ def clear_memory_store(project_id=None):
 
 
 def record_event(project_dir, *, project, task, agent_id, event_kind, t_event=None, episode_id=None):
-    """Open a wake-latency episode when an event commits for ``agent_id``."""
+    """Open a wake-latency episode when an event commits for ``agent_id`` (deduplicated by ``episode_id``, M10)."""
     if event_kind not in EVENT_KIND_SET:
         raise ValueError('Unknown wake event_kind: %r' % (event_kind,))
     if not (_SAFE_ID.fullmatch(str(project)) and _SAFE_ID.fullmatch(str(task)) and _SAFE_ID.fullmatch(str(agent_id))):
         raise ValueError('Invalid identifier for wake metrics')
     ts = _iso_utc(t_event)
-    eid = episode_id or ('ep-%s-%s-%s' % (event_kind, task, ts.replace(':', '').replace('-', '')))
+    eid = (episode_id or ('ep-%s-%s-%s' % (event_kind, task, ts.replace(':', '').replace('-', ''))))[:120]
 
     def apply(entries):
+        if episode_id is not None:
+            for existing in entries:
+                if existing.get('episode_id') == eid:
+                    return dict(existing), False
         entry = {
-            'episode_id': eid[:120],
+            'episode_id': eid,
             'project': str(project),
             'task': str(task),
             'agent_id': str(agent_id),
@@ -223,7 +230,7 @@ def record_event(project_dir, *, project, task, agent_id, event_kind, t_event=No
             'outcome': 'open',
         }
         entries.append(entry)
-        return dict(entry)
+        return dict(entry), True
 
     return _mutate_entries(project_dir, project, apply)
 
@@ -234,31 +241,43 @@ def mark_polled(project_dir, *, project, agent_id, tasks, t_polled=None):
     if not task_set:
         return 0
     ts = _iso_utc(t_polled)
+    polled_dt = _parse_iso(ts)
 
     def apply(entries):
         count = 0
         for e in entries:
             if (e.get('agent_id') == str(agent_id) and e.get('outcome') == 'open'
                     and e.get('t_polled') is None and e.get('task') in task_set):
-                e['t_polled'] = ts
-                count += 1
-        return count
+                ev_dt = _parse_iso(e.get('t_event'))
+                if ev_dt is None or polled_dt is None or polled_dt >= ev_dt:
+                    e['t_polled'] = ts
+                    count += 1
+        return count, count > 0
 
     return _mutate_entries(project_dir, project, apply)
 
 
 def mark_dispatched(project_dir, *, project, agent_id, t_dispatched=None):
-    """Stamp ``t_dispatched`` on open polled episodes for ``agent_id`` when Bridge reports a wake dispatch."""
+    """Stamp ``t_dispatched`` only on open, ALREADY-POLLED episodes in time order where ``t_dispatched >= t_polled >= t_event`` (M10)."""
     ts = _iso_utc(t_dispatched)
+    disp_dt = _parse_iso(ts)
 
     def apply(entries):
-        count = 0
-        for e in entries:
+        if disp_dt is None:
+            return 0, False
+        eligible = []
+        for idx, e in enumerate(entries):
             if (e.get('agent_id') == str(agent_id) and e.get('outcome') == 'open'
-                    and e.get('t_dispatched') is None):
-                e['t_dispatched'] = ts
-                count += 1
-        return count
+                    and e.get('t_dispatched') is None and e.get('t_polled') is not None):
+                ev_dt = _parse_iso(e.get('t_event'))
+                polled_dt = _parse_iso(e.get('t_polled'))
+                if ev_dt is not None and polled_dt is not None and disp_dt >= ev_dt and disp_dt >= polled_dt:
+                    eligible.append((ev_dt, idx, e))
+        eligible.sort(key=lambda item: (item[0], item[1]))
+        for _ev_dt, _idx, e in eligible:
+            e['t_dispatched'] = ts
+        count = len(eligible)
+        return count, count > 0
 
     return _mutate_entries(project_dir, project, apply)
 
@@ -279,7 +298,7 @@ def mark_first_write(project_dir, *, project, task, agent_id, t_first_write=None
                     e['latency_ms'] = max(0, int(round((write_dt - ev_dt).total_seconds() * 1000)))
                     e['outcome'] = 'completed'
                     completed += 1
-        return completed
+        return completed, completed > 0
 
     return _mutate_entries(project_dir, project, apply)
 

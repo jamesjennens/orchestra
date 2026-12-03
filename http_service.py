@@ -7398,10 +7398,12 @@ class ApiHandler(BaseHTTPRequestHandler):
                 # marks that with replay_status (200 metadata-only for issue routes).
                 # The header carries the time of the write, as kept with the stored answer.
                 self._written_at = self.service.idempotency_written_at(ctx.principal, project_id, idem_route, key)
+                self._last_mutate_replayed = True
                 return (replay_status or value), response
             digest = value
             # 'new' or 'reconcile': both proceed with the reserved digest; a canonical
             # reconcile re-invokes with the durable operation identity.
+        self._last_mutate_replayed = False
         WRITTEN.at = None
         try:
             if serialize:
@@ -11655,7 +11657,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             enriched.append(updated)
         return enriched
 
-    def _wake_metrics_record_event(self, project_id, task_id, agent_id, event_kind, t_event=None):
+    def _wake_metrics_record_event(self, project_id, task_id, agent_id, event_kind, t_event=None, episode_id=None):
         if not project_id or not task_id or not agent_id:
             return
         if not self._is_registered_agent(agent_id):
@@ -11666,6 +11668,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                 self._wake_metrics_dir(project_id),
                 project=project_id, task=task_id, agent_id=agent_id,
                 event_kind=event_kind, t_event=t_event or now_iso(self.service._now()),
+                episode_id=episode_id,
             )
         except Exception:
             pass
@@ -11737,7 +11740,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             raise invalid(str(err)) from None
         except wake_status.WakeStatusBusy:
             raise busy('Wake-status store is momentarily busy; retry shortly.', retry_after=15) from None
-        if record.get('last_wake_at'):
+        if wrote and record.get('last_wake_at'):
             self._wake_metrics_mark_dispatched(ctx.principal, agent_id, record['last_wake_at'])
         return 200, {'wake_status': record, 'wrote': wrote, 'links': {'self': '/v1/agents/me'}}
 
@@ -12140,9 +12143,16 @@ class ApiHandler(BaseHTTPRequestHandler):
         else:
             triggers = {name: [] for name in waiting.COORDINATOR_TRIGGERS}
             for project, read in reads:
+                read_triggers = read['triggers']
                 for name in triggers:
+                    if name in read_triggers:
+                        group_rows = read_triggers[name]
+                    elif name in waiting.OPTIONAL_TRIGGERS:
+                        group_rows = []
+                    else:
+                        group_rows = read_triggers[name]
                     triggers[name].extend(dict(row, project=project)
-                                          for row in read['triggers'][name])
+                                          for row in group_rows)
             view = {'schema': waiting.WAIT_SCHEMA, 'form': 'coordinator', 'triggers': triggers,
                     'items': [dict(row, trigger=name) for name in triggers for row in triggers[name]],
                     'fingerprint': waiting.digest([{'project': project, 'fingerprint': read['fingerprint']}
@@ -14016,14 +14026,21 @@ class ApiHandler(BaseHTTPRequestHandler):
             pass
         status, body = self._mutate(ctx,'tasks.assign',ctx.params['pid'],assign,capability=CAP_COORDINATE,
                                     serialize=False,canonical=True,audit_metadata={'task':ctx.params['tid']})
-        if status < 300:
+        if status < 300 and not getattr(self, '_last_mutate_replayed', False):
             t_ev = (body.get('server_time') if isinstance(body, dict) else None) or now_iso(self.service._now())
             new_assignee = payload.get('assignee')
             caller_agent = getattr(ctx.principal, 'agent_id', None)
+            notice_obj = (body.get('notice') if isinstance(body, dict) and isinstance(body.get('notice'), dict) else {})
+            op_ref = (notice_obj.get('operation_id') or (body.get('comment_id') if isinstance(body, dict) else None)
+                      or ctx.idempotency_key or t_ev)
             if new_assignee and new_assignee != prev_assignee and new_assignee != caller_agent:
-                self._wake_metrics_record_event(ctx.params['pid'], ctx.params['tid'], new_assignee, 'assignment', t_ev)
+                self._wake_metrics_record_event(
+                    ctx.params['pid'], ctx.params['tid'], new_assignee, 'assignment', t_ev,
+                    episode_id='assign:%s:%s' % (op_ref, new_assignee))
             if prev_assignee and prev_assignee != new_assignee and prev_assignee != caller_agent:
-                self._wake_metrics_record_event(ctx.params['pid'], ctx.params['tid'], prev_assignee, 'reassignment-away', t_ev)
+                self._wake_metrics_record_event(
+                    ctx.params['pid'], ctx.params['tid'], prev_assignee, 'reassignment-away', t_ev,
+                    episode_id='reassign:%s:%s' % (op_ref, prev_assignee))
         return status, body
 
     TASK_CHILD_FIELDS = ('title', 'description', 'type', 'assignee', 'priority')
@@ -14219,11 +14236,14 @@ class ApiHandler(BaseHTTPRequestHandler):
         status, body = self._mutate(ctx, 'tasks.comment', pid, comment, status=201,
                                     capability=CAP_TASKS, serialize=False, canonical=True,
                                     audit_metadata={'task': tid, 'text_bytes': text_bytes})
-        if status < 300 and isinstance(before_task, dict):
+        if status < 300 and not getattr(self, '_last_mutate_replayed', False) and isinstance(before_task, dict):
             assignee = before_task.get('assignee')
             if assignee and assignee != getattr(ctx.principal, 'agent_id', None):
                 t_ev = (body.get('server_time') if isinstance(body, dict) else None) or now_iso(self.service._now())
-                self._wake_metrics_record_event(pid, tid, assignee, 'comment-or-note', t_ev)
+                comment_obj = body.get('comment') if isinstance(body, dict) and isinstance(body.get('comment'), dict) else {}
+                cid = comment_obj.get('id') or ctx.idempotency_key or t_ev
+                self._wake_metrics_record_event(pid, tid, assignee, 'comment-or-note', t_ev,
+                                                episode_id='comment:%s' % cid)
         return status, body
 
     @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/tasks')
@@ -16939,10 +16959,13 @@ class ApiHandler(BaseHTTPRequestHandler):
         status, body = self._mutate(ctx, 'reviews.add', ctx.params['pid'], add, status=201,
                                     capability=capability, serialize=False, canonical=True,
                                     audit_metadata=same_person)
-        if status < 300:
+        if status < 300 and not getattr(self, '_last_mutate_replayed', False):
             op = payload.get('operation')
             t_ev = (body.get('server_time') if isinstance(body, dict) else None) or now_iso(self.service._now())
             caller_agent = getattr(ctx.principal, 'agent_id', None)
+            rec_id = ((body.get('record') or {}).get('id') if isinstance(body, dict) and isinstance(body.get('record'), dict) else None) or (
+                (body.get('request') or {}).get('id') if isinstance(body, dict) and isinstance(body.get('request'), dict) else None) or (
+                body.get('id') if isinstance(body, dict) else None) or ctx.idempotency_key or t_ev
             if op == 'request-changes':
                 try:
                     task = self.backend.get_task(ctx.params['pid'], ctx.params['tid'])
@@ -16950,11 +16973,15 @@ class ApiHandler(BaseHTTPRequestHandler):
                     task = None
                 assignee = task.get('assignee') if isinstance(task, dict) else None
                 if assignee and assignee != caller_agent:
-                    self._wake_metrics_record_event(ctx.params['pid'], ctx.params['tid'], assignee, 'request-changes', t_ev)
+                    self._wake_metrics_record_event(
+                        ctx.params['pid'], ctx.params['tid'], assignee, 'request-changes', t_ev,
+                        episode_id='rc:%s' % rec_id)
             elif op == 'request-review':
                 reviewer = payload.get('reviewer')
                 if isinstance(reviewer, str) and reviewer and reviewer != caller_agent:
-                    self._wake_metrics_record_event(ctx.params['pid'], ctx.params['tid'], reviewer, 'review-request', t_ev)
+                    self._wake_metrics_record_event(
+                        ctx.params['pid'], ctx.params['tid'], reviewer, 'review-request', t_ev,
+                        episode_id='rr:%s:%s' % (rec_id, reviewer))
         return status, body
 
     #: Said to somebody whose own party (themselves, their owner, their owner's other agent)
