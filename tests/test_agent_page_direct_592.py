@@ -1,0 +1,118 @@
+"""kittrial-5bb.592 r5: the Agents page's direct read, its pure parts (no bd needed).
+
+Plan v2 VERIFIED 2026-12-03 14:53Z (V1-V6) under PM decision 01a23c55-2fe9 (a-f), with ruling R1-R5 (15:33Z).
+- The SQL text is built only from VALIDATED project database names and constants: no request value, no task id, no
+  user input reaches it (b, V2). A database name that is not [a-z][a-z0-9_]{1,63} is refused.
+- Every statement runs inside START TRANSACTION READ ONLY ... COMMIT (a).
+- Every query answers exactly ONE row, tagged '<project>/<kind>', so an empty result can never shift the answers
+  (an empty SELECT prints {} exactly like START TRANSACTION on the pinned dolt). Answers are matched by tag.
+- Rows come back in the shape `bd export` writes: timestamps 'YYYY-MM-DDTHH:MM:SSZ', empty fields omitted, labels a
+  list, dependencies with depends_on_id (and the other side's status as depends_on_status), comments as dicts.
+- T, the index time, is the database's UTC_TIMESTAMP (V4), floored to the second, minus one second.
+"""
+import json
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import agent_page_direct as direct  # noqa: E402
+
+
+class TheBatch(unittest.TestCase):
+    def batch(self, projects=(('alpha', 'alpha'), ('beta', 'beta')), index=None):
+        return direct.build_batch(list(projects), index or {})
+
+    def test_one_read_only_transaction_around_every_statement(self):
+        sql = self.batch()
+        lines = [line for line in sql.strip().split('\n') if line.strip()]
+        self.assertEqual('START TRANSACTION READ ONLY;', lines[0])
+        self.assertEqual('COMMIT;', lines[-1])
+        self.assertEqual(1, sql.count('START TRANSACTION'))
+        for word in ('INSERT', 'UPDATE', 'DELETE', 'REPLACE', 'DROP', 'ALTER', 'CREATE', 'GRANT', 'CALL', 'SET '):
+            self.assertNotIn(word, sql.upper().replace('UPDATED_AT', ''), word)
+
+    def test_every_query_is_one_tagged_row(self):
+        sql = self.batch()
+        queries = [line for line in sql.split('\n') if line.startswith('SELECT')]
+        self.assertTrue(queries)
+        for query in queries:
+            self.assertRegex(query, r"^SELECT '[a-z][a-z0-9_]*/[a-z_]+' AS q, ")
+        tags = [query.split("'")[1] for query in queries]
+        self.assertEqual(len(tags), len(set(tags)))
+        self.assertIn('_/clock', tags)
+
+    def test_only_validated_database_names_reach_the_sql(self):
+        for bad in ('Alpha', 'al-pha', 'a`b', "a'b", 'a b', '1alpha', 'a;DROP', '', 'x' * 65):
+            with self.subTest(name=bad), self.assertRaises(ValueError):
+                self.batch(projects=[('alpha', bad)])
+        sql = self.batch(projects=[('alpha', 'alpha_db')])
+        self.assertIn('`alpha_db`.', sql)
+        self.assertNotIn('`beta`', sql)                        # only the projects given
+
+    def test_no_value_from_outside_reaches_the_sql(self):
+        # The index's own ids and times are the only non-constant inputs, and they are validated as such.
+        index = {'alpha': {'t': '2026-12-03 16:00:00', 'closed_open': ['alpha-s00001', 'alpha-abc.1']}}
+        sql = self.batch(projects=[('alpha', 'alpha')], index=index)
+        self.assertIn("'alpha-s00001'", sql)
+        for bad_id in ("x'); DROP TABLE issues; --", 'a b', 'Ä'):
+            with self.subTest(id=bad_id), self.assertRaises(ValueError):
+                self.batch(projects=[('alpha', 'alpha')], index={'alpha': {'t': '2026-12-03 16:00:00', 'closed_open': [bad_id]}})
+        for bad_t in ("2026-12-03'; --", '2026-13-03 16:00:00x', None, 7):
+            with self.subTest(t=bad_t), self.assertRaises(ValueError):
+                self.batch(projects=[('alpha', 'alpha')], index={'alpha': {'t': bad_t, 'closed_open': []}})
+
+
+class TheAnswer(unittest.TestCase):
+    def test_answers_are_matched_by_tag_and_an_empty_result_cannot_shift_them(self):
+        out = ('{}\n\n'
+               '{"rows": [{"j":[],"q":"alpha/issues"}]}\n'
+               '{}\n'
+               '{"rows": [{"j":[{"id":"beta-1"}],"q":"beta/issues"}]}\n')
+        parsed = direct.parse_answer(out)
+        self.assertEqual([], parsed['alpha/issues'])
+        self.assertEqual([{'id': 'beta-1'}], parsed['beta/issues'])
+
+    def test_a_missing_or_repeated_tag_is_refused(self):
+        with self.assertRaises(ValueError):
+            direct.parse_answer('{"rows": [{"j":[],"q":"alpha/issues"}]}\n{"rows": [{"j":[],"q":"alpha/issues"}]}')
+        with self.assertRaises(ValueError):
+            direct.parse_answer('{"rows": [{"j":[],"x":"alpha/issues"}]}')
+        with self.assertRaises(ValueError):
+            direct.parse_answer('not json')
+
+
+class TheRows(unittest.TestCase):
+    def test_rows_take_the_shape_bd_export_writes(self):
+        answer = {
+            'alpha/issues': [{'id': 'alpha-1', 'title': 'probe main', 'status': 'open', 'priority': 2, 'issue_type': 'task',
+                              'assignee': 'someone', 'description': '', 'created_at': '2026-12-03 18:47:44.000000',
+                              'created_by': 'opusw', 'updated_at': '2026-12-03 18:47:57.000000', 'closed_at': None,
+                              'content_hash': 'abc', 'is_blocked': 1, 'metadata': {}}],
+            'alpha/labels': [{'issue_id': 'alpha-1', 'label': 'alpha'}],
+            'alpha/dependencies': [{'issue_id': 'alpha-1', 'depends_on_issue_id': 'alpha-2', 'type': 'blocks',
+                                    'created_at': '2026-12-03 13:47:48.000000', 'created_by': 'opusw', 'metadata': {},
+                                    'id': 'dep-uuid', 'depends_on_status': 'closed'}],
+            'alpha/comments': [{'id': 'c-1', 'issue_id': 'alpha-1', 'author': 'opusw', 'text': 'hello comment',
+                                'created_at': '2026-12-03 18:47:54.000000'}],
+        }
+        rows = direct.export_rows(answer, 'alpha')
+        self.assertEqual([{
+            '_type': 'issue', 'id': 'alpha-1', 'title': 'probe main', 'status': 'open', 'priority': 2, 'issue_type': 'task',
+            'assignee': 'someone', 'created_at': '2026-12-03T18:47:44Z', 'created_by': 'opusw',
+            'updated_at': '2026-12-03T18:47:57Z', 'labels': ['alpha'],
+            'dependencies': [{'issue_id': 'alpha-1', 'depends_on_id': 'alpha-2', 'type': 'blocks',
+                              'created_at': '2026-12-03T13:47:48Z', 'created_by': 'opusw', 'metadata': '{}',
+                              'depends_on_status': 'closed'}],
+            'comments': [{'id': 'c-1', 'issue_id': 'alpha-1', 'author': 'opusw', 'text': 'hello comment',
+                          'created_at': '2026-12-03T18:47:54Z'}],
+            'dependency_count': 1, 'dependent_count': 0, 'comment_count': 1}], rows)
+
+    def test_the_index_time_is_the_database_utc_clock_floored_less_one_second(self):
+        self.assertEqual('2026-12-03 16:21:31', direct.index_time('2026-12-03 16:21:32.147162'))
+        with self.assertRaises(ValueError):
+            direct.index_time('2026-12-03T16:21:32')
+
+
+if __name__ == '__main__':
+    unittest.main()
