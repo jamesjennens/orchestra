@@ -6050,7 +6050,11 @@ class EndpointBackend:
             raise uncertain('Canonical work queue returned an unexpected shape')
         bound = self.QUEUE_MAX_PAGES * MAX_PAGE
         items = page.get('items') or []
-        complete = page.get('next_offset') is None and len(items) <= bound
+        # codexrev S2: a page whose own fields disagree is incomplete. A declared total above the rows it carries
+        # (an empty page at offset 0 declaring 1,500, say) with no next_offset is not "everything".
+        total = page.get('total')
+        consistent = not isinstance(total, int) or isinstance(total, bool) or total <= len(items)
+        complete = page.get('next_offset') is None and len(items) <= bound and consistent
         return dict(page, items=items[:bound]), complete
 
     def review_queue(self, project_id, stop_if_over_bound=False):
