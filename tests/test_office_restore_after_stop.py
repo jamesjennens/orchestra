@@ -50,6 +50,7 @@ PIDS_LOG = os.path.join(ROOT, 'fake-dolt-pids.txt')
 SIGTERM_FLAG = os.path.join(ROOT, 'fake-dolt-sigterm.flag')
 SIGINT_SENT_FLAG = os.path.join(ROOT, 'fake-dolt-sigint-sent.flag')
 CLEAN_EXIT_FLAG = os.path.join(ROOT, 'fake-dolt-clean-exit.flag')
+GATE_ARMED_FLAG = os.path.join(ROOT, 'fake-dolt-gate-armed.flag')
 
 
 def load_behavior():
@@ -70,6 +71,14 @@ behavior = load_behavior()
 if 'sql-server' in args:
     ignore_sigterm = float(behavior.get('ignore_sigterm_seconds', 0))
     if ignore_sigterm > 0:
+        # kittrial-5bb.643 r4: a stale sigint-sent marker left in this root
+        # would release the gate below the instant it arms; the fixture clears
+        # its own stop-window marker at startup, so every fake's gate starts
+        # closed by construction.
+        try:
+            os.unlink(SIGINT_SENT_FLAG)
+        except OSError:
+            pass
         stopping = {'active': False}
         def _slow_term(_signum, _frame):
             if stopping['active']:
@@ -84,6 +93,12 @@ if 'sql-server' in args:
             # sigint_gate_seconds wait; on timeout the stop proceeds anyway
             # (fail-visible, never a hang).
             gate_seconds = float(behavior.get('sigint_gate_seconds', 0) or 0)
+            # kittrial-5bb.643 r4: announce the gate (pid + bound) before
+            # waiting, so the test can refuse to send SIGINT into a stop
+            # window the fixture never armed - a defeated gate fails named,
+            # never as the discarded-signal exit-3 shape.
+            with open(GATE_ARMED_FLAG, 'w', encoding='utf-8') as f:
+                f.write(json.dumps({'pid': os.getpid(), 'gate_seconds': gate_seconds}))
             if gate_seconds > 0:
                 gate_until = time.monotonic() + gate_seconds
                 while not os.path.exists(SIGINT_SENT_FLAG) and time.monotonic() < gate_until:
@@ -1123,6 +1138,11 @@ except admin.TerminatedBySignal as exc:
         # handshake - not the runner's own 5 s SIGKILL escalation - ends the
         # stop window; the graceful-exit shape the koopa load run hit cannot
         # preempt the signal any more.
+        # r4: the fixture itself now clears a stale sigint-sent marker at
+        # startup and announces its armed gate (fake-dolt-gate-armed.flag,
+        # pid + bound); the test waits for that record, so a gate defeated by
+        # leftover state fails NAMED - with the behaviour file and flags it
+        # saw - instead of discarding SIGINT on an exited child (exit 3).
         self.set_fake_dolt_behavior(ignore_sigterm_seconds=3.5, sigint_gate_seconds=25)
         before_http = self.state_path.read_bytes()
         # Plant a valid degraded backup-status.json to also pin NOTE-E (restore_degraded_note kept in stop window).
@@ -1173,13 +1193,42 @@ with mock.patch.object(admin, 'add_project', side_effect=fake_add), \\
         )
         self.addCleanup(self.stop_proc, proc)
         sigterm_flag = self.root / 'fake-dolt-sigterm.flag'
+        gate_armed = self.root / 'fake-dolt-gate-armed.flag'
+
+        def stop_window_armed():
+            # kittrial-5bb.643 r4: the stop window counts as open only when the
+            # fake that announced it (sigterm flag pid) also confirmed its gate
+            # is armed with a positive bound; a defeated or stale fixture fails
+            # here, named, instead of discarding SIGINT on an exited child.
+            pid_text = (sigterm_flag.read_text(encoding='utf-8').strip()
+                        if sigterm_flag.is_file() else '')
+            if not pid_text:
+                return False
+            if not gate_armed.is_file():
+                return False
+            try:
+                armed = json.loads(gate_armed.read_text(encoding='utf-8'))
+            except ValueError:
+                return False
+            return (armed.get('pid') == int(pid_text)
+                    and float(armed.get('gate_seconds') or 0) > 0)
+
+        def gate_failure_note():
+            behavior_file = self.root / 'fake-dolt-behavior.json'
+            return 'stop-window fixture defeated: behavior=%r armed=%r flags=%r' % (
+                behavior_file.read_text(encoding='utf-8')
+                if behavior_file.is_file() else None,
+                gate_armed.read_text(encoding='utf-8')
+                if gate_armed.is_file() else None,
+                sorted(p.name for p in self.root.glob('fake-dolt-*')))
+
         # kittrial-5bb.643: the flag is written at the fake Dolt's SIGTERM-handler
         # entry, so waiting for its CONTENT (not only its existence) is waiting for
-        # the child's explicit signal that the stop window is open.
-        self.assertTrue(wait_for(lambda: sigterm_flag.is_file()
-                                 and sigterm_flag.read_text(encoding='utf-8').strip(),
-                                 timeout=15),
-                        'temporary Dolt did not enter its stop phase')
+        # the child's explicit signal that the stop window is open; r4 additionally
+        # requires the fake's gate-armed record for the same pid.
+        self.assertTrue(wait_for(stop_window_armed, timeout=15),
+                        'temporary Dolt did not arm its stop-window gate (%s)'
+                        % gate_failure_note())
         dolt_pid = int(sigterm_flag.read_text(encoding='utf-8').strip())
         self.addCleanup(self.kill_fake_dolt, dolt_pid)
         # kittrial-5bb.643: no fixed sleep before SIGINT - it only burned stop-window
@@ -1229,10 +1278,14 @@ with mock.patch.object(admin, 'add_project', side_effect=fake_add), \\
         # Plain restore-new (without --restore-http-state) on SIGINT during Dolt stop.
         # Clear the first phase's stop-window flags so the second fake's gate starts closed.
         for stale_name in ('fake-dolt-sigterm.flag', 'fake-dolt-sigint-sent.flag',
-                           'fake-dolt-clean-exit.flag'):
+                           'fake-dolt-clean-exit.flag', 'fake-dolt-gate-armed.flag'):
             stale = self.root / stale_name
             if stale.exists():
                 stale.unlink()
+        # kittrial-5bb.643 r4: re-assert the fixture behaviour before the second
+        # restore, so no mid-test writer can hand the second fake a gateless
+        # stop window.
+        self.set_fake_dolt_behavior(ignore_sigterm_seconds=3.5, sigint_gate_seconds=25)
         runner_plain = self.base / 'run_sigint_stop_plain.py'
         runner_plain.write_text('''import sys
 from unittest import mock
@@ -1255,9 +1308,9 @@ with mock.patch.object(admin, 'add_project', side_effect=fake_add), \\
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding='utf-8',
         )
         self.addCleanup(self.stop_proc, proc2)
-        self.assertTrue(wait_for(lambda: sigterm_flag.is_file()
-                                 and sigterm_flag.read_text(encoding='utf-8').strip(),
-                                 timeout=15))
+        self.assertTrue(wait_for(stop_window_armed, timeout=15),
+                        'second temporary Dolt did not arm its stop-window gate (%s)'
+                        % gate_failure_note())
         dolt_pid2 = int(sigterm_flag.read_text(encoding='utf-8').strip())
         self.addCleanup(self.kill_fake_dolt, dolt_pid2)
         self.assertIsNone(proc2.poll(),
