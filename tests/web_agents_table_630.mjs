@@ -221,6 +221,21 @@ await section('historyAfterBatch', async () => {
   out.historyAfterBatch = { before, after: historyReads('agt_heron') };
 });
 
+// -- codexrev S3: the superuser's confirmation names each owner once, by id, and tells same-named owners apart ------
+await section('sameNamedOwners', async () => {
+  const items = [
+    agent('agt_one', 'One', 'usr_sam_a', 'Sam', [key('o1', { expires_soon: true })]),
+    agent('agt_two', 'Two', 'usr_sam_b', 'Sam', [key('t1', { expires_soon: true })]),
+    agent('agt_three', 'Three', 'usr_sam_a', 'Sam', [key('h1', { expires_soon: true })]),
+  ];
+  const page = await open({ items });
+  for (const id of ['agt_one', 'agt_two', 'agt_three']) { const tick = by(page, 'data-select', id)[0]; tick.checked = true; await tick.dispatch('change'); }
+  const pending = by(page, 'data-action', 'extend-selected')[0].dispatch('click');
+  const asked = await answer('Cancel');
+  await pending; await settle();
+  out.sameNamedOwners = asked;
+});
+
 // -- codexrev M2: a refresh never widens the revoke set ---------------------------------------------------------------
 await section('noWiden', async () => {
   const rook = () => agent('agt_rook', 'Rook', 'usr_admin', 'Admin', [

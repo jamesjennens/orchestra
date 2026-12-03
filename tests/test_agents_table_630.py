@@ -112,6 +112,13 @@ class RevokeOldKeys(unittest.TestCase):
         self.assertEqual(0, seen(self, 'larkOldKeys'))
 
 
+class SameNamedOwners(unittest.TestCase):
+    def test_the_confirmation_names_each_owner_once_by_id_and_tells_same_names_apart(self):
+        # codexrev S3: two owners called Sam (three agents) are two owners, shown with their ids.
+        asked = seen(self, 'sameNamedOwners') or ''
+        self.assertIn('Owners: Sam (usr_sam_a), Sam (usr_sam_b)', asked)
+
+
 class WhoSeesWhat(unittest.TestCase):
     def test_a_member_gets_the_note_and_no_action_on_a_row_it_does_not_own(self):
         got = seen(self, 'member')
