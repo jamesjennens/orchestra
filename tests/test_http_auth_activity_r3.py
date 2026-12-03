@@ -352,3 +352,28 @@ class IdentityPins(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class NoRouteRetry(LimitedHarness):
+    """kittrial-5bb.592 r4 review (codexrev M1, coordinator ruling on fd794928: drop it). A generic GET/HEAD route
+    retry restarts the handler, and with it a coordinator wait's own deadline. A route runs once: when its authority
+    recheck finds that another process saved since the request began, the read answers 503 and is not run again."""
+
+    def setUp(self):
+        super().setUp()
+        self.token = self.login_with_session().data['session']['token']
+
+    def test_a_get_whose_recheck_finds_a_newer_image_runs_once_and_answers_503(self):
+        calls = []
+        original = http_service.ApiHandler.agents_list
+
+        def wrapped(handler, ctx):
+            calls.append(1)
+            other = http_auth.Store(self.store.path, clock=lambda: self.tick[0])
+            other.state['activity_fixture_nonce'] = len(calls)
+            other.save()                                   # another process saves during this route
+            return original(handler, ctx)
+        with mock.patch.object(http_service.ApiHandler, 'agents_list', wrapped):
+            response = self.request('GET', '/v1/agents', token=self.token)
+        self.assertEqual(1, len(calls))
+        self.assertEqual(503, response.status, response.data)
