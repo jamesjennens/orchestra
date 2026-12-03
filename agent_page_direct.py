@@ -116,13 +116,42 @@ def _project_queries(pid, db, entry):
     q.append("SELECT '{p}/rows' AS q, JSON_ARRAYAGG({o}) AS j FROM {d}.`issues` i WHERE i.`id` IN ({rows});".format(
         p=pid, o=nested, d=d, rows=rows))
     # R2 and R3: the guards over the CLOSED rows' comments and labels (a count alone misses a delete plus an add).
-    q.append(("SELECT '{p}/guard' AS q, JSON_ARRAYAGG(JSON_OBJECT('cn', g.`cn`, 'cx', g.`cx`, 'ln', g.`ln`, 'lx', g.`lx`)) AS j FROM "
-              "(SELECT (SELECT COUNT(*) FROM {d}.`comments` WHERE `issue_id` IN ({closed})) AS `cn`, "
-              "(SELECT COALESCE(BIT_XOR(CRC32(`id`)), 0) FROM {d}.`comments` WHERE `issue_id` IN ({closed})) AS `cx`, "
-              "(SELECT COUNT(*) FROM {d}.`labels` WHERE `issue_id` IN ({closed})) AS `ln`, "
-              "(SELECT COALESCE(BIT_XOR(CRC32(CONCAT(`issue_id`, CHAR(0), `label`))), 0) FROM {d}.`labels` "
-              "WHERE `issue_id` IN ({closed})) AS `lx`) g;").format(p=pid, d=d, closed=closed))
+    q.append(_guard_query(pid, db))
     return q
+
+
+def _guard_query(pid, db):
+    pid, db = _name(pid), _name(db)
+    closed = "SELECT `id` FROM `{d}`.`issues` WHERE `status` = 'closed'".format(d=db)
+    d = '`%s`' % db
+    return ("SELECT '{p}/guard' AS q, JSON_ARRAYAGG(JSON_OBJECT('cn', g.`cn`, 'cx', g.`cx`, 'ln', g.`ln`, 'lx', g.`lx`)) AS j FROM "
+            "(SELECT (SELECT COUNT(*) FROM {d}.`comments` WHERE `issue_id` IN ({closed})) AS `cn`, "
+            "(SELECT COALESCE(BIT_XOR(CRC32(`id`)), 0) FROM {d}.`comments` WHERE `issue_id` IN ({closed})) AS `cx`, "
+            "(SELECT COUNT(*) FROM {d}.`labels` WHERE `issue_id` IN ({closed})) AS `ln`, "
+            "(SELECT COALESCE(BIT_XOR(CRC32(CONCAT(`issue_id`, CHAR(0), `label`))), 0) FROM {d}.`labels` "
+            "WHERE `issue_id` IN ({closed})) AS `lx`) g;").format(p=pid, d=d, closed=closed)
+
+
+def build_guard_batch(projects):
+    """The clock and each project's guard, read BEFORE a slow-path (work) read rebuilds the index: a change between
+    this moment and that read is re-judged next time (>= T), or fails the guard."""
+    lines = ['START TRANSACTION READ ONLY;',
+             "SELECT '_/clock' AS q, JSON_ARRAYAGG(JSON_OBJECT('t', UTC_TIMESTAMP(6))) AS j FROM DUAL;"]
+    lines.extend(_guard_query(pid, db) for pid, db in projects)
+    lines.append('COMMIT;')
+    return '\n'.join(lines) + '\n'
+
+
+def new_index(database, clock_utc, closed_open, guard_row, fingerprint):
+    """An index entry: T from the database clock (V4), the kept closed rows, the guard as integers, the host
+    fingerprints. Every value is validated as read_index would."""
+    entry = {'schema': INDEX_SCHEMA, 'database': _name(database), 't': index_time(clock_utc),
+             'closed_open': sorted(set(_ids(closed_open))),
+             'guard': {f: int(str(guard_row[f])) for f in GUARD_FIELDS},
+             'operators': fingerprint['operators'], 'standards': fingerprint['standards']}
+    if not isinstance(entry['operators'], str) or not isinstance(entry['standards'], str):
+        raise ValueError('No fingerprint for the host inputs')
+    return entry
 
 
 def build_batch(projects, index):
