@@ -464,7 +464,7 @@ export function createApi(transport, binaryTransport = fetchBinaryTransport) {
         lifecycleActor = null; lifecycleKeys = new Map();
       }
     },
-    redeemReset: (uid, reset_value, new_password) => call('POST', `/v1/accounts/${uid}/reset/redeem`, { body: { reset_value, new_password }, key: newKey() }),
+    redeemReset: (identifier, reset_value, new_password) => call('POST', '/v1/accounts/reset/redeem', { body: { identifier, reset_value, new_password }, key: newKey() }),
     changePassword: (uid, current_password, new_password) => mutate('POST', `/v1/accounts/${uid}/password`, { current_password, new_password }),
     // kittrial-5bb.578: invite links. The token travels in a request body, never in a URL a server logs.
     invites: () => call('GET', '/v1/invites'),

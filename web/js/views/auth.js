@@ -95,7 +95,7 @@ function passwordField(ctx) {
 export function redeem(ctx) {
   const status = h('div', { class: 'banner crit', role: 'alert', hidden: true });
   const form = h('form', { class: 'form', novalidate: true },
-    field({ id: 'account', label: 'Account ID', hint: 'Shown next to the reset code your administrator gave you, e.g. usr_…', required: true }),
+    field({ id: 'account', label: 'Login name', hint: 'Your username; an account ID from an older reset instruction also works.', required: true }),
     field({ id: 'code', label: 'Reset code', autocomplete: 'one-time-code', required: true }),
     field({ id: 'new_password', label: 'New password', type: 'password', autocomplete: 'new-password', hint: passwordHint(ctx.me), required: true }),
     field({ id: 'confirm_password', label: 'Repeat new password', type: 'password', autocomplete: 'new-password', required: true }),

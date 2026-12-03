@@ -152,6 +152,27 @@ class InviteCase(unittest.TestCase):
 
 
 class HappyPathTests(InviteCase):
+    def test_an_invited_accounts_reset_accepts_the_login_name_body_route(self):
+        made = self.invite(username='resetme')
+        status, done = self.redeem(made['token'])
+        self.assertEqual(status, 201, done)
+        uid = done['user']['id']
+        status, issued = self.call('POST', '/v1/accounts/%s/reset' % uid, {}, self.admin,
+                                   key='k' + secrets.token_hex(8))
+        self.assertEqual(status, 201, issued)
+        before = len(self.service.state['audit'])
+        status, refused = self.call('POST', '/v1/accounts/reset/redeem',
+                                    {'identifier': 'RESETME', 'reset_value': 'wrong-reset-code',
+                                     'new_password': 'body-route-password'})
+        self.assertEqual(status, 401, refused)
+        self.assertEqual(len(self.service.state['audit']) - before, 1)
+        status, redeemed = self.call('POST', '/v1/accounts/reset/redeem',
+                                     {'identifier': 'RESETME', 'reset_value': issued['reset_value'],
+                                      'new_password': 'body-route-password'})
+        self.assertEqual(status, 200, redeemed)
+        self.assertEqual(redeemed['id'], uid)
+        self.session('resetme', 'body-route-password')
+
     def test_create_redeem_makes_the_account_memberships_agent_and_credential_and_offers_the_files(self):
         made = self.invite(agent={'name': 'Nina bot', 'project': 'south', 'claim_limit': 2}, expires_hours=48)
         token = made['token']

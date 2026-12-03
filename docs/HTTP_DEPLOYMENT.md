@@ -4397,6 +4397,22 @@ the configured range, when the password is sent. The host bootstrap prompt names
 `docs/HTTP_TRANSPORT_DESIGN.md` section 4: a pair count, a per-account and a per-source count
 with slow mode, and a password change shares them.
 
+The reset page asks for the account's login name; an account ID from an older reset instruction
+still works. `POST /v1/accounts/reset/redeem` carries `identifier`, `reset_value` and
+`new_password` in its body. After password-shape validation, the token is looked up before any
+identifier match; the identifier must be that token account's exact ID or a login name that the
+sign-in username mapping resolves to that account.
+The legacy `POST /v1/accounts/{id}/reset/redeem` route remains exact-ID-only. An unknown login,
+wrong or expired code, account mismatch and disabled account all have the same 401 answer. Wrong
+codes count toward the sign-in slowdown for that login name and source; using the account ID does
+not provide a separate budget. If one account's login name is another account's ID, both resolved
+accounts are throttled before the token is examined, and a failure feeds both accounts' counts;
+the token match never selects a throttle bucket. Failed-redemption audits contain neither the
+identifier nor the code and each 401 refusal writes one audit entry, successes name only the
+resolved account ID, and repeated 429 responses use the invite routes' audit-flood suppression.
+A password change or reset revokes every session for the account, including the session that
+requested a password change.
+
 The server remains the authority: `http_auth.py` refuses an empty password and one longer
 than 1024 characters, refuses one shorter than the configured minimum with a sentence
 naming the configured range, and refuses a password made only of whitespace with one

@@ -4389,15 +4389,19 @@ class AuthExpiryMonotonicClockCase(unittest.TestCase):
         issued = self.service.issue_reset(self.admin, created['id'])
         digest = token_hash(issued['reset_value'])
         real = self.jump_forward()
-        with self.assertRaises(HttpError) as caught:
-            self.service.redeem_reset(created['id'], issued['reset_value'],
-                                      'another-password-9')
-        self.assertEqual(401, caught.exception.status)
+        for identifier in (created['id'], 'alex'):
+            with self.subTest(identifier=identifier, clock='jumped'):
+                with self.assertRaises(HttpError) as caught:
+                    self.service.redeem_reset(identifier, issued['reset_value'],
+                                              'another-password-9')
+                self.assertEqual(401, caught.exception.status)
         self.clock[0] = real + 600
-        with self.assertRaises(HttpError) as caught:
-            self.service.redeem_reset(created['id'], issued['reset_value'],
-                                      'another-password-9')
-        self.assertEqual(401, caught.exception.status)
+        for identifier in (created['id'], 'alex'):
+            with self.subTest(identifier=identifier, clock='corrected'):
+                with self.assertRaises(HttpError) as caught:
+                    self.service.redeem_reset(identifier, issued['reset_value'],
+                                              'another-password-9')
+                self.assertEqual(401, caught.exception.status)
         # A rejected attempt never spends the value, so the refusal was the clock.
         self.assertFalse(self.service.state['reset_tokens'][digest]['used'])
 
@@ -4436,10 +4440,12 @@ class AuthExpiryMonotonicClockCase(unittest.TestCase):
         created, _ = self.make_user()
         issued = self.service.issue_reset(self.admin, created['id'])
         self.clock[0] += self.service.reset_ttl + 1
-        with self.assertRaises(HttpError) as caught:
-            self.service.redeem_reset(created['id'], issued['reset_value'],
-                                      'another-password-9')
-        self.assertEqual(401, caught.exception.status)
+        for identifier in (created['id'], 'alex'):
+            with self.subTest(identifier=identifier):
+                with self.assertRaises(HttpError) as caught:
+                    self.service.redeem_reset(identifier, issued['reset_value'],
+                                              'another-password-9')
+                self.assertEqual(401, caught.exception.status)
 
     def test_expiry_just_inside_every_window_still_works(self):
         created, token = self.make_user()
@@ -4558,10 +4564,12 @@ class AuthExpiryMonotonicClockCase(unittest.TestCase):
                 self.assertGreaterEqual(record['issued_at'], real + jump)
                 self.assertAlmostEqual(real, record['issued_raw'], delta=1)
                 clock[0] = real + service.reset_ttl + 1
-                with self.assertRaises(HttpError) as caught:
-                    service.redeem_reset(created['id'], issued['reset_value'],
-                                         'another-password-9')
-                self.assertEqual(401, caught.exception.status)
+                for identifier in (created['id'], 'alex'):
+                    with self.subTest(identifier=identifier):
+                        with self.assertRaises(HttpError) as caught:
+                            service.redeem_reset(identifier, issued['reset_value'],
+                                                 'another-password-9')
+                        self.assertEqual(401, caught.exception.status)
 
     def test_the_rev1_backward_step_guarantee_survives_the_raw_bound(self):
         # The raw real-lifetime bound only adds refusals; the monotone half still stops a
