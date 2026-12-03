@@ -1846,9 +1846,17 @@ class Service:
                 session['revoked'] = True
 
     def _revoke_credentials_for(self, user_id):
+        revoked_iso = now_iso(self._now())
+        agents = self.state.get('agents') or {}
         for credential in self.state['credentials'].values():
             if credential['user_id'] == user_id:
-                credential['revoked'] = True
+                if not credential.get('revoked'):
+                    credential['revoked'] = True
+                    credential['revoked_at'] = revoked_iso
+                    aid = credential.get('agent_id')
+                    agent = agents.get(aid) if aid else None
+                    if isinstance(agent, dict):
+                        self._record_agent_credential_end(agent, credential)
 
     # -- login, sessions and credentials ---------------------------------------
     def _throttle_key(self, username, source, shared_source=False):
@@ -3139,7 +3147,7 @@ class Service:
                                                         self._expiry_now() if moment is None else moment,
                                                         self._raw_now())
 
-    def agent_review_standing(self, agent_id, project_id, moment=None):
+    def agent_review_standing(self, agent_id, project_id, moment=None, *, credential_ids=None):
         """``(may_review, owner_approves)`` for one agent in one project, from live state.
 
         ``may_review``: a live credential of the agent holds the reviews capability there
@@ -3159,7 +3167,9 @@ class Service:
             role = self.state.get('memberships', {}).get(project_id, {}).get(owner['id'])
             approves = bool(owner.get('superuser')) or CAP_APPROVE in ROLE_CAPABILITIES.get(role, frozenset())
             moment = self._expiry_now() if moment is None else moment
-            for credential in self.state.get('credentials', {}).values():
+            creds_map = self.state.get('credentials', {})
+            creds_iter = (creds_map.get(cid) for cid in credential_ids) if credential_ids is not None else creds_map.values()
+            for credential in creds_iter:
                 if not isinstance(credential, dict) or credential.get('agent_id') != agent_id or \
                         credential.get('revoked') or credential.get('expires_at', 0) <= moment:
                     continue
@@ -3485,9 +3495,27 @@ class Service:
             return next(iter(lists)), 'inferred'
         return None, 'unknown'
 
+    def _record_agent_credential_end(self, agent, credential, now_dt=None):
+        """Persist a dead credential's earliest effective end on ``agent`` so pruning cannot lose it (r8 item 3, r9 R8-2)."""
+        import wake_status
+        capped = dict(credential, expires_at=self.credential_effective_expiry(credential)) if isinstance(credential, dict) else credential
+        end_dt, unknown = wake_status._credential_effective_end(capped, now_dt=now_dt)
+        if unknown:
+            agent['last_credential_end_unknown'] = True
+            return
+        if end_dt is None:
+            return
+        prev = wake_status._parse_iso(agent.get('last_credential_ended_at'))
+        if prev is None or end_dt > prev:
+            agent['last_credential_ended_at'] = wake_status._iso_utc(end_dt)
+
     def _revoke_agent_credentials(self, agent):
+        revoked_iso = now_iso(self._now())
         for credential in self._agent_credentials(agent):
-            credential['revoked'] = True
+            if not credential.get('revoked'):
+                credential['revoked'] = True
+                credential['revoked_at'] = revoked_iso
+                self._record_agent_credential_end(agent, credential)
         self._prune_agent_credentials(agent)
 
     @staticmethod
@@ -3505,17 +3533,22 @@ class Service:
         fixed AUDIT_LIMIT retention evicts it.
         """
         moment = self._expiry_now() if moment is None else moment
+        import wake_status
+        now_dt = wake_status._now_dt(self._now())
         dead = sorted((c for c in self._agent_credentials(agent) if not self._credential_live(c, moment)),
                       key=self._credential_age)
         for credential in dead[:max(0, len(dead) - AGENT_DEAD_CREDENTIALS_KEPT)]:
+            self._record_agent_credential_end(agent, credential, now_dt=now_dt)
             self.state['credentials'].pop(credential['id'], None)
             self.state['credential_tokens'].pop(credential.get('token_hash'), None)
 
-    def _agent_credentials_shown(self, agent, moment=None, *, credentials=None):
+    def _agent_credentials_shown(self, agent, moment=None, *, credentials=None, wake_cred_ids=None):
         """What an agent read carries: bounded whether or not anything was pruned yet (a
         credential also stops working by expiry, with no write)."""
         moment = self._expiry_now() if moment is None else moment
         rows = sorted(self._agent_credentials(agent) if credentials is None else credentials, key=self._credential_age)
+        if wake_cred_ids is not None:
+            wake_cred_ids[agent['id']] = tuple(c['id'] for c in rows if isinstance(c, dict) and c.get('id'))
         live = [c for c in rows if self._credential_live(c, moment)]
         dead = [c for c in rows if not self._credential_live(c, moment)][-AGENT_DEAD_CREDENTIALS_KEPT:]
         shown = sorted(live + dead, key=self._credential_age)
@@ -3662,7 +3695,7 @@ class Service:
                                                    if event.get('target_credential_ids') is not None else None)})
             return rows
 
-    def agent_view(self, agent, principal, moment=None, *, credential_ids=None, owner_grantable_projects=None):
+    def agent_view(self, agent, principal, moment=None, *, credential_ids=None, owner_grantable_projects=None, wake_cred_ids=None):
         """The owner-visible agent record. The path never leaks to anyone else."""
         moment = self._expiry_now() if moment is None else moment
         owner_sees_path = bool(principal.superuser or
@@ -3688,7 +3721,7 @@ class Service:
             'last_seen_at': agent.get('last_seen_at'),
             # Every credential that works (at most AGENT_MAX_CREDENTIALS) and the newest few that
             # do not; ``working`` says which is which (an expired one is not ``revoked``).
-            'credentials': self._agent_credentials_shown(agent, moment=moment, **credential_args),
+            'credentials': self._agent_credentials_shown(agent, moment=moment, wake_cred_ids=wake_cred_ids, **credential_args),
             # What the agent may do, which is what a new credential for it carries when no list
             # is sent (kittrial-5bb.208); null when nothing says. ``scopes_source``: ``set`` (kept on
             # the agent record: given when it was made or by a renewal that sent a list),
@@ -5701,6 +5734,7 @@ class Service:
         self.state['credentials'][credential['id']] = credential
         self.state['credential_tokens'][token_hash(secret)] = credential['id']
         self._prune_agent_credentials(agent, moment=moment)
+        agent.pop('last_credential_end_unknown', None)
         return credential, secret
 
     def agent_creation_owner(self, principal, owner, moment=None):
@@ -5789,7 +5823,7 @@ class Service:
             }
         return public
 
-    def list_agents(self, principal, moment=None):
+    def list_agents(self, principal, moment=None, *, wake_cred_ids=None):
         """Agents the principal may administer: its own, or every agent for a superuser."""
         with self.store.lock:
             moment = self._expiry_now() if moment is None else moment
@@ -5797,20 +5831,24 @@ class Service:
             agents = [a for a in self.state['agents'].values()
                       if principal.superuser or a['owner'] == principal.user_id]
             agents.sort(key=lambda a: a['id'])
-            return self._roster_views(agents, principal, self._roster_credential_ids(agents), moment)
+            return self._roster_views(agents, principal, self._roster_credential_ids(agents), moment,
+                                      wake_cred_ids=wake_cred_ids)
 
-    def _roster_views(self, agents, principal, credential_ids, moment):
+    def _roster_views(self, agents, principal, credential_ids, moment, *, wake_cred_ids=None):
         """Build cards while the roster lock holds the same membership and owners."""
         if not agents:
             return []
         visible = self._visible_project_ids(principal)
         allowances = {owner: self._owner_grantable_projects(owner, principal, visible_projects=visible)
                       for owner in {a['owner'] for a in agents}}
+        if wake_cred_ids is not None:
+            for agent in agents:
+                wake_cred_ids[agent['id']] = credential_ids[agent['id']]
         return [self.agent_view(agent, principal, moment=moment, credential_ids=credential_ids[agent['id']],
                                 owner_grantable_projects=allowances[agent['owner']])
                 for agent in agents]
 
-    def agent_page(self, principal, offset, limit, *, unconfirmed=False, moment=None):
+    def agent_page(self, principal, offset, limit, *, unconfirmed=False, moment=None, wake_cred_ids=None):
         """Select a bounded owner-visible page before building credential/card views."""
         with self.store.lock:
             moment = self._expiry_now() if moment is None else moment
@@ -5823,7 +5861,8 @@ class Service:
                 agents = [a for a in agents if self.agent_scopes(
                     a, moment=moment, credentials=self._roster_credentials(a, credential_ids[a['id']]))[1] != 'set']
             agents.sort(key=lambda a: a['id'])
-            items = self._roster_views(agents[offset:offset + limit], principal, credential_ids, moment)
+            items = self._roster_views(agents[offset:offset + limit], principal, credential_ids, moment,
+                                       wake_cred_ids=wake_cred_ids)
             return items, len(agents), multiple_owners
 
     def get_agent(self, principal, agent_id, moment=None):
@@ -5910,7 +5949,11 @@ class Service:
                 self._end_coordinator_grants(agent, left, principal, request_id,
                                              'the agent\'s projects were changed (PATCH /v1/agents)')
                 if changes.get('enabled') is False:
+                    if agent_before.get('enabled') is not False or not agent.get('disabled_at'):
+                        agent['disabled_at'] = now_iso(self._now())
                     self._revoke_agent_credentials(agent)
+                elif enabling:
+                    agent.pop('disabled_at', None)
                 if not (added or enabling or raising):
                     self._save_narrowing()
                     return self.agent_view(agent, principal)
@@ -5923,6 +5966,10 @@ class Service:
                             agent['enabled'] = agent_before['enabled']
                         else:
                             agent.pop('enabled', None)
+                        if 'disabled_at' in agent_before:
+                            agent['disabled_at'] = agent_before['disabled_at']
+                        else:
+                            agent.pop('disabled_at', None)
                     if raising:
                         if 'claim_limit' in agent_before:
                             agent['claim_limit'] = agent_before['claim_limit']
@@ -6041,6 +6088,8 @@ class Service:
         with self.store.lock:
             self._refresh_authority(principal)
             agent = self._agent_owned(principal, agent_id)
+            if agent.get('enabled') is not False or not agent.get('disabled_at'):
+                agent['disabled_at'] = now_iso(self._now())
             agent['enabled'] = False
             self._revoke_agent_credentials(agent)
             self._save_narrowing()
@@ -6055,7 +6104,9 @@ class Service:
             agent = self._agent_owned(principal, agent_id)
             with self._widening() as change:
                 change.remember(agent, 'enabled')
+                change.remember(agent, 'disabled_at')
                 agent['enabled'] = True
+                agent.pop('disabled_at', None)
                 change.save()
             return self.agent_view(agent, principal)
 
@@ -6179,6 +6230,8 @@ class Service:
                 return {'id': credential_id, 'agent': agent['id'], 'revoked': True}
             before = self.agent_scopes(agent)
             credential['revoked'] = True
+            credential['revoked_at'] = now_iso(self._now())
+            self._record_agent_credential_end(agent, credential)
             self._prune_agent_credentials(agent)
             self._audit_agent_credential(principal, agent, credential, 'agents.credentials.revoked',
                                          before, request_id)

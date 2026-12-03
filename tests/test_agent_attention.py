@@ -662,11 +662,16 @@ class EndpointAttentionTests(fixes.EndpointCase):
         changed = self.request('PATCH', '/v1/agents/' + self.agent_id,
                                {'projects': projects, 'role': 'worker'}, token=self.people['alex'])
         self.assertEqual(changed.status, 200, changed.data)
+        osprey = None
+        osprey_token = None
         for name in ('Merlin', 'Osprey'):
             made = self.request('POST', '/v1/agents',
                                 {'name': name, 'working_directory': '/home/alex/' + name,
                                  'projects': projects, 'role': 'worker'}, token=self.people['alex'])
             self.assertEqual(made.status, 201, made.data)
+            if name == 'Osprey':
+                osprey = made.data['agent']['id']
+                osprey_token = made.data['credential']['secret']
 
         class CredentialStore(dict):
             scans = 0
@@ -702,6 +707,37 @@ class EndpointAttentionTests(fixes.EndpointCase):
         ):
             with self.subTest(phase=phase):
                 self.assertLessEqual(calls, budget)
+
+        # Revoking a worker's last credential must keep roster credential scans bounded to 1
+        # (no extra per-dead-worker credential table scan in wake status derivation).
+        wake_post = self.request('POST', '/v1/agents/me/wake-status', {
+            'client_kind': 'vscode-bridge',
+            'bridge_version': '0.14.17',
+            'watching': True,
+            'on_work': 'submit',
+            'max_wakes_per_hour': 12,
+            'poll_seconds': 20,
+            'status': 'awake',
+            'reason': None,
+            'last_wake_at': None,
+            'last_wake_fp': None,
+            'last_tool_at': None,
+        }, token=osprey_token)
+        self.assertEqual(wake_post.status, 200, wake_post.data)
+        osprey_card = next(item for item in reply.data['items'] if item['id'] == osprey)
+        for cred in osprey_card['credentials']:
+            rev = self.request('POST', '/v1/agents/%s/credentials/%s/revoke' % (osprey, cred['id']),
+                               {}, token=self.people['alex'])
+            self.assertIn(rev.status, (200, 204), rev.data)
+        credentials_after = CredentialStore(self.service.state['credentials'])
+        with patch.dict(self.service.state, {'credentials': credentials_after}):
+            reply_after = self.request('GET', '/v1/agents?limit=20', token=self.people['alex'])
+        self.assertEqual((reply_after.status, reply_after.data['total']), (200, 3), reply_after.data)
+        dead_card = next(item for item in reply_after.data['items'] if item['id'] == osprey)
+        self.assertTrue(all(not c['working'] for c in dead_card['credentials']))
+        self.assertEqual(dead_card['wake']['wake_state'], 'not-awake')
+        self.assertEqual(dead_card['wake']['wake_reason'], 'no-working-credential')
+        self.assertLessEqual(credentials_after.scans, 1)
 
     def test_paged_roster_resolves_grouped_credential_ids_again_after_revoke(self):
         owner = self.service.authenticate(self.people['alex'])

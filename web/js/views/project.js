@@ -157,6 +157,7 @@ const LANE_FLAGS = [
   ['expect_by_passed', 'Expect-by passed'],
   ['your_move_idle', "Holder's move idle"],
   ['holder_retired', 'Holder retired'],
+  ['agent_not_awake', 'Agent not awake'],
 ];
 
 // Lane nudge slice 3 (kittrial-5bb.513; docs/design/LANE_NUDGE_DESIGN.md sec. 1.4, 5, 6):
