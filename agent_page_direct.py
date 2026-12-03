@@ -21,6 +21,7 @@ Safety (PM a-f, V1-V6):
 - **(e) Any error is a fallback.** The project then takes the `work` path and the page says complete:false.
 """
 import json
+import os
 import re
 
 #: A dolt database name as the kit's projects use them (admin.validate_name is [a-z][a-z0-9]{1,23}; bd may add '_').
@@ -266,3 +267,94 @@ def run_batch(root, sql, timeout=READ_TIMEOUT_SECONDS):
     if failed or answer is None:
         raise DirectReadFailed() from None
     return answer
+
+
+# -- the closed_open_items index (design A', ruling R1-R5) -----------------------------------------------------------
+INDEX_NAME = '.agent-page-index.json'
+INDEX_SCHEMA = 1
+GUARD_FIELDS = ('cn', 'cx', 'ln', 'lx')
+#: The .standards walk stops here: a register this large is read the slow way.
+STANDARDS_MAX_ENTRIES = 20000
+
+
+def _sha(value):
+    import hashlib
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+def context_fingerprint(root, project):
+    """The host inputs that can change a CLOSED row's judgement outside the tracker (R3): the deployment's operator
+    list (admin.operators, what the endpoint gives every read) and the project's .standards register (names, sizes and
+    modification times, without following links). None for a value that cannot be read: such an index is unusable."""
+    import admin
+    from pathlib import Path
+    out = {}
+    try:
+        out['operators'] = _sha(sorted(str(x) for x in admin.operators(Path(root))))
+    except Exception:                       # noqa: BLE001 - unreadable config: no fingerprint, no direct read
+        out['operators'] = None
+    entries = []
+    base = Path(project) / '.standards'
+    try:
+        if base.is_symlink():
+            raise ValueError('a linked register is not fingerprinted')
+        if base.is_dir():
+            for top, dirs, files in os.walk(base, followlinks=False):
+                for name in sorted(dirs + files):
+                    full = Path(top) / name
+                    st = os.lstat(full)
+                    entries.append([str(full.relative_to(base)), st.st_size, st.st_mtime_ns, st.st_mode])
+                    if len(entries) > STANDARDS_MAX_ENTRIES:
+                        raise ValueError('register too large')
+        out['standards'] = _sha(sorted(entries))
+    except Exception:                       # noqa: BLE001
+        out['standards'] = None
+    return out
+
+
+def read_index(project):
+    """The project's index, or None when it is missing, unreadable, of another schema, or holds a value that would
+    not pass the batch's own validation."""
+    from pathlib import Path
+    path = Path(project) / INDEX_NAME
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        entry = json.loads(path.read_text(encoding='utf-8'))
+        if not isinstance(entry, dict) or entry.get('schema') != INDEX_SCHEMA:
+            return None
+        _name(entry.get('database'))
+        _second(entry.get('t'))
+        _ids(entry.get('closed_open'))
+        guard = entry.get('guard')
+        if not isinstance(guard, dict) or any(type(guard.get(f)) is not int for f in GUARD_FIELDS):
+            return None
+        if not isinstance(entry.get('operators'), str) or not isinstance(entry.get('standards'), str):
+            return None
+        return entry
+    except (OSError, ValueError, TypeError, UnicodeError):
+        return None
+
+
+def write_index(project, entry):
+    """Write the index in one rename (coordination.atomic: a unique, private temporary file per writer)."""
+    from pathlib import Path
+    import coordination
+    coordination.atomic(Path(project) / INDEX_NAME, entry)
+
+
+def index_usable(entry, database, fingerprint):
+    """Whether a direct read may trust ``entry``: the same database (V2) and the same host inputs (R3)."""
+    return (isinstance(entry, dict) and entry.get('database') == database
+            and fingerprint.get('operators') is not None and entry.get('operators') == fingerprint['operators']
+            and fingerprint.get('standards') is not None and entry.get('standards') == fingerprint['standards'])
+
+
+def guard_matches(entry, guard_rows):
+    """R2/R3: the batch's guard over the closed rows' comments and labels equals the index's."""
+    if not isinstance(guard_rows, list) or len(guard_rows) != 1 or not isinstance(guard_rows[0], dict):
+        return False
+    try:
+        return all(int(str(guard_rows[0].get(f))) == entry['guard'][f] for f in GUARD_FIELDS)
+    except (TypeError, ValueError, KeyError):
+        return False

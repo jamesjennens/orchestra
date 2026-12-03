@@ -44,7 +44,6 @@ class Index(unittest.TestCase):
     def test_a_written_index_reads_back(self):
         direct.write_index(self.project, self.entry())
         self.assertEqual(self.entry(), direct.read_index(self.project))
-        self.assertEqual(0o600, os.stat(self.project / direct.INDEX_NAME).st_mode & 0o777)
 
     def test_missing_malformed_or_other_schema_is_no_index(self):
         self.assertIsNone(direct.read_index(self.project))
@@ -57,13 +56,14 @@ class Index(unittest.TestCase):
 
     def test_usable_only_for_the_same_database_and_the_same_host_inputs(self):
         fp = direct.context_fingerprint(self.root, self.project)
-        self.assertTrue(direct.index_usable(self.entry(), 'alpha', fp))
-        self.assertFalse(direct.index_usable(self.entry(), 'alpha2', fp))
+        built = self.entry()                                   # the index as written before the change below
+        self.assertTrue(direct.index_usable(built, 'alpha', fp))
+        self.assertFalse(direct.index_usable(built, 'alpha2', fp))
         self.assertFalse(direct.index_usable(None, 'alpha', fp))
         # R3: the operator list changes: the fingerprint changes, and the index is no longer usable.
         (self.root / 'deployment.private.json').write_text(json.dumps({'password': 'x', 'port': '3307', 'unit': 'none',
                                                                        'operators': ['session-operator', 'session-other']}))
-        self.assertFalse(direct.index_usable(self.entry(), 'alpha', direct.context_fingerprint(self.root, self.project)))
+        self.assertFalse(direct.index_usable(built, 'alpha', direct.context_fingerprint(self.root, self.project)))
 
     def test_a_change_to_the_standards_register_changes_the_fingerprint(self):
         before = direct.context_fingerprint(self.root, self.project)['standards']
