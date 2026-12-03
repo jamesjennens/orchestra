@@ -982,6 +982,29 @@ class NativeAssignmentTests(RulesHelpers,unittest.TestCase):
                 self.assertEqual(0, reply['returncode'], reply)
                 self.assertEqual(agent, next(row for row in self.rows() if row['id'] == task)['assignee'])
 
+    def test_host_non_operator_and_ssh_check_the_last_of_two_assignee_flags(self):
+        harness, owner = self.web()
+        ssh_actor = self.fresh_assignment_session('Repeated assignment coordinator')
+        self.use_assignment_store(harness.store.path, ssh_actor)
+        eligible = self.create_assignment_agent(harness, owner, 'eligible-repeated-assignment')['agent']['id']
+        disabled = self.create_assignment_agent(harness, owner, 'disabled-repeated-assignment')['agent']['id']
+        disabled_reply = harness.request('POST', '/v1/agents/' + disabled + '/disable', token=owner)
+        self.assertEqual(200, disabled_reply.status, disabled_reply.data)
+        task = self.task('Repeated flags leave the holder unchanged', assignee='w1')
+        before = self.rows()
+
+        # Native bd keeps the last repeated option if the request reaches it.
+        for route, actor in (('host', 'w2'), ('ssh', ssh_actor)):
+            for last in (['-a', disabled], ['--assignee=' + disabled]):
+                with self.subTest(route=route, flag=last[0].split('=', 1)[0]):
+                    reply = self.endpoint_assignment_request(
+                        actor, 'bd', ['update', task, '--assignee', eligible, *last, '--json'],
+                        ssh=route == 'ssh')
+                    self.assertEqual(2, reply['returncode'], reply)
+                    self.assertEqual('', reply['stdout'])
+                    self.assertEqual(before, self.rows())
+                    self.assertIn('not currently eligible', reply['stderr'])
+
     def test_inactive_and_out_of_project_identities_are_refused_on_all_routes(self):
         harness, owner = self.web()
         ssh_actor = self.fresh_assignment_session('Assignment coordinator')
