@@ -6289,7 +6289,7 @@ class Service:
         issued = credential.get('issued_raw')
         if old_raw is None:
             old_raw = float(issued) + self.credential_ttl if issued is not None else raw + previous - moment
-        raw_expires = max(old_raw, raw + expires - moment)
+        raw_expires = max(old_raw, expiry['agent_raw_expires_at'])
         self._validate_agent_expiry_stamps(expires, raw_expires)
         updated = dict(credential, expires_at=expires, agent_raw_expires_at=raw_expires, agent_written_raw=raw)
         if 'agent_issued_raw' not in updated and issued is not None:

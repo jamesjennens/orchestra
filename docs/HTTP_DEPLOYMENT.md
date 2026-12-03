@@ -3016,8 +3016,10 @@ preserving drive letters and escaping the path inside the curl configuration. It
 comment lines and `cacert` value with the actual profile path. On a repeat it can update the
 options in the saved curlrc. **Test it** uses `checkCommands` to inspect the saved file and make
 one local authenticated `GET /v1/agents/me` with normal TLS certificate verification when HTTPS
-is used. It caps the response at 64 KiB. The dialog checks the matching agent’s fresh check-in
-with its existing signed-in read. `CURL_ERROR_LINES` (behind "More
+is used. It passes a 64 KiB size limit and a 20-second timeout to curl.
+Curl versions before 8.4 cannot enforce that size limit on a chunked reply.
+The timeout still bounds the transfer. The dialog checks the matching agent’s fresh
+check-in with its existing signed-in read. See [curl's size limit](https://curl.se/docs/manpage.html#--max-filesize). `CURL_ERROR_LINES` (behind "More
 about this") covers `curl` exit codes `2`, `26`, `35`, `60`, `77` and `HTTP 401`. **Save the agent's
 files** is the **Save to agent folder…** button with the agent's recorded folder path printed beside
 it (it passes the last chosen directory handle as `startIn` to `showDirectoryPicker`); the setup
@@ -4506,14 +4508,22 @@ python3 admin.py --root RUNTIME agent-credentials-extend-all --actor OPERATOR --
 python3 admin.py --root RUNTIME agent-credentials-extend-all --actor OPERATOR --reason 'Extend the Home rollout cohort' --apply PREVIEW
 ```
 
-The dry run lists the agent, key ID, current expiry and proposed expiry. It lists
-revoked, expired, ineligible, superseded and unordered keys separately. Ordering uses
-original raw issuance alone. A missing raw issuance value or tie blocks that choice.
-The preview may advance the shared monotone clock in its sidecar. Credential and audit
-writes occur on apply.
-The apply step rechecks the selected keys and records the later of the existing deadline
-or 365 days from the current clocks. Repeat the dry run if the targets change. One
-atomic save records the extensions and a separate audit entry per key. A replay of
+The dry run lists the agent, key ID, current expiry and proposed expiry. Eligible and
+refused rows include `last_used`, a UTC time or null when unknown. A superseded key
+has `used_more_recently_than_selected: true` if it was used after the selected key or
+the selected key has no known use. Ordering uses the original raw issuance stamp.
+A live, otherwise eligible key with an unreadable stamp blocks the whole agent's
+selection, as does a tie for newest. Expired and revoked keys do not block selection.
+The dry run may create `office-service.lock`, create or upgrade the records SQLite
+sidecar, and advance the monotone clock there. It does not write credentials or audit.
+
+The command uses the stored installation lifetime. Without a saved policy it uses the
+Office default of 30 days. Before using the command for a launch-configured Home
+installation, save its Home policy on the Agent credential policy page while the service
+is running. The apply step rechecks the selected keys and keeps the later deadline
+on each clock, using the stored lifetime from the current instant on that clock as the
+minimum. Repeat the dry run if the targets or lifetime change. One atomic save records
+the extensions and a separate audit entry per key. A replay of
 the same preview uses the saved audit result and leaves the deadlines alone. The tool
 uses the installation’s configured state path and the same stopped-service guard as
 HTTP-state restore. It refuses a batch too large to retain all its per-key audit entries.
