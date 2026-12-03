@@ -3,8 +3,10 @@
 - The first read of a project has no index: it takes the work path, says complete:false, and builds the index.
 - The next read is direct: no `work` endpoint call and ONE dolt process for the request (the budget), complete:true,
   and the same agents and attention as the work path gave.
-- A guard that no longer matches (a label changed on a closed row: R3), or a damaged index, sends the project back to
-  the work path for that read, VISIBLY (complete:false, PM e), and the index is rebuilt.
+- A guard that no longer matches (a label changed on a closed row: R3; a comment on a closed row dated before T: R4),
+  or a damaged index, sends the project back to the work path for that read, VISIBLY (complete:false, PM e), and the
+  index is rebuilt.
+- PM a: a write inside the batch's READ ONLY transaction is refused and writes nothing.
 """
 import json
 import sys
@@ -108,6 +110,38 @@ class DirectPage(held.Members, fixes.Harness, rb.RealBdLabelAliasTests):
         (self.project / direct.INDEX_NAME).write_text('{damaged')
         damaged, counts = self.page()
         self.assertIs(False, damaged['complete'])
+        self.assertGreaterEqual(counts.get('work', 0), 1)
+        self.assertIs(True, self.page()[0]['complete'])
+
+    def sql(self, statement):
+        done = self.bd('sql', statement)
+        self.assertEqual(0, done.returncode, done.stderr)
+        return done.stdout
+
+    def test_a_write_inside_the_direct_reads_transaction_is_refused(self):
+        # PM a: admin.sql connects as dolt root, so the READ ONLY transaction is the only write guard. A batch that
+        # writes inside it fails as a whole (the fixed DirectReadFailed) and writes nothing.
+        database = self.backend._project_database('pp')
+        sql = ("START TRANSACTION READ ONLY;\n"
+               "INSERT INTO `%s`.`labels` (`issue_id`, `label`) VALUES ('%s', 'r5-write');\nCOMMIT;\n" % (database, self.closed))
+        with self.assertRaises(direct.DirectReadFailed):
+            direct.run_batch(self.root, sql)
+        self.assertNotIn('r5-write', self.sql("SELECT `label` FROM `labels` WHERE `label` = 'r5-write'"))
+        # and every batch the page builds opens that transaction first
+        built = direct.build_batch([('pp', database)], {'pp': {'t': '2026-01-01 00:00:00', 'closed_open': []}})
+        self.assertTrue(built.startswith('START TRANSACTION READ ONLY;\n'), built[:80])
+
+    def test_a_comment_on_a_closed_row_dated_before_t_is_caught_by_the_guard(self):
+        # R4: R1 finds a comment on a closed row by created_at >= T. A comment whose created_at is earlier than T
+        # (a writer's clock behind the database's, or a row written directly) is not found that way; the guard over the
+        # closed rows' comments (count and BIT_XOR(CRC32(id))) must catch it, and the page falls back visibly.
+        self.page()
+        self.assertIs(True, self.page()[0]['complete'])
+        self.sql("INSERT INTO `comments` (`id`, `issue_id`, `author`, `text`, `created_at`) VALUES "
+                 "('r5-backdated', '%s', 'seed', 'Kind: contribution-review-v1\n{not a record', '2001-01-01 00:00:00')"
+                 % self.closed)
+        changed, counts = self.page()
+        self.assertIs(False, changed['complete'])
         self.assertGreaterEqual(counts.get('work', 0), 1)
         self.assertIs(True, self.page()[0]['complete'])
 
