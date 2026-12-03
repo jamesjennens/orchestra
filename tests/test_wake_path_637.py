@@ -478,5 +478,93 @@ class NearestRankPercentileTests(unittest.TestCase):
         self.assertEqual(100, waits.nearest_rank_percentile(list(range(10, 110, 10)), 95))
 
 
+class WakePathR2ReassignAndNamedReviewTests(ServerHarness):
+    """Fail-on-r1 regression tests for codexrev M7 (durable reassignment ack) and M11 (shared named-review predicate)."""
+
+    _setup_project_and_agents = WakePathProjectionTests._setup_project_and_agents
+
+    def test_m7_durable_history_clears_reassigned_away_notice(self):
+        import http_service
+        import task_assignment
+        from types import SimpleNamespace
+        notice = task_assignment.make_notice({
+            'schema_version': 1, 'operation_id': 'op-m7-1', 'task': 'p-t',
+            'expected_assignee': 'a', 'assignee': 'b', 'reason': 'handoff',
+            'allow_pending_review': False, 'allow_held_slot': False,
+        }, project='p', assigned_by='coord', at='2026-12-01T10:00:00Z')
+        issue = {
+            'id': 'p-t', 'assignee': 'b', 'status': 'in_progress',
+            'comments': [{'id': 'c1', 'author': 'coord', 'text': task_assignment.body(notice)}],
+        }
+        handler = SimpleNamespace(backend=http_service.EndpointBackend.__new__(http_service.EndpointBackend))
+        # Before former holder comments: notice is pending
+        row_before = dict(issue, assignment_notices=task_assignment.notices(issue, 'p', None))
+        self.assertIsNotNone(http_service.ApiHandler._reassigned_away_notice(handler, row_before, 'a'))
+        self.assertFalse(row_before['assignment_notices']['items'][0]['acked_by_from'])
+        # After former holder comments in durable history: BOTH acked_by_from AND direct comments clear STOP
+        issue['comments'].append({
+            'id': 'c2', 'author': 'a', 'text': 'Handoff acknowledged', 'created_at': '2026-12-01T10:05:00Z',
+        })
+        row_after = dict(issue, assignment_notices=task_assignment.notices(issue, 'p', None))
+        self.assertTrue(row_after['assignment_notices']['items'][0]['acked_by_from'])
+        self.assertIsNone(http_service.ApiHandler._reassigned_away_notice(handler, row_after, 'a'))
+        # Even when queue_item carries only assignment_notices (canonical work projection, no comments list):
+        row_queue_only = {
+            'id': 'p-t', 'assignee': 'b', 'status': 'in_progress',
+            'assignment_notices': row_after['assignment_notices']['items'],
+        }
+        self.assertIsNone(http_service.ApiHandler._reassigned_away_notice(handler, row_queue_only, 'a'))
+
+    def test_m11_named_review_wait_matches_next_independence_and_prior_rec(self):
+        admin, pid, (w_aid, w_actor, w_tok), (r_aid, r_actor, r_tok), _, other_uid = self._setup_project_and_agents()
+        # r_actor and w_actor are sibling agents of the SAME owner (admin): NOT independent!
+        t_sibling = f'{pid}-m11-sibling'
+        self.backend.state['tasks'][t_sibling] = {
+            'id': t_sibling, 'project_id': pid, 'title': 'Sibling delivery',
+            'status': 'in_progress', 'assignee': r_actor,
+            'review_state': 'awaiting-review',
+            'pending_review_requests': [{'request': 'rr-sib', 'reviewer': w_actor, 'contribution': 'c-sib'}],
+        }
+        # Independent delivery already recommended by w_actor's party: also suppressed on BOTH next and wait
+        other_tok, _, _ = self.login('other-dev', 'OtherPass!12345')
+        created = self.request('POST', f'/v1/projects/{pid}/tasks', {'title': 'Already recommended'}, token=admin, key='m11-create-1')
+        self.assertEqual(201, created.status, created.data)
+        t_recd = (created.data.get('task') or created.data)['id']
+        self.backend.state['tasks'][t_recd]['assignee'] = other_uid
+        self.backend.state['tasks'][t_recd]['status'] = 'in_progress'
+        r_c = self.request('POST', f'/v1/projects/{pid}/tasks/{t_recd}/reviews', {
+            'operation': 'contribute', 'base_commit': '0' * 40, 'commit': '1' * 40,
+            'bundle_sha256': 'a' * 64, 'summary': 'impl', 'supersedes': None,
+        }, token=other_tok, key='m11-contrib-1')
+        self.assertEqual(201, r_c.status, r_c.data)
+        cid = (r_c.data.get('contribution') or r_c.data.get('record') or r_c.data).get('id')
+        r_rec = self.request('POST', f'/v1/projects/{pid}/tasks/{t_recd}/reviews', {
+            'operation': 'recommend', 'contribution': cid, 'commit': '1' * 40,
+            'verdict': 'approve', 'summary': 'lgtm', 'items': [],
+        }, token=w_tok, key='m11-rec-1')
+        self.assertEqual(201, r_rec.status, r_rec.data)
+        self.backend.state['tasks'][t_recd]['pending_review_requests'] = [
+            {'request': 'rr-rec', 'reviewer': w_actor, 'contribution': cid}
+        ]
+        # Independent delivery with no prior recommendation: surfaced on BOTH next and wait
+        t_valid = f'{pid}-m11-valid'
+        self.backend.state['tasks'][t_valid] = {
+            'id': t_valid, 'project_id': pid, 'title': 'Independent review',
+            'status': 'in_progress', 'assignee': other_uid,
+            'review_state': 'awaiting-review',
+            'pending_review_requests': [{'request': 'rr-ok', 'reviewer': w_actor, 'contribution': 'c-ok'}],
+        }
+        nxt = self.request('GET', '/v1/agents/me/next', token=w_tok)
+        wt = self.request('GET', '/v1/agents/me/wait', token=w_tok)
+        self.assertEqual((nxt.status, wt.status), (200, 200))
+        nxt_rev = [a.get('task') for a in nxt.data['next_actions'] if a.get('kind') == 'review-requested']
+        wt_ids = [i.get('task') for i in wt.data['items']]
+        self.assertEqual(nxt_rev, [t_valid])
+        self.assertIn(t_valid, wt_ids)
+        self.assertNotIn(t_sibling, wt_ids)
+        self.assertNotIn(t_recd, wt_ids)
+
+
+
 if __name__ == '__main__':
     unittest.main()

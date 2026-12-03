@@ -11803,7 +11803,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         """
         import waiting
         from work import move_decision
-        agent = self.service.agent_for_credential(ctx.principal)
+        moment = self.service._expiry_now()
+        agent = self.service.agent_for_credential(ctx.principal, moment=moment)
         actor = agent.get('actor') or agent.get('id')
         refuse_ambiguous_query(urlsplit(self.path).query, ('form', 'since', 'idle_minutes', 'timeout', 'comments'))
         # Both forms share this query, so a malformed threshold is refused even on the
@@ -11843,6 +11844,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             if item is not None:
                 rows.append(dict(item, project=project_id))
             read = self._agent_project_tasks(project_id)
+            may_review_proj, _ = self.service.agent_review_standing(agent.get('id'), project_id, moment=moment)
             project_rows = []
             project_move_rows = []
             for task in read.get('tasks') or []:
@@ -11855,7 +11857,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                 if not isinstance(pending, int):
                     pending = 0
                 holds = claim_limit.actor_holds(task.get('assignee'), actor)
-                named_rev = bool(self._matching_review_requests(task, actor)) and not holds
+                named_rev = bool(self._eligible_named_review_requests(
+                    agent, project_id, task, moment=moment, may_review=may_review_proj)) and not holds
                 reassigned = self._reassigned_away_notice(task, actor) if not holds else None
                 move, _text, next_actor_value = move_decision(
                     state, task.get('id'), holds,
@@ -12944,7 +12947,11 @@ class ApiHandler(BaseHTTPRequestHandler):
                 if author_key(r.get('reviewer')) == target]
 
     def _reassigned_away_notice(self, row, actor):
-        """Return the newest unacknowledged reassignment-away notice for ``actor``, or None."""
+        """Return the newest unacknowledged reassignment-away notice for ``actor``, or None.
+
+        Checks durable ordered task history (``acked_by_from`` from ``task_assignment.notices`` and
+        direct ``row['comments']``) as well as in-process backend events (M7, kittrial-5bb.637).
+        """
         if not actor or claim_limit.actor_holds(row.get('assignee'), actor):
             return None
         if row.get('status') == 'closed':
@@ -12955,6 +12962,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         notices = [n for n in (raw_notices or []) if isinstance(n, dict)]
         if not notices:
             return None
+        import task_assignment as _ta
         for entry in notices:
             notice = entry.get('notice') if isinstance(entry.get('notice'), dict) else entry
             prev_holder = notice.get('from')
@@ -12964,7 +12972,13 @@ class ApiHandler(BaseHTTPRequestHandler):
                 continue
             if assigned_by and claim_limit.actor_holds(assigned_by, actor):
                 continue
-            # Cleared once actor posts a comment/checkpoint/event on this task at or after notice['at']
+            # 1. Durable acknowledgment computed by task_assignment.notices() from ordered comments
+            if entry.get('acked_by_from') is True:
+                return None
+            # 2. Direct durable comment history on row (e.g. EndpointBackend / issue dict)
+            if isinstance(row.get('comments'), list) and _ta.notice_acknowledged(row, entry, actor):
+                return None
+            # 3. In-process backend events fallback (disposable test backend)
             backend_state = getattr(self.backend, 'state', None)
             if isinstance(backend_state, dict):
                 tid = row.get('id') or row.get('task')
@@ -12980,27 +12994,45 @@ class ApiHandler(BaseHTTPRequestHandler):
             return notice
         return None
 
+    def _eligible_named_review_requests(self, agent, project_id, row, moment=None, may_review=None):
+        """Shared named-review eligibility predicate for both /me/next and /me/wait (M11, kittrial-5bb.637).
+
+        Enforces review standing, active awaiting-review state, non-assignee, reviewer-name match,
+        party independence (no same-owner sibling agents), and no prior recommendation.
+        """
+        agent_id = agent.get('id')
+        actor = agent.get('actor') or agent_id
+        if not actor or not agent_id:
+            return []
+        if may_review is None:
+            may_review, _owner_approves = self.service.agent_review_standing(agent_id, project_id, moment=moment)
+        if not may_review:
+            return []
+        if row.get('review_state') != 'awaiting-review' or row.get('status') == 'closed':
+            return []
+        if claim_limit.actor_holds(row.get('assignee'), actor):
+            return []
+        matched = self._matching_review_requests(row, actor)
+        if not matched:
+            return []
+        parties = [row.get('assignee'), row.get('contribution_author')]
+        if not self._independent([actor], parties, project_id):
+            return []
+        if self._own_party_recommended(row, actor, project_id):
+            return []
+        return matched
+
     def _agent_named_review_actions(self, principal, agent, project_id, rows, counts, moment=None):
         """Explicitly named review requests for THIS agent across ALL roles including worker (kittrial-5bb.637)."""
         agent_id = agent.get('id')
-        actor = agent.get('actor') or agent_id
         may_review, _owner_approves = self.service.agent_review_standing(agent_id, project_id, moment=moment)
         if not may_review:
             return [], set()
         actions = []
         matched_ids = set()
         for row in rows:
-            if row.get('review_state') != 'awaiting-review' or row.get('status') == 'closed':
-                continue
-            if claim_limit.actor_holds(row.get('assignee'), actor):
-                continue
-            matched = self._matching_review_requests(row, actor)
+            matched = self._eligible_named_review_requests(agent, project_id, row, moment=moment, may_review=may_review)
             if not matched:
-                continue
-            parties = [row.get('assignee'), row.get('contribution_author')]
-            if not self._independent([actor], parties, project_id):
-                continue
-            if self._own_party_recommended(row, actor, project_id):
                 continue
             counts['review_requested'] += 1
             counts['to_review'] += 1
