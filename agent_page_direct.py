@@ -99,19 +99,19 @@ def _project_queries(pid, db, entry):
         d=d, tasks=tasks, events=events)
     closed = "SELECT `id` FROM {d}.`issues` WHERE `status` = 'closed'".format(d=d)
     q = []
-    q.append("SELECT '{p}/issues' AS q, JSON_ARRAYAGG({o}) AS j FROM {d}.`issues` i WHERE i.`id` IN ({rows});".format(
-        p=pid, o=_json_object(ISSUE_COLUMNS, 'i'), d=d, rows=rows))
-    q.append("SELECT '{p}/labels' AS q, JSON_ARRAYAGG({o}) AS j FROM {d}.`labels` l WHERE l.`issue_id` IN ({rows});".format(
-        p=pid, o=_json_object(LABEL_COLUMNS, 'l'), d=d, rows=rows))
+    # ONE statement for the rows: each issue carries its labels, dependencies (with the other side's status),
+    # comments and dependent count, by correlated subqueries on the issue_id indexes. The candidate set is
+    # evaluated once per project, not once per kind.
     dep = _json_object(DEPENDENCY_COLUMNS, 'x')[:-1] + ", 'depends_on_status', o.`status`)"
-    q.append(("SELECT '{p}/dependencies' AS q, JSON_ARRAYAGG({o}) AS j FROM {d}.`dependencies` x "
-              "LEFT JOIN {d}.`issues` o ON o.`id` = x.`depends_on_issue_id` WHERE x.`issue_id` IN ({rows});").format(
-        p=pid, o=dep, d=d, rows=rows))
-    q.append(("SELECT '{p}/dependents' AS q, JSON_ARRAYAGG(JSON_OBJECT('id', y.`id`, 'n', y.`n`)) AS j FROM "
-              "(SELECT `depends_on_issue_id` AS `id`, COUNT(*) AS `n` FROM {d}.`dependencies` "
-              "WHERE `depends_on_issue_id` IN ({rows}) GROUP BY `depends_on_issue_id`) y;").format(p=pid, d=d, rows=rows))
-    q.append("SELECT '{p}/comments' AS q, JSON_ARRAYAGG({o}) AS j FROM {d}.`comments` c WHERE c.`issue_id` IN ({rows});".format(
-        p=pid, o=_json_object(COMMENT_COLUMNS, 'c'), d=d, rows=rows))
+    nested = (_json_object(ISSUE_COLUMNS, 'i')[:-1] +
+              ", '_labels', (SELECT JSON_ARRAYAGG(l.`label`) FROM {d}.`labels` l WHERE l.`issue_id` = i.`id`)"
+              ", '_deps', (SELECT JSON_ARRAYAGG({dep}) FROM {d}.`dependencies` x LEFT JOIN {d}.`issues` o "
+              "ON o.`id` = x.`depends_on_issue_id` WHERE x.`issue_id` = i.`id`)"
+              ", '_comments', (SELECT JSON_ARRAYAGG({com}) FROM {d}.`comments` c WHERE c.`issue_id` = i.`id`)"
+              ", '_dependents', (SELECT COUNT(*) FROM {d}.`dependencies` z WHERE z.`depends_on_issue_id` = i.`id`))"
+              ).format(d=d, dep=dep, com=_json_object(COMMENT_COLUMNS, 'c'))
+    q.append("SELECT '{p}/rows' AS q, JSON_ARRAYAGG({o}) AS j FROM {d}.`issues` i WHERE i.`id` IN ({rows});".format(
+        p=pid, o=nested, d=d, rows=rows))
     # R2 and R3: the guards over the CLOSED rows' comments and labels (a count alone misses a delete plus an add).
     q.append(("SELECT '{p}/guard' AS q, JSON_ARRAYAGG(JSON_OBJECT('cn', g.`cn`, 'cx', g.`cx`, 'ln', g.`ln`, 'lx', g.`lx`)) AS j FROM "
               "(SELECT (SELECT COUNT(*) FROM {d}.`comments` WHERE `issue_id` IN ({closed})) AS `cn`, "
@@ -182,38 +182,35 @@ def _clean(record, columns, datetimes=DATETIME_COLUMNS):
 
 
 def export_rows(answer, pid):
-    """The project's rows in `bd export`'s shape, from its tagged answers."""
-    issues = answer.get('%s/issues' % pid) or []
-    labels, deps, comments = {}, {}, {}
-    for row in answer.get('%s/labels' % pid) or []:
-        labels.setdefault(row.get('issue_id'), []).append(row.get('label'))
-    for row in answer.get('%s/dependencies' % pid) or []:
-        dep = {'issue_id': row.get('issue_id'), 'depends_on_id': row.get('depends_on_issue_id'), 'type': row.get('type'),
-               'created_at': _when(row.get('created_at')), 'created_by': row.get('created_by'),
-               'metadata': json.dumps(row.get('metadata') or {}, separators=(',', ':'))}
-        if row.get('depends_on_status') is not None:
-            dep['depends_on_status'] = row['depends_on_status']
-        deps.setdefault(row.get('issue_id'), []).append(dep)
-    dependents = {row.get('id'): row.get('n') for row in answer.get('%s/dependents' % pid) or []}
-    for row in answer.get('%s/comments' % pid) or []:
-        comments.setdefault(row.get('issue_id'), []).append(_clean(row, COMMENT_COLUMNS))
+    """The project's rows in `bd export`'s shape, from its nested answer ('<p>/rows'). An empty inner aggregate may
+    come back as [] (dolt) or null (MySQL); both are none."""
     out = []
-    for issue in issues:
+    for issue in answer.get('%s/rows' % pid) or []:
         row = {'_type': 'issue'}
         cleaned = _clean(issue, ISSUE_COLUMNS)
         if cleaned.get('metadata') in ({}, '{}'):
             cleaned.pop('metadata')
         row.update(cleaned)
-        iid = issue.get('id')
-        if labels.get(iid):
-            row['labels'] = sorted(labels[iid])
-        if deps.get(iid):
-            row['dependencies'] = deps[iid]
-        if comments.get(iid):
-            row['comments'] = sorted(comments[iid], key=lambda c: (c.get('created_at') or '', c.get('id') or ''))
-        row['dependency_count'] = len(deps.get(iid) or [])
-        row['dependent_count'] = int(dependents.get(iid) or 0)
-        row['comment_count'] = len(comments.get(iid) or [])
+        labels = [x for x in (issue.get('_labels') or []) if isinstance(x, str)]
+        deps = []
+        for dep_row in issue.get('_deps') or []:
+            dep = {'issue_id': dep_row.get('issue_id'), 'depends_on_id': dep_row.get('depends_on_issue_id'),
+                   'type': dep_row.get('type'), 'created_at': _when(dep_row.get('created_at')),
+                   'created_by': dep_row.get('created_by'),
+                   'metadata': json.dumps(dep_row.get('metadata') or {}, separators=(',', ':'))}
+            if dep_row.get('depends_on_status') is not None:
+                dep['depends_on_status'] = dep_row['depends_on_status']
+            deps.append(dep)
+        comments = [_clean(c, COMMENT_COLUMNS) for c in issue.get('_comments') or []]
+        if labels:
+            row['labels'] = sorted(labels)
+        if deps:
+            row['dependencies'] = deps
+        if comments:
+            row['comments'] = sorted(comments, key=lambda c: (c.get('created_at') or '', c.get('id') or ''))
+        row['dependency_count'] = len(deps)
+        row['dependent_count'] = int(issue.get('_dependents') or 0)
+        row['comment_count'] = len(comments)
         out.append(row)
     return out
 
