@@ -1,5 +1,6 @@
 """Unconsumed coordinator comments remain work through every review state."""
 import copy
+import os
 import unittest
 import briefing
 import work
@@ -287,6 +288,7 @@ class CommentAuthority542CallerTests(unittest.TestCase):
         self.assertFalse(briefing.comment_author_allowed('ag-super-off/coord', operators=(), authority=state, project='p'))
         self.assertFalse(briefing.comment_author_allowed('u-contrib', operators=(), authority=state, project='p'))
 
+    @unittest.skipIf(os.name == 'nt', 'endpoint requires POSIX fcntl')
     def test_542_endpoint_ssh_work_wait_wakes_on_superuser_and_agent_coord_comment(self):
         """Caller 2: endpoint.py:102 comment_contact_authority (incl. deployment.private.json http_state)."""
         import json

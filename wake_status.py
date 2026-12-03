@@ -403,11 +403,20 @@ def _agent_file_lock(lock_path, budget=LOCK_BUDGET_SECONDS, *, dir_fd=None, leaf
     try:
         fcntl_mod = None
         msvcrt_mod = None
+        # Detect real OS locking by capability, NEVER by import alone (ci-windows: a stub
+        # fcntl injected by another test lacks flock/LOCK_NB and must fall through to msvcrt).
         try:
-            import fcntl as fcntl_mod
+            import fcntl as _f
+            if (hasattr(_f, 'flock') and hasattr(_f, 'LOCK_EX')
+                    and hasattr(_f, 'LOCK_NB') and hasattr(_f, 'LOCK_UN')):
+                fcntl_mod = _f
         except ImportError:
+            pass
+        if fcntl_mod is None:
             try:
-                import msvcrt as msvcrt_mod
+                import msvcrt as _m
+                if hasattr(_m, 'locking') and hasattr(_m, 'LK_NBLCK') and hasattr(_m, 'LK_UNLCK'):
+                    msvcrt_mod = _m
             except ImportError:
                 pass
 

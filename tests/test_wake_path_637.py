@@ -724,20 +724,25 @@ class WakePathR2SidecarFilesTests(unittest.TestCase):
             finally:
                 os.chdir(cwd_before)
 
-            # 2. Windows msvcrt path (fcntl=None, msvcrt present): locks actual sidecar file, never cwd.
+            # 2. Windows msvcrt path (fcntl=None OR stub fcntl lacking flock/LOCK_NB, msvcrt present):
+            # capability check ignores stub fcntl and locks actual sidecar file, never cwd (ci-windows).
             locked_fds = []
             fake_msvcrt = types.SimpleNamespace(
                 LK_NBLCK=1,
                 LK_UNLCK=0,
                 locking=lambda fd, mode, nbytes: locked_fds.append((fd, mode, nbytes)),
             )
-            with patch.dict(sys.modules, {'fcntl': None, 'msvcrt': fake_msvcrt}):
-                rec, wrote = ws.WakeStatusStore(root).write('a', self._payload(watching=True))
-                self.assertTrue(wrote)
-                self.assertTrue(rec['watching'])
-            self.assertEqual(2, len(locked_fds))
-            self.assertEqual((1, 1), (locked_fds[0][1], locked_fds[0][2]))
-            self.assertEqual((0, 1), (locked_fds[1][1], locked_fds[1][2]))
+            stub_fcntl = types.SimpleNamespace()  # simulates stub fcntl injected by other tests on Windows
+            for fake_fcntl in (None, stub_fcntl):
+                locked_fds.clear()
+                with patch.dict(sys.modules, {'fcntl': fake_fcntl, 'msvcrt': fake_msvcrt}):
+                    rec, wrote = ws.WakeStatusStore(root).write(
+                        'a', self._payload(watching=(fake_fcntl is None)),
+                    )
+                    self.assertTrue(wrote)
+                self.assertEqual(2, len(locked_fds))
+                self.assertEqual((1, 1), (locked_fds[0][1], locked_fds[0][2]))
+                self.assertEqual((0, 1), (locked_fds[1][1], locked_fds[1][2]))
 
             # 3. Real 2-process POSIX flock concurrency + crash release (os._exit while holding lock).
             root2 = root / 'p2_dir'
@@ -771,21 +776,26 @@ class WakePathR2SidecarFilesTests(unittest.TestCase):
     def test_r3_m9_dir_fd_anchored_and_private_permissions_enforced(self):
         import os, stat as stat_mod, tempfile, wake_status as ws
         from unittest.mock import patch
-        self.assertTrue(ws._SUPPORTS_DIR_FD, 'POSIX host must detect dir_fd support')
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             dest = root / ws.DIRECTORY
             dest.mkdir(mode=0o755)
             os.chmod(dest, 0o755)
-            with ws._open_verified_dir(root, ws.DIRECTORY, create=True) as (target, dfd):
-                self.assertEqual(dest, target)
-                self.assertIsInstance(dfd, int)
-                self.assertEqual(0o700, stat_mod.S_IMODE(os.fstat(dfd).st_mode))
-            self.assertEqual(0o700, stat_mod.S_IMODE(dest.stat().st_mode))
-            # fchmod failure MUST refuse the write (never swallowed).
-            with patch.object(os, 'fchmod', side_effect=PermissionError('denied')):
-                with self.assertRaises(PermissionError):
-                    ws.WakeStatusStore(root).write('a', self._payload())
+            if os.name == 'posix':
+                self.assertTrue(ws._SUPPORTS_DIR_FD, 'POSIX host must detect dir_fd support')
+                with ws._open_verified_dir(root, ws.DIRECTORY, create=True) as (target, dfd):
+                    self.assertEqual(dest, target)
+                    self.assertIsInstance(dfd, int)
+                    self.assertEqual(0o700, stat_mod.S_IMODE(os.fstat(dfd).st_mode))
+                self.assertEqual(0o700, stat_mod.S_IMODE(dest.stat().st_mode))
+                # fchmod failure MUST refuse the write (never swallowed).
+                with patch.object(os, 'fchmod', side_effect=PermissionError('denied')):
+                    with self.assertRaises(PermissionError):
+                        ws.WakeStatusStore(root).write('a', self._payload())
+            else:
+                with ws._open_verified_dir(root, ws.DIRECTORY, create=True) as (target, dfd):
+                    self.assertEqual(dest, target)
+                    self.assertIsNone(dfd)
 
     def test_m9_refuses_symlinked_sidecar_directory_without_chmod(self):
         import tempfile, os, stat as stat_mod, wake_status as ws, wake_metrics as wm
@@ -794,15 +804,19 @@ class WakePathR2SidecarFilesTests(unittest.TestCase):
             outside = root / 'outside'
             outside.mkdir()
             os.chmod(outside, 0o755)
+            before_mode = stat_mod.S_IMODE(os.stat(outside).st_mode)
             store_dir = root / 'store'
             store_dir.mkdir()
-            (store_dir / ws.DIRECTORY).symlink_to(outside)
-            (store_dir / wm.DIRECTORY).symlink_to(outside)
+            try:
+                (store_dir / ws.DIRECTORY).symlink_to(outside, target_is_directory=True)
+                (store_dir / wm.DIRECTORY).symlink_to(outside, target_is_directory=True)
+            except OSError as exc:
+                self.skipTest(f'symlink creation not permitted in this environment: {exc}')
             s = ws.WakeStatusStore(store_dir)
             with self.assertRaises(OSError):
                 s.write('a', self._payload())
             # Outside directory permissions MUST NOT be modified!
-            self.assertEqual(0o755, stat_mod.S_IMODE(os.stat(outside).st_mode))
+            self.assertEqual(before_mode, stat_mod.S_IMODE(os.stat(outside).st_mode))
             self.assertIsNone(s.read('a'))
             with self.assertRaises(OSError):
                 wm.record_event(store_dir, project='p', task='t1', agent_id='a', event_kind='assignment')

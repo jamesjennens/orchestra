@@ -1325,14 +1325,15 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
                       # were NAMED rather than because they own the task.
                       'review_request':review_request,'review_requests':review_requests,
                       # Additive (kittrial-5bb.637): bounded full list of open pending review
-                      # requests on this task (unfiltered by caller) and connected assignment
-                      # notices so HTTP /v1/agents/me/next & /wait can route named review
-                      # requests to workers, scope reviewer queues (.606), and wake reassigned
-                      # workers to stop.
-                      'pending_review_requests':[{'request':r.get('request'),'reviewer':r.get('reviewer'),
-                                                  'contribution':r.get('contribution'),'summary':r.get('summary'),
-                                                  'author':r.get('author'),'timestamp':r.get('timestamp')}
-                                                 for r in (review.get('pending_review_requests') or [])[:20]],
+                      # requests on this task (unfiltered by caller, omitted when empty to preserve
+                      # backward-compatible v1 item shape) and connected assignment notices so HTTP
+                      # /v1/agents/me/next & /wait can route named review requests to workers, scope
+                      # reviewer queues (.606), and wake reassigned workers to stop.
+                      **({'pending_review_requests':[{'request':r.get('request'),'reviewer':r.get('reviewer'),
+                                                      'contribution':r.get('contribution'),'summary':r.get('summary'),
+                                                      'author':r.get('author'),'timestamp':r.get('timestamp')}
+                                                     for r in (review.get('pending_review_requests') or [])[:20]]}
+                         if (review.get('pending_review_requests') or []) else {}),
                       **({'all_assignment_notices':all_notices['items']}
                          if (all_notices := (assignment_notices(row,journal.name,None,limit=5)
                                              if journal is not None else {'items':[]}))['items'] else {}),
