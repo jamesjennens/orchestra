@@ -744,6 +744,10 @@ class StateRestoreRealBdTests(RealRuntimeCase):
                 [str(self.root / 'bin' / 'dolt'), 'sql-server', '-H', '127.0.0.1', '-P', str(self.port),
                  '--data-dir', str(self.root / 'data')],
                 cwd=str(self.root), env=server_env,
+                # Own session and process group like the original fixture start, so the
+                # fixture's group stop still reaches everything this restart spawned
+                # (kittrial-5bb.641 r2 review item killpg-fallback).
+                start_new_session=True,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             for _ in range(self.READY_TRIES):
                 if office_dolt.database_ready(self.root, admin.config(self.root), admin.environment(self.root)):
