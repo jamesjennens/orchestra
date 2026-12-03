@@ -221,26 +221,46 @@ class WakePathProjectionTests(ServerHarness):
                              self._wake_payload(status='not-awake', reason=None), token=w_tok)
         self.assertEqual(422, rbad2.status, rbad2.data)
 
-        # 4. Lock contention -> 503 with Retry-After (POSIX flock)
+        # 4. Lock contention -> 503 with Retry-After (capability-checked POSIX flock or Windows msvcrt)
         try:
-            import fcntl
+            import fcntl as _fcntl
+            has_flock = all(hasattr(_fcntl, a) for a in ('flock', 'LOCK_EX', 'LOCK_NB', 'LOCK_UN'))
         except ImportError:
-            fcntl = None
-        if fcntl is not None:
+            _fcntl = None
+            has_flock = False
+        try:
+            import msvcrt as _msvcrt
+            has_msvcrt = all(hasattr(_msvcrt, a) for a in ('locking', 'LK_NBLCK', 'LK_UNLCK'))
+        except ImportError:
+            _msvcrt = None
+            has_msvcrt = False
+        if has_flock or has_msvcrt:
             wstore = self.service.__dict__['_wake_status_store']
             old_budget = wstore.lock_budget
             wstore.lock_budget = 0.05
             lock_path = self.service.store.path.parent / 'wake-status' / f'{w_aid}.lock'
             lfd = open(lock_path, 'a+b')
+            locked = False
             try:
-                fcntl.flock(lfd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if has_flock:
+                    _fcntl.flock(lfd.fileno(), _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+                    locked = True
+                else:
+                    lfd.seek(0)
+                    _msvcrt.locking(lfd.fileno(), _msvcrt.LK_NBLCK, 1)
+                    locked = True
                 rbusy = self.request('POST', '/v1/agents/me/wake-status',
                                      self._wake_payload(watching=False, status='not-awake', reason='watch-off'),
                                      token=w_tok)
                 self.assertEqual(503, rbusy.status, rbusy.data)
                 self.assertEqual('15', rbusy.headers.get('retry-after'))
             finally:
-                fcntl.flock(lfd.fileno(), fcntl.LOCK_UN)
+                if locked:
+                    if has_flock:
+                        _fcntl.flock(lfd.fileno(), _fcntl.LOCK_UN)
+                    else:
+                        lfd.seek(0)
+                        _msvcrt.locking(lfd.fileno(), _msvcrt.LK_UNLCK, 1)
                 lfd.close()
                 wstore.lock_budget = old_budget
 
@@ -1349,10 +1369,12 @@ class WakePathR4Tests(ServerHarness):
                     with self.assertRaises(ws.WakeStatusBusy):
                         store.write('agent_k9', dict(payload, status='not-awake', reason='watch-off'))
                 finally:
-                    try:
-                        proc.stdin.close()
-                    except Exception:
-                        pass
+                    for pipe in (proc.stdin, proc.stdout):
+                        try:
+                            if pipe:
+                                pipe.close()
+                        except Exception:
+                            pass
                     proc.wait(timeout=5)
 
     def test_r4_must2_dir_fd_toctou_swap_resists_redirect(self):
