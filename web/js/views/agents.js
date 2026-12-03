@@ -856,11 +856,20 @@ export async function list(ctx) {
       countLine(data, shown, 'bottom'), panelHost].filter(Boolean));
     renderPanel();
   }
+  // codexrev M3: each load has a number, and only the latest one's answer, error or busy state reaches the page. An
+  // earlier, slower read (the audit box turned on, then off) never replaces what a later read showed.
+  let loadSeq = 0;
   async function load() {
     let data;
+    const seq = ++loadSeq;
+    const latest = () => seq === loadSeq;
     // The agents' region is busy while it is read, every time (kittrial-5bb.525 e r2), and not after a failure.
     host.setAttribute('aria-busy', 'true');
-    try { data = await loadAllAgents(ctx.api, { unconfirmed: unconfirmedOnly }); } catch (error) { setPageKey(head, null); host.replaceChildren(errorState(error, load)); return; } finally { host.removeAttribute('aria-busy'); }
+    try { data = await loadAllAgents(ctx.api, { unconfirmed: unconfirmedOnly }); } catch (error) {
+      if (!latest()) return;
+      setPageKey(head, null); host.replaceChildren(errorState(error, load)); return;
+    } finally { if (latest()) host.removeAttribute('aria-busy'); }
+    if (!latest()) return;
     const items = data.items;
     lastData = data;
     loaded.items = items;
