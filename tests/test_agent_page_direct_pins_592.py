@@ -113,6 +113,35 @@ class DirectPins(attention.EndpointAttentionTests):
                     for pid, (_path, database, _fp) in found.items():
                         self.assertEqual(given[pid], database)
 
+    def test_the_direct_snapshot_pages_and_stops_as_the_work_path_does(self):
+        # The same `work` pages through both paging loops give the same snapshot, the over-bound early stop included
+        # (review_queue(stop_if_over_bound=True), the page's agent_snapshot).
+        def row(n, claimable):
+            return {'task': '%s-r%04d' % (self.project, n), 'title': 't%d' % n, 'status': 'open',
+                    'review_state': 'none', 'claimable': claimable, 'attention': 'claimable' if claimable else None}
+        bound = self.backend.QUEUE_MAX_PAGES * http_service.MAX_PAGE
+        for case, total, claimable in (('ends', 3, True), ('over the bound, enough claimable', bound + 1, True),
+                                       ('over the bound, none claimable', bound + 1, False)):
+            with self.subTest(case):
+                def page(offset):
+                    offset = int(offset)
+                    count = min(http_service.MAX_PAGE, total - offset)
+                    items = [row(offset + i, claimable) for i in range(count)]
+                    following = offset + count if offset + count < total else None
+                    return {'items': items, 'total': total, 'next_offset': following}
+
+                def run(action, project_id, actor, args, *rest, **kwargs):
+                    return page(args[args.index('--offset') + 1])
+
+                def over_rows(root, name, actor, args, rows, authority_config=None):
+                    return page(args[args.index('--offset') + 1])
+                with patch.object(self.backend, '_run', side_effect=run):
+                    worked = self.backend.review_queue(self.project, stop_if_over_bound=True)
+                import endpoint
+                with patch.object(endpoint, 'work_over_rows', side_effect=over_rows):
+                    direct_snapshot, _kept = self.backend._direct_snapshot(self.project, [])
+                self.assertEqual(worked, direct_snapshot)
+
 
 for name in unittest.defaultTestLoader.getTestCaseNames(attention.EndpointAttentionTests):
     if name not in DirectPins.__dict__:
