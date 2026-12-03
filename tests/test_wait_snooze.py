@@ -1257,6 +1257,29 @@ class Slice2R10CounterexampleTests(unittest.TestCase):
         self.assertIn('plain waiting reads will not show it until reconciled', msg2)
         self.assertIn('Idempotency-Key / request_id', msg2)
 
+    def test_r11_keyless_snooze_journal_failure_wording_keeps_keyed_wording(self):
+        """r11 SHOULD: keyless snooze failing on first journal write says renewal is already spent and cannot be reconciled, advising --request-id."""
+        from unittest import mock
+        auth = _authority_state()
+        row = _make_waiting_row(self.now, holder='lane-a', waiting_on='coordinator')
+        computed = waits.compute_waits([row], now=self.now, project='proj', authority_state=auth)
+        w = computed['waits'][0]
+        until_iso = _iso(self.now + timedelta(hours=6))
+
+        body_keyless = {'task': 'proj-1', 'episode_id': w['episode_id'], 'reason': 'Keyless check', 'until': until_iso}
+        with mock.patch.object(wait_snooze, 'write_journal_entry', side_effect=OSError('disk full')):
+            with self.assertRaises(wait_snooze.SnoozeUncertain) as ctx_k:
+                wait_snooze.apply(
+                    body_keyless, actor='usr_coord', caller_user_id='usr_coord', wait_record=w,
+                    now=self.now, journal=self.pdir, resolver=computed['resolver'],
+                    authority_state=auth, project='proj',
+                    write_comment=lambda tid, text: 'c-keyless-1', task_comments=[],
+                )
+        msg_k = str(ctx_k.exception)
+        self.assertIn('already spent and cannot be reconciled', msg_k)
+        self.assertIn('--request-id', msg_k)
+        self.assertNotIn('retry with the same', msg_k)
+
 
 if __name__ == '__main__':
     unittest.main()

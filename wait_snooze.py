@@ -952,11 +952,19 @@ def apply(body, *, actor, wait_record, now=None, actor_display=None, caller_user
         except (SnoozeRefusal, OSError) as exc:
             if comment_id is not None:
                 detail = str(exc).replace(' Nothing was written.', '').strip()
+                if req_id is not None:
+                    raise SnoozeUncertain(
+                        'Audit comment %s was recorded on %s, but persisting the snooze journal entry failed (%s); '
+                        'outcome is uncertain. That recorded audit comment counts toward the renewal cap even '
+                        'though plain waiting reads will not show it until reconciled; retry with the same '
+                        'Idempotency-Key / request_id to reconcile without spending another renewal.'
+                        % (comment_id, validated['task'], detail),
+                        comment_id=comment_id,
+                    ) from None
                 raise SnoozeUncertain(
                     'Audit comment %s was recorded on %s, but persisting the snooze journal entry failed (%s); '
-                    'outcome is uncertain. That recorded audit comment counts toward the renewal cap even '
-                    'though plain waiting reads will not show it until reconciled; retry with the same '
-                    'Idempotency-Key / request_id to reconcile without spending another renewal.'
+                    'outcome is uncertain. That renewal is already spent and cannot be reconciled because this '
+                    'request had no request_id; pass --request-id (or Idempotency-Key) when retry recovery is needed.'
                     % (comment_id, validated['task'], detail),
                     comment_id=comment_id,
                 ) from None
