@@ -702,31 +702,48 @@ class WakePathR2SidecarFilesTests(unittest.TestCase):
             self.assertEqual([], list((root / wm.DIRECTORY).glob('*.tmp')))
 
     def test_m8_no_fcntl_concurrent_writers_preserve_all_events(self):
-        import os, tempfile, sys, threading, subprocess, wake_metrics as wm
+        import os, tempfile, sys, subprocess, types, wake_status as ws, wake_metrics as wm
         from unittest.mock import patch
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            errors = []
-            def worker(prefix):
-                try:
-                    for i in range(5):
-                        wm.record_event(root, project='p', task=f'{prefix}-{i}', agent_id='a', event_kind='assignment')
-                except Exception as exc:
-                    errors.append(f'{type(exc).__name__}: {exc}')
-            with patch.dict(sys.modules, {'fcntl': None}):
-                threads = [threading.Thread(target=worker, args=(pfx,)) for pfx in ('th1', 'th2')]
-                for t in threads:
-                    t.start()
-                for t in threads:
-                    t.join(10)
-            self.assertEqual([], errors)
-            self.assertEqual(10, len(wm.load_entries(root, 'p')))
-            # Also verify cross-process exclusion with fcntl disabled (Windows / non-fcntl path)
+            # 1. Without EITHER fcntl OR msvcrt: refuse BEFORE acknowledging any write and
+            # leave zero cwd-relative or sidecar .excl markers (r3 M8).
+            cwd_before = os.getcwd()
+            other_cwd = root / 'other_cwd'
+            other_cwd.mkdir()
+            try:
+                os.chdir(other_cwd)
+                with patch.dict(sys.modules, {'fcntl': None, 'msvcrt': None}):
+                    with self.assertRaises(ws.WakeStatusLockUnsupported):
+                        ws.WakeStatusStore(root).write('a', self._payload())
+                    with self.assertRaises(TimeoutError):
+                        wm.record_event(root, project='p', task='t1', agent_id='a', event_kind='assignment')
+                self.assertEqual([], list(other_cwd.iterdir()), 'No lock marker may be created in process cwd')
+                self.assertEqual([], list((root / ws.DIRECTORY).glob('*.excl')))
+                self.assertEqual([], list((root / wm.DIRECTORY).glob('*.excl')))
+            finally:
+                os.chdir(cwd_before)
+
+            # 2. Windows msvcrt path (fcntl=None, msvcrt present): locks actual sidecar file, never cwd.
+            locked_fds = []
+            fake_msvcrt = types.SimpleNamespace(
+                LK_NBLCK=1,
+                LK_UNLCK=0,
+                locking=lambda fd, mode, nbytes: locked_fds.append((fd, mode, nbytes)),
+            )
+            with patch.dict(sys.modules, {'fcntl': None, 'msvcrt': fake_msvcrt}):
+                rec, wrote = ws.WakeStatusStore(root).write('a', self._payload(watching=True))
+                self.assertTrue(wrote)
+                self.assertTrue(rec['watching'])
+            self.assertEqual(2, len(locked_fds))
+            self.assertEqual((1, 1), (locked_fds[0][1], locked_fds[0][2]))
+            self.assertEqual((0, 1), (locked_fds[1][1], locked_fds[1][2]))
+
+            # 3. Real 2-process POSIX flock concurrency + crash release (os._exit while holding lock).
             root2 = root / 'p2_dir'
             root2.mkdir()
             code = (
-                "import sys; sys.modules['fcntl'] = None; "
-                "import wake_metrics as wm; from pathlib import Path; "
+                "import sys, wake_metrics as wm; from pathlib import Path; "
                 "root, pfx = Path(sys.argv[1]), sys.argv[2]; "
                 "[wm.record_event(root, project='p2', task=f'{pfx}-{i}', agent_id='a', event_kind='assignment') for i in range(4)]"
             )
@@ -735,6 +752,40 @@ class WakePathR2SidecarFilesTests(unittest.TestCase):
             for proc in procs:
                 self.assertEqual(0, proc.wait(timeout=15))
             self.assertEqual(8, len(wm.load_entries(root2, 'p2')))
+
+            # Crash release: child holds lock and calls os._exit(0); parent immediately reacquires.
+            crash_code = (
+                "import os, sys, wake_status as ws\n"
+                "from pathlib import Path\n"
+                "p = Path(sys.argv[1])\n"
+                "with ws._open_verified_dir(p, ws.DIRECTORY, create=True) as (d, dfd):\n"
+                "    with ws._agent_file_lock(d / 'c.lock', dir_fd=dfd, leaf_name='c.lock', budget=0.5):\n"
+                "        os._exit(0)\n"
+            )
+            cproc = subprocess.run([sys.executable, '-c', crash_code, str(root2)], env=env, timeout=10, check=True)
+            self.assertEqual(0, cproc.returncode)
+            rec2, wrote2 = ws.WakeStatusStore(root2).write('c', self._payload())
+            self.assertTrue(wrote2)
+            self.assertEqual('c', rec2['agent_id'])
+
+    def test_r3_m9_dir_fd_anchored_and_private_permissions_enforced(self):
+        import os, stat as stat_mod, tempfile, wake_status as ws
+        from unittest.mock import patch
+        self.assertTrue(ws._SUPPORTS_DIR_FD, 'POSIX host must detect dir_fd support')
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dest = root / ws.DIRECTORY
+            dest.mkdir(mode=0o755)
+            os.chmod(dest, 0o755)
+            with ws._open_verified_dir(root, ws.DIRECTORY, create=True) as (target, dfd):
+                self.assertEqual(dest, target)
+                self.assertIsInstance(dfd, int)
+                self.assertEqual(0o700, stat_mod.S_IMODE(os.fstat(dfd).st_mode))
+            self.assertEqual(0o700, stat_mod.S_IMODE(dest.stat().st_mode))
+            # fchmod failure MUST refuse the write (never swallowed).
+            with patch.object(os, 'fchmod', side_effect=PermissionError('denied')):
+                with self.assertRaises(PermissionError):
+                    ws.WakeStatusStore(root).write('a', self._payload())
 
     def test_m9_refuses_symlinked_sidecar_directory_without_chmod(self):
         import tempfile, os, stat as stat_mod, wake_status as ws, wake_metrics as wm

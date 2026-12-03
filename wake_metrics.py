@@ -14,6 +14,7 @@ import contextlib
 import json
 import os
 import re
+import secrets
 import stat
 import threading
 import time
@@ -155,12 +156,15 @@ def _mutate_entries(project_dir, project_id, fn):
             if not changed:
                 return res
             _kept, blob = _trim_entries(entries)
-            tmp_leaf = '.episodes.%d.%d.tmp' % (os.getpid(), threading.get_ident())
+            tmp_leaf = '.episodes.%d.%d.%s.tmp' % (os.getpid(), threading.get_ident(), secrets.token_hex(6))
             tmp_target = tmp_leaf if dir_fd is not None else str(mdir / tmp_leaf)
             dst_target = FILENAME if dir_fd is not None else str(path)
-            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_NOFOLLOW', 0)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
             fd = os.open(tmp_target, flags, 0o600, **({'dir_fd': dir_fd} if dir_fd is not None else {}))
             try:
+                tst = os.fstat(fd)
+                if wake_status._is_reparse_or_link(tst) or not stat.S_ISREG(tst.st_mode):
+                    raise OSError('Refusing non-regular temporary metrics file')
                 wake_status._write_all(fd, blob)
                 os.fsync(fd)
                 os.close(fd)

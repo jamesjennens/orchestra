@@ -23,6 +23,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import stat
 import threading
 import time
@@ -94,6 +95,10 @@ _HEX16 = re.compile(r'^[0-9a-f]{8,64}\Z')
 
 class WakeStatusBusy(RuntimeError):
     """Raised when the per-agent sidecar lock cannot be acquired within budget."""
+
+
+class WakeStatusLockUnsupported(WakeStatusBusy):
+    """Raised when neither fcntl nor msvcrt crash-safe locking is available (M8, kittrial-5bb.637)."""
 
 
 def _parse_iso(value):
@@ -203,12 +208,21 @@ def _payload_digest(record):
 
 
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+_FILE_ATTRIBUTE_DIRECTORY = 0x0010
+# In CPython, os.supports_dir_fd lists single-dir_fd primitives (open, mkdir, unlink, stat, rename),
+# whereas os.replace takes src_dir_fd/dst_dir_fd (same renameat syscall as os.rename) and is NOT in
+# os.supports_dir_fd on Linux. Check the actual supported primitives (M9, kittrial-5bb.637).
+_DIR_FD_SET = getattr(os, 'supports_dir_fd', set())
 _SUPPORTS_DIR_FD = (
-    os.open in getattr(os, 'supports_dir_fd', set())
-    and os.replace in getattr(os, 'supports_dir_fd', set())
-    and os.unlink in getattr(os, 'supports_dir_fd', set())
+    os.name == 'posix'
+    and os.open in _DIR_FD_SET
+    and os.mkdir in _DIR_FD_SET
+    and os.unlink in _DIR_FD_SET
+    and os.stat in _DIR_FD_SET
+    and (os.replace in _DIR_FD_SET or os.rename in _DIR_FD_SET)
     and hasattr(os, 'O_DIRECTORY')
     and hasattr(os, 'O_NOFOLLOW')
+    and hasattr(os, 'fchmod')
 )
 _THREAD_LOCKS_GUARD = threading.Lock()
 _THREAD_LOCKS = {}
@@ -237,6 +251,50 @@ def _check_not_link(path):
     return st
 
 
+def _verify_windows_dir_handle(path):
+    """Open a non-following Windows directory handle and reject reparse points (M9)."""
+    if os.name != 'nt':
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    class _BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ('dwFileAttributes', wintypes.DWORD),
+            ('ftCreationTime', wintypes.FILETIME),
+            ('ftLastAccessTime', wintypes.FILETIME),
+            ('ftLastWriteTime', wintypes.FILETIME),
+            ('dwVolumeSerialNumber', wintypes.DWORD),
+            ('nFileSizeHigh', wintypes.DWORD),
+            ('nFileSizeLow', wintypes.DWORD),
+            ('nNumberOfLinks', wintypes.DWORD),
+            ('nFileIndexHigh', wintypes.DWORD),
+            ('nFileIndexLow', wintypes.DWORD),
+        ]
+
+    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+    FILE_SHARE_ALL = 0x00000001 | 0x00000002 | 0x00000004
+    OPEN_EXISTING = 3
+    FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+    FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+    handle = kernel32.CreateFileW(
+        str(path), 0, FILE_SHARE_ALL, None, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, None,
+    )
+    if handle == INVALID_HANDLE_VALUE:
+        raise OSError('Unable to open verified Windows directory handle: %s' % (path,))
+    try:
+        info = _BY_HANDLE_FILE_INFORMATION()
+        if not kernel32.GetFileInformationByHandle(handle, ctypes.byref(info)):
+            raise OSError('Unable to inspect Windows directory handle: %s' % (path,))
+        attrs = int(info.dwFileAttributes)
+        if (attrs & _FILE_ATTRIBUTE_REPARSE_POINT) or not (attrs & _FILE_ATTRIBUTE_DIRECTORY):
+            raise OSError('Refusing Windows reparse point or non-directory sidecar dir: %s' % (path,))
+    finally:
+        kernel32.CloseHandle(handle)
+
+
 def _write_all(fd, data):
     """Write every byte of ``data`` to ``fd`` or raise OSError (M8, kittrial-5bb.637)."""
     view = memoryview(data)
@@ -253,12 +311,16 @@ def _write_all(fd, data):
 def _open_verified_dir(parent_dir, subdir_name, *, create=True):
     """Verify parent and sidecar directory against symlink/reparse substitution (M9, kittrial-5bb.637).
 
-    Yields ``(dir_path, dir_fd)`` where ``dir_fd`` is an open ``O_DIRECTORY | O_NOFOLLOW`` fd on
-    POSIX (with ``fchmod(0o700)`` when ``create=True``) or ``None`` on platforms without ``dir_fd``.
+    On POSIX, anchors from a verified ``O_DIRECTORY | O_NOFOLLOW`` parent handle, creates/opens
+    ``subdir_name`` via ``dir_fd``, enforces ``fchmod(dir_fd, 0o700)`` without swallowing errors,
+    and verifies private permissions ``(mode & 0o077) == 0`` before yielding ``(dir_path, dir_fd)``.
+    On Windows/non-POSIX, checks path components and verifies a non-reparse directory handle.
     """
+    if not isinstance(subdir_name, str) or not subdir_name or '/' in subdir_name or '\\' in subdir_name or subdir_name in ('.', '..'):
+        raise ValueError('Invalid sidecar subdirectory name: %r' % (subdir_name,))
     parent = Path(parent_dir)
     if create:
-        if parent.exists():
+        if os.path.lexists(str(parent)):
             pst = _check_not_link(parent)
             if not stat.S_ISDIR(pst.st_mode):
                 raise OSError('Sidecar parent is not a directory')
@@ -273,37 +335,50 @@ def _open_verified_dir(parent_dir, subdir_name, *, create=True):
             raise OSError('Sidecar parent is not a directory')
 
     target = parent / subdir_name
-    if create:
-        try:
-            st = os.lstat(str(target))
-        except FileNotFoundError:
-            try:
-                os.mkdir(str(target), 0o700)
-            except FileExistsError:
-                pass
-            st = os.lstat(str(target))
-        if _is_reparse_or_link(st) or not stat.S_ISDIR(st.st_mode):
-            raise OSError('Refusing non-directory or symlink sidecar directory')
-    else:
-        st = _check_not_link(target)
-        if not stat.S_ISDIR(st.st_mode):
-            raise OSError('Sidecar directory is not a directory')
-
     if _SUPPORTS_DIR_FD:
-        dir_fd = os.open(str(target), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        parent_fd = os.open(str(parent), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            pst = os.fstat(parent_fd)
+            if not stat.S_ISDIR(pst.st_mode):
+                raise OSError('Opened sidecar parent fd is not a directory')
+            if create:
+                try:
+                    os.mkdir(subdir_name, 0o700, dir_fd=parent_fd)
+                except FileExistsError:
+                    pass
+            dir_fd = os.open(subdir_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+        finally:
+            os.close(parent_fd)
         try:
             fst = os.fstat(dir_fd)
             if not stat.S_ISDIR(fst.st_mode):
                 raise OSError('Opened sidecar directory fd is not a directory')
             if create:
-                try:
-                    os.fchmod(dir_fd, 0o700)
-                except OSError:
-                    pass
+                os.fchmod(dir_fd, 0o700)
+                fst = os.fstat(dir_fd)
+                if (fst.st_mode & 0o077) != 0:
+                    raise OSError('Sidecar directory permissions are not private: %s' % oct(fst.st_mode & 0o777))
             yield target, dir_fd
         finally:
             os.close(dir_fd)
     else:
+        if create:
+            try:
+                st = os.lstat(str(target))
+            except FileNotFoundError:
+                try:
+                    os.mkdir(str(target), 0o700)
+                except FileExistsError:
+                    pass
+                st = os.lstat(str(target))
+            if _is_reparse_or_link(st) or not stat.S_ISDIR(st.st_mode):
+                raise OSError('Refusing non-directory or symlink sidecar directory')
+        else:
+            st = _check_not_link(target)
+            if not stat.S_ISDIR(st.st_mode):
+                raise OSError('Sidecar directory is not a directory')
+        _verify_windows_dir_handle(parent)
+        _verify_windows_dir_handle(target)
         yield target, None
 
 
@@ -313,7 +388,13 @@ def _stat_sig(st):
 
 @contextlib.contextmanager
 def _agent_file_lock(lock_path, budget=LOCK_BUDGET_SECONDS, *, dir_fd=None, leaf_name=None):
-    """Cross-thread and cross-process non-blocking lock with Windows/no-fcntl support (M8)."""
+    """Cross-thread and crash-released cross-process non-blocking lock (M8, kittrial-5bb.637).
+
+    Uses kernel crash-released ``fcntl.flock`` on POSIX (anchored to ``dir_fd`` when provided)
+    or ``msvcrt.locking`` on Windows (tied to ``lock_path``). If neither locking primitive is
+    available, refuses BEFORE acknowledging any write with :class:`WakeStatusLockUnsupported`
+    rather than creating an unanchored or crash-orphaned marker file.
+    """
     key = os.path.abspath(str(lock_path))
     tlock = _thread_lock_for(key)
     deadline = time.monotonic() + float(budget)
@@ -332,8 +413,11 @@ def _agent_file_lock(lock_path, budget=LOCK_BUDGET_SECONDS, *, dir_fd=None, leaf
 
         if fcntl_mod is not None:
             flags = os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0)
-            fd = os.open(leaf_name if dir_fd is not None else str(lock_path), flags, 0o600,
-                         **({'dir_fd': dir_fd} if dir_fd is not None else {}))
+            target = leaf_name if (dir_fd is not None and leaf_name is not None) else str(lock_path)
+            if dir_fd is None and os.path.lexists(str(lock_path)):
+                _check_not_link(lock_path)
+            fd = os.open(target, flags, 0o600,
+                         **({'dir_fd': dir_fd} if (dir_fd is not None and leaf_name is not None) else {}))
             try:
                 st = os.fstat(fd)
                 if not stat.S_ISREG(st.st_mode):
@@ -361,7 +445,10 @@ def _agent_file_lock(lock_path, budget=LOCK_BUDGET_SECONDS, *, dir_fd=None, leaf
             flags = os.O_CREAT | os.O_RDWR | getattr(os, 'O_BINARY', 0)
             fd = os.open(str(lock_path), flags, 0o600)
             try:
-                if os.fstat(fd).st_size == 0:
+                st = os.fstat(fd)
+                if _is_reparse_or_link(st) or not stat.S_ISREG(st.st_mode):
+                    raise WakeStatusBusy('wake-status lock is not a regular file')
+                if st.st_size == 0:
                     os.lseek(fd, 0, os.SEEK_SET)
                     _write_all(fd, b'0')
                 while True:
@@ -384,30 +471,9 @@ def _agent_file_lock(lock_path, budget=LOCK_BUDGET_SECONDS, *, dir_fd=None, leaf
             finally:
                 os.close(fd)
         else:
-            # Cross-process atomic lockfile fallback when neither fcntl nor msvcrt is available.
-            excl_name = (leaf_name + '.excl') if leaf_name is not None else (str(lock_path) + '.excl')
-            flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, 'O_NOFOLLOW', 0)
-            fd = None
-            while True:
-                try:
-                    fd = os.open(excl_name if dir_fd is not None else excl_name, flags, 0o600,
-                                 **({'dir_fd': dir_fd} if dir_fd is not None else {}))
-                    break
-                except FileExistsError:
-                    if time.monotonic() >= deadline:
-                        raise WakeStatusBusy('wake-status lock busy') from None
-                    time.sleep(LOCK_POLL_SECONDS)
-            try:
-                os.close(fd)
-                fd = None
-                yield
-            finally:
-                if fd is not None:
-                    os.close(fd)
-                try:
-                    os.unlink(excl_name, **({'dir_fd': dir_fd} if dir_fd is not None else {}))
-                except OSError:
-                    pass
+            raise WakeStatusLockUnsupported(
+                'Crash-safe interprocess file locking requires fcntl or msvcrt'
+            )
     finally:
         tlock.release()
 
@@ -502,12 +568,15 @@ class WakeStatusStore:
                             self._cache[agent_id] = (disk_digest, disk_ts, dict(disk_rec), disk_sig)
                         return dict(disk_rec), False
 
-                tmp_leaf = '.%s.%d.%d.tmp' % (agent_id, os.getpid(), threading.get_ident())
+                tmp_leaf = '.%s.%d.%d.%s.tmp' % (agent_id, os.getpid(), threading.get_ident(), secrets.token_hex(6))
                 tmp_target = tmp_leaf if dir_fd is not None else str(base_dir / tmp_leaf)
                 dst_target = leaf if dir_fd is not None else str(base_dir / leaf)
-                flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_NOFOLLOW', 0)
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
                 fd = os.open(tmp_target, flags, 0o600, **({'dir_fd': dir_fd} if dir_fd is not None else {}))
                 try:
+                    tst = os.fstat(fd)
+                    if _is_reparse_or_link(tst) or not stat.S_ISREG(tst.st_mode):
+                        raise OSError('Refusing non-regular temporary sidecar file')
                     _write_all(fd, raw)
                     os.fsync(fd)
                     os.close(fd)
