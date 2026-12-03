@@ -749,6 +749,7 @@ class WakePathR2SidecarFilesTests(unittest.TestCase):
             root2.mkdir()
             code = (
                 "import sys, wake_metrics as wm; from pathlib import Path; "
+                "wm.LOCK_BUDGET_SECONDS = 5.0; "
                 "root, pfx = Path(sys.argv[1]), sys.argv[2]; "
                 "[wm.record_event(root, project='p2', task=f'{pfx}-{i}', agent_id='a', event_kind='assignment') for i in range(4)]"
             )

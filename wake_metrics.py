@@ -78,9 +78,11 @@ def _iso_utc(dt):
 
 
 @contextlib.contextmanager
-def _file_lock(lock_path, budget=LOCK_BUDGET_SECONDS, *, dir_fd=None, leaf_name=None):
+def _file_lock(lock_path, budget=None, *, dir_fd=None, leaf_name=None):
     """Cross-thread and cross-process non-blocking lock reusing wake_status's Windows/no-fcntl safe lock (M8)."""
     import wake_status
+    if budget is None:
+        budget = LOCK_BUDGET_SECONDS
     try:
         with wake_status._agent_file_lock(lock_path, budget=budget, dir_fd=dir_fd, leaf_name=leaf_name):
             yield
