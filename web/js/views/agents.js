@@ -791,7 +791,17 @@ export async function list(ctx) {
         x.state === 'done' ? (r.kind === 'revoke' ? (x.gone ? 'already gone' : 'revoked') : `extended to ${x.answer && x.answer.credential && x.answer.credential.expires_at ? x.answer.credential.expires_at : 'the new expiry'}`)
           : x.state === 'refused' ? x.message : 'not sent')))));
   }
-  const ownersNamed = (agents) => [...new Set(agents.map((a) => a.owner_display_name || ownerId(a) || 'its owner'))];
+  // codexrev S3: each owner once, by id; where two owners share a display name, each is shown with its id.
+  const ownersNamed = (agents) => {
+    const byId = new Map();
+    for (const a of agents) {
+      const id = ownerId(a) || '';
+      if (!byId.has(id)) byId.set(id, a.owner_display_name || a.owner_name || id || 'its owner');
+    }
+    const count = new Map();
+    for (const name of byId.values()) count.set(name, (count.get(name) || 0) + 1);
+    return [...byId].map(([id, name]) => (count.get(name) > 1 && id ? `${name} (${id})` : name));
+  };
   async function bulkExtend(targets, button) {
     if (!targets.length) return;
     const owners = ownersNamed(targets.map((t) => t.agent));
