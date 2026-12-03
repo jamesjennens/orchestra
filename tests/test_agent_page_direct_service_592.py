@@ -78,7 +78,8 @@ class DirectPage(held.Members, fixes.Harness, rb.RealBdLabelAliasTests):
 
     @staticmethod
     def attention(data):
-        return {a['id']: a.get('attention') for a in data['items']}
+        # computed_at is the service clock at the read (http_service: now_iso(self.service._now())), not data.
+        return {a['id']: {k: v for k, v in (a.get('attention') or {}).items() if k != 'computed_at'} for a in data['items']}
 
     def test_the_first_read_falls_back_and_builds_the_index_the_second_is_direct(self):
         first, first_counts = self.page()
