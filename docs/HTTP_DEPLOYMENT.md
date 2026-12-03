@@ -2893,6 +2893,13 @@ process list either. A lost secret is replaced, never re-shown: `POST
 /v1/agents/{id}/credentials` issues a new one (the old credential works until revoked
 with `POST /v1/agents/{id}/credentials/{credential}/revoke`).
 
+That revoke takes one optional body field, `keep` (kittrial-5bb.630 r2). The Agents table's "Revoke old keys" sends
+`{"keep": "<newer credential id>"}`: the newest working key of the same scope set, which the revoke must leave. The
+service checks it under the store lock before anything changes. The kept key must be the same agent's, not the key
+being revoked, not revoked, working now, of the same scope set, and newer. Otherwise the answer is `409` and nothing is
+revoked or audited, so a key that stopped working while the confirmation was open can never take the last working key
+with it. A revoke without `keep` (the manual one) is unchanged; any other body field is refused.
+
 #### The service's own certificate route, and the set-up dialog (kittrial-5bb.203)
 
 A service started with `--cert`/`--key` serves its own public leaf certificate at
