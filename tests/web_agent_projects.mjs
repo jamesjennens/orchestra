@@ -51,8 +51,14 @@ async function settle() {
   let quiet = 0;
   for (let i = 0; i < 1200 && quiet < 6; i += 1) { await pause(25); quiet = inFlight === 0 ? quiet + 1 : 0; }
 }
-const block = (page, name) => page.all((e) => e.tagName === 'DIV' && e.attributes['data-agent'])
-  .find((e) => e.all((x) => x.tagName === 'H3')[0].textContent === name);
+// kittrial-5bb.630 J2: an agent's card is in its side panel, one agent at a time. Opening it is synchronous (the row's
+// name button), so a lookup opens the panel of the agent it names first, then finds the card there.
+const openPanelOf = (page, name) => {
+  const b = page.all((e) => e.tagName === 'BUTTON' && e.attributes['data-open-row'] !== undefined && e.textContent === name)[0];
+  if (b && b.attributes['aria-expanded'] !== 'true') b.dispatch('click');
+};
+const block = (page, name) => { openPanelOf(page, name); return page.all((e) => e.tagName === 'DIV' && e.attributes['data-agent'])
+  .find((e) => e.all((x) => x.tagName === 'H3')[0].textContent === name); };
 const choice = (page, label) => page.all((e) => e.tagName === 'BUTTON' && e.attributes['data-mine-choice'] === label)[0] || null;
 const projectForm = (page) => block(page, 'Kestrel').all((e) => e.tagName === 'FORM')
   .find((f) => f.all((x) => x.tagName === 'BUTTON' && x.textContent === 'Save projects')[0]);
@@ -69,13 +75,8 @@ function projectsSeen(page) {
     }),
   };
 }
-// kittrial-5bb.630: the cards live in a details row; open every row that is not open yet.
-async function openRows(page) {
-  for (const b of page.all((e) => e.attributes['data-open-row'] !== undefined)) {
-    if (b.attributes['aria-expanded'] !== 'true') await b.dispatch('click');
-  }
-  await settle();
-}
+// kittrial-5bb.630 J2: nothing to open up front; each card lookup opens its agent's panel (openPanelOf).
+async function openRows() { await settle(); }
 async function open(ctx) { const page = await view.list(ctx); await settle(); await openRows(page); return page; }
 // The superuser lands on All since kittrial-5bb.636 (it landed on Mine before); pressing All again is harmless and
 // keeps this independent of the default. Every caller below opens through this.

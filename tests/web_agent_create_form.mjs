@@ -59,17 +59,20 @@ out.placeholderReplacedInPlace = early.all((e) => e.getAttribute('data-agents-lo
   // kittrial-5bb.630: one table row (`TR[data-agent]`) per agent; the details rows hold more `data-agent` DIVs, not counted here.
   && early.all((e) => e.tagName === 'TR' && e.getAttribute('data-agent') !== null).length === sample.length;
 out.accountsFillTheOwnerChoiceInPlace = early.querySelector('#a-owner').all((e) => e.tagName === 'OPTION').length === 2;
-// kittrial-5bb.630: an agent is a table row (TR[data-agent]); its old card is the DIV[data-agent] inside the details row
-// that opens when the row's name button is clicked (or by itself when needsDetails). `row(id)` is that card, so the
-// card-level checks below are unchanged; `tableRow(id)` is the TR; `openRow(id)` clicks the name button when closed.
+// kittrial-5bb.630 J2: an agent is a table row (TR[data-agent]); its old card is the DIV[data-agent] in the side panel,
+// one agent at a time, opened by the row's name button (never by itself; a row that needs it is marked). `row(id)` is
+// that card, so the card-level checks below are unchanged; `tableRow(id)` is the TR; `openRow(id)` opens its panel.
 const tableRow = (id) => early.all((e) => e.tagName === 'TR' && e.getAttribute('data-agent') === id)[0];
 const row = (id) => early.all((e) => e.tagName === 'DIV' && e.getAttribute('data-agent') === id)[0];
 const openRow = async (id) => { if (!row(id)) { await tableRow(id).all((e) => e.getAttribute('data-open-row') === id)[0].dispatch('click'); await tick(); } };
 const details = (id) => row(id).all((e) => e.getAttribute('data-agent-details') === id)[0];
 const outside = (id) => { const d = details(id); return row(id).textContent.replace(d.textContent, ''); };
-// kittrial-5bb.630: "closed by itself" is now "its details row is not opened by itself"; opened ones have the details open.
-out.oneWorkingCredentialKeepsDetailsClosed = row('agent_one') === undefined && tableRow('agent_one').getAttribute('class') !== 'open';
-out.severalWorkingCredentialsOpenDetails = row('agent_three') !== undefined && details('agent_three').getAttribute('open') !== null;
+// kittrial-5bb.630 J2: "opens its details by itself" is now "its row is marked"; nothing is open at load, and an opened
+// panel has its details open.
+const marked = (id) => tableRow(id).getAttribute('data-needs-attention') === id;
+out.oneWorkingCredentialKeepsDetailsClosed = row('agent_one') === undefined && !marked('agent_one');
+out.severalWorkingCredentialsOpenDetails = marked('agent_three') && row('agent_three') === undefined
+  && await openRow('agent_three').then(() => details('agent_three').getAttribute('open') !== null);
 out.rowSaysHowManyWork = /3 working credentials/.test(row('agent_three').all((e) => e.getAttribute('data-credential-count') !== null)[0].textContent);
 out.everyWorkingCredentialHasItsRevoke = ['c2', 'c3', 'c4'].every((c) => row('agent_three').all((e) => e.getAttribute('data-credential') === c)[0]
   .all((e) => e.tagName === 'BUTTON' && e.textContent === 'Revoke').length === 1)
@@ -79,11 +82,11 @@ out.closedRowHasNoDetailsContent = !tableRow('agent_one').textContent.includes('
 await openRow('agent_one');
 out.rowKeepsOnlyTheKeyAction = outside('agent_one').includes('Set up folder') && !outside('agent_one').includes('Resume prompt') && !outside('agent_one').includes('Projects:');
 out.detailsHoldTheRest = details('agent_one').textContent.includes('Resume prompt') && details('agent_one').textContent.includes('Projects:');
-// What the closed Details would hide must open them (the instruction is not cosmetic).
-const opens = (id, needle) => details(id).getAttribute('open') !== null && details(id).textContent.includes(needle);
-out.unknownScopesOpenDetailsWithTheInstruction = opens('agent_unknown', 'Nothing says what this agent may do');
-out.inferredScopesOpenDetailsWithTheNotice = opens('agent_inferred', 'inferred from working credentials');
-out.aDifferentCreatorOpensDetailsWithTheNote = opens('agent_made', 'That superuser saw the first secret');
+// What the Details would hide marks the row (the instruction is not cosmetic), and the opened panel shows it.
+const opens = async (id, needle) => { const was = marked(id); await openRow(id); return was && details(id).getAttribute('open') !== null && details(id).textContent.includes(needle); };
+out.unknownScopesOpenDetailsWithTheInstruction = await opens('agent_unknown', 'Nothing says what this agent may do');
+out.inferredScopesOpenDetailsWithTheNotice = await opens('agent_inferred', 'inferred from working credentials');
+out.aDifferentCreatorOpensDetailsWithTheNote = await opens('agent_made', 'That superuser saw the first secret');
 const page = early;
 const tool = page.querySelector('#a-tool');
 const dir = page.querySelector('#a-dir');
@@ -94,12 +97,16 @@ Object.assign(out, {
   dirHint: page.querySelector('#a-dir-hint').textContent,
   pageText: page.textContent,
 });
-for (const a of sample) await openRow(a.id); // kittrial-5bb.630: the owner and id lines are in the opened card
 // kittrial-5bb.561 r2: rows show owner id + agent id; Mine/All is caller-level (stable
-// across pages); the duplicate-name check probes every name that account uses.
-out.ownerLabelsShowOwnerPlusId = sample.every((a) => row(a.id).all((e) => e.attributes['data-agent-owner'] !== undefined).length === 1
-  && row(a.id).all((e) => e.attributes['data-agent-owner'] !== undefined)[0].attributes['data-agent-owner'] === a.owner
-  && row(a.id).textContent.includes(a.owner) && row(a.id).textContent.includes(a.id));
+// across pages); the duplicate-name check probes every name that account uses. (.630 J2: in each agent's panel.)
+const ownerLabelOk = [];
+for (const a of sample) {
+  await openRow(a.id);
+  ownerLabelOk.push(row(a.id).all((e) => e.attributes['data-agent-owner'] !== undefined).length === 1
+    && row(a.id).all((e) => e.attributes['data-agent-owner'] !== undefined)[0].attributes['data-agent-owner'] === a.owner
+    && row(a.id).textContent.includes(a.owner) && row(a.id).textContent.includes(a.id));
+}
+out.ownerLabelsShowOwnerPlusId = ownerLabelOk.every(Boolean);
 out.mineFilterShownToSuperuser = early.all((e) => e.attributes['data-mine-filter'] !== undefined).length === 1;
 out.mineFilterHiddenWithOneOwner = agents.showMineFilter({ me: { id: 'u1', superuser: false } }, sample) === false
   && agents.showMineFilter({ me: { id: 'u1', superuser: false } }, [...sample, { ...sample[0], owner: 'u2' }]) === true

@@ -42,10 +42,9 @@ async function confirm(control,answer) {
   const text=dialog.textContent;await button(dialog,answer).dispatch('click');await task;await settle();return text;
 }
 const page=await agents.list(own);await settle();
-// kittrial-5bb.630: the Agents page is a table; the agent's card is built in its details row when the row is opened.
-for(const b of page.all((e)=>e.attributes['data-open-row']!==undefined)){if(b.attributes['aria-expanded']!=='true')await b.dispatch('click');}
-await settle();
-const block=()=>page.all((e)=>e.tagName==='DIV'&&e.attributes['data-agent']===aid)[0];
+// kittrial-5bb.630 J2: the agent's card is in its side panel; the lookup opens this agent's panel first (synchronous).
+const block=()=>{const b=page.all((e)=>e.attributes['data-open-row']===aid)[0];if(b&&b.attributes['aria-expanded']!=='true')b.dispatch('click');return page.all((e)=>e.tagName==='DIV'&&e.attributes['data-agent']===aid)[0];};
+block();await settle();
 const control=()=>block().all((e)=>e.attributes['data-extend']===cid)[0];
 const out={ownerSelector:page.all((e)=>e.attributes.id==='a-owner').length,warning:page.textContent.includes('within seven days'),expiry:page.textContent.includes('Expires ')};
 out.visibleExpiryDates=page.all((e)=>e.attributes['data-expiry']===cid).flatMap((row)=>row.all((e)=>e.tagName==='TIME').map((e)=>e.textContent));

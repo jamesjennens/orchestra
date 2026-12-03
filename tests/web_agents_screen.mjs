@@ -65,7 +65,13 @@ async function pressAndConfirm(control, type, answer) {
   await settle();
   return said;
 }
-const block = (page, name) => page.all((e) => e.tagName === 'DIV' && e.attributes['data-agent']).find((e) => e.all((x) => x.tagName === 'H3')[0].textContent === name) || null;
+// kittrial-5bb.630 J2: an agent's card is in its side panel, one agent at a time. Opening it is synchronous (the row's
+// name button), so a lookup opens the panel of the agent it names first, then finds the card there.
+const openPanelOf = (page, name) => {
+  const b = page.all((e) => e.tagName === 'BUTTON' && e.attributes['data-open-row'] !== undefined && e.textContent === name)[0];
+  if (b && b.attributes['aria-expanded'] !== 'true') b.dispatch('click');
+};
+const block = (page, name) => { openPanelOf(page, name); return page.all((e) => e.tagName === 'DIV' && e.attributes['data-agent']).find((e) => e.all((x) => x.tagName === 'H3')[0].textContent === name) || null; };
 function seen(page, name) {
   const root = block(page, name);
   if (!root) return null;
@@ -92,14 +98,10 @@ const ownerLabel = (page, name) => {
   return line ? line.textContent : null;
 };
 const boxes = (page, name) => { const root = block(page, name); return root ? Object.fromEntries(root.all((e) => e.tagName === 'INPUT' && e.attributes.name === 'scope').map((i) => [i.value, i])) : {}; };
-const shownNames = (page) => page.all((e) => e.tagName === 'H3').map((e) => e.textContent);
-// kittrial-5bb.630: the cards live in a details row; open every row that is not open yet.
-async function openRows(page) {
-  for (const b of page.all((e) => e.attributes['data-open-row'] !== undefined)) {
-    if (b.attributes['aria-expanded'] !== 'true') await b.dispatch('click');
-  }
-  await settle();
-}
+// J2: the names shown are the table's rows (the cards' headings are only in the open panel).
+const shownNames = (page) => page.all((e) => e.tagName === 'BUTTON' && e.attributes['data-open-row'] !== undefined).map((e) => e.textContent);
+// kittrial-5bb.630 J2: nothing to open up front; each card lookup opens its agent's panel (openPanelOf).
+async function openRows() { await settle(); }
 async function open(ctx) { const page = await view.list(ctx); await settle(); await openRows(page); return page; }
 
 // A caller with more than one page gets the filter answer in that page.
@@ -236,7 +238,7 @@ async function open(ctx) { const page = await view.list(ctx); await settle(); aw
   filter.checked = true;
   await filter.dispatch('change');
   await settle();
-  out.adminUnconfirmed = page.all((e) => e.tagName === 'H3').map((e) => e.textContent).sort();
+  out.adminUnconfirmed = shownNames(page).sort();
   out.adminUnconfirmedNote = (page.all((e) => e.attributes['data-audit-note'] !== undefined)[0] || {}).textContent || null;
   out.adminUnconfirmedAfterAll = out.adminUnconfirmed;
 }
