@@ -29,15 +29,16 @@ class TheBatch(unittest.TestCase):
         self.assertEqual('START TRANSACTION READ ONLY;', lines[0])
         self.assertEqual('COMMIT;', lines[-1])
         self.assertEqual(1, sql.count('START TRANSACTION'))
-        for word in ('INSERT', 'UPDATE', 'DELETE', 'REPLACE', 'DROP', 'ALTER', 'CREATE', 'GRANT', 'CALL', 'SET '):
-            self.assertNotIn(word, sql.upper().replace('UPDATED_AT', ''), word)
+        import re
+        for word in ('INSERT', 'UPDATE', 'DELETE', 'REPLACE', 'DROP', 'ALTER', 'CREATE', 'GRANT', 'CALL', 'SET', 'LOAD', 'TRUNCATE'):
+            self.assertIsNone(re.search(r'(?<![A-Z_`])%s(?![A-Z_`])' % word, sql.upper()), word)
 
     def test_every_query_is_one_tagged_row(self):
         sql = self.batch()
         queries = [line for line in sql.split('\n') if line.startswith('SELECT')]
         self.assertTrue(queries)
         for query in queries:
-            self.assertRegex(query, r"^SELECT '[a-z][a-z0-9_]*/[a-z_]+' AS q, ")
+            self.assertRegex(query, r"^SELECT '(?:_|[a-z][a-z0-9_]*)/[a-z_]+' AS q, ")
         tags = [query.split("'")[1] for query in queries]
         self.assertEqual(len(tags), len(set(tags)))
         self.assertIn('_/clock', tags)

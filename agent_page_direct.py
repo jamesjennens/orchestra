@@ -1,0 +1,223 @@
+"""kittrial-5bb.592 r5: the Agents page's bounded read, straight from the tracker's Dolt server.
+
+Plan v2, VERIFIED 2026-12-03 14:53Z (V1-V6), under PM decision 01a23c55-2fe9 (a-f) and ruling R1-R5 (15:33Z).
+
+The page used to run one `work` endpoint process per project, and each re-exported the WHOLE project (`bd export
+--all`: 108 MB, 5.4 s for a 9,732-task project) to keep the few open rows. This module reads only the rows the queue
+can keep, for every authorized project, in ONE read-only `dolt sql` process per request. The queue rules are not
+re-implemented: the rows it returns have the shape `bd export` writes, and they go through the same work functions.
+
+This file holds the pure parts: the SQL batch, the answer parser, and the row assembly. Running the batch, the index
+and the fallback are below them.
+
+Safety (PM a-f, V1-V6):
+- **(a) Read-only.** Every statement is inside START TRANSACTION READ ONLY ... COMMIT. A write in it is refused by
+  dolt (Error 1792, measured). The kit connects as dolt root, so this transaction is the only write guard here.
+- **(b, V2) Authorization and SQL text.** Only the caller's already-authorized projects are given, chosen before any
+  SQL. Their database names are validated here (DATABASE_NAME), and so are the index's ids and time. No request value
+  reaches the SQL text; statuses and kinds are constants.
+- **(V3, f) The password** goes only through DOLT_CLI_PASSWORD in the environment, as admin.sql does: never on argv,
+  never in the SQL, never in an error or a log.
+- **(e) Any error is a fallback.** The project then takes the `work` path and the page says complete:false.
+"""
+import json
+import re
+
+#: A dolt database name as the kit's projects use them (admin.validate_name is [a-z][a-z0-9]{1,23}; bd may add '_').
+DATABASE_NAME = re.compile(r'[a-z][a-z0-9_]{1,63}')
+#: A tracker issue id: '<prefix>-<suffix>' with optional '.<n>' children (event rows are '<task>.<n>').
+ISSUE_ID = re.compile(r'[a-z][a-z0-9_]*-[A-Za-z0-9]+(?:\.[0-9]+)*')
+#: The index time as the database prints it, to the second.
+SECOND = re.compile(r'\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01]) ([01]\d|2[0-3]):[0-5]\d:[0-5]\d')
+
+#: The columns of `issues` the rows carry: every column of bd 1.2.2's table except two internal ones that `bd export`
+#: never writes (content_hash, is_blocked). The schema contract test pins this list against the pinned bd (c).
+ISSUE_COLUMNS = (
+    'id', 'title', 'description', 'design', 'acceptance_criteria', 'notes', 'status', 'priority', 'issue_type',
+    'assignee', 'estimated_minutes', 'created_at', 'created_by', 'owner', 'updated_at', 'closed_at',
+    'closed_by_session', 'external_ref', 'spec_id', 'compaction_level', 'compacted_at', 'compacted_at_commit',
+    'original_size', 'sender', 'ephemeral', 'wisp_type', 'pinned', 'is_template', 'mol_type', 'work_type',
+    'source_system', 'metadata', 'source_repo', 'close_reason', 'event_kind', 'actor', 'target', 'payload',
+    'await_type', 'await_id', 'timeout_ns', 'waiters', 'hook_bead', 'role_bead', 'agent_state', 'last_activity',
+    'role_type', 'rig', 'due_at', 'defer_until', 'no_history', 'started_at')
+ISSUE_INTERNAL = ('content_hash', 'is_blocked')
+COMMENT_COLUMNS = ('id', 'issue_id', 'author', 'text', 'created_at')
+DEPENDENCY_COLUMNS = ('id', 'issue_id', 'type', 'created_at', 'created_by', 'metadata', 'thread_id',
+                      'depends_on_issue_id', 'depends_on_wisp_id', 'depends_on_external')
+LABEL_COLUMNS = ('issue_id', 'label')
+DATETIME_COLUMNS = frozenset(('created_at', 'updated_at', 'closed_at', 'compacted_at', 'last_activity', 'due_at',
+                              'defer_until', 'started_at'))
+
+
+def _name(value):
+    if not isinstance(value, str) or not DATABASE_NAME.fullmatch(value):
+        raise ValueError('Not a valid project database name')
+    return value
+
+
+def _ids(values):
+    out = []
+    for value in values or ():
+        if not isinstance(value, str) or not ISSUE_ID.fullmatch(value):
+            raise ValueError('Not a valid issue id in the index')
+        out.append(value)
+    return out
+
+
+def _second(value):
+    if not isinstance(value, str) or not SECOND.fullmatch(value):
+        raise ValueError('Not a valid index time')
+    return value
+
+
+def _json_object(columns, alias=''):
+    prefix = alias + '.' if alias else ''
+    return 'JSON_OBJECT(%s)' % ', '.join("'%s', %s`%s`" % (c, prefix, c) for c in columns)
+
+
+def _project_queries(pid, db, entry):
+    """The tagged queries for one project. ``entry`` is its index ({'t', 'closed_open'}); without one, the project is
+    not read here (it takes the work path, which rebuilds the index)."""
+    pid, db = _name(pid), _name(db)
+    t = _second(entry.get('t'))
+    kept = _ids(entry.get('closed_open'))
+    kept_sql = ', '.join("'%s'" % i for i in kept) or "''"
+    d = '`%s`' % db
+    # R1: a closed row is read (and so re-judged) when it moved, or a comment came, or an event about it came, at or
+    # after T; or when the index says it is kept.
+    rejudge = ("SELECT `id` FROM {d}.`issues` WHERE `status` = 'closed' AND (`updated_at` >= '{t}' "
+               "OR `id` IN (SELECT `issue_id` FROM {d}.`comments` WHERE `created_at` >= '{t}') "
+               "OR `id` IN (SELECT `depends_on_issue_id` FROM {d}.`dependencies` WHERE `type` = 'parent-child' AND `issue_id` IN "
+               "(SELECT `id` FROM {d}.`issues` WHERE `issue_type` = 'event' AND (`created_at` >= '{t}' OR `updated_at` >= '{t}'))))"
+               ).format(d=d, t=t)
+    tasks = ("SELECT `id` FROM {d}.`issues` WHERE `status` <> 'closed' OR `id` IN ({kept}) OR `id` IN ({rejudge})"
+             ).format(d=d, kept=kept_sql, rejudge=rejudge)
+    events = ("SELECT `issue_id` FROM {d}.`dependencies` WHERE `type` = 'parent-child' AND `depends_on_issue_id` IN ({tasks})"
+              ).format(d=d, tasks=tasks)
+    rows = "SELECT `id` FROM {d}.`issues` WHERE `id` IN ({tasks}) OR (`issue_type` = 'event' AND `id` IN ({events}))".format(
+        d=d, tasks=tasks, events=events)
+    closed = "SELECT `id` FROM {d}.`issues` WHERE `status` = 'closed'".format(d=d)
+    q = []
+    q.append("SELECT '{p}/issues' AS q, JSON_ARRAYAGG({o}) AS j FROM {d}.`issues` i WHERE i.`id` IN ({rows});".format(
+        p=pid, o=_json_object(ISSUE_COLUMNS, 'i'), d=d, rows=rows))
+    q.append("SELECT '{p}/labels' AS q, JSON_ARRAYAGG({o}) AS j FROM {d}.`labels` l WHERE l.`issue_id` IN ({rows});".format(
+        p=pid, o=_json_object(LABEL_COLUMNS, 'l'), d=d, rows=rows))
+    dep = _json_object(DEPENDENCY_COLUMNS, 'x')[:-1] + ", 'depends_on_status', o.`status`)"
+    q.append(("SELECT '{p}/dependencies' AS q, JSON_ARRAYAGG({o}) AS j FROM {d}.`dependencies` x "
+              "LEFT JOIN {d}.`issues` o ON o.`id` = x.`depends_on_issue_id` WHERE x.`issue_id` IN ({rows});").format(
+        p=pid, o=dep, d=d, rows=rows))
+    q.append(("SELECT '{p}/dependents' AS q, JSON_ARRAYAGG(JSON_OBJECT('id', y.`id`, 'n', y.`n`)) AS j FROM "
+              "(SELECT `depends_on_issue_id` AS `id`, COUNT(*) AS `n` FROM {d}.`dependencies` "
+              "WHERE `depends_on_issue_id` IN ({rows}) GROUP BY `depends_on_issue_id`) y;").format(p=pid, d=d, rows=rows))
+    q.append("SELECT '{p}/comments' AS q, JSON_ARRAYAGG({o}) AS j FROM {d}.`comments` c WHERE c.`issue_id` IN ({rows});".format(
+        p=pid, o=_json_object(COMMENT_COLUMNS, 'c'), d=d, rows=rows))
+    # R2 and R3: the guards over the CLOSED rows' comments and labels (a count alone misses a delete plus an add).
+    q.append(("SELECT '{p}/guard' AS q, JSON_ARRAYAGG(JSON_OBJECT('cn', g.`cn`, 'cx', g.`cx`, 'ln', g.`ln`, 'lx', g.`lx`)) AS j FROM "
+              "(SELECT (SELECT COUNT(*) FROM {d}.`comments` WHERE `issue_id` IN ({closed})) AS `cn`, "
+              "(SELECT COALESCE(BIT_XOR(CRC32(`id`)), 0) FROM {d}.`comments` WHERE `issue_id` IN ({closed})) AS `cx`, "
+              "(SELECT COUNT(*) FROM {d}.`labels` WHERE `issue_id` IN ({closed})) AS `ln`, "
+              "(SELECT COALESCE(BIT_XOR(CRC32(CONCAT(`issue_id`, CHAR(0), `label`))), 0) FROM {d}.`labels` "
+              "WHERE `issue_id` IN ({closed})) AS `lx`) g;").format(p=pid, d=d, closed=closed))
+    return q
+
+
+def build_batch(projects, index):
+    """The whole read for one agents request: ``projects`` is [(project id, database name)] of the caller's
+    already-authorized projects (V1, b); ``index`` maps project id to its index entry. One read-only transaction."""
+    lines = ['START TRANSACTION READ ONLY;',
+             "SELECT '_/clock' AS q, JSON_ARRAYAGG(JSON_OBJECT('t', UTC_TIMESTAMP(6))) AS j FROM DUAL;"]
+    for pid, db in projects:
+        entry = index.get(pid) if isinstance(index, dict) else None
+        if entry is None:
+            entry = {'t': '1970-01-01 00:00:00', 'closed_open': []}      # pure tests; the reader never sends this
+        lines.extend(_project_queries(pid, db, entry))
+    lines.append('COMMIT;')
+    return '\n'.join(lines) + '\n'
+
+
+def parse_answer(text):
+    """{tag: rows} from dolt's json output: one object per answered statement, each tagged query exactly one row."""
+    found = {}
+    decoder = json.JSONDecoder()
+    i = 0
+    text = text if isinstance(text, str) else ''
+    while i < len(text):
+        while i < len(text) and text[i].isspace():
+            i += 1
+        if i >= len(text):
+            break
+        obj, i = decoder.raw_decode(text, i)        # ValueError on anything that is not json
+        rows = obj.get('rows') if isinstance(obj, dict) else None
+        if not obj:
+            continue                                # START TRANSACTION (or an empty answer, never a tagged one)
+        if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict) or 'q' not in rows[0]:
+            raise ValueError('An answer that is not one tagged row')
+        tag, value = rows[0]['q'], rows[0].get('j')
+        if tag in found:
+            raise ValueError('A tag answered twice')
+        found[tag] = value if isinstance(value, list) else []
+    return found
+
+
+def _when(value):
+    """'YYYY-MM-DD HH:MM:SS[.ffffff]' -> 'YYYY-MM-DDTHH:MM:SSZ', as bd export writes it."""
+    if not isinstance(value, str) or len(value) < 19:
+        return value
+    return value[:10] + 'T' + value[11:19] + 'Z'
+
+
+def _clean(record, columns, datetimes=DATETIME_COLUMNS):
+    out = {}
+    for column in columns:
+        value = record.get(column)
+        if value is None or value == '':
+            continue
+        out[column] = _when(value) if column in datetimes else value
+    return out
+
+
+def export_rows(answer, pid):
+    """The project's rows in `bd export`'s shape, from its tagged answers."""
+    issues = answer.get('%s/issues' % pid) or []
+    labels, deps, comments = {}, {}, {}
+    for row in answer.get('%s/labels' % pid) or []:
+        labels.setdefault(row.get('issue_id'), []).append(row.get('label'))
+    for row in answer.get('%s/dependencies' % pid) or []:
+        dep = {'issue_id': row.get('issue_id'), 'depends_on_id': row.get('depends_on_issue_id'), 'type': row.get('type'),
+               'created_at': _when(row.get('created_at')), 'created_by': row.get('created_by'),
+               'metadata': json.dumps(row.get('metadata') or {}, separators=(',', ':'))}
+        if row.get('depends_on_status') is not None:
+            dep['depends_on_status'] = row['depends_on_status']
+        deps.setdefault(row.get('issue_id'), []).append(dep)
+    dependents = {row.get('id'): row.get('n') for row in answer.get('%s/dependents' % pid) or []}
+    for row in answer.get('%s/comments' % pid) or []:
+        comments.setdefault(row.get('issue_id'), []).append(_clean(row, COMMENT_COLUMNS))
+    out = []
+    for issue in issues:
+        row = {'_type': 'issue'}
+        cleaned = _clean(issue, ISSUE_COLUMNS)
+        if cleaned.get('metadata') in ({}, '{}'):
+            cleaned.pop('metadata')
+        row.update(cleaned)
+        iid = issue.get('id')
+        if labels.get(iid):
+            row['labels'] = sorted(labels[iid])
+        if deps.get(iid):
+            row['dependencies'] = deps[iid]
+        if comments.get(iid):
+            row['comments'] = sorted(comments[iid], key=lambda c: (c.get('created_at') or '', c.get('id') or ''))
+        row['dependency_count'] = len(deps.get(iid) or [])
+        row['dependent_count'] = int(dependents.get(iid) or 0)
+        row['comment_count'] = len(comments.get(iid) or [])
+        out.append(row)
+    return out
+
+
+def index_time(database_utc):
+    """T for the index (V4): the database's UTC_TIMESTAMP, floored to the second, less one second (a comment's
+    created_at is stored to the second, rounded)."""
+    if not isinstance(database_utc, str) or not re.fullmatch(r'\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(\.\d+)?', database_utc):
+        raise ValueError('Not a database UTC time')
+    from datetime import datetime, timedelta
+    moment = datetime.strptime(database_utc[:19], '%Y-%m-%d %H:%M:%S') - timedelta(seconds=1)
+    return moment.strftime('%Y-%m-%d %H:%M:%S')
