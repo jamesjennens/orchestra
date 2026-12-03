@@ -46,6 +46,11 @@ function transport(method, path, headers, body) {
   if (fail) return Promise.resolve({ status: fail.status, data: { error: { code: 'refused', message: fail.message } } });
   let data = { items: [] };
   if (p === '/v1/agents' && method === 'GET') {
+    // codexrev M3: an audit (unconfirmed=true) read can be made slow, to answer after a later full read.
+    if (state.slowAudit && /unconfirmed=true/.test(path)) {
+      const reply = { status: 200, data: { items: state.items.slice(0, 1), total: 1, next_cursor: null, extend_all_expiring: false, multiple_owners: false } };
+      return new Promise((resolve) => setTimeout(() => resolve(reply), state.slowAudit));
+    }
     data = { items: state.items, total: state.items.length, next_cursor: null, extend_all_expiring: state.extendAll,
       multiple_owners: new Set(state.items.map((a) => a.owner)).size > 1 };
   } else if (/^\/v1\/agents\/agt_[a-z]+$/.test(p) && method === 'GET') {
@@ -78,8 +83,8 @@ async function answer(label) {
   return text;
 }
 const posts = () => calls.filter((c) => c.method === 'POST');
-async function open({ su = true, items = roster(), extendAll = false, fail = {}, fresh = null, query = '' } = {}) {
-  state = { su, items, extendAll, fail, fresh };
+async function open({ su = true, items = roster(), extendAll = false, fail = {}, fresh = null, query = '', slowAudit = 0 } = {}) {
+  state = { su, items, extendAll, fail, fresh, slowAudit };
   calls = [];
   for (const d of dialogs()) d.remove();
   const ctx = { api: createApi(transport), href: (p) => '#' + p, go() {}, render() {}, refreshProjects: async () => {},
@@ -187,6 +192,17 @@ await section('revoke', async () => {
   const page5 = await open();
   await openRow(page5, 'agt_lark');
   out.larkOldKeys = by(page5, 'data-old-keys', 'agt_lark').length;
+});
+
+// -- codexrev M3: only the latest load's answer is shown --------------------------------------------------------------
+await section('latestLoad', async () => {
+  const page = await open({ slowAudit: 300 });
+  const box = page.all((e) => e.attributes['data-filter'] === 'unconfirmed-scopes')[0];
+  box.checked = true; box.dispatch('change');           // a slow audit read starts
+  await pause(20);
+  box.checked = false; box.dispatch('change');          // turned off again: a full read, answered at once
+  await pause(600); await settle();                     // the slow audit answer arrives last
+  out.latestLoad = { rows: rows(page).sort(), auditNote: by(page, 'data-audit-note').length, busy: page.attributes['aria-busy'] || null };
 });
 
 // -- codexrev M2: a refresh never widens the revoke set ---------------------------------------------------------------

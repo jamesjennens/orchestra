@@ -127,6 +127,12 @@ class WhoSeesWhat(unittest.TestCase):
         self.assertEqual({'rows': ['agt_heron', 'agt_kite', 'agt_lark'], 'count': '3 agents'}, seen(self, 'hiddenCleared'))
 
 
+class LatestLoad(unittest.TestCase):
+    def test_a_slow_earlier_answer_never_replaces_the_latest(self):
+        # codexrev M3: the audit box on (a slow filtered read) then off (a full read): the full roster stays.
+        self.assertEqual({'rows': ['agt_heron', 'agt_kite', 'agt_lark'], 'auditNote': 0, 'busy': None}, seen(self, 'latestLoad'))
+
+
 class TheSidePanel(unittest.TestCase):
     """J2 (James, 2026-12-02): details never push the list down. They open in one side panel; the table keeps its place
     (the same table element, no row added); closing returns the scroll and the focus. Nothing opens by itself: a row
