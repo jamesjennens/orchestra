@@ -1,0 +1,120 @@
+"""kittrial-5bb.592 r5: the Agents page over the direct read, through the real service, endpoint and bd (server mode).
+
+- The first read of a project has no index: it takes the work path, says complete:false, and builds the index.
+- The next read is direct: no `work` endpoint call and ONE dolt process for the request (the budget), complete:true,
+  and the same agents and attention as the work path gave.
+- A guard that no longer matches (a label changed on a closed row: R3), or a damaged index, sends the project back to
+  the work path for that read, VISIBLY (complete:false, PM e), and the index is rebuilt.
+"""
+import json
+import sys
+import unittest
+from collections import Counter
+from pathlib import Path
+
+KIT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(KIT), str(KIT / 'tests')]
+import agent_page_direct as direct  # noqa: E402
+import test_claim_held as held  # noqa: E402
+import test_http_review_fixes as fixes  # noqa: E402
+import test_bd_label_aliases as rb  # noqa: E402
+
+
+@unittest.skipIf(rb.BD is None, 'no real bd binary (set ORCHESTRA_BD_BIN or put bd on PATH)')
+class DirectPage(held.Members, fixes.Harness, rb.RealBdLabelAliasTests):
+    def make_backend(self):
+        return held.http_service.EndpointBackend(
+            sys.executable, str(KIT / 'endpoint.py'), str(self.root), service=self.service)
+
+    def setUp(self):
+        fixes.Harness.setUp(self)
+        admin = self.admin_token()
+        made = self.request('POST', '/v1/projects', {'project_id': 'pp', 'name': 'PP'}, token=admin)
+        self.assertIn(made.status, (200, 201, 409), made.data)
+        self.members('pp')
+        self.project = self.root / 'projects' / 'pp'
+        (self.project / direct.INDEX_NAME).unlink(missing_ok=True)
+        for n in range(3):
+            agent = self.request('POST', '/v1/agents', {'name': 'parity-%d' % n, 'projects': ['pp']},
+                                 token=self.tokens['alex'])
+            self.assertEqual(201, agent.status, agent.data)
+        self.new('open work for the page')
+        closed = self.new('closed work for the page')
+        self.assertEqual(0, self.bd('close', closed).returncode)
+        self.closed = closed
+        self.counts = Counter()
+        real_run, real_batch = self.backend._run, direct.run_batch
+
+        def run(action, *rest, **kwargs):
+            self.counts['work' if action == 'work' else 'other'] += 1
+            return real_run(action, *rest, **kwargs)
+
+        def batch(*args, **kwargs):
+            self.counts['dolt'] += 1
+            return real_batch(*args, **kwargs)
+        self.backend._run = run
+        direct.run_batch = batch
+        self.addCleanup(setattr, direct, 'run_batch', real_batch)
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        try:
+            rb.admin.provision_merge_slot(cls.root, 'pp')
+        except BaseException:
+            cls.tearDownClass()
+            raise
+
+    @classmethod
+    def tearDownClass(cls):
+        rb.RealBdLabelAliasTests.__dict__['_stop_server'].__func__(cls)
+        rb.remove_scratch(cls._tmp)
+
+    def page(self):
+        self.counts.clear()
+        got = self.request('GET', '/v1/agents?limit=20&unconfirmed=false', token=self.tokens['alex'])
+        self.assertEqual(200, got.status, got.data)
+        return got.data, dict(self.counts)
+
+    @staticmethod
+    def attention(data):
+        return {a['id']: a.get('attention') for a in data['items']}
+
+    def test_the_first_read_falls_back_and_builds_the_index_the_second_is_direct(self):
+        first, first_counts = self.page()
+        self.assertIs(False, first['complete'])
+        self.assertGreaterEqual(first_counts.get('work', 0), 1)
+        self.assertIsNotNone(direct.read_index(self.project))
+        second, second_counts = self.page()
+        self.assertIs(True, second['complete'])
+        self.assertEqual(0, second_counts.get('work', 0), second_counts)
+        self.assertEqual(1, second_counts.get('dolt', 0), second_counts)
+        self.assertEqual(self.attention(first), self.attention(second))
+
+    def test_a_changed_label_on_a_closed_row_falls_back_visibly_then_reads_direct_again(self):
+        self.page()
+        self.assertIs(True, self.page()[0]['complete'])
+        self.assertEqual(0, self.bd('label', 'add', self.closed, 'r5-guard').returncode)
+        changed, counts = self.page()
+        self.assertIs(False, changed['complete'])
+        self.assertGreaterEqual(counts.get('work', 0), 1)
+        again, counts = self.page()
+        self.assertIs(True, again['complete'])
+        self.assertEqual(0, counts.get('work', 0), counts)
+
+    def test_a_damaged_index_falls_back_visibly(self):
+        self.page()
+        (self.project / direct.INDEX_NAME).write_text('{damaged')
+        damaged, counts = self.page()
+        self.assertIs(False, damaged['complete'])
+        self.assertGreaterEqual(counts.get('work', 0), 1)
+        self.assertIs(True, self.page()[0]['complete'])
+
+
+for name in unittest.defaultTestLoader.getTestCaseNames(rb.RealBdLabelAliasTests):
+    if name not in DirectPage.__dict__:
+        setattr(DirectPage, name, None)
+
+
+if __name__ == '__main__':
+    unittest.main()
