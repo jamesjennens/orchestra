@@ -926,8 +926,11 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
     group=parser.add_mutually_exclusive_group();group.add_argument('--mine',action='store_true');group.add_argument('--owner')
     parser.add_argument('--state',choices=WORK_STATES)
     parser.add_argument('--claimable',action='store_true')
-    parser.add_argument('--limit',type=int,default=20);parser.add_argument('--offset',type=int,default=0)
-    parser.add_argument('--whole',action='store_true')
+    # kittrial-5bb.592 r4 (codexrev S1): --limit and --whole exclude each other through argparse itself, so an
+    # abbreviation argparse accepts ('--lim') is refused as the full spelling is.
+    page=parser.add_mutually_exclusive_group()
+    page.add_argument('--limit',type=int,default=20);page.add_argument('--whole',action='store_true')
+    parser.add_argument('--offset',type=int,default=0)
     parser.add_argument('--handoff-limit',type=int,default=20);parser.add_argument('--handoff-offset',type=int,default=0)
     parser.add_argument('--ref-limit',type=int,default=20);parser.add_argument('--ref-offset',type=int,default=0)
     parser.add_argument('--proposal-limit',type=int,default=20);parser.add_argument('--proposal-offset',type=int,default=0)
@@ -948,8 +951,6 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
     if journal is not None and not isinstance(rows,Snapshot):
         rows=snapshot(rows,journal)
     if a.whole:
-        if any(token=='--limit' or token.startswith('--limit=') for token in args):
-            raise ValueError('Invalid work page: --whole reads the queue in one page; do not give --limit with it')
         page_size=WORK_WHOLE_MAX
     else:
         page_size=a.limit
