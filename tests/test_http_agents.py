@@ -874,8 +874,11 @@ class ProjectOwnerAgentTests(AgentHarness):
     #: The only fields a project owner may receive about an agent in their project.
     #: ``release`` is the project's release grant row (kittrial-5bb.378), the same shape
     #: as ``coordinator``; it carries no path, credential secret or wider registry.
+    #: kittrial-5bb.637 adds strictly 5 liveness/version wake fields (withholding
+    #: owner-private knobs such as on_work, max_wakes_per_hour, poll_seconds, watching).
     SAFE_FIELDS = {'id', 'name', 'owner', 'owner_display_name', 'actor', 'enabled',
-                   'last_seen_at', 'coordinator', 'release', 'credentials'}
+                   'last_seen_at', 'coordinator', 'release', 'credentials',
+                   'wake_state', 'wake_reason', 'not_awake_since', 'last_wake_at', 'bridge_version'}
 
     def setUp(self):
         super().setUp()

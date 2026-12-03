@@ -11566,18 +11566,53 @@ class ApiHandler(BaseHTTPRequestHandler):
             agent_item['attention'] = att
         return agent_item
 
-    def _attach_project_agent_wake(self, project_agent_item):
+    def _attach_project_agent_wake(self, project_agent_item, *, has_actionable_work=False):
         """Attach strictly the 5 justified wake liveness/version fields outside ``store.lock``."""
         import wake_status
         aid = project_agent_item.get('id')
         sidecar = self._wake_status_store().read(aid) if aid else None
         last_write_at = (self.service.__dict__.get('_agent_last_write_at') or {}).get(aid)
         fields = wake_status.project_agent_wake_fields(
-            project_agent_item, sidecar, now=self.service._now(), last_write_at=last_write_at,
+            project_agent_item, sidecar, now=self.service._now(),
+            has_actionable_work=has_actionable_work, last_write_at=last_write_at,
         )
         out = dict(project_agent_item)
         out.update(fields)
         return out
+
+    def _project_agent_has_actionable(self, project_id, agent_item, queue_tasks, moment=None):
+        """Whether ``agent_item`` has actionable work in ``project_id`` (M12, kittrial-5bb.637)."""
+        from work import move_decision
+        actor = agent_item.get('actor') or agent_item.get('id')
+        aid = agent_item.get('id')
+        if not actor or not aid or not queue_tasks:
+            return False
+        may_review, _ = self.service.agent_review_standing(aid, project_id, moment=moment)
+        for task in queue_tasks:
+            if not isinstance(task, dict):
+                continue
+            holds = claim_limit.actor_holds(task.get('assignee'), actor)
+            if holds:
+                pending = task.get('pending_review_items')
+                if not isinstance(pending, int):
+                    pending = task.get('open_requests')
+                if not isinstance(pending, int):
+                    pending = 0
+                move, _text, _next_actor = move_decision(
+                    task.get('review_state'), task.get('id'), True,
+                    pending_items=pending, redelivered=bool(task.get('redelivered')),
+                    assignee=task.get('assignee'), closed=task.get('status') == 'closed',
+                    claimable=task.get('claimable') if isinstance(task.get('claimable'), bool) else None,
+                    comment_pending=attention_field(task, 'assignee_comment_pending') is True)
+                if move == 'you':
+                    return True
+            else:
+                if self._reassigned_away_notice(task, actor) is not None:
+                    return True
+                if may_review and self._eligible_named_review_requests(
+                        agent_item, project_id, task, moment=moment, may_review=may_review):
+                    return True
+        return False
 
     def _attach_lanes_wake(self, rows, project_id):
         """Enrich existing held-task lane rows with ``agent_not_awake`` outside ``store.lock``.
@@ -11718,13 +11753,21 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     @route('GET', r'/v1/agents/(?P<aid>' + ID + r')/wake-metrics')
     def agent_wake_metrics(self, ctx):
-        """Owner/superuser read of one agent's wake-latency episodes across its granted projects."""
+        """Owner/superuser read of one agent's wake-latency episodes across caller-visible projects (M3)."""
         import wake_metrics
+        from types import SimpleNamespace
         self.require(ctx, CAP_AGENTS)
         aid = ctx.params['aid']
         agent = self.service.get_agent(ctx.principal, aid)
         all_entries = []
         for pid in agent.get('projects') or []:
+            pid_ctx = SimpleNamespace(principal=ctx.principal, params={'pid': pid})
+            try:
+                self._project(pid_ctx, CAP_READ)
+            except HttpError as err:
+                if err.status in (403, 404):
+                    continue
+                raise
             all_entries.extend(wake_metrics.load_entries(self._wake_metrics_dir(pid), pid))
         summary = wake_metrics.summarize(all_entries, agent_id=aid)
         return 200, dict(summary, agent=aid, generated_at=now_iso(self.service._now()))
@@ -12798,17 +12841,36 @@ class ApiHandler(BaseHTTPRequestHandler):
     @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/agents')
     def project_agents_list(self, ctx):
         self._project(ctx, CAP_PROJECT_ADMIN)
-        items = [self._attach_project_agent_wake(item)
-                 for item in self.service.list_project_agents(ctx.principal, ctx.params['pid'])]
-        return 200, {'project': ctx.params['pid'], 'items': items, 'total': len(items),
+        pid = ctx.params['pid']
+        raw_items = self.service.list_project_agents(ctx.principal, pid)
+        queue_tasks = []
+        if raw_items:
+            try:
+                queue_tasks = self._agent_project_tasks(pid, many=True).get('tasks') or []
+            except Exception:
+                queue_tasks = []
+        moment = self.service._expiry_now()
+        items = [self._attach_project_agent_wake(
+                     item, has_actionable_work=self._project_agent_has_actionable(pid, item, queue_tasks, moment=moment))
+                 for item in raw_items]
+        return 200, {'project': pid, 'items': items, 'total': len(items),
                      'generated_at': now_iso(self.service._now())}
 
     @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/agents/(?P<aid>' + ID + r')')
     def project_agent_get(self, ctx):
         self._project(ctx, CAP_PROJECT_ADMIN)
+        pid = ctx.params['pid']
+        raw_agent = self.service.get_project_agent(ctx.principal, pid, ctx.params['aid'])
+        queue_tasks = []
+        try:
+            queue_tasks = self._agent_project_tasks(pid, many=True).get('tasks') or []
+        except Exception:
+            queue_tasks = []
+        moment = self.service._expiry_now()
         agent = self._attach_project_agent_wake(
-            self.service.get_project_agent(ctx.principal, ctx.params['pid'], ctx.params['aid']))
-        return 200, {'project': ctx.params['pid'], 'agent': agent,
+            raw_agent,
+            has_actionable_work=self._project_agent_has_actionable(pid, raw_agent, queue_tasks, moment=moment))
+        return 200, {'project': pid, 'agent': agent,
                      'generated_at': now_iso(self.service._now())}
 
     @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/agents/(?P<aid>' + ID + r')/history')
@@ -17408,6 +17470,11 @@ class ApiHandler(BaseHTTPRequestHandler):
                            generated_at=now_iso(self.service._now()))
         rows = body['items']
         views = self._task_views(rows, ctx.params['pid'])
+        # S7 (kittrial-5bb.637): strip internal /me/next & /wait routing-only fields from the CAP_READ project queue.
+        for view in views:
+            if isinstance(view, dict):
+                view.pop('pending_review_requests', None)
+                view.pop('assignment_notices', None)
         self._add_approval_permissions(ctx.principal, ctx.params['pid'], rows, views)
         body['items'] = views
         return 200, body

@@ -565,6 +565,99 @@ class WakePathR2ReassignAndNamedReviewTests(ServerHarness):
         self.assertNotIn(t_recd, wt_ids)
 
 
+class WakePathR2VisibilityAndPrivacyTests(ServerHarness):
+    """Fail-on-r1 regression tests for codexrev M3 (former-project metrics), M12 (project no-response), and S7 (CAP_READ queue)."""
+
+    _setup_project_and_agents = WakePathProjectionTests._setup_project_and_agents
+
+    def test_m3_agent_wake_metrics_intersects_caller_visible_projects(self):
+        import wake_metrics
+        admin = self.admin_token()
+        owner_uid = self.create_account(admin, 'owner-m3', 'OwnerM3!12345')
+        owner_tok, _, _ = self.login('owner-m3', 'OwnerM3!12345')
+        p_keep = self.create_project(admin, 'KeepProj')
+        p_lost = self.create_project(admin, 'LostProj')
+        for p in (p_keep, p_lost):
+            r = self.request('PUT', f'/v1/projects/{p}/members/{owner_uid}', {'role': 'owner'}, token=admin)
+            self.assertEqual(200, r.status, r.data)
+        # owner-m3 creates an agent with BOTH projects
+        r_ag = self.request('POST', '/v1/agents', {
+            'name': 'm3-agent', 'role': 'worker', 'projects': [p_keep, p_lost],
+            'scopes': ['read', 'tasks', 'records', 'checkpoints', 'reviews'],
+        }, token=owner_tok)
+        self.assertEqual(201, r_ag.status, r_ag.data)
+        aid = r_ag.data['agent']['id']
+        # Record 1 episode in p_keep and 1 episode in p_lost
+        for p in (p_keep, p_lost):
+            pdir = self.service.store.path.parent / 'wake-metrics' / p
+            wake_metrics.record_event(pdir, project=p, task=f'{p}-t1', agent_id=aid,
+                                      event_kind='assignment', t_event='2026-12-01T10:00:00Z')
+        # Before removal: owner sees both episodes (2)
+        m_before = self.request('GET', f'/v1/agents/{aid}/wake-metrics', token=owner_tok)
+        self.assertEqual(200, m_before.status, m_before.data)
+        self.assertEqual(2, m_before.data['total_episodes'])
+        # Remove owner-m3 from p_lost (agent's persisted projects list still holds p_lost!)
+        r_del = self.request('DELETE', f'/v1/projects/{p_lost}/members/{owner_uid}', token=admin)
+        self.assertEqual(200, r_del.status, r_del.data)
+        # After removal: owner MUST ONLY see p_keep's episode (1), NEVER p_lost!
+        m_after = self.request('GET', f'/v1/agents/{aid}/wake-metrics', token=owner_tok)
+        self.assertEqual(200, m_after.status, m_after.data)
+        self.assertEqual(1, m_after.data['total_episodes'])
+        self.assertEqual([p_keep], [e['project'] for e in m_after.data['recent']])
+
+    def test_m12_project_agent_views_match_owner_copilot_no_response(self):
+        admin, pid, (w_aid, w_actor, w_tok), _, _, _ = self._setup_project_and_agents()
+        po_uid = self.create_account(admin, 'po-m12', 'PoM12!12345')
+        po_tok, _, _ = self.login('po-m12', 'PoM12!12345')
+        r_po = self.request('PUT', f'/v1/projects/{pid}/members/{po_uid}', {'role': 'owner'}, token=admin)
+        self.assertEqual(200, r_po.status, r_po.data)
+        # Give w_actor actionable work in pid
+        tid = f'{pid}-m12-act'
+        self.backend.state['tasks'][tid] = {
+            'id': tid, 'project_id': pid, 'title': 'Actionable work',
+            'status': 'in_progress', 'assignee': w_actor, 'review_state': 'none',
+        }
+        now_dt = datetime.now(timezone.utc)
+        old_wake = (now_dt - timedelta(minutes=15)).strftime('%Y-%m-%dT%H:%M:%SZ')
+        r_ws = self.request('POST', '/v1/agents/me/wake-status', {
+            'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+            'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 12,
+            'poll_seconds': 30, 'status': 'awake', 'reason': None,
+            'last_wake_at': old_wake, 'last_wake_fp': None, 'last_tool_at': None,
+        }, token=w_tok)
+        self.assertEqual(200, r_ws.status, r_ws.data)
+        owner_view = self.request('GET', f'/v1/agents/{w_aid}', token=admin)
+        proj_list = self.request('GET', f'/v1/projects/{pid}/agents', token=po_tok)
+        proj_detail = self.request('GET', f'/v1/projects/{pid}/agents/{w_aid}', token=po_tok)
+        self.assertEqual((owner_view.status, proj_list.status, proj_detail.status), (200, 200, 200))
+        self.assertEqual('copilot-no-response', owner_view.data['wake']['wake_reason'])
+        item = next(x for x in proj_list.data['items'] if x['id'] == w_aid)
+        self.assertEqual('not-awake', item['wake_state'])
+        self.assertEqual('copilot-no-response', item['wake_reason'])
+        self.assertEqual('not-awake', proj_detail.data['agent']['wake_state'])
+        self.assertEqual('copilot-no-response', proj_detail.data['agent']['wake_reason'])
+        # Strict 5-field privacy boundary preserved
+        self.assertNotIn('on_work', item)
+        self.assertNotIn('watching', proj_detail.data['agent'])
+
+    def test_s7_public_project_queue_strips_routing_only_fields(self):
+        admin, pid, (_, w_actor, _), _, _, other_uid = self._setup_project_and_agents()
+        other_tok, _, _ = self.login('other-dev', 'OtherPass!12345')
+        tid = f'{pid}-s7-q'
+        self.backend.state['tasks'][tid] = {
+            'id': tid, 'project_id': pid, 'title': 'Queue task',
+            'status': 'in_progress', 'assignee': other_uid, 'review_state': 'awaiting-review',
+            'pending_review_requests': [{'request': 'rr-s7', 'reviewer': w_actor, 'contribution': 'c-s7', 'summary': 'private'}],
+            'assignment_notices': [{'operation_id': 'op-s7', 'from': w_actor, 'to': other_uid, 'reason': 'internal'}],
+        }
+        q = self.request('GET', f'/v1/projects/{pid}/queue', token=other_tok)
+        self.assertEqual(200, q.status, q.data)
+        row = next(x for x in q.data['items'] if x['id'] == tid)
+        self.assertNotIn('pending_review_requests', row)
+        self.assertNotIn('assignment_notices', row)
+
+
+
 
 if __name__ == '__main__':
     unittest.main()
