@@ -173,6 +173,62 @@ def read_role(rows, role):
                       now=BASE_NOW, project=PROJECT, operators=[COORD])
 
 
+def read_all(rows):
+    """The served ``waiting --all --json`` read: every open wait, no role filter.
+
+    H2b reads through this form so its pin is about timestamp handling alone and
+    not about which roles the caller happens to hold (review SHOULD-2: through
+    ``--on-me`` the delivery wait is visible only via gap F2's over-inclusion, so
+    fixing F2 first would silently stop this expectedFailure from ever flipping).
+    """
+    return waits.read(rows, COORD, default_reg(), ['--all', '--json'],
+                      now=BASE_NOW, project=PROJECT, operators=[COORD])
+
+
+def integrated_open_rows(task_id, question_at):
+    """Review SHOULD-3(a): a delivered, approved and integrated task whose tracker
+    status is still in_progress, with a question asked AFTER the integration.
+
+    The integration facts follow the test_bd_label_aliases /
+    test_integrated_move_real_bd event shapes: lifecycle state-change event rows
+    parented on the task, task labels agreeing with the final states. The
+    question checkpoint and lane state land after the facts, so any wait the list
+    computes is genuinely post-integration.
+    """
+    import lifecycle
+    import review_workflow as rw
+    t0 = BASE_NOW - timedelta(hours=6)
+    row = make_task(task_id, LANE_A, created_at=t0 - timedelta(hours=1))
+    add_contribution(row, task_id + '-contrib', t0)
+    approve = {'schema_version': 1, 'operation': 'approve', 'operation_id': 'op-' + task_id + '-ap',
+               'task': task_id, 'previous': task_id + '-contrib', 'contribution': task_id + '-contrib',
+               'summary': 'Approved for integration.'}
+    row['comments'].append(make_comment(task_id + '-appr', rw.PREFIX + canonical_bytes(approve).decode(),
+                                        COORD, t0 + timedelta(minutes=10)))
+    scope = {'source_commit': '1' * 40, 'integration_commit': 'e' * 40,
+             'release_id': 'rel-' + task_id, 'environment': 'synthetic'}
+    token = lifecycle.content_hash(scope)
+    events = []
+    for n, (dim, val) in enumerate((('lifecycle-scope', token), ('integrated', 'passed')), start=1):
+        body = {'schema_version': 1, 'operation_id': 'op-' + task_id + '-lc%d' % n,
+                'task': task_id, 'dimension': dim, 'value': val, 'scope': scope,
+                'actor': COORD, 'evidence': ['synthetic'], 'provenance': 'performed'}
+        eid = '%s.%d' % (task_id, n)
+        events.append({'id': eid, 'issue_type': 'event',
+                       'title': 'State change: %s → %s' % (dim, val),
+                       'description': 'Set %s to %s\n\nReason: %s' % (dim, val, lifecycle.PREFIX + canonical_bytes(body).decode()),
+                       'status': 'closed', 'assignee': None, 'created_by': COORD,
+                       'created_at': iso(t0 + timedelta(minutes=20)), 'updated_at': iso(t0 + timedelta(minutes=20)),
+                       'labels': [], 'priority': 2, 'comments': [],
+                       'dependencies': [{'issue_id': eid, 'depends_on_id': task_id, 'type': 'parent-child'}]})
+    row['labels'] = ['lifecycle-scope:' + token, 'integrated:passed']
+    # The question, asked after everything above, with a paired lane state.
+    add_checkpoint(row, task_id + '-cpq', question_at, open_items=list(QUESTION))
+    add_lane_state(row, task_id + '-lsq', task_id + '-cpq', question_at,
+                   state='waiting-on-coordinator', waiting_on='coordinator')
+    return [row] + events
+
+
 class CaseA(unittest.TestCase):
     """A: a worker question on a task the coordinator never opened is listed for the coordinator."""
 
@@ -199,22 +255,31 @@ class CaseA(unittest.TestCase):
 
 
 class CaseB(unittest.TestCase):
-    """B: three sibling questions appear in ONE call, oldest first."""
+    """B: three sibling questions appear in ONE call, oldest first.
+
+    The ids deliberately run AGAINST the clock (the oldest task carries the highest
+    id) and the rows are fed in yet another order, so the test fails when the
+    oldest-first sort is deleted, when it is reversed, and when it is replaced by an
+    id sort (review SHOULD-1: r1's rows agreed with the clock, the ids and the feed
+    order, so a deleted sort survived).
+    """
 
     def test_three_child_tasks_one_call_oldest_first(self):
-        when = {'t-c1': BASE_NOW - timedelta(hours=7),
-                't-c2': BASE_NOW - timedelta(hours=4),
-                't-c3': BASE_NOW - timedelta(hours=2)}
+        when = {'t-w9': BASE_NOW - timedelta(hours=7),   # oldest, highest id
+                't-m5': BASE_NOW - timedelta(hours=4),
+                't-a1': BASE_NOW - timedelta(hours=2)}   # newest, lowest id
+        lanes_for = {'t-w9': LANE_C, 't-m5': LANE_B, 't-a1': LANE_A}
+        feed = ['t-a1', 't-w9', 't-m5']                  # neither clock order nor id order
         rows = []
-        for tid, lane in (('t-c1', LANE_A), ('t-c2', LANE_B), ('t-c3', LANE_C)):
-            row = question_row(tid, when[tid], assignee=lane)
+        for tid in feed:
+            row = question_row(tid, when[tid], assignee=lanes_for[tid])
             row['dependencies'] = ['kittrial-pp']   # three children of one parent
             rows.append(row)
         res = read_on_me(rows)
         self.assertEqual(res['total'], 3)
-        self.assertEqual([w['task'] for w in res['items']], ['t-c1', 't-c2', 't-c3'])  # oldest first
+        self.assertEqual([w['task'] for w in res['items']], ['t-w9', 't-m5', 't-a1'])  # oldest first
         self.assertEqual([w['started_at'] for w in res['items']],
-                         [iso(when['t-c1']), iso(when['t-c2']), iso(when['t-c3'])])
+                         [iso(when['t-w9']), iso(when['t-m5']), iso(when['t-a1'])])
 
 
 class CaseC(unittest.TestCase):
@@ -356,6 +421,33 @@ class CaseG(unittest.TestCase):
         self.assertEqual(res['total'], 1)
         self.assertEqual(res['items'][0]['task'], 't-carrier')
 
+    def test_integrated_but_unclosed_task_keeps_the_question(self):
+        """Review SHOULD-3(a): review_state 'integrated' with the tracker status still
+        in_progress keeps a question asked after the integration listed (the episode
+        append at ``waits.py:1157-1158``; only status 'closed' drops a row, at
+        ``waits.py:1286-1288`` and ``waits.py:802``). Pinned as correct behaviour with
+        the sharp edge named: finished-but-never-closed work keeps its unanswered
+        questions in the coordinator's list until someone closes it - the likely shape
+        behind the long-finished jjbp tasks the PM saw."""
+        rows = integrated_open_rows('t-gint', BASE_NOW - timedelta(hours=2))
+        res = read_on_me(rows)
+        listed = [w for w in res['items'] if w['task'] == 't-gint']
+        self.assertEqual(len(listed), 1)
+        self.assertEqual(listed[0]['waiting_on'], 'coordinator')
+        self.assertEqual(listed[0]['started_at'], iso(BASE_NOW - timedelta(hours=2)))
+
+    def test_terminal_statuses_other_than_closed_stay_listed(self):
+        """Review SHOULD-3(b): the skip checks 'closed' only (``waits.py:802``,
+        ``waits.py:1286-1288``). A task marked done, deferred, cancelled or tombstone
+        with an unanswered question stays in the coordinator's list: finished is not
+        closed, and only closing ends an episode."""
+        for status in ('done', 'deferred', 'cancelled', 'tombstone'):
+            with self.subTest(status=status):
+                row = question_row('t-g-' + status, BASE_NOW - timedelta(hours=5), status=status)
+                res = read_on_me([row])
+                self.assertEqual(res['total'], 1)
+                self.assertEqual(res['items'][0]['task'], 't-g-' + status)
+
 
 class CaseH(unittest.TestCase):
     """H: ``since`` and ``started_at`` are populated for the listed questions."""
@@ -375,6 +467,8 @@ class CaseH(unittest.TestCase):
         for item in res['items']:
             self.assertIsNotNone(item['started_at'])
             self.assertIsNotNone(item['age_seconds'])
+            # 'since' is a docs/display name only: the served item carries started_at.
+            self.assertNotIn('since', item)
         # The lanes board surfaces the same moment as its 'since' column.
         held = lanes.held_task(question_row('t-x', t_a), 't-x', LANE_A, BASE_NOW,
                                30 * 60, operators=[COORD],
@@ -412,12 +506,18 @@ class CaseH(unittest.TestCase):
         and ``waits._review_for_row`` swallows it into an empty review state, so no
         Source 3 delivery wait is emitted at all. Silent loss: the PM's list simply lacks
         the row. (Verified: the same fixture with a valid timestamp lists
-        source=delivery-awaiting-review.)"""
+        source=delivery-awaiting-review.)
+
+        Read through ``waiting --all`` (review SHOULD-2): through ``--on-me`` the
+        delivery wait reaches the coordinator only via gap F2's reviewer
+        over-inclusion, so an F2 fix would stop this expectedFailure from ever
+        flipping on its own gap; through ``--all`` the wait is visible regardless of
+        the caller's roles and the pin isolates timestamp handling alone."""
         t0 = BASE_NOW - timedelta(hours=5)
         row = make_task('t-ddel', LANE_A, created_at=t0 - timedelta(hours=1))
         add_contribution(row, 't-ddel-contrib', t0)
         row['comments'][-1]['created_at'] = ''            # the damaged delivery timestamp
-        res = read_on_me([row])
+        res = read_all([row])
         listed = [w for w in res['items'] if w['task'] == 't-ddel']
         self.assertTrue(listed, 'a damaged delivery timestamp must not drop the wait')
 
