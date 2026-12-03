@@ -8,7 +8,6 @@ One class per item:
 - FirstPublication: first-publication (codexrev MUST 3).
 - RemovalAllowList: reconcile-removal-allowlist (Neon S-1; C7).
 - IdentityPins: pins (Neon S-2).
-- ReadSuperseded: found by the field measurement (coordinator 17:27Z); not in the r2 reviews.
 """
 import json
 import os
@@ -291,52 +290,6 @@ class RemovalAllowList(unittest.TestCase):
         mine['agents']['a']['last_seen_at'] = 'not a time'
         http_auth.reconcile_states(base, mine, theirs)
         self.assertEqual('2026-12-01T00:05:00Z', theirs['agents']['a']['last_seen_at'])
-
-
-class ReadSuperseded(LimitedHarness):
-    """The field measurement (coordinator 17:27Z): from r2 a route's authority recheck refuses 503 when another process
-    saved since the request began, so the agents page failed under a busy writer where main answered. A read now
-    reloads and runs again; a write still refuses."""
-
-    def setUp(self):
-        super().setUp()
-        self.token = self.login_with_session().data['session']['token']
-
-    def save_mid_route(self, route, times=1):
-        calls = []
-        original = getattr(http_service.ApiHandler, route)
-
-        def wrapped(handler, ctx):
-            calls.append(1)
-            if len(calls) <= times:
-                other = http_auth.Store(self.store.path, clock=lambda: self.tick[0])
-                other.state['activity_fixture_nonce'] = len(calls)
-                other.save()                                   # another process saves during this route
-            return original(handler, ctx)
-        return calls, mock.patch.object(http_service.ApiHandler, route, wrapped)
-
-    def test_a_read_whose_recheck_finds_a_newer_image_runs_again(self):
-        calls, patch = self.save_mid_route('agents_list')
-        with patch:
-            response = self.request('GET', '/v1/agents', token=self.token)
-        self.assertEqual(200, response.status, response.data)
-        self.assertEqual(2, len(calls))
-        self.assertEqual(1, self.store.state['activity_fixture_nonce'])   # the route ran on the newer image
-
-    def test_the_retries_are_bounded(self):
-        calls, patch = self.save_mid_route('agents_list', times=10)
-        with patch:
-            response = self.request('GET', '/v1/agents', token=self.token)
-        self.assertEqual(503, response.status)
-        self.assertEqual(http_service.READ_SUPERSEDED_RETRIES + 1, len(calls))
-
-    def test_a_write_whose_recheck_finds_a_newer_image_still_refuses(self):
-        calls, patch = self.save_mid_route('projects_create')
-        with patch:
-            response = self.request('POST', '/v1/projects', {'id': 'gamma', 'name': 'Gamma'}, token=self.token)
-        self.assertEqual(503, response.status, response.data)
-        self.assertEqual(1, len(calls))
-        self.assertNotIn('gamma', disk(self.store).get('projects', {}))
 
 
 class IdentityPins(unittest.TestCase):

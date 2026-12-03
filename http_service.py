@@ -124,8 +124,6 @@ MAX_ATTACHMENTS = 8
 MAX_ATTACHMENT_BYTES = 65536
 MAX_ATTACHMENT_TOTAL = 262144
 MAX_FILENAME = 128
-#: kittrial-5bb.592 r3: how often a GET or HEAD runs again after another process saved mid-request.
-READ_SUPERSEDED_RETRIES = 2
 MAX_PAGE = 100
 DEFAULT_PAGE = 50
 MAX_CURSOR = 512
@@ -6856,17 +6854,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             if self._principal is not None and self._principal.via == 'credential' \
                     and VERIFY_SCOPE in self._principal.scopes and name not in VERIFY_ROUTES:
                 raise forbidden('Credential scope does not permit this operation')
-            for attempt in range(READ_SUPERSEDED_RETRIES + 1):
-                try:
-                    status, response = getattr(self, name)(ctx)
-                    break
-                except HttpError as error:
-                    # kittrial-5bb.592 r3: a read whose authority recheck found that another process saved since the
-                    # request began has nothing staged; it reloads and runs again rather than answering 503.
-                    if not (getattr(error, 'superseded', False) and method in ('GET', 'HEAD')
-                            and attempt < READ_SUPERSEDED_RETRIES):
-                        raise
-                    self.service.store.refresh_authority(reload=True)
+            status, response = getattr(self, name)(ctx)
             if status is not None:              # None: the route sent its own answer (a file download)
                 if status < 400 and method in WRITE_METHODS and ctx.principal is not None:
                     self.service.complete_activity(ctx.principal)
