@@ -100,18 +100,22 @@ class TheAnswer(unittest.TestCase):
 
 class TheRows(unittest.TestCase):
     def test_rows_take_the_shape_bd_export_writes(self):
-        answer = {
-            'alpha/issues': [{'id': 'alpha-1', 'title': 'probe main', 'status': 'open', 'priority': 2, 'issue_type': 'task',
-                              'assignee': 'someone', 'description': '', 'created_at': '2026-12-03 18:47:44.000000',
-                              'created_by': 'opusw', 'updated_at': '2026-12-03 18:47:57.000000', 'closed_at': None,
-                              'content_hash': 'abc', 'is_blocked': 1, 'metadata': {}}],
-            'alpha/labels': [{'issue_id': 'alpha-1', 'label': 'alpha'}],
-            'alpha/dependencies': [{'issue_id': 'alpha-1', 'depends_on_issue_id': 'alpha-2', 'type': 'blocks',
-                                    'created_at': '2026-12-03 13:47:48.000000', 'created_by': 'opusw', 'metadata': {},
-                                    'id': 'dep-uuid', 'depends_on_status': 'closed'}],
-            'alpha/comments': [{'id': 'c-1', 'issue_id': 'alpha-1', 'author': 'opusw', 'text': 'hello comment',
-                                'created_at': '2026-12-03 18:47:54.000000'}],
-        }
+        # One nested answer per project ('<p>/rows'): each issue carries its labels, dependencies (with the other
+        # side's status), comments and dependent count, read by correlated subqueries in the same statement.
+        answer = {'alpha/rows': [{
+            'id': 'alpha-1', 'title': 'probe main', 'status': 'open', 'priority': 2, 'issue_type': 'task',
+            'assignee': 'someone', 'description': '', 'created_at': '2026-12-03 18:47:44.000000', 'created_by': 'opusw',
+            'updated_at': '2026-12-03 18:47:57.000000', 'closed_at': None, 'metadata': {},
+            '_labels': ['alpha'],
+            '_deps': [{'issue_id': 'alpha-1', 'depends_on_issue_id': 'alpha-2', 'type': 'blocks',
+                       'created_at': '2026-12-03 13:47:48.000000', 'created_by': 'opusw', 'metadata': {},
+                       'id': 'dep-uuid', 'depends_on_status': 'closed'}],
+            '_comments': [{'id': 'c-1', 'issue_id': 'alpha-1', 'author': 'opusw', 'text': 'hello comment',
+                           'created_at': '2026-12-03 18:47:54.000000'}],
+            '_dependents': 0}, {
+            'id': 'alpha-2', 'title': 'blocker', 'status': 'open', 'priority': 0, 'issue_type': 'task',
+            'created_at': '2026-12-03 18:47:38.000000', 'created_by': 'opusw', 'updated_at': '2026-12-03 18:47:38.000000',
+            '_labels': None, '_deps': [], '_comments': None, '_dependents': 1}]}
         rows = direct.export_rows(answer, 'alpha')
         self.assertEqual([{
             '_type': 'issue', 'id': 'alpha-1', 'title': 'probe main', 'status': 'open', 'priority': 2, 'issue_type': 'task',
@@ -122,7 +126,15 @@ class TheRows(unittest.TestCase):
                               'depends_on_status': 'closed'}],
             'comments': [{'id': 'c-1', 'issue_id': 'alpha-1', 'author': 'opusw', 'text': 'hello comment',
                           'created_at': '2026-12-03T18:47:54Z'}],
-            'dependency_count': 1, 'dependent_count': 0, 'comment_count': 1}], rows)
+            'dependency_count': 1, 'dependent_count': 0, 'comment_count': 1}, {
+            '_type': 'issue', 'id': 'alpha-2', 'title': 'blocker', 'status': 'open', 'priority': 0, 'issue_type': 'task',
+            'created_at': '2026-12-03T18:47:38Z', 'created_by': 'opusw', 'updated_at': '2026-12-03T18:47:38Z',
+            'dependency_count': 0, 'dependent_count': 1, 'comment_count': 0}], rows)
+
+    def test_each_project_is_two_statements_its_rows_and_its_guard(self):
+        sql = direct.build_batch([('alpha', 'alpha')], {'alpha': {'t': '2026-12-03 16:00:00', 'closed_open': []}})
+        tags = [line.split("'")[1] for line in sql.split('\n') if line.startswith('SELECT')]
+        self.assertEqual(['_/clock', 'alpha/rows', 'alpha/guard'], tags)
 
     def test_the_index_time_is_the_database_utc_clock_floored_less_one_second(self):
         self.assertEqual('2026-12-03 16:21:31', direct.index_time('2026-12-03 16:21:32.147162'))
