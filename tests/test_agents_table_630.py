@@ -88,6 +88,12 @@ class RevokeOldKeys(unittest.TestCase):
         self.assertEqual(2, len(set(got['keys'])))
         self.assertIn('IN USE', got['asked'])
 
+    def test_a_refresh_never_widens_the_set(self):
+        # codexrev M2: r2 (ticked by default as unused) was used since the panel opened, and r4 is a new older key.
+        # The confirmed set is what the reader saw ticked, minus a key now in use without an explicit tick: only r3.
+        self.assertEqual([['r2', True], ['r3', True]], seen(self, 'noWidenShown'))
+        self.assertEqual({'revoked': ['r3'], 'askedR2': False, 'askedR4': False}, seen(self, 'noWiden'))
+
     def test_a_404_is_a_key_already_gone(self):
         self.assertEqual('0 revoked, 1 already gone, 0 refused', seen(self, 'revoke404'))
 

@@ -189,6 +189,29 @@ await section('revoke', async () => {
   out.larkOldKeys = by(page5, 'data-old-keys', 'agt_lark').length;
 });
 
+// -- codexrev M2: a refresh never widens the revoke set ---------------------------------------------------------------
+await section('noWiden', async () => {
+  const rook = () => agent('agt_rook', 'Rook', 'usr_admin', 'Admin', [
+    key('r1', { created_at: ago(10) }),
+    key('r2', { created_at: ago(400), last_used: Math.floor((NOW - 400 * 3600 * 1000) / 1000) }),
+    key('r3', { created_at: ago(500), working: false, expires_at: ago(24) }),
+  ]);
+  // The fresh read: r2 was just used (epoch seconds, as the service sends it), and a new older working key r4 appeared.
+  const fresh = rook();
+  fresh.credentials[1] = { ...fresh.credentials[1], last_used: Math.floor(NOW / 1000) };
+  fresh.credentials.push(key('r4', { created_at: ago(300) }));
+  const page = await open({ items: [rook()], fresh: { agt_rook: fresh } });
+  await openRow(page, 'agt_rook');
+  const block = by(page, 'data-old-keys', 'agt_rook')[0];
+  out.noWidenShown = by(block, 'data-old-key').map((li) => [li.attributes['data-old-key'],
+    Boolean(by(li, 'data-old-key-tick')[0] && by(li, 'data-old-key-tick')[0].checked)]);
+  calls = [];
+  const pending = by(block, 'data-action', 'revoke-old-keys')[0].dispatch('click');
+  const asked = await answer('Revoke');
+  await pending; await settle();
+  out.noWiden = { revoked: posts().map((c) => c.path.split('/')[5]), askedR2: /r2/.test(asked || ''), askedR4: /r4/.test(asked || '') };
+});
+
 // -- a member: the account note; a row it does not own offers no tick and no revoke -------------------------------------
 await section('member', async () => {
   const mine = agent('agt_wren', 'Wren', 'usr_alex', 'Alex', [key('m1'), key('m0', { working: false, created_at: ago(900) })]);
