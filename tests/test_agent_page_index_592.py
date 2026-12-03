@@ -110,5 +110,32 @@ class Rebuild(unittest.TestCase):
         direct.write_index(project, entry)
         self.assertEqual(entry, direct.read_index(project))
 
+
+class RollForward(unittest.TestCase):
+    """After a direct read the index is rewritten only when it must be: its kept rows changed, or T is ROLL_SECONDS
+    old (so the re-judged set stays small). An index with an older T stays correct (R1 re-judges everything since T;
+    the guard must still match), and each rewrite is an fsync'd rename (about 0.1 s): ten per page cost 1.1 s."""
+
+    def entry(self, t='2026-12-03 16:00:00', kept=('alpha-s00001',)):
+        return {'t': t, 'closed_open': sorted(kept)}
+
+    def test_the_same_kept_rows_and_a_young_t_are_not_rewritten(self):
+        self.assertFalse(direct.index_needs_write(self.entry(), ['alpha-s00001'], '2026-12-03 16:00:30.5'))
+        self.assertFalse(direct.index_needs_write(self.entry(), ['alpha-s00001', 'alpha-s00001'],
+                                                  '2026-12-03 16:00:00.0'))
+
+    def test_changed_kept_rows_are_rewritten(self):
+        self.assertTrue(direct.index_needs_write(self.entry(), [], '2026-12-03 16:00:01'))
+        self.assertTrue(direct.index_needs_write(self.entry(), ['alpha-s00001', 'alpha-s00002'], '2026-12-03 16:00:01'))
+
+    def test_an_old_t_is_rolled_forward(self):
+        roll = direct.ROLL_SECONDS
+        self.assertGreaterEqual(roll, 60)
+        later = '2026-12-03 16:%02d:%02d' % divmod(roll + 1, 60)
+        self.assertTrue(direct.index_needs_write(self.entry(), ['alpha-s00001'], later))
+
+    def test_an_unreadable_t_is_rewritten(self):
+        self.assertTrue(direct.index_needs_write({'t': 'nonsense', 'closed_open': []}, [], '2026-12-03 16:00:00'))
+
 if __name__ == '__main__':
     unittest.main()
