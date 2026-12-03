@@ -7,7 +7,7 @@ import * as setupText from '../agentSetup.js';
 import { expiryLine, extensionButton } from '../credentialLifetime.js';
 import { SESSION_IDLE_WARNING_EVENT } from '../api.js';
 import { historyPanel } from '../agentHistory.js';
-import { loadAllAgents, supersededKeys, newestWorkingKeys, revokeOrder, extendTargets, runBatch, sortAgents, soonestExpiry, isoOf } from '../agentsBulk.js';
+import { loadAllAgents, supersededKeys, newestWorkingKeys, revokeOrder, extendTargets, runBatch, sortAgents, soonestExpiry, isoOf, revokeSelection } from '../agentsBulk.js';
 
 export const ATTENTION = {
   feedback: ['Has feedback to act on', 'warn'],
@@ -692,10 +692,11 @@ export async function list(ctx) {
   function oldKeysBlock(a) {
     const entries = supersededKeys(a);
     if (!entries.length) return null;
-    const ticks = new Map(entries.map((e) => [e.credential.id, e.ticked]));
+    // What the reader saw and ticked (codexrev M2): the batch is limited to it (revokeSelection).
+    const shown = new Map(entries.map((e) => [e.credential.id, { checked: e.ticked, explicit: false, inUse: e.inUse }]));
     const line = (e) => h('li', { 'data-old-key': e.credential.id, 'data-old-kind': e.kind },
       keysManaged(a) ? h('input', { type: 'checkbox', 'aria-label': 'Revoke ' + e.credential.id, 'data-old-key-tick': e.credential.id, checked: e.ticked ? true : null,
-        onchange: (event) => ticks.set(e.credential.id, event.target.checked) }) : null, ' ',
+        onchange: (event) => Object.assign(shown.get(e.credential.id), { checked: event.target.checked, explicit: true }) }) : null, ' ',
       h('code', null, e.credential.id), ' · created ', e.credential.created_at ? time(e.credential.created_at) : 'unknown',
       ' · last used ', isoOf(e.credential.last_used) ? time(isoOf(e.credential.last_used)) : 'never',
       // time() returns a <time> element: it goes in as a child, never into a template string (Neon SHOULD-1).
@@ -703,7 +704,7 @@ export async function list(ctx) {
       e.inUse ? h('span', { class: 'chip warn', 'data-in-use': e.credential.id }, ' in use (last used ', time(isoOf(e.credential.last_used)), ')') : null);
     return h('details', { class: 'deliver', 'data-old-keys': a.id }, h('summary', null, `${entries.length} old ${entries.length === 1 ? 'key' : 'keys'}`),
       h('ul', { class: 'open-items' }, entries.map(line)),
-      keysManaged(a) ? h('button', { type: 'button', 'data-action': 'revoke-old-keys', onclick: (event) => revokeOld(a, ticks, event.currentTarget) }, 'Revoke old keys') : null);
+      keysManaged(a) ? h('button', { type: 'button', 'data-action': 'revoke-old-keys', onclick: (event) => revokeOld(a, shown, event.currentTarget) }, 'Revoke old keys') : null);
   }
   function panel(a) {
     // Built only when it opens: the cost of the page does not grow with every agent's details. Every open is the
@@ -809,11 +810,11 @@ export async function list(ctx) {
     selected.clear();
     await load();
   }
-  async function revokeOld(a, ticks, button) {
+  async function revokeOld(a, shown, button) {
     // A fresh read of this agent first: the set is computed again from what the server says now.
     let fresh;
     try { fresh = await ctx.api.agent(a.id); } catch (error) { toast(describe(error)); return; }
-    const entries = revokeOrder(supersededKeys(fresh).filter((e) => ticks.get(e.credential.id) === true || (ticks.get(e.credential.id) === undefined && e.ticked)));
+    const entries = revokeOrder(revokeSelection(supersededKeys(fresh), shown));
     if (!entries.length) { toast('No old key is ticked.'); return; }
     const newest = new Set(newestWorkingKeys(fresh));
     if (entries.some((e) => newest.has(e.credential.id))) { toast('Refused: the set would include the newest working key.'); return; }

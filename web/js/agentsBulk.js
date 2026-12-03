@@ -82,6 +82,19 @@ export function newestWorkingKeys(raw) {
 
 // Dead keys first (C2): each revoke prunes dead keys beyond five, so revoking the dead ones first keeps a later
 // request in the batch from finding its key already gone. A 404 for a key of the set still counts as done.
+// The keys a "Revoke old keys" batch may send (codexrev M2): a fresh read is never allowed to WIDEN what the reader
+// confirmed. A key is in the batch only if it was shown in the panel and is ticked there; a key the fresh read finds
+// in use is in it only if it was shown as in use AND the reader ticked it themselves. A key the panel never showed
+// (new since) is never in it. `shown` maps credential id -> { checked, explicit, inUse } as the panel displayed it.
+export function revokeSelection(fresh, shown) {
+  return (fresh || []).filter((e) => {
+    const s = shown.get(e.credential.id);
+    if (!s || s.checked !== true) return false;
+    if (e.inUse && !(s.inUse && s.explicit)) return false;
+    return true;
+  });
+}
+
 export function revokeOrder(entries) {
   return [...entries].sort((x, y) => (x.kind === y.kind ? 0 : x.kind === 'a' ? -1 : 1));
 }
