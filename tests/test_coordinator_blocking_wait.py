@@ -1,4 +1,5 @@
 """The blocking coordinator wait over HTTP (kittrial-5bb.457): timeout, comment wakes, caps, authority."""
+import contextlib
 import http.client
 import json
 import shutil
@@ -21,6 +22,96 @@ import waiting
 import test_coordinator_grant as grants
 
 WAIT = '/v1/agents/me/wait?form=coordinator'
+
+
+def wait_until(predicate, timeout, interval=0.01):
+    """kittrial-5bb.647: poll a predicate the code under test makes true, never a fixed sleep."""
+    until = time.monotonic() + timeout
+    while time.monotonic() < until:
+        if predicate():
+            return True
+        time.sleep(interval)
+    return False
+
+
+class ServerClock:
+    """kittrial-5bb.647: an injectable clock for the server's wait loop, and nothing else.
+
+    The blocking wait measures its soft bound with ``time.monotonic`` and sleeps in
+    ``_sleep_unless_gone``. A test that wants the loop's SCHEDULE (how many passes started,
+    where the bound fell) used to sleep for real on the test side and add slack for a loaded
+    host. This clock gives the server thread a virtual monotonic time that only the test
+    advances, so the schedule is a fact the test computes, not a race against a scheduler.
+    ``time.sleep`` is NOT patched (so ``subprocess.Popen._wait`` or backend helpers never
+    perturb the virtual clock); simulated read costs advance the clock explicitly, backend
+    reads run under ``real_time()``, and ``_sleep_unless_gone`` charges its pause virtually.
+    Thread-local, so the test's own ``time`` and every other request are the real thing.
+    """
+
+    def __init__(self):
+        self.local = threading.local()
+        self.lock = threading.Lock()
+        self.now = 1000.0          # virtual monotonic time on the server thread
+        self.sleeps = []           # every virtual sleep the server asked for
+
+    def install(self, test):
+        """Route ``time.monotonic`` through this clock; undone by ``test``.
+
+        The clock turns itself on for the thread that enters the coordinator wait route
+        (``_agent_coordinator_wait``) and turns off on exit, so the route's very first
+        ``monotonic`` - the one ``began`` and the deadline come from - is already virtual
+        and the whole schedule is measured on one clock.
+        """
+        real_monotonic = time.monotonic
+        clock = self
+
+        def monotonic():
+            if getattr(clock.local, 'virtual', False):
+                return clock.now
+            return real_monotonic()
+
+        real_route = http_service.ApiHandler._agent_coordinator_wait
+
+        def route(handler, *args, **kwargs):
+            clock.enter()
+            try:
+                return real_route(handler, *args, **kwargs)
+            finally:
+                clock.leave()
+
+        for patcher in (mock.patch.object(time, 'monotonic', monotonic),
+                        mock.patch.object(http_service.ApiHandler, '_agent_coordinator_wait', route)):
+            patcher.start()
+            test.addCleanup(patcher.stop)
+
+    def enter(self):
+        """Turn on virtual monotonic time for the current thread (the wait handler)."""
+        self.local.virtual = True
+
+    def leave(self):
+        """Restore real monotonic time for the current thread."""
+        self.local.virtual = False
+
+    @contextlib.contextmanager
+    def real_time(self):
+        """Run a real backend read on real monotonic time so internal I/O never sees virtual time."""
+        was = getattr(self.local, 'virtual', False)
+        self.local.virtual = False
+        try:
+            yield
+        finally:
+            self.local.virtual = was
+
+    def advance(self, seconds):
+        """Advance the virtual clock by ``seconds`` without spending wall time."""
+        with self.lock:
+            self.now += max(seconds, 0.0)
+
+    def charge(self, seconds):
+        """Account a wait-loop pause to the virtual clock without spending wall time."""
+        with self.lock:
+            self.sleeps.append(seconds)
+            self.now += max(seconds, 0.0)
 
 
 class BlockingWaitTests(grants.Grants):
@@ -57,8 +148,50 @@ class BlockingWaitTests(grants.Grants):
             box['seconds'] = time.monotonic() - box['started']
         thread = threading.Thread(target=run, daemon=True)
         thread.start()
-        self.addCleanup(thread.join, 10)
+        self.addCleanup(thread.join, 20)
         return thread, box
+
+    def sleep_gate(self):
+        """kittrial-5bb.647: hold the wait loop on its first sleep until the test releases it.
+
+        Nothing is held while the loop is in ``_sleep_unless_gone``: a comment, note,
+        grant revocation or credential disable has to land THERE to be seen at the next
+        pass. Holding the first sleep on an event removes both wall-clock races:
+        - the test never acts before pass 1 finishes (the old ``time.sleep(0.5)`` race),
+        - a slow pass 1 under load never turns ``4 * cost`` into an 8+ s real sleep that
+          blows ``join`` or wall-clock bounds.
+
+        Returns ``(entered, release, seen)``. Any unexpected subsequent sleep delegates to
+        the real ``_sleep_unless_gone`` so a broken server cannot spin.
+        """
+        entered = threading.Event()
+        release = threading.Event()
+        real = http_service.ApiHandler._sleep_unless_gone
+        seen = []
+
+        def observed(handler, seconds):
+            seen.append(seconds)
+            if len(seen) == 1:
+                entered.set()
+                return release.wait(20)
+            return real(handler, seconds)
+        patcher = mock.patch.object(http_service.ApiHandler, '_sleep_unless_gone', observed)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return entered, release, seen
+
+    def clock_sleeps(self, clock):
+        """kittrial-5bb.647: charge each ``_sleep_unless_gone`` pause to ``clock``."""
+        seen = []
+
+        def observed(handler, seconds):
+            seen.append(seconds)
+            clock.charge(seconds)
+            return True        # the client is still there: a full virtual sleep
+        patcher = mock.patch.object(http_service.ApiHandler, '_sleep_unless_gone', observed)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return seen
 
     def test_a_comment_by_another_actor_wakes_unassigned_task_included_and_own_never_does(self):
         task = self.new_task()
@@ -160,48 +293,72 @@ class BlockingWaitTests(grants.Grants):
         task = self.new_task()
         since = self.baseline()['fingerprint']
         query = '&comments=others&timeout=20&since=' + since
+        entered, release, seen = self.sleep_gate()
         thread, box = self.in_thread(lambda: self.wait(query=query))
-        time.sleep(0.6)
-        self.assertTrue(thread.is_alive())
-        # No lock is held while it sleeps: the service lock and a write are both free at once.
-        self.assertTrue(self.service.store.lock.acquire(timeout=1))
-        self.service.store.lock.release()
-        began = time.monotonic()
-        self.comment(self.tokens['carl'], task, 'wake up')
-        self.assertLess(time.monotonic() - began, 2)
-        thread.join(10)
+        try:
+            self.assertTrue(entered.wait(20), 'the wait never went to sleep between passes')
+            self.assertTrue(thread.is_alive())
+            # No lock is held while it sleeps: the service lock and a write both complete
+            # while the waiter is still parked in ``_sleep_unless_gone``.
+            self.assertTrue(self.service.store.lock.acquire(timeout=1))
+            self.service.store.lock.release()
+            self.comment(self.tokens['carl'], task, 'wake up')
+        finally:
+            release.set()
+        thread.join(20)
+        self.assertFalse(thread.is_alive())
         answer = box['answer']
         self.assertEqual(200, answer.status, answer.data)
         self.assertIs(True, answer.data['changed'])
         self.assertEqual({'blocked': True, 'timed_out': False}, {key: answer.data['wait'][key]
                                                                   for key in ('blocked', 'timed_out')})
-        self.assertLess(box['seconds'], 8)
+        self.assertEqual(1, len(seen), 'the wait did not wake on the first pass after the comment')
 
     def test_the_timeout_answers_unchanged_and_a_baseline_never_blocks(self):
         since = self.baseline()['fingerprint']
-        started = time.monotonic()
-        answer = self.wait(query='&comments=others&timeout=1&since=' + since)
-        self.assertGreaterEqual(time.monotonic() - started, 0.9)
-        self.assertIs(False, answer.data['changed'])
-        self.assertIs(True, answer.data['wait']['timed_out'])
-        self.assertEqual(since, answer.data['fingerprint'])
-        started = time.monotonic()
-        self.wait(query='&comments=others&timeout=30')
-        self.assertLess(time.monotonic() - started, 5)
+        real = self.backend.coordinator_wait
+
+        def measured(*args, **kwargs):
+            clock.advance(0.1)
+            with clock.real_time():
+                return real(*args, **kwargs)
+        # kittrial-5bb.647: drive the 1 s timeout on ServerClock so a loaded first pass
+        # (>= 0.5 s) cannot exit before 0.9 s, and verify the baseline never enters sleep.
+        clock = ServerClock()
+        clock.install(self)
+        seen = self.clock_sleeps(clock)
+        with mock.patch.object(self.backend, 'coordinator_wait', side_effect=measured):
+            answer = self.wait(query='&comments=others&timeout=1&since=' + since)
+            self.assertIs(False, answer.data['changed'])
+            self.assertIs(True, answer.data['wait']['timed_out'])
+            self.assertEqual(1.0, answer.data['wait']['seconds'])
+            self.assertEqual([0.4, 0.3], [round(pause, 6) for pause in seen])
+            self.assertEqual(since, answer.data['fingerprint'])
+            sleeps_before_baseline = len(seen)
+            baseline = self.wait(query='&comments=others&timeout=30')
+        self.assertEqual(200, baseline.status, baseline.data)
+        self.assertEqual(sleeps_before_baseline, len(seen), 'a baseline read must never sleep')
+        self.assertNotIn('wait', baseline.data)
 
     def test_notes_wake_the_blocking_wait(self):
         since = self.baseline()['fingerprint']
+        entered, release, seen = self.sleep_gate()
         with mock.patch.object(http_service.ApiHandler, '_notes_waking',
                                return_value=[]) as notes:
             thread, box = self.in_thread(lambda: self.wait(query='&comments=others&timeout=20&since=' + since))
-            time.sleep(0.5)
-            note = {'id': 'note_1', 'to': {'project': self.project}, 'from': {'project': 'other'},
-                    'created_at': '2026-01-01T00:00:00Z', 'reply_to': None, 'thread': 'note_1'}
-            notes.return_value = [note]
-            thread.join(10)
+            try:
+                self.assertTrue(entered.wait(20), 'the wait never went to sleep between passes')
+                note = {'id': 'note_1', 'to': {'project': self.project}, 'from': {'project': 'other'},
+                        'created_at': '2026-01-01T00:00:00Z', 'reply_to': None, 'thread': 'note_1'}
+                notes.return_value = [note]
+            finally:
+                release.set()
+            thread.join(20)
+        self.assertFalse(thread.is_alive())
         self.assertEqual(200, box['answer'].status, box['answer'].data)
         self.assertIs(True, box['answer'].data['changed'])
         self.assertEqual(['note_1'], [row['note'] for row in box['answer'].data['coordinator_notes']])
+        self.assertEqual(1, len(seen), 'the wait did not wake on the first pass after the note')
 
     def test_bad_values_are_refused(self):
         since = '&since=' + waiting.fingerprint([])
@@ -213,22 +370,35 @@ class BlockingWaitTests(grants.Grants):
 
     def test_a_revoked_grant_ends_the_wait_with_a_refusal(self):
         since = self.baseline()['fingerprint']
+        # kittrial-5bb.647: revoke while the loop is held on its first sleep, then release
+        # the sleep immediately. Removing both the old 0.5 s timer and the real 4*cost
+        # sleep prevents a slow first pass under load from delaying refusal past join/8 s.
+        entered, release, seen = self.sleep_gate()
         thread, box = self.in_thread(lambda: self.wait(query='&comments=others&timeout=30&since=' + since))
-        time.sleep(0.5)
-        self.assertEqual(200, self.grant(method='DELETE').status)
-        thread.join(10)
+        try:
+            self.assertTrue(entered.wait(20), 'the wait never went to sleep between passes')
+            self.assertEqual(200, self.grant(method='DELETE').status)
+        finally:
+            release.set()
+        thread.join(20)
         self.assertFalse(thread.is_alive())
         self.assertEqual(403, box['answer'].status)
-        self.assertLess(box['seconds'], 8)
+        self.assertEqual(1, len(seen), 'the wait did not refuse on the first pass after revocation')
 
     def test_a_revoked_credential_ends_the_wait(self):
         since = self.baseline()['fingerprint']
+        entered, release, seen = self.sleep_gate()
         thread, box = self.in_thread(lambda: self.wait(query='&comments=others&timeout=30&since=' + since))
-        time.sleep(0.5)
-        self.assertEqual(200, self.request('POST', '/v1/agents/%s/disable' % self.agent_id, {},
-                                           token=self.tokens['cora']).status)
-        thread.join(10)
+        try:
+            self.assertTrue(entered.wait(20), 'the wait never went to sleep between passes')
+            self.assertEqual(200, self.request('POST', '/v1/agents/%s/disable' % self.agent_id, {},
+                                               token=self.tokens['cora']).status)
+        finally:
+            release.set()
+        thread.join(20)
+        self.assertFalse(thread.is_alive())
         self.assertIn(box['answer'].status, (401, 403, 404))
+        self.assertEqual(1, len(seen), 'the wait did not refuse on the first pass after disable')
 
     def test_caps_answer_at_once_with_todays_read(self):
         since = self.baseline()['fingerprint']
@@ -240,6 +410,8 @@ class BlockingWaitTests(grants.Grants):
         release_holder = threading.Event()
         hold_timed_out = threading.Event()
         take = slots.take
+        competitor_sleeps = []
+        real_sleep = http_service.ApiHandler._sleep_unless_gone
 
         def observe_take(key, total_cap, key_cap):
             admitted = take(key, total_cap, key_cap)
@@ -247,27 +419,32 @@ class BlockingWaitTests(grants.Grants):
                 # The slot is counted and its lock released. Keep the first
                 # holder in admission until both real competitors have answered.
                 holder_admitted.set()
-                if not release_holder.wait(10):
+                if not release_holder.wait(20):
                     hold_timed_out.set()
             return admitted
 
+        def record_sleep(handler, seconds):
+            if not release_holder.is_set():
+                competitor_sleeps.append(seconds)
+            return real_sleep(handler, seconds)
+
         with mock.patch.object(http_service.ApiHandler, '_wait_slots', slots), \
                 mock.patch.object(http_service.ApiHandler, 'WAIT_GLOBAL_CAP', 1), \
+                mock.patch.object(http_service.ApiHandler, '_sleep_unless_gone', record_sleep), \
                 mock.patch.object(slots, 'take', side_effect=observe_take):
             thread, box = self.in_thread(lambda: self.wait(query='&comments=others&timeout=3&since=' + since))
             try:
-                self.assertTrue(holder_admitted.wait(6), 'the holder did not take the wait slot')
+                self.assertTrue(holder_admitted.wait(20), 'the holder did not take the wait slot')
                 # Same credential again, and another credential over the global cap.
                 for token, mark in ((self.agent, since), (second, second_since)):
-                    started = time.monotonic()
                     answer = self.wait(token, '&comments=others&timeout=30&since=' + mark)
-                    self.assertLess(time.monotonic() - started, 2)
                     self.assertEqual(200, answer.status, answer.data)
                     self.assertEqual({'blocked': False, 'reason': 'busy'}, answer.data['wait'])
                     self.assertIs(False, answer.data['changed'])
+                self.assertEqual([], competitor_sleeps, 'a capped competitor entered sleep')
             finally:
                 release_holder.set()
-                thread.join(10)
+                thread.join(20)
             self.assertFalse(thread.is_alive(), 'the holder did not release the wait slot')
             self.assertFalse(hold_timed_out.is_set(), 'the holder ran out of time before the competitors answered')
             self.assertIs(True, box['answer'].data['wait']['timed_out'])
@@ -283,18 +460,40 @@ class BlockingWaitTests(grants.Grants):
         def counting(*args, **kwargs):
             calls.append(time.monotonic())
             return real(*args, **kwargs)
-        with mock.patch.object(self.backend, 'coordinator_wait', side_effect=counting):
+        # kittrial-5bb.647: wait for the loop's own sleep-entry event, hang up, wait for
+        # ``_sleep_unless_gone`` returning False (the product's "noticed" event), then
+        # wait for slot release and verify no pass started after the hang-up was noticed.
+        entered = threading.Event()
+        gone = threading.Event()
+        real_sleep = http_service.ApiHandler._sleep_unless_gone
+        at_notice = {}
+
+        def observed(handler, seconds):
+            entered.set()
+            slept = real_sleep(handler, seconds)
+            if not slept and not gone.is_set():
+                at_notice['passes'] = len(calls)
+                gone.set()
+            return slept
+        with mock.patch.object(self.backend, 'coordinator_wait', side_effect=counting), \
+                mock.patch.object(http_service.ApiHandler, '_sleep_unless_gone', observed):
             connection = socket.create_connection(('127.0.0.1', self.port))
-            connection.sendall(('GET %s&timeout=30&since=%s HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer %s\r\n\r\n'
+            connection.sendall(('GET %s&timeout=50&since=%s HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer %s\r\n\r\n'
                                 % (WAIT + '&comments=others', since, self.agent)).encode())
-            time.sleep(0.7)
+            self.assertTrue(entered.wait(20), 'the wait never went to sleep between passes')
             connection.close()
-            time.sleep(0.8)
-            settled = len(calls)
-            time.sleep(1.0)
-            self.assertEqual(settled, len(calls))
+            self.assertTrue(gone.wait(20), 'the loop never noticed the hang-up')
+            self.assertTrue(wait_until(lambda: self.slot_free(self.agent_id), 20),
+                            'the hung-up wait did not release its slot')
+            self.assertGreaterEqual(at_notice['passes'], 1, 'the wait never read the backend before the hang-up')
+            self.assertEqual(at_notice['passes'], len(calls), 'a pass began after the hang-up was noticed')
         # Its slot was released: the same credential can wait again.
         self.assertIs(True, self.wait(query='&comments=others&timeout=1&since=' + since).data['wait']['blocked'])
+
+    def slot_free(self, key):
+        slots = http_service.ApiHandler._wait_slots
+        with slots._lock:
+            return key not in slots._by_key
 
     def test_the_timeout_bounds_the_whole_request_even_when_each_read_is_slow(self):
         since = self.baseline()['fingerprint']
@@ -303,23 +502,39 @@ class BlockingWaitTests(grants.Grants):
 
         def slow(*args, **kwargs):
             calls.append(time.monotonic())
-            time.sleep(0.3)
+            clock.advance(0.3)
             try:
-                return real(*args, **kwargs)
+                with clock.real_time():
+                    return real(*args, **kwargs)
             finally:
                 spent.append(time.monotonic() - calls[-1])
         spent = []
+        # kittrial-5bb.647: the server thread's clock is virtual, so the loop's
+        # schedule (which passes start, where the bound falls) is a computation,
+        # not a race against a loaded scheduler. The old test slept for real on
+        # both sides and allowed 0.15 s of slack for the host - slack a capped
+        # core eats. Everything the loop measures is now charged to ServerClock.
+        clock = ServerClock()
+        clock.install(self)
+        seen = self.clock_sleeps(clock)
         with mock.patch.object(self.backend, 'coordinator_wait', side_effect=slow):
-            started = time.monotonic()
             answer = self.wait(query='&comments=others&timeout=2&since=' + since)
-            elapsed = time.monotonic() - started
         self.assertEqual(200, answer.status, answer.data)
         self.assertIs(True, answer.data['wait']['timed_out'])
         # The first read counts: from the route's start the request ends inside its two seconds, not after them.
-        # At most the timeout plus the one read that was running at the bound (measured, so a loaded host does not flake).
+        # At most the timeout plus the one read that was running at the bound (measured on the loop's own clock).
         self.assertLessEqual(answer.data['wait']['seconds'], 2.0 + max(spent) + 0.15)
         # The interval grows with the cost of a read (four times it), so a slow backend is read less often.
         self.assertLessEqual(len(calls), 3)
+        # And with the clock virtual it is exactly the schedule bounded_pause prescribes
+        # for a 0.3 s read: the FIRST read is already slow, so the first pause is four
+        # times it: pass 1 ends at 0.3 (cost 0.3); pause min(max(0.2, 1.2), 2-0.3-0.3=1.4)
+        # = 1.2 -> 1.5; pass 2 ends at 1.8; next pause min(1.2, 2-1.8-0.3) < 0, so
+        # nothing more starts. One pause, two passes, 1.8 reported: inside the two
+        # seconds, with the grown interval doing exactly what it is documented to do.
+        self.assertEqual(2, len(calls), 'passes started: %r; pauses: %r' % (calls, seen))
+        self.assertEqual([1.2], [round(pause, 6) for pause in seen], 'pauses: %r' % (seen,))
+        self.assertEqual(1.8, answer.data['wait']['seconds'])
 
     def test_a_read_slower_than_every_earlier_one_can_overrun_and_the_wait_reports_it_truthfully(self):
         since = self.baseline()['fingerprint']
@@ -328,17 +543,27 @@ class BlockingWaitTests(grants.Grants):
 
         def varied(*args, **kwargs):
             calls.append(time.monotonic())
-            time.sleep(0.05 if len(calls) == 1 else 2.5)   # the second read is far slower than the first
-            return real(*args, **kwargs)
+            clock.advance(0.05 if len(calls) == 1 else 2.5)   # the second read is far slower than the first
+            with clock.real_time():
+                return real(*args, **kwargs)
+        # kittrial-5bb.647: virtual clock as above. The 2.5 s read is charged to it at
+        # once, so wait.seconds is the schedule's own number and the old 0.5 s of
+        # wall-clock slack for a loaded host is gone: the schedule is 0.05 (first read)
+        # + 0.2 (the first pause: max(WAIT_INTERVAL, four times the 0.05 read), both 0.2)
+        # + 2.5 (the slow read) = 2.75, which the route reports rounded to 2.8.
+        clock = ServerClock()
+        clock.install(self)
+        seen = self.clock_sleeps(clock)
         with mock.patch.object(self.backend, 'coordinator_wait', side_effect=varied):
             answer = self.wait(query='&comments=others&timeout=2&since=' + since)
         self.assertEqual(200, answer.status, answer.data)
         self.assertIs(True, answer.data['wait']['timed_out'])
         # The documented soft bound: the slow read overran the 2 seconds, nothing started another
         # pass after it, and wait.seconds tells the caller how long the request really held.
-        self.assertEqual(2, len(calls))
+        self.assertEqual(2, len(calls), 'passes started: %r; pauses: %r' % (calls, seen))
+        self.assertEqual([0.2], [round(pause, 6) for pause in seen], 'the loop paused when it should not have')
         self.assertGreater(answer.data['wait']['seconds'], 2.0)
-        self.assertLess(answer.data['wait']['seconds'], 2.0 + 2.5 + 0.5)
+        self.assertEqual(2.8, answer.data['wait']['seconds'])
 
     def test_the_public_text_does_not_promise_a_hard_bound(self):
         root = Path(__file__).resolve().parent.parent
