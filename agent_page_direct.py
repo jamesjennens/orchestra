@@ -373,6 +373,25 @@ def read_index(project):
         return None
 
 
+#: How old T may grow before a direct read rolls the index forward. An older T stays correct (R1 re-judges every
+#: closed row changed since T; the guard must still match); it only widens the re-judged set. Each rewrite is an
+#: fsync'd rename (about 0.1 s), so a read that changed nothing does not rewrite.
+ROLL_SECONDS = 300
+
+
+def index_needs_write(entry, kept, clock_utc):
+    """Whether a direct read must rewrite ``entry``: its kept closed rows changed, or T is ROLL_SECONDS old."""
+    import datetime
+    if sorted(set(kept)) != list(entry.get('closed_open') or []):
+        return True
+    try:
+        then = datetime.datetime.strptime(entry['t'], '%Y-%m-%d %H:%M:%S')
+        now = datetime.datetime.strptime(index_time(clock_utc), '%Y-%m-%d %H:%M:%S')
+    except (KeyError, TypeError, ValueError):
+        return True
+    return (now - then).total_seconds() >= ROLL_SECONDS
+
+
 def write_index(project, entry):
     """Write the index in one rename (coordination.atomic: a unique, private temporary file per writer)."""
     from pathlib import Path

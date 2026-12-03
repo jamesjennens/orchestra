@@ -6196,6 +6196,8 @@ class EndpointBackend:
                 continue
             results[pid] = snapshot
             path, database, fingerprint = candidates[pid]
+            if not direct.index_needs_write(index[pid], kept, clock):
+                continue
             try:
                 direct.write_index(path, direct.new_index(database, clock, kept, guard[0], fingerprint))
             except (OSError, ValueError, KeyError, TypeError):
