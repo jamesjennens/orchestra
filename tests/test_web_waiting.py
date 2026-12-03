@@ -398,6 +398,26 @@ class WaitingWebPageNodeTests(unittest.TestCase):
         self.assertTrue(obs['home101HasTruncBanner'])
         self.assertIn('101', obs['home101PanelText'])
 
+        # r12 MUST 2 DOM checks: unreadable task + 0 known waits vs clean 0-wait project
+        self.assertNotIn('No open waits', obs['unreadableOnlyText'])
+        self.assertIn('Wait coverage incomplete', obs['unreadableOnlyText'])
+        self.assertIn('1 unreadable', obs['unreadableOnlyText'])
+        self.assertIn('Counts partial', obs['unreadableOnlyText'])
+        self.assertIn('could not be read', obs['unreadableTaskBannerText'])
+        self.assertNotIn('Snooze history', obs['unreadableTaskBannerText'])
+        self.assertEqual(0, obs['unreadableJournalBannerCount'])
+        self.assertEqual(1, obs['unreadableSectionCount'])
+        self.assertIn('No open waits', obs['cleanEmptyText'])
+        self.assertEqual(0, obs['cleanEmptyUnreadableBannerCount'])
+        self.assertEqual('true', obs['overviewUnreadablePartialAttr'])
+        self.assertIn('1 unreadable task(s)', obs['overviewUnreadableBannerText'])
+        self.assertNotIn('Snooze history', obs['overviewUnreadableBannerText'])
+        self.assertTrue(obs['homeUnreadableHasPanel'])
+        self.assertFalse(obs['homeUnreadableHasKey'])
+        self.assertIn('1 unreadable', obs['homeUnreadablePanelText'])
+        self.assertIn('Partial', obs['homeUnreadablePanelText'])
+        self.assertNotIn('Snooze history', obs['homeUnreadablePanelText'])
+
 
 class Slice2R8HttpCounterexampleTests(_WaitingHttpBase):
     """Counterexamples for items 1 (fail-visible summaries), 2 (one-lock authorize+write),
@@ -867,6 +887,88 @@ class Slice2R10HttpCounterexampleTests(_WaitingHttpBase):
         self.assertEqual(101, woy['total'])
         self.assertEqual(100, len(woy['items']))
         self.assertTrue(woy.get('truncated'), woy)
+
+    def _seed_only_unreadable_task(self):
+        for tid, row in self.backend.state['tasks'].items():
+            if row.get('project_id') == self.project:
+                row['status'] = 'closed'
+        bad_tid = f'{self.project}-bad-r12'
+        self.backend.state['tasks'][bad_tid] = {
+            'id': bad_tid, 'project_id': self.project,
+            'title': 'SECRET_UNREADABLE_TITLE_598R12',
+            'status': 'in_progress', 'assignee': self.ids['carl'],
+            'created_at': _iso(self._now_dt() - timedelta(hours=8)),
+            'updated_at': _iso(self._now_dt() - timedelta(hours=8)),
+            'comments': [],
+            'version': 1,
+        }
+        self._plant_wait(bad_tid, self.ids['carl'], state='waiting-on-coordinator', waiting_on='coordinator', hours_ago=5, expect_hours=2)
+        self.backend.state['tasks'][bad_tid]['comments'][0]['created_at'] = 'yesterday'
+        return bad_tid
+
+    def test_r12_must1_http_metrics_drops_per_task_unreadable_records_and_keeps_count(self):
+        """codexrev r11 MUST 1 (http-metrics-schema): GET /waiting/metrics projects an explicit
+        aggregate schema carrying unreadable_count and zero per-task unreadable details."""
+        bad_tid = self._seed_only_unreadable_task()
+        met = self.request('GET', f'/v1/projects/{self.project}/waiting/metrics?days=14', token=self.carl)
+        self.assertEqual(200, met.status, met.data)
+        self.assertEqual(1, met.data.get('unreadable_count'), met.data)
+        self.assertNotIn('unreadable', met.data, 'HTTP metrics must not expose per-task unreadable records')
+        self.assertEqual(
+            {'schema_version', 'scope', 'days', 'computed_at', 'by_target', 'by_actor',
+             'by_target_omitted', 'by_actor_omitted', 'truncated', 'unreadable_count'},
+            set(met.data.keys()),
+        )
+        blob = json.dumps(met.data)
+        for forbidden in (bad_tid, 'SECRET_UNREADABLE_TITLE_598R12', 'waits_unreadable_reason', 'created_at is not ISO-8601'):
+            self.assertNotIn(forbidden, blob)
+
+        # Scoped waiting list still surfaces the unreadable task to authorized callers
+        lst = self.request('GET', f'/v1/projects/{self.project}/waiting', token=self.cora)
+        self.assertEqual(200, lst.status, lst.data)
+        self.assertEqual(1, lst.data.get('unreadable_count'))
+        self.assertEqual([bad_tid], [u['task'] for u in lst.data.get('unreadable', [])])
+
+    def test_r12_must2_project_and_me_work_summaries_carry_unreadable_count_and_partial(self):
+        """codexrev r11 MUST 2 (partial-coverage-in-ui): project overdue_escalations and /me/work
+        waiting_on_you carry unreadable_count and mark partial=True when tasks are unreadable,
+        while keeping partial=False and unreadable_count=0 on a fully readable 0-wait project."""
+        # Case A: fully readable 0-wait project -> exact zero state with partial=False
+        for tid, row in self.backend.state['tasks'].items():
+            if row.get('project_id') == self.project:
+                row['status'] = 'closed'
+        proj_clean = self.request('GET', f'/v1/projects/{self.project}', token=self.cora)
+        self.assertEqual(200, proj_clean.status, proj_clean.data)
+        oe_clean = proj_clean.data['overdue_escalations']
+        self.assertEqual(0, oe_clean['total'])
+        self.assertEqual(0, oe_clean['unreadable_count'])
+        self.assertFalse(oe_clean['partial'])
+        me_clean = self.request('GET', '/v1/me/work', token=self.cora)
+        self.assertEqual(200, me_clean.status, me_clean.data)
+        woy_clean = me_clean.data['waiting_on_you']
+        self.assertEqual(0, woy_clean['total'])
+        self.assertEqual(0, woy_clean['unreadable_count'])
+        self.assertFalse(woy_clean['partial'])
+
+        # Case B: 1 unreadable task and 0 known waits -> unreadable_count=1, partial=True, no snooze journal error
+        self._seed_only_unreadable_task()
+        proj_bad = self.request('GET', f'/v1/projects/{self.project}', token=self.cora)
+        self.assertEqual(200, proj_bad.status, proj_bad.data)
+        oe_bad = proj_bad.data['overdue_escalations']
+        self.assertEqual(0, oe_bad['total'])
+        self.assertEqual(1, oe_bad['unreadable_count'])
+        self.assertTrue(oe_bad['partial'])
+        self.assertNotIn('snooze_journal_incomplete', oe_bad)
+        self.assertNotIn('snooze_journal_damaged_count', oe_bad)
+
+        me_bad = self.request('GET', '/v1/me/work', token=self.cora)
+        self.assertEqual(200, me_bad.status, me_bad.data)
+        woy_bad = me_bad.data['waiting_on_you']
+        self.assertEqual(0, woy_bad['total'])
+        self.assertEqual(1, woy_bad['unreadable_count'])
+        self.assertTrue(woy_bad['partial'])
+        self.assertNotIn('snooze_journal_incomplete', woy_bad)
+        self.assertNotIn('snooze_journal_damaged_count', woy_bad)
 
 
 if __name__ == '__main__':

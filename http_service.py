@@ -10980,6 +10980,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         empty = {
             'total': 0, 'overdue_count': 0, 'unreached_count': 0,
             'project_visible_count': 0, 'silent_count': 0, 'snoozed_count': 0,
+            'unreadable_count': 0,
             'unavailable': False,
         }
         if not hasattr(self.backend, 'waiting_read'):
@@ -10999,8 +11000,12 @@ class ApiHandler(BaseHTTPRequestHandler):
             read.get('snooze_journal_damaged_count')
             or len(read.get('snooze_journal_damaged') or ())
         )
+        unreadable_count = int(
+            read.get('unreadable_count')
+            or len(read.get('unreadable') or ())
+        )
         warnings = list(read.get('snooze_journal_warnings') or ())
-        partial = bool(incomplete or damaged_count > 0 or warnings)
+        partial = bool(incomplete or damaged_count > 0 or warnings or unreadable_count > 0)
         out = {
             'total': int(read.get('total') or 0),
             'overdue_count': int(read.get('overdue_count') or 0),
@@ -11008,6 +11013,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             'project_visible_count': int(read.get('project_visible_count') or 0),
             'silent_count': int(read.get('silent_count') or 0),
             'snoozed_count': int(read.get('snoozed_count') or 0),
+            'unreadable_count': unreadable_count,
             'unavailable': False,
             'partial': partial,
         }
@@ -17499,7 +17505,21 @@ class ApiHandler(BaseHTTPRequestHandler):
             ctx.params['pid'], ctx.principal, ['--metrics', '--days', str(days)],
             self._lanes_actor(ctx.principal), 'all',
         )
-        body = dict(read)
+        # Project an explicit HTTP metrics schema (kittrial-5bb.598 r12 MUST-1):
+        # keep aggregate counts, bounded metric groups, and unreadable_count; drop per-task
+        # unreadable records (task id, title, holder, reason stay in scoped waiting list & CLI).
+        body = {
+            'schema_version': read.get('schema_version', 1),
+            'scope': read.get('scope', 'all'),
+            'days': read.get('days', days),
+            'computed_at': read.get('computed_at'),
+            'by_target': [dict(row) for row in (read.get('by_target') or ()) if isinstance(row, dict)],
+            'by_actor': [dict(row) for row in (read.get('by_actor') or ()) if isinstance(row, dict)],
+            'by_target_omitted': int(read.get('by_target_omitted') or 0),
+            'by_actor_omitted': int(read.get('by_actor_omitted') or 0),
+            'truncated': bool(read.get('truncated')),
+            'unreadable_count': int(read.get('unreadable_count') or len(read.get('unreadable') or ())),
+        }
         self._waiting_display_names(body, ctx.params['pid'])
         return 200, body
 
@@ -17818,7 +17838,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         assigned, to_review, unavailable, classified = [], [], [], []
         waiting_items, waiting_silent, waiting_unavailable, waiting_warnings = [], [], [], []
         waiting_totals = {'total': 0, 'overdue_count': 0, 'unreached_count': 0,
-                          'snoozed_count': 0, 'silent_lanes_count': 0}
+                          'snoozed_count': 0, 'silent_lanes_count': 0, 'unreadable_count': 0}
         generated_at = now_iso(self.service._now())
         now = agent_prompts.parse_time(generated_at)
         blocked = self._agent_blocked_tasks()
@@ -17862,6 +17882,9 @@ class ApiHandler(BaseHTTPRequestHandler):
                     waiting_totals['unreached_count'] += int(wbody.get('unreached_count') or 0)
                     waiting_totals['snoozed_count'] += int(wbody.get('snoozed_count') or 0)
                     waiting_totals['silent_lanes_count'] += int(wbody.get('silent_count') or 0)
+                    waiting_totals['unreadable_count'] += int(
+                        wbody.get('unreadable_count') or len(wbody.get('unreadable') or ())
+                    )
                     if wbody.get('snooze_journal_incomplete'):
                         waiting_totals['journal_incomplete'] = True
                     dmg_cnt = int(
@@ -17969,6 +17992,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             waiting_unavailable
             or waiting_totals.get('journal_incomplete')
             or waiting_totals.get('journal_damaged_count')
+            or waiting_totals.get('unreadable_count')
             or waiting_warnings
         )
         waiting_on_you = {
@@ -17977,6 +18001,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             'unreached_count': waiting_totals['unreached_count'],
             'snoozed_count': waiting_totals['snoozed_count'],
             'silent_lanes_count': waiting_totals['silent_lanes_count'],
+            'unreadable_count': waiting_totals['unreadable_count'],
             'items': waiting_items[:MAX_PAGE],
             'silent': waiting_silent[:MAX_PAGE],
             'unavailable': waiting_unavailable,

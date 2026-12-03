@@ -474,6 +474,66 @@ const journalWarnBanners = byAttr(damagedPage, 'div', 'data-banner', 'snooze-jou
 const silentPagers = byAttr(damagedPage, 'div', 'data-pager', 'silent-lanes');
 waitingExtra = null;
 
+// r12 MUST 2: project with 1 unreadable task and 0 known waits vs fully readable 0-wait project
+waitingExtra = {
+  total: 0, overdue_count: 0, unreached_count: 0, project_visible_count: 0,
+  snoozed_count: 0, silent_count: 0, items: [], silent: [],
+  unreadable_count: 1,
+  unreadable: [{ task: 'alpha-bad', title: 'Corrupt wait', actor: 'lane-a', flags: ['waits-unreadable'], waits_unreadable_reason: 'alpha-bad comment c-bad: created_at is not ISO-8601' }],
+};
+const unreadableOnlyPage = await waitingView.waitingPage(ctx, { pid: 'alpha' });
+await settle();
+const unreadableOnlyText = unreadableOnlyPage.textContent;
+const unreadableTaskBanners = byAttr(unreadableOnlyPage, 'div', 'data-banner', 'unreadable-tasks');
+const unreadableJournalBanners = byAttr(unreadableOnlyPage, 'div', 'data-banner', 'snooze-journal-warning');
+const unreadableSections = byAttr(unreadableOnlyPage, 'div', 'data-section', 'unreadable-tasks');
+
+// Fully readable 0-wait project preserves exact 'No open waits' zero state
+waitingExtra = {
+  total: 0, overdue_count: 0, unreached_count: 0, project_visible_count: 0,
+  snoozed_count: 0, silent_count: 0, items: [], silent: [],
+  unreadable_count: 0, unreadable: [],
+};
+const cleanEmptyPage = await waitingView.waitingPage(ctx, { pid: 'alpha' });
+await settle();
+const cleanEmptyText = cleanEmptyPage.textContent;
+const cleanEmptyUnreadableBanners = byAttr(cleanEmptyPage, 'div', 'data-banner', 'unreadable-tasks');
+waitingExtra = null;
+
+// Project overview banner with unreadable task (0 overdue, partial=true, distinct from snooze journal)
+projectOverride = Object.assign({}, PROJECT, {
+  overdue_escalations: {
+    total: 0, overdue_count: 0, unreached_count: 0, project_visible_count: 0,
+    silent_count: 0, snoozed_count: 0, unreadable_count: 1, unavailable: false, partial: true,
+  },
+});
+const overviewUnreadableNode = await projectView.overview(ctx, { pid: 'alpha' });
+await settle();
+const overviewUnreadableBanners = byAttr(overviewUnreadableNode, 'div', 'data-banner', 'overdue-escalations');
+projectOverride = null;
+
+// My work with 1 unreadable task and 0 known waits -> partial panel, no exact headline count, distinct from snooze journal
+myWorkOverride = {
+  assigned: [],
+  to_review: [],
+  waiting_on_you: {
+    total: 0, overdue_count: 0, unreached_count: 0, snoozed_count: 0,
+    silent_lanes_count: 0, unreadable_count: 1,
+    items: [], silent: [], unavailable: [], partial: true, truncated: false,
+  },
+  agents: [],
+  agent_prompts: [],
+  truncated: false,
+  unavailable: [],
+  generated_at: '2026-11-24T16:00:00Z',
+};
+const homeUnreadableNode = await workView.home(ctx);
+await settle();
+const homeUnreadablePanel = byAttr(homeUnreadableNode, 'section', 'data-panel', 'waiting-on-you');
+const homeUnreadableKeyNodes = byAttr(homeUnreadableNode, 'div', 'data-key-source');
+const homeUnreadablePanelText = homeUnreadablePanel.length ? homeUnreadablePanel[0].textContent : '';
+myWorkOverride = null;
+
 console.log(JSON.stringify({
   matched,
   sectionLabel: routes.SECTION_LABELS.waiting,
@@ -516,4 +576,15 @@ console.log(JSON.stringify({
   journalWarnText: journalWarnBanners.length ? journalWarnBanners[0].textContent : '',
   hasSilentPager: silentPagers.length === 1,
   silentPagerText: silentPagers.length ? silentPagers[0].textContent : '',
+  unreadableOnlyText,
+  unreadableTaskBannerText: unreadableTaskBanners.length ? unreadableTaskBanners[0].textContent : '',
+  unreadableJournalBannerCount: unreadableJournalBanners.length,
+  unreadableSectionCount: unreadableSections.length,
+  cleanEmptyText,
+  cleanEmptyUnreadableBannerCount: cleanEmptyUnreadableBanners.length,
+  overviewUnreadableBannerText: overviewUnreadableBanners.length ? overviewUnreadableBanners[0].textContent : '',
+  overviewUnreadablePartialAttr: overviewUnreadableBanners.length ? overviewUnreadableBanners[0].getAttribute('data-partial') : null,
+  homeUnreadableHasPanel: homeUnreadablePanel.length === 1,
+  homeUnreadableHasKey: homeUnreadableKeyNodes.length > 0,
+  homeUnreadablePanelText,
 }));

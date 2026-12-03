@@ -790,24 +790,33 @@ export async function overview(ctx, { pid }) {
       'Waiting status unavailable (some wait data could not be read)',
       ' · ',
       h('a', { href: ctx.href(`/p/${pid}/waiting`) }, 'Open Waiting'));
-  } else if (oe && (oe.overdue_count || oe.silent_count || oe.project_visible_count || oe.partial
+  } else if (oe && (oe.overdue_count || oe.silent_count || oe.project_visible_count || oe.unreadable_count || oe.partial
       || oe.snooze_journal_incomplete || oe.snooze_journal_damaged_count
       || (Array.isArray(oe.snooze_journal_warnings) && oe.snooze_journal_warnings.length))) {
-    const partialNote = (oe.partial || oe.snooze_journal_incomplete || oe.snooze_journal_damaged_count
-      || (Array.isArray(oe.snooze_journal_warnings) && oe.snooze_journal_warnings.length))
-      ? 'Snooze history incomplete or damaged (counts may be partial)'
+    const unreadableCount = Number(oe.unreadable_count || 0);
+    const hasJournalIssue = Boolean(
+      oe.snooze_journal_incomplete || oe.snooze_journal_damaged_count
+      || (Array.isArray(oe.snooze_journal_warnings) && oe.snooze_journal_warnings.length)
+    );
+    const unreadableNote = unreadableCount ? `${unreadableCount} unreadable task(s) (counts partial)` : null;
+    const journalNote = hasJournalIssue ? 'Snooze history incomplete or damaged (counts may be partial)' : null;
+    const otherPartialNote = (oe.partial && !unreadableCount && !hasJournalIssue)
+      ? 'Waiting counts may be partial'
       : null;
+    const isPartial = Boolean(oe.partial || unreadableCount || hasJournalIssue);
     overdueBanner = h('div', {
       class: 'banner warn',
       'data-banner': 'overdue-escalations',
-      'data-partial': partialNote ? 'true' : null,
+      'data-partial': isPartial ? 'true' : null,
     },
       [
         oe.overdue_count ? `${oe.overdue_count} overdue wait(s)` : null,
         oe.unreached_count ? `${oe.unreached_count} owner NOT reached` : null,
         oe.silent_count ? `${oe.silent_count} silent lane(s)` : null,
         oe.project_visible_count ? `${oe.project_visible_count} project-wide (+24h)` : null,
-        partialNote,
+        unreadableNote,
+        journalNote,
+        otherPartialNote,
       ].filter(Boolean).join(' · '),
       ' · ',
       h('a', { href: ctx.href(`/p/${pid}/waiting`) }, 'Open Waiting'));

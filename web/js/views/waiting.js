@@ -209,7 +209,14 @@ function metricsTable(data) {
         h('td', { class: 'num' }, ageText(r.answered && r.answered.max_seconds)))))))
     : h('p', { class: 'small muted' }, 'No answered waits by actor in this window.');
 
+  const unreadableCount = Number((data && data.unreadable_count) || 0);
+  const unreadableNote = unreadableCount > 0
+    ? h('div', { class: 'banner warn', 'data-banner': 'metrics-unreadable', role: 'alert' },
+      `${unreadableCount} unreadable task(s) excluded from wait metrics; counts are partial.`)
+    : null;
+
   return h('div', { class: 'stack' },
+    unreadableNote,
     h('h3', { class: 'small' }, 'By target'),
     targetBlock,
     h('h3', { class: 'small' }, 'By answering actor'),
@@ -271,6 +278,9 @@ export async function waitingPage(ctx, { pid }) {
 
     const items = data.items || [];
     const silent = data.silent || [];
+    const unreadable = Array.isArray(data.unreadable) ? data.unreadable : [];
+    const unreadableCount = Number(data.unreadable_count || unreadable.length || 0);
+    const hasUnreadable = unreadableCount > 0;
     const canSnooze = Boolean(data.can_snooze);
     const journalWarnings = Array.isArray(data.snooze_journal_warnings) ? data.snooze_journal_warnings.filter(Boolean) : [];
     const journalDamaged = Array.isArray(data.snooze_journal_damaged) ? data.snooze_journal_damaged : [];
@@ -322,20 +332,41 @@ export async function waitingPage(ctx, { pid }) {
           : `Snooze history is incomplete or damaged (${journalDamagedCount} file(s)); snooze status and counts may be partial.`)
       : null;
 
+    const unreadableBanner = hasUnreadable
+      ? h('div', { class: 'banner warn', 'data-banner': 'unreadable-tasks', role: 'alert' },
+        `${unreadableCount} task(s) could not be read for wait state; known open and silent counts are partial.`)
+      : null;
+
     const summaryChips = h('div', { class: 'chips', 'data-waiting-summary': 'true' },
-      h('span', { class: 'chip' }, `${data.total || 0} open`),
+      h('span', { class: 'chip' }, hasUnreadable ? `${data.total || 0} known open` : `${data.total || 0} open`),
       data.overdue_count ? h('span', { class: 'chip warn' }, `${data.overdue_count} overdue`) : null,
       data.unreached_count ? h('span', { class: 'chip crit' }, `${data.unreached_count} owner NOT reached`) : null,
       data.silent_count ? h('span', { class: 'chip warn' }, `${data.silent_count} silent`) : null,
       data.snoozed_count ? h('span', { class: 'chip' }, `${data.snoozed_count} snoozed`) : null,
+      hasUnreadable ? h('span', { class: 'chip warn', 'data-unreadable-count': String(unreadableCount) }, `${unreadableCount} unreadable`) : null,
+      hasUnreadable ? h('span', { class: 'chip warn', 'data-waiting-partial': 'true' }, 'Counts partial') : null,
       hasJournalIssue ? h('span', { class: 'chip warn' }, 'Snooze history partial') : null);
 
     const waitsList = items.length
       ? h('div', { class: 'stack', 'data-section': 'open-waits' },
         items.map((row) => waitRowCard(ctx, pid, row, { canSnooze, onSnoozed: drawOpen })))
-      : empty('No open waits', state.filter === 'on-me'
-        ? 'No lane is currently waiting on you in this project.'
-        : 'No lane has an open wait right now.');
+      : (hasUnreadable
+        ? empty('Wait coverage incomplete', `${unreadableCount} task(s) could not be read for wait state, so zero open waits cannot be confirmed.`)
+        : empty('No open waits', state.filter === 'on-me'
+          ? 'No lane is currently waiting on you in this project.'
+          : 'No lane has an open wait right now.'));
+
+    const unreadableSection = unreadable.length
+      ? h('div', { class: 'stack', 'data-section': 'unreadable-tasks' },
+        h('div', { class: 'panel-head' },
+          h('h3', { class: 'small' }, 'Unreadable tasks ', h('span', { class: 'nav-count' }, String(unreadableCount))),
+          h('span', { class: 'small muted' }, 'Excluded from open and silent totals until fixed')),
+        unreadable.map((u) => h('div', { class: 'panel-body', 'data-unreadable-task': u.task || '' },
+          h('div', { class: 'row-between' },
+            h('strong', null, u.task || 'unknown', u.title ? ` — ${u.title}` : ''),
+            h('span', { class: 'chip warn' }, 'waits-unreadable')),
+          u.waits_unreadable_reason ? h('div', { class: 'small muted' }, u.waits_unreadable_reason) : null)))
+      : null;
 
     const silentTotal = Number(data.silent_count ?? silent.length);
     const silentPager = (state.silentStack.length || data.silent_next_cursor)
@@ -381,13 +412,15 @@ export async function waitingPage(ctx, { pid }) {
         filterSeg),
       h('div', { class: 'panel-body stack' },
         journalBanner,
+        unreadableBanner,
         summaryChips,
         h('details', { class: 'fold' },
           h('summary', null, 'Silent threshold ', h('span', { class: 'fold-hint' }, `${state.silent_hours} h`)),
           h('div', { class: 'fold-body toolbar' }, silentInput, silentApply, silentMsg))),
       waitsList,
       pager,
-      silentSection);
+      silentSection,
+      unreadableSection);
   }
 
   let metricsReads = 0;
@@ -481,6 +514,7 @@ export function waitTimesPanel(ctx, pid) {
     }
     medians.sort((x, y) => x - y);
     const approxMedian = medians.length ? medians[Math.floor((medians.length - 1) / 2)] : null;
+    const unreadableCount = Number(data.unreadable_count || 0);
     host.replaceChildren(
       h('div', { class: 'panel-head' },
         h('h2', { class: 'small' }, 'Wait times (14 days)'),
@@ -489,7 +523,10 @@ export function waitTimesPanel(ctx, pid) {
         h('span', { class: 'chip' }, `${answered} answered`),
         approxMedian != null ? h('span', { class: 'chip plain' }, `median ${ageText(approxMedian)}`) : null,
         maxAnswered != null ? h('span', { class: 'chip plain' }, `max ${ageText(maxAnswered)}`) : null,
-        openNow ? h('span', { class: 'chip warn' }, `${openNow} open (max ${ageText(maxOpen)})`) : h('span', { class: 'chip ok' }, '0 open')));
+        openNow
+          ? h('span', { class: 'chip warn' }, `${openNow} open (max ${ageText(maxOpen)})`)
+          : (unreadableCount ? h('span', { class: 'chip warn' }, '0 known open') : h('span', { class: 'chip ok' }, '0 open')),
+        unreadableCount ? h('span', { class: 'chip warn' }, `${unreadableCount} unreadable (partial)`) : null));
   }).catch(() => { /* optional summary panel: keep quiet if unavailable */ });
   return host;
 }
@@ -501,16 +538,21 @@ export function waitingOnYouPanel(ctx, waiting) {
   const silent = waiting.silent || [];
   const total = Number(waiting.total || 0);
   const silentCount = Number(waiting.silent_lanes_count || silent.length || 0);
+  const unreadableCount = Number(waiting.unreadable_count || 0);
   const unavailable = Array.isArray(waiting.unavailable) ? waiting.unavailable : [];
   const warnings = Array.isArray(waiting.snooze_journal_warnings) ? waiting.snooze_journal_warnings.filter(Boolean) : [];
-  const partial = Boolean(
-    unavailable.length > 0
-    || waiting.partial
-    || waiting.snooze_journal_incomplete
+  const hasJournalIssue = Boolean(
+    waiting.snooze_journal_incomplete
     || waiting.snooze_journal_damaged_count
     || warnings.length > 0
   );
-  if (!total && !silentCount && !items.length && !silent.length && !partial) return null;
+  const partial = Boolean(
+    unavailable.length > 0
+    || waiting.partial
+    || unreadableCount > 0
+    || hasJournalIssue
+  );
+  if (!total && !silentCount && !unreadableCount && !items.length && !silent.length && !partial) return null;
   const chips = [
     partial
       ? h('span', { class: 'chip warn', 'data-waiting-partial': 'true' }, unavailable.length ? 'Unavailable' : 'Partial')
@@ -518,6 +560,7 @@ export function waitingOnYouPanel(ctx, waiting) {
     waiting.overdue_count ? h('span', { class: 'chip warn' }, `${waiting.overdue_count} overdue`) : null,
     waiting.unreached_count ? h('span', { class: 'chip crit' }, `${waiting.unreached_count} owner NOT reached`) : null,
     silentCount ? h('span', { class: 'chip warn' }, `${silentCount} silent`) : null,
+    unreadableCount ? h('span', { class: 'chip warn', 'data-unreadable-count': String(unreadableCount) }, `${unreadableCount} unreadable`) : null,
     waiting.snoozed_count ? h('span', { class: 'chip' }, `${waiting.snoozed_count} snoozed`) : null,
   ].filter(Boolean);
   const notices = [];
@@ -525,10 +568,15 @@ export function waitingOnYouPanel(ctx, waiting) {
     const names = unavailable.map((u) => (u && u.project) || 'unknown').join(', ');
     notices.push(`Waiting status unavailable for: ${names}.`);
   }
+  if (unreadableCount > 0) {
+    notices.push(`${unreadableCount} task(s) could not be read for wait state; known waiting counts are partial.`);
+  }
   if (warnings.length) {
     notices.push(warnings.join(' '));
-  } else if (partial && !unavailable.length) {
+  } else if (hasJournalIssue) {
     notices.push('Snooze history is incomplete or damaged; waiting counts may be partial.');
+  } else if (partial && !unavailable.length && !unreadableCount) {
+    notices.push('Waiting counts may be partial.');
   }
   const noticeBanner = notices.length
     ? h('div', { class: 'banner warn', 'data-waiting-unavailable': 'true', role: 'alert' }, notices.join(' '))

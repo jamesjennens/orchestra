@@ -92,6 +92,7 @@ export async function home(ctx) {
       (Array.isArray(woy.unavailable) && woy.unavailable.length > 0)
       || woy.partial
       || woy.truncated
+      || Number(woy.unreadable_count || 0) > 0
       || woy.snooze_journal_incomplete
       || woy.snooze_journal_damaged_count
       || (Array.isArray(woy.snooze_journal_warnings) && woy.snooze_journal_warnings.length > 0)

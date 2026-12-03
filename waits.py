@@ -1749,8 +1749,8 @@ def read(rows, actor, registry, args, now=None, operators=None, journal=None,
 
     if scope == 'own':
         # Non-coordinator bound key narrows to waits authored by or addressed to this actor
-        # (or live roles held by this actor, or owned agents), and silent/unreadable rows for
-        # this actor (or owned agents) only.
+        # (or live roles held by this actor, or owned agents), silent rows for this actor
+        # (or owned agents), and unreadable rows for this actor only (.613 holder-only rule).
         waits_list = [
             w for w in waits_list
             if same_activity_actor(w['actor'], actor)
