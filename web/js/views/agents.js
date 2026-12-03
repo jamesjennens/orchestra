@@ -807,6 +807,8 @@ export async function list(ctx) {
     const report = await runBatch(targets, (t) => ctx.api.extendAgentCredential(t.agent.id, t.credential.id), { kind: 'extend',
       onProgress: (n, of) => { progress.textContent = `Extending ${n} of ${of}…`; } });
     bulkReport = { kind: 'extend', ...report };
+    // codexrev S2: the history of every agent the batch touched has new events; read it again on the next open.
+    for (const t of targets) historyCache.delete(t.agent.id);
     selected.clear();
     await load();
   }
@@ -832,6 +834,7 @@ export async function list(ctx) {
       (t) => ctx.api.revokeAgentCredential(t.agent.id, t.credential.id, t.keep), { kind: 'revoke',
         onProgress: (n, of) => { progress.textContent = `Revoking ${n} of ${of}…`; } });
     bulkReport = { kind: 'revoke', ...report };
+    historyCache.delete(fresh.id);                       // codexrev S2
     await load();
   }
   function renderLoaded(data) {
