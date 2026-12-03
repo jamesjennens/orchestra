@@ -876,6 +876,9 @@ class ProjectOwnerAgentTests(AgentHarness):
     #: as ``coordinator``; it carries no path, credential secret or wider registry.
     SAFE_FIELDS = {'id', 'name', 'owner', 'owner_display_name', 'actor', 'enabled',
                    'last_seen_at', 'coordinator', 'release', 'credentials'}
+    #: kittrial-5bb.637 adds strictly 5 liveness/version wake fields on GET project agent reads
+    #: (withholding owner-private knobs such as on_work, max_wakes_per_hour, poll_seconds, watching).
+    WAKE_FIELDS = {'wake_state', 'wake_reason', 'not_awake_since', 'last_wake_at', 'bridge_version'}
 
     def setUp(self):
         super().setUp()
@@ -900,8 +903,9 @@ class ProjectOwnerAgentTests(AgentHarness):
                                    {'title': title}, token=self.alex)
             self.assertEqual(201, created.status, created.data)
 
-    def assert_safe_view(self, agent):
-        self.assertEqual(self.SAFE_FIELDS, set(agent))
+    def assert_safe_view(self, agent, *, with_wake=False):
+        expected = self.SAFE_FIELDS | self.WAKE_FIELDS if with_wake else self.SAFE_FIELDS
+        self.assertEqual(expected, set(agent))
         for row in agent['credentials']:
             self.assertEqual({'id', 'expires_at', 'working', 'revoked', 'expires_soon'}, set(row))
         self.assertNotIn('working_directory', agent)
@@ -914,7 +918,7 @@ class ProjectOwnerAgentTests(AgentHarness):
         self.assertEqual(self.alpha, listed.data['project'])
         self.assertEqual(1, listed.data['total'])
         item = listed.data['items'][0]
-        self.assert_safe_view(item)
+        self.assert_safe_view(item, with_wake=True)
         self.assertEqual(self.agent_id, item['id'])
         self.assertEqual('Kestrel', item['name'])
         self.assertEqual(self.alex_user['id'], item['owner'])
@@ -928,7 +932,7 @@ class ProjectOwnerAgentTests(AgentHarness):
         single = self.request('GET', '/v1/projects/%s/agents/%s'
                               % (self.alpha, self.agent_id), token=self.alex)
         self.assertEqual(200, single.status, single.data)
-        self.assert_safe_view(single.data['agent'])
+        self.assert_safe_view(single.data['agent'], with_wake=True)
         self.assertNotIn('/home/priya', single.body.decode('utf-8'))
         self.assertNotIn('working_directory', single.body.decode('utf-8'))
         # A superuser holds the same project administration boundary.

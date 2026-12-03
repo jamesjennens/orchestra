@@ -642,7 +642,9 @@ def read(rows, actor, registry, args, now=None, operators=None, journal=None, sc
     lanes = []
     from briefing import comment_author_allowed
     if comment_authority is None:
-        comment_authority = lambda author: comment_author_allowed(author,operators,(registry or {}).get('owners'))
+        comment_authority = lambda author: comment_author_allowed(
+            author, operators, (registry or {}).get('owners'),
+            authority=authority_state, project=project_id)
     for holder, held in groups.items():
         held.sort(key=lambda item: item[0])
         entries = []

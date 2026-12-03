@@ -639,7 +639,7 @@ export function coordinating(payload) {
 //: What a coordinator handles at every run, in this order (the triggers of the coordinator wait,
 //: waiting.COORDINATOR_TRIGGERS, kit .379, with the checkpoints addressed to it before the quiet lanes;
 //: timer-due is kittrial-5bb.509, a lane whose set wake time came due without the lane acting).
-export const COORDINATOR_RUN_ORDER = Object.freeze(['awaiting-review', 'awaiting-integration', 'checkpoint-to-coordinator', 'lane-quiet', 'empty-wake', 'needs-investigation', 'timer-due']);
+export const COORDINATOR_RUN_ORDER = Object.freeze(['awaiting-review', 'awaiting-integration', 'checkpoint-to-coordinator', 'lane-quiet', 'empty-wake', 'needs-investigation', 'timer-due', 'agent-not-awake']);
 //: The one rule that sets a coordinator apart from a worker.
 export const NEVER_CLAIM = 'You coordinate: never claim a worker task. A task that needs doing is assigned to a worker (POST .../assign) or left for a worker to claim.';
 //: agent_prompts.WEB_WORKER_TOOLS and WORKER_ON_ANOTHER_MACHINE (kittrial-5bb.357, .366), word for word:

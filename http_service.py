@@ -3042,7 +3042,9 @@ class InProcessBackend:
                 recommended_by=[r['author'] for r in review['recommendations']],
                 contribution_author=(review['contribution'] or {}).get('author'),
                 claimable=claimable_task(task, review,
-                                          claiming=self.claiming_state(project_id)['claiming'])))
+                                          claiming=self.claiming_state(project_id)['claiming']),
+                pending_review_requests=list(task.get('pending_review_requests') or [])[:20],
+                assignment_notices=list(task.get('assignment_notices') or [])[:5]))
         items.sort(key=queue_order)
         return {'items': items, 'complete': True, 'warnings': []}
 
@@ -3155,7 +3157,8 @@ def queue_order(item):
 def queue_item(project_id, task, review_state, contribution, open_requests,
                pending_request_ids=None, waiting_since=None, integration=None,
                integration_warnings=None, attention=None, recommended_by=None, contribution_author=None,
-               claimable=None, followon=None, requirement_record=False, requirement_state=None):
+               claimable=None, followon=None, requirement_record=False, requirement_state=None,
+               pending_review_requests=None, assignment_notices=None):
     """One review-queue row, in the shape both backends return.
 
     ``pending_request_ids`` and ``waiting_since`` (time of the latest review record)
@@ -3207,7 +3210,11 @@ def queue_item(project_id, task, review_state, contribution, open_requests,
             # what it asks of its assignee (requirement_records.assigned_state), from the
             # canonical `work` row. None where the backend does not say.
             'requirement_record': bool(requirement_record),
-            'requirement_state': requirement_state}
+            'requirement_state': requirement_state,
+            # Additive (kittrial-5bb.637): bounded open named review requests and
+            # reassignment notices so /v1/agents/me/next and /wait route them accurately.
+            'pending_review_requests': list(pending_review_requests or [])[:20],
+            'assignment_notices': list(assignment_notices or [])[:5]}
 
 
 def claimable_task(task, review, claiming='open'):
@@ -6093,7 +6100,13 @@ class EndpointBackend:
                                         if isinstance(row.get('followon'), dict) else None,
                                         requirement_record=row.get('requirement_record') is True,
                                         requirement_state=row.get('requirement_state')
-                                        if isinstance(row.get('requirement_state'), str) else None))
+                                        if isinstance(row.get('requirement_state'), str) else None,
+                                        pending_review_requests=[r for r in (row.get('pending_review_requests') or [])
+                                                                 if isinstance(r, dict)][:20],
+                                        assignment_notices=[n for n in (row.get('all_assignment_notices')
+                                                                        or (row.get('assignment_notices') or {}).get('items')
+                                                                        or [])
+                                                            if isinstance(n, dict)][:5]))
             offset = page.get('next_offset')
             if offset is None:
                 complete = True
@@ -7403,10 +7416,12 @@ class ApiHandler(BaseHTTPRequestHandler):
                 # marks that with replay_status (200 metadata-only for issue routes).
                 # The header carries the time of the write, as kept with the stored answer.
                 self._written_at = self.service.idempotency_written_at(ctx.principal, project_id, idem_route, key)
+                self._last_mutate_replayed = True
                 return (replay_status or value), response
             digest = value
             # 'new' or 'reconcile': both proceed with the reserved digest; a canonical
             # reconcile re-invokes with the durable operation identity.
+        self._last_mutate_replayed = False
         WRITTEN.at = None
         try:
             if serialize:
@@ -7470,6 +7485,16 @@ class ApiHandler(BaseHTTPRequestHandler):
         if isinstance(public, dict) and isinstance(public.get('server_time'), str):
             at = public['server_time']
         self._written_at = at
+        # kittrial-5bb.637: track the agent's latest accepted kit write in memory (no http-state.json write)
+        # so GET /v1/agents/me/next exposes last_write_at and Bridge clears R1 even on CLI/curl writes.
+        if (getattr(ctx.principal, 'agent_id', None)
+                and route_name not in ('agents.me.wake-status', 'lanes.nudge.claim', 'lanes.nudge.outcome', 'agents.me.checks')):
+            write_ts = at or now_iso(self.service._now())
+            writes = self.service.__dict__.setdefault('_agent_last_write_at', {})
+            writes[ctx.principal.agent_id] = write_ts
+            tid = (ctx.params or {}).get('tid') if isinstance(ctx.params, dict) else None
+            if project_id and tid:
+                self._wake_metrics_mark_first_write(project_id, tid, ctx.principal.agent_id, write_ts)
         with self.service.store.lock:
             if audit_success:
                 event = self.service.audit(ctx.request_id, ctx.principal, route_name, 'committed',
@@ -11489,6 +11514,369 @@ class ApiHandler(BaseHTTPRequestHandler):
         return self._mutate(ctx, 'agents.self_check', None, report, status=201,
                             capability=CAP_AGENT_SELF, audit_metadata=metadata)
 
+    # -- wake status sidecar & wake latency metrics (kittrial-5bb.637) ---------------------------
+    def _wake_status_store(self):
+        store = self.service.__dict__.get('_wake_status_store')
+        if store is None:
+            import wake_status
+            store = wake_status.WakeStatusStore(self.service.store.path.parent)
+            self.service.__dict__['_wake_status_store'] = store
+        return store
+
+    def _wake_metrics_dir(self, project_id):
+        if isinstance(self.backend, EndpointBackend):
+            import admin
+            try:
+                pdir = admin.project_dir(Path(self.backend.root), project_id)
+                if pdir.is_dir():
+                    return pdir
+            except ValueError:
+                return None
+        place = getattr(self.backend, 'files_project', None)
+        if place is not None:
+            try:
+                pdir = place(project_id)
+                if pdir is not None:
+                    return pdir
+            except Exception:
+                pass
+        return self.service.store.path.parent / 'wake-metrics' / str(project_id)
+
+    def _is_registered_agent(self, actor):
+        if not isinstance(actor, str) or not actor:
+            return False
+        with self.service.store.lock:
+            return actor in (self.service.state.get('agents') or {})
+
+    def _wake_credentials_with_revoked_at(self, rec, moment):
+        """Internal credential snapshot for ``wake_status.evaluate`` (includes ALL dead keys + ``revoked_at``)."""
+        out = []
+        for raw in self.service._agent_credentials(rec):
+            if not isinstance(raw, dict):
+                continue
+            item = {
+                'id': raw.get('id'),
+                'working': bool(self.service._credential_live(raw, moment)),
+                'revoked': bool(raw.get('revoked')),
+                'expires_at': raw.get('expires_at'),
+            }
+            if raw.get('revoked_at') is not None:
+                item['revoked_at'] = raw.get('revoked_at')
+            out.append(item)
+        return out
+
+    def _wake_agent_view(self, agent_item, *, moment=None):
+        """Return an internal copy of ``agent_item`` carrying Kit-owned disable/revocation timestamps (R4-S1, r8).
+
+        Reuses already-loaded ``agent_item['credentials']`` via O(1) dict key lookups for working
+        agents so listing the Agents page never rescans ``state['credentials'].values()`` (.596 budget),
+        re-verifying live status against concurrent revokes (codexrev S3) and reading all stored
+        dead keys only when an agent has no working credential (r8 item 3).
+        """
+        aid = agent_item.get('id') if isinstance(agent_item, dict) else None
+        if not aid:
+            return agent_item
+        shown_creds = agent_item.get('credentials') if isinstance(agent_item.get('credentials'), list) else None
+        moment = self.service._expiry_now() if moment is None else moment
+        with self.service.store.lock:
+            rec = (self.service.state.get('agents') or {}).get(aid)
+            if not isinstance(rec, dict):
+                return agent_item
+            disabled_at = rec.get('disabled_at')
+            last_cred_ended_at = rec.get('last_credential_ended_at')
+            last_cred_end_unknown = bool(rec.get('last_credential_end_unknown'))
+            if shown_creds is not None:
+                creds_map = self.service.state.get('credentials') or {}
+                creds = []
+                for shown in shown_creds:
+                    if not isinstance(shown, dict):
+                        continue
+                    item = dict(shown)
+                    raw = creds_map.get(item.get('id'))
+                    if isinstance(raw, dict):
+                        item['working'] = bool(self.service._credential_live(raw, moment))
+                        item['revoked'] = bool(raw.get('revoked'))
+                        if raw.get('revoked_at') is not None:
+                            item['revoked_at'] = raw.get('revoked_at')
+                    elif item.get('id'):
+                        item['working'] = False
+                    creds.append(item)
+                if not any(c.get('working') is True for c in creds):
+                    creds = self._wake_credentials_with_revoked_at(rec, moment)
+            else:
+                creds = self._wake_credentials_with_revoked_at(rec, moment)
+        view = dict(agent_item)
+        if disabled_at is not None:
+            view['disabled_at'] = disabled_at
+        if last_cred_ended_at is not None:
+            view['last_credential_ended_at'] = last_cred_ended_at
+        if last_cred_end_unknown:
+            view['last_credential_end_unknown'] = True
+        view['credentials'] = creds
+        return view
+
+    def _wake_agent_snapshots(self, actors):
+        wanted = {a for a in actors if isinstance(a, str) and a}
+        if not wanted:
+            return {}
+        moment = self.service._expiry_now()
+        snaps = {}
+        with self.service.store.lock:
+            agents = self.service.state.get('agents') or {}
+            for actor in wanted:
+                rec = agents.get(actor)
+                if isinstance(rec, dict):
+                    snaps[actor] = {
+                        'id': rec['id'],
+                        'enabled': bool(rec.get('enabled')),
+                        'disabled_at': rec.get('disabled_at'),
+                        'last_credential_ended_at': rec.get('last_credential_ended_at'),
+                        'last_credential_end_unknown': bool(rec.get('last_credential_end_unknown')),
+                        'last_seen_at': rec.get('last_seen_at'),
+                        'credentials': self._wake_credentials_with_revoked_at(rec, moment),
+                    }
+        return snaps
+
+    def _attach_owner_wake(self, agent_item, attention, *, moment=None):
+        """Attach owner-diagnostic ``wake`` object outside ``store.lock`` (kittrial-5bb.637)."""
+        import wake_status
+        aid = agent_item.get('id')
+        sidecar = self._wake_status_store().read(aid) if aid else None
+        has_actionable = bool((attention.get('counts') or {}).get('actionable')) if isinstance(attention, dict) else False
+        last_write_at = (self.service.__dict__.get('_agent_last_write_at') or {}).get(aid)
+        wake = wake_status.owner_wake_view(
+            self._wake_agent_view(agent_item, moment=moment), sidecar, now=self.service._now(),
+            has_actionable_work=has_actionable, last_write_at=last_write_at,
+        )
+        agent_item['wake'] = wake
+        if wake.get('wake_state') == 'not-awake' and isinstance(agent_item.get('attention'), dict):
+            att = dict(agent_item['attention'])
+            att['state'] = 'not-awake'
+            att['summary'] = 'Not awake (%s).' % (wake.get('wake_reason') or 'unknown')
+            agent_item['attention'] = att
+        return agent_item
+
+    def _attach_project_agent_wake(self, project_agent_item, *, has_actionable_work=False, moment=None):
+        """Attach strictly the 5 justified wake liveness/version fields outside ``store.lock``."""
+        import wake_status
+        aid = project_agent_item.get('id')
+        sidecar = self._wake_status_store().read(aid) if aid else None
+        last_write_at = (self.service.__dict__.get('_agent_last_write_at') or {}).get(aid)
+        fields = wake_status.project_agent_wake_fields(
+            self._wake_agent_view(project_agent_item, moment=moment), sidecar, now=self.service._now(),
+            has_actionable_work=has_actionable_work, last_write_at=last_write_at,
+        )
+        out = dict(project_agent_item)
+        out.update(fields)
+        return out
+
+    def _project_agent_has_actionable(self, principal, project_id, agent_item, *, moment=None):
+        """Whether ``agent_item`` has actionable work in ``project_id`` (M12, kittrial-5bb.637).
+
+        Reuses :meth:`_agent_attention` scoped strictly to ``[project_id]`` so held tasks,
+        reassignment notices, eligible named reviews, and available claimable work follow the
+        exact same actionability rules as the owner view while staying within ``project_id``.
+        """
+        aid = agent_item.get('id') if isinstance(agent_item, dict) else None
+        if not aid:
+            return False
+        with self.service.store.lock:
+            rec = (self.service.state.get('agents') or {}).get(aid)
+            if isinstance(rec, dict):
+                scoped = dict(rec, projects=[project_id])
+            else:
+                scoped = dict(agent_item, projects=[project_id])
+        att = self._agent_attention(principal, scoped, many=True, moment=moment)
+        return bool((att.get('counts') or {}).get('actionable'))
+
+    def _attach_lanes_wake(self, rows, project_id):
+        """Enrich existing held-task lane rows with ``agent_not_awake`` outside ``store.lock``.
+
+        NEVER synthesizes 0-task lane rows (no read widening, kittrial-5bb.637).
+        """
+        import wake_status
+        held_actors = [row.get('actor') for row in rows
+                       if isinstance(row, dict) and row.get('held') and isinstance(row.get('actor'), str)]
+        if not held_actors:
+            return rows
+        snaps = self._wake_agent_snapshots(held_actors)
+        store = self._wake_status_store()
+        writes = self.service.__dict__.get('_agent_last_write_at') or {}
+        now = self.service._now()
+        enriched = []
+        for row in rows:
+            if not isinstance(row, dict) or not row.get('held'):
+                enriched.append(row)
+                continue
+            actor = row.get('actor')
+            snap = snaps.get(actor)
+            if snap is None:
+                enriched.append(row)
+                continue
+            sidecar = store.read(actor)
+            has_act = any(isinstance(e, dict) and e.get('whose_move') in ('holder', 'you')
+                          for e in (row.get('held') or []))
+            ev = wake_status.evaluate(
+                snap, sidecar, now=now, has_actionable_work=has_act,
+                last_write_at=writes.get(actor),
+            )
+            not_awake = ev.get('wake_state') == 'not-awake'
+            updated = dict(row)
+            updated['agent_not_awake'] = not_awake
+            updated['wake_reason'] = ev.get('wake_reason') if not_awake else None
+            updated['not_awake_since'] = ev.get('not_awake_since') if not_awake else None
+            if not_awake and isinstance(updated.get('flags'), list) and 'agent_not_awake' not in updated['flags']:
+                updated['flags'] = list(updated['flags']) + ['agent_not_awake']
+            enriched.append(updated)
+        return enriched
+
+    @staticmethod
+    def _log_wake_metrics_drop(operation, detail, err):
+        print(
+            'wake-metrics: dropped %s (%s): %s'
+            % (operation, detail, ascii(str(err)[:200]) or type(err).__name__),
+            file=sys.stderr,
+            flush=True,
+        )
+
+    def _wake_metrics_record_event(self, project_id, task_id, agent_id, event_kind, t_event=None, episode_id=None):
+        if not project_id or not task_id or not agent_id:
+            return
+        if not self._is_registered_agent(agent_id):
+            return
+        try:
+            import wake_metrics
+            wake_metrics.record_event(
+                self._wake_metrics_dir(project_id),
+                project=project_id, task=task_id, agent_id=agent_id,
+                event_kind=event_kind, t_event=t_event or now_iso(self.service._now()),
+                episode_id=episode_id,
+            )
+        except Exception as err:
+            self._log_wake_metrics_drop(
+                'record_event', 'project=%s task=%s agent=%s kind=%s' % (project_id, task_id, agent_id, event_kind), err,
+            )
+
+    def _wake_metrics_mark_polled(self, agent_id, project_tasks):
+        if not agent_id or not project_tasks:
+            return
+        try:
+            import wake_metrics
+            ts = now_iso(self.service._now())
+        except Exception as err:
+            self._log_wake_metrics_drop('mark_polled', 'agent=%s' % agent_id, err)
+            return
+        for pid, tasks in project_tasks.items():
+            if not tasks:
+                continue
+            try:
+                wake_metrics.mark_polled(
+                    self._wake_metrics_dir(pid),
+                    project=pid, agent_id=agent_id, tasks=tasks, t_polled=ts,
+                )
+            except Exception as err:
+                self._log_wake_metrics_drop('mark_polled', 'project=%s agent=%s' % (pid, agent_id), err)
+
+    def _wake_metrics_mark_dispatched(self, principal, agent_id, last_wake_at):
+        if not agent_id or not last_wake_at or principal is None:
+            return
+        try:
+            import wake_metrics
+            moment = self.service._expiry_now()
+            projects = []
+            with self.service.store.lock:
+                rec = (self.service.state.get('agents') or {}).get(agent_id)
+                if isinstance(rec, dict):
+                    projects = list(rec.get('projects') or [])
+        except Exception as err:
+            self._log_wake_metrics_drop('mark_dispatched', 'agent=%s' % agent_id, err)
+            return
+        for pid in projects:
+            try:
+                # r3 item 7 (authorization): reauthorize live per-project access BEFORE resolving
+                # any project directory or opening a metrics store (never stamp a former project).
+                if not self._agent_may_read(principal, pid, moment=moment):
+                    continue
+                wake_metrics.mark_dispatched(
+                    self._wake_metrics_dir(pid),
+                    project=pid, agent_id=agent_id, t_dispatched=last_wake_at,
+                )
+            except Exception as err:
+                self._log_wake_metrics_drop('mark_dispatched', 'project=%s agent=%s' % (pid, agent_id), err)
+
+    def _wake_metrics_mark_first_write(self, project_id, task_id, agent_id, t_first_write):
+        if not project_id or not task_id or not agent_id:
+            return
+        try:
+            import wake_metrics
+            wake_metrics.mark_first_write(
+                self._wake_metrics_dir(project_id),
+                project=project_id, task=task_id, agent_id=agent_id,
+                t_first_write=t_first_write,
+            )
+        except Exception as err:
+            self._log_wake_metrics_drop(
+                'mark_first_write', 'project=%s task=%s agent=%s' % (project_id, task_id, agent_id), err,
+            )
+
+    @route('POST', r'/v1/agents/me/wake-status')
+    def agents_me_wake_status(self, ctx):
+        """Bridge reports its own wakeability status to a dedicated per-agent sidecar (kittrial-5bb.637).
+
+        Writes ONLY ``<store_dir>/wake-status/<agent_id>.json`` outside ``store.lock`` (never touches
+        ``http-state.json`` and never emits a success audit event). Validation refusals return 422;
+        lock contention past 1.0 s returns 503 with ``Retry-After: 15``.
+        """
+        import wake_status
+        self.require(ctx, CAP_AGENT_SELF)
+        agent_id = ctx.principal.agent_id
+        if not agent_id:
+            raise forbidden('Only an agent credential may report wake status')
+        payload = ctx.payload if isinstance(ctx.payload, dict) else {}
+        store = self._wake_status_store()
+        try:
+            record, wrote = store.write(agent_id, payload, now=self.service._now())
+        except ValueError as err:
+            raise invalid(str(err)) from None
+        except wake_status.WakeStatusLockUnsupported as err:
+            raise not_implemented(str(err)) from None
+        except wake_status.WakeStatusBusy:
+            raise busy('Wake-status store is momentarily busy; retry shortly.', retry_after=15) from None
+        if wrote and record.get('last_wake_at'):
+            self._wake_metrics_mark_dispatched(ctx.principal, agent_id, record['last_wake_at'])
+        return 200, {'wake_status': record, 'wrote': wrote, 'links': {'self': '/v1/agents/me'}}
+
+    @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/wake-metrics')
+    def project_wake_metrics(self, ctx):
+        """Coordinator/owner read of wake-latency episodes and nearest-rank percentiles (kittrial-5bb.637)."""
+        import wake_metrics
+        self._project(ctx, CAP_COORDINATE)
+        pid = ctx.params['pid']
+        entries = wake_metrics.load_entries(self._wake_metrics_dir(pid), pid)
+        summary = wake_metrics.summarize(entries)
+        return 200, dict(summary, project=pid, generated_at=now_iso(self.service._now()))
+
+    @route('GET', r'/v1/agents/(?P<aid>' + ID + r')/wake-metrics')
+    def agent_wake_metrics(self, ctx):
+        """Owner/superuser read of one agent's wake-latency episodes across caller-visible projects (M3)."""
+        import wake_metrics
+        from types import SimpleNamespace
+        self.require(ctx, CAP_AGENTS)
+        aid = ctx.params['aid']
+        agent = self.service.get_agent(ctx.principal, aid)
+        all_entries = []
+        for pid in agent.get('projects') or []:
+            pid_ctx = SimpleNamespace(principal=ctx.principal, params={'pid': pid})
+            try:
+                self._project(pid_ctx, CAP_READ)
+            except HttpError as err:
+                if err.status in (403, 404):
+                    continue
+                raise
+            all_entries.extend(wake_metrics.load_entries(self._wake_metrics_dir(pid), pid))
+        summary = wake_metrics.summarize(all_entries, agent_id=aid)
+        return 200, dict(summary, agent=aid, generated_at=now_iso(self.service._now()))
+
     @route('GET', r'/v1/agents/me/next')
     def agents_me_next(self, ctx):
         role_override = validate_agent_role(ctx.query['role']) if 'role' in ctx.query else None
@@ -11504,14 +11892,27 @@ class ApiHandler(BaseHTTPRequestHandler):
         waking = self._notes_waking(ctx.principal, moment=moment)
         notes = notes + [self._note_action(note) for note in waking]
         if notes:
-            attention = dict(attention, actions=notes + list(attention['actions']))
+            for item in notes:
+                item.setdefault('actionable', True)
+            actions_all = notes + list(attention['actions'])
+            new_counts = dict(attention['counts'])
+            new_counts['actionable'] = sum(1 for a in actions_all if a.get('actionable') is True)
+            new_counts['waiting_on_others'] = sum(1 for a in actions_all if a.get('actionable') is False)
+            attention = dict(attention, actions=actions_all, counts=new_counts)
         # `repository` is where the project's owner says its code lives (kittrial-5bb.118):
         # a label, null when not recorded. Data for the agent, never an instruction.
         projects = [{'id': p['id'], 'name': p['name'], 'repository': p.get('repository')}
                     for p in self.service.list_projects(ctx.principal, moment=moment)]
         next_action = attention['actions'][0] if attention['actions'] else None
         if next_action is None and not projects:
-            next_action = {'kind': 'no-project', 'reason': self.NO_PROJECT_NEXT_ACTION}
+            next_action = {'kind': 'no-project', 'reason': self.NO_PROJECT_NEXT_ACTION, 'actionable': False}
+        last_write_at = (self.service.__dict__.get('_agent_last_write_at') or {}).get(agent.get('id'))
+        polled_map = {}
+        for act in attention['actions']:
+            if act.get('actionable') is True and act.get('project') and act.get('task'):
+                polled_map.setdefault(act['project'], []).append(act['task'])
+        if polled_map:
+            self._wake_metrics_mark_polled(agent.get('id'), polled_map)
         return 200, {
             'agent': agent,
             'attention': self._agent_attention_view(agent, attention),
@@ -11520,6 +11921,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             'claim_limit': self._agent_claim_limit_view(agent, attention),
             'next_action': next_action,
             'next_actions': attention['actions'],
+            'last_write_at': last_write_at,
             'projects': projects,
             'repositories_note': self.service.REPOSITORY_NOTE
             if any(project['repository'] for project in projects) else None,
@@ -11549,7 +11951,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         """
         import waiting
         from work import move_decision
-        agent = self.service.agent_for_credential(ctx.principal)
+        moment = self.service._expiry_now()
+        agent = self.service.agent_for_credential(ctx.principal, moment=moment)
         actor = agent.get('actor') or agent.get('id')
         refuse_ambiguous_query(urlsplit(self.path).query, ('form', 'since', 'idle_minutes', 'timeout', 'comments'))
         # Both forms share this query, so a malformed threshold is refused even on the
@@ -11589,6 +11992,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             if item is not None:
                 rows.append(dict(item, project=project_id))
             read = self._agent_project_tasks(project_id)
+            may_review_proj, _ = self.service.agent_review_standing(agent.get('id'), project_id, moment=moment)
             project_rows = []
             project_move_rows = []
             for task in read.get('tasks') or []:
@@ -11601,12 +12005,28 @@ class ApiHandler(BaseHTTPRequestHandler):
                 if not isinstance(pending, int):
                     pending = 0
                 holds = claim_limit.actor_holds(task.get('assignee'), actor)
+                named_rev = bool(self._eligible_named_review_requests(
+                    agent, project_id, task, moment=moment, may_review=may_review_proj)) and not holds
+                reassigned = self._reassigned_away_notice(task, actor) if not holds else None
                 move, _text, next_actor_value = move_decision(
                     state, task.get('id'), holds,
+                    named_reviewer=named_rev,
                     pending_items=pending, redelivered=bool(task.get('redelivered')),
                     assignee=task.get('assignee'), closed=task.get('status') == 'closed',
                     claimable=task.get('claimable') if isinstance(task.get('claimable'), bool) else None,
                     comment_pending=attention_field(task, 'assignee_comment_pending') is True)
+                if reassigned is not None and move != 'you':
+                    notice_id = str(reassigned.get('operation_id') or reassigned.get('at') or 'notice')
+                    row = dict(task, task=task.get('id'), project=project_id,
+                               whose_move='you', next_actor='assignee',
+                               review_state='reassigned-away',
+                               wait_newer_activity_marker='reassigned:%s' % notice_id,
+                               reassigned_away=True,
+                               reassigned_notice_id=notice_id)
+                    rows.append(row)
+                    project_rows.append(row)
+                    project_move_rows.append(row)
+                    continue
                 if not holds and move != 'you':
                     continue
                 row = dict(task, task=task.get('id'), project=project_id,
@@ -11668,6 +12088,12 @@ class ApiHandler(BaseHTTPRequestHandler):
         if warnings:
             view['warnings'] = warnings
         self._fold_notes(view, self._notes_waking(ctx.principal), since)
+        polled_wait = {}
+        for r in rows:
+            if isinstance(r, dict) and r.get('project') and r.get('task'):
+                polled_wait.setdefault(r['project'], []).append(r['task'])
+        if polled_wait:
+            self._wake_metrics_mark_polled(agent.get('id'), polled_wait)
         view['agent'] = agent.get('id')
         view['generated_at'] = now_iso(self.service._now())
         view['manual_cadence'] = ('Read this route again to see a change; it never blocks, '
@@ -11819,9 +12245,16 @@ class ApiHandler(BaseHTTPRequestHandler):
         else:
             triggers = {name: [] for name in waiting.COORDINATOR_TRIGGERS}
             for project, read in reads:
+                read_triggers = read['triggers']
                 for name in triggers:
+                    if name in read_triggers:
+                        group_rows = read_triggers[name]
+                    elif name in waiting.OPTIONAL_TRIGGERS:
+                        group_rows = []
+                    else:
+                        group_rows = read_triggers[name]
                     triggers[name].extend(dict(row, project=project)
-                                          for row in read['triggers'][name])
+                                          for row in group_rows)
             view = {'schema': waiting.WAIT_SCHEMA, 'form': 'coordinator', 'triggers': triggers,
                     'items': [dict(row, trigger=name) for name in triggers for row in triggers[name]],
                     'fingerprint': waiting.digest([{'project': project, 'fingerprint': read['fingerprint']}
@@ -11832,6 +12265,33 @@ class ApiHandler(BaseHTTPRequestHandler):
         view['projects'] = projects
         view['agent'] = agent.get('id')
         view['generated_at'] = now_iso(self.service._now())
+        # kittrial-5bb.637: fold NOT AWAKE held-task lanes into agent-not-awake trigger (outside store.lock).
+        # Empty group stays out of fingerprint so quiet coordinator waits keep exact baseline fingerprints.
+        not_awake_rows = []
+        if hasattr(self.backend, 'lanes_read'):
+            for project_id in projects:
+                try:
+                    board = self._all_project_lanes(project_id)
+                except Exception:
+                    continue
+                enriched = self._attach_lanes_wake(board.get('items') or [], project_id)
+                for lane in enriched:
+                    if isinstance(lane, dict) and lane.get('agent_not_awake') is True:
+                        row = waiting._not_awake_row(lane)
+                        if len(reads) > 1:
+                            row = dict(row, project=project_id)
+                        not_awake_rows.append(row)
+        if not_awake_rows:
+            sorted_na = waiting._sorted_rows(not_awake_rows)
+            triggers = dict(view.get('triggers') or {})
+            triggers['agent-not-awake'] = sorted_na
+            view['triggers'] = triggers
+            view['items'] = [it for it in (view.get('items') or []) if it.get('trigger') != 'agent-not-awake'] + [
+                dict(r, trigger='agent-not-awake') for r in sorted_na
+            ]
+            view['fingerprint'] = waiting.digest(
+                [view['fingerprint'], ['agent-not-awake', [waiting._not_awake_fingerprinted(r) for r in sorted_na]]]
+            )
         self._fold_notes(view, self._notes_waking(ctx.principal), since)
         if since is not None:
             view['changed'] = since != view['fingerprint']
@@ -12119,8 +12579,9 @@ class ApiHandler(BaseHTTPRequestHandler):
         for agent in self.service.list_agents(principal, moment=moment) if agents is None else agents:
             # One read per project for all the agents listed, not one per agent.
             attention = self._agent_attention(principal, agent, many=True, moment=moment, page_reads=page_reads)
-            items.append(dict(agent, attention=self._agent_attention_view(agent, attention),
-                              resume_prompt=self._agent_resume_prompt(agent, attention)))
+            item = dict(agent, attention=self._agent_attention_view(agent, attention),
+                        resume_prompt=self._agent_resume_prompt(agent, attention))
+            items.append(self._attach_owner_wake(item, attention, moment=moment))
         return items
 
     AGENT_PAGE_PHASES = ('claiming', 'work', 'own')
@@ -12203,9 +12664,10 @@ class ApiHandler(BaseHTTPRequestHandler):
         self.require(ctx, CAP_AGENTS, moment=moment)
         agent = self.service.get_agent(ctx.principal, ctx.params['aid'], moment=moment)
         attention = self._agent_attention(ctx.principal, agent, moment=moment)
-        return 200, dict(agent, attention=self._agent_attention_view(agent, attention),
-                         resume_prompt=self._agent_resume_prompt(agent, attention),
-                         generated_at=now_iso(self.service._now()))
+        item = dict(agent, attention=self._agent_attention_view(agent, attention),
+                    resume_prompt=self._agent_resume_prompt(agent, attention),
+                    generated_at=now_iso(self.service._now()))
+        return 200, self._attach_owner_wake(item, attention, moment=moment)
 
     @route('PATCH', r'/v1/agents/(?P<aid>' + ID + r')')
     def agents_update(self, ctx):
@@ -12537,16 +12999,27 @@ class ApiHandler(BaseHTTPRequestHandler):
     @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/agents')
     def project_agents_list(self, ctx):
         self._project(ctx, CAP_PROJECT_ADMIN)
-        items = self.service.list_project_agents(ctx.principal, ctx.params['pid'])
-        return 200, {'project': ctx.params['pid'], 'items': items, 'total': len(items),
+        pid = ctx.params['pid']
+        raw_items = self.service.list_project_agents(ctx.principal, pid)
+        moment = self.service._expiry_now()
+        items = [self._attach_project_agent_wake(
+                     item, has_actionable_work=self._project_agent_has_actionable(
+                         ctx.principal, pid, item, moment=moment), moment=moment)
+                 for item in raw_items]
+        return 200, {'project': pid, 'items': items, 'total': len(items),
                      'generated_at': now_iso(self.service._now())}
 
     @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/agents/(?P<aid>' + ID + r')')
     def project_agent_get(self, ctx):
         self._project(ctx, CAP_PROJECT_ADMIN)
-        agent = self.service.get_project_agent(ctx.principal, ctx.params['pid'],
-                                               ctx.params['aid'])
-        return 200, {'project': ctx.params['pid'], 'agent': agent,
+        pid = ctx.params['pid']
+        raw_agent = self.service.get_project_agent(ctx.principal, pid, ctx.params['aid'])
+        moment = self.service._expiry_now()
+        agent = self._attach_project_agent_wake(
+            raw_agent,
+            has_actionable_work=self._project_agent_has_actionable(
+                ctx.principal, pid, raw_agent, moment=moment), moment=moment)
+        return 200, {'project': pid, 'agent': agent,
                      'generated_at': now_iso(self.service._now())}
 
     @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/agents/(?P<aid>' + ID + r')/history')
@@ -12675,7 +13148,131 @@ class ApiHandler(BaseHTTPRequestHandler):
     #: At most this many reviewer actions are listed per read; the counts stay exact.
     AGENT_REVIEW_LIMIT = 20
 
-    def _agent_review_actions(self, principal, agent, project_id, rows, counts, moment=None):
+    @staticmethod
+    def _pending_review_requests_for_row(row):
+        return [r for r in (row.get('pending_review_requests') or []) if isinstance(r, dict)]
+
+    @classmethod
+    def _matching_review_requests(cls, row, actor):
+        if not actor:
+            return []
+        from review_workflow import author_key
+        target = author_key(actor)
+        if not target:
+            return []
+        return [r for r in cls._pending_review_requests_for_row(row)
+                if author_key(r.get('reviewer')) == target]
+
+    def _reassigned_away_notice(self, row, actor):
+        """Return the newest unacknowledged reassignment-away notice for ``actor``, or None.
+
+        Checks durable ordered task history (``acked_by_from`` from ``task_assignment.notices`` and
+        direct ``row['comments']``) as well as in-process backend events (M7, kittrial-5bb.637).
+        """
+        if not actor or claim_limit.actor_holds(row.get('assignee'), actor):
+            return None
+        if row.get('status') == 'closed':
+            return None
+        raw_notices = row.get('assignment_notices')
+        if isinstance(raw_notices, dict):
+            raw_notices = raw_notices.get('items')
+        notices = [n for n in (raw_notices or []) if isinstance(n, dict)]
+        if not notices:
+            return None
+        import task_assignment as _ta
+        for entry in notices:
+            notice = entry.get('notice') if isinstance(entry.get('notice'), dict) else entry
+            prev_holder = notice.get('from')
+            assigned_by = notice.get('assigned_by')
+            at = notice.get('at') or ''
+            if not prev_holder or not claim_limit.actor_holds(prev_holder, actor):
+                continue
+            if assigned_by and claim_limit.actor_holds(assigned_by, actor):
+                continue
+            # 1. Durable acknowledgment computed by task_assignment.notices() from ordered comments
+            if entry.get('acked_by_from') is True:
+                return None
+            # 2. Direct durable comment history on row (e.g. EndpointBackend / issue dict)
+            if isinstance(row.get('comments'), list) and _ta.notice_acknowledged(row, entry, actor):
+                return None
+            # 3. In-process backend events fallback (disposable test backend)
+            backend_state = getattr(self.backend, 'state', None)
+            if isinstance(backend_state, dict):
+                tid = row.get('id') or row.get('task')
+                acked = any(
+                    isinstance(ev, dict) and ev.get('task') == tid
+                    and ev.get('action') in ('comment', 'checkpoint-added')
+                    and claim_limit.actor_holds(ev.get('actor'), actor)
+                    and str(ev.get('time') or '') >= str(at)
+                    for ev in (backend_state.get('events') or [])
+                )
+                if acked:
+                    return None
+            return notice
+        return None
+
+    def _eligible_named_review_requests(self, agent, project_id, row, moment=None, may_review=None):
+        """Shared named-review eligibility predicate for both /me/next and /me/wait (M11, kittrial-5bb.637).
+
+        Enforces review standing, active awaiting-review state, non-assignee, reviewer-name match,
+        party independence (no same-owner sibling agents), and no prior recommendation.
+        """
+        agent_id = agent.get('id')
+        actor = agent.get('actor') or agent_id
+        if not actor or not agent_id:
+            return []
+        if may_review is None:
+            may_review, _owner_approves = self.service.agent_review_standing(agent_id, project_id, moment=moment)
+        if not may_review:
+            return []
+        if row.get('review_state') != 'awaiting-review' or row.get('status') == 'closed':
+            return []
+        if claim_limit.actor_holds(row.get('assignee'), actor):
+            return []
+        matched = self._matching_review_requests(row, actor)
+        if not matched:
+            return []
+        parties = [row.get('assignee'), row.get('contribution_author')]
+        if not self._independent([actor], parties, project_id):
+            return []
+        if self._own_party_recommended(row, actor, project_id):
+            return []
+        return matched
+
+    def _agent_named_review_actions(self, principal, agent, project_id, rows, counts, moment=None):
+        """Explicitly named review requests for THIS agent across ALL roles including worker (kittrial-5bb.637)."""
+        actor = agent.get('actor') or agent.get('id')
+        candidates = [row for row in rows if self._matching_review_requests(row, actor)]
+        if not candidates:
+            return [], set()
+        agent_id = agent.get('id')
+        cred_ids = ([c['id'] for c in agent['credentials'] if isinstance(c, dict) and c.get('id')]
+                    if isinstance(agent.get('credentials'), list) else None)
+        may_review, _owner_approves = self.service.agent_review_standing(
+            agent_id, project_id, moment=moment, credential_ids=cred_ids)
+        if not may_review:
+            return [], set()
+        actions = []
+        matched_ids = set()
+        for row in candidates:
+            matched = self._eligible_named_review_requests(agent, project_id, row, moment=moment, may_review=may_review)
+            if not matched:
+                continue
+            counts['review_requested'] += 1
+            counts['to_review'] += 1
+            contribution = row.get('contribution') if isinstance(row.get('contribution'), dict) else {}
+            recommended_by = [name for name in row.get('recommended_by') or [] if isinstance(name, str)]
+            actions.append(self._agent_action(
+                1, 'review-requested', project_id, row,
+                'You were explicitly requested to review this contribution. Review it, then record a recommendation or request changes.',
+                who='agent', whose_move='you', actionable=True,
+                recommended_by=recommended_by[:20],
+                review_requests=matched[:5],
+                contribution=contribution.get('id'), commit=contribution.get('commit')))
+            matched_ids.add(row.get('id'))
+        return actions, matched_ids
+
+    def _agent_review_actions(self, principal, agent, project_id, rows, counts, moment=None, exclude_tasks=()):
         """The review work one agent is shown in one project: the actions to list.
 
         Two kinds, both at the priority of claimable work and listed before it
@@ -12712,6 +13309,13 @@ class ApiHandler(BaseHTTPRequestHandler):
         actions = []
         for row in rows:
             if row.get('review_state') != 'awaiting-review' or row.get('status') == 'closed':
+                continue
+            if row.get('id') in exclude_tasks:
+                continue
+            # kittrial-5bb.606 / .637: if pending_review_requests explicitly names OTHER reviewer(s)
+            # and NOT this agent, do not offer it to a non-approving reviewer.
+            pending_rrs = self._pending_review_requests_for_row(row)
+            if pending_rrs and not self._matching_review_requests(row, actor) and not approves:
                 continue
             parties = [row.get('assignee'), row.get('contribution_author')]
             # One decision for the list, the hint and the approve route (kittrial-5bb.540): its ``basis`` is the
@@ -12797,7 +13401,11 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     #: The order of the kinds that share a priority. The ORDER of ``next_actions`` is the
     #: contract; the priority numbers are not renumbered when a kind is added.
-    AGENT_KIND_ORDER = {'review-recommended': 0, 'to-review': 1, 'claimable-task': 2}
+    AGENT_KIND_ORDER = {'reassigned-away': 0, 'review-requested': 1,
+                        'review-recommended': 0, 'to-review': 1, 'claimable-task': 2}
+    ACTIONABLE_KINDS = frozenset({'reassigned-away', 'guidance', 'handover-note', 'coordinator-note',
+                                  'changes-requested', 'new-comments', 'review-requested',
+                                  'in-progress', 'review-recommended', 'to-review', 'claimable-task'})
     NO_PROJECT_NEXT_ACTION = (
         'No project is granted to this agent yet. Its person ticks projects under My agents; '
         'a project appears there only once that person is a member of it.')
@@ -13034,7 +13642,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                   'awaiting_review': 0, 'blocked': 0, 'in_progress': 0, 'awaiting_integration': 0,
                   'review_errors': 0, 'checkpoint_errors': 0, 'read_errors': 0,
                   'review_recommended': 0, 'to_review': 0, 'newer_activity': 0, 'guidance': 0,
-                  'comment_attention': 0}
+                  'comment_attention': 0, 'review_requested': 0, 'reassigned_away': 0,
+                  'actionable': 0, 'waiting_on_others': 0}
         #: The rows that count against this agent's claim limit and hard cap, by the one
         #: rule the gate uses, so /v1/agents/me/next and the gate cannot disagree about
         #: held and available (kittrial-5bb.276 revision; hard cap in kittrial-5bb.300).
@@ -13044,6 +13653,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         guidance_actions = []
         claimable_actions = []
         review_actions = []
+        named_review_actions = []
+        reassigned_actions = []
         truncated = False
         snapshot_truncated = own_tasks_truncated = actions_truncated = False
         claiming_modes = {}
@@ -13237,12 +13848,31 @@ class ApiHandler(BaseHTTPRequestHandler):
                         claimable_actions.append(self._agent_action(
                             4, 'claimable-task', project_id, task,
                             'Open, unclaimed work the agent may take.'))
+            # kittrial-5bb.637: reassignment-away notices wake the worker immediately to stop.
+            for task in read['tasks']:
+                reassigned = self._reassigned_away_notice(task, actor)
+                if reassigned is not None:
+                    counts['reassigned_away'] += 1
+                    reassigned_actions.append(self._agent_action(
+                        0, 'reassigned-away', project_id, task,
+                        'This task was reassigned away from you. Stop working on it immediately and post an acknowledgement comment.',
+                        who='agent', whose_move='you', actionable=True,
+                        notice_id=reassigned.get('operation_id'),
+                        reassigned_to=reassigned.get('to'),
+                        reassigned_by=reassigned.get('assigned_by'),
+                        reassigned_at=reassigned.get('at')))
+            # Named review requests reach THIS agent regardless of effective_role ('worker' included).
+            named_acts, named_ids = self._agent_named_review_actions(
+                principal, agent, project_id, read['tasks'], counts, moment=moment)
+            named_review_actions += named_acts
             # Review work for this agent, from the same snapshot (kittrial-5bb.115): one call.
             # When the agent is configured (or queried) as a worker, omit other people's
-            # deliveries awaiting review while keeping CAP_REVIEWS for its own deliveries.
+            # unrequested deliveries awaiting review while keeping CAP_REVIEWS for its own deliveries
+            # and explicitly named review requests (above).
             if effective_role != 'worker':
                 review_actions += self._agent_review_actions(
-                    principal, agent, project_id, read['tasks'], counts, moment=moment)
+                    principal, agent, project_id, read['tasks'], counts, moment=moment,
+                    exclude_tasks=named_ids)
         # Counts cover the read pages; incomplete-source counts are lower bounds.
         # Only the collected suggestions are capped,
         # so a long claimable list can never hide the agent's own feedback.
@@ -13250,10 +13880,10 @@ class ApiHandler(BaseHTTPRequestHandler):
             truncated = True
             actions_truncated = True
         review_actions = self._capped_review_actions(review_actions)
-        if counts['review_recommended'] + counts['to_review'] > len(review_actions):
+        if counts['review_recommended'] + counts['to_review'] > len(review_actions) + len(named_review_actions):
             truncated = True
             actions_truncated = True
-        actions = guidance_actions + own_actions + review_actions + claimable_actions
+        actions = reassigned_actions + guidance_actions + named_review_actions + own_actions + review_actions + claimable_actions
         actions.sort(key=lambda a: (a['priority'], self.AGENT_KIND_ORDER.get(a['kind'], 0),
                                    0 if a['kind'] == 'in-progress' and a.get('newer_activity') is True else 1,
                                    a['project'], a['task']))
@@ -13261,6 +13891,20 @@ class ApiHandler(BaseHTTPRequestHandler):
             actions = actions[:AGENT_ACTION_LIMIT]
             truncated = True
             actions_truncated = True
+        # kittrial-5bb.606 / .637: explicit actionable boolean on every action plus additive counts.
+        claim_limit_val = claim_limit.default_limit(agent)
+        claim_avail = max(0, claim_limit_val - claim_held)
+        for act in actions:
+            if 'actionable' not in act:
+                k = act.get('kind')
+                if k == 'blocked':
+                    act['actionable'] = act.get('newer_activity') is True
+                elif k == 'claimable-task':
+                    act['actionable'] = claim_avail > 0
+                else:
+                    act['actionable'] = k in self.ACTIONABLE_KINDS
+        counts['actionable'] = sum(1 for a in actions if a.get('actionable') is True)
+        counts['waiting_on_others'] = sum(1 for a in actions if a.get('actionable') is False)
         if counts['read_errors']:
             state = 'error'
         elif counts['changes_requested']:
@@ -13534,8 +14178,31 @@ class ApiHandler(BaseHTTPRequestHandler):
                         ctx, self.backend.get_task(ctx.params['pid'], ctx.params['tid']), payload.get('assignee'))
                     return write()
             return write()
-        return self._mutate(ctx,'tasks.assign',ctx.params['pid'],assign,capability=CAP_COORDINATE,
-                            serialize=False,canonical=True,audit_metadata={'task':ctx.params['tid']})
+        prev_assignee = None
+        try:
+            before_task = self.backend.get_task(ctx.params['pid'], ctx.params['tid'])
+            if isinstance(before_task, dict):
+                prev_assignee = before_task.get('assignee')
+        except Exception:
+            pass
+        status, body = self._mutate(ctx,'tasks.assign',ctx.params['pid'],assign,capability=CAP_COORDINATE,
+                                    serialize=False,canonical=True,audit_metadata={'task':ctx.params['tid']})
+        if status < 300 and not getattr(self, '_last_mutate_replayed', False):
+            t_ev = (body.get('server_time') if isinstance(body, dict) else None) or now_iso(self.service._now())
+            new_assignee = payload.get('assignee')
+            caller_agent = getattr(ctx.principal, 'agent_id', None)
+            notice_obj = (body.get('notice') if isinstance(body, dict) and isinstance(body.get('notice'), dict) else {})
+            op_ref = (notice_obj.get('operation_id') or (body.get('comment_id') if isinstance(body, dict) else None)
+                      or ctx.idempotency_key or t_ev)
+            if new_assignee and new_assignee != prev_assignee and new_assignee != caller_agent:
+                self._wake_metrics_record_event(
+                    ctx.params['pid'], ctx.params['tid'], new_assignee, 'assignment', t_ev,
+                    episode_id='assign:%s:%s' % (op_ref, new_assignee))
+            if prev_assignee and prev_assignee != new_assignee and prev_assignee != caller_agent:
+                self._wake_metrics_record_event(
+                    ctx.params['pid'], ctx.params['tid'], prev_assignee, 'reassignment-away', t_ev,
+                    episode_id='reassign:%s:%s' % (op_ref, prev_assignee))
+        return status, body
 
     TASK_CHILD_FIELDS = ('title', 'description', 'type', 'assignee', 'priority')
 
@@ -13707,7 +14374,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         if '\x00' in text:
             raise invalid('A task comment cannot contain NUL')
         tid, pid = ctx.params['tid'], ctx.params['pid']
-        self._refuse_record_anchor(self.backend.get_task(pid, tid), write=True)
+        before_task = self.backend.get_task(pid, tid)
+        self._refuse_record_anchor(before_task, write=True)
         from reserved_comments import check_comment_body
         try:
             check_comment_body(text, 'attachment', actor=ctx.principal.actor, task=tid)
@@ -13726,9 +14394,18 @@ class ApiHandler(BaseHTTPRequestHandler):
                 raise UncertainOutcome()
             public = {'comment': {k: result[k] for k in ('id', 'issue_id', 'author', 'text', 'created_at') if k in result}}
             return public, public
-        return self._mutate(ctx, 'tasks.comment', pid, comment, status=201,
-                            capability=CAP_TASKS, serialize=False, canonical=True,
-                            audit_metadata={'task': tid, 'text_bytes': text_bytes})
+        status, body = self._mutate(ctx, 'tasks.comment', pid, comment, status=201,
+                                    capability=CAP_TASKS, serialize=False, canonical=True,
+                                    audit_metadata={'task': tid, 'text_bytes': text_bytes})
+        if status < 300 and not getattr(self, '_last_mutate_replayed', False) and isinstance(before_task, dict):
+            assignee = before_task.get('assignee')
+            if assignee and assignee != getattr(ctx.principal, 'agent_id', None):
+                t_ev = (body.get('server_time') if isinstance(body, dict) else None) or now_iso(self.service._now())
+                comment_obj = body.get('comment') if isinstance(body, dict) and isinstance(body.get('comment'), dict) else {}
+                cid = comment_obj.get('id') or ctx.idempotency_key or t_ev
+                self._wake_metrics_record_event(pid, tid, assignee, 'comment-or-note', t_ev,
+                                                episode_id='comment:%s' % cid)
+        return status, body
 
     @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/tasks')
     def tasks_list(self, ctx):
@@ -15985,6 +16662,17 @@ class ApiHandler(BaseHTTPRequestHandler):
             if not (ctx.principal.via == 'credential' and permission and permission['may_approve']):
                 text=APPROVAL_WAIT
         review['waiting_for_approval']=text
+        # kittrial-5bb.637 (M6): server-computed party independence bound to the current contribution,
+        # so clients (e.g. Bridge worker review tools) resolve same-owner sibling agents authoritatively.
+        if isinstance(contribution, dict):
+            cid_cur = contribution.get('id') or contribution.get('comment_id')
+            caller_indep = bool(self._independent_all(
+                [caller, ctx.principal.user_id], [author, assignee], pid))
+            review['caller_review_eligibility'] = {
+                'contribution': cid_cur,
+                'independent': caller_indep,
+                'same_party': not caller_indep,
+            }
         actors = [brief['task'].get('assignee')]
         actors += [checkpoint.get('author', {}).get('text') if checkpoint and isinstance(checkpoint.get('author'), dict)
                    else checkpoint.get('author')] if checkpoint else []
@@ -16455,9 +17143,33 @@ class ApiHandler(BaseHTTPRequestHandler):
             if payload.get('operation') == 'contribute':
                 result = http_open_items_advice(result, ctx.params['pid'], ctx.params['tid'])
             return result, result
-        return self._mutate(ctx, 'reviews.add', ctx.params['pid'], add, status=201,
-                            capability=capability, serialize=False, canonical=True,
-                            audit_metadata=same_person)
+        status, body = self._mutate(ctx, 'reviews.add', ctx.params['pid'], add, status=201,
+                                    capability=capability, serialize=False, canonical=True,
+                                    audit_metadata=same_person)
+        if status < 300 and not getattr(self, '_last_mutate_replayed', False):
+            op = payload.get('operation')
+            t_ev = (body.get('server_time') if isinstance(body, dict) else None) or now_iso(self.service._now())
+            caller_agent = getattr(ctx.principal, 'agent_id', None)
+            rec_id = ((body.get('record') or {}).get('id') if isinstance(body, dict) and isinstance(body.get('record'), dict) else None) or (
+                (body.get('request') or {}).get('id') if isinstance(body, dict) and isinstance(body.get('request'), dict) else None) or (
+                body.get('id') if isinstance(body, dict) else None) or ctx.idempotency_key or t_ev
+            if op == 'request-changes':
+                try:
+                    task = self.backend.get_task(ctx.params['pid'], ctx.params['tid'])
+                except Exception:
+                    task = None
+                assignee = task.get('assignee') if isinstance(task, dict) else None
+                if assignee and assignee != caller_agent:
+                    self._wake_metrics_record_event(
+                        ctx.params['pid'], ctx.params['tid'], assignee, 'request-changes', t_ev,
+                        episode_id='rc:%s' % rec_id)
+            elif op == 'request-review':
+                reviewer = payload.get('reviewer')
+                if isinstance(reviewer, str) and reviewer and reviewer != caller_agent:
+                    self._wake_metrics_record_event(
+                        ctx.params['pid'], ctx.params['tid'], reviewer, 'review-request', t_ev,
+                        episode_id='rr:%s:%s' % (rec_id, reviewer))
+        return status, body
 
     #: Said to somebody whose own party (themselves, their owner, their owner's other agent)
     #: has a standing recommendation for the contribution. It names the two ways on from there.
@@ -16972,6 +17684,11 @@ class ApiHandler(BaseHTTPRequestHandler):
                            generated_at=now_iso(self.service._now()))
         rows = body['items']
         views = self._task_views(rows, ctx.params['pid'])
+        # S7 (kittrial-5bb.637): strip internal /me/next & /wait routing-only fields from the CAP_READ project queue.
+        for view in views:
+            if isinstance(view, dict):
+                view.pop('pending_review_requests', None)
+                view.pop('assignment_notices', None)
         self._add_approval_permissions(ctx.principal, ctx.params['pid'], rows, views)
         body['items'] = views
         return 200, body
@@ -17052,6 +17769,15 @@ class ApiHandler(BaseHTTPRequestHandler):
                               carrier_seen=bool(carried.get(row.get('actor'))))
                          if isinstance(row, dict) else row
                          for row in body.get('items') or []]
+        # kittrial-5bb.637: enrich existing held-task lane rows with NOT AWAKE state outside store.lock.
+        # NEVER adds 0-task rows (zero read widening).
+        body['items'] = self._attach_lanes_wake(body['items'], ctx.params['pid'])
+        if isinstance(body.get('flags'), dict):
+            flags = dict(body['flags'])
+            flags['agent_not_awake'] = sum(
+                1 for row in body['items'] if isinstance(row, dict) and row.get('agent_not_awake') is True
+            )
+            body['flags'] = flags
         return 200, body
 
     #: The one body a nudge request takes (kittrial-5bb.413). ``operation_id`` is the retry key of

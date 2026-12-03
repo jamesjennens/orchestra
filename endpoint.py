@@ -92,7 +92,13 @@ def comment_contact_authority(root, path, operators, authority_config=None):
         if 'state' not in cached:
             try:
                 from http_authority import read_state, AuthorityDenied
-                store = authority_config.store if authority_config is not None else root / 'http-state.json'
+                if authority_config is not None:
+                    store = authority_config.store
+                else:
+                    from admin import resolve_http_state_path
+                    store, _ = resolve_http_state_path(root)
+                    if store is None:
+                        store = root / 'http-state.json'
                 cached['state'] = read_state(store)
             except (ValueError, OSError, AuthorityDenied):
                 cached['state'] = None
