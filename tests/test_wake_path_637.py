@@ -1102,6 +1102,38 @@ class WakePathR3Tests(ServerHarness):
         self.assertEqual({'contribution': cid, 'independent': True, 'same_party': False},
                          b_ind.data['review']['caller_review_eligibility'])
 
+    def test_r3_ci_contract_inline_wait_agent_not_awake_parity_and_fingerprint_change(self):
+        """PM ruling (ci-contract): server waiting.coordinator_view and standalone client._InlineWait agree on agent-not-awake."""
+        import client
+        import waiting
+        # 1. Payload WITHOUT agent-not-awake (older server / quiet board) -> identical empty-group view & fingerprint
+        empty_lanes = {'items': [{'lane': 'lane-a', 'actor': 'agent-a', 'held': []}]}
+        srv_empty = waiting.coordinator_view([], empty_lanes)
+        cli_empty = client._InlineWait.coordinator_view([], empty_lanes)
+        self.assertEqual(srv_empty, cli_empty)
+        self.assertEqual(srv_empty['fingerprint'], cli_empty['fingerprint'])
+        self.assertEqual([], cli_empty['triggers']['agent-not-awake'])
+
+        # 2. Payload WITH an agent-not-awake row -> identical view & fingerprint, AND standalone fingerprint CHANGES!
+        na_lanes = {
+            'items': [{
+                'lane': 'lane-a',
+                'actor': 'agent-a',
+                'held': [{'task': 'p1-t1', 'state': 'working'}],
+                'agent_not_awake': True,
+                'wake_reason': 'watch-off',
+                'not_awake_since': '2026-12-03T01:00:00Z',
+            }]
+        }
+        srv_na = waiting.coordinator_view([], na_lanes)
+        cli_na = client._InlineWait.coordinator_view([], na_lanes)
+        self.assertEqual(srv_na, cli_na)
+        self.assertEqual(srv_na['fingerprint'], cli_na['fingerprint'])
+        self.assertEqual(1, len(cli_na['triggers']['agent-not-awake']))
+        self.assertEqual('watch-off', cli_na['triggers']['agent-not-awake'][0]['reason'])
+        self.assertNotEqual(cli_empty['fingerprint'], cli_na['fingerprint'],
+                            'Standalone client fingerprint must change when agent-not-awake row appears')
+
 
 if __name__ == '__main__':
     unittest.main()
