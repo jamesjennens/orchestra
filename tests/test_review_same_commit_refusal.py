@@ -6,8 +6,10 @@ import os
 import secrets
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
+from functools import partial
 from pathlib import Path
 from unittest import mock
 
@@ -132,18 +134,44 @@ class CanonicalSameCommitRefusalTests(unittest.TestCase):
         return mine, reviewer_q
 
     def test_01_same_commit_open_changes_requested_refused_409_nothing_recorded_queue_unchanged(self):
+        import capability_records
+        import proposal_records
+
+        def snapshot(tmp, now):
+            with mock.patch.object(proposal_records, 'work_attention',
+                                   wraps=partial(proposal_records.work_attention, now=now)), \
+                 mock.patch.object(capability_records, 'work_attention',
+                                   wraps=partial(capability_records.work_attention, now=now)):
+                return self.work_queue_snapshot(tmp)
+
         c1 = self.send(self.contribute_payload(COMMIT_A))['comment_id']
         req_id = self.request_changes(c1)
         before_comments = copy.deepcopy(self.issue['comments'])
+        before_time = int(time.time())
+        after_time = before_time + 1
         with tempfile.TemporaryDirectory() as tmp:
-            before_queue = self.work_queue_snapshot(tmp)
+            before_queue = snapshot(tmp, before_time)
             with self.assertRaises(w.SameCommitChangesRequested) as caught:
                 self.send(self.contribute_payload(COMMIT_A))
             self.assert_refused_409(caught.exception, req_id)
             self.assertEqual(self.issue['comments'], before_comments)
             self.assertEqual(w.project(self.issue)['review_state'], 'changes-requested')
-            after_queue = self.work_queue_snapshot(tmp)
-            self.assertEqual(after_queue, before_queue)
+            after_queue = snapshot(tmp, after_time)
+            # Both producers stamp every projection, even when the queue is unchanged.
+            sections = ('proposal_queue', 'capability_index')
+            for queues, at in ((before_queue, before_time), (after_queue, after_time)):
+                expected_stamp = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(at))
+                for queue in queues:
+                    for section in sections:
+                        block = queue['attention'][section]
+                        self.assertIn('computed_at', block, section)
+                        self.assertEqual(expected_stamp, block['computed_at'], section)
+
+            stable_before, stable_after = copy.deepcopy((before_queue, after_queue))
+            for queue in stable_before + stable_after:
+                for section in sections:
+                    queue['attention'][section].pop('computed_at')
+            self.assertEqual(stable_after, stable_before)
             self.assertEqual(after_queue[1]['items'], [])
 
     def test_02_same_commit_with_different_base_commit_branch_or_summary_still_refused(self):
