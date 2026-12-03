@@ -73,6 +73,19 @@ try {{
     const c = chip.getBoundingClientRect(), k = cell.getBoundingClientRect();
     out.tableChips.push({{ text: chip.textContent.trim(), lines, inside: c.right <= k.right + 0.5 && c.left >= k.left - 0.5 }});
   }}
+  // kittrial-5bb.630 r2 (codexrev S4): the phone layout is still a compact table, one row per agent.
+  const table = document.querySelector('.agent-table');
+  if (table) {{
+    const wrap = table.closest('.table-wrap') || table.parentElement;
+    const firstRow = table.querySelector('tbody tr[data-agent]');
+    out.tableLayout = {{
+      cellDisplay: firstRow ? getComputedStyle(firstRow.querySelector('td')).display : null,
+      visible: firstRow ? Array.from(firstRow.querySelectorAll('td')).filter((td) => getComputedStyle(td).display !== 'none')
+        .map((td) => td.className) : [],
+      fits: table.getBoundingClientRect().width <= wrap.getBoundingClientRect().width + 1,
+      tallestRow: Math.max(0, ...Array.from(table.querySelectorAll('tbody tr[data-agent]')).map((tr) => Math.round(tr.getBoundingClientRect().height))),
+    }};
+  }}
   out.states = Object.keys(ATTENTION).length;
   out.pageScrollsSideways = document.documentElement.scrollWidth > document.documentElement.clientWidth + 1;
 }} catch (error) {{ out.errors.push(String(error && error.stack || error).slice(0, 600)); }}
@@ -116,6 +129,20 @@ class AttentionChipMeasured(unittest.TestCase):
 
     def test_phone_375(self):
         self.check(375, 2400)
+
+    def test_the_phone_table_is_compact(self):
+        # codexrev S4: at 375 px the table stays a table (no full-width block per cell). Machine, Keys, Projects,
+        # Last seen and Owner live in the side panel there; the row keeps select, name, expiry and state, and fits.
+        layout = run(find_browser(), 375, 2400)['tableLayout']
+        self.assertEqual('table-cell', layout['cellDisplay'], layout)
+        self.assertEqual(['col-select', 'col-name', 'col-expires', 'col-state'], layout['visible'])
+        self.assertTrue(layout['fits'], layout)
+        self.assertLessEqual(layout['tallestRow'], 96, layout)
+
+    def test_the_desktop_table_shows_every_column(self):
+        layout = run(find_browser(), 1280, 1400)['tableLayout']
+        self.assertEqual('table-cell', layout['cellDisplay'], layout)
+        self.assertEqual(9, len(layout['visible']), layout)
 
     def test_desktop_1280(self):
         self.check(1280, 1400)
