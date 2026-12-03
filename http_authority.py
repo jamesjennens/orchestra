@@ -551,13 +551,20 @@ def namespace_holds(namespace, name):
     return name == namespace or name.startswith(namespace.rstrip('/') + '/')
 
 
-def actor_parties(state, actor, project_id=None):
+def worker_namespace_key(project_id, name):
+    """Candidate bucket for a worker namespace and the names it can hold."""
+    return project_id, name.split('/', 1)[0].casefold()
+
+
+def actor_parties(state, actor, project_id=None, *, worker_credential_ids=None):
     """Full attribution policy of an HTTP actor, including historical issuers.
 
     Callers hold the service's state lock or the configured live-authority lock.
     Grant/role/expiry changes do not rewrite whose work an old actor belongs to.
     An ambiguous worker namespace belongs to every issuer; ambiguity can only
     refuse more approvals. This is the same policy used by HTTP approval.
+    A page index supplies candidate IDs. Resolve them from live state and still
+    check the full namespace, since a bucket can include unrelated sub-labels.
     """
     person = actor_person(state, actor)
     if not isinstance(actor, str) or not actor:
@@ -568,9 +575,17 @@ def actor_parties(state, actor, project_id=None):
         return {agent['owner']}
     if head in state['users']:
         return {head}
-    issuers = {credential['user_id'] for credential in state['credentials'].values()
+    if project_id is None:
+        return {person}
+    credentials = state['credentials']
+    if worker_credential_ids is None:
+        candidates = credentials.values()
+    else:
+        ids = worker_credential_ids.get(worker_namespace_key(project_id, actor), ())
+        candidates = (credentials.get(cid) for cid in ids)
+    issuers = {credential['user_id'] for credential in candidates
                if isinstance(credential, dict) and not credential.get('agent_id')
-               and project_id is not None and credential.get('project_id') == project_id
+               and credential.get('project_id') == project_id
                and namespace_holds(credential.get('actor'), actor)}
     return issuers or {person}
 
@@ -695,7 +710,7 @@ def other_agent_of_same_person(state, agent_id, name):
             and isinstance(mine.get('owner'), str) and other.get('owner') == mine['owner'])
 
 
-def worker_credential_of_same_person(state, agent_id, name, project_id):
+def worker_credential_of_same_person(state, agent_id, name, project_id, *, worker_credential_ids=None):
     """Whether ``name`` was written under a WORKER CREDENTIAL of the account that owns ``agent_id`` (kittrial-5bb.519).
 
     True only when the record shows the name is a worker credential's of that one account O, and
@@ -727,10 +742,10 @@ def worker_credential_of_same_person(state, agent_id, name, project_id):
         return bool(label)
     if head in users:
         return False
-    return actor_parties(state, name, project_id) == {owner}
+    return actor_parties(state, name, project_id, worker_credential_ids=worker_credential_ids) == {owner}
 
 
-def independent_of(state, names, target, project_id):
+def independent_of(state, names, target, project_id, *, worker_credential_ids=None):
     """Whether EVERY one of ``names`` is of another party than ``target``, by full attribution.
 
     The service's ``_independent_all(names, [target], project, True)``: ``full`` makes the
@@ -739,12 +754,14 @@ def independent_of(state, names, target, project_id):
     takes no party, so every name is independent of it.
     """
     names = [name for name in names if isinstance(name, str) and name]
-    taken = actor_parties(state, target, project_id) if isinstance(target, str) and target else set()
-    return all(not (actor_parties(state, name, project_id) & taken) for name in names)
+    taken = (actor_parties(state, target, project_id, worker_credential_ids=worker_credential_ids)
+             if isinstance(target, str) and target else set())
+    return all(not (actor_parties(state, name, project_id, worker_credential_ids=worker_credential_ids) & taken)
+               for name in names)
 
 
 def by_agent_approval(state, project_id, approver, author, assignee, now, names=None, raw_now=None, *,
-                      credential_ids=None):
+                      credential_ids=None, worker_credential_ids=None):
     """Whether the project's by-agent setting lets agent ``approver`` approve work its party rule refused.
 
     Asked only once the plain party rule has refused an agent approver. In order:
@@ -769,7 +786,8 @@ def by_agent_approval(state, project_id, approver, author, assignee, now, names=
     names = [approver] if names is None else list(names)
     basis = None
     for target, role in ((author, 'author'), (assignee, 'assignee')):
-        if not isinstance(target, str) or not target or independent_of(state, names, target, project_id):
+        if not isinstance(target, str) or not target or independent_of(
+                state, names, target, project_id, worker_credential_ids=worker_credential_ids):
             continue
         # The basis is the DELIVERING author's whenever the author is of the approver's party; the assignee
         # decides it only when the author is independent (kittrial-5bb.515 r2: the author comes first, so the
@@ -777,7 +795,8 @@ def by_agent_approval(state, project_id, approver, author, assignee, now, names=
         if other_agent_of_same_person(state, agent_id, target):
             basis = basis or 'agent'
             continue
-        if worker_credential_of_same_person(state, agent_id, target, project_id):
+        if worker_credential_of_same_person(state, agent_id, target, project_id,
+                                            worker_credential_ids=worker_credential_ids):
             basis = basis or 'worker-credential'
             continue
         head = target.split('/', 1)[0]
@@ -785,7 +804,7 @@ def by_agent_approval(state, project_id, approver, author, assignee, now, names=
             return ByAgentDecision(False, None, 'same-agent', target, role, '/' in target)
         if role == 'assignee':
             kind = 'held-assignee'
-        elif len(actor_parties(state, target, project_id)) > 1:
+        elif len(actor_parties(state, target, project_id, worker_credential_ids=worker_credential_ids)) > 1:
             kind = 'shared-name'
         elif _bare_account_id_of(state, agent_id, target):
             kind = 'account-id'

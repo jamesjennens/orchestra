@@ -8369,7 +8369,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             return self._own_party_refusal(names, assignee, author, project, True), setting
         agent_id = principal.agent_id if isinstance(principal.agent_id, str) else ''
         setting, decision = self.service.by_agent_approval(project, agent_id, author, assignee, names,
-                                                           credential_ids=credential_ids)
+                                                           credential_ids=credential_ids,
+                                                           worker_credential_ids=self._page_worker_credential_ids)
         if decision.allowed:
             return None, dict(setting, basis=decision.basis)
         if decision.refusal in ('strict', 'no-grant'):
@@ -8445,7 +8446,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                 cases.append('own-person')
             elif self.service.other_agent_of_same_person(agent_id, target):
                 cases.append('another-agent')
-            elif self.service.worker_credential_of_same_person(agent_id, target, pid):
+            elif self.service.worker_credential_of_same_person(
+                    agent_id, target, pid, worker_credential_ids=self._page_worker_credential_ids):
                 # Refused under by-person and damaged, where it is a name of the party like any other.
                 cases.append('worker-credential' if setting['mode'] == 'by-agent' else 'own-worker-credential')
             elif agent_id and target.split('/', 1)[0].casefold() == agent_id.casefold():
@@ -8492,7 +8494,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         own, shared_name, held, what_next = self.OWN_PARTY_AGENT if agent else (
             self.OWN_PARTY, self.OWN_PARTY_SHARED, self.OWN_PARTY_ASSIGNEE, self.OWN_PARTY_NEXT)
         if not self._independent_all(names, [author], project, agent):
-            shared = len(self.service.actor_parties(author, project, agent)) > 1 if isinstance(author, str) else False
+            shared = len(self._actor_parties(author, project, agent)) > 1 if isinstance(author, str) else False
             return (shared_name % author if shared else own) + what_next
         if not self._independent_all(names, [assignee], project, agent):
             return held + what_next
@@ -8502,6 +8504,9 @@ class ApiHandler(BaseHTTPRequestHandler):
         """Whether EVERY one of ``names`` is of another party than all of ``parties``."""
         names = [name for name in names if isinstance(name, str) and name]
         return len(self._independent(names, parties, project, full)) == len(names)
+
+    def _actor_parties(self, actor, project, full):
+        return self.service.actor_parties(actor, project, full, worker_credential_ids=self._page_worker_credential_ids)
 
     def _independent(self, actors, parties, project=None, full=False):
         """The ``actors`` who are a different PERSON from every one of ``parties``.
@@ -8516,9 +8521,9 @@ class ApiHandler(BaseHTTPRequestHandler):
         taken = set()
         for party in parties:
             if isinstance(party, str) and party:
-                taken |= self.service.actor_parties(party, project, full)
+                taken |= self._actor_parties(party, project, full)
         return [actor for actor in actors
-                if isinstance(actor, str) and not (self.service.actor_parties(actor, project, full) & taken)]
+                if isinstance(actor, str) and not (self._actor_parties(actor, project, full) & taken)]
 
     @staticmethod
     def _read_parties(assignee, author):
@@ -12130,6 +12135,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         return items
 
     AGENT_PAGE_PHASES = ('claiming', 'work', 'own')
+    # Set only while rendering a paged roster, including its review-queue reads.
+    _page_worker_credential_ids = None
 
     def _agent_page_project_reads(self, principal, agents, moment):
         """Read each page project once, then re-authorize the completed batch."""
@@ -12179,11 +12186,15 @@ class ApiHandler(BaseHTTPRequestHandler):
             unconfirmed = ctx.query.get('unconfirmed', 'false')
             if unconfirmed not in ('true', 'false'):
                 raise invalid('unconfirmed must be true or false')
-            agents, total, multiple_owners, credential_ids = self.service.agent_page(
+            agents, total, multiple_owners, credential_ids, worker_ids = self.service.agent_page(
                 ctx.principal, state['o'], limit, unconfirmed=unconfirmed == 'true', moment=moment)
-            page_reads = self._agent_page_project_reads(ctx.principal, agents, moment)
-            items = self._agent_items(ctx.principal, agents, moment=moment, page_reads=page_reads,
-                                     page_credential_ids=credential_ids)
+            self._page_worker_credential_ids = worker_ids
+            try:
+                page_reads = self._agent_page_project_reads(ctx.principal, agents, moment)
+                items = self._agent_items(ctx.principal, agents, moment=moment, page_reads=page_reads,
+                                          page_credential_ids=credential_ids)
+            finally:
+                self._page_worker_credential_ids = None
             self._agents_page_timing = self._agent_page_timing(len(items), page_reads)
             return 200, {'items': items, 'total': total, 'multiple_owners': multiple_owners,
                          'next_cursor': make_cursor(ctx.principal, None, ctx.query, state['o'] + limit,
@@ -12725,7 +12736,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             # One decision for the list, the hint and the approve route (kittrial-5bb.540): its ``basis`` is the
             # one the approval record would carry, the author's when the author is of this agent's party.
             decision = (self.service.by_agent_approval(project_id, agent_id, row.get('contribution_author'),
-                                                       row.get('assignee'), [actor], credential_ids=credential_ids)[1]
+                                                       row.get('assignee'), [actor], credential_ids=credential_ids,
+                                                       worker_credential_ids=self._page_worker_credential_ids)[1]
                         if by_agent else None)
             same_person = bool(decision and decision.allowed)
             if not same_person and not self._independent([actor], parties, project_id):
