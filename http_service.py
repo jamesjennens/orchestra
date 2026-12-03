@@ -12472,10 +12472,18 @@ class ApiHandler(BaseHTTPRequestHandler):
     @route('POST', r'/v1/agents/(?P<aid>' + ID + r')/credentials/'
                   r'(?P<cid>' + ID + r')/revoke')
     def agents_credential_revoke(self, ctx):
+        # kittrial-5bb.630 r2 (codexrev M4): the one field this route takes is the optional ``keep``, the newer key a
+        # superseded-key revoke keeps; the service verifies it under the lock. Anything else is refused, not dropped.
+        payload = dict(ctx.payload or {})
+        refuse_unknown_fields(payload, {'keep'}, 'A credential revoke')
+        keep = payload.get('keep')
+        if keep is not None and (not isinstance(keep, str) or not keep):
+            raise invalid('keep must be a credential id')
+
         def revoke():
             result = self.service.revoke_agent_credential(
                 ctx.principal, ctx.params['aid'], ctx.params['cid'],
-                request_id=ctx.request_id)
+                request_id=ctx.request_id, keep=keep)
             return result, result
         return self._mutate_agent_credential(ctx, 'agents.credentials.revoke', revoke, status=204)
 
