@@ -88,19 +88,21 @@ def _project_queries(pid, db, entry):
     kept_sql = ', '.join("'%s'" % i for i in kept) or "''"
     d = '`%s`' % db
     # R1: a closed row is read (and so re-judged) when it moved, or a comment came, or an event about it came, at or
-    # after T; or when the index says it is kept.
-    rejudge = ("SELECT `id` FROM {d}.`issues` WHERE `status` = 'closed' AND (`updated_at` >= '{t}' "
-               "OR `id` IN (SELECT `issue_id` FROM {d}.`comments` WHERE `created_at` >= '{t}') "
-               "OR `id` IN (SELECT `depends_on_issue_id` FROM {d}.`dependencies` WHERE `type` = 'parent-child' AND `issue_id` IN "
-               "(SELECT `id` FROM {d}.`issues` WHERE `issue_type` = 'event' AND (`created_at` >= '{t}' OR `updated_at` >= '{t}'))))"
-               ).format(d=d, t=t)
-    tasks = ("SELECT `id` FROM {d}.`issues` WHERE `status` <> 'closed' OR `id` IN ({kept}) OR `id` IN ({rejudge})"
-             ).format(d=d, kept=kept_sql, rejudge=rejudge)
-    events = ("SELECT `issue_id` FROM {d}.`dependencies` WHERE `type` = 'parent-child' AND `depends_on_issue_id` IN ({tasks})"
-              ).format(d=d, tasks=tasks)
-    rows = "SELECT `id` FROM {d}.`issues` WHERE `id` IN ({tasks}) OR (`issue_type` = 'event' AND `id` IN ({events}))".format(
-        d=d, tasks=tasks, events=events)
-    closed = "SELECT `id` FROM {d}.`issues` WHERE `status` = 'closed'".format(d=d)
+    # after T; or when the index says it is kept. One UNION of index-friendly branches, joined to the issues once
+    # (the nested IN (... OR ...) form cost 0.30 s on the 9,732-row real-shape project; this form 0.06 s, same ids).
+    # A branch may name an open row (already in) or an id with no issue (the join to the issues drops it).
+    tasks = ("SELECT `id` FROM {d}.`issues` WHERE `status` <> 'closed' "
+             "UNION SELECT `id` FROM {d}.`issues` WHERE `id` IN ({kept}) "
+             "UNION SELECT `id` FROM {d}.`issues` WHERE `status` = 'closed' AND `updated_at` >= '{t}' "
+             "UNION SELECT `issue_id` FROM {d}.`comments` WHERE `created_at` >= '{t}' "
+             "UNION SELECT x.`depends_on_issue_id` FROM {d}.`dependencies` x JOIN {d}.`issues` e ON e.`id` = x.`issue_id` "
+             "WHERE x.`type` = 'parent-child' AND e.`issue_type` = 'event' AND (e.`created_at` >= '{t}' OR e.`updated_at` >= '{t}')"
+             ).format(d=d, t=t, kept=kept_sql)
+    # The rows: the tasks, and the event rows whose parent is one of them. (dolt refuses a CTE that names an earlier
+    # CTE, so the task set is a derived table, written twice.)
+    rows = ("SELECT `id` FROM ({tasks}) a UNION SELECT e.`id` FROM {d}.`issues` e JOIN {d}.`dependencies` x "
+            "ON x.`issue_id` = e.`id` WHERE e.`issue_type` = 'event' AND x.`type` = 'parent-child' "
+            "AND x.`depends_on_issue_id` IN ({tasks})").format(d=d, tasks=tasks)
     q = []
     # ONE statement for the rows: each issue carries its labels, dependencies (with the other side's status),
     # comments and dependent count, by correlated subqueries on the issue_id indexes. The candidate set is
@@ -113,7 +115,7 @@ def _project_queries(pid, db, entry):
               ", '_comments', (SELECT JSON_ARRAYAGG({com}) FROM {d}.`comments` c WHERE c.`issue_id` = i.`id`)"
               ", '_dependents', (SELECT COUNT(*) FROM {d}.`dependencies` z WHERE z.`depends_on_issue_id` = i.`id`))"
               ).format(d=d, dep=dep, com=_json_object(COMMENT_COLUMNS, 'c'))
-    q.append("SELECT '{p}/rows' AS q, JSON_ARRAYAGG({o}) AS j FROM {d}.`issues` i WHERE i.`id` IN ({rows});".format(
+    q.append("SELECT '{p}/rows' AS q, JSON_ARRAYAGG({o}) AS j FROM {d}.`issues` i JOIN ({rows}) r ON r.`id` = i.`id`;".format(
         p=pid, o=nested, d=d, rows=rows))
     # R2 and R3: the guards over the CLOSED rows' comments and labels (a count alone misses a delete plus an add).
     q.append(_guard_query(pid, db))
@@ -121,15 +123,17 @@ def _project_queries(pid, db, entry):
 
 
 def _guard_query(pid, db):
+    """R2/R3: COUNT and BIT_XOR(CRC32) of the CLOSED rows' comments and labels. Each table is joined to the closed
+    issues ONCE (four IN-subqueries cost 0.48 s on the 9,732-row real-shape project; this form 0.10 s, same values)."""
     pid, db = _name(pid), _name(db)
-    closed = "SELECT `id` FROM `{d}`.`issues` WHERE `status` = 'closed'".format(d=db)
     d = '`%s`' % db
     return ("SELECT '{p}/guard' AS q, JSON_ARRAYAGG(JSON_OBJECT('cn', g.`cn`, 'cx', g.`cx`, 'ln', g.`ln`, 'lx', g.`lx`)) AS j FROM "
-            "(SELECT (SELECT COUNT(*) FROM {d}.`comments` WHERE `issue_id` IN ({closed})) AS `cn`, "
-            "(SELECT COALESCE(BIT_XOR(CRC32(`id`)), 0) FROM {d}.`comments` WHERE `issue_id` IN ({closed})) AS `cx`, "
-            "(SELECT COUNT(*) FROM {d}.`labels` WHERE `issue_id` IN ({closed})) AS `ln`, "
-            "(SELECT COALESCE(BIT_XOR(CRC32(CONCAT(`issue_id`, CHAR(0), `label`))), 0) FROM {d}.`labels` "
-            "WHERE `issue_id` IN ({closed})) AS `lx`) g;").format(p=pid, d=d, closed=closed)
+            "(SELECT c.`cn`, c.`cx`, l.`ln`, l.`lx` FROM "
+            "(SELECT COUNT(*) AS `cn`, COALESCE(BIT_XOR(CRC32(c.`id`)), 0) AS `cx` FROM {d}.`comments` c "
+            "JOIN {d}.`issues` i ON i.`id` = c.`issue_id` WHERE i.`status` = 'closed') c, "
+            "(SELECT COUNT(*) AS `ln`, COALESCE(BIT_XOR(CRC32(CONCAT(l.`issue_id`, CHAR(0), l.`label`))), 0) AS `lx` "
+            "FROM {d}.`labels` l JOIN {d}.`issues` i ON i.`id` = l.`issue_id` WHERE i.`status` = 'closed') l) g;"
+            ).format(p=pid, d=d)
 
 
 def build_guard_batch(projects):
