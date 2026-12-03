@@ -1251,6 +1251,148 @@ class WakePathR4Tests(ServerHarness):
         self.assertEqual(1, len(na))
         self.assertEqual('awaiting-first-confirmation', na[0]['reason'])
 
+    def test_r4_should7_k1_agent_metrics_filters_to_target_agent_only(self):
+        """Opus SHOULD-7 (K1): GET /v1/agents/{aid}/wake-metrics returns ONLY target agent's episodes."""
+        import wake_metrics as wm
+        admin, pid, (w_aid, _w_actor, _w_tok), (r_aid, _r_actor, _r_tok), _, _ = self._setup_project_and_agents()
+        mdir = self.service.store.path.parent / 'wake-metrics' / str(pid)
+        wm.record_event(mdir, project=pid, task=f'{pid}-k1-w', agent_id=w_aid, event_kind='assignment',
+                        t_event='2026-12-03T01:00:00Z', episode_id='ep-k1-w')
+        wm.record_event(mdir, project=pid, task=f'{pid}-k1-r', agent_id=r_aid, event_kind='assignment',
+                        t_event='2026-12-03T01:00:00Z', episode_id='ep-k1-r')
+        res = self.request('GET', f'/v1/agents/{w_aid}/wake-metrics', token=admin)
+        self.assertEqual(200, res.status, res.data)
+        self.assertEqual(w_aid, res.data['agent'])
+        self.assertEqual(1, res.data['total_episodes'])
+        self.assertEqual([w_aid], [e['agent_id'] for e in res.data['recent']])
+
+    def test_r4_should7_k3_coordinator_wait_not_awake_excludes_ungranted_stored_project(self):
+        """Opus SHOULD-7 (K3): coordinator wait agent-not-awake reads only granted projects, never ungranted stored ones."""
+        admin, pid1, (_w1_aid, _w1_actor, _w1_tok), _, _, _ = self._setup_project_and_agents()
+        pid2 = self.create_project(admin, 'UngrantedProjK3')
+        # Coordinator agent has [pid1, pid2] stored, but coordinator grant ONLY on pid1
+        r_c = self.request('POST', '/v1/agents', {'name': 'coord-k3', 'projects': [pid1, pid2], 'role': 'worker'}, token=admin)
+        self.assertEqual(201, r_c.status, r_c.data)
+        c_aid = r_c.data['agent']['id']
+        c_tok = r_c.data['credential']['secret']
+        self.assertEqual(200, self.request('PUT', f'/v1/projects/{pid1}/agents/{c_aid}/coordinator', {}, token=admin).status)
+
+        # Worker in pid2 holds an in_progress task and is NOT AWAKE (watch-off)
+        r_w2 = self.request('POST', '/v1/agents', {'name': 'worker-p2-k3', 'projects': [pid2], 'role': 'worker'}, token=admin)
+        self.assertEqual(201, r_w2.status, r_w2.data)
+        w2_actor = r_w2.data['agent']['actor']
+        w2_tok = r_w2.data['credential']['secret']
+        tid2 = f'{pid2}-k3-held'
+        self.backend.state['tasks'][tid2] = {
+            'id': tid2, 'project_id': pid2, 'title': 'Ungranted project task',
+            'status': 'in_progress', 'assignee': w2_actor, 'review_state': 'none',
+        }
+        self.assertEqual(200, self.request('POST', '/v1/agents/me/wake-status', {
+            'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+            'watching': False, 'on_work': 'submit', 'max_wakes_per_hour': 6,
+            'poll_seconds': 30, 'status': 'not-awake', 'reason': 'watch-off',
+            'last_wake_at': None, 'last_wake_fp': None, 'last_tool_at': None,
+        }, token=w2_tok).status)
+
+        w_res = self.request('GET', '/v1/agents/me/wait?form=coordinator', token=c_tok)
+        self.assertEqual(200, w_res.status, w_res.data)
+        self.assertEqual([pid1], w_res.data['projects'])
+        self.assertEqual([], w_res.data['triggers'].get('agent-not-awake') or [],
+                         f'Ungranted project {pid2} must not leak into coordinator wait agent-not-awake')
+
+    def test_r4_n8_k8_parent_symlink_refused_and_k9_flock_exclusive(self):
+        """Opus N8 (K8 + K9): symlinked parent store_dir refused; flock uses exclusive LOCK_EX (contends with LOCK_SH)."""
+        import os, subprocess, sys, tempfile, wake_metrics as wm, wake_status as ws
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            real_root = base / 'real-root'
+            real_root.mkdir(mode=0o700)
+            link_root = base / 'link-root'
+            try:
+                os.symlink(real_root, link_root)
+            except (OSError, NotImplementedError):
+                self.skipTest('os.symlink unavailable')
+            # K8: symlinked parent root must be refused on both wake_status and wake_metrics
+            payload = {
+                'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+                'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 6,
+                'poll_seconds': 30, 'status': 'awake', 'reason': None,
+                'last_wake_at': None, 'last_wake_fp': None, 'last_tool_at': None,
+            }
+            with self.assertRaises(OSError):
+                ws.WakeStatusStore(link_root).write('agent_k8', payload)
+            with self.assertRaises(OSError):
+                wm.record_event(link_root, project='p', task='t1', agent_id='agent_k8', event_kind='assignment')
+            self.assertEqual([], list(real_root.iterdir()), 'Nothing may be written through a symlinked parent')
+
+            # K9: child holds LOCK_SH on sidecar lock file; parent LOCK_EX must raise WakeStatusBusy
+            try:
+                import fcntl as _f
+                has_flock = all(hasattr(_f, a) for a in ('flock', 'LOCK_EX', 'LOCK_SH', 'LOCK_NB', 'LOCK_UN'))
+            except ImportError:
+                has_flock = False
+            if has_flock:
+                store = ws.WakeStatusStore(real_root, lock_budget=0.12)
+                store.write('agent_k9', payload)
+                lock_file = real_root / ws.DIRECTORY / 'agent_k9.lock'
+                helper = (
+                    'import fcntl, sys; '
+                    'f = open(sys.argv[1], "a+b"); '
+                    'fcntl.flock(f.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB); '
+                    'print("LOCKED", flush=True); '
+                    'sys.stdin.read()'
+                )
+                proc = subprocess.Popen([sys.executable, '-c', helper, str(lock_file)],
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+                try:
+                    self.assertEqual('LOCKED', proc.stdout.readline().strip())
+                    with self.assertRaises(ws.WakeStatusBusy):
+                        store.write('agent_k9', dict(payload, status='not-awake', reason='watch-off'))
+                finally:
+                    try:
+                        proc.stdin.close()
+                    except Exception:
+                        pass
+                    proc.wait(timeout=5)
+
+    def test_r4_must2_dir_fd_toctou_swap_resists_redirect(self):
+        """Opus MUST-2 TOCTOU: swapping wake-status dir to a symlink after dir_fd open still writes to original dir."""
+        import os, tempfile, wake_status as ws
+        from unittest.mock import patch
+        if not ws._SUPPORTS_DIR_FD:
+            self.skipTest('dir_fd anchoring unavailable on this platform')
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            decoy = root / 'decoy'
+            decoy.mkdir(mode=0o700)
+            store = ws.WakeStatusStore(root)
+            orig_lock = ws._agent_file_lock
+            swapped = [False]
+
+            from contextlib import contextmanager
+            @contextmanager
+            def swap_after_open(lock_path, budget=ws.LOCK_BUDGET_SECONDS, *, dir_fd=None, leaf_name=None):
+                if not swapped[0]:
+                    ws_dir = root / ws.DIRECTORY
+                    moved = root / (ws.DIRECTORY + '.orig')
+                    os.rename(ws_dir, moved)
+                    os.symlink(decoy, ws_dir)
+                    swapped[0] = True
+                with orig_lock(lock_path, budget, dir_fd=dir_fd, leaf_name=leaf_name):
+                    yield
+
+            payload = {
+                'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+                'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 6,
+                'poll_seconds': 30, 'status': 'awake', 'reason': None,
+                'last_wake_at': None, 'last_wake_fp': None, 'last_tool_at': None,
+            }
+            with patch.object(ws, '_agent_file_lock', swap_after_open):
+                store.write('agent_toctou', payload)
+            self.assertTrue(swapped[0])
+            self.assertEqual([], list(decoy.iterdir()), 'TOCTOU symlink target must receive zero files')
+            self.assertTrue((root / (ws.DIRECTORY + '.orig') / 'agent_toctou.json').is_file())
+
 
 if __name__ == '__main__':
     unittest.main()
