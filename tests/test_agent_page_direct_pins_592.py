@@ -123,18 +123,19 @@ class DirectPins(attention.EndpointAttentionTests):
         for case, total, claimable in (('ends', 3, True), ('over the bound, enough claimable', bound + 1, True),
                                        ('over the bound, none claimable', bound + 1, False)):
             with self.subTest(case):
-                def page(offset):
+                def page(offset, whole=False):
                     offset = int(offset)
-                    count = min(http_service.MAX_PAGE, total - offset)
+                    # `work --whole` answers up to its own bound in one read (r4b); a plain page is MAX_PAGE rows.
+                    count = min(bound + 1 if whole else http_service.MAX_PAGE, total - offset)
                     items = [row(offset + i, claimable) for i in range(count)]
                     following = offset + count if offset + count < total else None
                     return {'items': items, 'total': total, 'next_offset': following}
 
                 def run(action, project_id, actor, args, *rest, **kwargs):
-                    return page(args[args.index('--offset') + 1])
+                    return page(args[args.index('--offset') + 1], '--whole' in args)
 
                 def over_rows(root, name, actor, args, rows, authority_config=None, authority_state=None):
-                    return page(args[args.index('--offset') + 1])
+                    return page(args[args.index('--offset') + 1], '--whole' in args)
                 with patch.object(self.backend, '_run', side_effect=run):
                     worked = self.backend.review_queue(self.project, stop_if_over_bound=True)
                 import endpoint

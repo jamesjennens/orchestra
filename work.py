@@ -9,6 +9,10 @@ from review_state import RECONCILIATION_STATE, next_actor, active_work
 CONTRACT_VERSION = 'cli-contract-v1'
 WORK_STATES = ['none','awaiting-review','changes-requested','awaiting-integration','held','integrated','reconciliation-needed','legacy-review-ready','withdrawn','superseded','error']
 WORK_LIMIT_MIN, WORK_LIMIT_MAX = 1, 100
+#: kittrial-5bb.592 r4: `work --whole` returns the queue from --offset in ONE read, up to this many rows (the web
+#: service's bound, QUEUE_MAX_PAGES x MAX_PAGE), with next_offset when more remain. Each `work` call re-exports and
+#: recomputes the whole project, so the service's ten 100-row pages cost ten processes for one answer.
+WORK_WHOLE_MAX = 1000
 WORK_OFFSET_MIN = 0
 
 #: Issue types that are project scaffolding or records, never ordinary claimable
@@ -533,7 +537,7 @@ def help_requested(args):
 def help_payload(action='work'):
     """Machine-readable help returned through the normal JSON envelope on exit 0."""
     usage = {
-        'work': 'work [--mine | --owner ACTOR] [--state STATE] [--claimable] [--limit N] [--offset N] '
+        'work': 'work [--mine | --owner ACTOR] [--state STATE] [--claimable] [--limit N | --whole] [--offset N] '
                 '[--handoff-limit N] [--handoff-offset N] [--ref-limit N] [--ref-offset N] [--json]'
                 ' | work lanes [--idle-minutes N] [--limit N] [--offset N] [--json]'
                 ' | work summary TASK [TASK ...] [--json]',
@@ -555,6 +559,7 @@ def help_payload(action='work'):
         import lanes
         payload['limits'] = {
             'limit': '%d..%d' % (WORK_LIMIT_MIN, WORK_LIMIT_MAX),
+            'whole': 'up to %d rows in one read' % WORK_WHOLE_MAX,
             'offset': '>= %d' % WORK_OFFSET_MIN,
             'handoff-limit': '%d..%d' % (WORK_LIMIT_MIN, WORK_LIMIT_MAX),
             'handoff-offset': '>= %d' % WORK_OFFSET_MIN,
@@ -760,6 +765,9 @@ def help_options(action):
                                                    'requirement records (the requirement/brd-section labels) '
                                                    'and record anchors'},
             {'flag': '--limit N', 'description': 'page size %d..%d (default 20)' % (WORK_LIMIT_MIN, WORK_LIMIT_MAX)},
+            {'flag': '--whole', 'description': 'one read of the queue from --offset, up to %d rows, with next_offset '
+                                               'when more remain (instead of --limit; for a reader that needs the '
+                                               'whole queue, such as the web service)' % WORK_WHOLE_MAX},
             {'flag': '--offset N', 'description': 'page offset >= %d (default 0)' % WORK_OFFSET_MIN},
             {'flag': '--handoff-limit N', 'description': 'pending handoff requests per task %d..%d (default 20)' % (WORK_LIMIT_MIN, WORK_LIMIT_MAX)},
             {'flag': '--handoff-offset N', 'description': 'pending handoff offset >= %d (default 0)' % WORK_OFFSET_MIN},
@@ -918,7 +926,11 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
     group=parser.add_mutually_exclusive_group();group.add_argument('--mine',action='store_true');group.add_argument('--owner')
     parser.add_argument('--state',choices=WORK_STATES)
     parser.add_argument('--claimable',action='store_true')
-    parser.add_argument('--limit',type=int,default=20);parser.add_argument('--offset',type=int,default=0)
+    # kittrial-5bb.592 r4 (codexrev S1): --limit and --whole exclude each other through argparse itself, so an
+    # abbreviation argparse accepts ('--lim') is refused as the full spelling is.
+    page=parser.add_mutually_exclusive_group()
+    page.add_argument('--limit',type=int,default=20);page.add_argument('--whole',action='store_true')
+    parser.add_argument('--offset',type=int,default=0)
     parser.add_argument('--handoff-limit',type=int,default=20);parser.add_argument('--handoff-offset',type=int,default=0)
     parser.add_argument('--ref-limit',type=int,default=20);parser.add_argument('--ref-offset',type=int,default=0)
     parser.add_argument('--proposal-limit',type=int,default=20);parser.add_argument('--proposal-offset',type=int,default=0)
@@ -938,6 +950,10 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
     from lifecycle_voids import Snapshot, snapshot
     if journal is not None and not isinstance(rows,Snapshot):
         rows=snapshot(rows,journal)
+    if a.whole:
+        page_size=WORK_WHOLE_MAX
+    else:
+        page_size=a.limit
     if not WORK_LIMIT_MIN<=a.limit<=WORK_LIMIT_MAX or a.offset<WORK_OFFSET_MIN or not WORK_LIMIT_MIN<=a.handoff_limit<=WORK_LIMIT_MAX or a.handoff_offset<WORK_OFFSET_MIN:
         raise ValueError('Invalid work page: --limit and --handoff-limit must be %d..%d; '
                          '--offset and --handoff-offset must be >= %d' % (WORK_LIMIT_MIN,WORK_LIMIT_MAX,WORK_OFFSET_MIN))
@@ -1389,7 +1405,7 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
         coverage+=' Malformed issue rows: %s.'%(', '.join(malformed_named))
     if unparseable_count:
         coverage+=' %d unparseable issue row(s).'%unparseable_count
-    result={'owner':owner,'total':len(items),'items':items[a.offset:a.offset+a.limit],'next_offset':a.offset+a.limit if a.offset+a.limit<len(items) else None,
+    result={'owner':owner,'total':len(items),'items':items[a.offset:a.offset+page_size],'next_offset':a.offset+page_size if a.offset+page_size<len(items) else None,
             'coverage':coverage}
     # Additive (kittrial-5bb.352): the project's claiming setting this page was built
     # with, and the sentence an empty listing carries under `assigned` so a reader (and

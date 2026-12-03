@@ -6020,67 +6020,68 @@ class EndpointBackend:
             return {'tasks': [], 'complete': True}
         owner = ['--owner', caller_arg(actor, 'actor')]
         rows = []
-        offset = 0
-        complete = False
-        for _ in range(self.QUEUE_MAX_PAGES):
-            page = self._run('work', project_id, self.actor_namespace + '/read',
-                             owner + ['--limit', str(MAX_PAGE), '--offset', str(offset), '--json'])
-            if not isinstance(page, dict):
-                raise uncertain('Canonical work queue returned an unexpected shape')
-            from claim_limit import actor_holds
-            for row in page.get('items') or []:
-                if not isinstance(row, dict) or not actor_holds(row.get('owner'), actor):
-                    continue
-                rows.append(dict({'id': row.get('task'), 'title': row.get('title'), 'status': row.get('status'),
-                                  'assignee': row.get('owner'), 'review_state': row.get('review_state'),
-                                  'contribution_id': row.get('contribution_id'),
-                                  # The canonical open-item count, so the move sentence's N
-                                  # matches the `work` row (kittrial-5bb.249).
-                                  'pending_review_items': row.get('pending_review_items')},
-                                 **self._attention_fields(row)))
-            offset = page.get('next_offset')
-            if offset is None:
-                complete = True
-                break
+        # kittrial-5bb.592 r4: one `work --whole` read, not one process per 100-row page.
+        page, complete = self._whole_queue(project_id, owner)
+        from claim_limit import actor_holds
+        for row in page.get('items') or []:
+            if not isinstance(row, dict) or not actor_holds(row.get('owner'), actor):
+                continue
+            rows.append(dict({'id': row.get('task'), 'title': row.get('title'), 'status': row.get('status'),
+                              'assignee': row.get('owner'), 'review_state': row.get('review_state'),
+                              'contribution_id': row.get('contribution_id'),
+                              # The canonical open-item count, so the move sentence's N
+                              # matches the `work` row (kittrial-5bb.249).
+                              'pending_review_items': row.get('pending_review_items')},
+                             **self._attention_fields(row)))
         return {'tasks': rows, 'complete': complete}
 
+    def _whole_queue(self, project_id, filters=(), read=None):
+        """The canonical ``work`` queue in ONE endpoint read (kittrial-5bb.592 r4).
+
+        Each ``work`` call is a new endpoint process that re-exports the project and recomputes the whole queue,
+        so walking it 100 rows at a time cost one process per page: 5 for a 450-row project, on every read of the
+        Agents page, My work and an agent's next step. ``work --whole`` answers every row from the offset up to its
+        own bound in one call. The service keeps its own bound, QUEUE_MAX_PAGES x MAX_PAGE rows: the rows past it
+        are dropped and the read reports ``complete: false``, as the page walk did when it reached its bound.
+        """
+        # kittrial-5bb.592 r5: ``read(args)`` answers the same `work` read from the direct read's rows; the bound and
+        # the completeness rules below are then the same for both paths.
+        args = list(filters) + ['--whole', '--offset', '0', '--json']
+        page = read(args) if read is not None else self._run('work', project_id, self.actor_namespace + '/read', args)
+        if not isinstance(page, dict):
+            raise uncertain('Canonical work queue returned an unexpected shape')
+        bound = self.QUEUE_MAX_PAGES * MAX_PAGE
+        items = page.get('items') or []
+        # codexrev S2: a page whose own fields disagree is incomplete. A declared total above the rows it carries
+        # (an empty page at offset 0 declaring 1,500, say) with no next_offset is not "everything".
+        total = page.get('total')
+        consistent = not isinstance(total, int) or isinstance(total, bool) or total <= len(items)
+        complete = page.get('next_offset') is None and len(items) <= bound and consistent
+        return dict(page, items=items[:bound]), complete
+
     def review_queue(self, project_id, stop_if_over_bound=False):
-        """The canonical ``work`` queue (review projection per task), fully paged.
+        """The canonical ``work`` queue (review projection per task), in one read up to the service's bound.
+
+        ``stop_if_over_bound`` is kept for its callers: with one read there is no later page to stop before.
 
         ``work`` already applies the kit's own rules: structured review wins over
         legacy labels, a closed task stays listed only while its review is active,
         and rows come highest-attention first.
         """
-        return self._paged_queue(project_id, lambda args: self._run('work', project_id, self.actor_namespace + '/read',
-                                                                    args), stop_if_over_bound)
+        return self._paged_queue(project_id, None, stop_if_over_bound)
 
     def _paged_queue(self, project_id, read_page, stop_if_over_bound):
-        """The paging loop over `work` pages (``read_page(args)``), shared by the work path and the direct read
-        (kittrial-5bb.592 r5) so the two page and stop alike."""
+        """The queue from one `work --whole` read (``read_page(args)``, or the endpoint when None), shared by the work
+        path and the direct read (kittrial-5bb.592 r5) so the two read, bound and judge completeness alike.
+        ``stop_if_over_bound`` is kept for its callers: with one read there is no later page to stop before."""
         items = []
         warnings = []
-        offset = 0
-        complete = False
-        for _ in range(self.QUEUE_MAX_PAGES):
-            page = read_page(['--limit', str(MAX_PAGE), '--offset', str(offset), '--json'])
-            if not isinstance(page, dict):
-                raise uncertain('Canonical work queue returned an unexpected shape')
-            for row in page.get('items') or []:
-                item = self._queue_item_from_row(project_id, row, warnings)
-                if item is not None:
-                    items.append(item)
-            offset = page.get('next_offset')
-            if offset is None:
-                complete = True
-                break
-            # Over-bound single-agent reads recover own tasks separately. Stop
-            # once claimable suggestions fill; a review-heavy first page must
-            # not hide all unclaimed work. Keep the same bounded page walk.
-            claimable = sum(item.get('claimable') is True for item in items)
-            if (stop_if_over_bound and type(page.get('total')) is int
-                    and page['total'] > self.QUEUE_MAX_PAGES * MAX_PAGE
-                    and claimable >= min(AGENT_CLAIMABLE_LIMIT, AGENT_ACTION_LIMIT)):
-                break
+        # kittrial-5bb.592 r4: one `work --whole` read, not one process per 100-row page.
+        page, complete = self._whole_queue(project_id, read=read_page)
+        for row in page.get('items') or []:
+            item = self._queue_item_from_row(project_id, row, warnings)
+            if item is not None:
+                items.append(item)
         items.sort(key=queue_order)
         return {'items': items, 'complete': complete, 'warnings': sorted(warnings)}
 
@@ -6622,6 +6623,7 @@ class RouteContext:
 
 
 ROUTES = []
+WRITE_METHODS = ('POST', 'PUT', 'PATCH', 'DELETE')
 #: The routes that read their own body as a stream (kittrial-5bb.370): the task-file upload
 #: only. Every other route's body is read whole, bounded by ``max_body``, before it runs.
 STREAMED = set()
@@ -6993,6 +6995,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                 raise forbidden('Credential scope does not permit this operation')
             status, response = getattr(self, name)(ctx)
             if status is not None:              # None: the route sent its own answer (a file download)
+                if status < 400 and method in WRITE_METHODS and ctx.principal is not None:
+                    self.service.complete_activity(ctx.principal)
                 self._send_json(status, response)
         except HttpError as error:
             self._note_denied(error, request_id)
@@ -7301,11 +7305,12 @@ class ApiHandler(BaseHTTPRequestHandler):
         auth_source = None
         if not anonymous:
             self._principal, auth_source = self._authenticate()
-            if csrf and method in ('POST', 'PUT', 'PATCH', 'DELETE'):
+            if csrf and method in WRITE_METHODS:
                 if auth_source == 'cookie':
                     supplied = self.headers.get('X-CSRF-Token')
                     if not isinstance(supplied, str) or not secrets.compare_digest(
                             supplied, self._principal.csrf or ''):
+                        self.service.discard_deferred_activity(self._principal)
                         raise forbidden('CSRF token missing or invalid')
         return payload, auth_source
 
@@ -7377,7 +7382,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                     break
         if not token:
             raise unauthenticated()
-        return self.service.authenticate(token, source=self._source()), source
+        defer_activity = self.command in WRITE_METHODS
+        return self.service.authenticate(token, source=self._source(), defer_activity=defer_activity), source
 
     def _note_denied(self, error, request_id):
         if getattr(self, '_audited_refusal', False):
@@ -7388,6 +7394,12 @@ class ApiHandler(BaseHTTPRequestHandler):
         principal = getattr(self, '_principal', None)
         try:
             with self.service.store.lock:
+                # kittrial-5bb.592 r2 (unsaved-wedge, Neon's trigger): choose the current image before the audit
+                # entry, as the route refusal path does, so its save is not made against a superseded one.
+                try:
+                    self.service.store.refresh_authority(reload=True)
+                except HttpError:
+                    pass
                 self.service.audit(request_id, principal, 'authorization', 'denied',
                                    reason=error.code)
                 self.service.store.save_soon('the audit entry of a refusal')
@@ -7566,17 +7578,24 @@ class ApiHandler(BaseHTTPRequestHandler):
             # creation) say what was refused; the error code stays first. A refusal marked
             # ``quiet_audit`` is a repeat its route has already audited once in this window (the
             # first-check report's 429s, kittrial-5bb.444 review B2): it is answered, not logged again.
-            if not getattr(error, 'quiet_audit', False):
-                self.service.audit(ctx.request_id, ctx.principal, route_name,
-                                   'denied' if error.status in (401, 403) else 'rejected',
-                                   project_id=project_id,
-                                   reason=error.code if refused_reason is None else '%s: %s' % (error.code, refused_reason))
+            with self.service.store.lock:
+                try:
+                    # The mutation boundary has unwound. Choose the current
+                    # image before staging this separate refusal audit entry.
+                    self.service.store.refresh_authority(reload=True)
+                except HttpError:
+                    # An older unsaved narrowing or audit keeps its refusal and
+                    # remains the service's outstanding state.
+                    pass
+                if not getattr(error, 'quiet_audit', False):
+                    self.service.audit(ctx.request_id, ctx.principal, route_name,
+                                       'denied' if error.status in (401, 403) else 'rejected',
+                                       project_id=project_id,
+                                       reason=error.code if refused_reason is None else '%s: %s' % (error.code, refused_reason))
+                # A refusal remains the answer if its audit cannot be saved now.
+                self.service.store.save_soon('the audit entry of a refusal')
             if not audit_success:
                 self._audited_refusal = True
-            # The refusal is the answer whether or not its audit entry can be saved now
-            # (kittrial-5bb.156): nothing was carried out, so a lock wait that runs out here
-            # must not turn it into "cannot say". The entry is written with the next save.
-            self.service.store.save_soon('the audit entry of a refusal')
             raise
         except Exception as error:
             self.service.idempotency_release(digest)
@@ -18259,6 +18278,10 @@ class _WatchedWriter:
         return getattr(self._inner, name)
 
 
+class _StopServing(Exception):
+    """Leave the serve loop after the main thread receives SIGTERM."""
+
+
 class GuardedServer(ThreadingHTTPServer):
     """One thread per connection, with what an open port needs (kittrial-5bb.163 review).
 
@@ -18290,6 +18313,7 @@ class GuardedServer(ThreadingHTTPServer):
     TIMEOUT_MARGIN = 2.0
     TLS_LINE_EVERY = 5.0
     ADDRESS_LINE_EVERY = 60.0
+    stop_requested = False
 
     def __init__(self, *args, **kwargs):
         # Before the base class binds: when the bind fails it closes the server, and
@@ -18531,6 +18555,11 @@ class GuardedServer(ThreadingHTTPServer):
         # bind fails): nothing here may need a field that is made later.
         self._stopping.set()
         super().server_close()
+
+    def service_actions(self):
+        if self.stop_requested:
+            raise _StopServing()
+        super().service_actions()
 
 
 def quiet_memory_errors():
@@ -19016,12 +19045,27 @@ def main(argv=None):
           % (args.host, httpd.server_address[1], args.backend,
              'off' if args.no_web else args.web_root))
     quiet_memory_errors()
+    import signal
+
+    def request_stop(_signum, _frame):
+        httpd.stop_requested = True
+
+    previous_term = None
     try:
+        if threading.current_thread() is threading.main_thread():
+            previous_term = signal.signal(signal.SIGTERM, request_stop)
         httpd.serve_forever()
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, _StopServing):
         pass
     finally:
-        httpd.server_close()
+        try:
+            httpd.server_close()
+        finally:
+            try:
+                service.stop_activity()
+            finally:
+                if previous_term is not None:
+                    signal.signal(signal.SIGTERM, previous_term)
     return 0
 
 

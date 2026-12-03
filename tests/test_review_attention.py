@@ -598,7 +598,8 @@ class EndpointTests(Shared, fixes.EndpointCase):
         self.backend._run = recording
         heron = self.next('Heron')
         self.assertEqual([kind for kind, _ in kinds(heron)], ['review-recommended', 'to-review', 'claimable-task'])
-        self.assertEqual(calls, [('work', ['--limit', '100', '--offset', '0', '--json'])])
+        # kittrial-5bb.592 r4: still one work read, now the whole queue in one page (--whole).
+        self.assertEqual(calls, [('work', ['--whole', '--offset', '0', '--json'])])
 
 
 if __name__ == '__main__':

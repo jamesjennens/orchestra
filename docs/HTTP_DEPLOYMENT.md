@@ -1209,30 +1209,63 @@ stopped half way through is finished or removed with the same two commands
     "retired"}`, shown on the name like any other refusal, with no link. The service
     reads that from the root itself (no endpoint process, no lock).
   - The digest is the service's own. It is not part of the project view any reader gets.
-- **The last-use stamp of a request does not wait a minute** (kittrial-5bb.156). Every
-  authenticated request stamps the session's (or credential's, and agent's) last use
-  and saves the state, because the endpoint checks a session's idle deadline against
-  the file. That save waits 5 seconds for the lock the first time; when the lock cannot
-  be had the stamp stays in memory, the request goes on, and until a save succeeds every
-  further request tries once without waiting (log: `busy: a last-use stamp was not
-  saved ...`, once, then `The state is saved again ...`). What follows from a stamp that
-  is only in memory, both ways:
-  - If the service stops before the next save, the last use is lost and the session
-    reads as idle sooner after the restart. That is the safe side. Nothing lets a
-    session live past its deadline: the service decides from its own memory first, where
-    a deadline that has passed refuses the request whatever is unsaved.
-  - A live session is not refused as idle by the endpoint because of it. A read does not
-    carry the session to the endpoint. A write that does is not sent until the state is
-    saved: the service saves first (waiting up to the full minute) and, when the lock
-    still cannot be had, answers 503 `busy`, "not completed", having sent nothing (log:
-    `busy: the state could not be saved before ACTION was sent to the endpoint, so it was
-    not sent`). So the longest a stamp stays unsaved is until the next request after the
-    lock is free, and never past a write that reaches the endpoint.
-  What this does NOT change, while the lock is held: only a read the service answers by
-  itself is answered at once. A read that needs the endpoint still waits for the
-  endpoint's own wait (up to 60 seconds) and is then answered 503 `busy`, as before.
-  And a request that arrives while a write or a log-in is itself waiting for the lock
-  queues behind it in the service (a read was seen to wait 54 seconds that way).
+- **Authentication activity is saved at most once per 60-second stamp window** for
+  each live session or credential under ordinary operation (kittrial-5bb.592).
+  A credential's first use can be saved immediately. A due activity stamp travels
+  with a state-changing route's save when one is available. A read or a successful
+  replay can try an optional save without waiting for the state file lock. Agent
+  presence in the serving process uses the latest successful in-memory observation.
+  Other processes and a restart
+  read the durable observation.
+  - The service and the canonical endpoint use the same durable session deadlines.
+    A pending observation never authorizes a request. If a stamp cannot be saved or
+    is lost in a crash, the session can expire earlier. A clean shutdown gives any
+    still-live observations one final bounded attempt and uses each observation's
+    timestamp.
+  - Linux checks a stable, pinned file generation with a stat. The generation is
+    the file's device, inode, mtime, ctime and size, so an in-place overwrite that
+    puts the mtime back is still seen (unless it lands in the same kernel clock
+    tick, a few milliseconds, as the previous write). If the file changes, the service checks the
+    new generation under the state file's lock before using it. Windows and macOS
+    read the file without the lock, one bounded read at a time, relying on the
+    atomic replace every kit writer uses (msvcrt has no shared lock, so a locked read
+    there waited on every writer). There, both sides of the "did the file change while
+    it was read" check come from the same call, an open handle's fstat: from Python
+    3.12 a Windows path stat and a handle fstat report different ctimes for the same
+    file (kittrial-5bb.592 r3). On Windows a replace that meets a reader's open
+    handle is retried for up to 2 seconds; if it is still refused the change stays in
+    memory, unsaved, and the request answers busy, so a write is never lost. A saved
+    revocation is seen by the next authentication in another service process.
+  - A request is checked against the file it began on. If another process saves
+    while a route runs, a read (GET, HEAD) loads the newer file and runs again, at
+    most twice more; a write answers busy and changes nothing (kittrial-5bb.592 r3).
+  - A save based on an older generation fails. If this process then holds unsaved
+    changes (a refusal's audit entry, or a narrowing whose save failed), the next
+    request reconciles them onto the newer file instead of answering 503 until a
+    restart (kittrial-5bb.592 r2). It carries over only appended audit entries and
+    narrowings: a flag such as revoked, disabled or archived set, enabled cleared, an
+    entry removed (a session, a credential, an invite, a reset token, a membership), a
+    role lowered, an item removed from a list. Removing a field of a record is never
+    carried (r3). Appended audit entries are this process's own objects, so two equal
+    entries are both kept; a process that started before the file existed reconciles
+    onto the first file another process wrote. A use stamp is carried
+    only onto a record the newer file still has live, and never moves a deadline past
+    the newer file's. Anything else it held, such as a session or credential the newer
+    file does not have, is dropped. One `state.reconcile` audit event and a line on
+    stderr name what was dropped. Where both changed the same value, the narrower one
+    is kept.
+  - Under failing saves an active session now ends at its durable deadline, where
+    base kept it alive in memory. A wall clock stepped back lowers the session's raw
+    last-use time in memory at once and tries to save it, also for a write request's
+    stamp; until it is saved it stays due, and a reload keeps it. So idle time counts
+    from the real use. A stamp taken before another process lowered that time only
+    ever narrows it, even once the clock has passed the stamp again (r3). A cookie write refused for its
+    CSRF token does not count as a use.
+    The private host notes adapter also checks the current generation before each
+    operation and each wait read.
+  - Authority saves and the existing audit and first-credential-write records keep
+    their own persistence rules. The canonical endpoint still checks durable live
+    authority before an effect. Login and mutation saves can wait for the state lock.
 - **The server's configuration file cannot be read** (kittrial-5bb.156). Every failure
   to read `deployment.private.json` is one fault of the server: the file is not there,
   is not a regular file (a directory, a dangling link, a FIFO: refused at once, the
@@ -3975,18 +4008,16 @@ line separately and unconfined.
   agent with changes requested, a contribution awaiting review or a blocker was told
   there was nothing to do. The agent's own tasks now come from the canonical `work`
   view. Complete unfiltered snapshots supply own states and claimable suggestions
-  with one canonical `work` command per page (100 rows), without `bd list`. On the
-  single-agent route, an incomplete snapshot falls back to paged owner-filtered
-  work so tasks beyond the project snapshot bound are recovered. When the first
-  page's total exceeds the 1,000-row bound, stop once there are enough claimable
-  suggestions to fill the 50-action list (`AGENT_ACTION_LIMIT`). If the first page
-  fills them, 250 own tasks need three owner pages, four work commands in total. A
-  first page filled by other people's review states continues paging for claimable
-  suggestions, up to ten pages (1,000 rows). When those ten pages still hold fewer
-  than 50 claimable suggestions the snapshot stays incomplete, and the single-agent
-  route adds up to ten owner-filtered pages to recover its own tasks: at most
-  twenty `work` commands in all (250 own tasks after ten unfiltered pages cost
-  thirteen). Owner-filtered recovery also stops at 1,000 rows;
+  from ONE canonical `work --whole` command per project (kittrial-5bb.592 r4), up to
+  the 1,000-row bound, without `bd list`. Each `work` command is a new endpoint
+  process that re-exports the project and recomputes its whole queue, so the earlier
+  walk of 100-row pages cost one process per page (five for a 450-row project, on
+  every Agents page, My work and next-step read). On the single-agent route, an
+  incomplete snapshot (more than 1,000 rows) falls back to one owner-filtered
+  `work --whole` read, so tasks beyond the project snapshot bound are recovered: at
+  most two `work` commands in all (250 own tasks after a full unfiltered read cost
+  two, where the page walk cost thirteen). The claimable suggestions to fill the
+  50-action list (`AGENT_ACTION_LIMIT`) come from the rows that one read carries. Owner-filtered recovery also stops at 1,000 rows;
   its counts are lower bounds when more remain. Owner lists reuse the bounded
   unfiltered snapshot and can under-count own tasks beyond it. In-process projects cost one
   snapshot read. `snapshot_truncated` marks incomplete project suggestions/counts;
@@ -4351,13 +4382,14 @@ existed.
 
 To change them, edit the private office JSON named by `--config` (or, where the web service
 is run by a unit of its own, the two flags in its `ExecStart`) and restart the service. A
-session that is already signed in is not rewritten: it keeps the deadlines it was issued
-with, and the next sign-in carries the new ones. The idle deadline is refreshed by every
-authenticated request; the absolute deadline is never extended by use.
+session that is already signed in keeps the deadlines it was issued with. The next
+sign-in carries the new ones. A successful authentication can refresh the idle
+deadline at the 60-second activity cadence, up to the absolute limit.
 
 `GET /v1/sessions/current` answers a browser session with the window and its own deadlines:
-`idle_seconds`, `absolute_seconds`, `idle_expires_at` (the idle window from this session's
-last authenticated request) and `absolute_expires_at` (which no use extends). A worker or
+`idle_seconds`, `absolute_seconds`, `idle_expires_at` (the usable durable idle deadline)
+and `absolute_expires_at` (which no use extends). During healthy use the idle deadline
+can be up to 60 seconds earlier than one computed from the latest request. A worker or
 agent credential has no browser session and the answer carries none of those fields, exactly
 as before.
 
@@ -4366,9 +4398,9 @@ session read, and `keepAliveWhileVisible({intervalMs, warnMs})` repeats it only 
 `document.visibilityState === 'visible'` (a hidden tab makes no request), stops on a
 sign-out and on an expired session's `401`, and dispatches `orchestra:session-idle-warning`
 (a `CustomEvent` on the document, with `idleSeconds`, `idleExpiresAt` and `remainingSeconds`)
-shortly before the idle deadline it last heard about. That warning is for the case where the
-touches stop reaching the service; while they do arrive, the session simply stays alive. The
-agent set-up wizard is what uses it (kittrial-5bb.329).
+shortly before the idle deadline it last heard about. The browser touches once per
+half idle window, at least 150 seconds apart, so a healthy touch can persist its stamp
+before the usable deadline. The agent set-up wizard uses this check (kittrial-5bb.329).
 
 ## Password rule
 

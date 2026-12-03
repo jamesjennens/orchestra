@@ -1989,7 +1989,7 @@ def help_requested(args):
 
 
 _COMMAND_HELP_USAGE = {
-    'work': 'work [--mine | --owner ACTOR] [--state STATE] [--claimable] [--limit N] [--offset N] '
+    'work': 'work [--mine | --owner ACTOR] [--state STATE] [--claimable] [--limit N | --whole] [--offset N] '
             '[--handoff-limit N] [--handoff-offset N] [--ref-limit N] [--ref-offset N] [--json]'
             ' | work lanes [--idle-minutes N] [--limit N] [--offset N] [--json]'
                 ' | work summary TASK [TASK ...] [--json]',
