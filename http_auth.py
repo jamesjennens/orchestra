@@ -3125,7 +3125,7 @@ class Service:
     # agent on its next request. ``working_directory`` is a free-text hint for the
     # owner's own machine; the server stores it and never reads it, and only the owner
     # (or a superuser) ever receives it in a response.
-    def agent_approves(self, agent_id, project_id, moment=None):
+    def agent_approves(self, agent_id, project_id, moment=None, *, credential_ids=None):
         """Whether a live credential of the agent may approve in the project now: it holds the
         coordinator grant there and its account is a coordinator or an owner (kittrial-5bb.209).
 
@@ -3137,15 +3137,18 @@ class Service:
             # Candidate 1112a: .521's one request moment (``moment``), judged by .560's agent_grant_effective.
             return http_authority.agent_grant_effective(self.state, agent_id, project_id,
                                                         self._expiry_now() if moment is None else moment,
-                                                        self._raw_now())
+                                                        self._raw_now(), credential_ids=credential_ids)
 
-    def agent_review_standing(self, agent_id, project_id, moment=None):
+    def agent_review_standing(self, agent_id, project_id, moment=None, *, credential_ids=None):
         """``(may_review, owner_approves)`` for one agent in one project, from live state.
 
         ``may_review``: a live credential of the agent holds the reviews capability there
         (its scope, capped by its owner's current role). ``owner_approves``: the agent's
         owner can approve in that project. Used to decide which review work an agent is
         shown (kittrial-5bb.115); it grants nothing.
+
+        The page can supply candidate IDs from its roster scan. Their records are
+        resolved under the same lock as the live agent and owner.
         """
         from http_authority import credential_capabilities
         with self.store.lock:
@@ -3159,7 +3162,9 @@ class Service:
             role = self.state.get('memberships', {}).get(project_id, {}).get(owner['id'])
             approves = bool(owner.get('superuser')) or CAP_APPROVE in ROLE_CAPABILITIES.get(role, frozenset())
             moment = self._expiry_now() if moment is None else moment
-            for credential in self.state.get('credentials', {}).values():
+            credentials = (self.state.get('credentials', {}).values() if credential_ids is None
+                           else self._roster_credentials(agent, credential_ids))
+            for credential in credentials:
                 if not isinstance(credential, dict) or credential.get('agent_id') != agent_id or \
                         credential.get('revoked') or credential.get('expires_at', 0) <= moment:
                     continue
@@ -4850,14 +4855,15 @@ class Service:
         with self.store.lock:
             return http_authority.worker_credential_of_same_person(self.state, agent_id, name, project_id)
 
-    def by_agent_approval(self, project_id, agent_id, author, assignee, names=None):
+    def by_agent_approval(self, project_id, agent_id, author, assignee, names=None, *, credential_ids=None):
         """``(setting, decision)``: the project's agent-approval setting and
         :func:`http_authority.by_agent_approval` for agent ``agent_id``, read under ONE hold of the
         store lock against the expiry clock (kittrial-5bb.560)."""
         with self.store.lock:
             return (http_authority.agent_approval_mode(self.state, project_id),
                     http_authority.by_agent_approval(self.state, project_id, agent_id, author, assignee,
-                                                     self._expiry_now(), names=names, raw_now=self._raw_now()))
+                                                     self._expiry_now(), names=names, raw_now=self._raw_now(),
+                                                     credential_ids=credential_ids))
 
     def _end_coordinator_grants(self, agent, project_ids, principal, request_id, reason):
         """Delete the agent's coordinator AND release grants in each of ``project_ids``.
@@ -5823,8 +5829,9 @@ class Service:
                 agents = [a for a in agents if self.agent_scopes(
                     a, moment=moment, credentials=self._roster_credentials(a, credential_ids[a['id']]))[1] != 'set']
             agents.sort(key=lambda a: a['id'])
-            items = self._roster_views(agents[offset:offset + limit], principal, credential_ids, moment)
-            return items, len(agents), multiple_owners
+            page = agents[offset:offset + limit]
+            items = self._roster_views(page, principal, credential_ids, moment)
+            return items, len(agents), multiple_owners, {agent['id']: credential_ids[agent['id']] for agent in page}
 
     def get_agent(self, principal, agent_id, moment=None):
         with self.store.lock:

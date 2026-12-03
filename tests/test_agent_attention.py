@@ -746,7 +746,7 @@ class EndpointAttentionTests(fixes.EndpointCase):
                 ('expired key', 'owner', {'expires_at': moment}, {}, {}, (False, True, False)),
                 ('raw-expired key', 'owner', {'agent_raw_expires_at': service._raw_now()}, {}, {},
                  (True, True, False)),
-                ('key too old', 'owner', {'created_at': '2000-01-01T00:00:00Z'}, {}, {},
+                ('key too old', 'owner', {'agent_written_raw': 0}, {}, {},
                  (True, True, False)),
                 ('read-only scope', 'owner', {'scopes': ['read']}, {}, {}, (False, True, True)),
                 ('carrier-only scope', 'owner', {'scopes': ['nudges']}, {}, {}, (False, True, False)),

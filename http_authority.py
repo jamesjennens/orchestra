@@ -633,7 +633,7 @@ def _finite_clock(value):
     return type(value) is not bool and isinstance(value, (int, float)) and math.isfinite(value)
 
 
-def agent_grant_effective(state, agent_id, project_id, now, raw_now=None):
+def agent_grant_effective(state, agent_id, project_id, now, raw_now=None, *, credential_ids=None):
     """Whether a live credential of the agent may approve in the project at ``now``: it holds the
     coordinator grant there and its account is a coordinator or an owner (kittrial-5bb.209).
 
@@ -643,7 +643,8 @@ def agent_grant_effective(state, agent_id, project_id, now, raw_now=None):
     366-day read cap, issued to
     another account than the agent's owner, or an agent key whose ``agent_raw_expires_at`` has
     passed on the raw clock (or cannot be read, or no raw clock was given) does not count. A
-    ``now`` that is not a finite number answers False: never a guessed clock.
+    ``now`` that is not a finite number answers False: never a guessed clock. When
+    supplied, ``credential_ids`` selects candidate records from the live map.
     """
     if not _finite_clock(now):
         return False
@@ -658,7 +659,9 @@ def agent_grant_effective(state, agent_id, project_id, now, raw_now=None):
     owner = users.get(owner_id) if isinstance(owner_id, str) else None
     if not isinstance(owner, dict) or owner.get('disabled'):
         return False
-    for credential in credentials.values():
+    candidates = (credentials.values() if credential_ids is None
+                  else (credentials.get(credential_id) for credential_id in credential_ids))
+    for credential in candidates:
         if not isinstance(credential, dict) or credential.get('agent_id') != agent_id or \
                 credential.get('revoked') or credential.get('user_id') != owner_id or \
                 not _finite_clock(credential.get('expires_at')) or \
@@ -740,7 +743,8 @@ def independent_of(state, names, target, project_id):
     return all(not (actor_parties(state, name, project_id) & taken) for name in names)
 
 
-def by_agent_approval(state, project_id, approver, author, assignee, now, names=None, raw_now=None):
+def by_agent_approval(state, project_id, approver, author, assignee, now, names=None, raw_now=None, *,
+                      credential_ids=None):
     """Whether the project's by-agent setting lets agent ``approver`` approve work its party rule refused.
 
     Asked only once the plain party rule has refused an agent approver. In order:
@@ -759,7 +763,8 @@ def by_agent_approval(state, project_id, approver, author, assignee, now, names=
     if agent_approval_mode(state, project_id)['mode'] != 'by-agent':
         return ByAgentDecision(False, None, 'strict', None, None, False)
     agent_id = approver if isinstance(approver, str) else ''
-    if not agent_id or not agent_grant_effective(state, agent_id, project_id, now, raw_now):
+    if not agent_id or not agent_grant_effective(state, agent_id, project_id, now, raw_now,
+                                                credential_ids=credential_ids):
         return ByAgentDecision(False, None, 'no-grant', None, None, False)
     names = [approver] if names is None else list(names)
     basis = None
