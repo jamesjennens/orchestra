@@ -64,17 +64,15 @@ async function settle() {
   }
 }
 
-const agentBlock = (page, name) =>
-  page.all((e) => e.tagName === 'DIV' && e.attributes['data-agent'])
+// kittrial-5bb.630 J2: an agent's card is in its side panel, one agent at a time; opening it (the row's name button) is
+// synchronous, so the lookup opens the named agent's panel first.
+const agentBlock = (page, name) => {
+  const b = page.all((e) => e.tagName === 'BUTTON' && e.attributes['data-open-row'] !== undefined && e.textContent === name)[0];
+  if (b && b.attributes['aria-expanded'] !== 'true') b.dispatch('click');
+  return page.all((e) => e.tagName === 'DIV' && e.attributes['data-agent'])
     .find((e) => e.all((x) => x.tagName === 'H3')[0].textContent === name);
-
-// kittrial-5bb.630: the Agents page is a table; an agent's card is built in its details row when the row is opened.
-async function openRows(page) {
-  for (const b of page.all((e) => e.attributes['data-open-row'] !== undefined)) {
-    if (b.attributes['aria-expanded'] !== 'true') await b.dispatch('click');
-  }
-  await settle();
-}
+};
+async function openRows() { await settle(); }
 
 const actionBtn = (root, action) =>
   root ? root.all((e) => e.tagName === 'BUTTON' && e.attributes['data-action'] === action)[0] : null;

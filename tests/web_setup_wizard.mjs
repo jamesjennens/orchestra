@@ -206,11 +206,12 @@ const ctx = {
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
 const openDialogs = () => body.all((e) => e.tagName === 'DIALOG' && e.open === true);
-// kittrial-5bb.630: the cards live in a details row; open every row that is not open yet.
-async function openRows(page) {
-  for (const b of page.all((e) => e.attributes['data-open-row'] !== undefined)) {
-    if (b.attributes['aria-expanded'] !== 'true') await b.dispatch('click');
-  }
+// kittrial-5bb.630 J2: an agent's card is in its side panel, one agent at a time: open the named agent's panel (the
+// first agent's when no name is given) unless it is open already.
+async function openRows(page, name = null) {
+  const buttons = page.all((e) => e.attributes['data-open-row'] !== undefined);
+  const b = name ? buttons.find((x) => x.textContent === name) : buttons[0];
+  if (b && b.attributes['aria-expanded'] !== 'true') await b.dispatch('click');
   await new Promise((r) => setTimeout(r, 100));
 }
 async function openWizard() {
@@ -1644,7 +1645,7 @@ out.pastedSecretRuleInTheGuideAndPrompt = setupText.agentGuide(rulePayload, {}).
       includeNewInList = true;
       const listAfterCreate = await agentsList({ ...ctx, api: cardApi, render() {}, refreshProjects: async () => {} });
       await new Promise((r) => setTimeout(r, 50));
-      await openRows(listAfterCreate); // kittrial-5bb.630: the card is in the opened details row
+      await openRows(listAfterCreate, 'Heron'); // kittrial-5bb.630 J2: Heron's card is in its panel
       includeNewInList = false;
       const setupFolderBtn = listAfterCreate.all((e) => e.tagName === 'BUTTON' && e.getAttribute('aria-label') === 'Set up the folder for Heron')[0];
       if (setupFolderBtn) {
