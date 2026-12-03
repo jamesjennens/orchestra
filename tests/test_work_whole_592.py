@@ -38,7 +38,8 @@ class WorkWholeTests(unittest.TestCase):
         self.assertEqual(paged, whole)
 
     def test_whole_with_limit_is_refused(self):
-        for args in (['--whole', '--limit', '50'], ['--limit=50', '--whole']):
+        # codexrev S1: an abbreviation argparse accepts ('--lim') is refused too: the exclusion is argparse's own.
+        for args in (['--whole', '--limit', '50'], ['--limit=50', '--whole'], ['--whole', '--lim', '1'], ['--li=5', '--whole']):
             with self.subTest(args=args), self.assertRaises(ValueError) as refused:
                 work.queue(open_rows(3), 'reader/read', args)
             self.assertIn('--whole', str(refused.exception))
