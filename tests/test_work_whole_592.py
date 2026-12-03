@@ -58,5 +58,25 @@ class WorkWholeTests(unittest.TestCase):
         self.assertIn('whole', payload['limits'])
 
 
+
+class ContradictoryMetadata(unittest.TestCase):
+    """codexrev S2: a page whose own fields disagree is incomplete, never complete. An empty page at offset 0 that
+    declares a total above what it carries, with no next_offset, used to read as complete."""
+
+    def whole(self, page):
+        backend = object.__new__(http_service.EndpointBackend)
+        backend.actor_namespace = 'reader'
+        backend._run = lambda *args, **kwargs: page
+        return backend._whole_queue('alpha')[1]
+
+    def test_a_declared_total_above_the_rows_is_incomplete(self):
+        self.assertFalse(self.whole({'items': [], 'total': 1500, 'next_offset': None}))
+        self.assertFalse(self.whole({'items': [{'task': 'a'}] * 3, 'total': 5, 'next_offset': None}))
+
+    def test_consistent_pages_keep_their_answer(self):
+        self.assertTrue(self.whole({'items': [{'task': 'a'}] * 3, 'total': 3, 'next_offset': None}))
+        self.assertTrue(self.whole({'items': [], 'total': 0, 'next_offset': None}))
+        self.assertFalse(self.whole({'items': [{'task': 'a'}] * 3, 'total': 9, 'next_offset': 3}))
+
 if __name__ == '__main__':
     unittest.main()
