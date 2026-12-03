@@ -86,5 +86,29 @@ class Index(unittest.TestCase):
         self.assertTrue(direct.guard_matches(self.entry(), [{k: str(v) for k, v in GUARD.items()}]))
 
 
+
+class Rebuild(unittest.TestCase):
+    """A project read the slow way rebuilds its index: the clock and the guard are taken BEFORE the work read (a change
+    between them is then re-judged next time, or fails the guard), and the kept closed rows come from that read."""
+
+    def test_the_guard_batch_holds_the_clock_and_each_projects_guard_only(self):
+        sql = direct.build_guard_batch([('alpha', 'alpha'), ('beta', 'beta')])
+        tags = [line.split("'")[1] for line in sql.split('\n') if line.startswith('SELECT')]
+        self.assertEqual(['_/clock', 'alpha/guard', 'beta/guard'], tags)
+        self.assertTrue(sql.startswith('START TRANSACTION READ ONLY;'))
+        with self.assertRaises(ValueError):
+            direct.build_guard_batch([('alpha', 'Al pha')])
+
+    def test_a_new_index_is_readable_and_carries_its_inputs(self):
+        tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)
+        project = Path(tmp.name)
+        entry = direct.new_index('alpha', '2026-12-03 16:21:32.147162', ['alpha-s00004'],
+                                 {'cn': '3', 'cx': '17', 'ln': '0', 'lx': '0'}, {'operators': 'o' * 64, 'standards': 's' * 64})
+        self.assertEqual({'schema': direct.INDEX_SCHEMA, 'database': 'alpha', 't': '2026-12-03 16:21:31',
+                          'closed_open': ['alpha-s00004'], 'guard': {'cn': 3, 'cx': 17, 'ln': 0, 'lx': 0},
+                          'operators': 'o' * 64, 'standards': 's' * 64}, entry)
+        direct.write_index(project, entry)
+        self.assertEqual(entry, direct.read_index(project))
+
 if __name__ == '__main__':
     unittest.main()
