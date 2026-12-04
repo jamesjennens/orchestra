@@ -50,6 +50,9 @@ class QueueTests(unittest.TestCase):
         self.assertIsNone(later.rows[self.request_id].get('first_write_at'))
         later.activity(PROJECT, RECIPIENT, MOVE['task'])
         self.assertEqual(NOW + 5, later.rows[self.request_id]['first_write_at'])
+        [receipt] = later.receipts(PROJECT, {RECIPIENT})
+        self.assertEqual((NOW, NOW + 5), (receipt['accepted_at'], receipt['first_write_at']))
+        self.assertEqual([], later.receipts(PROJECT, {'other-actor'}))
 
     def test_inactive_has_one_owner_action_across_replay_and_restart(self):
         lease = self.queue.claim(self.request_id, LANE)
