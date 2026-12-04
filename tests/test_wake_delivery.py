@@ -1,0 +1,101 @@
+"""Durable recipient wakes and prompt-safe local adapters."""
+import copy
+import unittest
+
+import wake_delivery as wake
+
+
+PROJECT = 'project'
+RECIPIENT = 'agent_canonical'
+LANE = 'carrier-for-account'
+NOW = 1700000000
+MOVE = {'project': PROJECT, 'recipient': RECIPIENT, 'task': 'project-1',
+        'source': 'record-1', 'reason': 'review-verdict', 'due_at': None}
+
+
+class QueueTests(unittest.TestCase):
+    def setUp(self):
+        self.state = {}
+        self.queue = wake.Queue(self.state, NOW)
+        self.request_id = self.queue.observe(PROJECT, {RECIPIENT}, [MOVE])[0]['id']
+
+    def test_restart_preserves_pending_and_idempotent_claim(self):
+        restored = wake.Queue(copy.deepcopy(self.state), NOW + 1)
+        [offer] = restored.observe(PROJECT, {RECIPIENT}, [MOVE])
+        self.assertEqual(self.request_id, offer['id'])
+        self.assertEqual(1, len(restored.rows))
+        original = restored.claim(self.request_id, LANE)
+        replay = restored.claim(self.request_id, LANE)
+        self.assertEqual(original, replay)
+        self.assertIsNone(restored.claim(self.request_id, 'other-carrier'))
+
+    def test_withdraw_before_invoking_adapter_on_reassignment_or_loss_of_authority(self):
+        for still_assigned in (False, True):
+            with self.subTest(still_assigned=still_assigned):
+                queue = wake.Queue(copy.deepcopy(self.state), NOW + 1)
+                lease = queue.claim(self.request_id, LANE)
+                queue.observe(PROJECT, {RECIPIENT}, [MOVE] if still_assigned else [],
+                              allowed={RECIPIENT} if not still_assigned else set())
+                self.assertFalse(queue.begin(self.request_id, LANE, lease))
+                self.assertEqual('withdrawn', queue.rows[self.request_id]['state'])
+
+    def test_only_one_delivery_begin_and_first_write_is_separate(self):
+        lease = self.queue.claim(self.request_id, LANE)
+        self.assertTrue(self.queue.begin(self.request_id, LANE, lease))
+        self.assertFalse(self.queue.begin(self.request_id, LANE, lease))
+        self.queue.result(self.request_id, LANE, lease, 'accepted')
+        self.assertIsNone(self.queue.rows[self.request_id].get('first_write_at'))
+        later = wake.Queue(self.state, NOW + 5)
+        later.activity(PROJECT, 'other-actor', MOVE['task'])
+        self.assertIsNone(later.rows[self.request_id].get('first_write_at'))
+        later.activity(PROJECT, RECIPIENT, MOVE['task'])
+        self.assertEqual(NOW + 5, later.rows[self.request_id]['first_write_at'])
+
+    def test_inactive_has_one_owner_action_across_replay_and_restart(self):
+        lease = self.queue.claim(self.request_id, LANE)
+        self.assertTrue(self.queue.begin(self.request_id, LANE, lease))
+        self.queue.result(self.request_id, LANE, lease, 'inactive')
+        later = wake.Queue(self.state, NOW + 5)
+        self.assertTrue(later.result(self.request_id, LANE, lease, 'inactive'))
+        [entry] = later.attention(PROJECT, {RECIPIENT})
+        self.assertEqual(self.request_id, entry['owner_action']['key'])
+        self.assertEqual('pending', entry['owner_action']['state'])
+        later.observe(PROJECT, {RECIPIENT}, [])
+        self.assertEqual([], later.attention(PROJECT, {RECIPIENT}))
+
+    def test_disconnected_receiver_and_missing_first_write_are_visible(self):
+        [pending] = wake.Queue(self.state, NOW + wake.CARRIER_WINDOW + 1).attention(PROJECT, {RECIPIENT})
+        self.assertEqual('carrier-disconnected', pending['issue'])
+        lease = self.queue.claim(self.request_id, LANE)
+        self.queue.begin(self.request_id, LANE, lease)
+        self.queue.result(self.request_id, LANE, lease, 'accepted')
+        [miss] = wake.Queue(self.state, NOW + wake.FIRST_WRITE_WINDOW + 1).attention(PROJECT, {RECIPIENT})
+        self.assertEqual('first-write-missing', miss['issue'])
+
+    def test_overdue_boundary_is_distinct_and_repeated_reads_keep_both_ids(self):
+        move = dict(MOVE, due_at='2023-11-14T22:13:21Z')
+        [active] = self.queue.observe(PROJECT, {RECIPIENT}, [move])
+        self.assertEqual(self.request_id, active['id'])
+        after_due = wake.Queue(self.state, NOW + 2)
+        pair = after_due.observe(PROJECT, {RECIPIENT}, [move])
+        self.assertEqual({'overdue', 'review-verdict'}, {item['reason'] for item in pair})
+        self.assertEqual(pair, after_due.observe(PROJECT, {RECIPIENT}, [move]))
+
+
+class AdapterTests(unittest.TestCase):
+    def test_exact_desktop_ids_route_even_when_display_names_overlap(self):
+        seen = []
+        adapter = wake.Desktop({'agent_a': 'local_first', 'agent_b': 'local_second'},
+                               lambda target, signal, key: seen.append((target, signal, key)) or 'accepted')
+        self.assertEqual('accepted', adapter.deliver('agent_b', 'wake-1'))
+        self.assertEqual([('local_second', wake.RESUME_SIGNAL, 'wake-1')], seen)
+        self.assertEqual('unsupported', adapter.deliver('same-display-name', 'wake-2'))
+        self.assertEqual(1, len(seen))
+
+    def test_busy_or_changed_prompt_cannot_run_resume(self):
+        events = []
+        adapter = wake.ParkedLane(lambda: None, lambda lease, signal: events.append((lease, signal)))
+        self.assertEqual('busy', adapter.deliver(RECIPIENT, self.id()))
+        adapter = wake.ParkedLane(lambda: 'idle-lease', lambda lease, signal: False)
+        self.assertEqual('busy', adapter.deliver(RECIPIENT, self.id()))
+        self.assertEqual([], events)
