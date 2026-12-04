@@ -1,0 +1,155 @@
+"""kittrial-5bb.592 r5: pins on the Agents page's direct read, through the service and the endpoint backend.
+
+- PM b: only the projects the caller may read reach the direct read (and its index rebuild), fixed before any read.
+- V1: a superuser demoted while the direct read runs gets 403 and nothing of another owner's agent, as on the work
+  path (.596 r2's pin), though the queue came from the direct read.
+- PM e: a direct read that fails, or answers nothing for a project, sends it to the work path, and the page answers
+  complete:false; a direct snapshot is used without a `work` call, and the page answers complete:true.
+- V2: a project's database is read from its own metadata and must match agent_page_direct.DATABASE_NAME; a project
+  whose database is invalid, or shared with another project, is not read directly.
+"""
+import json
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import admin  # noqa: E402
+import http_service  # noqa: E402
+import test_agent_attention as attention  # noqa: E402
+
+
+class DirectPins(attention.EndpointAttentionTests):
+    def page(self, token=None):
+        self.calls.clear()
+        return self.request('GET', '/v1/agents?limit=20', token=token or self.people['alex'])
+
+    def work_calls(self):
+        return [c for c in self.calls if c[0] == 'work']
+
+    def snapshot(self):
+        return self.backend.review_queue(self.project, stop_if_over_bound=True)
+
+    def test_only_the_projects_the_caller_may_read_reach_the_direct_read(self):
+        beta = self.create_project(self.admin, 'Beta')
+        user = self.service.authenticate(self.people['alex']).user_id
+        added = self.request('PUT', '/v1/projects/%s/members/%s' % (beta, user), {'role': 'contributor'},
+                             token=self.admin)
+        self.assertIn(added.status, (200, 201), added.data)
+        changed = self.request('PATCH', '/v1/agents/' + self.agent_id, {'projects': [self.project, beta]},
+                               token=self.people['alex'])
+        self.assertEqual(200, changed.status, changed.data)
+        with self.service.store.lock:
+            self.service.state['memberships'][beta].pop(user)
+            self.service.store.save()
+        with patch.object(self.backend, 'agent_page_direct', create=True, return_value={}) as direct, \
+                patch.object(self.backend, 'agent_page_prepare', create=True, return_value={}) as prepare:
+            answer = self.page()
+        self.assertEqual(200, answer.status, answer.data)
+        self.assertEqual([[self.project]], [list(c.args[0]) for c in direct.call_args_list])
+        self.assertEqual([[self.project]], [list(c.args[0]) for c in prepare.call_args_list])
+
+    def test_a_superuser_demoted_during_the_direct_read_gets_403(self):
+        snapshot = self.snapshot()
+        admin_id = self.service.authenticate(self.admin).user_id
+
+        def demote(project_ids):
+            with self.service.store.lock:
+                self.service.state['users'][admin_id]['superuser'] = False
+            return {pid: snapshot for pid in project_ids}
+        with patch.object(self.backend, 'agent_page_direct', create=True, side_effect=demote):
+            answer = self.page(self.admin)
+        self.assertEqual(403, answer.status, answer.data)
+        body = json.dumps(answer.data)
+        self.assertNotIn(self.agent_id, body)
+        self.assertNotIn('/home/alex/kestrel', body)
+
+    def test_a_direct_snapshot_is_used_without_a_work_call(self):
+        worked = self.page()
+        self.assertEqual(200, worked.status, worked.data)
+        snapshot = self.snapshot()
+        with patch.object(self.backend, 'agent_page_direct', create=True,
+                          side_effect=lambda pids: {pid: snapshot for pid in pids}):
+            answer = self.page()
+        self.assertEqual(200, answer.status, answer.data)
+        self.assertEqual([], self.work_calls())
+        self.assertIs(True, answer.data['complete'])
+        counts = lambda data: [a['attention']['counts'] for a in data['items']]
+        self.assertEqual(counts(worked.data), counts(answer.data))
+
+    def test_a_failed_or_empty_direct_read_falls_back_visibly(self):
+        for name, effect in (('raises', RuntimeError('dolt went away')), ('answers none', lambda pids: {}),
+                             ('answers None', lambda pids: {pid: None for pid in pids})):
+            with self.subTest(name), \
+                    patch.object(self.backend, 'agent_page_direct', create=True, side_effect=effect):
+                answer = self.page()
+                self.assertEqual(200, answer.status, answer.data)
+                self.assertIs(False, answer.data['complete'])
+                self.assertTrue(self.work_calls())
+                self.assertGreater(answer.data['items'][0]['attention']['counts']['claimable'], 0)
+
+    def test_the_database_must_be_valid_and_the_projects_own(self):
+        beta = self.create_project(self.admin, 'Beta')
+        names = {}
+        real = admin.project_metadata_document
+
+        def metadata(root, pid):
+            document = dict(real(root, pid) or {})
+            if pid in names:
+                document['dolt_database'] = names[pid]
+            return document
+        with patch.object(admin, 'project_metadata_document', side_effect=metadata):
+            for case, given, expected in (
+                    ('each its own', {self.project: 'alpha_db', beta: 'beta_db'}, {self.project, beta}),
+                    ('invalid name', {self.project: 'alpha`; DROP', beta: 'beta_db'}, {beta}),
+                    ('upper case', {self.project: 'Alpha', beta: 'beta_db'}, {beta}),
+                    ('missing', {self.project: None, beta: 'beta_db'}, {beta}),
+                    ('shared', {self.project: 'same_db', beta: 'same_db'}, set())):
+                with self.subTest(case):
+                    names.clear(); names.update(given)
+                    found = self.backend._direct_candidates([self.project, beta])
+                    self.assertEqual(expected, set(found))
+                    for pid, (_path, database, _fp) in found.items():
+                        self.assertEqual(given[pid], database)
+
+    def test_the_direct_snapshot_pages_and_stops_as_the_work_path_does(self):
+        # The same `work` pages through both paging loops give the same snapshot, the over-bound early stop included
+        # (review_queue(stop_if_over_bound=True), the page's agent_snapshot).
+        def row(n, claimable):
+            return {'task': '%s-r%04d' % (self.project, n), 'title': 't%d' % n, 'status': 'open',
+                    'review_state': 'none', 'claimable': claimable, 'attention': 'claimable' if claimable else None}
+        bound = self.backend.QUEUE_MAX_PAGES * http_service.MAX_PAGE
+        for case, total, claimable in (('ends', 3, True), ('over the bound, enough claimable', bound + 1, True),
+                                       ('over the bound, none claimable', bound + 1, False)):
+            with self.subTest(case):
+                def page(offset, whole=False):
+                    offset = int(offset)
+                    # `work --whole` answers up to its own bound in one read (r4b); a plain page is MAX_PAGE rows.
+                    count = min(bound + 1 if whole else http_service.MAX_PAGE, total - offset)
+                    items = [row(offset + i, claimable) for i in range(count)]
+                    following = offset + count if offset + count < total else None
+                    return {'items': items, 'total': total, 'next_offset': following}
+
+                def run(action, project_id, actor, args, *rest, **kwargs):
+                    return page(args[args.index('--offset') + 1], '--whole' in args)
+
+                def over_rows(root, request, *rest, rows=None, **kwargs):
+                    args = request['args']
+                    return {'returncode': 0, 'stderr': '', 'stdout': json.dumps(
+                        page(args[args.index('--offset') + 1], '--whole' in args))}
+                with patch.object(self.backend, '_run', side_effect=run):
+                    worked = self.backend.review_queue(self.project, stop_if_over_bound=True)
+                import endpoint
+                with patch.object(endpoint, 'execute', side_effect=over_rows):
+                    direct_snapshot, _kept = self.backend._direct_snapshot(self.project, [])
+                self.assertEqual(worked, direct_snapshot)
+
+
+for name in unittest.defaultTestLoader.getTestCaseNames(attention.EndpointAttentionTests):
+    if name not in DirectPins.__dict__:
+        setattr(DirectPins, name, None)
+
+
+if __name__ == '__main__':
+    unittest.main()

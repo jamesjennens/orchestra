@@ -195,6 +195,8 @@ class NoUnguardedParseTests(unittest.TestCase):
         'capabilities.py': (1, "a graph.json in the caller's own checkout; it catches RecursionError itself"),
         'capability_misses.py': (1, 'the telemetry file the kit writes; any failure starts a new log'),
         'claiming.py': (2, 'the project\'s own .claiming.json, with damaged or unreadable files failing closed'),
+        # kittrial-5bb.592 r5: the Agents page index, the kit's own file (read_index answers no index on any failure).
+        'agent_page_direct.py': (2, "the kit's own Agents page index file, and dolt's answer whose nesting is the query's own (the JSON-typed columns are read as text and parsed one by one with the guard)"),
         'client.py': (18, "the endpoint's own answer and client-local configuration, state, attachment and trace answer records"),
         'coordination.py': (7, 'bd output'),
         'endpoint.py': (6, 'bd output, host tracker metadata, and the fail-closed dependency guard'),
@@ -203,7 +205,8 @@ class NoUnguardedParseTests(unittest.TestCase):
         'http_auth.py': (3, "the service's own store"),
         'http_authority.py': (3, "the service's own store and journal"),
         'http_client.py': (3, "the service's answer and caller-local input"),
-        'http_service.py': (6, "the endpoint's answer and host configuration with bounded native parsing"),
+        # The seventh (kittrial-5bb.592 r5): the endpoint's own work answer over the direct read's rows.
+        'http_service.py': (7, "the endpoint's answer and host configuration with bounded native parsing"),
         'keyed_records.py': (2, 'bd output'),
         'lane_state.py': (1, 'bd output'),
         'lifecycle.py': (4, "bd output, endpoint answers, and installed tracker metadata for a host journal"),
@@ -333,6 +336,8 @@ class NoUnguardedParseTests(unittest.TestCase):
             # and listener.socket (stale Unix socket cleanup) through the guard.
             'office_dolt.py': 1,
             'task_files.py': 9,
+            # kittrial-5bb.592 r5: the JSON-typed columns of the Agents page's direct read (metadata), one by one.
+            'agent_page_direct.py': 1,
             'artifacts.py': 1, 'briefing.py': 4, 'coordination.py': 4, 'endpoint.py': 17,
             'export_requirements.py': 1, 'feedback.py': 3, 'guidance.py': 3,
             # Bounded schema bytes with duplicate keys refused and exact float lexemes.

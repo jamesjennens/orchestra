@@ -311,7 +311,7 @@ class EndpointAttentionTests(fixes.EndpointCase):
         self.assertEqual(len(self.calls),1,self.calls)
         self.assertEqual(self.calls[0][0],'work')
         self.assertNotIn('--owner',self.calls[0][1])
-        self.assertEqual(self.calls[0][1],['--limit','100','--offset','0','--json'])
+        self.assertEqual(self.calls[0][1],['--whole','--offset','0','--json'])   # one read (kittrial-5bb.592 r4)
 
     def test_attention_pages_over_100_owned_tasks_and_reports_page_bound(self):
         actor = self.next()['agent']['actor']
@@ -328,12 +328,13 @@ class EndpointAttentionTests(fixes.EndpointCase):
             self.assertEqual(action, 'work')
             offset = int(args[args.index('--offset') + 1])
             calls.append((offset,'--owner' in args))
-            return {'items': rows[offset:offset + 100],
-                    'next_offset': offset + 100 if offset + 100 < len(rows) else None}
+            size = 1000 if '--whole' in args else int(args[args.index('--limit') + 1])
+            return {'items': rows[offset:offset + size],
+                    'next_offset': offset + size if offset + size < len(rows) else None}
 
         with patch.object(self.backend, '_run', side_effect=paged):
             data = self.next()
-            self.assertEqual(calls, [(0,False), (100,False)])
+            self.assertEqual(calls, [(0,False)])   # one read; two 100-row pages before kittrial-5bb.592 r4
             self.assertEqual(data['attention']['counts']['claimed'], 130)
             self.assertEqual(data['attention']['counts']['changes_requested'], 1)
             self.assertEqual(kinds(data)[0], ('changes-requested', 'owned-129'))
@@ -367,8 +368,9 @@ class EndpointAttentionTests(fixes.EndpointCase):
         def paged(action, project, reader, args, *rest, **kwargs):
             self.assertEqual(action, 'work')
             offset = int(args[args.index('--offset') + 1])
-            return {'items': rows[offset:offset + 100],
-                    'next_offset': offset + 100 if offset + 100 < len(rows) else None}
+            size = 1000 if '--whole' in args else int(args[args.index('--limit') + 1])
+            return {'items': rows[offset:offset + size],
+                    'next_offset': offset + size if offset + size < len(rows) else None}
 
         with patch.object(self.backend, '_run', side_effect=paged):
             data = self.next()
@@ -873,14 +875,13 @@ class EndpointAttentionTests(fixes.EndpointCase):
         self.assertEqual(self.backend.agent_tasks(self.project, '--help'), {'tasks': [], 'complete': True})
         # The canonical view as it answers when `me` holds one task and was named to
         # review another (writing a review request needs the write switch, so the page
-        # is given directly), across two pages.
+        # is given directly). One `work --whole` read (kittrial-5bb.592 r4; two pages before).
         pages = [{'items': [{'task': 'mine', 'title': 'm', 'owner': 'me', 'status': 'in_progress',
                              'review_state': 'none', 'contribution_id': None, 'pending_change_requests': [],
                              'open_items': 2, 'checkpoint_at': '2026-10-04T10:00:00Z', 'newer_activity': True},
                             {'task': 'named', 'title': 'n', 'owner': 'someone', 'status': 'in_progress',
-                             'review_state': 'awaiting-review', 'contribution_id': 'c-1', 'review_request': True}],
-                  'next_offset': 100},
-                 {'items': [{'task': 'unowned', 'title': 'u', 'owner': None, 'status': 'open',
+                             'review_state': 'awaiting-review', 'contribution_id': 'c-1', 'review_request': True},
+                            {'task': 'unowned', 'title': 'u', 'owner': None, 'status': 'open',
                              'review_state': 'none'}, 'not a row'], 'next_offset': None}]
         asked = []
 
@@ -917,8 +918,7 @@ class EndpointAttentionTests(fixes.EndpointCase):
             'newer_activity_by_others': None,
             'newer_activity_own': None, 'newer_activity_coverage': None,
             'unresolved_directions': None})
-        self.assertEqual(asked, [['--owner', 'me', '--limit', '100', '--offset', '0', '--json'],
-                                 ['--owner', 'me', '--limit', '100', '--offset', '100', '--json']])
+        self.assertEqual(asked, [['--owner', 'me', '--whole', '--offset', '0', '--json']])
         # Unfiltered (the owners' list): every HELD task, never an unassigned one, from the
         # review queue read (the same view), given or read here.
         asked.clear()
@@ -935,11 +935,11 @@ class EndpointAttentionTests(fixes.EndpointCase):
         read = self.backend.agent_tasks(self.project, None, queue=given)
         self.assertEqual(([task['id'] for task in read['tasks']], read['complete'], asked), (['x'], False, []))
         self.assertEqual((read['tasks'][0]['open_items'], read['tasks'][0]['pending_change_requests']), (0, []))
-        # The page bound is reported, not read past.
+        # The bound is reported, not read past: one read, and more remaining is incomplete (kittrial-5bb.592 r4).
         asked.clear()
-        self.backend._run = lambda *a, **k: (asked.append(1), {'items': [], 'next_offset': 100})[1]
+        self.backend._run = lambda *a, **k: (asked.append(1), {'items': [], 'next_offset': 1000})[1]
         read = self.backend.agent_tasks(self.project, 'me')
-        self.assertEqual((read['complete'], len(asked)), (False, self.backend.QUEUE_MAX_PAGES))
+        self.assertEqual((read['complete'], len(asked)), (False, 1))
 
 
 class InProcessAttentionTests(test_http_agents.AgentHarness):

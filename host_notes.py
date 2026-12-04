@@ -346,6 +346,7 @@ def state_change(service, *, audit=False, web=False):
             raise
     durable_keys = ('coordinator_notes', 'host_note_requests')
     before = {k: copy.deepcopy(service.state.get(k)) for k in durable_keys + (('audit',) if audit else ())}
+    unsaved_before = service.store.unsaved_since
     manager.local.depth = depth + 1
     try:
         yield
@@ -360,6 +361,7 @@ def state_change(service, *, audit=False, web=False):
             for k, value in before.items():
                 if value is None: service.state.pop(k, None)
                 else: service.state[k] = value
+            service.store.unsaved_since = unsaved_before
         if web and isinstance(error, Refusal) and error.status == 503:
             raise http_unavailable(error) from None
         raise
@@ -489,6 +491,7 @@ class Manager:
         if request['payload']['operation'] in ('send', 'reply'):
             with locked(self.root), self.service.store.lock:
                 authorize(self.root, request)
+                self.service.store.refresh_authority(reload=True)
                 retention_now = self.request_time()
                 replay = self.request_key(request) in self.request_history(retention_now)
             # Like the web route, tracker I/O holds neither enrollment nor web-state locks.
@@ -497,6 +500,8 @@ class Manager:
                 paired = self.pairing(request['project'], request['payload']['to'])
         with locked(self.root), self.service.store.lock:
             authorize(self.root, request)
+            # Each host pass is a request boundary, including after a store repair.
+            self.service.store.refresh_authority(reload=True)
             with state_change(self.service, audit=request['payload']['operation'] in ('send', 'reply', 'noted')):
                 return self.effect(request, paired=paired, retention_now=retention_now)
 
