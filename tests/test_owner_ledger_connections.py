@@ -59,6 +59,29 @@ class OwnerLedgerConnectionTests(unittest.TestCase):
         self.assertEqual(503, error.exception.status)
         self.assertFalse(self.store.records.path.exists())
 
+    def test_f9_bound_ledger_refuses_initialization_after_sidecar_loss_and_restart(self):
+        with self.store.lock, owner_ledger.transaction(self.store, write=True, initialize=True):
+            pass
+        instance = self.store.state[owner_ledger.INSTANCE_MARKER]
+        sidecar = self.store.records.path
+        sidecar.unlink()
+
+        reopened = Store(self.store.path)
+        self.assertEqual(instance, reopened.state[owner_ledger.INSTANCE_MARKER])
+        # Restart recreates the shared record sidecar. The owner ledger must
+        # still refuse the write that would normally initialize its schema.
+        self.assertTrue(sidecar.is_file())
+        with reopened.lock, self.assertRaises(HttpError) as error:
+            with owner_ledger.transaction(reopened, write=True, initialize=True):
+                pass
+        self.assertEqual(503, error.exception.status)
+        self.assertEqual(instance, Store(self.store.path).state[owner_ledger.INSTANCE_MARKER])
+        with closing(sqlite3.connect(sidecar)) as db:
+            self.assertEqual([], db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name GLOB 'owner_*'").fetchall())
+            self.assertEqual([], db.execute('SELECT key FROM meta WHERE key IN (?, ?)',
+                                           (owner_ledger.SCHEMA_MARKER, owner_ledger.INSTANCE_MARKER)).fetchall())
+
     def test_symlinked_owner_sidecar_is_refused(self):
         with self.store.lock, owner_ledger.transaction(self.store, write=True, initialize=True):
             pass
