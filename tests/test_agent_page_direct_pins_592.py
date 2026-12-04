@@ -55,7 +55,8 @@ class DirectPins(attention.EndpointAttentionTests):
             answer = self.page()
         self.assertEqual(200, answer.status, answer.data)
         self.assertEqual([[self.project]], [list(c.args[0]) for c in direct.call_args_list])
-        self.assertEqual([[self.project]], [list(c.args[0]) for c in prepare.call_args_list])
+        # r7 (codexrev 9): the page takes its rebuild preparation from the direct read's own batch, never a second call.
+        self.assertEqual([], prepare.call_args_list)
 
     def test_a_superuser_demoted_during_the_direct_read_gets_403(self):
         snapshot = self.snapshot()
@@ -253,14 +254,16 @@ class DirectPins(attention.EndpointAttentionTests):
                   '%s/guard' % beta: [moved], '%s/rows' % beta: [], '%s/guard' % gamma: [dict(guard)]}
         batches = []
         prepared = {}
+        whole = {'items': [], 'complete': True, 'warnings': []}
         with patch.object(direct, 'direct_candidates', return_value=candidates), \
+                patch.object(self.backend, '_direct_snapshot', return_value=(whole, [])), \
                 patch.object(direct, 'run_batch', side_effect=lambda root, sql, **k: batches.append(sql) or answer):
             got = self.backend.agent_page_direct([self.project, beta, gamma], prepared=prepared)
         self.assertEqual(1, len(batches))
         self.assertIsNotNone(got[self.project])
         self.assertIsNone(got[beta])
         self.assertIsNone(got[gamma])
-        self.assertEqual({beta, gamma}, set(prepared))
+        self.assertEqual({beta, gamma}, set(prepared))             # the project read directly needs no rebuild
         for pid in (beta, gamma):
             self.assertIn("'%s/guard'" % pid, batches[0])
             self.assertEqual('2026-12-04 17:00:00.000000', prepared[pid][3])

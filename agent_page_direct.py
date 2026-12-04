@@ -16,6 +16,10 @@ Safety (PM a-f, V1-V6):
 - **(b, V2) Authorization and SQL text.** Only the caller's already-authorized projects are given, chosen before any
   SQL. Their database names are validated here (DATABASE_NAME), and so are the index's ids and time. No request value
   reaches the SQL text; statuses and kinds are constants.
+- **The SQL contract (PM ruling (b), 2026-12-04 23:38Z):** literals are allow-listed, not bound, because the dolt CLI
+  has no bound parameters. Every value formatted into the SQL text passes one of three ASCII-only fullmatch patterns
+  (DATABASE_NAME, ISSUE_ID, SECOND), whose characters cannot hold a quote, a backslash, ';', a newline or NUL, and it
+  is validated in the same function that formats it. A value that does not match is refused before any dolt process.
 - **(V3, f) The password** goes only through DOLT_CLI_PASSWORD in the environment, as admin.sql does: never on argv,
   never in the SQL, never in an error or a log.
 - **(e) Any error is a fallback.** The project then takes the `work` path and the page says complete:false.
@@ -24,12 +28,16 @@ import json
 import os
 import re
 
-#: A dolt database name as the kit's projects use them (admin.validate_name is [a-z][a-z0-9]{1,23}; bd may add '_').
-DATABASE_NAME = re.compile(r'[a-z][a-z0-9_]{1,63}')
-#: A tracker issue id: '<prefix>-<suffix>' with optional '.<n>' children (event rows are '<task>.<n>').
-ISSUE_ID = re.compile(r'[a-z][a-z0-9_]*-[A-Za-z0-9]+(?:\.[0-9]+)*')
-#: The index time as the database prints it, to the second.
-SECOND = re.compile(r'\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01]) ([01]\d|2[0-3]):[0-5]\d:[0-5]\d')
+#: A dolt database name: a lowercase letter, then 1 to 63 of [a-z0-9_] (MySQL's 64-character limit; the kit's own
+#: project names are shorter, admin.validate_name, and bd may add '_'). ASCII only (PM ruling (b)).
+DATABASE_NAME = re.compile(r'[a-z][a-z0-9_]{1,63}', re.ASCII)
+#: A tracker issue id: '<prefix>-<suffix>' with optional '.<n>' children (event rows are '<task>.<n>'). ASCII only.
+ISSUE_ID = re.compile(r'[a-z][a-z0-9_]*-[A-Za-z0-9]+(?:\.[0-9]+)*', re.ASCII)
+#: The index time as the database prints it, to the second. ASCII only: without re.ASCII, \d matches e.g. U+0663.
+SECOND = re.compile(r'\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01]) ([01]\d|2[0-3]):[0-5]\d:[0-5]\d', re.ASCII)
+#: The only server the direct client connects to (dolt_argv), and so the only registered host a project may name to be
+#: read directly (r7, codexrev 1); the kit registers its projects on it (admin: bd init --server-host 127.0.0.1).
+LOCAL_SERVER_HOST = '127.0.0.1'
 
 #: The columns of `issues` the rows carry: every column of bd 1.2.2's table except two internal ones that `bd export`
 #: never writes (content_hash, is_blocked). The schema contract test pins this list against the pinned bd (c).
@@ -60,8 +68,12 @@ def _name(value):
 
 
 def _ids(values):
+    """The kept closed ids, an ARRAY of valid issue ids (r7, codexrev 3): a missing, null, false or '' value is not
+    an empty selection."""
+    if not isinstance(values, list):
+        raise ValueError('The kept ids are not an array')
     out = []
-    for value in values or ():
+    for value in values:
         if not isinstance(value, str) or not ISSUE_ID.fullmatch(value):
             raise ValueError('Not a valid issue id in the index')
         out.append(value)
@@ -139,13 +151,15 @@ def _project_queries(pid, db, entry):
 
 
 def _guard_query(pid, db):
-    """R2/R3: COUNT and BIT_XOR(CRC32) of the CLOSED rows' comments and labels. Each table is joined to the closed
+    """R2/R3: COUNT and BIT_XOR(CRC32) of the CLOSED rows' comments and labels. Each comment counts by its id AND its
+    content (author, text, created_at), so an in-place edit of an old comment changes the guard (r7, codexrev 4). Each table is joined to the closed
     issues ONCE (four IN-subqueries cost 0.48 s on the 9,732-row real-shape project; this form 0.10 s, same values)."""
     pid, db = _name(pid), _name(db)
     d = '`%s`' % db
     return ("SELECT '{p}/guard' AS q, JSON_ARRAYAGG(JSON_OBJECT('cn', g.`cn`, 'cx', g.`cx`, 'ln', g.`ln`, 'lx', g.`lx`)) AS j FROM "
             "(SELECT c.`cn`, c.`cx`, l.`ln`, l.`lx` FROM "
-            "(SELECT COUNT(*) AS `cn`, COALESCE(BIT_XOR(CRC32(c.`id`)), 0) AS `cx` FROM {d}.`comments` c "
+            "(SELECT COUNT(*) AS `cn`, COALESCE(BIT_XOR(CRC32(CONCAT(c.`id`, CHAR(0), COALESCE(c.`author`, ''), CHAR(0), "
+            "COALESCE(c.`text`, ''), CHAR(0), COALESCE(c.`created_at`, '')))), 0) AS `cx` FROM {d}.`comments` c "
             "JOIN {d}.`issues` i ON i.`id` = c.`issue_id` WHERE i.`status` = 'closed') c, "
             "(SELECT COUNT(*) AS `ln`, COALESCE(BIT_XOR(CRC32(CONCAT(l.`issue_id`, CHAR(0), l.`label`))), 0) AS `lx` "
             "FROM {d}.`labels` l JOIN {d}.`issues` i ON i.`id` = l.`issue_id` WHERE i.`status` = 'closed') l) g;"
@@ -174,9 +188,11 @@ def new_index(database, clock_utc, closed_open, guard_row, fingerprint):
     return entry
 
 
-def build_batch(projects, index):
+def build_batch(projects, index, guard_only=()):
     """The whole read for one agents request: ``projects`` is [(project id, database name)] of the caller's
-    already-authorized projects (V1, b); ``index`` maps project id to its index entry. One read-only transaction."""
+    already-authorized projects (V1, b); ``index`` maps project id to its index entry. ``guard_only`` are the other
+    candidates, whose index must be (re)built after the work path reads them: only their guard is read, in the same
+    transaction, so a page starts ONE dolt process (r7, codexrev 9; PM a). One read-only transaction."""
     lines = ['START TRANSACTION READ ONLY;',
              "SELECT '_/clock' AS q, JSON_ARRAYAGG(JSON_OBJECT('t', UTC_TIMESTAMP(6))) AS j FROM DUAL;"]
     for pid, db in projects:
@@ -184,6 +200,7 @@ def build_batch(projects, index):
         if entry is None:
             entry = {'t': '1970-01-01 00:00:00', 'closed_open': []}      # pure tests; the reader never sends this
         lines.extend(_project_queries(pid, db, entry))
+    lines.extend(_guard_query(pid, db) for pid, db in guard_only)
     lines.append('COMMIT;')
     return '\n'.join(lines) + '\n'
 
@@ -245,6 +262,8 @@ def export_rows(answer, pid):
         # r6, Neon MUST-2 (PM e): never a silently empty project, and never an index rewritten from one.
         raise ValueError('The answer has no rows for this project')
     for issue in rows:
+        if not isinstance(issue, dict) or not isinstance(issue.get('id'), str) or not ISSUE_ID.fullmatch(issue['id']):
+            raise ValueError('A row without a usable issue id')   # r7, codexrev 3: never read as no work
         row = {'_type': 'issue'}
         cleaned = _clean(issue, ISSUE_COLUMNS)
         if 'metadata' in cleaned:
@@ -332,6 +351,8 @@ def project_database(root, pid):
     port = str(admin.config(Path(root)).get('port') or '')
     if not port.isdigit() or str(document.get('dolt_server_port')) != port:
         raise ValueError('Not on the deployment\'s server')
+    if document.get('dolt_server_host') != LOCAL_SERVER_HOST:
+        raise ValueError('Not on the deployment\'s server')
     return name
 
 
@@ -380,7 +401,7 @@ def dolt_argv(root):
     port = str(admin.config(root).get('port') or '')
     if not port.isdigit():
         raise ValueError('The deployment port is not a number')
-    return [str(root / 'bin' / 'dolt'), '--host', '127.0.0.1', '--port', port, '--no-tls', '--user', 'root',
+    return [str(root / 'bin' / 'dolt'), '--host', LOCAL_SERVER_HOST, '--port', port, '--no-tls', '--user', 'root',
             'sql', '--result-format', 'json']
 
 
@@ -409,7 +430,7 @@ def run_batch(root, sql, timeout=READ_TIMEOUT_SECONDS):
 
 # -- the closed_open_items index (design A', ruling R1-R5) -----------------------------------------------------------
 INDEX_NAME = '.agent-page-index.json'
-INDEX_SCHEMA = 1
+INDEX_SCHEMA = 2   # r7: the comment guard now covers content; an r6 index (schema 1) reads as none
 GUARD_FIELDS = ('cn', 'cx', 'ln', 'lx')
 #: The .standards walk stops here: a register this large is read the slow way.
 STANDARDS_MAX_ENTRIES = 20000

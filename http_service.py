@@ -6157,30 +6157,44 @@ class EndpointBackend:
                 if item.get('status') == 'closed' and isinstance(item.get('id'), str)]
         return snapshot, kept
 
-    def agent_page_direct(self, project_ids):
-        """kittrial-5bb.592 r5: the authorized projects' queues in ONE read-only dolt process (PM a-f, V1-V6, R1-R5).
+    def agent_page_direct(self, project_ids, prepared=None):
+        """kittrial-5bb.592 r5-r7: the authorized projects' queues in ONE read-only dolt process (PM a-f, V1-V6, R1-R5).
 
         {pid: snapshot or None}; None means that project takes the work path for this request. A project is read
         here only with a usable index (same database, same host fingerprints) and a guard that still matches; after a
-        read its index rolls forward to this batch's own moment.
+        COMPLETE read its index rolls forward to this batch's own moment. ``prepared``, when given, is filled with
+        what the work path needs to rebuild the index of each candidate that falls back, from the SAME batch (its
+        clock and guard): a page never starts a second dolt client (r7, codexrev 9). Linux only.
         """
         import agent_page_direct as direct
         results = {pid: None for pid in project_ids}
         if not sys.platform.startswith('linux'):
-            return results                      # r6: the direct read is Linux-only; elsewhere the work path reads
+            return results                      # r6/r7: the direct read and its preparation are Linux-only
         candidates = self._direct_candidates(project_ids)
-        chosen, index = [], {}
+        chosen, index, others = [], {}, []
         for pid, (path, database, fingerprint) in candidates.items():
             entry = direct.read_index(path)
             if direct.index_usable(entry, database, fingerprint):
                 chosen.append((pid, database))
                 index[pid] = entry
-        if not chosen:
+            else:
+                others.append((pid, database))
+        if not chosen and not others:
             return results
         try:
-            answer = direct.run_batch(Path(self.root), direct.build_batch(chosen, index))
+            answer = direct.run_batch(Path(self.root), direct.build_batch(chosen, index, guard_only=others))
             clock = answer['_/clock'][0]['t']
         except (direct.DirectReadFailed, KeyError, IndexError, TypeError):
+            return results
+
+        def prepare(pid):
+            guard = answer.get('%s/guard' % pid)
+            if prepared is not None and isinstance(guard, list) and len(guard) == 1:
+                path, database, fingerprint = candidates[pid]
+                prepared[pid] = (path, database, fingerprint, clock, guard)
+        for pid, _database in others:
+            prepare(pid)
+        if not chosen:
             return results
         # The live authority document, parsed ONCE for every project's work read (not up to twice per project).
         try:
@@ -6193,12 +6207,18 @@ class EndpointBackend:
         for pid, database in chosen:
             guard = answer.get('%s/guard' % pid)
             if not direct.guard_matches(index[pid], guard):
+                prepare(pid)
                 continue
             try:
                 snapshot, kept = self._direct_snapshot(pid, direct.export_rows(answer, pid), authority_state)
             except Exception:                   # noqa: BLE001 - any failure: the work path for this project
+                prepare(pid)
                 continue
             results[pid] = snapshot
+            if not (isinstance(snapshot, dict) and snapshot.get('complete') is True):
+                # r7, codexrev 2: a partial read (the queue truncated at its bound) is shown as partial and never
+                # replaces the index: its kept ids are only a part.
+                continue
             path, database, fingerprint = candidates[pid]
             if not direct.index_needs_write(index[pid], kept, clock):
                 continue
@@ -6209,8 +6229,12 @@ class EndpointBackend:
         return results
 
     def agent_page_prepare(self, project_ids):
-        """Before the work path reads these projects: the clock and the guards, for their index rebuild."""
+        """Before the work path reads these projects: the clock and the guards, for their index rebuild. The page
+        itself takes these from its one batch (agent_page_direct's ``prepared``); this stays for other callers. Linux
+        only (r7, codexrev SHOULD)."""
         import agent_page_direct as direct
+        if not sys.platform.startswith('linux'):
+            return {}
         candidates = self._direct_candidates(project_ids)
         if not candidates:
             return {}
@@ -12314,9 +12338,10 @@ class ApiHandler(BaseHTTPRequestHandler):
         if authorized and hasattr(self.backend, 'agent_page_direct'):
             started = time.perf_counter()
             try:
-                direct_reads = self.backend.agent_page_direct(authorized) or {}
+                # r7 (codexrev 9, PM a): the rebuild preparation comes from the same batch: one dolt process a page.
+                direct_reads = self.backend.agent_page_direct(authorized, prepared=prepared) or {}
             except Exception:                   # noqa: BLE001 - the work path for every project
-                direct_reads = {}
+                direct_reads, prepared = {}, {}
             self._agents_page_direct_ms = (time.perf_counter() - started) * 1000
             memo = getattr(self, '_request_reads', None)
             if memo is None:
@@ -12325,11 +12350,6 @@ class ApiHandler(BaseHTTPRequestHandler):
                 if pid in authorized and snapshot is not None:
                     memo[('queue', pid)] = self._independent_queue(snapshot, pid)
             self._agents_page_fallback = [pid for pid in authorized if direct_reads.get(pid) is None]
-            if self._agents_page_fallback:
-                try:
-                    prepared = self.backend.agent_page_prepare(self._agents_page_fallback) or {}
-                except Exception:               # noqa: BLE001 - no rebuild this time
-                    prepared = {}
         loaded = {}
         for project_id in projects:
             if project_id not in authorized:
@@ -12356,6 +12376,12 @@ class ApiHandler(BaseHTTPRequestHandler):
                 except Exception:               # noqa: BLE001 - the next read rebuilds again
                     pass
             loaded[project_id] = {'claiming': claiming, 'work': work, 'own': own, 'timings': timings}
+            # r7 (codexrev 2): a project whose queue read is partial (truncated at the bound), by either path, makes
+            # the page not complete.
+            queue = (getattr(self, '_request_reads', None) or {}).get(('queue', project_id))
+            if isinstance(queue, dict) and queue.get('complete') is False and \
+                    project_id not in (self._agents_page_fallback or []):
+                self._agents_page_fallback = list(self._agents_page_fallback or []) + [project_id]
         # Native reads are finished before taking the authority lock. A lost
         # project contributes neither an attention result nor a timing sample.
         with self.service.store.lock:
