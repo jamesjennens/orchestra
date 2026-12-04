@@ -178,7 +178,41 @@ def fill(pattern):
 
 
 class CarrierReadTests(CarrierCase):
+    def test_desktop_delivery_defaults_off_and_a_disabled_lease_cannot_send(self):
+        from wake_delivery import Carrier, Desktop
+        secret, carrier = self.carrier('carl')
+        project = self.project
+        recipient = self.ids['carl']
+        inbox = '/v1/projects/%s/wake-requests' % project
+        enrolled = self.request('PUT', inbox + '/enrollment',
+                                {'recipient': recipient, 'carrier': carrier, 'kind': 'desktop'},
+                                token=self.tokens['carl'])
+        self.assertEqual(200, enrolled.status, enrolled.data)
+
+        def request(method, path, body=None):
+            reply = self.request(method, path, body, token=secret)
+            self.assertEqual(200, reply.status, reply.data)
+            return reply.data
+
+        def send(session, signal, key):
+            self.fail('Disabled Desktop delivery reached the sender')
+
+        adapter = Desktop({recipient: 'local_fixture'}, send, lambda target: 'active')
+        watcher = Carrier(request, project, {'desktop': adapter})
+        watcher.pass_once()
+        self.assertEqual([], request('GET', inbox)['items'])
+        self.assertFalse(self.service.state.get('wake_requests'))
+        self.service.desktop_wakes_enabled = True
+        offer = next(item for item in request('GET', inbox)['items'] if item['recipient'] == recipient)
+        path = inbox + '/' + offer['id']
+        lease = request('POST', path + '/claim', {})['lease']
+        self.service.desktop_wakes_enabled = False
+        answer = self.request('POST', path + '/begin', {'lease': lease}, token=secret)
+        self.assertEqual(404, answer.status, answer.data)
+        watcher.pass_once()
+
     def test_wake_enrollment_and_begin_recheck_the_live_recipient(self):
+        self.service.desktop_wakes_enabled = True
         secret, carrier = self.carrier('carl')
         other, _ = self.carrier('dave')
         project = self.project
