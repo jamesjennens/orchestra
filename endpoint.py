@@ -1287,6 +1287,8 @@ READ_ONLY_ACTIONS={
     'wait':_read_only_always,
     # kittrial-5bb.598 Slice 1: server-computed open waits, silent lanes, and daily metrics (read-only).
     'waiting':_read_only_always,
+    # kittrial-5bb.650.4 Slice 1: agent scores read takes SHARED lock; assess/void writes take EXCLUSIVE lock.
+    'scores':lambda args,operation:not args or args[0] not in ('assess','void'),
     'bd':lambda args,operation:not is_mutating_invocation(args),
     # The integration check (kittrial-5bb.374) is a read with no identity: it must never
     # take the project lock exclusively or write.
@@ -1667,7 +1669,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         if frame is None or authority_config is not None:
             raise ValueError('%s is a framed request: use the client\'s files command over SSH'%action)
         return framed_files(root,path,actor,request,frame)
-    if action in ('handoff','review','work','wait','waiting'):
+    if action in ('handoff','review','work','wait','waiting','scores'):
         from work import execute as work_execute
         args=request.get('args',[])
         if not isinstance(args,list) or any(not isinstance(x,str) or '\0' in x for x in args):raise ValueError('Expected argument list')
@@ -1698,7 +1700,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         registry_rule='coordinator_writes' if rules['coordinator_writes'] else 'independent_approval'
         if rules['coordinator_writes'] or rules['independent_approval']:
             owners=owner_loader(path,registry_rule)
-        elif action=='review':
+        elif action in ('review','scores'):
             # The party rule of attest/hold/release-hold is not switchable
             # (kittrial-5bb.10 review item 2): a review action always carries the lazy
             # map, and a damaged registry is reported by the write ("parties could not
@@ -1747,16 +1749,29 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                 verified_web_authority=verified_web_authority(request,authority_config,CAP_APPROVE,name))
         def work_effect():
             read_context = {}
-            if action in ('work', 'wait', 'waiting') and args[:1] != ['summary']:
-                read_context['comment_authority'] = comment_contact_authority(root,path,operators,authority_config)
-                if (action == 'wait' and '--coordinator' in args) or (action == 'work' and args[:1] == ['lanes']) or action == 'waiting':
+            if action in ('work', 'wait', 'waiting', 'scores') and args[:1] != ['summary']:
+                if action != 'scores':
+                    read_context['comment_authority'] = comment_contact_authority(root,path,operators,authority_config)
+                if (action == 'wait' and '--coordinator' in args) or (action == 'work' and args[:1] == ['lanes']) or action in ('waiting', 'scores'):
                     store = authority_config.store if authority_config is not None else (root / 'http-state.json')
                     try:
                         import http_authority
-                        read_context['authority_state'] = http_authority.read_state(store)
+                        st_loaded = http_authority.read_state(store)
+                        read_context['authority_state'] = st_loaded
+                        if action == 'scores' and isinstance(st_loaded, dict):
+                            raw_nudges = (st_loaded.get('nudges') or {}).get(name) if isinstance(st_loaded.get('nudges'), dict) else None
+                            if isinstance(raw_nudges, list):
+                                read_context['nudges'] = [
+                                    {'actor': n.get('lane') or n.get('actor'), 'reason': n.get('reason'),
+                                     'created_at': n.get('created_at'), 'project_id': n.get('project_id', name),
+                                     'id': n.get('id')}
+                                    for n in raw_nudges if isinstance(n, dict)
+                                ]
                     except Exception:
                         read_context['authority_state'] = None
-            if action=='review' and authority_config is not None:
+                if action == 'scores' and isinstance(request, dict) and isinstance(request.get('own_actors'), list):
+                    read_context['own_actors'] = [x for x in request['own_actors'] if isinstance(x, str)]
+            if action in ('review','scores') and authority_config is not None:
                 try:
                     import http_authority
                     import review_standards
@@ -1764,6 +1779,20 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                     _,active_person,same_party_pair=review_standards._build_state_person_helpers(st,name)
                     auth_desc=request.get('authority') if isinstance(request.get('authority'),dict) else {}
                     uid=auth_desc.get('user_id') if isinstance(auth_desc.get('user_id'),str) else None
+                    cred_id=auth_desc.get('credential_id') if isinstance(auth_desc.get('credential_id'),str) else None
+                    cred_rec=(st.get('credentials') or {}).get(cred_id) if cred_id and isinstance(st,dict) else None
+                    agent_id=cred_rec.get('agent_id') if isinstance(cred_rec,dict) and isinstance(cred_rec.get('agent_id'),str) else None
+                    is_agent_cred=auth_desc.get('via')=='credential' and bool(agent_id)
+                    score_names=[n for n in (actor,uid) if isinstance(n,str) and n]
+                    def _score_same_party(cand):
+                        if not (same_party_pair(actor,cand) or (bool(uid) and same_party_pair(uid,cand))):
+                            return False
+                        if is_agent_cred and isinstance(st,dict):
+                            decision=http_authority.by_agent_approval(
+                                st,name,agent_id,cand,None,time.time(),names=score_names)
+                            if decision.allowed:
+                                return False
+                        return True
                     read_context['standards_context']={
                         'actor_user_id':uid,
                         'actor_owner_person':uid,
@@ -1771,6 +1800,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                         'active_person_checker':active_person,
                         'same_party_pair':same_party_pair,
                         'same_party_with_actor':lambda cand:(same_party_pair(actor,cand) or (bool(uid) and same_party_pair(uid,cand))),
+                        'score_same_party_with_actor':_score_same_party,
                     }
                 except Exception:
                     pass
@@ -3834,6 +3864,7 @@ CONTRIBUTOR_COMMANDS = (
     ('work', 'the tasks whose move is yours, and the ones you may claim'),
     ('wait', 'block until something is your move, then print it and its fingerprint'),
     ('waiting ...', 'open waits, silent lanes and wait metrics, oldest first (--on-me, --all, --role, --metrics)'),
+    ('scores ...', 'per-lane and per-model agent scores, or record/void a claim check (--days, --lane, --model, --limit, --offset, --json)'),
     ('ready', 'the tasks nobody holds that you may claim'),
     ('files list|get|put ...', "a task's files over SSH: list them, get one by its sha256 into a folder, put one"),
     ('session register|resume|end', 'the actor session the endpoint keeps for you'),
@@ -3892,7 +3923,7 @@ NEAREST_COMMANDS = {'briefing': 'brief TASK', 'workerguide': 'docs worker-guide'
 #: endpoint. The dispatch in main() is written in terms of this tuple, and a test holds every one of
 #: its names to a line of the table, so the help cannot fall behind the commands (kittrial-5bb.283).
 CLIENT_ACTIONS = ('brief','history','checkpoint','onboard','docs','session','handoff','review','delivery','work',
-                  'wait','waiting','feedback','requirement','requirements','ref','capability','interface','proposal','guidance',
+                  'wait','waiting','scores','feedback','requirement','requirements','ref','capability','interface','proposal','guidance',
                   'standards','coordinator')
 
 

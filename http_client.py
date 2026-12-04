@@ -621,7 +621,9 @@ class Client:
                    supersedes=None, follows=None, contribution=None, items=None, resolutions=None,
                    reason=None, reviewer=None, request=None, item=None, disposition=None,
                    verdict=None, method=None, sha256=None, bytes_=None, hold=None,
-                   checks=None, adopt_recommendation=None, declared_tool=None, declared_model=None):
+                   checks=None, adopt_recommendation=None, declared_tool=None, declared_model=None,
+                   claims_held=None, claims_refuted=None, refuted_items=None,
+                   subject_model=None, assessor_model=None):
         """Record one contribution/review operation.
 
         The canonical backend forwards exactly the fields the operation needs, so the
@@ -655,7 +657,10 @@ class Client:
                 'disposition': disposition, 'verdict': verdict, 'method': method,
                 'sha256': sha256, 'bytes': bytes_, 'hold': hold,
                 'checks': checks, 'adopt_recommendation': adopt_recommendation,
-                'declared_tool': declared_tool, 'declared_model': declared_model}
+                'declared_tool': declared_tool, 'declared_model': declared_model,
+                'claims_held': claims_held, 'claims_refuted': claims_refuted,
+                'refuted_items': refuted_items, 'subject_model': subject_model,
+                'assessor_model': assessor_model}
         kept_nullable = {'operation_id'}
         if operation != 'recommend':
             kept_nullable.add('previous')
@@ -668,18 +673,57 @@ class Client:
                             % (quote(project, safe=''), quote(task, safe='')), body, key=key)
 
     def recommend(self, project, task, contribution, commit, verdict, summary, items=None, key=None,
-                  *, checks=None, declared_tool=None, declared_model=None):
+                  *, checks=None, declared_tool=None, declared_model=None,
+                  claims_held=None, claims_refuted=None, refuted_items=None,
+                  subject_model=None, assessor_model=None):
         """Record a recommendation beside the review chain, with no previous record."""
         extra = {}
-        if checks is not None:
-            extra['checks'] = checks
-        if declared_tool is not None:
-            extra['declared_tool'] = declared_tool
-        if declared_model is not None:
-            extra['declared_model'] = declared_model
+        for name, val in (('checks', checks), ('declared_tool', declared_tool),
+                          ('declared_model', declared_model), ('claims_held', claims_held),
+                          ('claims_refuted', claims_refuted), ('refuted_items', refuted_items),
+                          ('subject_model', subject_model), ('assessor_model', assessor_model)):
+            if val is not None:
+                extra[name] = val
         return self.add_review(project, task, 'recommend', contribution=contribution,
                                commit=commit, verdict=verdict, summary=summary, items=items,
                                key=key, **extra)
+
+    def scores(self, project=None, *, days=None, lane=None, model=None, limit=None, offset=None):
+        """Read per-project (``project`` set) or cross-project (``project is None``) agent scores."""
+        params = {}
+        if days is not None:
+            params['days'] = str(days)
+        if lane is not None:
+            params['lane'] = lane
+        if model is not None:
+            params['model'] = model
+        if limit is not None:
+            params['limit'] = str(limit)
+        if offset is not None:
+            params['offset'] = str(offset)
+        qs = ('?' + urlencode(params)) if params else ''
+        if project is None:
+            return self.request('GET', '/v1/scores%s' % qs)
+        return self.request('GET', '/v1/projects/%s/scores%s' % (quote(project, safe=''), qs))
+
+    def agent_scores(self, agent_id, *, days=None, model=None, limit=None, offset=None):
+        """Read per-agent scores across the agent's projects readable by the caller."""
+        params = {}
+        if days is not None:
+            params['days'] = str(days)
+        if model is not None:
+            params['model'] = model
+        if limit is not None:
+            params['limit'] = str(limit)
+        if offset is not None:
+            params['offset'] = str(offset)
+        qs = ('?' + urlencode(params)) if params else ''
+        return self.request('GET', '/v1/agents/%s/scores%s' % (quote(agent_id, safe=''), qs))
+
+    def add_score_assessment(self, project, task, body, key=None):
+        """Record or void an independent claim check on ``task``."""
+        return self.request('POST', '/v1/projects/%s/tasks/%s/score-assessments'
+                            % (quote(project, safe=''), quote(task, safe='')), body, key=key)
 
     def delivery(self, project, task, *, contribution=None):
         qs = ('?' + urlencode({'contribution': contribution})) if contribution is not None else ''
@@ -1205,6 +1249,23 @@ def _build_parser():
     std.add_argument('--idempotency-key', help='reuse exactly this key and body after an uncertain result')
     std.add_argument('--credential',
                      help='use this worker/verifier credential for the call; pass it as --credential=VALUE')
+    sc = sub.add_parser('scores', help='read per-lane and per-model agent scores')
+    sc.add_argument('--project', help='project id (omit for cross-project scores)')
+    sc.add_argument('--agent', help='agent id (for /v1/agents/{aid}/scores)')
+    sc.add_argument('--days', help='window in days 1..365 or all (default 30)')
+    sc.add_argument('--lane', help='filter to one lane actor')
+    sc.add_argument('--model', help='filter to one model or model family')
+    sc.add_argument('--limit', type=int)
+    sc.add_argument('--offset', type=int)
+    sc.add_argument('--json', action='store_true', help='print JSON output (always JSON)')
+    sc.add_argument('--credential', help='use this worker/agent credential for the call')
+    sca = sub.add_parser('score-assess',
+                         help='record or void an independent claim check; no office codes, client data, credentials or personal matters')
+    sca.add_argument('project')
+    sca.add_argument('task')
+    sca.add_argument('--file', required=True, help='UTF-8 JSON score-assessment-v1 or score-assessment-void-v1 body')
+    sca.add_argument('--idempotency-key', help='reuse exactly this key and body after an uncertain result')
+    sca.add_argument('--credential', help='use this worker/agent credential for the call')
     call = sub.add_parser('call', help='issue one raw JSON request')
     call.add_argument('method')
     call.add_argument('path')
@@ -1266,6 +1327,20 @@ def main(argv=None):
         if args.command == 'my-claim-limit':
             print(json.dumps(client.set_my_claim_limit(args.claim_limit,
                                                        key=args.idempotency_key), indent=2))
+            return 0
+        if args.command == 'scores':
+            if args.agent:
+                result = client.agent_scores(args.agent, days=args.days, model=args.model,
+                                             limit=args.limit, offset=args.offset)
+            else:
+                result = client.scores(args.project, days=args.days, lane=args.lane,
+                                       model=args.model, limit=args.limit, offset=args.offset)
+            print(json.dumps(result, indent=2))
+            return 0
+        if args.command == 'score-assess':
+            body = _lifecycle_body_file(args.file)
+            result = client.add_score_assessment(args.project, args.task, body, key=args.idempotency_key)
+            print(json.dumps(result, indent=2))
             return 0
         if args.command == 'assignment-roster':
             print(json.dumps(client.assignment_roster(args.project,args.limit,args.cursor),indent=2))

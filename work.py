@@ -215,7 +215,8 @@ VALUE_OPTIONS = {'--owner', '--state', '--limit', '--offset', '--handoff-limit',
                  '--handoff-offset', '--file', '-f', '--items-offset', '--items-limit',
                  '--since', '--cursor', '--body-budget', '--ref-limit', '--ref-offset',
                  '--proposal-limit', '--proposal-offset', '--capability-limit', '--capability-offset',
-                 '--recent', '--last', '--kind', '--role', '--silent-hours', '--days'}
+                 '--recent', '--last', '--kind', '--role', '--silent-hours', '--days',
+                 '--lane', '--model'}
 
 #: At most this many request ids are named per work item (a review record holds at most 20 items).
 PENDING_REQUEST_IDS_MAX = 20
@@ -545,6 +546,7 @@ def help_payload(action='work'):
                    '[--body-budget BYTES]',
         'checkpoint': 'checkpoint TASK --file checkpoint.json [--json] | checkpoint TASK --provenance | checkpoint TASK --verify | checkpoint TASK --latest [--provenance] | checkpoint TASK --directions [--offset N] [--limit N]',
         'waiting': 'waiting [--on-me | --all | --role ROLE] [--silent-hours N] [--limit N] [--offset N] [--json] | waiting --metrics [--days N] [--json]',
+        'scores': 'scores [--days N|all] [--lane ACTOR] [--model MODEL] [--limit N] [--offset N] [--json] | scores assess TASK --file payload.json | scores void TASK --file payload.json',
     }
     payload = {'schema_version': 1, 'contract': CONTRACT_VERSION, 'command': action,
                'usage': usage.get(action, action),
@@ -827,6 +829,17 @@ def help_options(action):
             {'flag': '--days N', 'description': 'UTC days window for --metrics 1..90 (default 14)'},
             {'flag': '--limit N', 'description': 'waits per page 1..200 (default 50)'},
             {'flag': '--offset N', 'description': 'waits page offset >= 0 (default 0)'},
+            *common,
+        ]
+    if action == 'scores':
+        return [
+            {'flag': '--days N|all', 'description': 'window in days 1..365 or all (default 30)'},
+            {'flag': '--lane ACTOR', 'description': 'filter scores to one lane actor'},
+            {'flag': '--model MODEL', 'description': 'filter scores to one model or model family'},
+            {'flag': '--limit N', 'description': 'rows per page 1..100 (default 50)'},
+            {'flag': '--offset N', 'description': 'page offset >= 0 (default 0)'},
+            {'flag': 'assess TASK --file payload.json', 'description': 'record an independent claim check (Kind: score-assessment-v1); no office codes, client data, credentials or personal matters in any record'},
+            {'flag': 'void TASK --file payload.json', 'description': 'append a void record for an assessment (Kind: score-assessment-void-v1)'},
             *common,
         ]
     return common
@@ -1473,10 +1486,34 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
             limit=a.capability_limit,offset=a.capability_offset)
     return result
 
+def _scores_coordinators(operators, authority_state, project_name, actor=None, verified_web_authority=False):
+    """Actors authorized as project coordinators for score-assessment void checks."""
+    coords = {name for name in (operators or ()) if isinstance(name, str) and name}
+    if verified_web_authority and isinstance(actor, str) and actor:
+        coords.add(actor)
+    if isinstance(authority_state, dict):
+        memberships = (authority_state.get('memberships') or {}).get(project_name) or {}
+        if isinstance(memberships, dict):
+            for uid, role in memberships.items():
+                if role in ('owner', 'coordinator') and isinstance(uid, str):
+                    coords.add(uid)
+        users = authority_state.get('users') or {}
+        if isinstance(users, dict):
+            for uid, user in users.items():
+                if isinstance(user, dict) and user.get('superuser') and isinstance(uid, str):
+                    coords.add(uid)
+        grants = (authority_state.get('coordinators') or {}).get(project_name) or {}
+        if isinstance(grants, dict):
+            for aid in grants:
+                if isinstance(aid, str) and aid:
+                    coords.add(aid)
+    return coords
+
+
 def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None,review_writes=None,
             independent_approval=False,coordinator_writes=False,owners=None,verified_web_authority=False,
             lanes_scope='all',provenance_writes=True,identity_names=None,comment_authority=None,
-            authority_state=None,git_observation=None,standards_context=None):
+            authority_state=None,git_observation=None,standards_context=None,own_actors=None,nudges=None):
     """``independent_approval``, ``coordinator_writes`` and ``owners`` are the slices
     6 and 7 settings and the project's actor -> principal map (kittrial-5bb.197),
     supplied by the endpoint; all default OFF/absent, so nothing changes for an
@@ -1496,6 +1533,29 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
     if action in ('review','handoff'):
         # Structured output is already JSON; accept the flag consistently with brief/show/work.
         args=[token for token in args if token!='--json']
+    scores_sub=None
+    if action=='scores':
+        if args[:1] in (['assess'],['void']):
+            scores_sub=args[0]
+            args=[token for token in args[1:] if token!='--json']
+        else:
+            import agent_scores
+            parsed=agent_scores.parse_read_args(args)
+            from read_cache import cached_export_rows
+            from reserved_comments import RECORD_ANCHOR_LABELS
+            from lifecycle import host_snapshot
+            def _load_score_rows():
+                raw=cached_export_rows(path.parent.parent, path, run)
+                classified=record_json.classify(raw,run,sorted(RECORD_ANCHOR_LABELS)+['gt:slot'],['event','gate'])
+                return host_snapshot(classified, run=run, project=path)
+            coordinators=_scores_coordinators(operators,authority_state,path.name,
+                                              actor=actor,verified_web_authority=verified_web_authority)
+            report=agent_scores.cached_project_scores(
+                path.parent.parent, path, run, days=parsed['days'], scope=lanes_scope,
+                actor=actor, own_actors=own_actors, authority_state=authority_state,
+                nudges=nudges, coordinators=coordinators, rows_loader=_load_score_rows)
+            return agent_scores.filter_scores(report, lane=parsed['lane'], model=parsed['model'],
+                                              limit=parsed['limit'], offset=parsed['offset'])
     if action in ('work','wait','waiting'):
         summary_ids = None
         if action == 'work' and args[:1] == ['summary']:
@@ -1615,20 +1675,97 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
             from handoff import disposition as handoff_disposition
             return handoff_disposition(path,actor,payload,run)
         return handoff(path,actor,payload,run)
+    if action=='scores':
+        import agent_scores
+        from lifecycle import read_event_rows, host_snapshot
+        rows=host_snapshot(read_event_rows(run), run=run, project=path)
+        if scores_sub=='assess':
+            owners_map=owners() if callable(owners) else (owners or {})
+            std_ctx=standards_context or {}
+            extra_same_party=std_ctx.get('score_same_party_with_actor') or std_ctx.get('same_party_with_actor')
+            from review_workflow import same_party as _rw_same_party
+            def _independent_pair(left, right):
+                if _rw_same_party(left, right, owners_map):
+                    return False
+                if callable(extra_same_party) and extra_same_party(right):
+                    return False
+                return True
+            return agent_scores.execute_assessment(
+                rows, task, actor, payload, run, independent_check=_independent_pair, owners=owners_map)
+        coordinators=_scores_coordinators(operators,authority_state,path.name,
+                                          actor=actor,verified_web_authority=verified_web_authority)
+        return agent_scores.execute_void(rows, task, actor, payload, run, coordinators=coordinators)
     from lifecycle import read_event_rows
     rows=read_event_rows(run)
     from lifecycle import host_snapshot
     rows=host_snapshot(rows, run=run, project=path)
+    import agent_scores
     import review_standards
-    cleaned_payload,std_extracted=review_standards.strip_standards_fields(payload)
+    payload_no_score,_=agent_scores.strip_score_fields(payload)
+    cleaned_payload,std_extracted=review_standards.strip_standards_fields(payload_no_score)
     std_store=review_standards.HostStandardsStore(path,path.name,shared_loader=review_standards.host_shared_loader_for(path))
     reg_status,_,_=std_store.inspect_register_raw()
+    op=cleaned_payload.get('operation')
+    matches=[row for row in rows if row.get('id')==task and row.get('issue_type')!='event']
+    issue_row=matches[0] if len(matches)==1 else None
+    owners_map=owners() if callable(owners) else (owners or {})
+    std_ctx=standards_context or {}
+    extra_score_same_party=std_ctx.get('score_same_party_with_actor') or std_ctx.get('same_party_with_actor')
+    from review_workflow import same_party as _rw_same_party_score
+    def _score_independent(left, right):
+        if _rw_same_party_score(left, right, owners_map):
+            return False
+        if callable(extra_score_same_party) and extra_score_same_party(right):
+            return False
+        return True
+    has_piggyback=(any(k in payload and payload[k] is not None for k in agent_scores.SCORE_TOP_FIELDS)
+                   or (isinstance(payload.get('items'), list)
+                       and any(isinstance(i, dict) and i.get(agent_scores.CLAIM_TAG) not in (None, False)
+                               for i in payload['items'])))
+    piggyback_assess=None
+    if has_piggyback:
+        if op not in ('request-changes', 'approve', 'recommend'):
+            raise ValueError('Score assessment fields are only supported on request-changes, approve, and recommend')
+        cid=cleaned_payload.get('contribution')
+        subject_author=None
+        if issue_row is not None and isinstance(cid, str):
+            for comment in issue_row.get('comments') or ():
+                if isinstance(comment, dict) and str(comment.get('id'))==cid:
+                    subject_author=str(comment.get('author') or '')
+                    break
+        if subject_author:
+            piggyback_assess=agent_scores.piggyback_assessment_payload(
+                payload, task, cid, subject_author, cleaned_payload.get('operation_id'),
+                assessor_model=std_extracted.get('declared_model'))
+            if piggyback_assess is not None and not _score_independent(actor, subject_author):
+                raise ValueError('Score assessment refused: %s and %s are the same party; nothing was written.'
+                                 % (actor, subject_author))
+    if reg_status=='none' and std_extracted.get('declared_model') is not None and op in agent_scores.REVIEW_OPERATIONS:
+        agent_scores.review_model_payload(
+            task, 'pending-comment', op, std_extracted['declared_model'],
+            cleaned_payload.get('operation_id') or 'pending-op',
+            declared_tool=std_extracted.get('declared_tool'))
+    def _emit_score_siblings(res):
+        if not isinstance(res, dict):
+            return res
+        if (reg_status=='none' and std_extracted.get('declared_model') is not None
+                and op in agent_scores.REVIEW_OPERATIONS and res.get('comment_id')):
+            rm_payload=agent_scores.review_model_payload(
+                task, str(res['comment_id']), op, std_extracted['declared_model'],
+                cleaned_payload.get('operation_id'),
+                declared_tool=std_extracted.get('declared_tool'))
+            res['review_model']=agent_scores.execute_review_model(rows, task, actor, rm_payload, run)
+        if piggyback_assess is not None:
+            res['score_assessment']=agent_scores.execute_assessment(
+                rows, task, actor, piggyback_assess, run,
+                independent_check=_score_independent, owners=owners_map)
+        return res
     if reg_status=='none':
         if cleaned_payload.get('operation')=='recommend':
             # A reviewer's recommendation (kittrial-5bb.115) is a record beside the review
             # chain: it has its own writer and never passes through the chain's.
             from review_recommendations import execute as recommend
-            return recommend(rows,task,actor,cleaned_payload,run,operators=operators,journal=path)
+            return _emit_score_siblings(recommend(rows,task,actor,cleaned_payload,run,operators=operators,journal=path))
         from review_workflow import execute as review
         result=review(rows,task,actor,cleaned_payload,run, operators=operators, journal=path,
                       review_writes=review_writes, independent_approval=independent_approval,
@@ -1637,7 +1774,7 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
         if cleaned_payload.get('operation')=='request-changes':
             # Retry repairs a label update interrupted after the durable review comment.
             run(['update',task,'--remove-label','review-ready','--json'])
-        return result
+        return _emit_score_siblings(result)
 
     if reg_status=='active':
         std_store.reconcile_or_clean_staged(rows)
@@ -1709,7 +1846,7 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
             if chk_st=='ok' and isinstance(chk_bundle,dict) and chk_bundle.get('status')=='staged':
                 committed_rec=dict(chk_bundle,status='committed',recommendation_id=rec_res['comment_id'])
                 std_store.commit_recommendation(cleaned_payload['operation_id'],rec_res['comment_id'],committed_rec)
-        return rec_res
+        return _emit_score_siblings(rec_res)
 
     if op=='contribute':
         if reg_status=='active':
@@ -1724,7 +1861,7 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                 std_store,result['comment_id'],cleaned_payload['commit'],
                 declared_tool=std_extracted.get('declared_tool'),
                 declared_model=std_extracted.get('declared_model'))
-        return result
+        return _emit_score_siblings(result)
 
     if op=='request-changes':
         if issue_row is not None and reg_status=='active':
@@ -1773,7 +1910,7 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                       coordinator_writes=coordinator_writes, owners=owners, verified_web_authority=verified_web_authority,
                       verifiers=verifiers, identity_names=identity_names)
         run(['update',task,'--remove-label','review-ready','--json'])
-        return result
+        return _emit_score_siblings(result)
 
     if op=='approve' and issue_row is not None:
         rstate=rw_project(issue_row,operators,path)
@@ -1858,7 +1995,7 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                     existing_so=dict(existing_so,status='committed',approval_comment_id=result.get('comment_id'))
                     std_store.commit_signoff(cid_done,op_id,existing_so)
                 result['sign_off']=existing_so
-        return result
+        return _emit_score_siblings(result)
 
     result=review(rows,task,actor,cleaned_payload,run, operators=operators, journal=path,
                   review_writes=review_writes, independent_approval=independent_approval,
@@ -1867,4 +2004,4 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
     if op=='request-changes':
         # Retry repairs a label update interrupted after the durable review comment.
         run(['update',task,'--remove-label','review-ready','--json'])
-    return result
+    return _emit_score_siblings(result)

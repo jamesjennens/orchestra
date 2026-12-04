@@ -158,6 +158,8 @@ RECORD_STORE_SUFFIX = '.records.sqlite3'
 AGENT_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9 _.-]{0,63}')
 AGENT_PROJECT_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}')
 AGENT_TOOL_MAX = 120
+AGENT_MODEL_MAX = 120
+AGENT_MODEL_HISTORY_MAX = 32
 AGENT_MACHINE_MAX = 120
 AGENT_NOTES_MAX = 1000
 AGENT_DIRECTORY_MAX = 512
@@ -3697,7 +3699,9 @@ class Service:
         view = {
             'id': agent['id'], 'name': agent['name'], 'owner': agent['owner'],
             'owner_display_name': self._owner_name(agent['owner']),
-            'tool': agent.get('tool'), 'machine': agent.get('machine'),
+            'tool': agent.get('tool'), 'model': agent.get('model'),
+            'model_first_seen_at': agent.get('model_first_seen_at'),
+            'machine': agent.get('machine'),
             'notes': agent.get('notes'), 'enabled': bool(agent.get('enabled')),
             'actor': self.agent_actor(agent),
             'projects': list(agent.get('projects') or []),
@@ -3825,6 +3829,8 @@ class Service:
             'owner_display_name': self._owner_name(agent['owner']),
             'actor': self.agent_actor(agent),
             'enabled': bool(agent.get('enabled')),
+            'model': agent.get('model'),
+            'model_first_seen_at': agent.get('model_first_seen_at'),
             'last_seen_at': agent.get('last_seen_at'),
         }
         shown = {c['id'] for c in self._agent_credentials_shown(agent, moment=moment)}
@@ -5741,7 +5747,51 @@ class Service:
                 raise conflict('A disabled account cannot receive an agent')
             return owner
 
-    def create_agent(self, principal, *, name, tool=None, working_directory=None,
+    @staticmethod
+    def _apply_agent_model(agent, model, moment_iso, tool=None):
+        """Record an agent's current model, first-seen date and bounded model history (kittrial-5bb.650.4)."""
+        import agent_scores
+        if model is None:
+            agent['model'] = None
+            agent['model_first_seen_at'] = None
+            return
+        norm = agent_scores.model_key(model)
+        harness = agent.get('tool') if tool is None else tool
+        harness = harness or None
+        history = [dict(entry) for entry in (agent.get('model_history') or ()) if isinstance(entry, dict)]
+        if history and history[-1].get('normalized_model') == norm and history[-1].get('harness') == harness:
+            first_seen = history[-1].get('first_seen_at') or moment_iso
+        else:
+            first_seen = moment_iso
+            history.append({
+                'model': model,
+                'normalized_model': norm,
+                'harness': harness,
+                'first_seen_at': first_seen,
+            })
+            if len(history) > AGENT_MODEL_HISTORY_MAX:
+                history = history[-AGENT_MODEL_HISTORY_MAX:]
+            agent['model_history'] = history
+        agent['model'] = model
+        agent['model_first_seen_at'] = first_seen
+
+    def agent_own_actors(self, principal, project_id=None):
+        """Actor names belonging to ``principal`` for ``scope='own'`` score reads (kittrial-5bb.650.4)."""
+        if principal is None:
+            return set()
+        if principal.via == 'credential':
+            return {name for name in (principal.actor,) if isinstance(name, str) and name}
+        actors = {name for name in (principal.actor, principal.user_id) if isinstance(name, str) and name}
+        with self.store.lock:
+            for agent in (self.state.get('agents') or {}).values():
+                if not isinstance(agent, dict) or agent.get('owner') != principal.user_id:
+                    continue
+                if project_id is not None and project_id not in (agent.get('projects') or ()):
+                    continue
+                actors.add(self.agent_actor(agent))
+        return actors
+
+    def create_agent(self, principal, *, name, tool=None, model=None, working_directory=None,
                      machine=None, notes=None, projects=None, scopes=None,
                      request_id=None, owner=None, claim_limit=None, role=None):
         """Create an owner-bound agent and its first (one-time) credential."""
@@ -5749,6 +5799,7 @@ class Service:
             raise forbidden('Session authority required to create an agent')
         clean_name = self._agent_name(name)
         tool = self._agent_text(tool, 'tool', AGENT_TOOL_MAX)
+        model = self._agent_text(model, 'model', AGENT_MODEL_MAX)
         working_directory = self._agent_working_directory(working_directory, allow_empty=True)
         machine = self._agent_text(machine, 'machine', AGENT_MACHINE_MAX)
         notes = self._agent_text(notes, 'notes', AGENT_NOTES_MAX)
@@ -5770,12 +5821,14 @@ class Service:
                 raise invalid('The verify scope belongs to a dedicated project verifier credential, not a personal agent')
             expiry = self._agent_expiry_metadata(moment)
             agent_id = 'agent_' + secrets.token_hex(8)
+            created_at = now_iso(self._now())
             agent = {
                 'id': agent_id, 'name': clean_name, 'owner': owner_id,
                 'created_by': principal.user_id,
-                'tool': tool, 'working_directory': working_directory,
+                'tool': tool, 'model': None, 'model_first_seen_at': None, 'model_history': [],
+                'working_directory': working_directory,
                 'machine': machine, 'notes': notes, 'enabled': True,
-                'projects': granted, 'created_at': now_iso(self._now()),
+                'projects': granted, 'created_at': created_at,
                 # The per-agent claim limit (kittrial-5bb.276): one undelivered claim
                 # by default, editable by the owner.
                 'claim_limit': (CLAIM_LIMIT_DEFAULT if claim_limit is None
@@ -5783,6 +5836,8 @@ class Service:
                 'last_seen_at': None,
                 'scopes': list(made_with), 'scopes_source': 'set',
             }
+            if model is not None:
+                self._apply_agent_model(agent, model, created_at, tool=tool)
             if clean_role is not None:
                 agent['role'] = clean_role
             with self._widening() as change:
@@ -5886,8 +5941,8 @@ class Service:
                 new_name = self._agent_name(payload.get('name'))
                 self._check_agent_file_name(agent['owner'], new_name, exclude_id=agent['id'])
                 changes['name'] = new_name
-            for field, limit in (('tool', AGENT_TOOL_MAX), ('machine', AGENT_MACHINE_MAX),
-                                 ('notes', AGENT_NOTES_MAX)):
+            for field, limit in (('tool', AGENT_TOOL_MAX), ('model', AGENT_MODEL_MAX),
+                                 ('machine', AGENT_MACHINE_MAX), ('notes', AGENT_NOTES_MAX)):
                 if field in payload:
                     changes[field] = self._agent_text(payload.get(field), field, limit)
             if 'working_directory' in payload:
@@ -5919,7 +5974,13 @@ class Service:
                 unsaved_before = self.store.unsaved_since
                 agent_before = copy.deepcopy(agent)
                 audit_start = len(self.state['audit'])
+                model_change = changes.pop('model', None) if 'model' in changes else None
+                has_model_change = 'model' in payload
                 agent.update(changes)
+                if has_model_change:
+                    self._apply_agent_model(agent, model_change, now_iso(self._now()), tool=agent.get('tool'))
+                elif 'tool' in changes and agent.get('model') is not None:
+                    self._apply_agent_model(agent, agent.get('model'), now_iso(self._now()), tool=agent.get('tool'))
                 self._audit_project_grants(principal, agent, added, request_id)
                 if 'role' in payload:
                     clean_role = validate_agent_role(payload.get('role'))
@@ -5998,6 +6059,7 @@ class Service:
         has_limit = 'claim_limit' in payload
         has_dir = 'working_directory' in payload
         has_role = 'role' in payload
+        has_model = 'model' in payload
         new_dir = None
         if has_dir:
             new_dir = self._agent_working_directory(payload.get('working_directory'),
@@ -6005,6 +6067,9 @@ class Service:
         new_role = None
         if has_role:
             new_role = validate_agent_role(payload.get('role'))
+        new_model = None
+        if has_model:
+            new_model = self._agent_text(payload.get('model'), 'model', AGENT_MODEL_MAX)
         with self.store.lock:
             self._refresh_authority(principal)
             agent = self._agent(principal.agent_id)
@@ -6031,6 +6096,7 @@ class Service:
                                      'raise_by': claim_limit.RAISE_BY})
             old_dir = agent.get('working_directory')
             old_role = agent.get('role')
+            old_model = agent.get('model')
             if has_limit:
                 agent['claim_limit'] = wanted
             if has_dir:
@@ -6040,11 +6106,17 @@ class Service:
                     agent.pop('role', None)
                 else:
                     agent['role'] = new_role
+            if has_model:
+                self._apply_agent_model(agent, new_model, now_iso(self._now()), tool=agent.get('tool'))
             self.store.save()
-            operation = ('agents.claim_limit.lower' if has_limit and not has_dir and not has_role
-                         else 'agents.working_directory.set' if has_dir and not has_limit and not has_role
-                         else 'agents.role.set' if has_role and not has_limit and not has_dir
-                         else 'agents.me.update')
+            changed_count = sum(1 for flag in (has_limit, has_dir, has_role, has_model) if flag)
+            if changed_count == 1:
+                operation = ('agents.claim_limit.lower' if has_limit
+                             else 'agents.working_directory.set' if has_dir
+                             else 'agents.role.set' if has_role
+                             else 'agents.model.set')
+            else:
+                operation = 'agents.me.update'
             result = {'operation': operation,
                       'agent': self.agent_view(agent, principal)}
             if has_limit:
@@ -6055,6 +6127,8 @@ class Service:
                                'new_working_directory': new_dir})
             if has_role:
                 result.update({'old_role': old_role, 'new_role': new_role})
+            if has_model:
+                result.update({'old_model': old_model, 'new_model': agent.get('model')})
             return result
 
     def disable_agent(self, principal, agent_id):

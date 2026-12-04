@@ -664,7 +664,7 @@ class InProcessBackend:
               'files.record', 'files.withdraw',
               'standards.put', 'standards.rule-edit', 'standards.draft-propose',
               'standards.draft-decide', 'standards.gate-set', 'standards.commit-record',
-              'standards.waiver-grant')
+              'standards.waiver-grant', 'scores.assessments.add')
     #: Where this service-local backend keeps task files (kittrial-5bb.370): one folder per
     #: project under it. None (the default) means it has no store and the routes answer 501;
     #: a test or a local trial sets it.
@@ -1101,6 +1101,7 @@ class InProcessBackend:
             'feedback.add': self._feedback_add,
             'files.record': self._files_write,
             'files.withdraw': self._files_write,
+            'scores.assessments.add': self._score_assessment_add,
         }.get(route)
         if handler is None:
             raise invalid('Backend route is not implemented for HTTP mapping')
@@ -1592,8 +1593,11 @@ class InProcessBackend:
         return approval_basis_listed(work.help_payload('review'))
 
     def _review_add(self, principal, project_id, payload, *, prelock_git=None, operation_key=None):
+        import agent_scores
         import review_standards
-        payload, std_extracted = review_standards.strip_standards_fields(payload)
+        raw_payload = dict(payload) if isinstance(payload, dict) else {}
+        payload_no_score, _ = agent_scores.strip_score_fields(raw_payload)
+        payload, std_extracted = review_standards.strip_standards_fields(payload_no_score)
         task = self._task(project_id, payload.get('task_id'))
         operation = payload.get('operation')
         if operation not in ('contribute', 'request-changes', 'respond', 'approve', 'recommend'):
@@ -1602,10 +1606,62 @@ class InProcessBackend:
         std_ro = self._standards_store(project_id, writable=False)
         reg_status, _, _ = std_ro.inspect_register_raw()
         contributions = self.state.setdefault('contributions', {}).setdefault(task['id'], [])
+        actor_eff = payload.get('actor') or principal.actor or principal.user_id
+        op_id_eff = payload.get('operation_id') or operation_key or ('inproc-' + secrets.token_hex(8))
+        has_piggyback = (
+            any(k in raw_payload and raw_payload[k] is not None for k in agent_scores.SCORE_TOP_FIELDS)
+            or (isinstance(raw_payload.get('items'), list)
+                and any(isinstance(i, dict) and i.get(agent_scores.CLAIM_TAG) not in (None, False)
+                        for i in raw_payload['items']))
+        )
+        piggyback_assess = None
+        if has_piggyback:
+            if operation not in ('request-changes', 'approve', 'recommend'):
+                raise invalid('Score assessment fields are only supported on request-changes, approve, and recommend')
+            contribs_only = [r for r in contributions if r.get('kind') == 'contribution']
+            cid = payload.get('contribution') or (contribs_only[-1]['id'] if contribs_only else None)
+            subj = next((r for r in contribs_only if r['id'] == cid), None) if cid else None
+            if subj is not None:
+                try:
+                    piggyback_assess = agent_scores.piggyback_assessment_payload(
+                        raw_payload, task['id'], subj['id'], subj['actor'], op_id_eff,
+                        assessor_model=std_extracted.get('declared_model'))
+                except ValueError as err:
+                    raise invalid(str(err)) from None
+        if reg_status == 'none' and std_extracted.get('declared_model') is not None \
+                and operation in agent_scores.REVIEW_OPERATIONS:
+            try:
+                agent_scores.review_model_payload(
+                    task['id'], 'pending-comment', operation, std_extracted['declared_model'],
+                    op_id_eff, declared_tool=std_extracted.get('declared_tool'))
+            except ValueError as err:
+                raise invalid(str(err)) from None
+
+        def _finish_score_siblings(answer, target_comment_id):
+            if not isinstance(answer, dict):
+                return answer
+            if reg_status == 'none' and std_extracted.get('declared_model') is not None \
+                    and operation in agent_scores.REVIEW_OPERATIONS and target_comment_id:
+                rm_payload = agent_scores.review_model_payload(
+                    task['id'], str(target_comment_id), operation, std_extracted['declared_model'],
+                    op_id_eff, declared_tool=std_extracted.get('declared_tool'))
+                answer['review_model'] = self._run_score_comment_write(
+                    principal, project_id, task, actor_eff,
+                    lambda rows, run: agent_scores.execute_review_model(rows, task['id'], actor_eff, rm_payload, run))
+            if piggyback_assess is not None:
+                answer['score_assessment'] = self._run_score_comment_write(
+                    principal, project_id, task, actor_eff,
+                    lambda rows, run: agent_scores.execute_assessment(
+                        rows, task['id'], actor_eff, piggyback_assess, run,
+                        independent_check=self._score_independent_check(principal, project_id, actor_eff)))
+            return answer
+
         if operation == 'recommend':
-            return self._recommend(principal, project_id, task, contributions, payload,
-                                   std_extracted=std_extracted, reg_status=reg_status,
-                                   prelock_git=prelock_git, operation_key=operation_key)
+            rec_ans = self._recommend(principal, project_id, task, contributions, payload,
+                                      std_extracted=std_extracted, reg_status=reg_status,
+                                      prelock_git=prelock_git, operation_key=operation_key)
+            rec_cid = (rec_ans.get('recommendation') or {}).get('id') or rec_ans.get('comment_id')
+            return _finish_score_siblings(rec_ans, rec_cid)
         if operation == 'contribute':
             commit = payload.get('commit')
             base_commit = payload.get('base_commit')
@@ -1726,7 +1782,7 @@ class InProcessBackend:
             if every:
                 answer['warnings'] = open_items_warnings(
                     every, task['id'], '/v1/projects/%s/tasks/%s' % (project_id, task['id']))
-            return answer
+            return _finish_score_siblings(answer, record['id'])
         current = [r for r in contributions if r['kind'] == 'contribution']
         if not current:
             raise conflict('There is no contribution to review')
@@ -1994,7 +2050,7 @@ class InProcessBackend:
                     'Standards gate (warn mode) would have refused in block mode: '
                     + '; '.join(final_so['would_have_refused'])
                 ]
-        return answer
+        return _finish_score_siblings(answer, record['id'])
 
     def _recommend(self, principal, project_id, task, records, payload, *,
                    std_extracted=None, reg_status='none', prelock_git=None, operation_key=None):
@@ -2978,6 +3034,186 @@ class InProcessBackend:
                           operators=operators, journal=None, scope=scope,
                           project=project_id, authority_state=self.service.state,
                           extra_live_sessions=extra_live_sessions)
+
+    def _score_rows(self, project_id):
+        """Canonical task rows with synthesized review/recommendation comments for ``agent_scores``."""
+        import lane_state
+        import review_recommendations
+        import review_workflow
+        rows = []
+        for task in self._project_rows(project_id):
+            tid = task['id']
+            comments = []
+            seq = 0
+            for c in task.get('comments') or ():
+                if isinstance(c, dict):
+                    comments.append((c.get('created_at') or '', seq, dict(c)))
+                    seq += 1
+            for rec in self.state.get('contributions', {}).get(tid, []):
+                if not isinstance(rec, dict):
+                    continue
+                kind = rec.get('kind')
+                op = 'contribute' if kind == 'contribution' else kind
+                if op not in ('contribute', 'request-changes', 'approve', 'respond', 'withdraw'):
+                    continue
+                body = {'schema_version': 1, 'operation': op, 'task': tid,
+                        'operation_id': rec.get('operation_id') or rec.get('id') or ('op-%d' % seq)}
+                if op == 'contribute':
+                    body.update(commit=rec.get('commit') or '', base_commit=rec.get('base_commit') or '',
+                                summary=rec.get('summary') or '', delivery=rec.get('delivery') or {})
+                elif op == 'request-changes':
+                    body.update(contribution=rec.get('contribution_id') or '',
+                                items=list(rec.get('items') or []),
+                                summary=rec.get('summary') or '')
+                elif op == 'approve':
+                    body.update(contribution=rec.get('contribution_id') or '',
+                                summary=rec.get('summary') or '')
+                elif op == 'respond':
+                    body.update(contribution=rec.get('contribution_id') or '',
+                                resolutions=list(rec.get('resolutions') or []))
+                text = review_workflow.PREFIX + json.dumps(body, sort_keys=True, separators=(',', ':'))
+                comments.append((rec.get('created_at') or '', seq,
+                                 {'id': rec['id'], 'author': rec.get('actor') or '',
+                                  'created_at': rec.get('created_at') or '', 'text': text}))
+                seq += 1
+            for rec in self.state.get('recommendations', {}).get(tid, []):
+                if not isinstance(rec, dict):
+                    continue
+                body = {'schema_version': 1, 'operation': 'recommend', 'task': tid,
+                        'operation_id': rec.get('operation_id') or rec.get('id') or ('rec-%d' % seq),
+                        'contribution': rec.get('contribution_id') or '',
+                        'commit': rec.get('commit') or '',
+                        'verdict': rec.get('verdict') or 'approve',
+                        'summary': rec.get('summary') or '',
+                        'items': list(rec.get('items') or [])}
+                text = review_recommendations.PREFIX + json.dumps(body, sort_keys=True, separators=(',', ':'))
+                comments.append((rec.get('created_at') or '', seq,
+                                 {'id': rec['id'], 'author': rec.get('actor') or '',
+                                  'created_at': rec.get('created_at') or '', 'text': text}))
+                seq += 1
+            for cp in self.state.get('checkpoints', {}).get(tid, []):
+                if isinstance(cp, dict) and isinstance(cp.get('lane_state'), dict):
+                    ls = dict(cp['lane_state'])
+                    ls.setdefault('schema_version', 1)
+                    ls.setdefault('task', tid)
+                    text = lane_state.PREFIX + json.dumps(ls, sort_keys=True, separators=(',', ':'))
+                    comments.append((cp.get('created_at') or '', seq,
+                                     {'id': cp.get('id') or ('cp-%d' % seq),
+                                      'author': cp.get('actor') or '',
+                                      'created_at': cp.get('created_at') or '', 'text': text}))
+                    seq += 1
+            comments.sort(key=lambda pair: (pair[0], pair[1]))
+            rows.append(dict(task, issue_type=task.get('issue_type') or 'task',
+                             comments=[c for _, _, c in comments]))
+        return rows
+
+    def _score_independent_check(self, principal, project_id, actor):
+        """Party independence for score assessments, honoring ``agent_approval`` (kittrial-5bb.650.4)."""
+        by_agent = principal is not None and principal.via == 'credential'
+        agent_id = principal.agent_id if by_agent and isinstance(principal.agent_id, str) else ''
+        names = [n for n in (actor, principal.user_id if principal is not None else None) if isinstance(n, str) and n]
+
+        def _independent(left, right):
+            taken = self.service.actor_parties(right, project_id, by_agent)
+            for name in names:
+                if self.service.actor_parties(name, project_id, by_agent) & taken:
+                    if by_agent and agent_id:
+                        _, decision = self.service.by_agent_approval(project_id, agent_id, right, None, names)
+                        if decision.allowed:
+                            return True
+                    return False
+            return True
+        return _independent
+
+    def _run_score_comment_write(self, principal, project_id, task, actor, writer):
+        def run(argv):
+            if argv[:2] == ['comments', 'add'] and len(argv) >= 4:
+                record = dict(id='comment_' + secrets.token_hex(8), issue_id=task['id'], author=actor,
+                              text=argv[3], created_at=now_iso(self.service._now()))
+                task.setdefault('comments', []).append(record)
+                self._event(project_id, task['id'], 'comment', principal, actor)
+                return json.dumps(record)
+            raise ValueError('unexpected native command')
+        rows = self._score_rows(project_id)
+        import agent_scores
+        try:
+            return writer(rows, run)
+        except agent_scores.ScorePermissionError as err:
+            raise forbidden(str(err)) from None
+        except ValueError as err:
+            raise invalid(str(err)) from None
+
+    def _score_assessment_add(self, principal, project_id, payload):
+        import agent_scores
+        task = self._task(project_id, payload.get('task_id'))
+        actor = payload.get('actor') or principal.actor or principal.user_id
+        body = {k: v for k, v in payload.items() if k not in ('task_id', 'actor')}
+        body.setdefault('schema_version', 1)
+        body['task'] = task['id']
+        if body.get('operation') == agent_scores.VOID_OPERATION:
+            coordinators = set()
+            memberships = (self.service.state.get('memberships') or {}).get(project_id) or {}
+            for uid, role in memberships.items():
+                if role in ('owner', 'coordinator'):
+                    coordinators.add(uid)
+            for uid, user in (self.service.state.get('users') or {}).items():
+                if isinstance(user, dict) and user.get('superuser'):
+                    coordinators.add(uid)
+            for aid in ((self.service.state.get('coordinators') or {}).get(project_id) or {}):
+                coordinators.add(aid)
+            try:
+                self.service.check_authority(principal, project_id, CAP_COORDINATE)
+                coordinators.add(actor)
+            except HttpError:
+                pass
+            return self._run_score_comment_write(
+                principal, project_id, task, actor,
+                lambda rows, run: agent_scores.execute_void(rows, task['id'], actor, body, run,
+                                                            coordinators=coordinators))
+        body.setdefault('operation', agent_scores.ASSESSMENT_OPERATION)
+        return self._run_score_comment_write(
+            principal, project_id, task, actor,
+            lambda rows, run: agent_scores.execute_assessment(
+                rows, task['id'], actor, body, run,
+                independent_check=self._score_independent_check(principal, project_id, actor)))
+
+    def scores_read(self, project_id, principal, args, actor, scope='own', own_actors=None):
+        """Project scores over this backend's own rows (kittrial-5bb.650.4)."""
+        from datetime import datetime, timezone
+        import agent_scores
+        parsed = agent_scores.parse_read_args(list(args))
+        rows = self._score_rows(project_id)
+        raw_nudges = []
+        with self.service.store.lock:
+            try:
+                nudge_list = self.service._nudge_records(project_id)
+            except HttpError:
+                nudge_list = []
+            for n in nudge_list:
+                if isinstance(n, dict):
+                    raw_nudges.append({
+                        'id': n.get('id'), 'actor': n.get('lane') or n.get('actor'),
+                        'reason': n.get('reason'), 'created_at': n.get('created_at'),
+                        'project_id': n.get('project_id', project_id),
+                    })
+            coordinators = set()
+            memberships = (self.service.state.get('memberships') or {}).get(project_id) or {}
+            for uid, role in memberships.items():
+                if role in ('owner', 'coordinator'):
+                    coordinators.add(uid)
+            for uid, user in (self.service.state.get('users') or {}).items():
+                if isinstance(user, dict) and user.get('superuser'):
+                    coordinators.add(uid)
+            for aid in ((self.service.state.get('coordinators') or {}).get(project_id) or {}):
+                coordinators.add(aid)
+        now = datetime.fromtimestamp(self.service._now(), tz=timezone.utc)
+        report = agent_scores.compute_scores(
+            rows, now=now, days=parsed['days'], scope=scope, actor=actor, own_actors=own_actors,
+            authority_state=self.service.state, nudges=raw_nudges, project=project_id,
+            coordinators=coordinators)
+        return agent_scores.filter_scores(
+            report, lane=parsed['lane'], model=parsed['model'],
+            limit=parsed['limit'], offset=parsed['offset'])
 
     def coordinator_wait(self, project_id, principal, idle_minutes, comments=False):
         """The disposable model's queue and board at one locked state."""
@@ -4243,9 +4479,15 @@ class EndpointBackend:
     #: of additive field (kittrial-5bb.94 items 3 and 5).
     REVIEW_OPTIONAL_FIELDS = {
         'contribute': ('follows', 'declared_tool', 'declared_model'),
-        'request-changes': ('summary', 'checks', 'declared_tool', 'declared_model'),
-        'approve': ('checks', 'adopt_recommendation', 'declared_tool', 'declared_model'),
-        'recommend': ('checks', 'declared_tool', 'declared_model'),
+        'request-changes': ('summary', 'checks', 'declared_tool', 'declared_model',
+                            'claims_held', 'claims_refuted', 'refuted_items',
+                            'subject_model', 'assessor_model'),
+        'approve': ('checks', 'adopt_recommendation', 'declared_tool', 'declared_model',
+                    'claims_held', 'claims_refuted', 'refuted_items',
+                    'subject_model', 'assessor_model'),
+        'recommend': ('checks', 'declared_tool', 'declared_model',
+                      'claims_held', 'claims_refuted', 'refuted_items',
+                      'subject_model', 'assessor_model'),
         'request-review': ('summary',),
         'withdraw': ('disposition',),
         'resolve-item': ('disposition',),
@@ -4426,6 +4668,19 @@ class EndpointBackend:
             body['task'] = task_id
             return ('checkpoint', project_id, [str(task_id), '@attachment:0'],
                     {'0': {'flag': '--file', 'text': json.dumps(body)}})
+        if route == 'scores.assessments.add':
+            import agent_scores
+            body = {k: v for k, v in payload.items() if k not in ('task_id', 'actor') and v is not None}
+            body['schema_version'] = payload.get('schema_version', 1)
+            body['task'] = task_id
+            op = body.get('operation') or agent_scores.ASSESSMENT_OPERATION
+            body['operation'] = op
+            body['operation_id'] = body.get('operation_id') or operation_id
+            if not body['operation_id']:
+                raise invalid('Score assessment payload needs an operation_id')
+            sub = 'void' if op == agent_scores.VOID_OPERATION else 'assess'
+            return ('scores', project_id, [sub, str(task_id), '@attachment:0'],
+                    {'0': {'flag': '--file', 'text': json.dumps(body, ensure_ascii=False)}})
         if route == 'reviews.add':
             operation = payload.get('operation')
             # A fixed sentence, never the caller's value: `%r` of a 5,000-character
@@ -4712,6 +4967,21 @@ class EndpointBackend:
         payload = self._checked(reply, reading=True)
         if not isinstance(payload, dict):
             raise uncertain('The canonical lanes read returned an unexpected shape')
+        return payload
+
+    def scores_read(self, project_id, principal, args, actor, scope, own_actors=None):
+        """Per-project scores through the endpoint's ``scores`` action (kittrial-5bb.650.4)."""
+        authority = (authority_request(principal, project_id, CAP_READ, now=self.service._expiry_now())
+                     if principal is not None else None)
+        extra = {'lanes_scope': scope}
+        if own_actors is not None:
+            extra['own_actors'] = sorted(own_actors)
+        reply = self._endpoint('scores', project_id, actor, list(args),
+                               authority=authority,
+                               require_authority=principal is not None, extra=extra)
+        payload = self._checked(reply, reading=True)
+        if not isinstance(payload, dict):
+            raise uncertain('The canonical scores read returned an unexpected shape')
         return payload
 
     def wake_project_dir(self, project_id):
@@ -7906,15 +8176,15 @@ class ApiHandler(BaseHTTPRequestHandler):
     CHECKPOINT_BODY_FIELDS = EndpointBackend.CHECKPOINT_FIELDS + ('actor',)
     MEMBER_FIELDS = ('role',)
     CREDENTIAL_ISSUE_FIELDS = ('label', 'scopes', 'actor', 'allow_actor', 'allow_actor_reason')
-    AGENT_CREATE_FIELDS = ('name', 'tool', 'working_directory', 'machine', 'notes',
+    AGENT_CREATE_FIELDS = ('name', 'tool', 'model', 'working_directory', 'machine', 'notes',
                            'projects', 'scopes', 'owner', 'claim_limit', 'role')
-    AGENT_UPDATE_FIELDS = ('name', 'tool', 'working_directory', 'machine', 'notes',
+    AGENT_UPDATE_FIELDS = ('name', 'tool', 'model', 'working_directory', 'machine', 'notes',
                            'projects', 'enabled', 'claim_limit', 'role')
-    #: The agent's OWN route (``PATCH /v1/agents/me``, kittrial-5bb.302, .329) takes the
+    #: The agent's OWN route (``PATCH /v1/agents/me``, kittrial-5bb.302, .329, .650.4) takes the
     #: fields an agent may change on its own record: its claim limit (downward only),
     #: its working_directory (when the extension or agent records the open workspace folder),
-    #: and its role ('worker' or 'reviewer').
-    AGENT_ME_UPDATE_FIELDS = ('claim_limit', 'working_directory', 'role')
+    #: its role ('worker' or 'reviewer'), and its declared model label.
+    AGENT_ME_UPDATE_FIELDS = ('claim_limit', 'working_directory', 'role', 'model')
     AGENT_CREDENTIAL_FIELDS = ('label', 'scopes')
     ACCOUNT_CREATE_FIELDS = ('username', 'display_name')
 
@@ -11424,15 +11694,20 @@ class ApiHandler(BaseHTTPRequestHandler):
         has_limit = 'claim_limit' in payload
         has_dir = 'working_directory' in payload
         has_role = 'role' in payload
-        action = ('agents.claim_limit.lower' if has_limit and not has_dir and not has_role
-                  else 'agents.working_directory.set' if has_dir and not has_limit and not has_role
-                  else 'agents.role.set' if has_role and not has_limit and not has_dir
-                  else 'agents.me.update')
+        has_model = 'model' in payload
+        changed_count = sum(1 for flag in (has_limit, has_dir, has_role, has_model) if flag)
+        if changed_count == 1:
+            action = ('agents.claim_limit.lower' if has_limit
+                      else 'agents.working_directory.set' if has_dir
+                      else 'agents.role.set' if has_role
+                      else 'agents.model.set')
+        else:
+            action = 'agents.me.update'
         metadata = {}
 
         def update_self():
             result = self.service.update_own_agent(ctx.principal, payload)
-            # Who changed what, on the committed audit event (kittrial-5bb.302 item 4, .329).
+            # Who changed what, on the committed audit event (kittrial-5bb.302 item 4, .329, .650.4).
             metadata.update({'agent': result['agent']['id'], 'actor': ctx.principal.actor})
             if has_limit:
                 metadata.update({'old_limit': result['old_limit'],
@@ -11443,6 +11718,9 @@ class ApiHandler(BaseHTTPRequestHandler):
             if has_role:
                 metadata.update({'old_role': result['old_role'],
                                  'new_role': result['new_role']})
+            if has_model:
+                metadata.update({'old_model': result['old_model'],
+                                 'new_model': result['new_model']})
             return result, result
         return self._mutate(ctx, action, None, update_self,
                             capability=CAP_AGENT_SELF, audit_metadata=metadata)
@@ -12120,6 +12398,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                           if 'role' in payload else None)
             result = self.service.create_agent(
                 ctx.principal, name=payload.get('name'), tool=payload.get('tool'),
+                model=payload.get('model'),
                 working_directory=payload.get('working_directory'),
                 machine=payload.get('machine'), notes=payload.get('notes'),
                 projects=payload.get('projects'), scopes=payload.get('scopes'),
@@ -17073,6 +17352,296 @@ class ApiHandler(BaseHTTPRequestHandler):
                          if isinstance(row, dict) else row
                          for row in body.get('items') or []]
         return 200, body
+
+    def _scores_query(self, ctx, allowed, *, limit_max=100):
+        import agent_scores
+        refuse_ambiguous_query(urlsplit(self.path).query, allowed)
+        refuse_unknown_fields(ctx.query, allowed, 'A scores query')
+        try:
+            days = agent_scores.parse_days(ctx.query.get('days'))
+            limit = agent_scores.parse_limit(ctx.query.get('limit'), default=min(50, limit_max), maximum=limit_max)
+            offset = agent_scores.parse_offset(ctx.query.get('offset'))
+        except ValueError as err:
+            raise invalid(str(err)) from None
+        lane = (ctx.query.get('lane') or '').strip() or None if 'lane' in allowed else None
+        model = (ctx.query.get('model') or '').strip() or None if 'model' in allowed else None
+        return days, lane, model, limit, offset
+
+    @staticmethod
+    def _scores_args(days, limit, offset, *, lane=None, model=None):
+        args = ['--days', 'all' if days is None else str(days),
+                '--limit', str(limit), '--offset', str(offset)]
+        if lane is not None:
+            args.extend(['--lane', lane])
+        if model is not None:
+            args.extend(['--model', model])
+        return args
+
+    def _own_actors_locked(self, principal, project_id=None):
+        if principal is None:
+            return set()
+        if principal.via == 'credential':
+            return {name for name in (principal.actor,) if isinstance(name, str) and name}
+        actors = {name for name in (principal.actor, principal.user_id) if isinstance(name, str) and name}
+        for agent in (self.service.state.get('agents') or {}).values():
+            if not isinstance(agent, dict) or agent.get('owner') != principal.user_id:
+                continue
+            if project_id is not None and project_id not in (agent.get('projects') or ()):
+                continue
+            actors.add(self.service.agent_actor(agent))
+        return actors
+
+    @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/scores')
+    def project_scores(self, ctx):
+        """Per-project agent scores (kittrial-5bb.650.4): per lane, per model, and per (lane, model).
+
+        Follows the exact ``_lanes_scope`` contract: operators, project owners/coordinators,
+        superusers, and effective coordinator agents see ``scope='all'``; everyone else sees
+        ``scope='own'`` with ``by_model`` strictly scoped to their own lane(s).
+        """
+        self._project(ctx, CAP_READ)
+        pid = ctx.params['pid']
+        days, lane, model, limit, offset = self._scores_query(
+            ctx, ('days', 'lane', 'model', 'limit', 'offset'), limit_max=100)
+        scope, basis, role = self._lanes_scope(ctx.principal, pid)
+        own_actors = self.service.agent_own_actors(ctx.principal, pid) if scope == 'own' else None
+        args = self._scores_args(days, limit, offset, lane=lane, model=model)
+        read = self.backend.scores_read(
+            pid, ctx.principal, args, self._lanes_actor(ctx.principal), scope, own_actors=own_actors)
+        body = dict(read, project=pid, scope_basis=basis, scope_role=role)
+        return 200, body
+
+    #: Wall-clock budget for cross-project scores aggregation before returning partial results.
+    CROSS_SCORES_BUDGET_SECONDS = 15.0
+
+    @route('GET', r'/v1/scores')
+    def scores_cross_project(self, ctx):
+        """Cross-project scores for the authenticated caller (kittrial-5bb.650.4).
+
+        Enumerates only live ``CAP_READ`` projects (capped at ``ME_WORK_MAX_PROJECTS = 50``),
+        applies per-project ``_lanes_scope``, and re-checks live authorization under
+        ``store.lock`` after all reads so any project revoked or downgraded mid-read is
+        dropped or narrowed to ``own`` before returning.
+        """
+        import agent_scores
+        days, lane, model, limit, offset = self._scores_query(
+            ctx, ('days', 'lane', 'model', 'limit', 'offset'), limit_max=50)
+        principal = ctx.principal
+        moment = self.service._expiry_now()
+        agent_projects = None
+        if principal.via == 'credential' and principal.agent_id:
+            with self.service.store.lock:
+                agent = (self.service.state.get('agents') or {}).get(principal.agent_id)
+                if not isinstance(agent, dict) or not agent.get('enabled'):
+                    raise forbidden('Agent is disabled')
+                agent_projects = set(agent.get('projects') or ())
+        candidates = []
+        for project in self.service.list_projects(principal):
+            if project.get('archived'):
+                continue
+            pid = project['id']
+            if agent_projects is not None and pid not in agent_projects:
+                continue
+            if CAP_READ not in self.service.capabilities_for(principal, pid):
+                continue
+            candidates.append(pid)
+        truncated = len(candidates) > ME_WORK_MAX_PROJECTS
+        selected = candidates[:ME_WORK_MAX_PROJECTS]
+        actor = self._lanes_actor(principal)
+        read_args = self._scores_args(days, 100, 0)
+        raw_reads = []
+        unavailable = []
+        partial = False
+        started = time.monotonic()
+        for pid in selected:
+            if raw_reads and (time.monotonic() - started) > self.CROSS_SCORES_BUDGET_SECONDS:
+                partial = True
+                unavailable.append({'project': pid, 'reason': 'budget_exceeded'})
+                continue
+            scope, basis, _ = self._lanes_scope(principal, pid)
+            own_actors = self.service.agent_own_actors(principal, pid) if scope == 'own' else None
+            try:
+                report = self.backend.scores_read(pid, principal, read_args, actor, scope, own_actors=own_actors)
+            except HttpError as err:
+                unavailable.append({'project': pid, 'reason': err.code})
+                continue
+            raw_reads.append((pid, scope, basis, report))
+        # Post-read re-authorization under store.lock (Plan §5.2; kills M4).
+        kept = []
+        with self.service.store.lock:
+            moment_after = self.service._expiry_now()
+            self.service._refresh_authority(principal, moment=moment_after)
+            live_agent_projects = None
+            if principal.via == 'credential' and principal.agent_id:
+                live_agent = (self.service.state.get('agents') or {}).get(principal.agent_id)
+                if not isinstance(live_agent, dict) or not live_agent.get('enabled'):
+                    live_agent_projects = set()
+                else:
+                    live_agent_projects = set(live_agent.get('projects') or ())
+            for pid, read_scope, read_basis, report in raw_reads:
+                if live_agent_projects is not None and pid not in live_agent_projects:
+                    continue
+                try:
+                    self.service._check_authority_locked(principal, pid, CAP_READ, moment=moment_after)
+                except HttpError:
+                    continue
+                eff_scope = read_scope
+                if read_scope == 'all':
+                    still_all = read_basis == 'operator'
+                    if not still_all:
+                        try:
+                            self.service._check_authority_locked(principal, pid, CAP_COORDINATE, moment=moment_after)
+                            still_all = True
+                        except HttpError:
+                            still_all = False
+                    if not still_all:
+                        own_now = self._own_actors_locked(principal, pid)
+                        report = agent_scores.rescope_report_own(report, own_now)
+                        eff_scope = 'own'
+                kept.append({'project': pid, 'scope': eff_scope, 'report': report})
+        body = agent_scores.merge_project_scores(
+            kept, now=now_iso(self.service._now()), days=days,
+            lane=lane, model=model, limit=limit, offset=offset)
+        body['unavailable'] = unavailable
+        body['truncated'] = truncated
+        body['partial'] = partial
+        return 200, body
+
+    @route('GET', r'/v1/agents/(?P<aid>' + ID + r')/scores')
+    def agent_scores_get(self, ctx):
+        """Per-agent scores across the agent's projects readable by the owner/superuser (kittrial-5bb.650.4)."""
+        import agent_scores
+        principal = ctx.principal
+        if principal.via == 'credential':
+            raise forbidden('Session authority required to read agent scores')
+        moment = self.service._expiry_now()
+        self.require(ctx, CAP_AGENTS, moment=moment)
+        aid = ctx.params['aid']
+        agent = self.service.get_agent(principal, aid, moment=moment)
+        days, _lane, model, limit, offset = self._scores_query(
+            ctx, ('days', 'model', 'limit', 'offset'), limit_max=50)
+        agent_actor = agent['actor']
+        candidates = []
+        for pid in agent.get('projects') or ():
+            if CAP_READ not in self.service.capabilities_for(principal, pid):
+                continue
+            candidates.append(pid)
+        truncated = len(candidates) > ME_WORK_MAX_PROJECTS
+        selected = candidates[:ME_WORK_MAX_PROJECTS]
+        read_args = self._scores_args(days, 100, 0, lane=agent_actor)
+        raw_reads = []
+        unavailable = []
+        for pid in selected:
+            try:
+                report = self.backend.scores_read(
+                    pid, principal, read_args, agent_actor, 'own', own_actors={agent_actor})
+            except HttpError as err:
+                unavailable.append({'project': pid, 'reason': err.code})
+                continue
+            raw_reads.append((pid, report))
+        kept = []
+        with self.service.store.lock:
+            moment_after = self.service._expiry_now()
+            self.service._check_authority_locked(principal, None, CAP_AGENTS, moment=moment_after)
+            live_agent = self.service._agent_owned(principal, aid)
+            live_projects = set(live_agent.get('projects') or ())
+            for pid, report in raw_reads:
+                if pid not in live_projects:
+                    continue
+                try:
+                    self.service._check_authority_locked(principal, pid, CAP_READ, moment=moment_after)
+                except HttpError:
+                    continue
+                kept.append({'project': pid, 'scope': 'own', 'report': report})
+        body = agent_scores.merge_project_scores(
+            kept, now=now_iso(self.service._now()), days=days,
+            lane=agent_actor, model=model, limit=limit, offset=offset)
+        body['agent_id'] = aid
+        body['actor'] = agent_actor
+        body['model'] = agent.get('model')
+        body['model_first_seen_at'] = agent.get('model_first_seen_at')
+        body['unavailable'] = unavailable
+        body['truncated'] = truncated
+        return 200, body
+
+    def _project_score_write_capability(self, ctx):
+        """Authorize a score-assessment write: ``CAP_REVIEWS``, ``CAP_COORDINATE``, or ``CAP_APPROVE``."""
+        first_error = None
+        for cap in (CAP_REVIEWS, CAP_COORDINATE, CAP_APPROVE):
+            try:
+                self._project(ctx, cap)
+                return cap
+            except HttpError as err:
+                if err.status != 403:
+                    raise
+                if first_error is None:
+                    first_error = err
+        raise first_error
+
+    @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/tasks/(?P<tid>' + ID + r')/score-assessments')
+    def score_assessments_add(self, ctx):
+        """Record or void an independent claim check (``Kind: score-assessment-v1`` / ``score-assessment-void-v1``).
+
+        Requires ``CAP_REVIEWS``, ``CAP_COORDINATE``, or ``CAP_APPROVE`` in ``pid`` and enforces
+        strict party independence (honoring the project's ``agent_approval`` setting) so nobody
+        can score or self-credit their own work.
+        """
+        import agent_scores
+        payload = self._task_payload(ctx)
+        payload.setdefault('schema_version', 1)
+        capability = self._project_score_write_capability(ctx)
+        pid = ctx.params['pid']
+        tid = ctx.params['tid']
+        self._refuse_record_anchor(self.backend.get_task(pid, tid), write=True)
+        if 'actor' in payload:
+            payload['actor'] = self.service.bind_actor(ctx.principal, payload.get('actor'))
+        operation = payload.get('operation') or agent_scores.ASSESSMENT_OPERATION
+        payload['operation'] = operation
+        if operation == agent_scores.VOID_OPERATION:
+            allowed = set(agent_scores.VOID_FIELDS) | {'task_id', 'actor'}
+            refuse_unknown_fields(payload, tuple(sorted(allowed)), 'A score assessment void')
+        elif operation == agent_scores.ASSESSMENT_OPERATION:
+            allowed = set(agent_scores.ASSESSMENT_FIELDS) | set(agent_scores.ASSESSMENT_OPTIONAL) | {'task_id', 'actor'}
+            refuse_unknown_fields(payload, tuple(sorted(allowed)), 'A score assessment')
+        else:
+            raise invalid('Unsupported score assessment operation; expected %s or %s'
+                          % (agent_scores.ASSESSMENT_OPERATION, agent_scores.VOID_OPERATION))
+        payload['task'] = tid
+        if not payload.get('operation_id') and ctx.idempotency_key:
+            payload['operation_id'] = ctx.idempotency_key
+
+        def add():
+            actor = payload.get('actor') or ctx.principal.actor or ctx.principal.user_id
+            by_agent = ctx.principal.via == 'credential'
+            if operation == agent_scores.ASSESSMENT_OPERATION:
+                subject_actor = payload.get('subject_actor')
+                if isinstance(subject_actor, str) and subject_actor:
+                    names = [actor, ctx.principal.user_id]
+                    if not self._independent_all(names, [subject_actor], pid, by_agent):
+                        if by_agent:
+                            refusal, _ = self._agent_approval_refusal(
+                                ctx.principal, names, None, subject_actor, pid)
+                            if refusal:
+                                raise forbidden(refusal)
+                        else:
+                            raise forbidden('Nobody scores their own work or their own party')
+            try:
+                result = self.backend.invoke(
+                    'scores.assessments.add', ctx.principal, pid, payload, ctx.idempotency_key,
+                    target=ctx.route_target, authorize=ctx.authorize, capability=capability)
+            except HttpError as refusal:
+                if refusal.status == 422 and isinstance(refusal.detail, str):
+                    for prefix in ('ScorePermissionError: ', 'ValueError: '):
+                        if refusal.detail.startswith(prefix):
+                            text = refusal.detail[len(prefix):]
+                            if prefix == 'ScorePermissionError: ' or 'Nobody scores their own work' in text \
+                                    or 'same party' in text or 'only the assessor or a coordinator' in text:
+                                raise forbidden(text, refusal.detail) from None
+                            raise invalid(text, refusal.detail) from None
+                raise
+            return result, result
+        return self._mutate(ctx, 'scores.assessments.add', pid, add, status=201,
+                            capability=capability, serialize=False, canonical=True)
 
     #: The one body a nudge request takes (kittrial-5bb.413). ``operation_id`` is the retry key of
     #: the design when the caller sends no ``Idempotency-Key`` header.
