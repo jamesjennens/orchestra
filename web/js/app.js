@@ -14,6 +14,7 @@ import * as agents from './views/agents.js';
 import * as setup from './views/setup.js';
 import * as handover from './views/handover.js';
 import * as notes from './views/notes.js';
+import * as ownerFacts from './views/owner_facts.js';
 import * as program from './views/program.js';
 import * as how from './views/how.js';
 import * as rooms from './views/rooms.js';
@@ -33,6 +34,7 @@ const VIEWS = {
   records: records.page, referenceRecord: records.referencePage, capabilityRecord: records.capabilityPage,
   designPage: designs.page, tracePage: trace.page,
   rooms: rooms.list, room: rooms.detail,
+  ownerFacts: ownerFacts.page, projectOwnerFacts: ownerFacts.page,
   users: admin.users, account: admin.account,
 };
 
@@ -185,6 +187,7 @@ export async function start(root, options = {}) {
       ['releases', 'Releases'],
       ctx.features.requirements && ['requirements', 'Requirements'],
       ['records', 'Records'],
+      ['owner', 'coordinator'].includes(proj.role) && ['ownerfacts', 'Owner facts'],
       ctx.features.records && ['decisions', 'Decisions'],
       ['rooms', 'Rooms'],
       ['lanes', 'Lanes'],
@@ -257,6 +260,7 @@ export async function start(root, options = {}) {
           h('div', { class: 'who' }, h('span', { class: 'avatar', 'aria-hidden': 'true' }, initials(ctx.me.display_name)),
             h('div', { style: null }, h('div', { class: 'who-name' }, ctx.me.display_name), h('div', { class: 'small muted' }, ctx.me.superuser ? 'Superuser' : '@' + (ctx.me.username || '')))),
           h('div', { class: 'actions' },
+            h('a', { class: 'btn', href: ctx.href('/owner') }, 'Owner page'),
             h('a', { class: 'btn', href: ctx.href('/account') }, 'Account'),
             h('button', { type: 'button', onclick: ctx.signOut }, 'Sign out')))),
       h('div', { class: 'content' },

@@ -803,6 +803,11 @@ class Client:
                 except OSError:
                     pass
 
+    def owner_facts(self, project=None, **filters):
+        path = '/v1/me/owner' if project is None else '/v1/projects/%s/owner-facts' % quote(project, safe='')
+        query = urlencode({key: value for key, value in filters.items() if value is not None})
+        return self.request('GET', path + ('?' + query if query else ''))
+
     def history(self, project, task, limit=None, cursor=None):
         return self.request('GET', '/v1/projects/%s/tasks/%s/history%s'
                             % (quote(project, safe=''), quote(task, safe=''),
@@ -1135,6 +1140,19 @@ def _build_parser():
                             help='read only the step ledger: the writes still owed, in order')
     ledger.add_argument('project');ledger.add_argument('task')
     ledger.add_argument('--target', help='target branch to compare with the held merge slot')
+    facts = sub.add_parser('owner-facts', help='read, capture or publish owner statements')
+    facts.add_argument('operation', choices=('list', 'mine', 'get', 'record', 'safety-review', 'publish',
+                                             'supersede', 'withdraw', 'import', 'provision'))
+    facts.add_argument('--project')
+    facts.add_argument('--id')
+    facts.add_argument('--subject-id')
+    facts.add_argument('--status', choices=('current', 'history', 'draft'))
+    facts.add_argument('--type', choices=('fact', 'decision'))
+    facts.add_argument('--q')
+    facts.add_argument('--limit', type=int)
+    facts.add_argument('--cursor')
+    facts.add_argument('--file', help='JSON request body, including the manifest for import')
+    facts.add_argument('--idempotency-key')
     ref = sub.add_parser('ref', help='read or mutate project reference records')
     ref.add_argument('project')
     ref.add_argument('operation', choices=('list', 'find', 'get', 'propose', 'revise', 'accept', 'retire'))
@@ -1312,6 +1330,36 @@ def main(argv=None):
             return 0
         if args.command == 'ledger':
             print(json.dumps(client.ledger(args.project, args.task, args.target), indent=2))
+            return 0
+        if args.command == 'owner-facts':
+            op = args.operation
+            if op not in ('mine', 'provision') and not args.project:
+                parser.error('owner-facts %s requires --project' % op)
+            if op in ('list', 'mine'):
+                result = client.owner_facts(args.project if op == 'list' else None, subject_id=args.subject_id,
+                                            status=args.status, type=args.type, q=args.q, limit=args.limit,
+                                            cursor=args.cursor)
+            else:
+                base = '/v1/projects/%s/owner-facts' % quote(args.project or '', safe='')
+                if op in ('get', 'publish', 'supersede', 'withdraw', 'safety-review'):
+                    if not args.id:
+                        parser.error('owner-facts %s requires --id' % op)
+                    base += '/' + quote(args.id, safe='')
+                if op == 'get':
+                    result = client.request('GET', base)
+                else:
+                    if not args.file:
+                        parser.error('owner-facts %s requires --file' % op)
+                    body = _lifecycle_body_file(args.file)
+                    if op == 'provision':
+                        result = client.request('PUT', '/v1/admin/owner-stewards', body)
+                    else:
+                        if op != 'record':
+                            base += '/' + op
+                        if not args.idempotency_key and not (op == 'import' and body.get('dry_run') is True):
+                            parser.error('owner-facts %s requires --idempotency-key' % op)
+                        result = client.request('POST', base, body, key=args.idempotency_key)
+            print(json.dumps(result, indent=2))
             return 0
         if args.command == 'ref':
             op = args.operation

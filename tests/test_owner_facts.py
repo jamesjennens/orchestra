@@ -1,4 +1,5 @@
 """Owner facts through a real loopback service and disposable SQLite store."""
+from contextlib import closing
 import json
 import shutil
 import sqlite3
@@ -47,12 +48,12 @@ class OwnerFactsTests(ServerHarness):
         body = dict(subject_id=self.james, type='fact', stated_on='2026-12-03',
                     statement='The synthetic venue opens on Tuesdays.', links=[])
         body.update(fields)
-        return self.request('POST', self.path(), body, token=self.steward, key=key)
+        return self.request('POST', self.path(), body, token=self.steward, key='facts-' + key)
 
     def action(self, row, action, token=None, key=None, **fields):
         return self.request('POST', self.path(suffix=f"/{row['id']}/{action}"),
                             dict(expected_revision=row['revision'], **fields),
-                            token=token or self.steward, key=key or action)
+                            token=token or self.steward, key='facts-' + (key or action))
 
     def current(self, **fields):
         self.expect(200, self.provision())
@@ -64,7 +65,7 @@ class OwnerFactsTests(ServerHarness):
         grant = self.expect(200, self.provision())
         self.assertEqual((self.james, self.pm, self.admin_user['id']),
                          (grant['subject_id'], grant['steward_id'], grant['recorded_by']))
-        with sqlite3.connect(self.store.records.path) as db:
+        with closing(sqlite3.connect(self.store.records.path)) as db, db:
             self.assertEqual(1, db.execute('SELECT count(*) FROM owner_steward_events').fetchone()[0])
         other = self.expect(201, self.draft(subject_id=self.blair))
         self.expect(404, self.action(other, 'publish', safety_confirmed=True))
@@ -104,7 +105,7 @@ class OwnerFactsTests(ServerHarness):
         self.expect(200, self.action(original, 'publish', safety_confirmed=True))
         self.expect(404, self.request('POST', self.path(self.area, f"/{item['id']}/withdraw"),
                                      {'expected_revision': 2, 'reason': 'Synthetic removal.'},
-                                     token=self.coordinator, key='foreign'))
+                                     token=self.coordinator, key='facts-foreign'))
         self.expect(200, self.provision(enabled=False))
         self.expect(404, self.action(original, 'publish', safety_confirmed=True))
         self.member(self.source, self.pm, 'viewer', self.owner)
@@ -193,9 +194,9 @@ class OwnerFactsTests(ServerHarness):
         from admin import copy_sqlite_consistently
         copied = self.tmp_path / 'restore.sqlite'
         copy_sqlite_consistently(self.store.records.path, copied)
-        with sqlite3.connect(copied) as db:
+        with closing(sqlite3.connect(copied)) as db:
             self.assertEqual((row['id'], 'current'), db.execute('SELECT id,status FROM owner_statements').fetchone())
-        with sqlite3.connect(self.store.records.path) as db:
+        with closing(sqlite3.connect(self.store.records.path)) as db, db:
             db.execute('DROP TABLE owner_statements')
         self.expect(503, self.request('GET', self.path(), token=self.steward))
 

@@ -65,6 +65,7 @@ import claim_limit
 import handover_steps
 import project_setup
 import project_coordination
+import owner_facts
 import nudges
 import task_files
 import rooms
@@ -17364,6 +17365,45 @@ class ApiHandler(BaseHTTPRequestHandler):
                 return 'all', 'superuser', None
             role = held
         return 'all', 'project-role', role if role in ('owner', 'coordinator') else None
+
+    @route('PUT', r'/v1/admin/owner-stewards')
+    def owner_steward_provision(self, ctx):
+        return 200, owner_facts.OwnerFacts(self.service).provision(ctx.principal, ctx.payload)
+
+    def _owner_facts_filters(self):
+        pairs = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+        if any(len(values) != 1 for values in pairs.values()):
+            raise invalid('Send each owner facts filter once')
+        return {key: values[0] for key, values in pairs.items()}
+
+    @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/owner-facts')
+    def owner_facts_read(self, ctx):
+        return 200, owner_facts.OwnerFacts(self.service).read(
+            ctx.principal, ctx.params['pid'], self._owner_facts_filters())
+
+    @route('GET', r'/v1/me/owner')
+    def owner_facts_personal(self, ctx):
+        return 200, owner_facts.OwnerFacts(self.service).read(ctx.principal, None, self._owner_facts_filters())
+
+    @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/owner-facts/(?P<sid>' + owner_facts.ledger.RECORD_ID + r')')
+    def owner_facts_one(self, ctx):
+        return 200, owner_facts.OwnerFacts(self.service).read_one(ctx.principal, ctx.params['pid'], ctx.params['sid'])
+
+    @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/owner-facts')
+    def owner_facts_draft(self, ctx):
+        return owner_facts.OwnerFacts(self.service).draft(ctx.principal, ctx.params['pid'],
+                                                        ctx.idempotency_key, ctx.payload)
+
+    @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/owner-facts/(?P<sid>' + owner_facts.ledger.RECORD_ID
+           + r')/(?P<action>publish|safety-review|supersede|withdraw)')
+    def owner_facts_change(self, ctx):
+        return 200, owner_facts.OwnerFacts(self.service).change(
+            ctx.principal, ctx.params['pid'], ctx.params['sid'], ctx.params['action'], ctx.idempotency_key, ctx.payload)
+
+    @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/owner-facts/import')
+    def owner_facts_import(self, ctx):
+        return 200, owner_facts.OwnerFacts(self.service).migrate(ctx.principal, ctx.params['pid'],
+                                                               ctx.idempotency_key, ctx.payload)
 
     @route('GET', r'/v1/me/work')
     def me_work(self, ctx):
