@@ -109,6 +109,7 @@ AGENT_CREDENTIAL_DAYS_DEFAULT = 30
 #: The same ceiling the shared read cap applies (kittrial-5bb.294 item 4): one source.
 AGENT_CREDENTIAL_DAYS_MAX = CREDENTIAL_MAX_AGE_DAYS
 _AGENT_LIFETIME_DEFAULT = object()
+_RAW_READING_UNSET = object()
 RESET_TTL_SECONDS = 30 * 60
 IDEMPOTENCY_TTL_SECONDS = 24 * 60 * 60
 LOGIN_WINDOW_SECONDS = 5 * 60
@@ -3139,7 +3140,7 @@ class Service:
     # agent on its next request. ``working_directory`` is a free-text hint for the
     # owner's own machine; the server stores it and never reads it, and only the owner
     # (or a superuser) ever receives it in a response.
-    def agent_approves(self, agent_id, project_id, moment=None):
+    def agent_approves(self, agent_id, project_id, moment=None, *, raw_now=_RAW_READING_UNSET):
         """Whether a live credential of the agent may approve in the project now: it holds the
         coordinator grant there and its account is a coordinator or an owner (kittrial-5bb.209).
 
@@ -3148,18 +3149,20 @@ class Service:
         is the grant step of the by-agent decision, which the approve route and integration ask
         (kittrial-5bb.560), so it is a gate there."""
         with self.store.lock:
-            # Candidate 1112a: .521's one request moment (``moment``), judged by .560's agent_grant_effective.
-            return http_authority.agent_grant_effective(self.state, agent_id, project_id,
-                                                        self._expiry_now() if moment is None else moment,
-                                                        self._raw_now(), legacy_ttl=self.credential_ttl)
+            moment = self._expiry_now() if moment is None else moment
+            raw_now = self._raw_now() if raw_now is _RAW_READING_UNSET else raw_now
+            return http_authority.agent_grant_effective(
+                self.state, agent_id, project_id, moment, raw_now, legacy_ttl=self.credential_ttl,
+            )
 
-    def agent_review_standing(self, agent_id, project_id, moment=None):
+    def agent_review_standing(self, agent_id, project_id, moment=None, *, raw_now=_RAW_READING_UNSET):
         """``(may_review, owner_approves)`` for one agent in one project, from live state.
 
         ``may_review``: a live credential of the agent holds the reviews capability there
         (its scope, capped by its owner's current role). ``owner_approves``: the agent's
         owner can approve in that project. Used to decide which review work an agent is
-        shown (kittrial-5bb.115); it grants nothing.
+        shown (kittrial-5bb.115); it grants nothing. The caller may share both expiry
+        readings with the approval projection. An explicit unavailable reading stays unavailable.
         """
         with self.store.lock:
             agent = self.state['agents'].get(agent_id)
@@ -3172,14 +3175,14 @@ class Service:
             role = self.state.get('memberships', {}).get(project_id, {}).get(owner['id'])
             approves = bool(owner.get('superuser')) or CAP_APPROVE in ROLE_CAPABILITIES.get(role, frozenset())
             moment = self._expiry_now() if moment is None else moment
-            raw = self._raw_now()
+            raw_now = self._raw_now() if raw_now is _RAW_READING_UNSET else raw_now
             for credential in self.state.get('credentials', {}).values():
                 if not isinstance(credential, dict) or credential.get('agent_id') != agent_id or \
                         credential.get('user_id') != owner['id']:
                     continue
                 try:
                     if CAP_REVIEWS in http_authority.credential_capabilities(
-                            self.state, credential, owner, project_id, now=moment, raw_now=raw,
+                            self.state, credential, owner, project_id, now=moment, raw_now=raw_now,
                             legacy_ttl=self.credential_ttl):
                         return True, approves
                 except AuthorityDenied:

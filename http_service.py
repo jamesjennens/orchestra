@@ -12718,8 +12718,12 @@ class ApiHandler(BaseHTTPRequestHandler):
         """
         agent_id = agent.get('id')
         actor = agent.get('actor') or agent_id
-        may_review, owner_approves = self.service.agent_review_standing(agent_id, project_id, moment=moment)
-        approves = self.service.agent_approves(agent_id, project_id, moment=moment)
+        moment = self.service._expiry_now() if moment is None else moment
+        raw_now = self.service._raw_now()
+        may_review, owner_approves = self.service.agent_review_standing(
+            agent_id, project_id, moment=moment, raw_now=raw_now,
+        )
+        approves = self.service.agent_approves(agent_id, project_id, moment=moment, raw_now=raw_now)
         if not may_review and not approves:
             return []
         # kittrial-5bb.438: under the project's default agent-approval setting a granted agent may approve the
