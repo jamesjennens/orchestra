@@ -29,7 +29,7 @@ class OwnerFactsBoundaryTests(unittest.TestCase):
         self.assertEqual(statement['id'], read['items'][0]['id'])
         f.expect(404, f.request('GET', f.path(), token=agent))
         f.expect(403, f.request('GET', '/v1/me/owner', token=agent))
-        f.expect(204, f.request('DELETE', f'/v1/projects/{f.area}/agents/{aid}/coordinator', token=f.coordinator))
+        f.expect(200, f.request('DELETE', f'/v1/projects/{f.area}/agents/{aid}/coordinator', token=f.coordinator))
         f.expect(403, f.request('GET', f.path(f.area), token=agent))
 
     def test_safety_review_does_not_follow_a_reissued_steward_grant(self):
