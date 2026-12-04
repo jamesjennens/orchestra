@@ -107,6 +107,24 @@ class SendTests(NoteCase):
         self.assertEqual(200, lost.status)
         self.assertEqual((lost.data['items'], lost.data['total'], lost.data['next_cursor']), ([], 0, None))
 
+    def test_coordinator_triage_disappears_when_the_agents_grant_ends(self):
+        token = self.tokens['kite']
+        agent = self.service.authenticate(token)
+        path = '/v1/projects/north/attention'
+        item = {'task': 'north-triage', 'role': 'assignee', 'recipient': self.ids['nora'],
+                'source': 'review', 'due_at': None, 'reasons': ['verdict-metadata-missing']}
+        with patch.object(self.backend, 'deadline_snapshot',
+                          return_value={'items': [item], 'complete': True}):
+            before = self.request('GET', path, token=token)
+            self.assertEqual(200, before.status, before.data)
+            self.assertEqual([item['task']], [row['task'] for row in before.data['items']])
+            ended = self.request('DELETE', '/v1/projects/north/agents/%s/coordinator' % agent.agent_id,
+                                 token=self.tokens['nora'])
+            self.assertEqual(200, ended.status, ended.data)
+            after = self.request('GET', path, token=token)
+            self.assertEqual(200, after.status, after.data)
+            self.assertEqual([], after.data['items'])
+
     def test_overdue_note_attention_is_limited_to_live_addressees(self):
         path = '/v1/projects/north/attention'
         due_at = now_iso(self.clock[0] + 300)

@@ -72,6 +72,23 @@ class HostTests(NoteCase):
     def send_host(self, to='north', key='request-one', text=TEXT, project='prog'):
         return self.host(['send', '--to', to, '--request-id', key], project=project, text=text)
 
+    def test_host_send_and_reply_keep_due_at_through_storage_and_retry(self):
+        from http_auth import now_iso
+        due = now_iso(self.clock[0] + 300)
+        send = ['send', '--to', 'north', '--request-id', 'due-send', '--due-at', due]
+        first = self.host(send, text=TEXT)
+        retried = self.host(send, text=TEXT)
+        self.assertTrue(retried['reconciled'])
+        self.assertEqual(first['note']['id'], retried['note']['id'])
+        self.assertEqual(due, self.host(['inbox'], project='north')['items'][0]['due_at'])
+
+        reply_due = now_iso(self.clock[0] + 600)
+        reply = ['reply', first['note']['id'], '--to', 'prog', '--request-id', 'due-reply',
+                 '--due-at=' + reply_due]
+        written = self.host(reply, project='north', text='Reply.')
+        self.assertEqual(reply_due, written['note']['due_at'])
+        self.assertEqual(reply_due, self.host(['inbox'])['items'][0]['due_at'])
+
     def test_send_fetch_reply_and_noted_share_the_existing_store(self):
         sent = self.send_host(); nid = sent['note']['id']
         self.assertEqual('host', sent['note']['from']['kind'])

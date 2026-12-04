@@ -74,6 +74,45 @@ class NamedMoveTests(unittest.TestCase):
                 self.assertEqual(item.get('due_at'), t.iso(t.BASE_NOW) if named else None)
                 self.assertEqual(item.get('move_needs_triage', False), not named)
 
+    def test_an_unmoved_plain_work_row_omits_the_bare_actor_id(self):
+        t = test_waits
+        item = self.read(t.make_task('pp-1', t.LANE_A))
+        self.assertEqual(item['next_actor'], 'assignee')
+        self.assertNotIn('next_actor_id', item)
+
+    def test_reassignment_moves_changes_to_the_live_assignee_without_the_old_due_time(self):
+        t = test_waits
+        row = t.make_task('pp-1', t.LANE_A)
+        began = t.BASE_NOW - timedelta(hours=1)
+        t.add_contribution(row, 'delivery', began)
+        verdict = dict(schema_version=1, operation='request-changes', operation_id='review',
+                       task=row['id'], previous='delivery', contribution='delivery',
+                       items=[{'id': 'fix', 'text': 'Correct the input.'}],
+                       next_actor_id=t.LANE_A, due_at=t.iso(t.BASE_NOW))
+        t.add_review_record(row, 'review', began + timedelta(minutes=1), t.COORD, verdict)
+        row['assignee'] = t.OTHER
+        [item] = work.queue([row], t.OTHER, ['--mine'], operators=[t.COORD])['items']
+        self.assertEqual((item['whose_move'], item['next_actor'], item['next_actor_id']),
+                         ('you', 'assignee', t.OTHER))
+        self.assertTrue(item['move_needs_triage'])
+        self.assertNotIn('due_at', item)
+
+    def test_service_attention_is_bounded_after_ordering_and_reports_incomplete(self):
+        t = test_waits
+        visible = []
+        began = t.BASE_NOW - timedelta(hours=5)
+        for index in reversed(range(1002)):
+            row = t.make_task('pp-%04d' % index, t.LANE_A)
+            t.add_contribution(row, 'delivery', began)
+            visible.append(row)
+        result = work.queue(visible, t.COORD, ['--attention'], operators=[t.COORD],
+                            now=t.BASE_NOW, attention_service=True)['deadline_attention']
+        self.assertEqual(result['total'], 1002)
+        self.assertFalse(result['complete'])
+        self.assertIsNone(result['next_offset'])
+        self.assertEqual([item['task'] for item in result['items']],
+                         ['pp-%04d' % i for i in range(1000)])
+
     def test_review_start_attention_uses_delivery_even_with_only_an_invitation(self):
         t = test_waits
         row = t.make_task('pp-1', t.LANE_A)
