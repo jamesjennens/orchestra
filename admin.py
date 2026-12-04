@@ -7268,18 +7268,25 @@ def extend_all_agent_credentials(root, actor, reason, *, apply=None):
                 if replay:
                     if len(replay) != replay[0].get('bulk_total'):
                         raise ValueError('The earlier batch is recorded, but its audit tail is incomplete. Nothing was changed.')
-                    return {'preview': apply, 'replayed': True, 'extended': [event['bulk_result'] for event in replay]}
+                    return {'preview': apply, 'replayed': True, 'extended': [event['bulk_result'] for event in replay],
+                            'lifetime_days': replay[0].get('lifetime_days'),
+                            'lifetime_source': replay[0].get('lifetime_source', 'unrecorded')}
+            policy = service.agent_credential_policy()
+            if policy['source'] != 'stored':
+                raise ValueError('Save the agent credential policy while the web service is running, then stop it '
+                                 'and run a new dry run. No credentials were changed.')
+            days = policy['agent_credential_days']
+            lifetime = {'lifetime_days': days, 'lifetime_source': policy['source']}
             moment, raw = service._expiry_now(), service._raw_now()
-            days = service.agent_credential_policy()['agent_credential_days']
             eligible, refused, updates, bindings = _agent_credential_bulk_plan(service, moment, raw, days)
             if len(eligible) > AUDIT_LIMIT:
                 raise ValueError('The batch exceeds the retained audit limit. Nothing was changed.')
             # Bind the actor, reason and the exact targets and original deadlines. The UTC
             # proposal is an estimate at preview time. Apply rechecks eligibility and dates
             # the new expiry from the current clocks, with the same arithmetic as the web route.
-            preview = request_hash({'actor': actor, 'reason': reason, 'targets': bindings, 'days': days})
+            preview = request_hash({'actor': actor, 'reason': reason, 'targets': bindings, 'lifetime': lifetime})
             if apply is None:
-                return {'preview': preview, 'eligible': eligible, 'refused': refused}
+                return {'preview': preview, 'eligible': eligible, 'refused': refused, **lifetime}
             if apply != preview:
                 raise ValueError('The credential targets changed. Run a new dry run. Nothing was changed.')
             if eligible:
@@ -7289,10 +7296,10 @@ def extend_all_agent_credentials(root, actor, reason, *, apply=None):
                     event = service.audit(preview, None, action, 'committed', actor=actor, reason=reason)
                     event.update(agent_id=row['agent_id'], target_credential_id=cid,
                                  expires_before=row['current_expiry'], expires_after=row['proposed_expiry'],
-                                 bulk_total=len(eligible), bulk_result=row)
+                                 bulk_total=len(eligible), bulk_result=row, **lifetime)
                 refuse_running_http_service(root, live, again=retry, command=command)
                 store.save()
-            return {'preview': preview, 'replayed': False, 'extended': eligible}
+            return {'preview': preview, 'replayed': False, 'extended': eligible, **lifetime}
     finally:
         os.close(fd)
 

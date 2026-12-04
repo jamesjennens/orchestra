@@ -4517,10 +4517,12 @@ warning, never labels, hashes, scopes, directories, other grants or secrets.
 
 ### Stopped-service operator extension
 
-Run the host fallback on the Linux installation from the operator account while the
-web service is stopped. The command checks the runtime lock and the HTTP process.
-Use an actor from `operators` in `deployment.private.json` and give the same reason
-for the preview and apply.
+Save the Home policy on the Agent credential policy page while the web service is
+running, including when Home was selected at launch. The offline command requires a
+saved installation policy for previews and new applies. Then stop the web service and
+run the fallback from the Linux operator account. The command checks the runtime lock
+and the HTTP process. Use an actor from `operators` in `deployment.private.json` and
+give the same reason for the preview and apply.
 
 ```sh
 python3 admin.py --root RUNTIME agent-credentials-extend-all --actor OPERATOR --reason 'Extend the Home rollout cohort' --dry-run
@@ -4536,16 +4538,16 @@ selection, as does a tie for newest. Expired and revoked keys do not block selec
 The dry run may create `office-service.lock`, create or upgrade the records SQLite
 sidecar, and advance the monotone clock there. It does not write credentials or audit.
 
-The command uses the stored installation lifetime. Without a saved policy it uses the
-Office default of 30 days. Before using the command for a launch-configured Home
-installation, save its Home policy on the Agent credential policy page while the service
-is running. The apply step rechecks the selected keys and keeps the later deadline
-on each clock, using the stored lifetime from the current instant on that clock as the
-minimum. Repeat the dry run if the targets or lifetime change. One atomic save records
-the extensions and a separate audit entry per key. A replay of
-the same preview uses the saved audit result and leaves the deadlines alone. The tool
-uses the installation’s configured state path and the same stopped-service guard as
-HTTP-state restore. It refuses a batch too large to retain all its per-key audit entries.
+Preview and apply report `lifetime_days` and `lifetime_source`. For the Home rollout,
+verify `365` and `stored` in the dry run before applying. Apply rechecks the selected
+keys and keeps the later deadline on each clock, with the stored lifetime from that
+clock's current instant as the minimum. Repeat the dry run if the targets or lifetime
+change. One atomic save records the extensions and a separate audit entry per key.
+A replay of the same preview reports the saved audit result and leaves the deadlines
+alone. An older receipt without lifetime metadata reports `lifetime_days` as null and
+`lifetime_source` as `unrecorded`. The tool uses the installation’s configured state
+path and the same stopped-service guard as HTTP-state restore. It refuses a batch too
+large to retain all its per-key audit entries.
 
 ### A superuser creating for another account
 
