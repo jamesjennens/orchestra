@@ -4,7 +4,7 @@
 
 `GET /v1/agents/me/wait?form=coordinator` exposes the existing CLI
 `wait --coordinator` projection to an agent with a current project coordinator
-grant (`comments=others` adds the plain comments, as `wait --coordinator --comments` does). A worker credential, an ordinary agent without that grant, or an agent
+grant (`comments=others` adds other actors' comment pointers, as `wait --coordinator --comments` does). A worker credential, an ordinary agent without that grant, or an agent
 whose last effective grant was revoked gets `403`. Authority is checked on each
 call, including the owner's current role. Only projects where the grant is
 effective are read; membership or an agent project assignment alone grants no
@@ -52,15 +52,31 @@ and one per credential; beyond either the route answers at once with today's rea
 wait occupies one of the service's 200 connection slots and one request thread, so 20 waiters
 leave 180 slots for everything else.
 
-`comments=others` adds the newest 20 comments by anybody but the caller to the answer and
-folds them into the fingerprint: `comments` lists pointers (`task`, `comment`, `author`, `at`;
-never the text) for every task of the project, unassigned and closed ones included, and for the
-projects the caller coordinates only. "Own" is the caller's actor and its sub-labels; another
-actor of the same person wakes it. Reference, proposal and lane-state record comments are not
-comments anybody wrote to the coordinator. The pointers are read from the same export rows as
-the rest of the wait, never from the paged history. Without the parameter the fingerprint is
-byte-identical to the CLI's. Unsettled notes (kittrial-5bb.447) fold into the fingerprint as
-before, so a note wakes a blocked wait. To read a pointed-at comment use
+`comments=others` adds the newest 20 comment pointers (`task`, `comment`, `author`, `at`)
+per coordinated project, including unassigned and closed tasks. All matching pointers enter the
+fingerprint, including older pointers outside the displayed 20. The caller's actor and its
+parent or sub-labels are treated as the same author. A different actor of the same person can
+wake the caller. Pointers include task comments that carry review recommendations and
+checkpoints. Catalog records, lane-state records, and comments on event issues are omitted
+from the pointer list. The read uses the same export as the rest of the wait.
+
+In this opt-in view, `newer_activity_by_others` on review and integration rows counts other
+actors' task comments and native state events, excluding comments attached to events. It uses
+the assignee's latest checkpoint by a different actor from the caller, or the latest checkpoint
+by another actor if there is no such assignee checkpoint. With no eligible checkpoint it
+counts the whole task's matching activity. Unreadable activity has unknown coverage.
+Plain comments by an authorized director can redirect the assignee, including comments on
+the task's native events. An assignee's checkpoint acknowledges earlier directions, including
+when the assignee is the caller.
+
+A caller's comment or checkpoint leaves the opt-in fingerprint unchanged when the trigger
+facts stay the same. A review decision, a verdict that ends a declared lane wait, a change in
+the blocker count, or a lane wait becoming due can still wake the caller. Settling a note,
+including when the caller marks it noted, changes the unsettled notes and wakes the wait.
+The default wait keeps its existing fingerprint. On one project the HTTP and CLI task views
+share the same fingerprint, with HTTP also folding in any unsettled notes.
+
+To read a pointed-at comment use
 `GET /v1/projects/PROJECT/tasks/TASK/history?recent=10` (newest first): the default order of
 `/history` is oldest first, a long comment is several entries and a page holds at most 75
 entries, so reading only its first page misses new comments on a busy task.

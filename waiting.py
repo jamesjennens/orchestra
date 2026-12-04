@@ -790,11 +790,11 @@ def comment_pointers(rows, caller):
         for comment in row.get('comments') or []:
             if not isinstance(comment, dict) or comment.get('id') is None:
                 continue
-            text = comment.get('text')
-            if is_record_comment(text) or is_lane_state_record(text):
+            body = comment.get('text')
+            if is_record_comment(body) or is_lane_state_record(body):
                 continue
             author = comment.get('author') or ''
-            if caller and same_activity_actor(author, caller):
+            if same_activity_actor(author, caller):
                 continue
             found.append({'task': str(row.get('id')), 'comment': str(comment['id']),
                           'author': author, 'at': comment.get('created_at') or ''})

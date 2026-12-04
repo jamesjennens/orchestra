@@ -279,6 +279,22 @@ class WakeTests(NoteCase):
                                  self.wait(self.tokens['kite'])['fingerprint'],
                                  self.wait(self.tokens['kite'], 'coordinator')['fingerprint']))
 
+    def test_opt_in_coordinator_wait_changes_when_the_caller_settles_a_note(self):
+        route = '/v1/agents/me/wait?form=coordinator&comments=others'
+        token = self.tokens['kite']
+        baseline = self.request('GET', route, token=token).data
+        note = self.send(self.tokens['cleo']).data
+        arrived = self.request('GET', route, token=token).data
+        self.assertNotEqual(baseline['fingerprint'], arrived['fingerprint'])
+        marked = self.request('POST', '/v1/projects/north/notes/%s/noted' % note['id'], {},
+                              token=token, key='noted-own-coordinator-wait')
+        self.assertEqual(200, marked.status, marked.data)
+        after = self.request('GET', route + '&since=' + arrived['fingerprint'], token=token)
+        self.assertEqual(200, after.status, after.data)
+        self.assertIs(True, after.data['changed'])
+        self.assertEqual(baseline['fingerprint'], after.data['fingerprint'])
+        self.assertEqual(baseline['comments'], after.data['comments'])
+
     def test_no_other_agent_is_woken(self):
         # A note to north wakes nobody of prog's; a note to prog wakes Rook (granted there) and never Wren, who is
         # in prog without a grant.
