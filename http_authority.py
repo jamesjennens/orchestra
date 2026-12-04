@@ -2979,6 +2979,10 @@ BLOCK_CAPABILITIES = {
     # The HTTP coordinator read uses exactly this canonical wait form. Other
     # wait forms have no web authority entry and cannot inherit its wider view.
     'wait': {'--coordinator': CAP_COORDINATE},
+    # kittrial-5bb.598 Slice 2: waiting reads require CAP_READ (snooze refused under CAP_READ);
+    # canonical HTTP snooze uses dedicated action 'wait-snooze' under live CAP_COORDINATE.
+    'waiting': {'--on-me': CAP_READ, '--all': CAP_READ, '--role': CAP_READ, '--metrics': CAP_READ},
+    'wait-snooze': CAP_COORDINATE,
     'bd': {'create': CAP_TASKS,            # tasks.create
            'update': CAP_TASKS,            # tasks.update, tasks.claim
            'comments': CAP_TASKS},         # tasks.comment; raw reserved guards still apply
@@ -3066,6 +3070,12 @@ def required_capability(request):
     if needed is None or not isinstance(needed, dict):
         return needed
     args = request.get('args')
+    if action == 'waiting':
+        if not isinstance(args, list) or any(not isinstance(token, str) for token in args):
+            return None
+        if any(token == 'snooze' for token in args):
+            return None
+        return CAP_READ
     if not isinstance(args, list) or not args or any(not isinstance(token, str) for token in args):
         return None
     if action in ('coordinate', 'web-merge-slot', 'web-lifecycle', 'web-release', 'web-guidance',

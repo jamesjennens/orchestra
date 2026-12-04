@@ -1032,7 +1032,7 @@ def _resolved_bd_assignee(root,path,actor,authority_config,args):
 #: may name it.
 SERVICE_ONLY_ACTIONS=('create-project','project-creations','creation-standing','web-merge-slot','web-lifecycle','web-release','web-guidance',
                       'web-standards','assignee-followon','host-coordination','host-projects','assignment-roster','task-assign','task-release',
-                      'task-file','room-decision','delegation','decision-attest','web-switches')
+                      'task-file','room-decision','delegation','decision-attest','web-switches','wait-snooze')
 
 def key_project_refusal(request,key_projects):
     """Refuse, for a key bound to projects, a request that is not for one of them.
@@ -1052,12 +1052,49 @@ def key_project_refusal(request,key_projects):
     if not isinstance(project,str) or project not in key_projects:
         raise ValueError('Unknown/uninitialized project')
 
-def lanes_scope_for(actor,operators,key_principal,owners=None):
+def _ssh_snooze_identity(actor,operators,key_principal,owners=None):
+    """Verify SSH waiting-snooze authority and return ``(verified_actor, verified_principal)``.
+
+    Requires a principal-bound SSH key (``--key-principal``): unbound and project-only keys
+    are refused (403) so a self-declared ``--actor`` can never claim operator standing or
+    evade anti-self-suppression. Verifies that ``actor`` is bound to ``key_principal`` in the
+    project's session ownership map (matching ``key_principal_refusal``) and checks operator
+    standing on that verified actor through ``review_workflow.listed_operator_actor``.
+    """
+    import wait_snooze
+    from review_workflow import listed_operator_actor, owner_map
+    if not isinstance(key_principal, str) or not key_principal:
+        raise wait_snooze.SnoozeRefusal(
+            403, 'A principal-bound SSH key (--key-principal) is required to snooze a wait over SSH. Nothing was written.'
+        )
+    if not isinstance(actor, str) or not actor:
+        raise wait_snooze.SnoozeRefusal(
+            403, 'A verified registered actor is required to snooze a wait over SSH. Nothing was written.'
+        )
+    try:
+        mapping = owner_map(owners)
+    except (ValueError, OSError):
+        raise wait_snooze.SnoozeRefusal(
+            403, 'The project session registry cannot be read to verify SSH snooze identity. Nothing was written.'
+        ) from None
+    if not isinstance(mapping, dict) or mapping.get(actor) != key_principal:
+        raise wait_snooze.SnoozeRefusal(
+            403, 'This SSH key is not bound to actor %s in this project. Nothing was written.' % actor
+        )
+    if not listed_operator_actor(actor, operators, mapping):
+        raise wait_snooze.SnoozeRefusal(
+            403, 'Listed operator authority required to snooze a wait over SSH. Nothing was written.'
+        )
+    return actor, key_principal
+
+
+def lanes_scope_for(actor,operators,key_principal,owners=None,key_projects=None):
     """The lanes read's route isolation (kittrial-5bb.263): ``'all'`` or ``'own'``.
 
-    The host route (no bound key: ``key_principal`` is None) and a key bound to an operator
-    may see every lane; any other bound key is a contributor route and sees only its own
-    lane's row. What counts as an operator is the kit's ONE definition,
+    The host route (no bound key: ``key_principal`` is None and ``key_projects`` is None)
+    and a key bound to an operator may see every lane; a project-only key (``key_projects``
+    set without ``key_principal``) and any other bound key are contributor routes and see
+    only their own lane's row. What counts as an operator is the kit's ONE definition,
     ``review_workflow.listed_operator_actor``: an actor on the installation's operator
     allowlist, or an actor bound to a listed operator's principal (kittrial-5bb.263
     review ``operator-definition-and-web-scope``). ``owners`` is that actor -> principal
@@ -1069,7 +1106,7 @@ def lanes_scope_for(actor,operators,key_principal,owners=None):
     the next.
     """
     if key_principal is None:
-        return 'all'
+        return 'own' if key_projects is not None else 'all'
     from review_workflow import listed_operator_actor
     try:
         allowed=listed_operator_actor(actor,operators,owners)
@@ -1285,8 +1322,8 @@ READ_ONLY_ACTIONS={
     # kittrial-5bb.285: the blocking wait's per-poll read. It is one work read (one export)
     # and nothing is written, so it takes the project lock SHARED like the work read itself.
     'wait':_read_only_always,
-    # kittrial-5bb.598 Slice 1: server-computed open waits, silent lanes, and daily metrics (read-only).
-    'waiting':_read_only_always,
+    # kittrial-5bb.598 Slice 1/2: waiting reads take SHARED lock; waiting snooze takes EXCLUSIVE lock.
+    'waiting':lambda args,operation:not (isinstance(args,list) and bool(args) and args[0]=='snooze'),
     'bd':lambda args,operation:not is_mutating_invocation(args),
     # The integration check (kittrial-5bb.374) is a read with no identity: it must never
     # take the project lock exclusively or write.
@@ -1595,7 +1632,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
     # Host notes repeat registry ownership at the private service before any read/effect.
     # Slot requests bind the block before project, tracker, or authority reads.
     # The shared table is the sole endpoint action/operation capability mapping.
-    if request.get('action') in ('coordinate','web-merge-slot','web-lifecycle','web-release','web-guidance','web-standards','standards','assignee-followon','task-assign','assignment-roster','task-release','task-file','room-decision','delegation','decision-attest'):
+    if request.get('action') in ('coordinate','web-merge-slot','web-lifecycle','web-release','web-guidance','web-standards','standards','assignee-followon','task-assign','assignment-roster','task-release','task-file','room-decision','delegation','decision-attest','wait-snooze'):
         denied=block_mismatch_denial(request,authority_config)
         if denied is not None:return denied
     # Two actions exist only for the web service and name no existing project
@@ -1667,7 +1704,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         if frame is None or authority_config is not None:
             raise ValueError('%s is a framed request: use the client\'s files command over SSH'%action)
         return framed_files(root,path,actor,request,frame)
-    if action in ('handoff','review','work','wait','waiting'):
+    if action in ('handoff','review','work','wait','waiting') and not (action=='waiting' and isinstance(request.get('args'),list) and request.get('args')[:1]==['snooze']):
         from work import execute as work_execute
         args=request.get('args',[])
         if not isinstance(args,list) or any(not isinstance(x,str) or '\0' in x for x in args):raise ValueError('Expected argument list')
@@ -1726,7 +1763,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                 import sessions
                 return sessions.owners(path)
             lanes_owners=load_lanes_owners
-        lanes_scope=lanes_scope_for(actor,operators,key_principal,lanes_owners)
+        lanes_scope=lanes_scope_for(actor,operators,key_principal,lanes_owners,key_projects=key_projects)
         # A caller may ASK for the contributor view of the lanes board (kittrial-5bb.263
         # section 4): the web service calls this endpoint without a bound key, so its own
         # route asks for `own` explicitly when its viewer is neither an owner nor a
@@ -3457,6 +3494,119 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                                      require_authority=True,runner=runner,identity_check=attest_authority)
             except decision_attest.AttestRefusal as error:
                 return refused(error)
+    if action=='wait-snooze' or (action=='waiting' and isinstance(request.get('args'),list) and request.get('args')[:1]==['snooze']):
+        # Transparent, episode-keyed wait snooze written under the exclusive project lock
+        # (kittrial-5bb.598 Slice 2): writes Kind: wait-snooze-v1 + <project>/.wait-snoozes/.
+        # Serves both HTTP service (`wait-snooze`) and SSH CLI (`waiting snooze TASK ...`)
+        # through ONE canonical `wait_snooze.apply` path.
+        from datetime import datetime, timezone
+        import wait_snooze
+        import waits as waits_mod
+        from http_authority import CAP_COORDINATE, read_state
+        from read_cache import cached_export_rows
+        from reserved_comments import RECORD_ANCHOR_LABELS
+        from lifecycle import host_snapshot
+        from sessions import read_registry
+        is_cli_snooze = (action == 'waiting')
+        run_warnings=[]
+        def snooze_run(argv):
+            stdout,warnings=native.split(native.run(native.argv(root,path,actor,argv),environment(root)))
+            if warnings:run_warnings.append(warnings)
+            return stdout
+        runner=NativeRunner(snooze_run, project=path)
+        def refused(error):
+            out={'returncode':2,'stdout':'','stderr':str(error)+'\n','snooze_status':error.status}
+            if getattr(error,'comment_id',None) is not None:
+                out['comment_id']=error.comment_id
+            return out
+        if is_cli_snooze:
+            try:
+                body=wait_snooze.parse_cli_snooze_args(request.get('args',[]))
+            except wait_snooze.SnoozeRefusal as error:
+                return refused(error)
+        else:
+            body=request.get('payload')
+            if not isinstance(body,dict):
+                return refused(wait_snooze.SnoozeRefusal(422,'Snooze request must be a JSON object. Nothing was written.'))
+        authority=request.get('authority') if isinstance(request.get('authority'),dict) else {}
+        verified_actor = [actor]
+        verified_principal = [None]
+        def snooze_authority():
+            if authority_config is not None or not is_cli_snooze:
+                if not verified_web_authority(request,authority_config,CAP_COORDINATE,name):
+                    raise wait_snooze.SnoozeRefusal(403,'Verified coordinate authority required in this project. Nothing was written.')
+            else:
+                import sessions
+                ops=configured_operators(root)
+                eff_a, eff_p = _ssh_snooze_identity(
+                    actor, ops, key_principal, lambda: sessions.owners(path),
+                )
+                verified_actor[0] = eff_a
+                verified_principal[0] = eff_p
+        def snooze_effect():
+            try:
+                now=datetime.now(timezone.utc)
+                rows=cached_export_rows(root, path, runner)
+                rows=record_json.classify(rows, runner, sorted(RECORD_ANCHOR_LABELS)+['gt:slot'], ['event','gate'])
+                rows=host_snapshot(rows, run=runner, project=path)
+                state=read_state(authority_config.store) if authority_config is not None else None
+                operators=configured_operators(root)
+                reg=read_registry(path)
+                computed=waits_mod.compute_waits(
+                    rows, now=now, project=name, registry=reg, operators=operators,
+                    authority_state=state, journal=path,
+                )
+                req_body=dict(body)
+                target_task=req_body.get('task')
+                target_ep=req_body.get('episode_id')
+                candidates=[w for w in computed['waits']+computed['silent'] if w.get('task')==target_task]
+                if is_cli_snooze and not target_ep:
+                    if len(candidates)==1:
+                        found=candidates[0]
+                        req_body['episode_id']=found['episode_id']
+                    elif len(candidates)>1:
+                        raise wait_snooze.SnoozeRefusal(422,'Multiple open waits exist on %s; pass --episode ID. Nothing was written.'%target_task)
+                    else:
+                        found=None
+                        req_body['episode_id']='missing-episode-id'
+                else:
+                    found=next((w for w in candidates if w.get('episode_id')==target_ep), None)
+                user_id=authority.get('user_id') if isinstance(authority,dict) else None
+                is_human_owner=False
+                if isinstance(authority,dict) and authority.get('via')=='session' and not authority.get('credential_id') and isinstance(state,dict):
+                    members=(state.get('memberships') or {}).get(name) or {}
+                    user_rec=(state.get('users') or {}).get(user_id) or {}
+                    if members.get(user_id)=='owner' or user_rec.get('superuser'):
+                        is_human_owner=True
+                eff_actor = verified_actor[0]
+                eff_display = eff_actor if is_cli_snooze else (request.get('actor_display') or eff_actor)
+                task_comments = next(
+                    (r.get('comments') for r in rows if isinstance(r, dict) and str(r.get('id')) == target_task),
+                    None,
+                )
+                def write_comment(tid, text):
+                    out=runner(['comments','add',tid,text,'--json'])
+                    return wait_snooze.parse_comment_add_id(out)
+                result=wait_snooze.apply(
+                    req_body, actor=eff_actor, actor_display=eff_display,
+                    caller_user_id=user_id, caller_principal=verified_principal[0],
+                    wait_record=found, now=now, journal=path,
+                    resolver=computed['resolver'], authority_state=state, project=name,
+                    is_human_project_owner=is_human_owner, write_comment=write_comment,
+                    task_comments=task_comments,
+                )
+            except wait_snooze.SnoozeRefusal as error:
+                return refused(error)
+            return {'returncode':0,'stdout':json.dumps(result,ensure_ascii=False)+'\n','stderr':warning_text(run_warnings)}
+        with held_coordination_lock(path):
+            try:
+                res=guarded_write(root,request,journal_path(path),snooze_effect,authority_config=authority_config,
+                                  require_authority=not is_cli_snooze,runner=runner,identity_check=snooze_authority)
+            except wait_snooze.SnoozeRefusal as error:
+                return refused(error)
+            if isinstance(res,dict) and res.get('returncode')==2 and 'snooze_status' not in res and isinstance(res.get('records_status'),int):
+                res=dict(res,snooze_status=res['records_status'])
+            return res
     if action=='assignee-followon':
         # The web route's recorded hand-back (kittrial-5bb.343). It runs through the same
         # live-authority boundary every canonical web write uses, and then calls the SAME
