@@ -458,12 +458,17 @@ def new_write_refusal(payload):
     operation = payload.get('operation')
     boundary = ('kittrial-5bb.10 (verifier attestations and integration holds)'
                 if operation in ('attest', 'hold', 'release-hold') else 'kittrial-5bb.94')
+    names = new_write_field(payload) or str(operation)
+    setting_off = 'This installation has review_workflow_writes off (the default)'
     if operation in ('approve', 'request-changes') and any(field in payload for field in MOVE_FIELDS):
-        boundary = 'kittrial-5bb.623 (named verdicts)'
-    return ('Review workflow ' + (new_write_field(payload) or str(operation)) +
-            ' writes a new record shape that a kit built before ' + boundary + ' cannot read. '
-            'This installation has review_workflow_writes off (the default); the readers here '
-            'understand the new operations and fields already, so this is a write switch, not a '
+        # The HTTP adapter clips canonical details. Keep the remedy and field names
+        # within that boundary, including when the verdict also carries a summary.
+        lead = setting_off + '. Review workflow ' + names + ' requires that switch for named verdicts. '
+    else:
+        lead = ('Review workflow ' + names + ' writes a new record shape that a kit built before ' +
+                boundary + ' cannot read. ' + setting_off + '. ')
+    return (lead + 'The readers here understand the new operations and fields already, '
+            'so this is a write switch, not a '
             'read limit. An operator turns it on with `admin.py review-writes on --actor OPERATOR` '
             'on the coordination host, once the rollback target is a kit that reads the new shapes. '
             'Legacy verdicts without move fields and legacy request-changes items without severity or summary '
