@@ -3660,7 +3660,6 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
             # Refuse assignment on an assigned-mode project before reading the
             # destination roster. Both checks see the same parsed flag spellings.
             _guard_claiming_on_assignment(root,path,actor,authority_config,request,final)
-            final,assignment_note=_resolved_bd_assignee(root,path,authority_config,final)
             # First the rows the write names (an existing id given to create, a write that names
             # none, the merge slot); then the guards that read what those rows carry.
             from review_workflow import listed_operator_actor, operator_owners
@@ -3706,6 +3705,8 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
             denied=_guard_attested_decision(root,path,name,args,actor,authority_config,rows=anchor_rows or None)
             if denied is not None:return denied
             _guard_reserved_labels(root,path,args,actor,attachments=attachments)
+            # Resolve assignments only for writes that passed the row and namespace checks.
+            final,assignment_note=_resolved_bd_assignee(root,path,authority_config,final)
             def bd_dispatch(argv):
                 p=subprocess.run([str(root/'bin/bd'),'--directory',str(path),'--sandbox','--actor',actor,*argv],env=native.bd_env(environment(root)),capture_output=True,text=True,encoding='utf-8',timeout=120)
                 # When bd itself says no, before it writes, that is a refusal and not an outcome
