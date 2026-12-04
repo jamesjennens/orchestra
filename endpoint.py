@@ -1756,6 +1756,9 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                 except (OSError, ValueError, http_authority.AuthorityDenied):
                     read_context['authority_state'] = None
                 read_context['attention_service'] = authority_config is not None and require_authority
+                if action == 'work' and read_context['attention_service'] and 'attention_now' in request:
+                    from lane_state import due_moment
+                    read_context['attention_now'] = due_moment(request['attention_now'], 'attention_now')
             if action == 'review':
                 read_context['comment_authority'] = comment_contact_authority(root,path,operators,authority_config)
             if action=='review' and authority_config is not None:

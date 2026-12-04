@@ -456,8 +456,14 @@ def named_move(row, review, role, plan_wait, coordinator, coordinator_allowed):
         if len(invitations) == 1:
             recipient = invitations[0].get('reviewer')
             source = invitations[0].get('request') or invitations[0].get('comment_id')
-        elif len(invitations) == 0:
+        elif not invitations:
             recipient = coordinator
+            if recipient:
+                response = review.get('last_response') or {}
+                delivery = review.get('contribution') or {}
+                response_id = response.get('comment_id')
+                source = (response_id if response_id and response_id == review.get('latest_comment_id')
+                          else delivery.get('comment_id'))
     result = {}
     if verdict is not None:
         if verdict.get('next_actor_id') == recipient and recipient:
@@ -474,16 +480,18 @@ def named_move(row, review, role, plan_wait, coordinator, coordinator_allowed):
 
 
 def coordinator_plan_wait(open_waits, coordinator_allowed):
-    return next((entry for entry in open_waits if entry.get('page_eligible') and
-                 ((entry['waiting_on'] == 'coordinator' and not entry['role_has_no_members']) or
-                  (entry['state'] == 'waiting-on-coordinator' and
-                   coordinator_allowed(entry['waiting_on'])))), None)
+    return next((entry for entry in open_waits
+                 if entry.get('page_eligible')
+                 and entry.get('source') in ('lane-state-v1', 'checkpoint-open-items', 'checkpoint-next-action')
+                 and entry['state'] == 'waiting-on-coordinator'
+                 and (not entry['role_has_no_members'] if entry['waiting_on'] == 'coordinator'
+                      else coordinator_allowed(entry['waiting_on']))), None)
 
 
 def deadline_attention(row, review, role, named, waits, resolver, now, checkpoint_data=None):
     """Group deadline reasons on this task and preserve any active deferral."""
     from briefing import same_activity_actor
-    from lane_state import due_moment, newest
+    from lane_state import due_moment, newest, parse_moment
     from waits import _parse_moment
     reasons = []
     due = []
@@ -528,9 +536,13 @@ def deadline_attention(row, review, role, named, waits, resolver, now, checkpoin
         if (comment and checkpoint['id'] == latest['id']
                 and same_activity_actor(comment.get('author'), result['recipient'])
                 and same_activity_actor(checkpoint.get('author'), result['recipient'])
-                and payload.get('defer_reason') and payload.get('not_before')
-                and now < due_moment(payload['not_before'], 'not_before')):
-            result['deferral'] = {'until': payload['not_before'], 'reason': payload['defer_reason']}
+                and payload.get('defer_reason') and payload.get('not_before')):
+            try:
+                until = parse_moment(payload['not_before'], 'not_before')
+            except ValueError:
+                return result
+            if now < until:
+                result['deferral'] = {'until': payload['not_before'], 'reason': payload['defer_reason']}
     return result
 
 
@@ -1262,7 +1274,7 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
             named=[request for request in (review.get('pending_review_requests') or [])
                    if author_key(request.get('reviewer'))==author_key(owner)]
             if not named and not (a.mine and notices['total']):
-                if a.mine and coordinator_allowed(owner) and state == 'none':
+                if a.mine and (state == 'none' or a.attention) and coordinator_allowed(owner):
                     coordinator_candidate = True
                 else:
                     continue
@@ -1412,9 +1424,8 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
                 )
             except (ValueError, TypeError, KeyError):
                 open_waits = []
-            plan_wait = coordinator_plan_wait(open_waits, coordinator_allowed)
-        if coordinator_candidate and not plan_wait:
-            continue
+            if state == 'none':
+                plan_wait = coordinator_plan_wait(open_waits, coordinator_allowed)
         move,move_text,role=move_decision(state,row['id'],bool(subject) and actor_holds(row.get('assignee'), subject),
                                           named_reviewer=review_request,pending_items=pending_items,
                                           redelivered=redelivered,assignee=row.get('assignee'),
@@ -1426,6 +1437,14 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
         named = named_move(row, review, role, plan_wait, coordinator, coordinator_allowed)
         if plan_wait is not None and role == 'coordinator':
             named['plan_answer_pending'] = True
+        own_coordinator_move = (a.mine and a.attention and role == 'coordinator'
+                                and coordinator_allowed(owner) and actor_holds(named.get('next_actor_id'), owner))
+        if coordinator_candidate and not (plan_wait or own_coordinator_move
+                                          or (a.attention and named.get('move_needs_triage'))):
+            continue
+        if own_coordinator_move and not plan_wait:
+            move = 'you'
+            move_text = 'This is your coordinator move. Read review ' + row['id'] + '.'
         if not a.attention and set(named) == {'next_actor_id'}:
             named = {}
         if a.attention:
@@ -1664,7 +1683,8 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
 def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None,review_writes=None,
             independent_approval=False,coordinator_writes=False,owners=None,verified_web_authority=False,
             lanes_scope='all',provenance_writes=True,identity_names=None,comment_authority=None,
-            authority_state=None,git_observation=None,standards_context=None,attention_service=False):
+            authority_state=None,git_observation=None,standards_context=None,attention_service=False,
+            attention_now=None):
     """``independent_approval``, ``coordinator_writes`` and ``owners`` are the slices
     6 and 7 settings and the project's actor -> principal map (kittrial-5bb.197),
     supplied by the endpoint; all default OFF/absent, so nothing changes for an
@@ -1774,7 +1794,7 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                      reference_attention=True, verifiers=verifiers,
                      independent_approval=independent_approval,owners=owners,
                      provenance_writes=provenance_writes,identity_names=identity_names,comment_authority=comment_authority,
-                     authority_state=authority_state,attention_service=attention_service)
+                     authority_state=authority_state,attention_service=attention_service,now=attention_now)
     if len(args) not in (1,2):raise ValueError('Use review TASK [--rounds | --file payload.json] or handoff TASK --file payload.json')
     task=args[0]
     if action=='review' and (len(args)==1 or args[1:]==['--rounds']):

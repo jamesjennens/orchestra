@@ -3063,6 +3063,46 @@ class InProcessBackend:
         items.sort(key=queue_order)
         return {'items': items, 'complete': True, 'warnings': []}
 
+    def _attention_checkpoints(self, row):
+        """Adapt disposable checkpoints to the shared paired lane-state reader."""
+        from briefing import checkpoint_state
+        from lane_state import PREFIX
+        from requirements import canonical_bytes
+
+        saved = self.state.get('checkpoints', {}).get(row['id']) or []
+        if not saved:
+            return row, checkpoint_state(row)
+        comments = list(row.get('comments') or [])
+        for checkpoint in saved:
+            anchor = {'id': checkpoint['id'], 'author': checkpoint['actor'],
+                      'created_at': checkpoint['created_at'], 'text': ''}
+            comments.append(anchor)
+            lane = checkpoint.get('lane_state')
+            if isinstance(lane, dict):
+                comments.append(dict(anchor, id=anchor['id'] + ':lane',
+                                     text=PREFIX + canonical_bytes(lane).decode()))
+        return dict(row, comments=comments), {'current': (saved[-1], anchor), 'history': []}
+
+    @staticmethod
+    def _attention_invitations(records, contribution):
+        from review_workflow import author_key, settle_review_invitations
+
+        invitations = {}
+        for record in records:
+            if record.get('contribution_id') != contribution:
+                continue
+            kind = record['kind']
+            if kind == 'request-review' and record.get('reviewer'):
+                invitations[record['id']] = dict(request=record['id'], reviewer=record['reviewer'],
+                                                 contribution=contribution, timestamp=record['created_at'])
+            elif kind == 'decline-review':
+                invited = invitations.get(record.get('request'))
+                if invited and author_key(invited['reviewer']) == author_key(record.get('actor')):
+                    del invitations[record['request']]
+            else:
+                settle_review_invitations(invitations, kind, contribution, record.get('actor'))
+        return list(invitations.values())
+
     def deadline_snapshot(self, project_id, now, principal=None):
         from review_state import next_actor
         from review_workflow import verdict_move_fields
@@ -3093,17 +3133,25 @@ class InProcessBackend:
                 if contributions:
                     current = contributions[-1]
                     review['contribution'] = dict(comment_id=current['id'], timestamp=current['created_at'])
+                    if state not in ('approved', 'withdrawn', 'superseded'):
+                        review['pending_review_requests'] = self._attention_invitations(records, current['id'])
                 approved = [record for record in records if record['kind'] == 'approve']
                 if state == 'approved' and approved:
                     approval = approved[-1]
-                    review['approval_move'] = dict(source=approval['id'], **verdict_move_fields(approval))
+                    review['approval_move'] = dict(source=approval['id'], timestamp=approval['created_at'],
+                                                   **verdict_move_fields(approval))
                 role = next_actor(state, row.get('assignee'), False, pending_items=len(active))
-                waits, _ = _task_episodes_and_waits(row, project_id, now, authority, review=review)
+                try:
+                    row, checkpoint_data = self._attention_checkpoints(row)
+                except (ValueError, TypeError, KeyError):
+                    checkpoint_data = {'current': None, 'invalid': True, 'history': []}
+                waits, _ = _task_episodes_and_waits(row, project_id, now, authority, review=review,
+                                                    checkpoint_data=checkpoint_data)
                 plan = coordinator_plan_wait(waits, coordinator_allowed) if state == 'none' else None
                 if plan is not None:
                     role = 'coordinator'
                 named = named_move(row, review, role, plan, single, coordinator_allowed)
-                item = deadline_attention(row, review, role, named, waits, authority, now)
+                item = deadline_attention(row, review, role, named, waits, authority, now, checkpoint_data)
                 if item:
                     found.append(item)
             return {'items': sorted(found, key=deadline_order)[:1000], 'complete': len(found) <= 1000}
@@ -6183,7 +6231,7 @@ class EndpointBackend:
                            ['--attention', '--limit', '1', '--json'],
                            authority=authority_request(principal, project_id, CAP_READ,
                                                        now=self.service._expiry_now()),
-                           require_authority=True)
+                           require_authority=True, extra={'attention_now': now.isoformat()})
         block = result.get('deadline_attention') if isinstance(result, dict) else None
         if not isinstance(block, dict) or not isinstance(block.get('items'), list):
             raise uncertain('Canonical deadline attention is unavailable')

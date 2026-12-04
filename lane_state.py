@@ -132,7 +132,10 @@ def parse_moment(value, label='expect_by'):
         raise ValueError('%s is not ISO-8601 with an offset: %r' % (label, value)) from None
     if moment.tzinfo is None or moment.utcoffset() is None:
         raise ValueError('%s must carry a timezone offset or Z, so the wait can be aged: %r' % (label, value))
-    return moment.astimezone(timezone.utc)
+    try:
+        return moment.astimezone(timezone.utc)
+    except OverflowError:
+        raise ValueError('%s cannot be represented in UTC' % label) from None
 
 
 def due_moment(value, label='due_at'):

@@ -566,7 +566,8 @@ verdict or a superseding checkpoint ends the wait. `next_actor` remains a role.
 `next_actor_id` names the recipient where the current record and project
 authority identify one. Plain `work` omits a bare `next_actor_id` when it would
 be the only additional move field. `move_source` identifies the originating
-verdict, plan-wait episode or review invitation. `move_needs_triage: true`
+verdict, plan-wait episode, review invitation, response or delivery.
+`move_needs_triage: true`
 signals a verdict without a usable recipient deadline. `plan_answer_pending:
 true` marks a coordinator's outstanding plan answer.
 
@@ -579,6 +580,8 @@ integration step. Older records remain readable and missing or stale metadata
 appears in coordinator triage. `coordinator notes send` and `reply` accept
 `--due-at`. The HTTP notes route accepts the same value as `due_at`.
 
+`work --mine --attention` includes the caller's named coordinator moves and
+verdict triage when they currently coordinate the project.
 `work --attention` includes the caller's task deadlines and coordinator triage in
 `deadline_attention` as `items`, `total`, `complete` and `next_offset`. Each
 task item has `task`, `role`, `recipient`, `source`, `due_at` and `reasons`.

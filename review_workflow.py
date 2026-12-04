@@ -475,6 +475,16 @@ def new_write_refusal(payload):
             'are unaffected.')
 
 
+def settle_review_invitations(invitations, operation, contribution, actor):
+    """An approval settles all invitations. A change request settles its author's invitation."""
+    if operation == 'approve':
+        invitations.clear()
+    elif operation == 'request-changes':
+        for key, request in list(invitations.items()):
+            if request['contribution'] == contribution and author_key(request['reviewer']) == author_key(actor):
+                del invitations[key]
+
+
 def author_key(value):
     """Normalised attribution key for a native author or an assignee label.
 
@@ -2551,17 +2561,7 @@ def projection(ordered, voids=None, invalid=None, refused=None, positions=None, 
                 if pending:
                     raise ValueError(unresolved_changes_approval_refusal(assignee))
                 approved = True; approved_id = cid; approving = (p, c)
-            if op == 'approve':
-                # An approval settles the contribution: no review request for it
-                # stays open, whoever recorded the approval (item 4).
-                reviews.clear()
-            elif op == 'request-changes':
-                # A named reviewer closes their own request by requesting changes on
-                # the same contribution.
-                for key, request in list(reviews.items()):
-                    if (request['contribution'] == p['contribution']
-                            and author_key(request['reviewer']) == author_key(c['author'])):
-                        del reviews[key]
+            settle_review_invitations(reviews, op, p['contribution'], c['author'])
         latest = cid
     if closed:
         # A closed task has no open review request: closure settles them, so

@@ -654,6 +654,11 @@ def _holder_delivery_origin(row, holder, review):
 def _approval_origin(row, review):
     """Anchor for Source 3 ``delivery-awaiting-integration``: approving review timestamp, else contribution."""
     contribution = review.get('contribution') if isinstance(review, dict) else None
+    approval = review.get('approval_move') if isinstance(review, dict) else None
+    if approval and approval.get('timestamp'):
+        stamp = _parse_moment(approval['timestamp'])
+        if stamp is not None:
+            return approval['source'], stamp
     contrib_id = str(contribution.get('comment_id') or '') if isinstance(contribution, dict) else ''
     best = None
     for comment in row.get('comments') or []:
