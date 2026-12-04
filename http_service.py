@@ -11766,6 +11766,13 @@ class ApiHandler(BaseHTTPRequestHandler):
             import wake_metrics
             ts = now_iso(self.service._now())
         except Exception as err:
+            try:
+                import wake_metrics
+                for pid, tasks in project_tasks.items():
+                    if tasks:
+                        wake_metrics.record_drop(pid, 'append-failed')
+            except Exception:
+                pass
             self._log_wake_metrics_drop('mark_polled', 'agent=%s' % agent_id, err)
             return
         for pid, tasks in project_tasks.items():

@@ -2,17 +2,20 @@
 """Best-effort server-side wake-latency metrics log (kittrial-5bb.637).
 
 Lives beside ``wake_log.py`` under ``<project>/.wake-metrics/episodes.json``
-with a lock-free per-project append-only journal (``journal-YYYYMMDD.jsonl``,
-``O_APPEND`` + ``fsync``).
+with a per-project append-only journal (``journal-YYYYMMDD.jsonl``,
+``O_APPEND`` + ``fsync``; appends to the same journal file are serialized
+in-process via a per-path lock so Windows CRT ``_O_APPEND`` seek-then-write
+cannot lose events across threads within one server process).
 
 Best-effort contract (kittrial-5bb.637 r11, PM stop rule 01a23ea5):
-- Metrics NEVER block or fail the wake or close HTTP paths: HTTP handlers
-  dispatch journal appends off the request path via ``dispatch_best_effort``
-  so ``POST /v1/agents/me/wake-status`` (window-closed) and ``/me/next`` never
-  wait on metrics disk I/O or fsync stalls.
+- Metrics NEVER block or fail the wake, poll, or close HTTP paths: HTTP
+  handlers dispatch journal appends off the request path via
+  ``dispatch_best_effort`` so ``POST /v1/agents/me/wake-status``
+  (window-closed) and ``GET /v1/agents/me/next`` never wait on metrics disk
+  I/O or ``os.fsync`` stalls.
 - Loss CAN occur and is explicitly counted in ``dropped_events`` and
   ``dropped_by_reason`` (visible on ``GET /v1/projects/{pid}/wake-metrics``
-  and ``GET /v1/agents/{aid}/wake-metrics``) across every loss path:
+  and ``GET /v1/agents/{aid}/wake-metrics``) across every detectable loss path:
   - ``oversize-line``: a journal line exceeds ``MAX_JOURNAL_LINE_BYTES`` (4096 B)
     on write or fold (multi-task ``mark_polled`` batches are split automatically
     at encoded-byte boundaries to avoid dropping normal polls);
@@ -24,9 +27,14 @@ Best-effort contract (kittrial-5bb.637 r11, PM stop rule 01a23ea5):
     replaced/truncated) or became non-regular;
   - ``unreadable-store``: existing ``episodes.json`` is corrupt/unreadable
     (preserved untouched rather than clobbered).
+- Undetectable process-level loss modes under best-effort delivery:
   - An abrupt ``SIGKILL`` before the async best-effort dispatcher flushes queued
-    events to ``journal-YYYYMMDD.jsonl`` can also lose queued in-memory events;
-    clean server shutdown drains via ``flush_best_effort`` + ``fold_pending``.
+    events to ``journal-YYYYMMDD.jsonl`` can lose queued in-memory events (clean
+    server shutdown drains via ``flush_best_effort`` + ``fold_pending``);
+  - On Windows, concurrent appenders from *separate OS processes* writing to the
+    same journal file remain subject to non-atomic CRT ``_O_APPEND``
+    seek-then-write overwrites (within a single server process, per-path lock
+    serialization eliminates this race).
 
 Records zero free text: only bounded IDs, closed event kinds, closed drop
 reasons, and UTC timestamps.
@@ -41,6 +49,7 @@ import stat
 import sys
 import threading
 import time
+import weakref
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -102,6 +111,31 @@ _BE_LOCK = threading.Lock()
 _BE_QUEUE = collections.deque()
 _BE_WORKER = None
 _BE_IN_FLIGHT = 0
+
+
+class _PathLock:
+    """Weakly-referenceable holder for a per-journal-path in-process threading lock (Opus MUST-1)."""
+    __slots__ = ('lock', '__weakref__')
+
+    def __init__(self):
+        self.lock = threading.Lock()
+
+
+_JOURNAL_PATH_LOCKS_GUARD = threading.Lock()
+_JOURNAL_PATH_LOCKS = weakref.WeakValueDictionary()
+
+
+@contextlib.contextmanager
+def _journal_path_lock(path):
+    """Serialize in-process appends per journal file without touching episodes.lock (prevents Windows CRT _O_APPEND races)."""
+    key = os.path.normcase(os.path.abspath(str(path)))
+    with _JOURNAL_PATH_LOCKS_GUARD:
+        holder = _JOURNAL_PATH_LOCKS.get(key)
+        if holder is None:
+            holder = _PathLock()
+            _JOURNAL_PATH_LOCKS[key] = holder
+    with holder.lock:
+        yield
 
 
 def record_drop(project_id, reason, count=1):
@@ -443,7 +477,7 @@ def _list_journal_leaves(mdir, dir_fd=None):
 
 
 def _append_journal_op(project_dir, project_id, op_record):
-    """Append one bounded JSON line to the per-project journal (O_APPEND, no lock, fsync)."""
+    """Append one bounded JSON line to the per-project journal (per-path in-process lock, O_APPEND, fsync; never episodes.lock)."""
     import wake_status
     payload_bytes = json.dumps(op_record, separators=(',', ':')).encode('utf-8')
     if len(payload_bytes) > MAX_JOURNAL_LINE_BYTES:
@@ -458,21 +492,22 @@ def _append_journal_op(project_dir, project_id, op_record):
         leaf = _journal_leaf_for_now()
         jpath = mdir / leaf
         target = leaf if dir_fd is not None else str(jpath)
-        if dir_fd is None and os.path.lexists(str(jpath)):
-            wake_status._check_not_link(jpath)
-        flags = (os.O_WRONLY | os.O_CREAT | os.O_APPEND
-                 | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0))
-        fd = os.open(target, flags, 0o600, **({'dir_fd': dir_fd} if dir_fd is not None else {}))
-        try:
-            st = os.fstat(fd)
-            if wake_status._is_reparse_or_link(st) or not stat.S_ISREG(st.st_mode):
-                raise OSError('Refusing non-regular wake-metrics journal file')
-            # Leading + trailing newline isolates any prior crash-torn last line on its own line.
-            line = b'\n' + payload_bytes + b'\n'
-            wake_status._write_all(fd, line)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        with _journal_path_lock(jpath):
+            if dir_fd is None and os.path.lexists(str(jpath)):
+                wake_status._check_not_link(jpath)
+            flags = (os.O_WRONLY | os.O_CREAT | os.O_APPEND
+                     | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0))
+            fd = os.open(target, flags, 0o600, **({'dir_fd': dir_fd} if dir_fd is not None else {}))
+            try:
+                st = os.fstat(fd)
+                if wake_status._is_reparse_or_link(st) or not stat.S_ISREG(st.st_mode):
+                    raise OSError('Refusing non-regular wake-metrics journal file')
+                # Leading + trailing newline isolates any prior crash-torn last line on its own line.
+                line = b'\n' + payload_bytes + b'\n'
+                wake_status._write_all(fd, line)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
     with _PENDING_LOCK:
         _PENDING_DIRS.add((str(Path(project_dir)), str(project_id)))
 

@@ -3069,8 +3069,8 @@ class WakePathR11HttpTests(ServerHarness):
     _setup_project_and_agents = WakePathProjectionTests._setup_project_and_agents
 
     def test_r11_close_ack_does_not_wait_on_slow_metrics_journal_sink(self):
-        """r10-close-ack (MUST [CLOSE]): window-closed POST returns well under 2s even when metrics journal append/fsync stalls 2.5s."""
-        import http_service, tempfile, time, wake_metrics as wm
+        """r10-close-ack (MUST [CLOSE]): window-closed POST returns without waiting on a stalled metrics journal sink."""
+        import http_service, tempfile, threading, time, wake_metrics as wm
         from unittest.mock import patch
 
         admin, pid, (w_aid, _w_actor, w_tok), _, _, _ = self._setup_project_and_agents()
@@ -3083,25 +3083,40 @@ class WakePathR11HttpTests(ServerHarness):
             wm.mark_polled(pdir, project=pid, agent_id=w_aid, tasks=[tid], t_polled=t0 + 5)
 
             orig_append = wm._append_journal_op
+            release_gate = threading.Event()
+            sink_entered = threading.Event()
+            sink_done = threading.Event()
 
             def slow_append(project_dir, project_id, op_record):
-                time.sleep(2.5)
-                return orig_append(project_dir, project_id, op_record)
+                sink_entered.set()
+                release_gate.wait(timeout=2.5)
+                try:
+                    return orig_append(project_dir, project_id, op_record)
+                finally:
+                    sink_done.set()
 
             with patch.object(http_service.ApiHandler, '_wake_metrics_dir', lambda _self, _p: pdir), \
                  patch.object(wm, '_append_journal_op', side_effect=slow_append):
-                start = time.monotonic()
-                resp = self.request('POST', '/v1/agents/me/wake-status', {
-                    'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
-                    'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 6,
-                    'poll_seconds': 60, 'status': 'not-awake', 'reason': 'window-closed',
-                    'last_wake_at': http_service.now_iso(t0 + 10),
-                }, token=w_tok)
-                elapsed = time.monotonic() - start
-                self.assertEqual(200, resp.status, resp.data)
-                self.assertLess(elapsed, 1.5, f'window-closed POST waited {elapsed:.3f}s on slow metrics journal sink')
+                try:
+                    start = time.monotonic()
+                    resp = self.request('POST', '/v1/agents/me/wake-status', {
+                        'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+                        'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 6,
+                        'poll_seconds': 60, 'status': 'not-awake', 'reason': 'window-closed',
+                        'last_wake_at': http_service.now_iso(t0 + 10),
+                    }, token=w_tok)
+                    elapsed = time.monotonic() - start
+                    self.assertEqual(200, resp.status, resp.data)
+                    self.assertFalse(
+                        sink_done.is_set(),
+                        f'window-closed POST waited {elapsed:.3f}s for stalled metrics journal sink to finish',
+                    )
+                    self.assertLess(elapsed, 2.0, f'window-closed POST waited {elapsed:.3f}s on slow metrics journal sink')
+                finally:
+                    release_gate.set()
                 if hasattr(wm, 'flush_best_effort'):
                     self.assertTrue(wm.flush_best_effort(timeout=6.0))
+                self.assertTrue(sink_entered.is_set())
 
             entries = wm.load_entries(pdir, pid)
             self.assertEqual(1, len(entries))
@@ -3259,6 +3274,159 @@ class WakePathR11HttpTests(ServerHarness):
                 for reason in ('oversize-line', 'torn-line', 'file-replaced', 'append-failed', 'queue-full'):
                     self.assertGreaterEqual(by_r.get(reason, 0), 1, f'{label} missing {reason} drop: {data}')
                 self.assertEqual(sum(by_r.values()), data.get('dropped_events'), f'{label} sum mismatch: {data}')
+
+    def test_r11_opus_must1_windows_seek_then_write_append_loses_nothing(self):
+        """Opus MUST-1 (J6w emulation): concurrent appenders under Windows CRT _O_APPEND seek-then-write semantics lose nothing."""
+        import os, tempfile, threading, time, wake_metrics as wm
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td:
+            pdir = Path(td)
+            t0 = int(self.service._now()) - 30
+            tracked_fds = set()
+            fds_lock = threading.Lock()
+            orig_open = os.open
+            orig_write = os.write
+            orig_close = os.close
+            orig_fsync = os.fsync
+
+            def win_crt_open(path, flags, mode=0o777, *args, **kwargs):
+                is_journal = 'journal-' in str(path) and bool(flags & os.O_APPEND)
+                if is_journal:
+                    # Strip kernel O_APPEND so write position comes from our non-atomic lseek+sleep+write below.
+                    flags = flags & ~os.O_APPEND
+                fd = orig_open(path, flags, mode, *args, **kwargs)
+                if is_journal:
+                    with fds_lock:
+                        tracked_fds.add(fd)
+                return fd
+
+            def win_crt_write(fd, data):
+                with fds_lock:
+                    emulate = fd in tracked_fds
+                if emulate:
+                    os.lseek(fd, 0, os.SEEK_END)
+                    time.sleep(0.0005)  # 0.5 ms seek-to-write gap matching Opus J6w emulation
+                return orig_write(fd, data)
+
+            def win_crt_fsync(fd):
+                with fds_lock:
+                    emulate = fd in tracked_fds
+                if emulate:
+                    return None
+                return orig_fsync(fd)
+
+            def win_crt_close(fd):
+                with fds_lock:
+                    tracked_fds.discard(fd)
+                return orig_close(fd)
+
+            n_threads = 4
+            per_thread = 40
+            total_expected = n_threads * per_thread
+            barrier = threading.Barrier(n_threads)
+            errors = []
+
+            def worker(tid_idx):
+                try:
+                    barrier.wait(timeout=5.0)
+                    for j in range(per_thread):
+                        wm.record_event(
+                            pdir, project='p-j6w', task=f't-{tid_idx}-{j}', agent_id='agent-j6w',
+                            event_kind='assignment', t_event=t0, episode_id=f'ep-j6w-{tid_idx}-{j}',
+                            journal=True,
+                        )
+                except BaseException as exc:
+                    errors.append(exc)
+
+            with patch.object(os, 'open', side_effect=win_crt_open), \
+                 patch.object(os, 'write', side_effect=win_crt_write), \
+                 patch.object(os, 'fsync', side_effect=win_crt_fsync), \
+                 patch.object(os, 'close', side_effect=win_crt_close):
+                threads = [threading.Thread(target=worker, args=(i,)) for i in range(n_threads)]
+                for th in threads:
+                    th.start()
+                for th in threads:
+                    th.join(timeout=30.0)
+                    self.assertFalse(th.is_alive(), 'J6w worker thread hung')
+
+            self.assertEqual([], errors, f'J6w workers raised errors: {errors}')
+            res = wm.fold_journal(pdir, 'p-j6w')
+            self.assertEqual(0, res['torn_lines'], f'J6w concurrent appends produced torn lines: {res}')
+            entries = wm.load_entries(pdir, 'p-j6w')
+            got_ids = {e['episode_id'] for e in entries}
+            self.assertEqual(
+                total_expected, len(got_ids),
+                f'Windows CRT seek-then-write emulation lost events: folded {len(got_ids)}/{total_expected}',
+            )
+
+    def test_r11_opus_n1_poll_next_does_not_wait_on_slow_metrics_fsync(self):
+        """Opus N-1(b): GET /v1/agents/me/next never blocks on journal os.fsync across projects."""
+        import http_service, os, tempfile, threading, time, wake_metrics as wm
+        from unittest.mock import patch
+
+        admin, pid, (w_aid, w_actor, w_tok), _, _, _ = self._setup_project_and_agents()
+        tid = f'{pid}-r11-poll'
+        self.backend.state['tasks'][tid] = {
+            'id': tid, 'project_id': pid, 'title': 'Poll latency pin',
+            'status': 'in_progress', 'assignee': w_actor, 'review_state': 'none',
+        }
+        with tempfile.TemporaryDirectory() as td:
+            pdir = Path(td)
+            t0 = int(self.service._now()) - 10
+            wm.record_event(pdir, project=pid, task=tid, agent_id=w_aid, event_kind='assignment', t_event=t0)
+
+            orig_open = os.open
+            orig_close = os.close
+            orig_fsync = os.fsync
+            journal_fds = set()
+            fsync_calls = [0]
+            release_gate = threading.Event()
+            fsync_done = threading.Event()
+
+            def track_open(path, flags, *args, **kwargs):
+                fd = orig_open(path, flags, *args, **kwargs)
+                if 'journal-' in str(path):
+                    journal_fds.add(fd)
+                return fd
+
+            def track_close(fd):
+                journal_fds.discard(fd)
+                return orig_close(fd)
+
+            def slow_journal_fsync(fd):
+                if fd in journal_fds:
+                    fsync_calls[0] += 1
+                    release_gate.wait(timeout=2.5)
+                    try:
+                        return orig_fsync(fd)
+                    finally:
+                        fsync_done.set()
+                return orig_fsync(fd)
+
+            with patch.object(http_service.ApiHandler, '_wake_metrics_dir', lambda _self, _p: pdir), \
+                 patch.object(os, 'open', side_effect=track_open), \
+                 patch.object(os, 'close', side_effect=track_close), \
+                 patch.object(os, 'fsync', side_effect=slow_journal_fsync):
+                try:
+                    start = time.monotonic()
+                    resp = self.request('GET', '/v1/agents/me/next', token=w_tok)
+                    elapsed = time.monotonic() - start
+                    self.assertEqual(200, resp.status, resp.data)
+                    self.assertFalse(
+                        fsync_done.is_set(),
+                        f'/v1/agents/me/next waited {elapsed:.3f}s for stalled metrics journal fsync to finish',
+                    )
+                    self.assertLess(elapsed, 2.0, f'/v1/agents/me/next waited {elapsed:.3f}s on metrics journal fsync')
+                finally:
+                    release_gate.set()
+                if hasattr(wm, 'flush_best_effort'):
+                    self.assertTrue(wm.flush_best_effort(timeout=6.0))
+
+            self.assertGreaterEqual(fsync_calls[0], 1)
+            entries = wm.load_entries(pdir, pid)
+            self.assertEqual(1, len(entries))
+            self.assertIsNotNone(entries[0]['t_polled'])
 
 
 if __name__ == '__main__':
