@@ -3054,7 +3054,7 @@ class InProcessBackend:
         items.sort(key=queue_order)
         return {'items': items, 'complete': True, 'warnings': []}
 
-    def deadline_snapshot(self, project_id, now, principal=None, *, waking=False):
+    def deadline_snapshot(self, project_id, now, principal=None, *, waking=False, include_wakes=False):
         from review_state import next_actor
         from review_workflow import verdict_move_fields
         from waits import _AuthorityResolver, _http_project_role_members, _task_episodes_and_waits
@@ -3065,6 +3065,7 @@ class InProcessBackend:
             coord = _http_project_role_members(self.service.state, project_id, ('owner', 'coordinator'))
             single = next(iter(coord)) if len(coord) == 1 else None
             found = []
+            candidates = []
             for row in self._project_rows(project_id):
                 if row.get('status') == 'closed':
                     continue
@@ -3092,12 +3093,19 @@ class InProcessBackend:
                 if plan is not None:
                     role = 'coordinator'
                 named = named_move(row, review, role, plan, single, lambda who: authority.matches(who, 'coordinator'))
-                item = (task_move(project_id, row, role, named, review, plan, episodes) if waking
-                        else deadline_attention(row, review, role, named, waits, authority, now))
-                if item:
-                    found.append(item)
-            return {'items': (found if waking else sorted(found, key=deadline_order))[:1000],
-                    'complete': len(found) <= 1000}
+                if waking or include_wakes:
+                    move = task_move(project_id, row, role, named, review, plan, episodes)
+                    if move:
+                        candidates.append(move)
+                if not waking:
+                    item = deadline_attention(row, review, role, named, waits, authority, now)
+                    if item:
+                        found.append(item)
+            wake = {'items': candidates[:1000], 'complete': len(candidates) <= 1000}
+            if waking:
+                return wake
+            return {'items': sorted(found, key=deadline_order)[:1000], 'complete': len(found) <= 1000,
+                    **({'wake_candidates': wake} if include_wakes else {})}
 
     def wake_snapshot(self, project_id, now):
         return self.deadline_snapshot(project_id, now, waking=True)
@@ -6172,15 +6180,18 @@ class EndpointBackend:
     def agent_snapshot(self,project_id):
         return self.review_queue(project_id,stop_if_over_bound=True)
 
-    def deadline_snapshot(self, project_id, now, principal=None):
+    def deadline_snapshot(self, project_id, now, principal=None, *, include_wakes=False):
+        args = ['--attention', '--limit', '1', '--json'] + (['--wake-candidates'] if include_wakes else [])
         result = self._run('work', project_id, self.service.bind_actor(principal, None),
-                           ['--attention', '--limit', '1', '--json'],
+                           args,
                            authority=authority_request(principal, project_id, CAP_READ,
                                                        now=self.service._expiry_now()),
                            require_authority=True)
         block = result.get('deadline_attention') if isinstance(result, dict) else None
         if not isinstance(block, dict) or not isinstance(block.get('items'), list):
             raise uncertain('Canonical deadline attention is unavailable')
+        if include_wakes:
+            return dict(block, wake_candidates=result.get('wake_candidates'))
         return block
 
     def wake_snapshot(self, project_id, now):
@@ -12043,11 +12054,20 @@ class ApiHandler(BaseHTTPRequestHandler):
                         link_rows[area] = (own, peer)
                         projects.append(area)
         now = datetime.fromtimestamp(self.service._now(), tz=timezone.utc)
+        include_wakes = False
+        if not program:
+            with self.service.store.lock:
+                include_wakes = bool(self._owned_wake_bindings(ctx, pid))
         by_project = {}
         project_complete = {}
+        wake_view = None
         for project in projects:
             try:
-                view = snapshot(project, now, ctx.principal)
+                if include_wakes:
+                    view = snapshot(project, now, ctx.principal, include_wakes=True)
+                    wake_view = view.get('wake_candidates')
+                else:
+                    view = snapshot(project, now, ctx.principal)
             except HttpError:
                 view = {'items': [], 'complete': False}
             if not self._agent_may_read(ctx.principal, project):
@@ -12088,19 +12108,26 @@ class ApiHandler(BaseHTTPRequestHandler):
                                       'reasons': ['note-overdue']})
         found.sort(key=deadline_order)
         body = self._paged(ctx, found, limit, cursor, complete=complete)
-        if not program:
+        if include_wakes:
+            import copy
             import wake_delivery
             with self.service.store.lock:
                 self._project(ctx, CAP_READ)
-                owned = {entry['recipient'] for entry in (self.service.state.get('wake_enrollments') or {}).values()
-                         if entry['project'] == pid and entry['owner'] == ctx.principal.user_id
-                         and self.service.wake_recipient_live(entry)
-                         and (self.service._is_person_session(ctx.principal)
-                              or self._lanes_actor(ctx.principal) == entry['recipient'])}
-                if owned and self.service.state.get('wake_requests'):
-                    issues = wake_delivery.Queue(self.service.state, self.service._now()).attention(pid, owned)
-                    body['wake_issues'] = issues[:50]
-                    body['wake_issues_more'] = len(issues) > 50
+                bindings = self._owned_wake_bindings(ctx, pid)
+                if bindings:
+                    state = {field: copy.deepcopy(self.service.state.get(field, {}))
+                             for field in ('wake_requests', 'wake_heartbeats')}
+                    queue = wake_delivery.Queue(state, self.service._now())
+                    if isinstance(wake_view, dict):
+                        candidates, live = self._live_wake_candidates(pid, bindings, wake_view['items'])
+                        try:
+                            queue.observe(pid, set(bindings), candidates, allowed=live,
+                                          complete=wake_view.get('complete') is True)
+                            self._save_wake_queue(state, queue)
+                        except ValueError:
+                            body['wake_error'] = 'Wake receipt quota exhausted'
+                    issues = queue.attention(pid, bindings)
+                    body.update(wake_issues=issues[:50], wake_issues_more=len(issues) > 50)
         return 200, body
 
     def _fold_notes(self, view, notes, since):
@@ -17405,6 +17432,33 @@ class ApiHandler(BaseHTTPRequestHandler):
                 if entry['project'] == project and entry['carrier'] == agent['id']
                 and entry['owner'] == ctx.principal.user_id}
 
+    def _owned_wake_bindings(self, ctx, project):
+        return {entry['recipient']: entry for entry in (self.service.state.get('wake_enrollments') or {}).values()
+                if entry['project'] == project and entry['owner'] == ctx.principal.user_id
+                and self.service.wake_recipient_live(entry)
+                and (self.service._is_person_session(ctx.principal)
+                     or self._lanes_actor(ctx.principal) == entry['recipient'])}
+
+    def _live_wake_candidates(self, project, bindings, moves):
+        live = {actor for actor, binding in bindings.items() if self.service.wake_recipient_live(binding)}
+        coordinating = {actor for actor in live if self.service.wake_recipient_live(bindings[actor], 'coordinator')}
+        candidates = [move for move in moves if move['recipient'] in bindings
+                      and self.service.wake_recipient_live(bindings[move['recipient']], move['role'])]
+        for note in self.service._notes():
+            target = note['to']
+            if target['project'] != project or note['settled'] is not None:
+                continue
+            if target.get('role') == 'member':
+                actor = target['user_id']
+                recipients = {actor} if actor in live and self.service.wake_recipient_live(
+                    bindings[actor], 'member',
+                ) else set()
+            else:
+                recipients = coordinating
+            candidates.extend({'project': project, 'recipient': actor, 'note': note['id'], 'source': note['id'],
+                               'reason': 'note', 'due_at': note.get('due_at')} for actor in recipients)
+        return candidates, live
+
     def _save_wake_queue(self, state, queue):
         if not queue.changed:
             return
@@ -17440,17 +17494,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         with self.service.store.lock:
             bindings = {actor: binding for actor, binding in self._wake_bindings(ctx, project).items()
                         if start.get(actor) == binding}
-            live = {actor for actor, binding in bindings.items() if self.service.wake_recipient_live(binding)}
-            candidates = [move for move in snapshot['items'] if move['recipient'] in bindings
-                          and self.service.wake_recipient_live(bindings[move['recipient']], move['role'])]
-            for note in self.service._notes():
-                target = note['to']
-                if target['project'] != project or note['settled'] is not None:
-                    continue
-                recipients = ({target['user_id']} & live if target.get('role') == 'member' else
-                              {actor for actor in live if self.service.wake_recipient_live(bindings[actor], 'coordinator')})
-                candidates.extend({'project': project, 'recipient': actor, 'note': note['id'], 'source': note['id'],
-                                   'reason': 'note', 'due_at': note.get('due_at')} for actor in recipients)
+            candidates, live = self._live_wake_candidates(project, bindings, snapshot['items'])
             state = {key: copy.deepcopy(self.service.state.get(key, {}))
                      for key in ('wake_requests', 'wake_heartbeats')}
             queue = wake_delivery.Queue(state, self.service._now())
