@@ -183,16 +183,10 @@ def transaction(store, *, write=False, initialize=False):
                 if not initialize:
                     yield None
                     return
+                # Save the new identity without holding a SQLite writer lock across
+                # the state-file lock. No owner effect can occur before both commits.
+                db.commit()
                 instance = secrets.token_hex(32)
-                for name, definition in SCHEMA.items():
-                    db.execute('CREATE TABLE ' + name + ' ' + definition)
-                for index in INDEXES:
-                    db.execute(index)
-                db.execute("INSERT INTO owner_ledger_generation VALUES ('public', 0)")
-                db.executemany('INSERT INTO meta(key,value) VALUES (?,?)',
-                               ((SCHEMA_MARKER, SCHEMA_VERSION), (INSTANCE_MARKER, instance)))
-                # Persist the binding before the first owner effect. A failed state save
-                # rolls back the empty schema. An interrupted pair fails closed at reopen.
                 store.state.update({REQUIRED_MARKER: SCHEMA_VERSION, INSTANCE_MARKER: instance})
                 try:
                     store.save()
@@ -200,6 +194,14 @@ def transaction(store, *, write=False, initialize=False):
                     store.state.pop(REQUIRED_MARKER, None)
                     store.state.pop(INSTANCE_MARKER, None)
                     raise
+                db.execute('BEGIN IMMEDIATE')
+                for name, definition in SCHEMA.items():
+                    db.execute('CREATE TABLE ' + name + ' ' + definition)
+                for index in INDEXES:
+                    db.execute(index)
+                db.execute("INSERT INTO owner_ledger_generation VALUES ('public', 0)")
+                db.executemany('INSERT INTO meta(key,value) VALUES (?,?)',
+                               ((SCHEMA_MARKER, SCHEMA_VERSION), (INSTANCE_MARKER, instance)))
                 db.commit()
                 db.execute('BEGIN IMMEDIATE')
             else:

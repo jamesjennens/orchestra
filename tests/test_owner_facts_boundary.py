@@ -35,13 +35,13 @@ class OwnerFactsBoundaryTests(unittest.TestCase):
 
     def test_n1_superuser_is_not_inferred_as_coordinator_or_steward(self):
         f = self.fixture
+        f.expect(200, f.provision())
         draft = f.expect(201, f.draft())
         admin = f.admin_user['id']
         f.member(f.source, admin, 'viewer', f.owner)
         f.expect(403, f.request('GET', f.path(), token=f.admin))
         f.member(f.source, admin, 'coordinator', f.owner)
         f.expect(404, f.action(draft, 'publish', f.admin, safety_confirmed=True))
-        f.expect(200, f.provision())
         f.expect(200, f.action(draft, 'publish', safety_confirmed=True))
 
     def test_n2_owner_facts_independently_refuses_project_worker_credentials(self):
