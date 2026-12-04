@@ -11978,7 +11978,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         """Bounded overdue attention for the caller or a coordinator of the linked program."""
         from datetime import datetime, timezone
         from lane_state import due_moment
-        from program_view import area_keys
+        from program_view import area_keys, link_state, program_side
         from work import attention_for, deadline_order
         pid = ctx.params['pid']
         self._project(ctx, CAP_READ)
@@ -11994,56 +11994,73 @@ class ApiHandler(BaseHTTPRequestHandler):
             self._note_coordinator(ctx)
         projects = [pid]
         complete = True
+        link_rows = {}
         if program:
             try:
-                links = self.backend.reference_links(pid)
+                links = area_keys(self.backend.reference_links(pid).get('items'))
             except HttpError:
                 complete = False
             else:
-                areas = [area for area, _ in area_keys(links.get('items'))
-                         if self._agent_may_read(ctx.principal, area)
-                         and self._note_pairing(pid, area)]
-                complete = len(areas) <= 50
-                projects.extend(areas[:50])
+                for area, own in links:
+                    memberships, users = self.service.program_link_people({pid, area})
+                    if (program_side(pid, area, own, memberships, users) != 'in' or
+                            not self._agent_may_read(ctx.principal, area)):
+                        continue
+                    try:
+                        peer = next((item for item in self.backend.reference_links(area).get('items') or []
+                                     if item.get('key') == program_links.MEMBER_OF), None)
+                    except HttpError:
+                        continue
+                    if link_state(pid, area, own, peer, memberships, users) == 'linked':
+                        if len(projects) >= 51:
+                            complete = False
+                            break
+                        link_rows[area] = (own, peer)
+                        projects.append(area)
         now = datetime.fromtimestamp(self.service._now(), tz=timezone.utc)
         by_project = {}
+        project_complete = {}
         for project in projects:
             try:
                 view = snapshot(project, now, ctx.principal)
             except HttpError:
-                if self._agent_may_read(ctx.principal, project):
-                    complete = False
-                continue
+                view = {'items': [], 'complete': False}
             if not self._agent_may_read(ctx.principal, project):
                 continue
-            if program and project != pid and not self._note_pairing(pid, project):
-                continue
-            complete = complete and view.get('complete') is True
-            coord = self._program_coordinates(ctx.principal, project)
-            actor = self._lanes_actor(ctx.principal)
-            by_project[project] = [dict(item, project=project) for item in view['items']
-                                   if program or attention_for(item, actor, coord)]
-            # The PM's area consent applies to task rows. Notes keep their own inbox authority.
-            with self.service.store.lock:
+            project_complete[project] = view.get('complete') is True
+            by_project[project] = view['items']
+        found = []
+        with self.service.store.lock:
+            if program:
+                self._note_coordinator(ctx)
+            notes = {}
+            for note in self.service._notes():
+                if note['settled'] is None and note.get('due_at'):
+                    notes.setdefault(note['to']['project'], []).append(note)
+            for project, items in by_project.items():
                 if not self._agent_may_read(ctx.principal, project):
                     continue
-                coord = self._program_coordinates(ctx.principal, project)
-                member = (self.service._is_person_session(ctx.principal)
-                          and self.service._project_role(project, ctx.principal.user_id) in self.service.MEMBER_NOTE_ROLES)
-                for note in self.service._notes():
-                    target = note['to']
-                    if target['project'] != project or note['settled'] is not None:
+                if project in link_rows:
+                    own, peer = link_rows[project]
+                    memberships, users = self.service.program_link_people({pid, project})
+                    if link_state(pid, project, own, peer, memberships, users) != 'linked':
                         continue
+                complete = complete and project_complete[project]
+                member_role = self.service._project_role(project, ctx.principal.user_id)
+                coord = member_role in ('owner', 'coordinator') and self._program_coordinates(ctx.principal, project)
+                actor = self._lanes_actor(ctx.principal)
+                found.extend(dict(item, project=project) for item in items
+                             if program or attention_for(item, actor, coord))
+                # Area consent covers task rows. Inbox authority also applies to the PM.
+                member = self.service._is_person_session(ctx.principal) and member_role in self.service.MEMBER_NOTE_ROLES
+                for note in notes.get(project, ()):
+                    target = note['to']
                     destination = (coord if target.get('role') == 'coordinator'
                                    else member and target.get('user_id') == ctx.principal.user_id)
-                    due = note.get('due_at')
-                    if destination and due and now >= due_moment(due):
-                        by_project[project].append({'note': note['id'], 'due_at': due, 'project': project,
-                                                    'reasons': ['note-overdue']})
-        if program:
-            self._note_coordinator(ctx)
-        found = [item for project, items in by_project.items() if self._agent_may_read(ctx.principal, project)
-                 for item in items]
+                    due = note['due_at']
+                    if destination and now >= due_moment(due):
+                        found.append({'note': note['id'], 'due_at': due, 'project': project,
+                                      'reasons': ['note-overdue']})
         found.sort(key=deadline_order)
         return 200, self._paged(ctx, found, limit, cursor, complete=complete)
 

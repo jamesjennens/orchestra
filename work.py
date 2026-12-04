@@ -1398,7 +1398,7 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
                 checkpoint_data=checkpoint_data, snapshot=full,
             )
             plan_wait = next((entry for entry in open_waits if entry['page_eligible'] and
-                              (entry['waiting_on'] == 'coordinator' or
+                              ((entry['waiting_on'] == 'coordinator' and not entry['role_has_no_members']) or
                                (entry['state'] == 'waiting-on-coordinator' and
                                 coordinator_allowed(entry['waiting_on'])))), None)
         move,move_text,role=move_decision(state,row['id'],bool(subject) and actor_holds(row.get('assignee'), subject),

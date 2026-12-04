@@ -560,6 +560,33 @@ fields (from `bd history`, read-only, cached per tracker generation) newest firs
 metadata; it returns neither task IDs nor task rows. Read `work --mine` for tasks
 and checkpoint attention. The `worker.py resume` wrapper also runs onboarding,
 which prints that queue.
+An open coordinator wait from the current holder's checkpoint gives the
+coordinator the plan answer when the wait has a live recipient. A qualifying
+verdict or a superseding checkpoint ends the wait. `next_actor` remains a role.
+`next_actor_id` names the recipient where the current record and project
+authority identify one.
+
+An `approve` or `request-changes` payload can carry `next_actor_id` and
+`due_at`, an ISO-8601 time with seconds and an offset. Requested changes name
+the current assignee. Approvals name a current project coordinator for the
+integration step. Older records remain readable and missing or stale metadata
+appears in coordinator triage. `coordinator notes send` and `reply` accept
+`--due-at`. The HTTP notes route accepts the same value as `due_at`.
+
+`work --attention` includes the caller's task deadlines and the coordinator's
+triage in `deadline_attention`. The HTTP route
+`GET /v1/projects/{project}/attention` includes the caller's overdue inbox
+notes. Program coordinators can pass `scope=program` to include task deadlines
+in mutually linked areas they can read. Notes follow the usual inbox authority.
+Each row groups reasons for one task or one note.
+
+`Review started: CONTRIBUTION_ID` records the start in a plain task comment.
+It counts only from a current reviewer or coordinator on that revision. The
+original delivery wait still ages until the review is answered. A holder can
+declare a deferral by giving their current checkpoint's lane state a
+`not_before` and a `defer_reason`. The overdue entry retains its deadline and
+shows the active deferral.
+
 Malformed/conflicting checkpoint history gives null counts. These fields do not
 set review state or lifecycle facts. See [BRIEFINGS.md](BRIEFINGS.md) for limits,
 direction dispositions and compatibility with older kits.
