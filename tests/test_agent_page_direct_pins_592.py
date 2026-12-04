@@ -101,12 +101,19 @@ class DirectPins(attention.EndpointAttentionTests):
         names = {}
         real = admin.project_metadata_document
 
+        port = '3307'                                       # the stub deployment has no deployment file of its own
+
         def metadata(root, pid):
+            # r6: a server project on the deployment's port, as the direct read now requires (Neon SHOULD-1), naming
+            # the database under test.
             document = dict(real(root, pid) or {})
+            document.update({'dolt_mode': 'server', 'dolt_server_host': '127.0.0.1', 'dolt_server_port': port,
+                             'dolt_server_user': 'root'})
             if pid in names:
                 document['dolt_database'] = names[pid]
             return document
-        with patch.object(admin, 'project_metadata_document', side_effect=metadata):
+        with patch.object(admin, 'project_metadata_document', side_effect=metadata), \
+                patch.object(admin, 'config', return_value={'port': port}):
             for case, given, expected in (
                     ('each its own', {self.project: 'alpha_db', beta: 'beta_db'}, {self.project, beta}),
                     ('invalid name', {self.project: 'alpha`; DROP', beta: 'beta_db'}, {beta}),

@@ -6126,31 +6126,16 @@ class EndpointBackend:
 
     # -- kittrial-5bb.592 r5: the Agents page's direct read ------------------------------------------------------
     def _project_database(self, project_id):
-        """V2: the project's dolt database from ITS OWN .beads metadata, validated (agent_page_direct.DATABASE_NAME)."""
-        import admin
+        """V2 and r6: the project's database the direct read may query (agent_page_direct.project_database)."""
         import agent_page_direct as direct
-        document = admin.project_metadata_document(Path(self.root), project_id)
-        name = document.get('dolt_database') if isinstance(document, dict) else None
-        if not isinstance(name, str) or not direct.DATABASE_NAME.fullmatch(name):
-            raise ValueError('No valid project database')
-        return name
+        return direct.project_database(Path(self.root), project_id)
 
     def _direct_candidates(self, project_ids):
-        """{pid: (path, database, fingerprint)} for the authorized projects whose database is valid and named by one
-        project only (V2). A project left out takes the work path."""
-        import admin
+        """The authorized projects the direct read may query (agent_page_direct.direct_candidates over the whole
+        deployment root: no symlinked .beads, a server project on the deployment's port, a database no other project
+        names). A project left out takes the work path."""
         import agent_page_direct as direct
-        root = Path(self.root)
-        found, owners = {}, {}
-        for pid in project_ids:
-            try:
-                path = admin.project_dir(root, pid)
-                database = self._project_database(pid)
-            except (ValueError, OSError):
-                continue
-            owners.setdefault(database, []).append(pid)
-            found[pid] = (path, database, direct.context_fingerprint(root, path))
-        return {pid: entry for pid, entry in found.items() if len(owners[entry[1]]) == 1}
+        return direct.direct_candidates(Path(self.root), project_ids)
 
     def _direct_snapshot(self, project_id, rows, authority_state=None):
         """The queue snapshot over the direct read's rows: the endpoint's own `work` action (endpoint.execute, behind its
@@ -6181,6 +6166,8 @@ class EndpointBackend:
         """
         import agent_page_direct as direct
         results = {pid: None for pid in project_ids}
+        if not sys.platform.startswith('linux'):
+            return results                      # r6: the direct read is Linux-only; elsewhere the work path reads
         candidates = self._direct_candidates(project_ids)
         chosen, index = [], {}
         for pid, (path, database, fingerprint) in candidates.items():

@@ -240,7 +240,11 @@ def export_rows(answer, pid):
     """The project's rows in `bd export`'s shape, from its nested answer ('<p>/rows'). An empty inner aggregate may
     come back as [] (dolt) or null (MySQL); both are none."""
     out = []
-    for issue in answer.get('%s/rows' % pid) or []:
+    rows = answer.get('%s/rows' % pid) if isinstance(answer, dict) else None
+    if not isinstance(rows, list):
+        # r6, Neon MUST-2 (PM e): never a silently empty project, and never an index rewritten from one.
+        raise ValueError('The answer has no rows for this project')
+    for issue in rows:
         row = {'_type': 'issue'}
         cleaned = _clean(issue, ISSUE_COLUMNS)
         if 'metadata' in cleaned:
@@ -292,6 +296,82 @@ class DirectReadFailed(Exception):
 
 #: The longest a direct read may take before the project falls back to the work path.
 READ_TIMEOUT_SECONDS = 20
+
+
+def _named_database(root, pid):
+    """The database a project's OWN .beads/metadata.json names, valid by DATABASE_NAME, or None. A symlinked project
+    directory or .beads names nothing (r6, Neon MUST-1: projects/alpha/.beads -> projects/secret/.beads named
+    secret's database for alpha)."""
+    import admin
+    from pathlib import Path
+    root = Path(root)
+    try:
+        path = admin.project_dir(root, pid)             # validates the name; refuses a symlinked project directory
+    except (ValueError, OSError):
+        return None
+    beads = path / '.beads'
+    if beads.is_symlink() or not beads.is_dir():
+        return None
+    document = admin.project_metadata_document(root, pid)   # metadata.json itself is opened O_NOFOLLOW
+    name = document.get('dolt_database') if isinstance(document, dict) else None
+    return name if isinstance(name, str) and DATABASE_NAME.fullmatch(name) else None
+
+
+def project_database(root, pid):
+    """V2 and r6: the database the direct read may query for ``pid``, or ValueError. It is the one its own real .beads
+    names; the project is a server project (admin.server_metadata_fault None) on the deployment's own port (Neon
+    SHOULD-1), since the direct read connects to that server."""
+    import admin
+    from pathlib import Path
+    name = _named_database(root, pid)
+    if name is None:
+        raise ValueError('No valid project database')
+    document = admin.project_metadata_document(Path(root), pid)
+    if admin.server_metadata_fault(document) is not None:
+        raise ValueError('Not a server project')
+    port = str(admin.config(Path(root)).get('port') or '')
+    if not port.isdigit() or str(document.get('dolt_server_port')) != port:
+        raise ValueError('Not on the deployment\'s server')
+    return name
+
+
+def database_owners(root):
+    """{database: [project ids]} over EVERY project directory (symlinked ones ignored), not over a caller's projects
+    (r6, Neon MUST-3): a database two projects name is refused for every caller. Any project whose own .beads names
+    a database counts, even one the direct read would not query for other reasons."""
+    from pathlib import Path
+    projects = Path(root) / 'projects'
+    owners = {}
+    if projects.is_symlink() or not projects.is_dir():
+        return owners
+    for entry in sorted(projects.iterdir(), key=lambda p: p.name):
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        name = _named_database(root, entry.name)
+        if name is not None:
+            owners.setdefault(name, []).append(entry.name)
+    return owners
+
+
+def direct_candidates(root, project_ids):
+    """{pid: (path, database, fingerprint)} for those of ``project_ids`` (the caller's authorized projects, fixed
+    before any read) the direct read may query: a valid database of their own on the deployment's server, named by
+    no other project. A project left out takes the work path."""
+    import admin
+    from pathlib import Path
+    root = Path(root)
+    owners = database_owners(root)
+    found = {}
+    for pid in project_ids:
+        try:
+            path = admin.project_dir(root, pid)
+            database = project_database(root, pid)
+        except (ValueError, OSError):
+            continue
+        if owners.get(database) != [pid]:
+            continue
+        found[pid] = (path, database, context_fingerprint(root, path))
+    return found
 
 
 def dolt_argv(root):
