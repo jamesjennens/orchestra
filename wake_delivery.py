@@ -1,0 +1,195 @@
+"""Durable claim and receipt state for an explicitly enrolled move recipient."""
+import hashlib
+import json
+import re
+import secrets
+from datetime import datetime, timezone
+
+
+LEASE_SECONDS = 45
+CARRIER_WINDOW = 120
+FIRST_WRITE_WINDOW = 900
+MAX_ATTEMPTS = 3
+MAX_REQUESTS = 1000
+RESUME_SIGNAL = 'Orchestra has a move for you. Read your Kit attention and act under your own identity.'
+DELIVERY_RESULTS = frozenset({'accepted', 'inactive', 'busy', 'unavailable', 'unsupported'})
+
+
+def identity(project, recipient, source, task, reason):
+    parts = (project, recipient, source, task, reason)
+    return 'wake-' + hashlib.sha256(json.dumps(parts, ensure_ascii=True).encode('ascii')).hexdigest()
+
+
+class Queue:
+    """The caller serializes and persists the supplied state before returning receipts."""
+
+    def __init__(self, state, now):
+        self.rows = state.setdefault('wake_requests', {})
+        self.heartbeats = state.setdefault('wake_heartbeats', {})
+        if not isinstance(self.rows, dict) or not isinstance(self.heartbeats, dict):
+            raise ValueError('Wake receipt store is unavailable')
+        self.now = now
+        self.changed = False
+
+    def update(self, row, **changes):
+        if any(row.get(key) != value for key, value in changes.items()):
+            row.update(changes)
+            self.changed = True
+
+    def observe(self, project, recipients, moves, allowed=None, *, complete=True):
+        """Reconcile one authorized project snapshot. A partial read cannot withdraw an unseen offer."""
+        from lane_state import due_moment
+        allowed = recipients if allowed is None else allowed
+        incoming = {}
+        for move in moves:
+            actor = move['recipient']
+            if move['project'] != project or actor not in recipients or actor not in allowed:
+                continue
+            options = [move['reason']]
+            if move.get('due_at') and due_moment(move['due_at']).timestamp() <= self.now:
+                options.append('overdue')
+            for reason in options:
+                key = identity(project, actor, move['source'], move.get('task') or move.get('note'), reason)
+                incoming[key] = dict(move, reason=reason)
+        for key, row in list(self.rows.items()):
+            if row['project'] != project or row['recipient'] not in recipients:
+                continue
+            if row['recipient'] not in allowed or (complete and key not in incoming):
+                self.update(row, state='withdrawn', withdrawn_at=row.get('withdrawn_at', self.now))
+            if row['state'] == 'withdrawn' and key not in incoming and self.now - row['withdrawn_at'] > 86400:
+                del self.rows[key]
+                self.changed = True
+        result = []
+        for key, move in incoming.items():
+            row = self.rows.get(key)
+            if row is None:
+                if len(self.rows) >= MAX_REQUESTS:
+                    raise ValueError('Wake receipt quota exhausted')
+                row = dict(move, id=key, state='pending', created_at=self.now, attempts=0, eligible_at=self.now)
+                self.rows[key] = row
+                self.changed = True
+            elif row['state'] != 'withdrawn':
+                self.update(row, due_at=move.get('due_at'))
+            self.expire(row)
+            if row['state'] == 'pending' and row['eligible_at'] <= self.now:
+                result.append(self.public(row))
+        return sorted(result, key=lambda item: (item['created_at'], item['id']))
+
+    def expire(self, row):
+        if row['state'] == 'claimed' and row['lease_until'] <= self.now:
+            self.update(row, state='pending')
+        if row['state'] == 'sending' and row['lease_until'] <= self.now:
+            # The adapter may have acted before losing its reply. A repeat cannot be proven safe.
+            self.update(row, state='failed', issue='delivery-outcome-unknown')
+
+    def claim(self, key, carrier):
+        row = self.rows[key]
+        self.expire(row)
+        if row['state'] == 'claimed' and row['carrier'] == carrier:
+            return row['lease']
+        if row['state'] != 'pending' or row['eligible_at'] > self.now:
+            return None
+        lease = secrets.token_hex(16)
+        self.update(row, state='claimed', carrier=carrier, lease=lease, lease_until=self.now + LEASE_SECONDS)
+        return lease
+
+    def begin(self, key, carrier, lease):
+        row = self.rows[key]
+        self.expire(row)
+        if row['state'] != 'claimed' or row['carrier'] != carrier or row['lease'] != lease:
+            return False
+        self.update(row, state='sending', attempts=row['attempts'] + 1)
+        return True
+
+    def result(self, key, carrier, lease, result):
+        if result not in DELIVERY_RESULTS:
+            raise ValueError('Unknown wake delivery result')
+        row = self.rows[key]
+        if row.get('carrier') != carrier or row.get('lease') != lease:
+            return False
+        if row.get('reported_attempt') == row['attempts']:
+            return row['result'] == result and row['state'] != 'withdrawn'
+        self.expire(row)
+        if row['state'] != 'sending':
+            return False
+        self.update(row, result=result, reported_attempt=row['attempts'])
+        if result == 'accepted':
+            self.update(row, state='accepted', accepted_at=self.now)
+        elif result == 'inactive':
+            self.update(row, state='inactive', issue='target-inactive',
+                        owner_action={'key': key, 'state': 'pending'})
+        elif result in ('busy', 'unavailable') and row['attempts'] < MAX_ATTEMPTS:
+            self.update(row, state='pending', eligible_at=self.now + 15 * 2 ** (row['attempts'] - 1))
+        else:
+            self.update(row, state='failed', issue=result)
+        return True
+
+    def heartbeat(self, project, recipient):
+        key = identity(project, recipient, 'heartbeat', None, 'carrier')
+        if self.now - self.heartbeats.get(key, 0) >= 30:
+            self.heartbeats[key] = self.now
+            self.changed = True
+
+    def activity(self, project, recipient, task, note=None):
+        """Record only an observed write on behalf of the exact recipient and move target."""
+        for row in self.rows.values():
+            if (row['project'], row['recipient'], row.get('task'), row.get('note')) != (
+                project, recipient, task, note,
+            ):
+                continue
+            if row['state'] in ('sending', 'accepted') and 'first_write_at' not in row:
+                self.update(row, first_write_at=self.now)
+
+    @staticmethod
+    def public(row):
+        keys = ('id', 'project', 'recipient', 'task', 'note', 'reason', 'due_at',
+                'created_at', 'accepted_at', 'first_write_at', 'state', 'issue', 'owner_action')
+        return {key: row[key] for key in keys if key in row}
+
+    def attention(self, project, recipients):
+        found = []
+        for row in self.rows.values():
+            if row['project'] != project or row['recipient'] not in recipients or row['state'] == 'withdrawn':
+                continue
+            view = self.public(row)
+            state = row['state']
+            heartbeat = self.heartbeats.get(identity(project, row['recipient'], 'heartbeat', None, 'carrier'))
+            if state == 'sending' and row['lease_until'] <= self.now:
+                view['issue'] = 'delivery-outcome-unknown'
+            elif state == 'accepted' and not row.get('first_write_at') and self.now >= row['accepted_at'] + FIRST_WRITE_WINDOW:
+                view['issue'] = 'first-write-missing'
+            elif state in ('pending', 'claimed') and (heartbeat is None or self.now - heartbeat > CARRIER_WINDOW):
+                if self.now - row['created_at'] > CARRIER_WINDOW:
+                    view['issue'] = 'carrier-disconnected'
+            if view.get('issue'):
+                found.append(view)
+        return sorted(found, key=lambda item: (item['created_at'], item['id']))
+
+
+class Desktop:
+    """Local-only mapping to enrolled opaque session IDs. The transport belongs to the app."""
+
+    def __init__(self, bindings, send):
+        if (len(set(bindings.values())) != len(bindings) or
+                any(not re.fullmatch(r'local_[A-Za-z0-9_-]{1,120}', session) for session in bindings.values())):
+            raise ValueError('Desktop bindings must use distinct exact local_ session IDs')
+        self.bindings = dict(bindings)
+        self.send = send
+
+    def deliver(self, recipient, key):
+        session = self.bindings.get(recipient)
+        if session is None or self.send is None:
+            return 'unsupported'
+        return self.send(session, RESUME_SIGNAL, key)
+
+
+class ParkedLane:
+    """An idle agent cooperatively grants a lease and atomically consumes it when resuming."""
+
+    def __init__(self, idle_claim, resume_if_idle):
+        self.idle_claim = idle_claim
+        self.resume_if_idle = resume_if_idle
+
+    def deliver(self, recipient, key):
+        lease = self.idle_claim()
+        return 'accepted' if lease and self.resume_if_idle(lease, RESUME_SIGNAL) else 'busy'
