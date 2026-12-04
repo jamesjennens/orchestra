@@ -152,10 +152,14 @@ class Parity(rules.RulesHelpers, unittest.TestCase):
         self.assertIn(made, listed)
         self.assertNotIn('pp-forged', listed)
         self.assertIn('pp-forged', [r['task'] for r in direct_work(self.root, ARGS, forged)['items']])
-        for action, args in (('review', [made]), ('wait', ['--timeout', '1']), ('handoff', ['list'])):
-            with self.subTest(action=action), self.assertRaises(ValueError):
-                endpoint.execute(self.root, {'project': 'pp', 'actor': READER, 'action': action, 'args': args},
-                                 rows=forged)
+        # Actions that answer without rows (probed on bd 1.2.2) are refused with rows, by the rows rule itself.
+        for action, args in (('review', [made]), ('waiting', []), ('bd', ['show', made, '--json'])):
+            with self.subTest(action=action):
+                plain = endpoint.execute(self.root, {'project': 'pp', 'actor': READER, 'action': action, 'args': args})
+                self.assertEqual(0, plain['returncode'], plain)
+                with self.assertRaisesRegex(ValueError, 'only to the work read'):
+                    endpoint.execute(self.root, {'project': 'pp', 'actor': READER, 'action': action, 'args': args},
+                                     rows=forged)
 
 if __name__ == '__main__':
     unittest.main()
