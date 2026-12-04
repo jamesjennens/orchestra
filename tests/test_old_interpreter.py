@@ -30,7 +30,7 @@ ADVICE = {'endpoint.py': 'Set "python" in the client configuration to an interpr
           'tools/http_rev3_probe.py': OWN, 'tools/http_rev4_probe.py': OWN, 'tools/http_rev5_probe.py': OWN,
           'tools/http_security_probe.py': OWN, 'tools/strict_canonical_endpoint.py': OWN,
           'tools/demonstrate_review_targeting.py': OWN, 'tools/read_timing.py': OWN,
-          'tools/authority_audit_check.py': OWN}
+          'tools/authority_audit_check.py': OWN, 'tools/wake_carrier.py': OWN}
 ENTRY_POINTS = tuple(ADVICE)
 #: Programs with a ``__main__`` block and NO check, and why. The first two run under the host's
 #: Python 3.6 on purpose. The others were started with ``--help`` under a real Python 3.6.8
@@ -74,6 +74,7 @@ MODULES = ('actor_names.py', 'agent_prompts.py', 'artifacts.py', 'assignee_names
            'rooms.py',  # kittrial-5bb.385: library-only (no __main__ block); imported by http_service/admin
            'server_address.py',  # kittrial-5bb.360: library-only; imported by office_service, http_auth, http_service
            'wake_log.py',  # kittrial-5bb.397: library-only (no __main__ block); imported by work, lanes and http_service
+           'wake_delivery.py',
            'sessions.py', 'task_assignment.py', 'version.py', 'waiting.py',
            'wait_snooze.py',
            'waits.py',  # kittrial-5bb.598 Slice 1: library-only (no __main__ block); imported by lanes/work

@@ -1078,8 +1078,11 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
     parser.add_argument('--proposal-limit',type=int,default=20);parser.add_argument('--proposal-offset',type=int,default=0)
     parser.add_argument('--capability-limit',type=int,default=20);parser.add_argument('--capability-offset',type=int,default=0)
     parser.add_argument('--attention',action='store_true')
+    parser.add_argument('--wake-candidates',action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--json',action='store_true')  # output is always JSON; accepted for consistency
     a=parser.parse_args(args)
+    if a.wake_candidates and not attention_service:
+        raise ValueError('The private wake-candidates read requires the coordination service')
     # The per-project claiming setting (kittrial-5bb.352). Read FRESH from the project
     # directory on every queue read: it lives outside the tracker, so the tracker read
     # cache (keyed on the dolt commit) would never see a setting change. No project
@@ -1148,6 +1151,7 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
     now = now if now is not None else datetime.now(timezone.utc)
     wait_ledger = None
     deadlines = []
+    candidates = []
     from review_state import is_integration_warning, reverts_by_task
     if reverts is None:
         revert_map,revert_problems=reverts_by_task(rows,operators,journal)
@@ -1419,12 +1423,13 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
                                                    comment_caller=comment_caller) if state != 'error' else False
         plan_wait = None
         open_waits = []
-        if row.get('status') != 'closed' and (a.attention or
+        episodes = []
+        if row.get('status') != 'closed' and (a.attention or a.wake_candidates or
                 (state == 'none' and checkpoint_data and checkpoint_data.get('history'))):
             if wait_ledger is None:
                 wait_ledger = load_frozen_ledger(journal)
             try:
-                open_waits, _ = _task_episodes_and_waits(
+                open_waits, episodes = _task_episodes_and_waits(
                     row, project, now, authority, review=review, ledger=wait_ledger,
                     checkpoint_data=checkpoint_data, snapshot=full,
                 )
@@ -1451,6 +1456,13 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
         if own_coordinator_move and not plan_wait:
             move = 'you'
             move_text = 'This is your coordinator move. Read review ' + row['id'] + '.'
+        if a.wake_candidates:
+            from wake_delivery import task_move
+            assignment = assignment_notices(row, project, None, limit=1)['items'] if role == 'assignee' else []
+            candidate = task_move(project, row, role, named, review, plan_wait, episodes,
+                                  assignment[0]['comment_id'] if assignment else None)
+            if candidate:
+                candidates.append(candidate)
         if not a.attention and set(named) == {'next_actor_id'}:
             named = {}
         if a.attention:
@@ -1604,6 +1616,8 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
         result['deadline_attention'] = {'items': deadlines[start:bound], 'total': len(deadlines),
                                         'complete': not attention_service or len(deadlines) <= bound,
                                         'next_offset': bound if not attention_service and bound < len(deadlines) else None}
+    if a.wake_candidates:
+        result['wake_candidates'] = {'items': candidates[:1000], 'complete': len(candidates) <= 1000}
     # Additive (kittrial-5bb.352): the project's claiming setting this page was built
     # with, and the sentence an empty listing carries under `assigned` so a reader (and
     # the Bridge's empty-list message) can say why nothing is offered.

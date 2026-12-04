@@ -3,7 +3,6 @@ import hashlib
 import json
 import re
 import secrets
-from datetime import datetime, timezone
 
 
 LEASE_SECONDS = 45
@@ -18,6 +17,31 @@ DELIVERY_RESULTS = frozenset({'accepted', 'inactive', 'busy', 'unavailable', 'un
 def identity(project, recipient, source, task, reason):
     parts = (project, recipient, source, task, reason)
     return 'wake-' + hashlib.sha256(json.dumps(parts, ensure_ascii=True).encode('ascii')).hexdigest()
+
+
+def task_move(project, row, role, named, review, plan_wait=None, episodes=(), assignment=None):
+    recipient = named.get('next_actor_id')
+    if not recipient or row.get('status') == 'closed':
+        return None
+    source = named.get('move_source')
+    reason = 'review-verdict' if source else 'delivery'
+    if plan_wait:
+        reason = 'plan-answer-needed'
+    elif role == 'assignee' and not source:
+        answered = next((item for item in reversed(episodes) if item['outcome'] == 'answered'
+                         and item['waiting_on'] in ('coordinator', 'user')), None)
+        if answered is not None:
+            source = answered['episode_id']
+            reason = 'plan-answered'
+        else:
+            source = assignment or 'assigned:' + str(row.get('created_at') or row['id'])
+            reason = 'assignment'
+    elif not source:
+        source = (review.get('contribution') or {}).get('comment_id')
+    if not source:
+        return None
+    return {'project': project, 'task': row['id'], 'recipient': recipient, 'source': source,
+            'reason': reason, 'due_at': named.get('due_at'), 'role': role}
 
 
 class Queue:
@@ -59,6 +83,7 @@ class Queue:
             if row['state'] == 'withdrawn' and key not in incoming and self.now - row['withdrawn_at'] > 86400:
                 del self.rows[key]
                 self.changed = True
+        self.active = frozenset(incoming)
         result = []
         for key, move in incoming.items():
             row = self.rows.get(key)
@@ -98,7 +123,7 @@ class Queue:
         self.expire(row)
         if row['state'] != 'claimed' or row['carrier'] != carrier or row['lease'] != lease:
             return False
-        self.update(row, state='sending', attempts=row['attempts'] + 1)
+        self.update(row, state='sending', attempts=row['attempts'] + 1, lease_until=self.now + LEASE_SECONDS)
         return True
 
     def result(self, key, carrier, lease, result):
@@ -169,17 +194,23 @@ class Queue:
 class Desktop:
     """Local-only mapping to enrolled opaque session IDs. The transport belongs to the app."""
 
-    def __init__(self, bindings, send):
+    def __init__(self, bindings, send, verify):
         if (len(set(bindings.values())) != len(bindings) or
                 any(not re.fullmatch(r'local_[A-Za-z0-9_-]{1,120}', session) for session in bindings.values())):
             raise ValueError('Desktop bindings must use distinct exact local_ session IDs')
         self.bindings = dict(bindings)
         self.send = send
+        self.verify = verify
 
     def deliver(self, recipient, key):
         session = self.bindings.get(recipient)
-        if session is None or self.send is None:
+        if session is None or self.send is None or self.verify is None:
             return 'unsupported'
+        state = self.verify(session)
+        if state == 'inactive':
+            return 'inactive'
+        if state != 'active':
+            return 'unavailable'
         return self.send(session, RESUME_SIGNAL, key)
 
 
@@ -193,3 +224,49 @@ class ParkedLane:
     def deliver(self, recipient, key):
         lease = self.idle_claim()
         return 'accepted' if lease and self.resume_if_idle(lease, RESUME_SIGNAL) else 'busy'
+
+
+class Carrier:
+    """One bounded pass of the existing HTTP carrier credential's wake lane."""
+
+    def __init__(self, request, project, adapters):
+        self.request = request
+        self.project = project
+        self.adapters = adapters
+        self.cursor = None
+        self.unreported = {}
+
+    def pass_once(self):
+        from http_client import HttpApiError
+        from urllib.parse import quote
+        path = '/v1/projects/%s/wake-requests' % quote(self.project, safe='')
+        feed = self.request('GET', path + ('?since=' + quote(self.cursor, safe='') if self.cursor else ''))
+        for key, receipt in list(self.unreported.items()):
+            try:
+                self.request('POST', path + '/' + key + '/outcome', receipt)
+            except HttpApiError as error:
+                if error.status not in (404, 409):
+                    raise
+            del self.unreported[key]
+        for offer in feed['items']:
+            key = offer['id']
+            if not re.fullmatch(r'wake-[a-f0-9]{64}', key):
+                raise ValueError('Wake request id is invalid')
+            step = path + '/' + key
+            try:
+                lease = self.request('POST', step + '/claim', {})['lease']
+                if self.request('POST', step + '/begin', {'lease': lease}).get('deliver') is not True:
+                    continue
+            except HttpApiError as error:
+                if error.status in (404, 409):
+                    continue
+                raise
+            adapter = self.adapters.get(offer['kind'])
+            outcome = adapter.deliver(offer['recipient'], key) if adapter else 'unsupported'
+            if outcome not in DELIVERY_RESULTS:
+                raise ValueError('Adapter returned an unknown outcome')
+            receipt = {'lease': lease, 'result': outcome}
+            self.unreported[key] = receipt
+            self.request('POST', step + '/outcome', receipt)
+            del self.unreported[key]
+        self.cursor = feed['cursor']

@@ -5139,6 +5139,54 @@ class Service:
             raise forbidden('A carrier credential is required')
         return agent
 
+    def wake_recipient_live(self, enrollment, role=None):
+        """A registered actor and carrier still held by their one live project member."""
+        pid, actor, owner = (enrollment[key] for key in ('project', 'recipient', 'owner'))
+        user = self.state['users'].get(owner)
+        carrier = self.state['agents'].get(enrollment['carrier'])
+        member = self._project_role(pid, owner)
+        if (not isinstance(user, dict) or user.get('disabled') or member not in ROLE_CAPABILITIES
+                or not isinstance(carrier, dict) or not carrier.get('enabled') or carrier.get('owner') != owner
+                or pid not in (carrier.get('projects') or [])):
+            return False
+        if actor != owner:
+            recipient = self.state['agents'].get(actor)
+            if (not isinstance(recipient, dict) or not recipient.get('enabled')
+                    or recipient.get('owner') != owner or pid not in (recipient.get('projects') or [])):
+                return False
+        if role in ('coordinator', 'reviewer'):
+            from waits import _AuthorityResolver
+            return _AuthorityResolver(pid, authority_state=self.state).matches(actor, role)
+        return role not in ('assignee', 'member') or member != 'viewer'
+
+    def wake_enrollment(self, principal, project, payload):
+        import wake_delivery
+        self._refresh_authority(principal)
+        if not self._is_person_session(principal):
+            raise forbidden('A signed-in person manages their own wake enrollment')
+        actor, carrier, kind = (payload.get(key) for key in ('recipient', 'carrier', 'kind'))
+        if (not isinstance(actor, str) or len(actor) > 160 or not isinstance(carrier, str)
+                or len(carrier) > 160 or kind not in ('desktop', 'parked', 'off')):
+            raise invalid('Supply a recipient actor, carrier agent and kind desktop, parked or off')
+        self.check_authority(principal, project, CAP_READ)
+        enrollments = self.state.setdefault('wake_enrollments', {})
+        key = wake_delivery.identity(project, actor, 'enrollment', None, 'recipient')
+        entry = {'project': project, 'recipient': actor, 'carrier': carrier, 'owner': principal.user_id, 'kind': kind}
+        old = enrollments.get(key)
+        if not self.wake_recipient_live(entry) or (old is not None and old['owner'] != principal.user_id):
+            raise not_found('Wake enrollment not found')
+        if kind == 'off':
+            if old is not None:
+                queue = wake_delivery.Queue(self.state, self._now())
+                queue.observe(project, {actor}, [], allowed=set())
+                queue.heartbeats.pop(wake_delivery.identity(project, actor, 'heartbeat', None, 'carrier'), None)
+                del enrollments[key]
+        else:
+            if len(enrollments) >= 1000 and old is None:
+                raise HttpError(503, 'unavailable', 'Wake enrollment quota exhausted')
+            enrollments[key] = entry
+        return {'project': project, 'recipient': actor, 'kind': kind}
+
     def _carrier_sees(self, principal, agent, record):
         """A record this carrier may handle: in a project the agent is granted, for a lane of its own account only."""
         project_id = record.get('project')
