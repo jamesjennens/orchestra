@@ -2073,6 +2073,9 @@ with mock.patch.object(admin, 'add_project', side_effect=fake_add), \\
         self.assertGreaterEqual(float(gate_final.get('ack_after_marker_seconds') or 0), 5.0,
                                 'delayed gate record ack_after_marker_seconds eroded (kittrial-5bb.643 r9): %r'
                                 % (gate_final,))
+        self.assertEqual(gate_final.get('ack_after_marker_seconds'), round(ack_delay, 3),
+                         'delayed gate record ack_after_marker_seconds must equal rounded ack-marker difference '
+                         '(kittrial-5bb.643 r10): %r' % (gate_final,))
         self.assertGreaterEqual(float(gate_final.get('marker_age_at_end') or 0), 5.0,
                                 'delayed gate marker_age_at_end eroded below delay floor (kittrial-5bb.643 r9): %r'
                                 % (gate_final,))
@@ -2127,17 +2130,21 @@ with mock.patch.object(admin, 'add_project', side_effect=fake_add), \\
             time.sleep(2.5)
         finally:
             os.kill(child1.pid, signal.SIGCONT)
+        # r10 (codexrev R9-M1): the bounded wait only guards a hung child. The deadline is asserted
+        # from the gate's OWN record below, never from a sample of the PARENT's clock taken after
+        # wait() returned: a delay in the parent alone, after the fake had exited 0 with a recorded
+        # age of 4.003 s, gave a false deadline failure at 6.349 s (late_waiter). Of the parent's
+        # sample only the lower bound is read, which a late sample can only lengthen.
         self.assertEqual(child1.wait(timeout=10), 0)
-        exited1_mono = time.monotonic()
-        elapsed1 = exited1_mono - sent1['sent_monotonic']
+        elapsed1 = time.monotonic() - sent1['sent_monotonic']
         gate1 = json.loads(gate_armed.read_text(encoding='utf-8'))
         self.assertEqual(gate1.get('gate_end_reason'), 'bound-after-marker', '%r' % (gate1,))
         self.assertTrue(gate1.get('marker_seen_at_end'), '%r' % (gate1,))
         self.assertFalse(gate1.get('ack_seen_at_end'), '%r' % (gate1,))
         self.assertGreaterEqual(elapsed1, 4.0, 'late-bound closed before bound: elapsed=%.3f gate=%r' % (elapsed1, gate1))
-        self.assertLess(elapsed1, 5.8,
-                        'late-bound extended the 4.0 s bound by the 2.5 s observer pause: '
-                        'elapsed=%.3f gate=%r' % (elapsed1, gate1))
+        # The deadline itself: the gate ended no later than the bound (plus its 20 ms poll and the
+        # exit), measured on the marker's own clock. A gate clock that started at the fake's late
+        # observation would end at 2.5 + 4.0 s and fail here and on marker_monotonic below.
         self.assertGreaterEqual(float(gate1.get('marker_age_at_end') or 0), 4.0, '%r' % (gate1,))
         self.assertLess(float(gate1.get('marker_age_at_end')), 5.6, '%r' % (gate1,))
         self.assertEqual(gate1.get('marker_monotonic'), sent1['sent_monotonic'], '%r' % (gate1,))
@@ -2168,7 +2175,11 @@ with mock.patch.object(admin, 'add_project', side_effect=fake_add), \\
         self.assertEqual(gate2.get('marker_monotonic'), sent2['sent_monotonic'], '%r' % (gate2,))
         self.assertEqual(gate2.get('ack_monotonic'), ack2['ack_monotonic'], '%r' % (gate2,))
         self.assertGreaterEqual(float(gate2.get('ack_after_marker_seconds') or 0), 2.4, '%r' % (gate2,))
-        self.assertLess(float(gate2.get('ack_after_marker_seconds')), 8.0, '%r' % (gate2,))
+        # r10 (codexrev R9-S1): the reported delay IS the difference of the two published samples,
+        # to the record's own 3 decimals. A range of 2.4..8.0 s let an origin moved to the gate's
+        # start stay green (2.659 s reported for an actual 2.606 s).
+        self.assertEqual(gate2.get('ack_after_marker_seconds'),
+                         round(ack2['ack_monotonic'] - sent2['sent_monotonic'], 3), '%r' % (gate2,))
 
         # 3. late-observer (paused past ack): ack arrives at 1.2 s while fake is still paused until 1.8 s.
         # Fake must still read sent_monotonic and ack_monotonic on exit rather than recording None.
@@ -2190,7 +2201,8 @@ with mock.patch.object(admin, 'add_project', side_effect=fake_add), \\
         self.assertEqual(gate3.get('marker_monotonic'), sent3['sent_monotonic'], '%r' % (gate3,))
         self.assertEqual(gate3.get('ack_monotonic'), ack3['ack_monotonic'], '%r' % (gate3,))
         self.assertGreaterEqual(float(gate3.get('ack_after_marker_seconds') or 0), 1.1, '%r' % (gate3,))
-        self.assertLess(float(gate3.get('ack_after_marker_seconds')), 8.0, '%r' % (gate3,))
+        self.assertEqual(gate3.get('ack_after_marker_seconds'),
+                         round(ack3['ack_monotonic'] - sent3['sent_monotonic'], 3), '%r' % (gate3,))
 
     def test_pin_sigint_missing_ack_closes_gate_before_outer_wait_and_budget_is_independent(self):
         """r9 SHOULD (budget-pin-independent): budget ceiling is independent and missing ack ends bound-after-marker before outer wait."""
