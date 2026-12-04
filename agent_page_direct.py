@@ -415,7 +415,14 @@ def run_batch(root, sql, timeout=READ_TIMEOUT_SECONDS):
     answer = None
     try:
         import admin
-        done = subprocess.run(dolt_argv(root), input=sql, env=admin.environment(root), cwd=str(root),
+        environment = admin.environment(root)
+        # r7 (codexrev 7): the password reaches the client ONLY as DOLT_CLI_PASSWORD (admin.environment also sets
+        # BEADS_DOLT_PASSWORD for bd); any other variable that holds it is dropped.
+        secret = environment.get('DOLT_CLI_PASSWORD')
+        if secret:
+            environment = {key: value for key, value in environment.items()
+                           if key == 'DOLT_CLI_PASSWORD' or value != secret}
+        done = subprocess.run(dolt_argv(root), input=sql, env=environment, cwd=str(root),
                               capture_output=True, text=True, timeout=timeout)
         if done.returncode != 0:
             failed = True

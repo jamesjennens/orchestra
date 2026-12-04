@@ -41,7 +41,9 @@ class Runner(unittest.TestCase):
             'cmdline = open("/proc/self/cmdline", "rb").read().split(b"\\0")\n'
             'sql = sys.stdin.read()\n'
             'json.dump({"cmdline": [c.decode() for c in cmdline if c], "argv": sys.argv[1:], "sql": sql,\n'
-            '           "env_password": os.environ.get("DOLT_CLI_PASSWORD")}, open(%r, "w"))\n' % str(self.seen) +
+            '           "env_password": os.environ.get("DOLT_CLI_PASSWORD"),\n'
+            '           "env_carrying_password": sorted(k for k, v in os.environ.items() if v and %r in v)},\n'
+            '          open(%r, "w"))\n' % (PASSWORD, str(self.seen)) +
             'sys.stdout.write(%r)\n' % answer +
             'sys.stderr.write(%r)\n' % stderr +
             'sys.exit(%d)\n' % code)
@@ -85,6 +87,14 @@ class Runner(unittest.TestCase):
             direct.run_batch(self.root, 'SELECT 1;')
         self.assertFalse(self.seen.exists())
 
+
+    def test_only_dolt_cli_password_carries_the_password(self):
+        # r7 (codexrev 7): admin.environment also gives the password to BEADS_DOLT_PASSWORD; the direct dolt client
+        # gets it ONLY as DOLT_CLI_PASSWORD.
+        self.fake_dolt()
+        direct.run_batch(self.root, 'START TRANSACTION READ ONLY;\nSELECT 1;\nCOMMIT;\n')
+        seen = json.loads(self.seen.read_text())
+        self.assertEqual(['DOLT_CLI_PASSWORD'], seen['env_carrying_password'])
 
 if __name__ == '__main__':
     unittest.main()
