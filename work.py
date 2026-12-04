@@ -897,7 +897,7 @@ def workflow(issue,scopes=None,operators=None,reverts=None,journal=None,invalid_
 
 def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes=None, journal=None,
           reference_attention=False, verifiers=None,independent_approval=False,owners=None,provenance_writes=True,
-          identity_names=None,comment_authority=None):
+          identity_names=None,comment_authority=None,comment_caller=None):
     """One page of the work queue.
 
     ``reverts`` and ``scopes`` are PER TASK: each is a mapping of task id to that
@@ -1244,7 +1244,8 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
         comment_pending = assignee_comment_pending(row, checkpoint_data,
                                                    review.get('last_response'), full=full,
                                                    selection_cache=attention_selections,
-                                                   authority=comment_authority or (lambda author: comment_author_allowed(author,operators,owners))) if state != 'error' else False
+                                                   authority=comment_authority or (lambda author: comment_author_allowed(author,operators,owners)),
+                                                   comment_caller=comment_caller) if state != 'error' else False
         move,move_text,role=move_decision(state,row['id'],bool(subject) and actor_holds(row.get('assignee'), subject),
                                           named_reviewer=review_request,pending_items=pending_items,
                                           redelivered=redelivered,assignee=row.get('assignee'),
@@ -1355,7 +1356,7 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
             items[-1]['holds']=[h['comment_id'] for h in review['holds']]
         if review.get('verification'):
             items[-1]['verification']=review['verification']
-    from briefing import checkpoint_queue_fields
+    from briefing import checkpoint_queue_fields, coordinator_checkpoint_fields
     task_rows={row['id']:row for row in rows if isinstance(row,dict) and row.get('id')}
     # The bounded claimable-work view (kittrial-5bb.6 deliverable b): filter to the rows
     # the one bounded predicate calls claimable. The page bounds below are unchanged.
@@ -1419,11 +1420,15 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
     # .1 adds the remaining checkpoint attention fields for the displayed page only; this is
     # separate from the review/handoff/HTTP queue fields and parses only displayed tasks.
     for item in result['items']:
-        if item['task'] in task_rows:
-            item.update(checkpoint_queue_fields(rows,task_rows[item['task']],checkpoint_states.get(item['task']),
-                                                provenance_writes=provenance_writes,
-                                                full=attention_snapshots.get(item['task']),
-                                                selection_cache=attention_selections))
+        task = item['task']
+        if task not in task_rows:
+            continue
+        row, state, full = task_rows[task], checkpoint_states.get(task), attention_snapshots.get(task)
+        if comment_caller is None:
+            item.update(checkpoint_queue_fields(rows,row,state,provenance_writes=provenance_writes,
+                                                full=full,selection_cache=attention_selections))
+        else:
+            item.update(coordinator_checkpoint_fields(rows,row,comment_caller,state,full,attention_selections))
     # The count of the QUEUE's items where the next move is the caller's, from the same
     # reconciled rows the sort used, so every page reports the same number
     # (kittrial-5bb.249 review, item 2a).
@@ -1532,16 +1537,19 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
             if parsed.coordinator:
                 from lanes import read as lanes_read, LANES_LIMIT_MAX
                 from sessions import read_registry
+                comment_caller=actor if parsed.comments_others else None
                 lanes_payload=lanes_read(rows,actor,read_registry(path),
                                          ['--idle-minutes',str(parsed.idle_minutes),
                                           '--limit',str(LANES_LIMIT_MAX)],
                                          operators=operators,journal=path,scope=lanes_scope,comment_authority=comment_authority,
-                                         project=path.name,authority_state=authority_state)
+                                         project=path.name,authority_state=authority_state,
+                                         comment_caller=comment_caller)
                 queue_payload=queue(rows,actor,['--limit',str(WORK_LIMIT_MAX)],path/'.handoff-requests',
                                     operators=operators,journal=path,reference_attention=False,
                                     verifiers=verifiers,independent_approval=independent_approval,
                                     owners=owners,provenance_writes=provenance_writes,
-                                    identity_names=identity_names,comment_authority=comment_authority)
+                                    identity_names=identity_names,comment_authority=comment_authority,
+                                    comment_caller=comment_caller)
                 pointers=None
                 if parsed.comments_others:
                     from waiting import comment_pointers

@@ -1017,6 +1017,7 @@ def same_activity_actor(author, owner):
     """
     return actor_holds(author, owner) or actor_holds(owner, author)
 
+
 _NUMERIC_COMMENT=re.compile(r'(.*-c)([0-9]{1,18})\Z')
 
 def entry_order_key(entry):
@@ -1080,7 +1081,7 @@ def comment_author_allowed(author, operators=None, owners=None, authority=None, 
 
 
 def qualifying_other_comments(entries, owner, selected=None, acknowledged=None, authority=None,
-                              predicate=None, allow_reserved=False):
+                              predicate=None, allow_reserved=False, comment_caller=None):
     """Shared other-party comment selection over an already ordered activity snapshot.
 
     Used by both ``pending_other_comments`` (``whose_move``) and ``waits.py`` so both
@@ -1099,7 +1100,8 @@ def qualifying_other_comments(entries, owner, selected=None, acknowledged=None, 
         entry for entry in remaining
         if entry.get('kind') == 'comment'
         and isinstance(entry.get('body'), str) and bool(entry['body'].strip())
-        and (allow_reserved or reserved_match(entry.get('body')) is None)
+        and (allow_reserved or reserved_match(entry['body']) is None)
+        and (comment_caller is None or not same_activity_actor(entry.get('author'), comment_caller))
         and not same_activity_actor(entry.get('author'), owner)
         and authority is not None and authority(entry.get('author'))
         and (selected_ids is None or entry['entry_id'] in selected_ids)
@@ -1107,7 +1109,8 @@ def qualifying_other_comments(entries, owner, selected=None, acknowledged=None, 
     ]
 
 
-def pending_other_comments(entries, owner, selected=None, acknowledged=None, authority=None):
+def pending_other_comments(entries, owner, selected=None, acknowledged=None, authority=None,
+                           comment_caller=None):
     """One comment-attention decision over an already ordered activity snapshot.
 
     The caller supplies the shared newer_selection result and current-authority
@@ -1115,8 +1118,8 @@ def pending_other_comments(entries, owner, selected=None, acknowledged=None, aut
     A validated response consumes through its entry in that same snapshot.
     """
     return bool(qualifying_other_comments(
-        entries, owner, selected=selected, acknowledged=acknowledged, authority=authority
-    ))
+        entries, owner, selected=selected, acknowledged=acknowledged, authority=authority,
+        comment_caller=comment_caller))
 
 
 def checkpoint_snapshot(rows, row, state):
@@ -1146,7 +1149,64 @@ def checkpoint_selection(full, state, index, comment, cache=None):
     return result
 
 
-def assignee_comment_pending(row, state=None, response=None, full=None, authority=None, selection_cache=None):
+def coordinator_comment_baseline(checkpoints, owner, caller):
+    """Select the assignee's last checkpoint by another author, else the last other checkpoint.
+
+    The input is in chain order as (checkpoint, author) pairs. A caller-authored checkpoint
+    can update the actual task's blockers or lane state without resetting this comment baseline.
+    """
+    own = latest = None
+    for checkpoint, author in checkpoints:
+        if not same_activity_actor(author, caller):
+            latest = checkpoint
+            if same_activity_actor(author, owner):
+                own = checkpoint
+    return own if own is not None else latest
+
+
+def coordinator_comment_fields(row, caller, checkpoint_at=None, coverage='unknown', entries=()):
+    """Project just the caller-relative facts for an opted-in coordinator trigger."""
+    # Native events belong to their parent task; comments written on them belong
+    # to the event issue. Count and mark activity on this task alone.
+    others = [entry for entry in entries if entry.get('issue_id') == row['id']
+              and not same_activity_actor(entry.get('author'), caller)]
+    newest = max(others, key=entry_order_key, default=None)
+    digest = fields_digest(row)
+    marker = activity_marker(newest, digest)
+    return {'checkpoint_at': checkpoint_at,
+            'newer_activity': bool(others) if coverage != 'unknown' else None,
+            'newer_activity_by_others': len(others) if coverage != 'unknown' else None,
+            'newer_activity_marker': marker, 'wait_newer_activity_marker': marker,
+            'newer_activity_fields': digest[:MARKER_DIGEST], 'newer_activity_coverage': coverage,
+            'newer_activity_own': None, 'unresolved_directions': None, 'wake_summary': None}
+
+
+def coordinator_checkpoint_fields(rows, row, caller, state=None, full=None, selection_cache=None):
+    """Use the trigger's existing export, checkpoint provenance, and activity snapshot."""
+    try:
+        if state is None or state['invalid']:
+            return coordinator_comment_fields(row, caller)
+        comments = {str(comment['id']): comment for comment in row.get('comments') or []}
+        chain = (((index, comments[str(cid)]), comments[str(cid)].get('author'))
+                 for index, (cid, _payload) in enumerate(state['history']))
+        baseline = coordinator_comment_baseline(chain, row.get('assignee'), caller)
+        if full is None:
+            full = checkpoint_snapshot(rows, row, state)
+        if baseline is None:
+            return coordinator_comment_fields(row, caller, coverage='snapshot', entries=full['entries'])
+        if not state['provenance']:
+            state = dict(state, provenance={cid: normalize_provenance(payload)
+                                           for cid, payload in state['history']})
+        index, comment = baseline
+        _, _, selection = checkpoint_selection(full, state, index, comment, selection_cache)
+        coverage, entries, *_ = selection
+        return coordinator_comment_fields(row, caller, comment.get('created_at'), coverage, entries)
+    except (ValueError, TypeError, KeyError, StopIteration):
+        return coordinator_comment_fields(row, caller)
+
+
+def assignee_comment_pending(row, state=None, response=None, full=None, authority=None, selection_cache=None,
+                             comment_caller=None):
     """Unconsumed comments for an open assignee, reusing checkpoint provenance.
 
     Review state does not decide whether a person has written to the assignee.
@@ -1174,7 +1234,8 @@ def assignee_comment_pending(row, state=None, response=None, full=None, authorit
         acknowledged = None
         if isinstance(response, dict) and same_activity_actor(response.get('author'), owner):
             acknowledged = row['id'] + '-c' + str(response['comment_id'])
-        return pending_other_comments(full['entries'], owner, selected, acknowledged, authority=authority)
+        return pending_other_comments(full['entries'], owner, selected, acknowledged, authority=authority,
+                                      comment_caller=comment_caller)
     except (ValueError, TypeError, KeyError, StopIteration):
         return False
 

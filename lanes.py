@@ -359,7 +359,8 @@ def unreadable_wait_reason(row, task):
 
 
 def held_task(row, task, actor, now, threshold, review=None, error=None, comment_authority=None,
-              operators=None, owners=None, authority_state=None, project=None, journal=None):
+              operators=None, owners=None, authority_state=None, project=None, journal=None,
+              comment_caller=None):
     """One held task's row: the shared review facts plus the server-computed wait state.
 
     When an active wait is present, ``declared`` means "not inferred" (covers explicit
@@ -396,7 +397,8 @@ def held_task(row, task, actor, now, threshold, review=None, error=None, comment
             state, task, True, pending_items=pending_items, redelivered=redelivered,
             assignee=row.get('assignee'), closed=row.get('status') == 'closed',
             claimable=row_claimable,
-            comment_pending=assignee_comment_pending(row, response=review.get('last_response'), authority=comment_authority),
+            comment_pending=assignee_comment_pending(row, response=review.get('last_response'),
+                                                     authority=comment_authority, comment_caller=comment_caller),
             # The shared projection carries the newest hand-back block, and when it
             # applies it made the move the assignee's (kittrial-5bb.343). The lane
             # board passes that SAME block through the ONE decision, so a lane row
@@ -583,7 +585,8 @@ def _review(row, task, evidence, revert_map, revert_problems, operators, journal
 
 
 def read(rows, actor, registry, args, now=None, operators=None, journal=None, scope='all',
-         comment_authority=None, project=None, authority_state=None, extra_live_sessions=None):
+         comment_authority=None, project=None, authority_state=None, extra_live_sessions=None,
+         comment_caller=None):
     """The bounded lanes page. ``rows`` is the export, ``registry`` the session registry.
 
     ``scope`` is ``'all'`` on the host route and the bound-key coordinator route, and
@@ -651,7 +654,7 @@ def read(rows, actor, registry, args, now=None, operators=None, journal=None, sc
             entries.append(held_task(row, task, holder, now, threshold, review=review, error=error,
                                      comment_authority=comment_authority, operators=operators,
                                      owners=(registry or {}).get('owners'), authority_state=authority_state,
-                                     project=project_id, journal=journal))
+                                     project=project_id, journal=journal, comment_caller=comment_caller))
         retired = holder_retired(holder, live_sessions=live_sessions, project=project_id,
                                  authority_state=authority_state, operators=operators, now=now)
         if retired:
