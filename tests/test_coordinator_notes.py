@@ -125,6 +125,40 @@ class SendTests(NoteCase):
             self.assertEqual(200, after.status, after.data)
             self.assertEqual([], after.data['items'])
 
+    def test_http_attention_keeps_the_holders_deferral_with_a_space_in_not_before(self):
+        from datetime import datetime, timezone
+        from test_http_review_fixes import CONTRIBUTION
+
+        holder, reviewer = self.tokens['nick'], self.tokens['nora']
+        task = self.create_task(holder, 'north', 'Deferral attention').data['id']
+        path = '/v1/projects/north/tasks/' + task
+        claimed = self.request('POST', path + '/claim', {}, token=holder)
+        self.assertEqual(200, claimed.status, claimed.data)
+        sent = self.request('POST', path + '/reviews', dict(CONTRIBUTION, operation='contribute'),
+                            token=holder)
+        self.assertEqual(201, sent.status, sent.data)
+        contribution = sent.data['contribution']['id']
+        self.backend.review_workflow_writes = True
+        due = now_iso(self.clock[0] - 10)
+        changes = self.request('POST', path + '/reviews',
+                               {'operation': 'request-changes', 'contribution': contribution,
+                                'items': [{'id': 'fix', 'text': 'Fix.'}],
+                                'next_actor_id': claimed.data['assignee'], 'due_at': due}, token=reviewer)
+        self.assertEqual(201, changes.status, changes.data)
+        self.backend.lane_state_defer_writes = True
+        until = datetime.fromtimestamp(self.clock[0] + 600, timezone.utc).isoformat(sep=' ', timespec='seconds')
+        saved = self.request('POST', path + '/checkpoints', {
+            'previous': None, 'summary': 'Awaiting the build window.',
+            'lane_state': {'schema_version': 1, 'task': task, 'state': 'working',
+                           'not_before': until, 'defer_reason': 'Build window.'},
+        }, token=holder)
+        self.assertEqual(201, saved.status, saved.data)
+        attention = self.request('GET', '/v1/projects/north/attention', token=holder)
+        self.assertEqual(200, attention.status, attention.data)
+        [item] = attention.data['items']
+        self.assertEqual((item['task'], item['due_at']), (task, due))
+        self.assertEqual(item['deferral'], {'until': until, 'reason': 'Build window.'})
+
     def test_overdue_note_attention_is_limited_to_live_addressees(self):
         path = '/v1/projects/north/attention'
         due_at = now_iso(self.clock[0] + 300)

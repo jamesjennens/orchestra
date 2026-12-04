@@ -185,6 +185,17 @@ class AttentionAddendumTests(unittest.TestCase):
                                  (t.COORD, due, 'approved'))
                 self.assertEqual(attention['reasons'], ['move-overdue'])
 
+    def test_an_open_checkpoint_wait_does_not_replace_an_approved_move(self):
+        t = test_waits
+        row = self.approval(recipient=t.COORD)
+        start = t.BASE_NOW - timedelta(minutes=15)
+        t.add_checkpoint(row, 'plan', start, with_provenance=True)
+        t.add_lane_state(row, 'lane', 'plan', start, waiting_on=t.COORD,
+                         expect_by=t.iso(t.BASE_NOW + timedelta(hours=1)))
+        [item] = work.queue([row], t.COORD, ['--attention'], operators=[t.COORD], now=t.BASE_NOW)['items']
+        self.assertEqual(item['move_source'], 'approved')
+        self.assertNotIn('plan_answer_pending', item)
+
     def test_legacy_and_demoted_approvals_keep_verdict_triage_under_attention(self):
         t = test_waits
         for recipient in (None, t.OTHER):
@@ -230,7 +241,7 @@ class AttentionAddendumTests(unittest.TestCase):
                 result = work.queue([self.deferral(spelling)], t.LANE_A, ['--attention'],
                                     operators=[t.COORD], now=t.BASE_NOW)
                 [attention] = result['deadline_attention']['items']
-                self.assertEqual(attention['deferral'], {'until': spelling, 'reason': 'Build window.'})
+                self.assertEqual(attention.get('deferral'), {'until': spelling, 'reason': 'Build window.'})
 
     def test_bad_deferral_time_keeps_this_item_and_other_tasks_visible(self):
         t = test_waits
@@ -312,7 +323,22 @@ class InProcessAttentionAddendumTests(unittest.TestCase):
         backend = self.backend(row, records, 'changes-requested',
                                [{'status': 'open', 'request': 'review'}], [saved])
         [item] = backend.deadline_snapshot('pp', t.BASE_NOW)['items']
-        self.assertEqual(item['deferral'], {'until': until, 'reason': 'Build window.'})
+        self.assertEqual(item.get('deferral'), {'until': until, 'reason': 'Build window.'})
+
+    def test_in_process_attention_uses_the_named_live_coordinator_for_a_plan_wait(self):
+        t = test_waits
+        row = t.make_task('pp-1', t.LANE_A)
+        start = t.BASE_NOW - timedelta(hours=2)
+        due = t.iso(t.BASE_NOW - timedelta(minutes=5))
+        t.add_checkpoint(row, 'plan', start, with_provenance=True)
+        t.add_lane_state(row, 'lane', 'plan', start, waiting_on=t.COORD, expect_by=due)
+        backend = self.backend(row)
+        backend.service.state.update(users={t.COORD: {}}, memberships={'pp': {t.COORD: 'coordinator'}})
+        [item] = backend.deadline_snapshot('pp', t.BASE_NOW)['items']
+        self.assertEqual((item['role'], item['recipient'], item['due_at']), ('coordinator', t.COORD, due))
+        backend.service.state['memberships']['pp'][t.COORD] = 'viewer'
+        self.assertFalse(any(item['role'] == 'coordinator'
+                             for item in backend.deadline_snapshot('pp', t.BASE_NOW)['items']))
 
     def test_in_process_attention_uses_a_pending_review_invitations_recipient(self):
         t = test_waits
@@ -334,7 +360,7 @@ class InProcessAttentionAddendumTests(unittest.TestCase):
         principal = SimpleNamespace(via='session', user_id='reviewer', credential_id=None,
                                     session_hash='example')
         self.assertEqual(backend.deadline_snapshot('pp', t.BASE_NOW, principal), {'items': []})
-        self.assertEqual(backend._run.call_args.kwargs['extra'], {'attention_now': t.BASE_NOW.isoformat()})
+        self.assertEqual(backend._run.call_args.kwargs.get('extra'), {'attention_now': t.BASE_NOW.isoformat()})
 
 
 class CheckpointWaitTests(unittest.TestCase):
