@@ -2285,6 +2285,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                                      require_authority=require_authority,runner=runner,
                                      identity_check=identity_check)
     if action=='interface':
+        from admin import interface_breaking_writes
         import interface_records
         import trace_read
         args=request.get('args',[])
@@ -2339,7 +2340,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
             context=interface_records.ProgramContext(name,read_project,operators=configured_operators(root),
                 authority_state=state,memberships=state.get('memberships'),users=state.get('users'),
                 may_propose=(lambda area:allowed(area,CAP_COORDINATE)) if writing else None,
-                may_read=lambda other:allowed(other))
+                may_read=lambda other:allowed(other),breaking_writes=writing and interface_breaking_writes(root))
             def refresh():
                 latest=dict(read_state(authority_config.store)) if authority_config is not None else {}
                 state.clear();state.update(latest);context.set_authority(state)

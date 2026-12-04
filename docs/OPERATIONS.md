@@ -3603,8 +3603,42 @@ For a breaking revision of an existing key containing `-draft.`, set
 `decision` and be readable through the existing program snapshot at both
 revision and acceptance time. The ID is part of the content hash and appears in
 `interface get` and native history. Use a new key for a frozen interface's
-breaking change. Upgrade register readers before writing the new value because
-earlier versions reject revisions that carry it.
+breaking change.
+
+#### Rollout and rollback of breaking-by-decision
+
+The installation setting `interface_breaking_writes` in
+`deployment.private.json` defaults to off. Only the JSON boolean `true`
+enables new revisions with this value. The switch covers web and host revision
+writes, acceptance, and deprecation or recovery that would copy the value into
+a new revision. Register reads understand these records with either setting.
+
+A listed deployment operator can inspect or change the switch. Enable it
+after every register reader, including the planned rollback version, can read
+`breaking-by-decision`. Keep a protected program backup from before the first
+new-shaped write.
+
+```sh
+python3 admin.py --root ROOT interface-breaking-writes status --actor OPERATOR
+python3 admin.py --root ROOT interface-breaking-writes on --actor OPERATOR
+python3 admin.py --root ROOT interface-breaking-writes off --actor OPERATOR
+```
+
+Before any new-shaped revision has been written, keeping the switch off
+preserves compatibility with older readers. Once a revision exists, turning
+the switch off stops additional writes of this shape. Earlier readers still
+classify the affected anchor as malformed and can refuse writes on unrelated
+keys in the same program. Keep a compatible reader in service. To return to
+an earlier reader, restore the verified pre-write program backup before
+downgrading, using the protected backup and project cutover procedure in
+this section. Recover subsequent program writes separately.
+
+`void-record` is an operator repair for malformed or conflicting comments that
+meet the void policy. A compatible reader treats a valid
+`breaking-by-decision` comment as well formed, so a void cannot erase that
+revision for rollback. Valid acceptance evidence also stays protected.
+
+#### Host authority and exact retries
 
 The acting `--actor` must be a plain (non-HTTP-shaped) configured host operator
 on `deployment.private.json`'s strict operator allowlist before any native read

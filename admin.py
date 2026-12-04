@@ -715,6 +715,37 @@ def review_workflow_writes(root, strict=False, warnings=None):
                 print('WARNING: ' + message,file=sys.stderr)
     return enabled
 
+INTERFACE_BREAKING_WRITES = 'interface_breaking_writes'
+
+
+def interface_breaking_writes(root):
+    """Only an explicit deployment opt-in allows new breaking interface revisions."""
+    try:
+        return config(root).get(INTERFACE_BREAKING_WRITES) is True
+    except FileNotFoundError:
+        return False
+
+
+def interface_breaking_writes_command(root, actor, action):
+    from interface_lock import held
+    from keyed_records import require_configured_operator
+
+    marker = root / 'deployment.private.json'
+    # Interface writers already hold this mutex. An off command waits for any
+    # admitted write to finish before it publishes the new setting.
+    with held(root), deployment_config_lock(root):
+        require_configured_operator(actor, operators(root, strict=True), 'set interface breaking writes')
+        cfg = config(root)
+        enabled = cfg.get(INTERFACE_BREAKING_WRITES) is True
+        if action == 'on' and not enabled:
+            cfg[INTERFACE_BREAKING_WRITES] = True
+        elif action == 'off' and INTERFACE_BREAKING_WRITES in cfg:
+            del cfg[INTERFACE_BREAKING_WRITES]
+        else:
+            return {INTERFACE_BREAKING_WRITES: enabled, 'changed': False}
+        atomic_private_write(marker, json.dumps(cfg))
+        return {INTERFACE_BREAKING_WRITES: action == 'on', 'changed': True}
+
 # ---------------------------------------------------------------------------
 # Delivered code over HTTP (docs/design/DELIVERY_CODE_OVER_HTTP.md, kittrial-5bb.373):
 # `delivery_roots` and `delivery_serve_max_bytes` in `deployment.private.json`.
@@ -11461,6 +11492,9 @@ def _main():
     a=sub.add_parser('review-writes',help='read or set the per-installation switch that allows WRITING the new review-workflow record shapes (readers understand them either way; OFF by default)')
     a.add_argument('action',choices=['status','on','off'])
     a.add_argument('--actor',required=True,help='an actor on the deployment operator allowlist')
+    a=sub.add_parser('interface-breaking-writes',help='status or set breaking-by-decision writes for this installation (off by default)')
+    a.add_argument('action',choices=['status','on','off'])
+    a.add_argument('--actor',required=True,help='an actor on the deployment operator allowlist')
     a=sub.add_parser('checkpoint-provenance-writes',help='operator-audited reader-first checkpoint rollout switch; OFF by default, existing provenance tasks refuse legacy writes')
     a.add_argument('action',choices=['status','on','off'])
     a.add_argument('--actor',required=True,help='an actor on the deployment operator allowlist')
@@ -12273,7 +12307,7 @@ def _main():
         state=read_state(args.state) if args.state else {}
         context=interface_records.ProgramContext(args.project,read_project,operators=authority,
             authority_state=state,memberships=state.get('memberships'),users=state.get('users'),
-            host_operator=args.actor)
+            host_operator=args.actor,breaking_writes=interface_breaking_writes(root))
         with interface_records.context(context):
             interface_records.validate_host_payload(payload)
         context.prepare(payload)
@@ -12478,7 +12512,8 @@ def _main():
             plan_path=path/'.interface-transitions'/(content_hash({'operation_id':args.operation_id})+'.json')
             plan=interface_records.validate_transition(read_host_json(plan_path)) if plan_path.exists() or plan_path.is_symlink() else None
             context=interface_records.ProgramContext(args.project,read_project,operators=extra['operators'],
-                authority_state=state,memberships=state.get('memberships'),users=state.get('users')).prepare(
+                authority_state=state,memberships=state.get('memberships'),users=state.get('users'),
+                breaking_writes=interface_breaking_writes(root)).prepare(
                     {'operation':'propose','owner_project':plan['record']['owner_project'] if plan else None})
             held_context=interface_records.context(context)
             held_authority=file_lock(str(args.state)+'.lock') if args.state else contextlib.nullcontext()
@@ -12797,6 +12832,8 @@ def _main():
         result,warnings=review_writes_command(root,args.actor,args.action)
         for line in warnings:print(line,file=sys.stderr)
         print(json.dumps(result))
+    elif args.command=='interface-breaking-writes':
+        print(json.dumps(interface_breaking_writes_command(root,args.actor,args.action)))
     elif args.command=='coordinator-rules':
         rules=args.rule or []
         if len(rules)>1:

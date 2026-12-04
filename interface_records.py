@@ -51,6 +51,12 @@ def context(value):
     finally:
         _CONTEXT.reset(token)
 
+def require_breaking_writes(record, ctx=None):
+    if record['compatibility']['change'] == BREAKING_CHANGE:
+        ctx = ctx if ctx is not None else _CONTEXT.get()
+        if ctx is None or ctx.breaking_writes is not True:
+            raise Refusal('interface_breaking_writes is off. A deployment operator must enable breaking-by-decision writes.')
+
 
 def valid_key(value, where='key'):
     if not isinstance(value, str) or len(value) > 80 or not KEY.fullmatch(value):
@@ -390,7 +396,8 @@ class ProgramContext:
     read_project must check the caller BEFORE I/O; it returns a complete exported snapshot.
     The outer deployment mutation lock serializes graph/capability changes with accept.
     """
-    def __init__(self, project, read_project, *, operators=(), memberships=None, users=None, may_propose=None, authority_state=None, may_read=None, host_operator=None):
+    def __init__(self, project, read_project, *, operators=(), memberships=None, users=None, may_propose=None,
+                 authority_state=None, may_read=None, host_operator=None, breaking_writes=False):
         self.project, self.read_project = project, read_project
         self.operators = operators
         self.memberships, self.users = memberships, users
@@ -398,6 +405,7 @@ class ProgramContext:
         self.authority_state = authority_state
         self.may_read = may_read
         self.host_operator = host_operator
+        self.breaking_writes = breaking_writes
         self.frozen = False
         self.cache = {}
         self._anchor_indexes = {}
@@ -752,6 +760,7 @@ class ProgramContext:
     def check_breaking_decision(self, record):
         if record['compatibility']['change'] != BREAKING_CHANGE:
             return
+        require_breaking_writes(record, self)
         # This context is the program in whose register the interface is stored.
         if self.rows(self.project) is None:
             raise Refusal('Program snapshot is unavailable to verify decision_record')
@@ -802,6 +811,8 @@ class ProgramContext:
                 prior = predecessor.get('record') if predecessor else None
                 if prior is None or prior['owner_project'] != record['owner_project']:
                     raise Refusal('replaces must name an accepted preceding major of the same defining area')
+                if prior['state'] not in ('deprecated', 'retired'):
+                    require_breaking_writes(prior, self)
         else:
             if current['state'] == 'retired':
                 raise Refusal('A retired interface major cannot be reactivated')
@@ -903,6 +914,7 @@ def _finish_deprecation(payload,actor,run,project,operators,accepted):
         record.update(revision=max(revisions)+1,state='deprecated')
         record['sha256']=content_hash(record)
         validate_entry(record)
+        require_breaking_writes(record)
         bound=core.bind_acceptance(payload['acceptance'],record)
         _,body=KIND.acceptance_evidence(bound,row['id'],record['revision'],record,actor)
         plan={'schema_version':1,'operation_id':payload['operation_id'],'sha256':digest,'actor':actor,
@@ -917,6 +929,7 @@ def resume_transition(path,plan,run,operators):
     validate_transition(plan)
     actor=plan['actor']
     if plan['status']=='complete':return
+    require_breaking_writes(plan['record'])
     rows=KIND.shown(run,[plan['id']]);row=rows[0] if len(rows)==1 else None
     if row is None:raise Refusal('Predecessor disappeared; transition remains pending')
     revisions=KIND.existing_revisions(KIND.live_row(row,operators or ())[0])
@@ -1037,6 +1050,7 @@ def reconcile(project,operation_id,actor,reason,disposition,run,issue_id=None,op
     else:
         result=KIND.reconcile(project,operation_id,actor,reason,disposition,run,issue_id=issue_id,operators=operators)
     if plan is not None and plan['status']!='complete':
+        require_breaking_writes(plan['record'])
         old=KIND.parse_acceptance(plan['evidence'])
         bound=core.bind_acceptance(old['decision'],plan['record'])
         _,body=KIND.acceptance_evidence(bound,plan['id'],plan['revision'],plan['record'],actor)
