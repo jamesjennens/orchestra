@@ -35,6 +35,7 @@ const VIEWS = {
   newTask: task.create, task: task.detail,
   lanes: project.lanesPage,
   waiting: waitingView.waitingPage,
+  scores: project.scoresPage,
   requirements: reqs.brd, requirement: reqs.requirement, decisions: reqs.decisions, decision: reqs.decision, record: reqs.record,
   records: records.page, referenceRecord: records.referencePage, capabilityRecord: records.capabilityPage,
   designPage: designs.page, tracePage: trace.page,
@@ -218,6 +219,7 @@ export async function start(root, options = {}) {
       ['rooms', 'Rooms'],
       ['interviews', 'Interviews'],
       ['lanes', 'Lanes'],
+      ['scores', 'Scores'],
       ['waiting', 'Waiting'],
       // kittrial-5bb.453: only on a project with an accepted program.area side (the server's cached flag).
       program.showsProgram(proj) && ['program', 'Program'],

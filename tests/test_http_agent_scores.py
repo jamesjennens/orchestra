@@ -53,6 +53,9 @@ except ImportError:                                   # fcntl: the endpoint is P
 POSIX = unittest.skipIf(endpoint is None, 'endpoint imports fcntl (POSIX-only)')
 
 COMMIT_2 = 'd' * 40
+#: The compact score summary the roster and the brief attach (plan section 3.3), by its exact keys.
+SUMMARY_KEYS = {'model', 'rounds_avg', 'tasks_approved', 'honest_claims', 'blocking_per_round',
+                'median_reply_s', 'recent_stalls'}
 
 
 def microseconds(seconds):
@@ -1877,6 +1880,260 @@ class ScoreAssessmentWriteAndPiggybackTests(ScoresFixture):
             token=self.a1_secret, key='c-bad-score',
         )
         self.assertEqual(422, bad_contrib.status, bad_contrib.data)
+
+
+class BriefAndRosterScoresTests(ScoresFixture):
+    """Slice 2 (plan sections 3.3, 3.4 and 7.2 M7): the roster's opt-in scores and the brief's
+    warm-only score block.
+
+    Two lanes in Alpha, each holding the task it delivered: alex's agent (glm-5.4) on t1 and
+    blair's agent (claude-opus-5-5) on t2. The in-process backend stands in for the export
+    cache: a ``scope='all'`` scores read fills its warm snapshot, and ``_score_rows`` is what a
+    cold read would cost (the export), so the tests count both.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.a_id, self.a_secret, a = self.agent_secret(
+            self.alex, name='Alpha-Worker', tool='claude-code', model='glm-5.4', projects=[self.alpha],
+        )
+        self.a_actor = a['agent']['actor']
+        self.b_id, self.b_secret, b = self.agent_secret(
+            self.blair, name='Blair-Worker', tool='codex', model='claude-opus-5-5', projects=[self.alpha],
+        )
+        self.b_actor = b['agent']['actor']
+        self.t1 = self.create_task(self.alex, self.alpha, 'Task One').data['id']
+        self.claim(self.a_secret, self.t1)
+        self.c1 = self._deliver(self.a_secret, self.alpha, self.t1, op_id='op-s2-a1-0001',
+                                declared_model='glm-5.4', declared_tool='claude-code')['contribution']['id']
+        self.t2 = self.create_task(self.alex, self.alpha, 'Task Two').data['id']
+        self.claim(self.b_secret, self.t2)
+        self.c2 = self._deliver(self.b_secret, self.alpha, self.t2, op_id='op-s2-b1-0001',
+                                declared_model='claude-opus-5-5', declared_tool='codex')['contribution']['id']
+
+    def claim(self, secret, tid):
+        res = self.request('POST', '/v1/projects/%s/tasks/%s/claim' % (self.alpha, tid), {}, token=secret)
+        self.assertEqual(200, res.status, res.data)
+
+    def watch_scores(self):
+        """Count every scores read and every row export the backend is asked for."""
+        asked = {'reads': 0, 'exports': 0}
+        real_read, real_rows = self.backend.scores_read, self.backend._score_rows
+
+        def read(*args, **kwargs):
+            asked['reads'] += 1
+            return real_read(*args, **kwargs)
+
+        def rows(*args, **kwargs):
+            asked['exports'] += 1
+            return real_rows(*args, **kwargs)
+        self.backend.scores_read, self.backend._score_rows = read, rows
+        return asked
+
+    def roster(self, token, query=''):
+        return self.request('GET', '/v1/projects/%s/assignment-roster%s' % (self.alpha, query), token=token)
+
+    def brief(self, token, tid):
+        return self.request('GET', '/v1/projects/%s/tasks/%s/brief' % (self.alpha, tid), token=token)
+
+    def warm(self):
+        """One owner's scores read: the snapshot the brief may then use."""
+        res = self.request('GET', '/v1/projects/%s/scores' % self.alpha, token=self.alex)
+        self.assertEqual(200, res.status, res.data)
+        self.assertEqual('all', res.data['scope'])
+        return res.data
+
+    def test_roster_default_costs_nothing_and_include_scores_attaches_summaries(self):
+        asked = self.watch_scores()
+        plain = self.roster(self.alex)
+        self.assertEqual(200, plain.status, plain.data)
+        self.assertNotIn('scores_window_days', plain.data)
+        actors = [item['actor'] for item in plain.data['items']]
+        self.assertIn(self.a_actor, actors)
+        self.assertIn(self.b_actor, actors)
+        self.assertIn(self.alex_id, actors)
+        for item in plain.data['items']:
+            self.assertEqual(('actor', 'kind', 'name'), tuple(sorted(item)), item)
+        self.assertEqual({'reads': 0, 'exports': 0}, asked)       # the default read is unchanged
+
+        scored = self.roster(self.alex, '?include_scores=true')
+        self.assertEqual(200, scored.status, scored.data)
+        self.assertEqual(30, scored.data['scores_window_days'])
+        self.assertEqual(actors, [item['actor'] for item in scored.data['items']])
+        self.assertEqual({'reads': 1, 'exports': 1}, asked)       # one read, one export at most
+        summaries = {item['actor']: item['score_summary'] for item in scored.data['items']}
+        self.assertEqual(SUMMARY_KEYS, set(summaries[self.a_actor]))
+        self.assertEqual('glm-5.4', summaries[self.a_actor]['model'])
+        self.assertEqual(0, summaries[self.a_actor]['tasks_approved'])
+        self.assertEqual('unassessed', summaries[self.a_actor]['honest_claims'])
+        self.assertEqual('claude-opus-5-5', summaries[self.b_actor]['model'])
+        # An account with no lane activity of its own has no row: null, never a row of zeros.
+        self.assertIsNone(summaries[self.alex_id])
+        # The caller's other fields are byte-for-byte the default read's.
+        self.assertEqual(plain.data['total'], scored.data['total'])
+        self.assertEqual(plain.data['note'], scored.data['note'])
+
+    def test_roster_include_scores_value_cursor_binding_and_refusals(self):
+        for value in ('maybe', 'TRUE', '2'):
+            with self.subTest(include_scores=value):
+                refused = self.roster(self.alex, '?include_scores=' + value)
+                self.assertEqual(422, refused.status, refused.data)
+                self.assertIn('include_scores', refused.data['error']['message'])
+        for query in ('?include_scores=', '?include_scores=true&include_scores=false', '?scores=true'):
+            with self.subTest(query=query):
+                refused = self.roster(self.alex, query)
+                self.assertIn(refused.status, (400, 422), refused.data)
+        self.assertEqual(200, self.roster(self.alex, '?include_scores=false').status)
+        self.assertEqual(200, self.roster(self.alex, '?include_scores=0').status)
+        self.assertNotIn('scores_window_days', self.roster(self.alex, '?include_scores=false').data)
+        # A contributor holds no CAP_COORDINATE: the roster is not theirs, scored or not.
+        for query in ('', '?include_scores=true'):
+            with self.subTest(query=query):
+                refused = self.roster(self.blair, query)
+                self.assertEqual(403, refused.status, refused.data)
+        # The cursor is bound to the WHOLE query: a scored page continues as the same scored read,
+        # and the unscored read's cursor is stale for it (and the other way round).
+        first = self.roster(self.alex, '?limit=1&include_scores=true')
+        self.assertEqual(200, first.status, first.data)
+        self.assertEqual(1, len(first.data['items']))
+        self.assertTrue(first.data['next_cursor'])
+        second = self.request('GET', '/v1/projects/%s/assignment-roster?limit=1&include_scores=true&cursor=%s'
+                              % (self.alpha, first.data['next_cursor']), token=self.alex)
+        self.assertEqual(200, second.status, second.data)
+        self.assertEqual(30, second.data['scores_window_days'])
+        self.assertIn('score_summary', second.data['items'][0])
+        self.assertNotEqual(first.data['items'][0]['actor'], second.data['items'][0]['actor'])
+        stale = self.request('GET', '/v1/projects/%s/assignment-roster?limit=1&cursor=%s'
+                             % (self.alpha, first.data['next_cursor']), token=self.alex)
+        self.assertEqual(409, stale.status, stale.data)
+
+    def request_changes_from_blairs_agent(self, op_id):
+        """Blair's agent asks for a change on t1: the reviewer the brief then names."""
+        res = self.request('POST', '/v1/projects/%s/tasks/%s/reviews' % (self.alpha, self.t1), {
+            'schema_version': 1, 'operation': 'request-changes', 'operation_id': op_id,
+            'previous': self.c1, 'contribution': self.c1,
+            'summary': 'One blocking item.',
+            'items': [{'id': 'i-1', 'severity': 'blocking', 'text': 'Fix the edge case.'}],
+        }, token=self.b_secret, key=op_id)
+        self.assertEqual(201, res.status, res.data)
+
+    def test_brief_scores_only_when_warm_only_for_authorized_lanes_kills_m7(self):
+        asked = self.watch_scores()
+        # Cold: no score, said as cold, and NOTHING is computed or exported for the brief.
+        cold = self.brief(self.alex, self.t1)
+        self.assertEqual(200, cold.status, cold.data)
+        self.assertEqual('cold', cold.data['score_state'])
+        self.assertIsNone(cold.data['assignee_score'])
+        self.assertNotIn('reviewer_score', cold.data)
+        self.assertEqual({'reads': 0, 'exports': 0}, asked)
+        # A named reviewer changes nothing while cold.
+        self.request_changes_from_blairs_agent('op-s2-rc-0001')
+        cold = self.brief(self.alex, self.t1)
+        self.assertEqual('cold', cold.data['score_state'])
+        self.assertIsNone(cold.data['assignee_score'])
+        self.assertNotIn('reviewer_score', cold.data)
+        self.assertEqual({'reads': 0, 'exports': 0}, asked)
+
+        # Warm after one scores read: the owner (scope 'all') sees both lanes' compact scores.
+        self.warm()
+        self.assertEqual({'reads': 1, 'exports': 1}, asked)
+        warm = self.brief(self.alex, self.t1)
+        self.assertEqual(200, warm.status, warm.data)
+        self.assertEqual('warm', warm.data['score_state'])
+        self.assertEqual(SUMMARY_KEYS, set(warm.data['assignee_score']))
+        self.assertEqual('glm-5.4', warm.data['assignee_score']['model'])
+        self.assertEqual(0, warm.data['assignee_score']['tasks_approved'])
+        self.assertEqual('unassessed', warm.data['assignee_score']['honest_claims'])
+        self.assertEqual(SUMMARY_KEYS, set(warm.data['reviewer_score']))
+        self.assertEqual('claude-opus-5-5', warm.data['reviewer_score']['model'])
+        self.assertEqual({'reads': 1, 'exports': 1}, asked)       # the warm brief reads nothing new
+
+        # scope 'own' (blair, a contributor): another lane's score is never in the brief; the
+        # reviewer IS blair's own agent, so that one is.
+        own = self.brief(self.blair, self.t1)
+        self.assertEqual(200, own.status, own.data)
+        self.assertNotIn('assignee_score', own.data)              # alex's agent is not blair's lane
+        self.assertEqual('warm', own.data['score_state'])
+        self.assertEqual('claude-opus-5-5', own.data['reviewer_score']['model'])
+        # blair's own task: the assignee is their own agent; nobody else is named.
+        own = self.brief(self.blair, self.t2)
+        self.assertEqual('warm', own.data['score_state'])
+        self.assertEqual('claude-opus-5-5', own.data['assignee_score']['model'])
+        self.assertNotIn('reviewer_score', own.data)
+        # A worker agent reads its own lane only: its own score, never the reviewer's.
+        worker = self.brief(self.a_secret, self.t1)
+        self.assertEqual('warm', worker.data['score_state'])
+        self.assertEqual('glm-5.4', worker.data['assignee_score']['model'])
+        self.assertNotIn('reviewer_score', worker.data)
+        # A viewer with no lane of their own reads a brief with no score at all.
+        viewer = self.brief(self.carol, self.t1)
+        self.assertEqual(200, viewer.status, viewer.data)
+        for key in ('assignee_score', 'reviewer_score', 'score_state'):
+            self.assertNotIn(key, viewer.data)
+        self.assertEqual({'reads': 1, 'exports': 1}, asked)
+
+        # A write the scores would see drops the warm snapshot: cold again, until a fresh read.
+        self._deliver(self.a_secret, self.alpha, self.t1, commit=COMMIT_2, op_id='op-s2-a2-0001',
+                      declared_model='glm-5.4', declared_tool='claude-code')
+        before_stale = dict(asked)
+        stale = self.brief(self.alex, self.t1)
+        self.assertEqual('cold', stale.data['score_state'])
+        self.assertIsNone(stale.data['assignee_score'])
+        self.assertNotIn('reviewer_score', stale.data)
+        self.assertEqual(before_stale, asked)
+        self.warm()
+        self.assertEqual(before_stale['reads'] + 1, asked['reads'])
+        self.assertEqual(before_stale['exports'] + 1, asked['exports'])
+        self.assertEqual('warm', self.brief(self.alex, self.t1).data['score_state'])
+
+    def test_brief_score_block_stays_bounded(self):
+        self.request_changes_from_blairs_agent('op-s2-rc-0002')
+        self.warm()
+        warm = self.brief(self.alex, self.t1).data
+        blocks = {key: warm[key] for key in ('assignee_score', 'reviewer_score') if key in warm}
+        self.assertEqual(2, len(blocks), list(warm))
+        bare = {key: value for key, value in warm.items() if key not in blocks and key != 'score_state'}
+        with_score = len(json.dumps(warm, ensure_ascii=False).encode())
+        without = len(json.dumps(bare, ensure_ascii=False).encode())
+        # The two compact blocks together are a few hundred bytes, never a second brief.
+        self.assertLess(with_score - without, 700)
+        for block in blocks.values():
+            self.assertLess(len(json.dumps(block, ensure_ascii=False).encode()), 400)
+
+    def test_brief_drops_its_score_keys_first_when_the_envelope_reaches_the_cap(self):
+        """M7's size half over HTTP: the kit brief's 6000-byte ceiling, on the JSON, with the score
+        keys dropped first -- the reviewer's block, then the assignee's, then the state -- and
+        every other key of the envelope untouched."""
+        import briefing
+        SCORE_KEYS = ('assignee_score', 'reviewer_score', 'score_state')
+
+        def envelope(data):
+            # generated_at is stamped after the attach, and differs per read: not part of what is measured.
+            return {key: value for key, value in data.items() if key != 'generated_at'}
+        self.request_changes_from_blairs_agent('op-s2-rc-0003')
+        self.warm()
+        warm = envelope(self.brief(self.alex, self.t1).data)
+        self.assertEqual(set(SCORE_KEYS), {key for key in SCORE_KEYS if key in warm})
+        bare = {key: value for key, value in warm.items() if key not in SCORE_KEYS}
+        whole = len(json.dumps(warm, ensure_ascii=False).encode())
+        self.assertLess(whole, briefing.BRIEF_SCORE_SIZE_CAP)
+        with_assignee = len(json.dumps(dict(bare, score_state='warm', assignee_score=warm['assignee_score']),
+                                       ensure_ascii=False).encode())
+        state_only = len(json.dumps(dict(bare, score_state='warm'), ensure_ascii=False).encode())
+        cases = (
+            (whole + 1, set(SCORE_KEYS)),
+            (whole - 1, {'assignee_score', 'score_state'}),
+            (with_assignee - 1, {'score_state'}),
+            (state_only - 1, set()),
+        )
+        for cap, kept in cases:
+            with self.subTest(cap=cap):
+                with mock.patch.object(briefing, 'BRIEF_SCORE_SIZE_CAP', cap):
+                    data = envelope(self.brief(self.alex, self.t1).data)
+                self.assertEqual(kept, {key for key in SCORE_KEYS if key in data})
+                # What is kept is what the uncapped brief carried, and nothing else of the envelope moved.
+                self.assertEqual({key: warm[key] for key in kept}, {key: data[key] for key in kept})
+                self.assertEqual(bare, {key: value for key, value in data.items() if key not in kept})
 
 
 if __name__ == '__main__':

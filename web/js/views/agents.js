@@ -404,6 +404,28 @@ const needsDetails = (raw) => credentialsOf(raw).filter(works).length > 1
   || credentialsOf(raw).some((c) => c.expires_soon && works(c)) || otherCredentials(raw).length > 0
   || raw.scopes === null || raw.scopes_source === 'inferred' || Boolean(raw.created_by && raw.created_by !== raw.owner);
 
+// The owner's score line (kittrial-5bb.650.4 Slice 2): one lane row of GET /v1/scores in a few words.
+// Only the server's numbers: rounds average, approvals, held claims out of assessed claims (or
+// `unassessed` when nothing was assessed, never a held claim by default) and the lane's own stalls.
+export function laneScoreWords(row, days = 30) {
+  if (!row || typeof row !== 'object') return null;
+  const rounds = row.rounds || {};
+  const honest = row.honest_totals || {};
+  const stalls = row.stalls || {};
+  const held = Number(honest.claims_held) || 0;
+  const missed = Number(honest.claims_did_not_match) || 0;
+  const claims = (held + missed) > 0 ? `${held}/${held + missed}` : 'unassessed';
+  const avg = rounds.mean_rounds;
+  return `Score (${days}d): rounds avg ${avg === null || avg === undefined ? '—' : avg} · ${Number(rounds.tasks_approved) || 0} approved · `
+    + `honest ${claims} · ${Number(stalls.own_move_stalls_total) || 0} own-move stalls`;
+}
+
+// One cross-project scores answer as a Map from a lane's actor to its row; anything else is an empty Map.
+export function scoreRows(report) {
+  if (!report || typeof report !== 'object' || !Array.isArray(report.by_lane)) return new Map();
+  return new Map(report.by_lane.filter((row) => row && typeof row.actor === 'string').map((row) => [row.actor, row]));
+}
+
 export async function list(ctx) {
   // The page's structure is there at once, in its final order; the agents and the accounts fill in
   // their own places (kittrial-5bb.456 item 1), so nothing below them is pushed down later.
@@ -681,17 +703,21 @@ export async function list(ctx) {
       checked: selected.has(a.id) ? true : null, onchange: (event) => { if (event.target.checked) selected.add(a.id); else selected.delete(a.id); if (lastData) renderLoaded(lastData); } }) : null;
     const button = h('button', { type: 'button', class: 'link', 'aria-expanded': String(open), 'aria-controls': 'agent-panel', 'data-open-row': a.id,
       onclick: () => (panelId === a.id ? closePanel() : openPanel(a.id)) }, a.display_name || a.name);
+    // An agent's lane is named by its actor (the agent's id): no actor string, no place to fill.
+    const scorePlace = typeof a.actor === 'string' ? h('div', { class: 'small muted', 'data-agent-score': a.actor, hidden: true }) : null;
     const row = h('tr', { 'data-agent': a.id, class: rowClass(a), 'data-needs-attention': needsAttention(a) ? a.id : null },
       h('td', { class: 'col-select' }, tick),
       h('td', { class: 'col-name' }, button, needsAttention(a) ? h('span', { class: 'visually-hidden' }, ' (needs attention)') : null,
-        a.tool ? h('div', { class: 'small muted' }, a.tool) : null),
+        a.tool ? h('div', { class: 'small muted' }, a.tool) : null,
+        // kittrial-5bb.650.4 Slice 2: the score line's place, filled after the rows are drawn, never awaited before them.
+        scorePlace),
       h('td', { class: 'col-owner', 'data-label': 'Owner', title: ownerId(a) || '' }, a.owner_display_name || a.owner_name || ownerId(a) || '—'),
       projectsCell(a),
       h('td', { class: 'col-machine', 'data-label': 'Machine' }, ownedBy(ctx, a) && presentText(a.machine) ? h('bdi', null, shownText(presentText(a.machine))) : '—'),
       h('td', { class: 'col-seen', 'data-label': 'Last seen', title: a.last_seen_at || '' }, a.last_seen_at ? time(a.last_seen_at) : 'never'),
       expiresCell(a), keysCell(a),
       h('td', { class: 'col-state', 'data-label': 'State' }, attentionChip(attentionOf(a)), a.enabled === false ? [' ', h('span', { class: 'chip' }, 'Disabled')] : null));
-    rowParts.set(a.id, { row, button, agent: a });
+    rowParts.set(a.id, { row, button, agent: a, scorePlace, actor: typeof a.actor === 'string' ? a.actor : null });
     return row;
   }
   function oldKeysBlock(a) {
@@ -852,6 +878,35 @@ export async function list(ctx) {
     historyCache.delete(fresh.id);                       // codexrev S2
     await load();
   }
+  // kittrial-5bb.650.4 Slice 2: ONE lazy read of the signed-in person's cross-project scores, fired
+  // after the rows are drawn so the agents read itself is as fast as before; the answer is kept and put on
+  // the rows again on every redraw. A refused or failed read leaves the score lines hidden and says nothing else.
+  let scoreReport = null;
+  let scoresRead = false;
+  function readScores() {
+    if (scoresRead || !ctx.api || typeof ctx.api.crossScores !== 'function') return;
+    scoresRead = true;
+    Promise.resolve().then(() => ctx.api.crossScores({ days: 30, limit: 50 })).then((report) => {
+      scoreReport = report && typeof report === 'object' ? report : null;
+      fillScores();
+    }, () => { scoreReport = null; });
+  }
+  // Each row's score line comes from the answer in hand (no new read): the server's words for a lane that has
+  // a row; an agent whose lane has none keeps its line hidden (an agent that has not acted is not "zero": it
+  // is unscored). The places are the rows' own elements: nothing is queried for them.
+  function fillScores() {
+    const rows = scoreRows(scoreReport);
+    let shown = 0;
+    for (const parts of rowParts.values()) {
+      if (!parts.scorePlace) continue;
+      const row = parts.actor === null ? null : rows.get(parts.actor);
+      const words = row ? laneScoreWords(row) : null;
+      parts.scorePlace.textContent = words || '';
+      parts.scorePlace.hidden = !words;
+      if (words) shown += 1;
+    }
+    return shown;
+  }
   function renderLoaded(data) {
     const showFilter = mineShown();
     const shown = sortAgents(visibleItems(), sort.column, sort.direction);
@@ -878,6 +933,8 @@ export async function list(ctx) {
         : empty('No agents yet', 'Add an agent for each assistant you run — for example a GitHub Copilot chat working in its own folder.')),
       countLine(data, shown, 'bottom'), panelHost].filter(Boolean));
     renderPanel();
+    // A redraw draws the score lines' places again: fill them from the answer already in hand (no new read).
+    fillScores();
   }
   // codexrev M3: each load has a number, and only the latest one's answer, error or busy state reaches the page. An
   // earlier, slower read (the audit box turned on, then off) never replaces what a later read showed.
@@ -904,6 +961,7 @@ export async function list(ctx) {
     host.removeAttribute('aria-busy');
     renderLoaded(data);
     readProjectRows();
+    readScores();
   }
   // Disabling an agent and optionally releasing its held, undelivered claims (kittrial-5bb.510).
   // Owner-only: the disable completes first; the dry run shows what it would release, and the

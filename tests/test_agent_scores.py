@@ -810,6 +810,167 @@ class ScoresCacheTests(unittest.TestCase):
             self.assertEqual(before, (self.cache / agent_scores.CACHE_FILE).read_bytes())
 
 
+class Slice2WarmReadAndSummaryTests(unittest.TestCase):
+    """Slice 2 (plan sections 3.3 and 3.4; mutant M7's cold-export half).
+
+    ``read_warm_project_scores`` is the brief's read: a present, generation-matched snapshot or
+    nothing, and never an export. ``compact_lane_summary`` is the one compact summary the
+    roster, the brief and the picker show; an unassessed lane reads ``unassessed``.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.project = self.root / 'projects' / 'pp'
+        (self.project / '.beads').mkdir(parents=True)
+        (self.project / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
+        self.cache = self.project / read_cache.CACHE_DIR
+
+    def _rows(self, count=1):
+        out = []
+        for idx in range(count):
+            t0 = NOW - timedelta(hours=idx + 1)
+            tid = 't-%d' % (idx + 1)
+            out.append(task_row(tid, assignee='lane-a', status='closed', comments=[
+                review_comment('c-%d' % idx, 'lane-a', t0, contrib_payload(tid, 'op-%d' % idx, COMMIT_1)),
+                review_comment('a-%d' % idx, 'rev-1', t0 + timedelta(minutes=5),
+                               approve_payload(tid, 'ap-%d' % idx, 'c-%d' % idx, 'c-%d' % idx)),
+            ]))
+        return out
+
+    def test_warm_read_answers_cold_without_an_export_on_absent_other_window_stale_or_symlinked(self):
+        run = FakeRun(self._rows(1))
+        gen = {'v': 'a' * 32, 'asks': 0}
+
+        def generation(root, name):
+            gen['asks'] += 1
+            return gen['v']
+        with mock.patch.object(read_cache, 'project_generation', side_effect=generation):
+            # Absent: nothing is asked of the tracker and nothing is exported.
+            self.assertIsNone(agent_scores.read_warm_project_scores(self.root, self.project))
+            self.assertEqual((0, 0), (gen['asks'], run.exports))
+            # A cached scores read warms the file (one export); the warm read serves it and exports nothing.
+            agent_scores.cached_project_scores(self.root, self.project, run, now=NOW, days=30)
+            self.assertEqual(1, run.exports)
+            warm = agent_scores.read_warm_project_scores(self.root, self.project, days=30)
+            self.assertEqual((2, 1), (gen['asks'], run.exports))
+            self.assertTrue(warm['coverage']['cache_hit'])
+            self.assertEqual(['lane-a', 'rev-1'], [row['actor'] for row in warm['by_lane']])
+            # Another window is another snapshot: cold, and still no export.
+            self.assertIsNone(agent_scores.read_warm_project_scores(self.root, self.project, days=7))
+            self.assertEqual(1, run.exports)
+            # The tracker moved: the snapshot is stale, so it is not served, and the brief never
+            # pays for a fresh one (kills M7's cold-export half).
+            gen['v'] = 'b' * 32
+            self.assertIsNone(agent_scores.read_warm_project_scores(self.root, self.project, days=30))
+            self.assertEqual(1, run.exports)
+            # A corrupt file is cold too (and is not rewritten by the warm read).
+            (self.cache / agent_scores.CACHE_FILE).write_text('{corrupt\n{bad', encoding='utf-8')
+            gen['v'] = 'a' * 32
+            self.assertIsNone(agent_scores.read_warm_project_scores(self.root, self.project, days=30))
+            self.assertEqual('{corrupt\n{bad', (self.cache / agent_scores.CACHE_FILE).read_text(encoding='utf-8'))
+            self.assertEqual(1, run.exports)
+        # A symlink planted at the cache file is refused (O_NOFOLLOW), never served.
+        outside = self.root / 'outside-secret.json'
+        poison = agent_scores.compute_scores([], now=NOW, days=30)
+        poison['by_lane'] = [{'actor': 'poisoned-lane'}]
+        outside.write_bytes(agent_scores._cache_bytes(poison, 'a' * 32, 30,
+                                                      context=agent_scores._context_key(None, None, None, 'pp')))
+        (self.cache / agent_scores.CACHE_FILE).unlink()
+        os.symlink(str(outside), str(self.cache / agent_scores.CACHE_FILE))
+        with mock.patch.object(read_cache, 'project_generation', return_value='a' * 32):
+            self.assertIsNone(agent_scores.read_warm_project_scores(self.root, self.project, days=30))
+        self.assertEqual(1, run.exports)
+
+    def test_warm_read_binds_the_generation_and_by_default_the_context(self):
+        run = FakeRun(self._rows(1))
+        st1 = {'agents': {'a1': {'actor': 'lane-a', 'tool': 'claude-code', 'model': 'glm-5.4',
+                                 'model_first_seen_at': '2026-12-01T00:00:00Z', 'model_history': []}}}
+        st2 = {'agents': {'a1': {'actor': 'lane-a', 'tool': 'codex', 'model': 'claude-opus-5-5',
+                                 'model_first_seen_at': '2026-12-02T00:00:00Z', 'model_history': []}}}
+        with mock.patch.object(read_cache, 'project_generation', return_value='a' * 32):
+            agent_scores.cached_project_scores(self.root, self.project, run, now=NOW, days=30,
+                                               authority_state=st1)
+            # The same inputs: warm. Other inputs: the context digest differs, so cold.
+            self.assertIsNotNone(agent_scores.read_warm_project_scores(self.root, self.project, days=30,
+                                                                      authority_state=st1))
+            self.assertIsNone(agent_scores.read_warm_project_scores(self.root, self.project, days=30,
+                                                                    authority_state=st2))
+            # The brief asks to ignore the context (its scope rule is applied per caller afterwards),
+            # but the generation still binds it.
+            warm = agent_scores.read_warm_project_scores(self.root, self.project, days=30,
+                                                         authority_state=st2, ignore_context=True)
+            self.assertEqual('glm-5.4', warm['by_model'][0]['model'])
+            with mock.patch.object(read_cache, 'project_generation', return_value='c' * 32):
+                self.assertIsNone(agent_scores.read_warm_project_scores(self.root, self.project, days=30,
+                                                                        authority_state=st2, ignore_context=True))
+        self.assertEqual(1, run.exports)
+
+    def test_compact_summary_primary_model_rounds_honesty_blocking_reply_and_line(self):
+        t0 = NOW - timedelta(days=1)
+
+        def delivered(tid, model, at, op):
+            return [
+                review_comment(tid + '-c', 'lane-a', at, contrib_payload(tid, op, COMMIT_1)),
+                review_model_comment(tid + '-m', 'lane-a', at + timedelta(seconds=1), {
+                    'schema_version': 1, 'operation': 'record-review-model', 'operation_id': op + '-model',
+                    'task': tid, 'target_comment_id': tid + '-c', 'review_operation': 'contribute',
+                    'declared_model': model, 'declared_tool': 'claude-code',
+                }),
+            ]
+        # t-1: glm-5.3-flash, one blocking item answered in a second round; its claims: 2 held, 1 refuted.
+        row1 = task_row('t-1', assignee='lane-a', status='closed', comments=delivered('t-1', 'glm-5.3-flash', t0, 'op-1') + [
+            assessment_comment('sa1', 'rev-1', t0 + timedelta(minutes=5), {
+                'schema_version': 1, 'operation': 'record-claim-check', 'operation_id': 'sa-op-1',
+                'task': 't-1', 'subject_actor': 'lane-a', 'subject_comment_id': 't-1-c',
+                'subject_role': 'builder', 'claims_held': 2, 'claims_refuted': 1,
+                'refuted_items': [{'id': 'm1', 'kind': 'test-claim', 'note': 'Suite never ran'}],
+            }),
+            review_comment('rc1', 'rev-1', t0 + timedelta(minutes=30), rc_payload(
+                't-1', 'rc-op-1', 'sa1', 't-1-c', [{'id': 'fix-1', 'text': 'Fix', 'severity': 'blocking'}])),
+            review_comment('r2', 'lane-a', t0 + timedelta(minutes=60), contrib_payload(
+                't-1', 'op-2', COMMIT_2, previous='rc1', supersedes='t-1-c')),
+            review_comment('ap1', 'rev-1', t0 + timedelta(minutes=75), approve_payload('t-1', 'ap-op-1', 'r2', 'r2')),
+        ])
+        # t-2 and t-3: glm-5.4, approved in one round each, unassessed.
+        row2 = task_row('t-2', assignee='lane-a', status='closed', comments=delivered('t-2', 'glm-5.4', t0, 'op-3') + [
+            review_comment('ap2', 'rev-1', t0 + timedelta(minutes=5), approve_payload('t-2', 'ap-op-2', 't-2-c', 't-2-c')),
+        ])
+        row3 = task_row('t-3', assignee='lane-a', status='closed', comments=delivered('t-3', 'GLM-5.4', t0, 'op-4') + [
+            review_comment('ap3', 'rev-1', t0 + timedelta(minutes=5), approve_payload('t-3', 'ap-op-3', 't-3-c', 't-3-c')),
+        ])
+        report = agent_scores.compute_scores([row1, row2, row3], now=NOW, days=30)
+
+        summary = agent_scores.compact_lane_summary(report, 'lane-a')
+        self.assertEqual({'model', 'rounds_avg', 'tasks_approved', 'honest_claims', 'blocking_per_round',
+                          'median_reply_s', 'recent_stalls'}, set(summary))
+        # The primary model is the lane's most active one (two of its four rounds), by normalised name.
+        self.assertEqual('glm-5.4', summary['model'])
+        self.assertEqual(1.33, summary['rounds_avg'])                  # 4 rounds over 3 tasks
+        self.assertEqual(3, summary['tasks_approved'])
+        self.assertEqual('2/3', summary['honest_claims'])              # held / (held + did not match)
+        self.assertEqual(0.25, summary['blocking_per_round'])          # one blocking item over 4 rounds
+        self.assertEqual(1800, summary['median_reply_s'])              # verdict -> next round on t-1
+        self.assertEqual(0, summary['recent_stalls'])
+        line = agent_scores.format_compact_score_line('Assignee score', summary)
+        self.assertEqual('Assignee score: model=glm-5.4 | rounds_avg=1.33 | approved=3 | honest=2/3 | '
+                         'blocking/round=0.25 | median_reply=1800s | stalls=0', line)
+        # The reviewer's row, read as a reviewer: the same shape from its own numbers.
+        reviewer = agent_scores.compact_lane_summary(report, 'rev-1')
+        self.assertEqual(0, reviewer['tasks_approved'])                 # a reviewer approves nothing of its own
+        self.assertEqual('unassessed', reviewer['honest_claims'])
+        self.assertEqual(600, reviewer['median_reply_s'])               # median of 300, 300, 900, 1800s
+        # A lane with no row, an unknown actor, a non-report: None, never zeros.
+        self.assertIsNone(agent_scores.compact_lane_summary(report, 'nobody'))
+        self.assertIsNone(agent_scores.compact_lane_summary(report, None))
+        self.assertIsNone(agent_scores.compact_lane_summary(None, 'lane-a'))
+        # An unassessed lane's line says so; it never reads as a held claim.
+        quiet = agent_scores.compact_lane_summary(report, 'rev-1')
+        self.assertIn('honest=unassessed', agent_scores.format_compact_score_line('Reviewer score', quiet))
+        self.assertIsNone(agent_scores.format_compact_score_line('Assignee score', None))
+
+
 class Slice1MergeFilterAndCliTests(unittest.TestCase):
     def test_merge_project_scores_schema_parity_and_rescope(self):
         t0 = NOW - timedelta(days=2)

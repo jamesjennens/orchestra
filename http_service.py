@@ -722,6 +722,7 @@ class InProcessBackend:
         )
         self.serving_repos = dict(serving_repos or {})
         self.serving_target_ref = dict(serving_target_ref or {})
+        self._warm_scores = {}
 
     @staticmethod
     def _standards_error(err):
@@ -3490,20 +3491,15 @@ class InProcessBackend:
                 'The scores read ran out of its work budget before the project was read')
         parsed = agent_scores.parse_read_args(list(args))
         rows = self._score_rows(project_id)
-        raw_nudges = []
+        signature = None
         with self.service.store.lock:
-            try:
-                nudge_list = self.service._nudge_records(project_id)
-            except HttpError:
-                nudge_list = []
-            for n in nudge_list:
-                if isinstance(n, dict):
-                    raw_nudges.append({
-                        'id': n.get('id'), 'actor': n.get('lane') or n.get('actor'),
-                        'reason': n.get('reason'), 'created_at': n.get('created_at'),
-                        'project_id': n.get('project_id', project_id),
-                    })
-            coordinators = self._score_coordinators(project_id)
+            raw_nudges, coordinators = self._score_nudges_and_coordinators(project_id)
+            if scope == 'all':
+                # Kept for the brief (kittrial-5bb.650.4 Slice 2): taken here, under the lock and
+                # BEFORE the fold, so the signature describes the document the fold is about to
+                # read, never one newer than the one it did (``warm_scores_read``).
+                signature = agent_scores.memory_signature(
+                    rows, self.service.state, raw_nudges, coordinators, project_id)
         if agent_scores.budget_spent(deadline):
             raise agent_scores.ScoresBudgetExceeded(
                 'The scores read ran out of its work budget materializing the project')
@@ -3520,7 +3516,78 @@ class InProcessBackend:
             # review, item 2): the read is not done by the deadline.
             raise agent_scores.ScoresBudgetExceeded(
                 'The scores read ran out of its work budget before the report was answered')
+        if signature is not None:
+            # Only a read that answered in time warms the brief (Slice 2).
+            self._warm_scores[(project_id, parsed['days'])] = (signature, report)
         return page
+
+    def _score_nudges_and_coordinators(self, project_id):
+        """The fold's nudges and coordinator set for ``project_id``, read under the store lock the
+        caller holds (the same two inputs for a fold and for judging a snapshot kept from one)."""
+        raw_nudges = []
+        try:
+            nudge_list = self.service._nudge_records(project_id)
+        except HttpError:
+            nudge_list = []
+        for n in nudge_list:
+            if isinstance(n, dict):
+                raw_nudges.append({
+                    'id': n.get('id'), 'actor': n.get('lane') or n.get('actor'),
+                    'reason': n.get('reason'), 'created_at': n.get('created_at'),
+                    'project_id': n.get('project_id', project_id),
+                })
+        return raw_nudges, self._score_coordinators(project_id)
+
+    def warm_scores_read(self, project_id, days=30):
+        """A snapshot a scores read left in memory while it is still exactly what that read would
+        answer now, or ``None``: never a fold (kittrial-5bb.650.4 Slice 2, on Slice 1 r8's rule).
+
+        This backend has no tracker generation to key a snapshot on and no cache file to pin, so
+        the whole project's report is kept with ``agent_scores.memory_signature``: a digest of the
+        project's rows as the fold reads them and the authority-context digest the file cache is
+        keyed by. The snapshot is served only while both still hold and it was computed inside the
+        time bucket, so anything that would move a score (a comment, an assessment, a lane state,
+        a nudge, a membership, a grant, a credential, time alone) is the cold answer; nothing is
+        ever served stale. The bucket is asked first, so a brief outside the warm minute costs
+        nothing; inside it the project is materialized once, which is this disposable backend's
+        own cost and never an export.
+        """
+        import agent_scores
+        from datetime import datetime, timezone
+        entry = self._warm_scores.get((project_id, days))
+        if entry is None:
+            return None
+        signature, report = entry
+        now = datetime.fromtimestamp(self.service._now(), tz=timezone.utc)
+        if not agent_scores.in_time_bucket(report.get('generated_at'), now):
+            return None
+        rows = self._score_rows(project_id)
+        with self.service.store.lock:
+            raw_nudges, coordinators = self._score_nudges_and_coordinators(project_id)
+            if signature != agent_scores.memory_signature(
+                    rows, self.service.state, raw_nudges, coordinators, project_id):
+                return None
+        out = dict(report)
+        out['coverage'] = dict(report.get('coverage') or {}, cache_hit=True)
+        return out
+
+    def assignment_roster(self, principal, project_id, offset=0, limit=200):
+        """Eligible project identities from the in-process service state."""
+        from task_assignment import AssignmentError, eligible_roster
+        try:
+            with self.service.store.lock:
+                actors = eligible_roster(self.service.state, project_id, {'records': {}},
+                                         now=self.service._expiry_now())
+        except AssignmentError as error:
+            raise HttpError(error.status, 'unavailable' if error.status >= 500 else 'invalid', str(error)) from None
+        return {
+            'schema_version': 1,
+            'items': actors[offset:offset + limit],
+            'total': len(actors),
+            'more': offset + limit < len(actors),
+            'offset': offset,
+            'note': 'Existing project identities only. Assignment grants no access; target eligibility is checked again at the effect.',
+        }
 
     def coordinator_wait(self, project_id, principal, idle_minutes, comments=False):
         """The disposable model's queue and board at one locked state."""
@@ -5584,6 +5651,37 @@ class EndpointBackend:
             raise uncertain('The canonical scores read returned an unexpected shape')
         return payload
 
+    def warm_scores_read(self, project_id, days=30):
+        """A warm ``.read-cache/scores-v1.json`` snapshot of the project, or ``None``: never a fold
+        and never an export (kittrial-5bb.650.4 Slice 2).
+
+        The brief route attaches its caller's score from a snapshot that is still exactly what
+        the caller's own scores read would answer from the cache, so the snapshot is judged as
+        that read judges a file (``agent_scores.read_warm_project_scores``): the tracker's
+        generation, the authority context and the time bucket. The context is built here from the
+        same sources the endpoint's scores read hands its fold: this service's own authority
+        document (the one the endpoint reads back from the file it saves), the host's operators
+        (``admin.operators`` of the root, as the endpoint reads them) and the clock the read
+        descriptor carries (this service's monotone clock; a credential's raw lifetime the fold
+        judged on the endpoint's host clock, so no raw clock is named). A difference anywhere is
+        the cold answer, and a configuration that cannot be read is no operator list: the brief
+        never fails on a score.
+        """
+        import agent_scores
+        import work
+        try:
+            project_dir = self.files_project(project_id)
+        except HttpError:
+            return None
+        try:
+            operators = admin.operators(self.root)
+        except Exception:
+            operators = ()
+        with self.service.store.lock:
+            context = work.scores_fold_context(self.service.state, project_id, operators,
+                                                (self.service._expiry_now(), None))
+        return agent_scores.read_warm_project_scores(Path(self.root), project_dir, days=days, **context)
+
     def wake_project_dir(self, project_id):
         """The project directory the empty-wake host log lives under (kittrial-5bb.397).
 
@@ -6078,8 +6176,10 @@ class EndpointBackend:
         current revision number and ``blocked`` (the latest checkpoint lists
         unresolved items).
         """
+        # The service's own reads name no score (kittrial-5bb.650.4 Slice 2): the task brief route
+        # attaches its caller's itself, from the snapshot rule (``warm_scores_read``).
         data = self._run('brief', project_id, self.actor_namespace + '/read',
-                         [str(task_id), '--json', '--items-limit', '1'])
+                         [str(task_id), '--json', '--no-scores', '--items-limit', '1'])
         if not isinstance(data, dict):
             raise uncertain('Canonical brief returned an unexpected shape')
         review = data.get('review') or {}
@@ -6133,7 +6233,10 @@ class EndpointBackend:
         lifecycle facts and dependencies. Nothing is inferred beyond what they say.
         """
         task = self.get_task(project_id, task_id)
-        brief_args = [str(task_id), '--json', '--items-limit', str(self.BRIEF_ITEMS)]
+        # Read with ``--no-scores`` (kittrial-5bb.650.4 Slice 2): the brief route attaches its
+        # caller's score itself, under its own lanes rule, from the snapshot the backend vouches
+        # for; the endpoint then reads no snapshot for a read the route would answer again.
+        brief_args = [str(task_id), '--json', '--no-scores', '--items-limit', str(self.BRIEF_ITEMS)]
         if not include_standards:
             brief_args.append('--no-standards')
         data = self._run('brief', project_id, self.actor_namespace + '/read', brief_args)
@@ -6371,7 +6474,8 @@ class EndpointBackend:
             return items
         try:
             whole = self._run('brief', project_id, self.actor_namespace + '/read',
-                              [str(task_id), '--json', '--items-limit', str(self.OPEN_ITEMS_MAX), '--items-offset', '0'])
+                              [str(task_id), '--json', '--no-scores', '--items-limit', str(self.OPEN_ITEMS_MAX),
+                               '--items-offset', '0'])
         except HttpError as refusal:
             if refusal.status != 422:
                 raise
@@ -6390,7 +6494,7 @@ class EndpointBackend:
             if offset is None:
                 return items
             page = self._run('brief', project_id, self.actor_namespace + '/read',
-                             [str(task_id), '--json', '--items-limit', str(self.BRIEF_ITEMS),
+                             [str(task_id), '--json', '--no-scores', '--items-limit', str(self.BRIEF_ITEMS),
                               '--items-offset', str(offset)])
             if not isinstance(page, dict) or (page.get('checkpoint') or {}).get('comment_id') != checkpoint_id:
                 return None
@@ -15565,14 +15669,63 @@ class ApiHandler(BaseHTTPRequestHandler):
         return self._mutate(ctx, 'tasks.update', ctx.params['pid'], update,
                             capability=CAP_TASKS, serialize=False, canonical=True)
 
+    def _attach_roster_scores(self, principal, pid, result):
+        """Attach compact 30-day ``score_summary`` per eligible candidate (kittrial-5bb.650.4 Slice 2).
+
+        ONE scores read of the whole project, scoped for THIS caller by the lanes rule (an
+        own-scoped caller never learns another lane's numbers); a candidate with no row in that
+        read carries ``score_summary: null`` (no scored activity in the window). The read is asked
+        for by ``include_scores=true`` only, and is decided like the scores route decides its own
+        (Slice 1 review, item 2): the report is read under the scope in force before the read,
+        the summaries are cut from the scope in force AFTER it, never wider than the one read,
+        and the caller's standing (``CAP_COORDINATE``, the roster's own gate) is asked again
+        under the lock the answer is fixed in.
+        """
+        import agent_scores
+        items = list(result.get('items') or [])
+        out = dict(result, scores_window_days=30)
+        if not items or not hasattr(self.backend, 'scores_read'):
+            out['items'] = [dict(item, score_summary=None) for item in items]
+            return out
+        read_scope, read_basis, _role = self._lanes_scope(principal, pid)
+        own_actors = self.service.agent_own_actors(principal, pid) if read_scope == 'own' else None
+        report = self.backend.scores_read(
+            pid, principal, self._scores_args(30, 100, 0), self._lanes_actor(principal),
+            read_scope, own_actors=own_actors, full=True)
+        operator_now = (self._lanes_scope(principal, pid, fresh=True, host_only=True)
+                        if read_basis == 'operator' else None)
+        with self.service.store.lock:
+            moment_after = self.service._expiry_now()
+            self.service._refresh_authority(principal, moment=moment_after)
+            self.service._check_authority_locked(principal, pid, CAP_COORDINATE, moment=moment_after)
+            scope, _basis, _role = operator_now or self._service_lanes_scope(principal, pid, moment=moment_after)
+            if read_scope == 'own' and scope == 'all':
+                # Read under 'own': the answer cannot be wider than the read.
+                scope = 'own'
+            if scope == 'own':
+                report = agent_scores.rescope_report_own(report, self._own_actors_locked(principal, pid))
+        out['items'] = [dict(item, score_summary=agent_scores.compact_lane_summary(report, item.get('actor')))
+                        for item in items]
+        return out
+
     @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/assignment-roster')
     def task_assignment_roster(self, ctx):
         self._project(ctx,CAP_COORDINATE)
         if not hasattr(self.backend,'assignment_roster'):
             raise not_implemented('Canonical assignment roster is unavailable on this server')
-        refuse_unknown_fields(ctx.query,('limit','cursor'),'Assignment roster query')
+        refuse_ambiguous_query(urlsplit(self.path).query,('include_scores',))
+        refuse_unknown_fields(ctx.query,('limit','cursor','include_scores'),'Assignment roster query')
+        raw_inc = ctx.query.get('include_scores')
+        if raw_inc is None or raw_inc in ('false', '0'):
+            include_scores = False
+        elif raw_inc in ('true', '1'):
+            include_scores = True
+        else:
+            raise invalid('include_scores must be true or false')
         limit,state=self._page(ctx,ctx.query)
         result=self.backend.assignment_roster(ctx.principal,ctx.params['pid'],state['o'],limit)
+        if include_scores:
+            result = self._attach_roster_scores(ctx.principal, ctx.params['pid'], result)
         result['next_cursor']=(make_cursor(ctx.principal,ctx.params['pid'],ctx.query,state['o']+limit,
                                            key=self.service.cursor_key())
                                if result['more'] else None)
@@ -18164,6 +18317,54 @@ class ApiHandler(BaseHTTPRequestHandler):
         brief['handover'] = self.service.handover_pointer(pid)
         if include_lookup_hint:
             brief['lookup'] = self._lookup_hint(ctx.principal, pid)
+        # kittrial-5bb.650.4 Slice 2: optional compact assignee_score / reviewer_score from an already-warm
+        # snapshot ONLY (0 exports and 0 folds on a cold miss; plan section 3 item 4, mutant M7), through the
+        # one attach function the kit brief uses (briefing.attach_brief_scores), under THIS caller's live
+        # _lanes_scope. The brief itself was read with --no-scores, so the endpoint named none and the pop
+        # below only guards an older endpoint: the snapshot is read exactly once, here, and only when the
+        # scope in force before the read lets this caller see some lane (a caller who may see neither
+        # costs no read). What the backend hands over is a snapshot a scores read left behind that is still
+        # exactly what that read would answer now (``warm_scores_read``), never a fold of its own. Which
+        # lane a caller is shown is decided like the scores route decides its own answer (Slice 1 review,
+        # item 2): under the lock, in the scope in force AFTER the read, never wider than the one before
+        # it. The same 6000-byte ceiling applies, to the JSON alone: the web envelope has no rendered kit
+        # brief, and it is not held under the ceiling by itself (a checkpoint alone carries it past), so
+        # the rule here is only that the score keys are the first thing dropped when adding them would
+        # reach it.
+        import briefing
+        for key in ('assignee_score', 'reviewer_score', 'score_state'):
+            brief.pop(key, None)
+        reviewer = briefing.brief_reviewer(review.get('pending_review_requests'), review.get('requests'))
+        read_actor = self._lanes_actor(ctx.principal)
+        read_scope, read_basis, _role = self._lanes_scope(ctx.principal, pid)
+        read_own = (self.service.agent_own_actors(ctx.principal, pid) if read_scope == 'own' else ())
+        snapshot = None
+        if hasattr(self.backend, 'warm_scores_read') and any(
+                briefing.lane_scoreable(target, read_scope, set(read_own) | {read_actor})
+                for target in (assignee, reviewer)):
+            snapshot = self.backend.warm_scores_read(pid, days=30)
+            # An operator basis is the host's, kept by the backend for a while: ask the host again
+            # now, outside the lock (the read may reach a process); the rest is decided under the
+            # lock, at its own moment.
+            operator_now = (self._lanes_scope(ctx.principal, pid, fresh=True, host_only=True)
+                            if read_basis == 'operator' else None)
+            with self.service.store.lock:
+                moment_after = self.service._expiry_now()
+                self.service._refresh_authority(ctx.principal, moment=moment_after)
+                self.service._check_authority_locked(ctx.principal, pid, CAP_READ, moment=moment_after)
+                score_scope, _basis, _role = operator_now or self._service_lanes_scope(
+                    ctx.principal, pid, moment=moment_after)
+                if read_scope == 'own' and score_scope == 'all':
+                    # Seen under 'own' before the read: the answer cannot be wider than that.
+                    score_scope = 'own'
+                own_actors = (self._own_actors_locked(ctx.principal, pid)
+                              if score_scope == 'own' else None)
+        else:
+            score_scope, own_actors = read_scope, read_own
+        briefing.attach_brief_scores(brief, warm_scores=snapshot, scope=score_scope,
+                                     actor=read_actor, own_actors=own_actors,
+                                     assignee=assignee, reviewer=reviewer,
+                                     size_cap=briefing.BRIEF_SCORE_SIZE_CAP, render=False)
         brief['generated_at'] = now_iso(self.service._now())
         return 200, brief
 

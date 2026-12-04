@@ -1500,6 +1500,82 @@ def _stored_scores(raw, key, days, context, now):
     return result if isinstance(result, dict) and isinstance(result.get('coverage'), dict) else None
 
 
+def in_time_bucket(computed_at, now=None):
+    """Whether a report computed at ``computed_at`` (its ``generated_at``) is inside the time bucket
+    ending at ``now``: the rule a stored report is served by, wherever it is stored (Slice 2)."""
+    return _within_bucket({'computed_at': computed_at}, _now_of(now))
+
+
+def memory_signature(rows, authority_state, nudges, coordinators, project_name):
+    """What a report kept in memory must still match to be served warm (Slice 2).
+
+    The file cache keys a report on the tracker's generation. A backend with neither a tracker
+    generation nor a cache file (the web service's in-process model) keeps the report with this
+    instead: a digest of the project's rows as the fold reads them (the tracker's half of the
+    fold's inputs) beside the authority-context digest ``_context_key`` (the registry's half).
+    """
+    return (hashlib.sha256(canonical_bytes(rows)).hexdigest(),
+            _context_key(authority_state, nudges, coordinators, project_name))
+
+
+def _computed_lately(raw, now):
+    """Whether ``raw`` is a cache file of this format computed inside the time bucket ending at
+    ``now``, read from its header line alone. The warm read asks this first, so a snapshot that
+    went stale with time alone costs neither the generation query nor the context digest."""
+    if raw is None:
+        return False
+    try:
+        header = record_json.loads(raw.decode('utf-8').partition('\n')[0])
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        return False
+    return (isinstance(header, dict) and header.get('format') == CACHE_FORMAT
+            and header.get('kind') == CACHE_KIND and _within_bucket(header, now))
+
+
+def read_warm_project_scores(root, project, days=30, *, authority_state=None, nudges=None,
+                             coordinators=None):
+    """A warm snapshot of the project's scores, or ``None``: never a cold read (Slice 2).
+
+    ``brief`` asks this (plan section 3 item 4 and section 4, mutant M7): a brief pays no export
+    and no fold, it only picks up what a scores read left in ``.read-cache/scores-v1.json``, and
+    only while that file would still answer the scores route itself (:func:`cached_project_scores`):
+    the same tracker generation (``read_cache.project_generation``), the same authority context
+    (``_context_key`` over ``authority_state``, the project's ``nudges`` and the ``coordinators``),
+    the same ``days``, and computed inside ``SCORES_CACHE_TIME_BUCKET_SECONDS``. So nothing a brief
+    shows is older, or judged under another registry, than what the caller's own scores read would
+    show; which lane of it a caller may see is the caller's rule (``briefing.attach_brief_scores``).
+    A caller that names no authority context is shown a snapshot computed under none.
+
+    The steps are ordered by cost. A project with no cache directory costs one failed ``openat``
+    and a project whose snapshot went stale with time costs one small file read: neither is asked
+    for the tracker generation (one tracker query) nor for the context digest. Where the cache
+    directory cannot be pinned there is no cache, and so nothing warm (Slice 1 r2 review, SHOULD).
+    Nothing is written.
+    """
+    project = Path(project)
+    dir_fd, verdict = read_cache.pin_cache_directory(project)
+    if dir_fd is None:
+        return None
+    try:
+        if verdict != 'pinned':
+            return None
+        now = datetime.now(timezone.utc)
+        raw = read_cache.read_at(dir_fd, CACHE_FILE)
+        if not _computed_lately(raw, now):
+            return None
+        key = read_cache.project_generation(root, project.name)
+        if key is None:
+            return None
+        context = _context_key(authority_state, nudges, coordinators, project.name)
+        stored = _stored_scores(raw, key, days, context, now)
+    finally:
+        os.close(dir_fd)
+    if stored is None:
+        return None
+    stored['coverage']['cache_hit'] = True
+    return stored
+
+
 def _fresh_scores(run, now, days, *, scope='all', actor=None, own_actors=None,
                   authority_state=None, nudges=None, project=None, coordinators=None, rows_loader=None,
                   deadline=None):
@@ -1977,4 +2053,78 @@ def merge_project_scores(entries, *, now=None, days=30, lane=None, model=None, l
                      'window_start': window_start, 'projects_included': len(projects_meta)},
     }
     return filter_scores(merged, lane=lane, model=model, limit=limit, offset=offset)
+
+
+def compact_lane_summary(report, actor):
+    """Compact ~150-byte score summary for one lane (assignment picker & brief, Plan §3.3 & §3.4).
+
+    Returns ``None`` when ``actor`` has no score row in ``report['by_lane']``. Never defaults
+    unassessed claims to held: ``honest_claims`` is ``'unassessed'`` whenever ``held + missed == 0``.
+    """
+    if not isinstance(report, dict) or not isinstance(actor, str) or not actor.strip():
+        return None
+    target = _key(actor)
+    lane_row = None
+    for row in report.get('by_lane') or ():
+        if isinstance(row, dict) and _key(row.get('actor')) == target:
+            lane_row = row
+            break
+    if lane_row is None:
+        return None
+    # Primary model for this lane in this report: highest activity (rounds + reviews), tie-break name.
+    primary_model = UNSPECIFIED
+    best_rank = None
+    for pair in report.get('by_lane_model') or ():
+        if not isinstance(pair, dict) or _key(pair.get('actor')) != target:
+            continue
+        pair_rounds = int((pair.get('rounds') or {}).get('total_rounds', 0) or 0)
+        pair_reviews = int((pair.get('reviewer_findings') or {}).get('reviews_completed', 0) or 0)
+        mname = pair.get('model') if isinstance(pair.get('model'), str) and pair.get('model') else UNSPECIFIED
+        rank = (-(pair_rounds + pair_reviews), mname == UNSPECIFIED, mname)
+        if best_rank is None or rank < best_rank:
+            best_rank = rank
+            primary_model = mname
+    rounds = lane_row.get('rounds') or {}
+    builder = lane_row.get('builder_findings') or {}
+    honest = lane_row.get('honest_totals') or {}
+    turnaround = lane_row.get('turnaround') or {}
+    stalls = lane_row.get('stalls') or {}
+    total_rounds = int(rounds.get('total_rounds', 0) or 0)
+    blocking = int(builder.get('blocking_received', 0) or 0)
+    held = int(honest.get('claims_held', 0) or 0)
+    missed = int(honest.get('claims_did_not_match', 0) or 0)
+    v2n = turnaround.get('verdict_to_next_round') or {}
+    d2v = turnaround.get('delivery_to_verdict') or {}
+    if int(v2n.get('count', 0) or 0) > 0 and v2n.get('median_seconds') is not None:
+        median_reply_s = v2n['median_seconds']
+    elif int(d2v.get('count', 0) or 0) > 0 and d2v.get('median_seconds') is not None:
+        median_reply_s = d2v['median_seconds']
+    else:
+        median_reply_s = None
+    mean_r = rounds.get('mean_rounds')
+    return {
+        'model': primary_model,
+        'rounds_avg': round(mean_r, 2) if isinstance(mean_r, (int, float)) else None,
+        'tasks_approved': int(rounds.get('tasks_approved', 0) or 0),
+        'honest_claims': ('%d/%d' % (held, held + missed)) if (held + missed) > 0 else 'unassessed',
+        'blocking_per_round': round(blocking / total_rounds, 2) if total_rounds > 0 else None,
+        'median_reply_s': median_reply_s,
+        'recent_stalls': int(stalls.get('own_move_stalls_total', 0) or 0),
+    }
+
+
+def format_compact_score_line(label, summary):
+    """Render one compact single-line brief summary for ``format_brief``."""
+    if not isinstance(summary, dict):
+        return None
+    model = str(summary.get('model') or UNSPECIFIED)
+    rounds_avg = '-' if summary.get('rounds_avg') is None else str(summary['rounds_avg'])
+    approved = int(summary.get('tasks_approved', 0) or 0)
+    honest = str(summary.get('honest_claims') or 'unassessed')
+    blocking = '-' if summary.get('blocking_per_round') is None else str(summary['blocking_per_round'])
+    reply = '-' if summary.get('median_reply_s') is None else ('%ds' % int(summary['median_reply_s']))
+    stalls = int(summary.get('recent_stalls', 0) or 0)
+    return ('%s: model=%s | rounds_avg=%s | approved=%d | honest=%s | blocking/round=%s | median_reply=%s | stalls=%d'
+            % (label, model, rounds_avg, approved, honest, blocking, reply, stalls))
+
 

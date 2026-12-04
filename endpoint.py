@@ -2123,6 +2123,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         return find_read(root, path, name, request, key_projects, key_principal)
     if action in ('handoff','review','work','wait','waiting','scores') and not (action=='waiting' and isinstance(request.get('args'),list) and request.get('args')[:1]==['snooze']):
         from work import execute as work_execute
+        from work import scores_nudges as work_scores_nudges
         args=request.get('args',[])
         if not isinstance(args,list) or any(not isinstance(x,str) or '\0' in x for x in args):raise ValueError('Expected argument list')
         run_warnings=[]
@@ -2256,15 +2257,11 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                     # and is not read again; every other read takes the current state from the store.
                     st_loaded = authority_state if authority_state is not None else http_authority.read_state(store)
                     read_context['authority_state'] = st_loaded
-                    if action == 'scores' and isinstance(st_loaded, dict):
-                        raw_nudges = (st_loaded.get('nudges') or {}).get(name) if isinstance(st_loaded.get('nudges'), dict) else None
-                        if isinstance(raw_nudges, list):
-                            read_context['nudges'] = [
-                                {'actor': n.get('lane') or n.get('actor'), 'reason': n.get('reason'),
-                                 'created_at': n.get('created_at'), 'project_id': n.get('project_id', name),
-                                 'id': n.get('id')}
-                                for n in raw_nudges if isinstance(n, dict)
-                            ]
+                    if action == 'scores':
+                        # The project's nudges in the one shape the fold and the cache's context
+                        # digest read them (``work.scores_nudges``); a document that is no
+                        # document has none.
+                        read_context['nudges'] = work_scores_nudges(st_loaded, name)
                 except (OSError, ValueError, http_authority.AuthorityDenied):
                     read_context['authority_state'] = None
                 read_context['attention_service'] = authority_config is not None and (
@@ -3415,16 +3412,52 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                     except Exception:
                         std_pair=None
                         std_active=None
+            # The brief's optional score block follows the lanes read's route isolation
+            # (kittrial-5bb.650.4 slice 2, plan 5.1): the scope computed for THIS caller by the one
+            # rule of its lanes and scores reads (`lanes_scope_for`), narrowed the same way when the
+            # web service asks for the contributor view. `owners` is the map the rule already
+            # loaded; on a bound-key route that needed no rule it is read advisory, lazily.
+            # `configured_operators` is read once here and passed on unchanged, as in the work handler.
+            brief_operators=configured_operators(root)
+            brief_owners=owner_loader(path,'independent_approval') if rules['independent_approval'] else None
+            scope_owners=brief_owners
+            if scope_owners is None and key_principal is not None:
+                def load_scope_owners():
+                    import sessions
+                    return sessions.owners(path)
+                scope_owners=load_scope_owners
+            score_scope=lanes_scope_requested(
+                lanes_scope_for(actor,brief_operators,key_principal,scope_owners),
+                request.get('lanes_scope') if isinstance(request,dict) else None)
+            # kittrial-5bb.650.4 Slice 2: the brief's warm snapshot is judged by the digest a scores
+            # read caches under, so it is handed the fold's non-tracker inputs from the SAME sources
+            # the scores action above reads: the authority document of this endpoint's store, the
+            # host's operators (``brief_operators``, read once here) and the clock the request's
+            # descriptor carries (the service's where this endpoint was launched with the store, the
+            # host's otherwise). Asked at most once, and only once some lane may be scored, so a
+            # brief that names no score reads no document.
+            def score_context():
+                import http_authority
+                import work
+                store = authority_config.store if authority_config is not None else (root / 'http-state.json')
+                try:
+                    state = http_authority.read_state(store)
+                except Exception:
+                    state = None
+                clock = (http_authority.descriptor_clock(request.get('authority') if isinstance(request, dict) else None)
+                         if authority_config is not None else None)
+                return work.scores_fold_context(state, name, brief_operators, clock)
             return {'returncode':0,'stdout':briefing_execute(root,path,name,actor,action,args,request.get('attachments',{}),runner,
-                                                             operators=configured_operators(root),
+                                                             operators=brief_operators,
                                                              verifiers=configured_verifiers(root),
                                                              independent_approval=rules['independent_approval'],
-                                                             owners=owner_loader(path,'independent_approval')
-                                                             if rules['independent_approval'] else None,
+                                                             owners=brief_owners,
                                                              identity_names=assignee_display_names(root,path,authority_config),
                                                              git_observation=brief_git_obs,
                                                              standards_same_party_pair=std_pair,
-                                                             standards_active_person=std_active),'stderr':''.join(run_warnings)}
+                                                             standards_active_person=std_active,
+                                                             score_scope=score_scope,
+                                                             score_context=score_context),'stderr':''.join(run_warnings)}
         with held_coordination_lock(path,shared=coordination_lock_shared(request,action,args)):
             return guarded_write(root,request,journal_path(path),briefing_effect,
                                authority_config=authority_config,
