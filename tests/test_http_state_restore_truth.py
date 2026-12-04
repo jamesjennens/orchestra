@@ -976,6 +976,7 @@ class BulkAgentCredentialExtensionTests(unittest.TestCase):
         self.service = http_auth.Service(self.store)
         token = self.service.login(ADMIN_NAME, ADMIN_PASSWORD)['session_token']
         self.owner = self.service.authenticate(token)
+        self.service.update_agent_credential_policy(self.owner, {'profile': 'office'}, self.REASON)
 
     def activate_home(self):
         self.service.update_agent_credential_policy(self.owner, {'profile': 'home'}, self.REASON)
@@ -1110,6 +1111,57 @@ class BulkAgentCredentialExtensionTests(unittest.TestCase):
         self.assertIn('credential targets changed', error)
         self.assertEqual(current, self.path.read_bytes())
 
+    def test_bulk_requires_a_saved_policy_even_when_home_is_active_at_launch(self):
+        self.activate_home()
+        self.pair('Home launch-only key')
+        old_preview = self.result('--dry-run')['preview']
+        del self.service.state['agent_credential_policy']
+        self.service.agent_credential_profile = 'home'
+        self.store.save()
+        serving_policy = self.service.agent_credential_policy()
+        self.assertEqual((365, 'profile'), (serving_policy['agent_credential_days'], serving_policy['source']))
+        before = self.path.read_bytes()
+        for options in (('--dry-run',), ('--apply', old_preview)):
+            with self.subTest(operation=options[0]):
+                code, output, error = self.command(*options)
+                self.assertNotEqual(0, code)
+                self.assertEqual('', output)
+                self.assertIn('Save the agent credential policy', error)
+                self.assertEqual(before, self.path.read_bytes())
+
+    def test_bulk_reports_saved_days_and_source_in_each_answer(self):
+        self.activate_home()
+        self.pair('Home saved lifetime key')
+        preview = self.result('--dry-run')
+        applied = self.result('--apply', preview['preview'])
+        self.store.state = self.stored()
+        self.service.update_agent_credential_policy(self.owner, {'agent_credential_days': 366}, self.REASON)
+        before = self.path.read_bytes()
+        replay = self.result('--apply', preview['preview'])
+        self.assertTrue(replay['replayed'])
+        self.assertEqual(before, self.path.read_bytes())
+        for phase, answer in (('preview', preview), ('apply', applied), ('replay', replay)):
+            with self.subTest(phase=phase):
+                self.assertEqual((365, 'stored'), (answer.get('lifetime_days'), answer.get('lifetime_source')))
+
+    def test_legacy_bulk_receipt_marks_unrecorded_lifetime_without_reapplying(self):
+        self.pair('Legacy receipt key')
+        preview = self.result('--dry-run')
+        first = self.result('--apply', preview['preview'])
+        self.store.state = self.stored()
+        for event in self.store.state['audit']:
+            if event.get('action') == 'agents.credentials.bulk-extended':
+                event.pop('lifetime_days', None)
+                event.pop('lifetime_source', None)
+        self.store.save()
+        before = self.path.read_bytes()
+        replay = self.result('--apply', preview['preview'])
+        self.assertTrue(replay['replayed'])
+        self.assertEqual(first['extended'], replay['extended'])
+        self.assertIsNone(replay.get('lifetime_days'))
+        self.assertEqual('unrecorded', replay.get('lifetime_source'))
+        self.assertEqual(before, self.path.read_bytes())
+
     def test_agent_credential_bulk_write_uses_both_clocks_and_audits_each_target(self):
         self.activate_home()
         _, one = self.pair('First bulk target')
@@ -1199,6 +1251,22 @@ class BulkAgentCredentialExtensionTests(unittest.TestCase):
         self.assertEqual([], preview['eligible'])
         self.assertEqual({old: 'cannot-order', newer: 'cannot-order'},
                          {row['credential_id']: row['reason'] for row in preview['refused']})
+
+
+class BulkAgentCredentialReleaseInstructionsTests(unittest.TestCase):
+    def test_home_rollout_instructions_require_saved_policy_and_preview_source(self):
+        release = (KIT / 'RELEASE_NOTES.md').read_text(encoding='utf-8')
+        notes = [line for line in release.splitlines() if 'Home operator rollout (kittrial-5bb.629)' in line]
+        deployment = (KIT / 'docs' / 'HTTP_DEPLOYMENT.md').read_text(encoding='utf-8')
+        instructions = deployment.split('### Stopped-service operator extension', 1)[1].split('\n### ', 1)[0]
+        for location, text in (('release note', '\n'.join(notes)), ('runbook', instructions)):
+            with self.subTest(location=location):
+                self.assertIn('Save the Home policy', text)
+                self.assertIn('--dry-run', text)
+                self.assertIn('lifetime_days', text)
+                self.assertIn('365', text)
+                self.assertIn('lifetime_source', text)
+                self.assertIn('stored', text)
 
 
 # ------------------------------------------------------------------------------------------------ F6
