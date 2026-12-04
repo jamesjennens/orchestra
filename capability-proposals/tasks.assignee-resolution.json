@@ -7,7 +7,7 @@
     "resolve assignee display name",
     "first assignment for checked-in agents"
   ],
-  "summary": "Host and bound SSH assignments use the same target checks for every caller allowed to assign. A project-granted agent or registered native session can be assigned by exact actor ID or unique display name. Native assignment reads the trusted deployment state or the runtime default, and HTTP uses its own configured state. A reserved HTTP ID always requires an exact match. Display-name uniqueness includes identities that are currently ineligible. Applicable raw row and namespace guards run before the roster is read. For a write that passes those guards, an unavailable roster produces a refusal for HTTP IDs and unresolved targets. Known native identities remain assignable on standalone runtimes. HTTP accepts at most 120 printable characters in the assignee field, checks current eligibility and stores the resolved ID. An agent uses its exact ID when assigning itself through HTTP so the capacity check applies.",
+  "summary": "Host and bound SSH assignments use the same target checks for every caller allowed to assign. A project-granted agent or registered native session can be assigned by exact actor ID or unique display name. Native assignment reads the trusted deployment state or the runtime default, and HTTP uses its own configured state. A reserved HTTP ID always requires an exact match. Display-name uniqueness includes identities that are currently ineligible. When the shared deployment configuration is readable, raw row and namespace refusals precede the roster lookup. An unreadable deployment file keeps the assignment diagnostic. For a write that passes the guards, an unavailable roster produces a refusal for HTTP IDs and unresolved targets. Known native identities remain assignable on standalone runtimes. HTTP accepts at most 120 printable characters in the assignee field, checks current eligibility and stores the resolved ID. An agent uses its exact ID when assigning itself through HTTP so the capacity check applies.",
   "requirements": [],
   "anchors": [
     "docs/HTTP_DEPLOYMENT.md#contributor-comments-assignment-and-checkpoint-forms"
@@ -30,6 +30,7 @@
     "tests/test_web_task_assignment.py::NativeAssignmentTests.test_http_id_shape_requires_an_exact_id_on_host_ssh_and_web",
     "tests/test_web_task_assignment.py::NativeAssignmentTests.test_disabled_agent_keeps_a_project_display_name_ambiguous",
     "tests/test_endpoint_guard.py::EndpointAssignmentTargetTests.test_lifecycle_row_refusals_precede_an_unreadable_assignee_roster",
+    "tests/test_endpoint_guard.py::EndpointAssignmentTargetTests.test_assignment_with_unreadable_deployment_keeps_the_roster_error",
     "tests/test_raw_lifecycle_native.py::NativeLifecycleTests.test_event_assignee_refusal_precedes_an_unreadable_roster"
   ],
   "owner": "person:orchestra-coordinator",

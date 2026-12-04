@@ -3663,7 +3663,14 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
             # First the rows the write names (an existing id given to create, a write that names
             # none, the merge slot); then the guards that read what those rows carry.
             from review_workflow import listed_operator_actor, operator_owners
-            lifecycle_operators=configured_operators(root)
+            try:
+                lifecycle_operators=configured_operators(root)
+            except (ConfigurationUnreadable,OSError) as error:
+                if configuration_fault(root,error):
+                    # This file is required by the row checks and the assignment roster.
+                    # Preserve the assignment diagnostic if its configuration cannot be read.
+                    _resolved_bd_assignee(root,path,authority_config,final)
+                raise
             lifecycle_guard=args[0] in ('create','update','dep','close','reopen') and not listed_operator_actor(
                 actor, lifecycle_operators)
             def bound_raw_exemption():
