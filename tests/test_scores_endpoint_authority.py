@@ -1,0 +1,159 @@
+"""The endpoint's own reading of who a scores read under scope ``own`` folds (kittrial-5bb.650.4 Slice 1 r2).
+
+In process, with a stub tracker in place of bd, on the harness of tests/test_endpoint_authority_block.py:
+
+* the web service sends the own set it computed (``own_actors``) beside the lane scope. On r1 the
+  endpoint folded whatever list the request carried, so a request could name lanes the service
+  never decided on. The endpoint now takes that list only under a live ``read`` descriptor for
+  this exact project (the service's verified web authority); a descriptor for another capability
+  folds the caller's own lane alone;
+* on the bound-key route the endpoint derives the own set itself from the project's session
+  registry (every actor bound to the key's principal), and a caller-supplied list widens nothing;
+* the service reads WHOLE reports (``full``) and merges them before paging, and gives each project
+  read its remaining work budget (``budget_seconds``); a read that runs out stops before the fold
+  and says so instead of answering late.
+
+``endpoint.py`` imports fcntl, so the module is skipped where that import fails (Windows).
+"""
+import json
+import sys
+import unittest
+import uuid
+from pathlib import Path
+from unittest import mock
+
+KIT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(KIT))
+sys.path.insert(0, str(KIT / 'tests'))
+
+import review_workflow as rw
+from requirements import canonical_bytes
+from test_endpoint_authority_block import (
+    AGENT, AUTHOR, CONTRIBUTOR, COORDINATOR, EndpointHarness, OWNER, PROJECT, Tracker, _Completed, session_block,
+)
+from test_key_principals import MINE, OTHER, write_registry
+
+try:
+    import endpoint
+except ImportError:                                   # fcntl: the endpoint is POSIX only
+    endpoint = None
+
+POSIX = unittest.skipIf(endpoint is None, 'endpoint imports fcntl (POSIX-only)')
+MINE_ACTOR, SIBLING_ACTOR, OTHER_ACTOR = ('session-%s' % uuid.UUID(int=number) for number in (1001, 1002, 1003))
+LANES = (AUTHOR, COORDINATOR, CONTRIBUTOR, AGENT, MINE_ACTOR, SIBLING_ACTOR, OTHER_ACTOR)
+
+
+def contribution(task, operation):
+    return dict(schema_version=1, operation='contribute', operation_id=operation, task=task, previous=None,
+                repository='ssh://git/example', commit='a' * 40, base_commit='b' * 40,
+                delivery=dict(kind='bundle', path='server:/rev.bundle', sha256='c' * 64),
+                summary='Contribution %s' % operation, supersedes=None)
+
+
+class ScoresTracker(Tracker):
+    """The stub tracker with one closed task per lane, each delivered by its own lane."""
+
+    def __init__(self, lanes=LANES):
+        super().__init__()
+        self.rows = []
+        for index, lane in enumerate(lanes):
+            tid = 'task-%d' % index
+            operation = 'send-%d' % index
+            self.rows.append(dict(
+                id=tid, title='Task %d' % index, issue_type='task', status='closed', assignee=lane, labels=[],
+                comments=[dict(id='%s-delivery' % tid, author=lane, created_at='2026-09-16T00:00:00Z',
+                               text=rw.PREFIX + canonical_bytes(contribution(tid, operation)).decode())],
+                created_by='someone', created_at='2026-09-15T00:00:00Z'))
+
+    def run(self, command, env=None, **options):
+        rest = list(command[command.index('--sandbox') + 1:])
+        actor = None
+        if rest[:1] == ['--actor']:
+            actor, rest = rest[1], rest[2:]
+        if rest[:2] == ['export', '--all']:
+            self.calls.append((actor, rest))
+            return _Completed(''.join(json.dumps(row) + '\n' for row in self.rows))
+        return super().run(command, env, **options)
+
+
+class ScoresEndpointAuthorityTests(EndpointHarness):
+    def setUp(self):
+        super().setUp()
+        self.tracker = ScoresTracker()
+        for target in (endpoint.native, endpoint.subprocess):
+            patcher = mock.patch.object(target, 'run', self.tracker.run)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def scores(self, actor, block, **fields):
+        """A scores read as the web service sends it: the answer envelope of the endpoint."""
+        key_principal = fields.pop('key_principal', None)
+        request = dict(project=PROJECT, actor=actor, action='scores', args=['--days', 'all', '--limit', '100'])
+        request.update(fields)
+        if block is None:
+            return endpoint.execute(self.root, request, key_principal=key_principal)
+        return self.web(request, block)
+
+    def lanes_of(self, answer):
+        self.assertEqual(0, answer.get('returncode'), answer)
+        report = json.loads(answer['stdout'])
+        self.assertEqual('own', report['scope'])
+        return {row['actor'] for row in report['by_lane']}
+
+    @POSIX
+    def test_a_bound_key_folds_the_lanes_bound_to_its_principal_whatever_the_request_lists(self):
+        mine = dict(request_id=str(uuid.UUID(int=1)), actor=MINE_ACTOR, name='mine', created_at='2026-01-01T00:00:00+00:00')
+        sibling = dict(request_id=str(uuid.UUID(int=2)), actor=SIBLING_ACTOR, name='sibling',
+                       created_at='2026-01-01T00:00:00+00:00')
+        other = dict(request_id=str(uuid.UUID(int=3)), actor=OTHER_ACTOR, name='other', created_at='2026-01-01T00:00:00+00:00')
+        write_registry(self.root / 'projects' / PROJECT, [mine, sibling, other],
+                       owners={MINE_ACTOR: MINE, SIBLING_ACTOR: MINE, OTHER_ACTOR: OTHER})
+        # The request names the lane bound to ANOTHER principal: it is never folded.
+        answer = self.scores(MINE_ACTOR, None, key_principal=MINE, lanes_scope='own', own_actors=[OTHER_ACTOR])
+        self.assertEqual({MINE_ACTOR, SIBLING_ACTOR}, self.lanes_of(answer))
+
+    @POSIX
+    def test_the_web_routes_own_set_is_taken_only_under_a_verified_read_descriptor(self):
+        # A live read descriptor for this project: the service's own set is the fold (the
+        # owner's registered agent's lane is counted for the owner's own read).
+        answer = self.scores(OWNER, session_block(OWNER, 'read'), lanes_scope='own', own_actors=[OWNER, AGENT])
+        self.assertEqual({AGENT}, self.lanes_of(answer))
+        # The web authority table names `read` for scores (r1 had no entry and refused every
+        # web scores read): a descriptor for another capability, or for another project, is
+        # refused before anything is read.
+        del self.tracker.calls[:]
+        for block in (session_block(OWNER, 'tasks.write'), session_block(OWNER, 'read', project='pq')):
+            refused = self.scores(OWNER, block, lanes_scope='own', own_actors=[OWNER, AGENT])
+            self.assertEqual((126, 403), (refused.get('returncode'), refused.get('authority_status')), refused)
+        self.assertEqual([], self.tracker.calls)
+        # A request with no descriptor at all (the host route) folds nothing a caller lists.
+        request = dict(project=PROJECT, actor='legacy-name', action='scores', args=['--days', 'all', '--limit', '100'],
+                       lanes_scope='own', own_actors=[AGENT])
+        answer = endpoint.execute(self.root, request, authority_config=self.config)
+        self.assertEqual(set(), self.lanes_of(answer))
+
+    @POSIX
+    def test_a_whole_report_read_and_a_spent_budget_are_answered_as_sent(self):
+        # ``full``: the service merges whole reports before paging, so --limit pages nothing.
+        answer = self.scores(OWNER, session_block(OWNER, 'read'), lanes_scope='all', full=True)
+        self.assertEqual(0, answer.get('returncode'), answer)
+        report = json.loads(answer['stdout'])
+        self.assertEqual(set(LANES), {row['actor'] for row in report['by_lane']})
+        self.assertEqual(len(LANES), len(report['by_lane_model']))
+        self.assertEqual({'limit': None, 'offset': 0, 'total_lanes': len(LANES), 'total_lane_models': len(LANES),
+                          'total_models': 1, 'truncated': False}, report['pagination'])
+        # Without ``full`` the same read is one page, as before.
+        paged = json.loads(self.scores(OWNER, session_block(OWNER, 'read'), lanes_scope='all',
+                                       args=['--days', 'all', '--limit', '1'])['stdout'])
+        self.assertEqual(1, len(paged['by_lane']))
+        self.assertTrue(paged['pagination']['truncated'])
+        # ``budget_seconds``: a read whose budget is already gone stops before the fold and says so.
+        answer = self.scores(OWNER, session_block(OWNER, 'read'), lanes_scope='all', budget_seconds=-1)
+        self.assertEqual(0, answer.get('returncode'), answer)
+        stopped = json.loads(answer['stdout'])
+        self.assertIs(stopped.get('budget_exceeded'), True)
+        self.assertEqual(PROJECT, stopped.get('project'))
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -12,6 +12,7 @@ Covers:
 """
 import json
 import sys
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -22,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import agent_scores
 import http_service
+from http_auth import HttpError
 from test_http_agents import AgentHarness, BASE, BUNDLE, COMMIT
 
 COMMIT_2 = 'd' * 40
@@ -116,12 +118,24 @@ class AgentModelRecordTests(ScoresFixture):
         self.assertEqual('claude-opus-5-5', self_up.data['agent']['model'])
         self.assertEqual(2, len(self.service.state['agents'][aid]['model_history']))
 
-        # Clearing model via PATCH /v1/agents/{aid} sets model=None while preserving model_history
+        # Clearing model via PATCH /v1/agents/{aid} sets model=None and records WHEN (r2, review
+        # item 4): the history ends with a dated clear, so a later undeclared delivery is the
+        # unspecified bucket for that interval and never credited to the cleared model.
         cleared = self.request('PATCH', '/v1/agents/%s' % aid, {'model': None}, token=self.alex)
         self.assertEqual(200, cleared.status, cleared.data)
         self.assertIsNone(cleared.data['model'])
         self.assertIsNone(cleared.data['model_first_seen_at'])
-        self.assertEqual(2, len(self.service.state['agents'][aid]['model_history']))
+        history = self.service.state['agents'][aid]['model_history']
+        self.assertEqual(3, len(history))
+        self.assertIsNone(history[-1]['model'])
+        self.assertIs(history[-1]['cleared'], True)
+        self.assertRegex(history[-1]['first_seen_at'], r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$')
+        self.assertGreaterEqual(history[-1]['first_seen_at'], history[1]['first_seen_at'])
+        # Setting a model again after the clear is a new first-seen date.
+        again = self.request('PATCH', '/v1/agents/%s' % aid, {'model': 'claude-opus-5-5'}, token=self.alex)
+        self.assertEqual(200, again.status, again.data)
+        self.assertEqual(4, len(self.service.state['agents'][aid]['model_history']))
+        self.assertNotIn('cleared', self.service.state['agents'][aid]['model_history'][-1])
 
         # Over-long model (>120 chars) refused 422
         too_long = self.request('PATCH', '/v1/agents/%s' % aid, {'model': 'm' * 121}, token=self.alex)
@@ -366,6 +380,217 @@ class CrossProjectAndAgentScoresTests(ScoresFixture):
         # Credential cannot read /v1/agents/{aid}/scores (session-only CAP_AGENTS)
         cred = self.request('GET', '/v1/agents/%s/scores' % self.a_id, token=self.a_secret)
         self.assertEqual(403, cred.status, cred.data)
+
+
+class WholeResponseRecheckTotalsAndBudgetTests(ScoresFixture):
+    """The pins of the Slice 1 review (r2); each one fails on r1's code: the final read authorization
+    covers the WHOLE response (unavailable, truncated, the per-project scope, the agent's model),
+    cross-project totals are merged from whole reports before paging, and the work budget holds
+    when a read fails."""
+
+    def setUp(self):
+        super().setUp()
+        self.a_id, self.a_secret, self.a_created = self.agent_secret(
+            self.alex, name='Alex-Multi', tool='claude-code', model='glm-5.4',
+            projects=[self.alpha, self.beta],
+        )
+        self.a_actor = self.a_created['agent']['actor']
+        self.b_id, self.b_secret, self.b_created = self.agent_secret(
+            self.blair, name='Blair-Multi', tool='codex', model='claude-opus-5-5',
+            projects=[self.alpha, self.beta],
+        )
+        self.b_actor = self.b_created['agent']['actor']
+        t_a1 = self.create_task(self.alex, self.alpha, 'Alpha A').data['id']
+        self._deliver(self.a_secret, self.alpha, t_a1, op_id='op-aa1-0001', declared_model='glm-5.4')
+        t_a2 = self.create_task(self.alex, self.alpha, 'Alpha B').data['id']
+        self._deliver(self.b_secret, self.alpha, t_a2, op_id='op-ab1-0001', declared_model='claude-opus-5-5')
+        t_b1 = self.create_task(self.blair, self.beta, 'Beta A').data['id']
+        self._deliver(self.a_secret, self.beta, t_b1, op_id='op-ba1-0001', declared_model='glm-5.4')
+
+    def _mutate(self, change):
+        with self.service.store.lock:
+            change()
+
+    def _read_with(self, during=None, fail_for=()):
+        """A backend read that runs ``during(project_id)`` first, then fails with 503 for ``fail_for``."""
+        real = self.backend.scores_read
+
+        def read(project_id, *args, **kwargs):
+            if during is not None:
+                during(project_id)
+            if project_id in fail_for:
+                raise HttpError(503, 'unavailable', 'The canonical scores read is unavailable')
+            return real(project_id, *args, **kwargs)
+        return read
+
+    def test_a_project_lost_during_its_failed_read_is_named_nowhere(self):
+        # The read of Alpha fails, and Blair loses Alpha during it: the failed read's id goes into
+        # 'unavailable' before the recheck on r1, naming a project Blair may no longer see.
+        def revoke(project_id):
+            if project_id == self.alpha:
+                self._mutate(lambda: self.service.state['memberships'][self.alpha].pop(self.blair_id, None))
+        with mock.patch.object(self.backend, 'scores_read',
+                               side_effect=self._read_with(revoke, fail_for={self.alpha})):
+            res = self.request('GET', '/v1/scores?days=30', token=self.blair)
+        self.assertEqual(200, res.status, res.data)
+        self.assertEqual([self.beta], [p['project'] for p in res.data['projects']])
+        self.assertEqual([], res.data['unavailable'])
+        self.assertFalse(res.data['partial'])
+        self.assertNotIn(self.alpha, json.dumps(res.data))
+
+    def test_truncation_and_unread_projects_come_from_the_candidates_in_force(self):
+        def drop(project, uid):
+            self.service.state['memberships'][project].pop(uid, None)
+
+        # Alpha and Beta are candidates before the read (cap 1: truncated); Beta is lost during
+        # the read, so the one project in force is the whole answer.
+        def lose_beta(project_id):
+            if project_id == self.alpha:
+                self._mutate(lambda: drop(self.beta, self.blair_id))
+        with mock.patch.object(http_service, 'ME_WORK_MAX_PROJECTS', 1), \
+                mock.patch.object(self.backend, 'scores_read', side_effect=self._read_with(lose_beta)):
+            res = self.request('GET', '/v1/scores?days=30', token=self.blair)
+        self.assertEqual(200, res.status, res.data)
+        self.assertEqual([self.alpha], [p['project'] for p in res.data['projects']])
+        self.assertFalse(res.data['truncated'])
+        self.assertEqual([], res.data['unavailable'])
+        self.assertFalse(res.data['partial'])
+
+        # Alpha is read, then lost, and Gamma gained: Beta (whose owner membership the first
+        # read dropped; put back here) is now the one project in force and was never read,
+        # which the answer must say instead of claiming nothing is missing.
+        self._mutate(lambda: self.service.state['memberships'][self.beta].__setitem__(self.blair_id, 'owner'))
+
+        def swap():
+            drop(self.alpha, self.blair_id)
+            self.service.state['memberships'][self.gamma][self.blair_id] = 'contributor'
+        def swap_on_alpha(project_id):
+            if project_id == self.alpha:
+                self._mutate(swap)
+        with mock.patch.object(http_service, 'ME_WORK_MAX_PROJECTS', 1), \
+                mock.patch.object(self.backend, 'scores_read', side_effect=self._read_with(swap_on_alpha)):
+            res = self.request('GET', '/v1/scores?days=30', token=self.blair)
+        self.assertEqual(200, res.status, res.data)
+        self.assertEqual([], res.data['projects'])
+        self.assertEqual([{'project': self.beta, 'reason': 'not_read'}], res.data['unavailable'])
+        self.assertTrue(res.data['truncated'])
+        self.assertTrue(res.data['partial'])
+
+    def test_the_per_project_route_answers_the_scope_in_force_after_the_read(self):
+        real = self.backend.scores_read
+
+        def downgrade(project_id, *args, **kwargs):
+            result = real(project_id, *args, **kwargs)
+            if project_id == self.alpha:
+                self._mutate(lambda: self.service.state['memberships'][self.alpha].__setitem__(self.alex_id, 'contributor'))
+            return result
+
+        with mock.patch.object(self.backend, 'scores_read', side_effect=downgrade):
+            res = self.request('GET', '/v1/projects/%s/scores?days=30' % self.alpha, token=self.alex)
+        self.assertEqual(200, res.status, res.data)
+        self.assertEqual(('own', 'own'), (res.data['scope'], res.data['scope_basis']))
+        blob = json.dumps(res.data)
+        self.assertIn(self.a_actor, blob)
+        self.assertNotIn(self.b_actor, blob)
+        self.assertNotIn('claude-opus-5-5', blob)
+        # ... and the page counts the narrowed rows, not the ones read under 'all'.
+        self.assertEqual({'limit': 50, 'offset': 0, 'total_lanes': 1, 'total_lane_models': 1,
+                          'total_models': 1, 'truncated': False}, res.data['pagination'])
+
+        def revoke(project_id, *args, **kwargs):
+            result = real(project_id, *args, **kwargs)
+            if project_id == self.alpha:
+                self._mutate(lambda: self.service.state['memberships'][self.alpha].pop(self.alex_id, None))
+            return result
+
+        with mock.patch.object(self.backend, 'scores_read', side_effect=revoke):
+            gone = self.request('GET', '/v1/projects/%s/scores?days=30' % self.alpha, token=self.alex)
+        self.assertEqual(404, gone.status, gone.data)
+        self.assertEqual('Project not found', gone.data['error']['message'])
+
+    def test_the_agent_route_reports_its_coverage_and_the_model_in_force(self):
+        def retag():
+            agent = self.service.state['agents'][self.a_id]
+            agent['model'] = 'claude-opus-5-5'
+            agent['model_first_seen_at'] = '2026-12-04T00:00:00Z'
+        def retag_on_beta(project_id):
+            if project_id == self.beta:
+                self._mutate(retag)
+        with mock.patch.object(self.backend, 'scores_read',
+                               side_effect=self._read_with(retag_on_beta, fail_for={self.beta})):
+            res = self.request('GET', '/v1/agents/%s/scores?days=30' % self.a_id, token=self.alex)
+        self.assertEqual(200, res.status, res.data)
+        self.assertEqual([self.alpha], [p['project'] for p in res.data['projects']])
+        self.assertEqual([{'project': self.beta, 'reason': 'unavailable'}], res.data['unavailable'])
+        self.assertTrue(res.data['partial'])
+        self.assertFalse(res.data['truncated'])
+        self.assertEqual(('claude-opus-5-5', '2026-12-04T00:00:00Z'),
+                         (res.data['model'], res.data['model_first_seen_at']))
+
+        # Beta stops being the agent's project during its failed read: it is nobody's loss now.
+        def drop_beta():
+            agent = self.service.state['agents'][self.a_id]
+            agent['projects'] = [p for p in agent.get('projects') or [] if p != self.beta]
+        def drop_on_beta(project_id):
+            if project_id == self.beta:
+                self._mutate(drop_beta)
+        with mock.patch.object(self.backend, 'scores_read',
+                               side_effect=self._read_with(drop_on_beta, fail_for={self.beta})):
+            res = self.request('GET', '/v1/agents/%s/scores?days=30' % self.a_id, token=self.alex)
+        self.assertEqual(200, res.status, res.data)
+        self.assertEqual([self.alpha], [p['project'] for p in res.data['projects']])
+        self.assertEqual([], res.data['unavailable'])
+        self.assertFalse(res.data['partial'])
+
+    def test_cross_project_totals_merge_whole_reports_before_paging(self):
+        from datetime import datetime, timedelta, timezone
+        from test_agent_scores import contrib_payload
+        import review_workflow
+        from requirements import canonical_bytes
+        at = (datetime.fromtimestamp(self.service._now(), tz=timezone.utc) - timedelta(days=1)).strftime('%Y-%m-%dT%H:%M:%SZ')
+        rows = []
+        for idx in range(101):
+            tid, lane = 't-%d' % idx, 'lane-%03d' % idx
+            text = review_workflow.PREFIX + canonical_bytes(contrib_payload(tid, 'op-%d' % idx)).decode('utf-8')
+            rows.append({'id': tid, 'issue_type': 'task', 'title': tid, 'status': 'closed', 'assignee': lane,
+                         'labels': [], 'dependencies': [], 'created_at': at, 'updated_at': at,
+                         'comments': [{'id': 'c-%d' % idx, 'author': lane, 'text': text, 'created_at': at}]})
+        real_rows = self.backend._score_rows
+        with mock.patch.object(self.backend, '_score_rows',
+                               side_effect=lambda pid: rows if pid == self.alpha else real_rows(pid)):
+            page = self.request('GET', '/v1/scores?days=30&limit=50&offset=100', token=self.alex)
+            found = self.request('GET', '/v1/scores?days=30&lane=lane-100', token=self.alex)
+        self.assertEqual(200, page.status, page.data)
+        self.assertEqual(102, page.data['pagination']['total_lanes'])
+        self.assertEqual(102, page.data['pagination']['total_lane_models'])
+        self.assertEqual(['lane-099', 'lane-100'], [r['actor'] for r in page.data['by_lane']])
+        self.assertEqual(200, found.status, found.data)
+        self.assertEqual(1, found.data['pagination']['total_lanes'])
+        self.assertEqual(['lane-100'], [r['actor'] for r in found.data['by_lane']])
+        self.assertEqual(1, found.data['by_lane'][0]['rounds']['tasks_delivered'])
+
+    def test_the_budget_is_checked_after_a_failed_read_and_passed_into_the_read(self):
+        calls = []
+
+        def slow_failure(project_id, *args, **kwargs):
+            calls.append((project_id, kwargs.get('budget_seconds')))
+            time.sleep(0.1)
+            raise HttpError(503, 'unavailable', 'The canonical scores read is unavailable')
+
+        with mock.patch.object(http_service.ApiHandler, 'CROSS_SCORES_BUDGET_SECONDS', 0.05), \
+                mock.patch.object(self.backend, 'scores_read', side_effect=slow_failure):
+            res = self.request('GET', '/v1/scores?days=30', token=self.blair)
+        self.assertEqual(200, res.status, res.data)
+        # Alpha's failed read used up the budget: Beta is not read, and the answer says so.
+        self.assertEqual([self.alpha], [pid for pid, _ in calls])
+        self.assertIsNotNone(calls[0][1])
+        self.assertGreater(calls[0][1], 0)
+        self.assertLessEqual(calls[0][1], 0.05)
+        self.assertEqual([], res.data['projects'])
+        self.assertEqual([{'project': self.alpha, 'reason': 'unavailable'},
+                          {'project': self.beta, 'reason': 'budget_exceeded'}], res.data['unavailable'])
+        self.assertTrue(res.data['partial'])
+        self.assertEqual(0, res.data['coverage']['projects_included'])
 
 
 class ScoreAssessmentWriteAndPiggybackTests(ScoresFixture):

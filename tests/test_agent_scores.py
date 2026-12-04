@@ -23,8 +23,10 @@ Pins:
 """
 import json
 import os
+import shutil
 import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -860,6 +862,231 @@ class Slice1MergeFilterAndCliTests(unittest.TestCase):
         ns2 = parser.parse_args(['score-assess', 'proj-1', 't-1', '--file', '/tmp/a.json'])
         self.assertEqual('score-assess', ns2.command)
         self.assertEqual('t-1', ns2.task)
+
+
+class ReviewR2Pins(unittest.TestCase):
+    """The pins of the Slice 1 review (r2). Each one fails on r1's code."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.project = self.root / 'projects' / 'pp'
+        (self.project / '.beads').mkdir(parents=True)
+        (self.project / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
+        self.cache = self.project / read_cache.CACHE_DIR
+
+    @staticmethod
+    def _lanes(count, at=None):
+        at = at if at is not None else NOW - timedelta(days=1)
+        return [task_row('t-%d' % idx, assignee='lane-%03d' % idx, status='closed', comments=[
+            review_comment('c-%d' % idx, 'lane-%03d' % idx, at,
+                           contrib_payload('t-%d' % idx, 'op-%d' % idx, COMMIT_1)),
+        ]) for idx in range(count)]
+
+    @staticmethod
+    def _contribution(cid, at, lane='agent_glm'):
+        return task_row(cid, assignee=lane, status='closed', comments=[
+            review_comment(cid + '-c', lane, at, contrib_payload(cid, 'op-' + cid, COMMIT_1))])
+
+    def _generation(self):
+        return mock.patch.object(read_cache, 'project_generation', return_value='a' * 32)
+
+    def test_whole_reports_are_merged_before_paging_kills_truncated_totals(self):
+        # Item 3: a per-project page of 100 merged as if it were the whole report loses the 101st lane.
+        report = agent_scores.compute_scores(self._lanes(101), now=NOW, days=30)
+        self.assertEqual(101, len(report['by_lane']))
+        page = agent_scores.filter_scores(report, lane=None, model=None, limit=100, offset=0)
+        merged_page = agent_scores.merge_project_scores(
+            [{'project': 'pp', 'scope': 'all', 'report': page}], now=NOW, days=30, limit=50, offset=100)
+        self.assertEqual((100, []), (merged_page['pagination']['total_lanes'],
+                                     [r['actor'] for r in merged_page['by_lane']]))
+
+        # A whole report keeps every lane, pair and model; the merged roll-up pages the merged lists.
+        whole = agent_scores.filter_scores(report, lane=None, model=None, full=True)
+        self.assertEqual((101, 101, 1), (len(whole['by_lane']), len(whole['by_lane_model']), len(whole['by_model'])))
+        self.assertEqual({'limit': None, 'offset': 0, 'total_lanes': 101, 'total_lane_models': 101,
+                          'total_models': 1, 'truncated': False}, whole['pagination'])
+        merged = agent_scores.merge_project_scores([{'project': 'pp', 'scope': 'all', 'report': whole}],
+                                                   now=NOW, days=30, limit=50, offset=100)
+        self.assertEqual(101, merged['pagination']['total_lanes'])
+        self.assertEqual(101, merged['pagination']['total_lane_models'])
+        self.assertEqual(['lane-100'], [r['actor'] for r in merged['by_lane']])
+        self.assertEqual(1, merged['by_lane'][0]['rounds']['tasks_delivered'])
+        found = agent_scores.merge_project_scores([{'project': 'pp', 'scope': 'all', 'report': whole}],
+                                                  now=NOW, days=30, lane='lane-100')
+        self.assertEqual(['lane-100'], [r['actor'] for r in found['by_lane']])
+        self.assertEqual(1, found['pagination']['total_lanes'])
+        # A whole report still filters by lane and model.
+        one = agent_scores.filter_scores(report, lane='lane-100', model=None, full=True)
+        self.assertEqual(['lane-100'], [r['actor'] for r in one['by_lane']])
+        self.assertEqual(['lane-100'], [r['actor'] for r in one['by_lane_model']])
+        self.assertEqual(['unspecified'], [r['model'] for r in one['by_model']])
+
+    def test_a_dated_clear_ends_a_model_and_earlier_records_keep_theirs(self):
+        # Item 4: clearing a model records WHEN, so an undeclared contribution between the clear and
+        # the next model is the unspecified bucket, and the records before the clear keep their model.
+        import http_auth
+        first = {'model': 'glm-5.4', 'normalized_model': 'glm-5.4', 'harness': 'claude-code',
+                 'first_seen_at': '2026-12-01T00:00:00Z'}
+        agent = {'id': 'agent_glm', 'actor': 'agent_glm', 'tool': 'claude-code', 'model': 'glm-5.4',
+                 'model_first_seen_at': '2026-12-01T00:00:00Z', 'model_history': [dict(first)]}
+        http_auth.Service._apply_agent_model(agent, None, '2026-12-03T00:00:00Z')
+        clear = {'model': None, 'normalized_model': None, 'harness': 'claude-code',
+                 'first_seen_at': '2026-12-03T00:00:00Z', 'cleared': True}
+        self.assertEqual([first, clear], agent['model_history'])
+        self.assertIsNone(agent['model'])
+        self.assertIsNone(agent['model_first_seen_at'])
+        # Clearing an already cleared agent adds nothing.
+        http_auth.Service._apply_agent_model(agent, None, '2026-12-03T01:00:00Z')
+        self.assertEqual([first, clear], agent['model_history'])
+        # A model set after the clear is a new first-seen date, not the old one.
+        http_auth.Service._apply_agent_model(agent, 'glm-5.4', '2026-12-05T00:00:00Z')
+        self.assertEqual('glm-5.4', agent['model'])
+        self.assertEqual('2026-12-05T00:00:00Z', agent['model_first_seen_at'])
+        self.assertEqual([first, clear, dict(first, first_seen_at='2026-12-05T00:00:00Z')], agent['model_history'])
+
+        def at(day):
+            return datetime(2026, 12, day, tzinfo=timezone.utc)
+
+        rows = [self._contribution('before', at(2)), self._contribution('during', at(4)),
+                self._contribution('after', at(6))]
+        res = agent_scores.compute_scores(rows, now=NOW, days=30, authority_state={'agents': {'agent_glm': agent}})
+        pairs = {(r['actor'], r['model']): r for r in res['by_lane_model']}
+        self.assertEqual({('agent_glm', 'glm-5.4'), ('agent_glm', 'unspecified')}, set(pairs))
+        self.assertEqual(2, pairs[('agent_glm', 'glm-5.4')]['rounds']['tasks_delivered'])
+        self.assertEqual(1, pairs[('agent_glm', 'unspecified')]['rounds']['tasks_delivered'])
+        self.assertEqual(1, pairs[('agent_glm', 'unspecified')]['model_sources']['agent-history'])
+        self.assertEqual('2026-12-03', pairs[('agent_glm', 'unspecified')]['model_first_seen_date'])
+        self.assertEqual(3, res['by_lane'][0]['rounds']['tasks_delivered'])
+        # An agent left cleared: a later undeclared contribution is unspecified by the dated clear.
+        left = dict(agent, model=None, model_first_seen_at=None, model_history=agent['model_history'][:2])
+        late = agent_scores.compute_scores([self._contribution('late', at(9))], now=NOW, days=30,
+                                           authority_state={'agents': {'agent_glm': left}})
+        self.assertEqual([('agent_glm', 'unspecified')], [(r['actor'], r['model']) for r in late['by_lane_model']])
+        self.assertEqual(1, late['by_lane_model'][0]['model_sources']['agent-history'])
+        # An agent that never had a model: the unspecified bucket, by today's registry (rule 3).
+        never = agent_scores.compute_scores([self._contribution('never', at(9))], now=NOW, days=30,
+                                            authority_state={'agents': {'agent_glm': dict(left, model_history=[])}})
+        self.assertEqual(1, never['by_lane_model'][0]['model_sources']['unspecified'])
+
+    def test_the_cache_expires_by_time_alone_and_on_a_membership_change(self):
+        # Item 5: in a one-day window a 23 h old delivery counts; two hours later it does not.
+        delivery = NOW - timedelta(hours=23)
+        rows = [self._contribution('t-1', delivery, lane='lane-a')]
+        run = FakeRun(rows)
+        agent = {'id': 'agent_x', 'actor': 'agent_x', 'tool': 'claude-code', 'model': 'glm-5.4',
+                 'model_first_seen_at': '2026-12-01T00:00:00Z', 'model_history': [], 'last_seen_at': iso(NOW)}
+        state = {'users': {'usr_a': {'id': 'usr_a', 'superuser': False}, 'usr_v': {'id': 'usr_v', 'superuser': False}},
+                 'sessions': {'sess_v': {'user_id': 'usr_v', 'last_used': iso(NOW)}},
+                 'credentials': {'cred_1': {'last_used': iso(NOW)}},
+                 'agents': {'agent_x': agent},
+                 'memberships': {'pp': {'usr_a': 'owner', 'usr_v': 'viewer'}},
+                 'coordinators': {}, 'audit': []}
+
+        def read(now, authority):
+            return agent_scores.cached_project_scores(self.root, self.project, run, now=now, days=1,
+                                                      authority_state=authority)
+
+        with self._generation():
+            first = read(NOW, state)
+            self.assertEqual(1, first['by_lane'][0]['rounds']['tasks_delivered'])
+            self.assertFalse(first['coverage']['cache_hit'])
+            soon = read(NOW + timedelta(seconds=30), state)
+            self.assertTrue(soon['coverage']['cache_hit'])
+            self.assertEqual(1, soon['by_lane'][0]['rounds']['tasks_delivered'])
+            later = read(NOW + timedelta(hours=2), state)
+            self.assertFalse(later['coverage']['cache_hit'])
+            self.assertEqual(0, later['by_lane'][0]['rounds']['tasks_delivered'])
+            # A clock that moved backwards past the computed moment is a miss too.
+            self.assertFalse(read(NOW, state)['coverage']['cache_hit'])
+            self.assertEqual(3, run.exports)
+            # The stamps every request rewrites are inputs of no score: the file is reused.
+            stamped = json.loads(json.dumps(state))
+            self.assertTrue(read(NOW, stamped)['coverage']['cache_hit'])
+            stamped['sessions']['sess_v']['last_used'] = iso(NOW + timedelta(seconds=1))
+            stamped['credentials']['cred_1']['last_used'] = iso(NOW + timedelta(seconds=1))
+            stamped['agents']['agent_x']['last_seen_at'] = iso(NOW + timedelta(seconds=1))
+            stamped['audit'].append({'at': iso(NOW)})
+            self.assertTrue(read(NOW, stamped)['coverage']['cache_hit'])
+            # A membership change without a tracker change is a miss.
+            no_viewer = json.loads(json.dumps(stamped))
+            no_viewer['memberships']['pp'].pop('usr_v')
+            changed = read(NOW, no_viewer)
+            self.assertFalse(changed['coverage']['cache_hit'])
+            self.assertTrue(read(NOW, no_viewer)['coverage']['cache_hit'])
+            self.assertEqual(4, run.exports)
+
+    def test_the_fold_stops_at_its_deadline_and_caches_nothing(self):
+        # Item 6: a read that runs out of its budget stops folding, and a stopped fold is never cached.
+        rows = self._lanes(200)
+        self.assertEqual(200, len(agent_scores.compute_scores(rows, now=NOW, days=30)['by_lane']))
+        with self.assertRaises(agent_scores.ScoresBudgetExceeded):
+            agent_scores.compute_scores(rows, now=NOW, days=30, deadline=time.monotonic() - 1)
+        run = FakeRun(rows)
+        with self._generation():
+            with self.assertRaises(agent_scores.ScoresBudgetExceeded):
+                agent_scores.cached_project_scores(self.root, self.project, run, now=NOW, days=30, budget_seconds=-1)
+            self.assertEqual([], list(self.cache.iterdir()) if self.cache.exists() else [])
+            whole = agent_scores.cached_project_scores(self.root, self.project, run, now=NOW, days=30,
+                                                       budget_seconds=30)
+            self.assertEqual(200, len(whole['by_lane']))
+
+    @unittest.skipIf(os.name != 'posix', 'POSIX directory descriptors')
+    def test_a_cache_directory_swapped_after_its_check_is_never_used(self):
+        # The name check and the atomic rename guard different operations: whatever is opened after
+        # the check must be the directory that was checked, and every later step must use that
+        # directory and not the name again.
+        outside = self.root / 'outside'
+        poison = agent_scores.compute_scores([], now=NOW, days=30)
+        poison['by_lane'] = [{'actor': 'poisoned-lane'}]
+        context = agent_scores._context_key(None, None, None, self.project.name)
+        payload = agent_scores._cache_bytes(poison, 'a' * 32, 30, context=context)
+        for swap in ('symlink', 'directory'):
+            outside.mkdir()
+            (outside / agent_scores.CACHE_FILE).write_bytes(payload)
+            self.cache.mkdir(parents=True)
+            moved = self.project / ('moved-' + swap)
+            real_lstat, real_path_lstat = os.lstat, Path.lstat
+            swapped = []
+
+            def swap_after_check(path):
+                # The first no-follow look at the cache name is the check; the name changes right after it.
+                if not swapped and str(path) == str(self.cache):
+                    swapped.append(True)
+                    os.rename(str(self.cache), str(moved))
+                    if swap == 'symlink':
+                        os.symlink(str(outside), str(self.cache))
+                    else:
+                        os.rename(str(outside), str(self.cache))
+
+            def racing_lstat(path, *args, **kwargs):
+                info = real_lstat(path, *args, **kwargs)
+                swap_after_check(path)
+                return info
+
+            def racing_path_lstat(path):
+                info = real_path_lstat(path)
+                swap_after_check(path)
+                return info
+
+            run = FakeRun(self._lanes(1))
+            with self._generation(), mock.patch.object(os, 'lstat', racing_lstat), \
+                    mock.patch.object(Path, 'lstat', racing_path_lstat):
+                res = agent_scores.cached_project_scores(self.root, self.project, run, now=NOW, days=30)
+            self.assertEqual([True], swapped)
+            self.assertNotIn('poisoned-lane', json.dumps(res))
+            self.assertEqual(['lane-000'], [r['actor'] for r in res['by_lane']])
+            # Nothing was served from or written to the directory that took the name.
+            used = outside if swap == 'symlink' else self.cache
+            self.assertEqual([agent_scores.CACHE_FILE], sorted(p.name for p in used.iterdir()))
+            self.assertEqual(payload, (used / agent_scores.CACHE_FILE).read_bytes())
+            self.assertEqual(1, run.exports)
+            shutil.rmtree(str(moved), ignore_errors=True)
+            if swap == 'symlink':
+                os.unlink(str(self.cache))
+            shutil.rmtree(str(self.cache), ignore_errors=True)
+            shutil.rmtree(str(outside), ignore_errors=True)
 
 
 if __name__ == '__main__':
