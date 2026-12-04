@@ -1813,6 +1813,39 @@ def pin_tool_model(payload,std_extracted):
     return std_extracted.get('declared_tool'),std_extracted.get('declared_model')
 
 
+def scores_nudges(authority_state, project_name):
+    """The project's stalled-prompt nudges as the fold and the cache's context digest read them
+    (kittrial-5bb.650.4): the five fields a nudge is judged and keyed by, and nothing else.
+
+    The ONE normalization of a nudge record for a scores read, on the endpoint and in the web
+    service alike, so a snapshot is cached under the same nudges it was folded with. A document
+    that holds no list for the project has none.
+    """
+    held = authority_state.get('nudges') if isinstance(authority_state, dict) else None
+    raw = held.get(project_name) if isinstance(held, dict) else None
+    return [
+        {'actor': n.get('lane') or n.get('actor'), 'reason': n.get('reason'),
+         'created_at': n.get('created_at'), 'project_id': n.get('project_id', project_name),
+         'id': n.get('id')}
+        for n in (raw if isinstance(raw, list) else ()) if isinstance(n, dict)
+    ]
+
+
+def scores_fold_context(authority_state, project_name, operators, authority_clock=None):
+    """The fold's non-tracker inputs for ``project_name``, as a scores read hands them to
+    ``agent_scores`` (kittrial-5bb.650.4 Slice 2): ``authority_state``, the project's ``nudges``
+    and the ``coordinators`` set, in the shape ``cached_project_scores`` and
+    ``read_warm_project_scores`` take them.
+
+    The brief's warm read is judged by the same digest a scores read caches under, so it must be
+    handed the same three inputs. Whoever asks builds them from the same sources as the fold: the
+    authority document the fold judged, the host's operators and the request's clock.
+    """
+    return {'authority_state': authority_state,
+            'nudges': scores_nudges(authority_state, project_name),
+            'coordinators': _scores_coordinators(operators, authority_state, project_name, authority_clock)}
+
+
 def execute(path,actor,action,args,attachments,run,*,operators=None,verifiers=None,review_writes=None,
             independent_approval=False,coordinator_writes=False,owners=None,verified_web_authority=False,
             lanes_scope='all',provenance_writes=True,identity_names=None,comment_authority=None,

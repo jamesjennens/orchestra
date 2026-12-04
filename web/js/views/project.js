@@ -612,6 +612,185 @@ export async function lanesPage(ctx, { pid }) {
     lanesPanel(ctx, project));
 }
 
+// -- agent scores on their own page (kittrial-5bb.650.4 Slice 2). ONE read answers the three tables
+// (per lane, per (lane, model), per model): GET /v1/projects/<pid>/scores. No number is computed
+// here, the same rule as the lanes board: an unassessed contribution reads as unassessed, never
+// as a held claim, and the time window is this page's argument, travelling with every read.
+export const SCORE_WINDOWS = [['7', '7d'], ['30', '30d'], ['90', '90d'], ['all', 'all']];
+export const SCORE_DEFAULT_DAYS = '30';
+export const SCORE_PAGE = 100;
+
+// One column: [key, short label]. Keys resolve through scoreCellValue against one server row.
+export const SCORE_COLUMNS = [
+  ['tasks_delivered', 'Delivered'], ['tasks_approved', 'Approved'], ['mean_rounds', 'Rounds avg'],
+  ['first_round_approval_rate', 'First-round ok'], ['blocking_received', 'Blocking recv.'], ['note_received', 'Notes recv.'],
+  ['blocking_raised', 'Blocking raised'], ['reviews_completed', 'Reviews'],
+  ['honest_rate', 'Honest rate'], ['unassessed_count', 'Unassessed'],
+  ['median_reply', 'Median reply'], ['own_move_stalls_total', 'Own-move stalls'], ['waiting_on_others_overdue', 'Overdue waits'],
+];
+
+export function scoreCellValue(row, key) {
+  const rounds = (row && row.rounds) || {};
+  const builder = (row && row.builder_findings) || {};
+  const reviewer = (row && row.reviewer_findings) || {};
+  const honest = (row && row.honest_totals) || {};
+  const turnaround = (row && row.turnaround) || {};
+  const stalls = (row && row.stalls) || {};
+  switch (key) {
+    case 'tasks_delivered': return rounds.tasks_delivered;
+    case 'tasks_approved': return rounds.tasks_approved;
+    case 'mean_rounds': return rounds.mean_rounds;
+    case 'first_round_approval_rate': return rounds.first_round_approval_rate;
+    case 'blocking_received': return builder.blocking_received;
+    case 'note_received': return builder.note_received;
+    case 'blocking_raised': return reviewer.blocking_raised;
+    case 'reviews_completed': return reviewer.reviews_completed;
+    case 'honest_rate': return honest.honest_rate;
+    case 'unassessed_count': return honest.unassessed_count;
+    // The lane's own reply time: verdict to next round where it has samples, else delivery to verdict.
+    case 'median_reply': {
+      const v = turnaround.verdict_to_next_round || {};
+      const d = turnaround.delivery_to_verdict || {};
+      if (v.count > 0 && v.median_seconds != null) return v.median_seconds;
+      return (d.count > 0 && d.median_seconds != null) ? d.median_seconds : null;
+    }
+    case 'own_move_stalls_total': return stalls.own_move_stalls_total;
+    case 'waiting_on_others_overdue': return stalls.waiting_on_others_overdue;
+    case 'actor_count': return row.actor_count;
+    case 'harness': return row.harness;
+    case 'first_seen': return row.model_first_seen_date || null;
+    default: return null;
+  }
+}
+
+export function scoreCellText(key, value) {
+  if (value === null || value === undefined) return '—';
+  switch (key) {
+    case 'honest_rate':
+    case 'first_round_approval_rate': return (Math.round(value * 1000) / 10) + '%';
+    case 'median_reply': return ageText(value);
+    case 'harness': return String(value);
+    default: return String(value);
+  }
+}
+
+// The scope sentence in the lanes board's words, for scores: what this reader may see, and why.
+export function scoresScopeSentence(data) {
+  if (data.scope === 'own') {
+    return 'You see your own lanes; installation operators, project owners and coordinators, and agents with a coordinator grant see every lane.';
+  }
+  if (data.scope_basis === 'operator') return 'You see every lane: you are an installation operator.';
+  if (data.scope_basis === 'project-role') {
+    if (data.scope_role && data.scope_role !== 'coordinator' && data.scope_role !== 'owner') return 'You see every lane.';
+    return 'You see every lane: your role in this project is ' + String(data.scope_role || '') + '.';
+  }
+  if (data.scope_basis === 'superuser') return 'You see every lane: you are a superuser, who may coordinate every project.';
+  if (data.scope_basis === 'coordinator-grant') return 'You see every lane: this agent holds a coordinator grant in this project.';
+  return 'You see every lane.';
+}
+
+export function scoresPanel(ctx, project) {
+  const pid = project.id;
+  const panel = h('section', { class: 'panel', 'data-panel': 'scores', 'aria-label': 'Scores' });
+  const state = { days: SCORE_DEFAULT_DAYS, q: '' };
+  // Each read is numbered; only the newest one's answer is shown (a window changed mid-read).
+  let reads = 0;
+  let latest = null;
+  const head = () => h('div', { class: 'panel-head' },
+    h('h2', { class: 'small', id: 'scores-heading' }, 'Scores'),
+    h('span', { class: 'small muted hide-narrow' }, 'What each lane and each model delivered, how many rounds it took, what reviewers found, whether the claims held, how fast each replied and where each stalled: all from one read on the server.'));
+  // The window is redrawn with the tables after every read, so the pressed state comes from `state`.
+  const windowSeg = () => h('div', { class: 'seg', role: 'group', 'aria-label': 'Time window' },
+    SCORE_WINDOWS.map(([value, label]) => h('button', { type: 'button', 'data-window': value,
+      'aria-pressed': String(value === state.days), onclick: () => {
+        if (state.days === value) return;
+        state.days = value;
+        draw();
+      } }, label)));
+  const filterInput = h('input', { type: 'search', placeholder: 'Filter by lane or model', 'aria-label': 'Filter scores', 'data-filter': 'scores' });
+  filterInput.addEventListener('input', () => { state.q = filterInput.value; if (latest) render(latest); });
+  const firstCell = (kind, row) => {
+    if (kind === 'lane') {
+      return [h('div', { class: 'title' }, row.actor), h('div', { class: 'sub' }, 'lane')];
+    }
+    if (kind === 'pair') {
+      return [h('div', { class: 'title' }, row.model), h('div', { class: 'sub' }, 'lane ' + row.actor)];
+    }
+    return [h('div', { class: 'title' }, row.model), h('div', { class: 'sub' }, row.actor_count + (row.actor_count === 1 ? ' lane' : ' lanes'))];
+  };
+  const table = (name, title, lede, rows, kind) => {
+    const header = h('thead', null, h('tr', null, h('th', { scope: 'col' }, kind === 'lane' ? 'Lane' : 'Model'),
+      SCORE_COLUMNS.map(([key, label]) => h('th', { scope: 'col', class: 'num' }, label))));
+    const body = h('tbody', null, rows.map((row) => h('tr', { 'data-score-row': kind === 'pair' ? row.actor + '::' + row.model : (row.actor || row.model) },
+      h('td', null, firstCell(kind, row)),
+      SCORE_COLUMNS.map(([key]) => h('td', { class: 'num', 'data-col': key }, scoreCellText(key, scoreCellValue(row, key)))))));
+    const content = rows.length
+      ? h('div', { class: 'table-wrap' }, h('table', null, header, body))
+      : empty(kind === 'lane' ? 'No scored lanes yet' : 'No scored models yet',
+        'A lane appears here once it delivers, reviews, answers or declares a wait in this window.');
+    return h('section', { class: 'stack', 'data-scores-table': name, 'aria-label': title },
+      h('h3', null, title), lede ? h('p', { class: 'small muted' }, lede) : null, content);
+  };
+  function render(data) {
+    const cov = data.coverage || {};
+    // The filter is a lane's actor (whole or id prefix) or a model name (part of it), on the rows shown.
+    const matches = (row) => !state.q.trim()
+      || matchesEntityFilter(state.q, { names: [row.model], ids: [row.actor, row.model] });
+    const lanes = (data.by_lane || []).filter(matches);
+    const pairs = (data.by_lane_model || []).filter(matches);
+    const models = (data.by_model || []).filter(matches);
+    const windowWords = data.window_days == null ? 'all time' : String(data.window_days) + ' days';
+    const banner = h('div', { class: 'banner info', role: 'note', 'data-scores-scope': data.scope },
+      scoresScopeSentence(data), ' Window: ', windowWords, '. ',
+      'Coverage: ', String(cov.tasks == null ? 0 : cov.tasks), ' tasks, ', String(cov.comments == null ? 0 : cov.comments), ' comments',
+      cov.malformed_records ? ', ' + cov.malformed_records + ' skipped as malformed' : '',
+      cov.unreadable_count ? ', ' + cov.unreadable_count + ' unreadable' : '', '.');
+    panel.replaceChildren(head(), windowSeg(),
+      h('div', { class: 'filters' }, filterInput),
+      banner,
+      table('lanes', 'By lane', 'One row per lane (actor).', lanes, 'lane'),
+      table('lane_models', 'By lane and model', 'One row per (lane, model): a lane that switched models is measured under both.', pairs, 'pair'),
+      table('models', 'By model', 'One row per model across the lanes that used it.', models, 'model'));
+  }
+  async function draw() {
+    const asked = ++reads;
+    panel.setAttribute('aria-busy', 'true');
+    let data;
+    try {
+      data = await ctx.api.scores(pid, { days: state.days, limit: SCORE_PAGE });
+    } catch (error) {
+      if (asked !== reads) return;
+      panel.removeAttribute('aria-busy');
+      // A server older than this route answers 404/501: the page then says so and offers nothing else.
+      if ([404, 501].includes(error.status)) { panel.replaceChildren(head(), empty('Scores are not served here', 'This service has no scores read for this project.')); return; }
+      panel.replaceChildren(head(), windowSeg(), errorState(error, draw));
+      return;
+    }
+    if (asked !== reads) return;
+    panel.removeAttribute('aria-busy');
+    latest = data;
+    render(data);
+  }
+  draw();
+  return panel;
+}
+
+export async function scoresPage(ctx, { pid }) {
+  const project = await load(ctx, pid);
+  if (project.usable === false) {
+    return h('div', { class: 'stack' },
+      pageHead({ crumbs: crumbs(ctx, project, 'Scores'), title: 'Scores' }),
+      archivedBanner(project),
+      unusableBanner(project));
+  }
+  return h('div', { class: 'stack' },
+    pageHead({ crumbs: crumbs(ctx, project, 'Scores'), title: 'Scores',
+      lede: 'How each lane and each model delivers, reviews, answers and stalls.' }),
+    archivedBanner(project),
+    unusableBanner(project),
+    scoresPanel(ctx, project));
+}
+
 // The Tasks page's review-state filter, and the status filter's URL words (kittrial-5bb.522 slice 1).
 export const TASK_REVIEW_FILTERS = [['', 'Any review state'], ['awaiting-review', 'Awaiting review'], ['changes-requested', 'Changes requested'], ['approved', 'Approved · not integrated'], ['withdrawn', 'Withdrawn'], ['superseded', 'Superseded'], ['none', 'No contribution']];
 // A Map, not an object: `?status=constructor` is no status word (an object would answer with its inherited member).

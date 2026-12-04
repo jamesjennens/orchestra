@@ -1,7 +1,7 @@
 import { h, time, confirmDialog, shortSha, toast } from '../dom.js';
 import { markdown } from '../md.js';
 import { pageHead, reviewChip, statusChip, priority, empty, field, setFieldError, formValues, act, describe, errorState, actorWords, durationSince } from '../ui.js';
-import { canWrite, canApprove, isOwner } from './project.js';
+import { canWrite, canApprove, isOwner, ageText } from './project.js';
 import { lifecyclePanel } from './lifecycle.js';
 import { taskFilesPanel } from './taskFiles.js';
 import { childForm } from './children.js';
@@ -1018,6 +1018,18 @@ function deliverForm(ctx, pid, tid, previous, openCount, review, delivered) {
 }
 
 
+// The compact score line of one roster candidate (kittrial-5bb.650.4 Slice 2), in the server's
+// words: the summary the roster attached (`score_summary`, 30 days) or nothing. An unassessed
+// contribution reads `unassessed`, never as a held claim; the page computes no number of its own.
+export function scoreLineText(summary) {
+  if (!summary || typeof summary !== 'object') return null;
+  const dash = (v) => (v === null || v === undefined ? '—' : String(v));
+  const reply = summary.median_reply_s === null || summary.median_reply_s === undefined ? '—' : ageText(Number(summary.median_reply_s));
+  return `model ${summary.model || 'unspecified'} · rounds avg ${dash(summary.rounds_avg)} · ${Number(summary.tasks_approved) || 0} approved · `
+    + `honest ${summary.honest_claims || 'unassessed'} · blocking/round ${dash(summary.blocking_per_round)} · median reply ${reply} · `
+    + `${Number(summary.recent_stalls) || 0} own-move stalls (30 days)`;
+}
+
 export function assignmentForm(ctx, pid, tid, task) {
   const form = h('form', { class: 'form', novalidate: true });
   const feedback = h('p', { role: 'status', class: 'small muted' }, 'Load the current project roster to assign this task.');
@@ -1025,11 +1037,31 @@ export function assignmentForm(ctx, pid, tid, task) {
   let complete = false;
   let unknown = null;
   const holder = field({ id: 'assignee', label: 'Assign to', type: 'select', options: [['', 'Unassigned']] });
+  // One line under the choice: the chosen candidate's compact score (from the same roster read), or why none.
+  const scoreLine = h('p', { class: 'small muted', 'data-score-summary': 'true', role: 'status', hidden: true });
+  const scoreNote = h('p', { class: 'small muted', 'data-score-note': 'true', hidden: true });
+  let roster = [];
+  let scored = false;
+  function showScore() {
+    const select = form.querySelector('select');
+    const chosen = roster.find((actor) => actor.actor === select.value);
+    scoreLine.hidden = true; scoreNote.hidden = true;
+    if (!chosen) return;
+    const text = scoreLineText(chosen.score_summary);
+    if (text) {
+      scoreLine.textContent = `${chosen.name} (${chosen.actor}) — ${text}`;
+      scoreLine.hidden = false;
+    } else if (scored) {
+      scoreNote.textContent = `${chosen.name} (${chosen.actor}) — no scored activity in the last 30 days.`;
+      scoreNote.hidden = false;
+    }
+  }
+  holder.querySelector('select').addEventListener('change', showScore);
   const reason = field({ id: 'reason', label: 'Reason', type: 'textarea', rows: 3, required: true, maxlength: 1000 });
   const reviewOverride = h('input', { id: 'allow_pending_review', type: 'checkbox' });
   const slotOverride = h('input', { id: 'allow_held_slot', type: 'checkbox' });
   const submit = h('button', { type: 'submit', class: 'primary', disabled: true }, 'Assign task');
-  form.append(rosterButton, holder, reason,
+  form.append(rosterButton, holder, scoreLine, scoreNote, reason,
     h('label', null, reviewOverride, ' Allow changing a holder with pending review; review items stay open'),
     h('label', null, slotOverride, ' Allow changing a holder who holds this task’s merge slot; the slot stays held'),
     feedback, submit);
@@ -1038,16 +1070,20 @@ export function assignmentForm(ctx, pid, tid, task) {
     try {
       const actors = []; const seen = new Set(); let cursor = null;
       do {
-        const page = await ctx.api.assignmentRoster(pid, { limit: 100, ...(cursor ? { cursor } : {}) });
+        // The same query on every page (the cursor is bound to it): scores ride along once.
+        const page = await ctx.api.assignmentRoster(pid, { limit: 100, include_scores: 'true', ...(cursor ? { cursor } : {}) });
         if (!Array.isArray(page.items) || page.more && !page.next_cursor) throw new Error('The project roster is incomplete.');
         actors.push(...page.items); cursor = page.next_cursor;
         if (cursor && seen.has(cursor)) throw new Error('The project roster did not advance.');
         if (cursor) seen.add(cursor);
+        scored = scored || page.scores_window_days != null;
       } while (cursor);
       const select = form.querySelector('select');
       select.replaceChildren(h('option', { value: '' }, 'Unassigned'), ...actors.map(actor => h('option', { value: actor.actor }, `${actor.name} (${actor.actor})`)));
       if (task.assignee && actors.some(actor => actor.actor === task.assignee)) select.value = task.assignee;
+      roster = actors;
       complete = true; feedback.textContent = 'Changing the assignee grants no access. Current eligibility and the holder are checked when you submit.';
+      showScore();
     } catch (error) { feedback.textContent = error.message; }
     finally { rosterButton.disabled = false; submit.disabled = !complete; }
   });
