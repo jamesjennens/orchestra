@@ -287,6 +287,7 @@ out.invites = {
     noPrefix: await runFilter(invFilter, bareInv, invRows),
     hex4: await runFilter(invFilter, bareInv.slice(0, 4), invRows),
     hex2: await runFilter(invFilter, bareInv.slice(0, 2), invRows),
+    byUsernameFragment: await runFilter(invFilter, '58', invRows), // Matches nora583 by username.
     cleared: await runFilter(invFilter, '', invRows),
   } : null,
 };
