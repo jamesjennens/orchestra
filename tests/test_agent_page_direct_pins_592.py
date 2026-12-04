@@ -61,7 +61,7 @@ class DirectPins(attention.EndpointAttentionTests):
         snapshot = self.snapshot()
         admin_id = self.service.authenticate(self.admin).user_id
 
-        def demote(project_ids):
+        def demote(project_ids, **kwargs):
             with self.service.store.lock:
                 self.service.state['users'][admin_id]['superuser'] = False
             return {pid: snapshot for pid in project_ids}
@@ -77,7 +77,7 @@ class DirectPins(attention.EndpointAttentionTests):
         self.assertEqual(200, worked.status, worked.data)
         snapshot = self.snapshot()
         with patch.object(self.backend, 'agent_page_direct', create=True,
-                          side_effect=lambda pids: {pid: snapshot for pid in pids}):
+                          side_effect=lambda pids, **kw: {pid: snapshot for pid in pids}):
             answer = self.page()
         self.assertEqual(200, answer.status, answer.data)
         self.assertEqual([], self.work_calls())
@@ -86,8 +86,8 @@ class DirectPins(attention.EndpointAttentionTests):
         self.assertEqual(counts(worked.data), counts(answer.data))
 
     def test_a_failed_or_empty_direct_read_falls_back_visibly(self):
-        for name, effect in (('raises', RuntimeError('dolt went away')), ('answers none', lambda pids: {}),
-                             ('answers None', lambda pids: {pid: None for pid in pids})):
+        for name, effect in (('raises', RuntimeError('dolt went away')), ('answers none', lambda pids, **kw: {}),
+                             ('answers None', lambda pids, **kw: {pid: None for pid in pids})):
             with self.subTest(name), \
                     patch.object(self.backend, 'agent_page_direct', create=True, side_effect=effect):
                 answer = self.page()
@@ -204,6 +204,92 @@ class DirectPins(attention.EndpointAttentionTests):
         with patch.object(direct, 'direct_candidates', return_value={}) as spy:
             self.backend._direct_candidates([self.project])
         spy.assert_called_once_with(Path(self.backend.root), [self.project])
+
+    # -- r7 (codexrev on r6, 01a2436a) ------------------------------------------------------------------------------
+    def _seed(self, pid, guard):
+        import agent_page_direct as direct
+        path = admin.project_dir(Path(self.backend.root), pid)
+        fingerprint = direct.context_fingerprint(Path(self.backend.root), path)
+        if guard is not None:
+            direct.write_index(path, direct.new_index('%s_db' % pid, '2026-12-04 10:00:00.0', ['%s-kept' % pid],
+                                                      guard, fingerprint))
+        return path, fingerprint
+
+    def test_an_incomplete_direct_snapshot_keeps_the_index_and_the_page_says_so(self):
+        # complete-means-complete (codexrev 2): a queue truncated at the service's bound is complete:false; its kept
+        # ids are a part, so the index is NOT replaced from it, and the page says complete:false.
+        import agent_page_direct as direct
+        guard = {'cn': 2, 'cx': 7, 'ln': 0, 'lx': 0}
+        path, fingerprint = self._seed(self.project, guard)
+        before = (path / direct.INDEX_NAME).read_bytes()
+        answer = {'_/clock': [{'t': '2026-12-04 17:00:00.000000'}], '%s/guard' % self.project: [dict(guard)],
+                  '%s/rows' % self.project: []}
+        partial = {'items': [], 'complete': False, 'warnings': []}
+        with patch.object(direct, 'direct_candidates',
+                          return_value={self.project: (path, '%s_db' % self.project, fingerprint)}), \
+                patch.object(direct, 'run_batch', return_value=answer), \
+                patch.object(self.backend, '_direct_snapshot', return_value=(partial, [])):
+            got = self.backend.agent_page_direct([self.project])
+        self.assertIs(False, got[self.project]['complete'])
+        self.assertEqual(before, (path / direct.INDEX_NAME).read_bytes())
+        with patch.object(self.backend, 'agent_page_direct', create=True,
+                          side_effect=lambda pids, **kw: {pid: dict(partial) for pid in pids}):
+            answer = self.page()
+        self.assertEqual(200, answer.status, answer.data)
+        self.assertIs(False, answer.data['complete'])
+
+    def test_one_dolt_process_a_page_even_when_an_index_must_be_rebuilt(self):
+        # server-identity-and-batches (codexrev 9, PM a): a guard mismatch, or a project with no index, used to start
+        # a SECOND dolt client to prepare the rebuild. Its clock and guard now come from the one batch.
+        import agent_page_direct as direct
+        beta = self.create_project(self.admin, 'Beta')
+        gamma = self.create_project(self.admin, 'Gamma')
+        guard = {'cn': 2, 'cx': 7, 'ln': 0, 'lx': 0}
+        paths = {self.project: self._seed(self.project, guard), beta: self._seed(beta, guard), gamma: self._seed(gamma, None)}
+        candidates = {pid: (path, '%s_db' % pid, fp) for pid, (path, fp) in paths.items()}
+        moved = dict(guard, cn=3)
+        answer = {'_/clock': [{'t': '2026-12-04 17:00:00.000000'}],
+                  '%s/guard' % self.project: [dict(guard)], '%s/rows' % self.project: [],
+                  '%s/guard' % beta: [moved], '%s/rows' % beta: [], '%s/guard' % gamma: [dict(guard)]}
+        batches = []
+        prepared = {}
+        with patch.object(direct, 'direct_candidates', return_value=candidates), \
+                patch.object(direct, 'run_batch', side_effect=lambda root, sql, **k: batches.append(sql) or answer):
+            got = self.backend.agent_page_direct([self.project, beta, gamma], prepared=prepared)
+        self.assertEqual(1, len(batches))
+        self.assertIsNotNone(got[self.project])
+        self.assertIsNone(got[beta])
+        self.assertIsNone(got[gamma])
+        self.assertEqual({beta, gamma}, set(prepared))
+        for pid in (beta, gamma):
+            self.assertIn("'%s/guard'" % pid, batches[0])
+            self.assertEqual('2026-12-04 17:00:00.000000', prepared[pid][3])
+        self.assertEqual([moved], prepared[beta][4])
+        self.assertNotIn("'%s/rows'" % gamma, batches[0])          # no index: its guard only, never its rows
+        # the page then prepares nothing more: no second batch
+        with patch.object(self.backend, 'agent_page_prepare', create=True,
+                          side_effect=AssertionError('no second dolt client on a page')), \
+                patch.object(direct, 'direct_candidates', return_value=candidates), \
+                patch.object(direct, 'run_batch', side_effect=lambda root, sql, **k: batches.append(sql) or answer):
+            batches.clear()
+            self.page()
+        self.assertEqual(1, len(batches))
+
+    def test_no_rebuild_preparation_off_linux(self):
+        # codexrev SHOULD: the Linux-only decision covers the rebuild preparation too.
+        import agent_page_direct as direct
+        path, fingerprint = self._seed(self.project, None)
+        calls = []
+        with patch.object(http_service.sys, 'platform', 'win32'), \
+                patch.object(direct, 'direct_candidates',
+                             return_value={self.project: (path, '%s_db' % self.project, fingerprint)}), \
+                patch.object(direct, 'run_batch', side_effect=lambda *a, **k: calls.append(a) or {}):
+            prepared = {}
+            self.backend.agent_page_direct([self.project], prepared=prepared)
+            self.assertEqual({}, self.backend.agent_page_prepare([self.project]))
+            self.page()
+        self.assertEqual({}, prepared)
+        self.assertEqual([], calls)
 
 
 for name in unittest.defaultTestLoader.getTestCaseNames(attention.EndpointAttentionTests):
