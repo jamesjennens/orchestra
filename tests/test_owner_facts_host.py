@@ -67,6 +67,22 @@ class HostOwnerFactsTests(unittest.TestCase):
         self.enroll(scope='owner-facts', revoke=True)
         self.assertEqual(403, self.request().get('owner_facts_status'))
 
+    def test_n6_host_read_limits_task_links_to_the_enrolled_project(self):
+        import owner_ledger
+
+        self.enroll(scope='owner-facts')
+        visible = {'project_id': 'north', 'task_id': 'north-fixture'}
+        hidden = {'project_id': 'south', 'task_id': 'south-fixture'}
+        with self.service.store.lock, owner_ledger.transaction(self.service.store, write=True, initialize=True) as db:
+            owner_ledger.insert(db, ('north', 'fixture-subject'), {
+                'type': 'fact', 'stated_on': '2026-12-03', 'statement': 'Synthetic fixture.',
+                'links': [visible, hidden],
+            }, ('fixture-recorder', 'Fixture recorder'), '2026-12-03T00:00:00Z', status='current')
+        result = self.request()
+        self.assertEqual(0, result['returncode'], result['stderr'])
+        item, = json.loads(result['stdout'])['items']
+        self.assertEqual([visible], item['links'])
+
     def test_signed_service_rechecks_owner_scope_and_actor(self):
         wire = {'project': 'north', 'actor': 'worker-north', 'principal': 'lane:north',
                 'projects': ['north'], 'scope': 'owner-facts', 'payload': {}}

@@ -58,3 +58,29 @@ class OwnerLedgerConnectionTests(unittest.TestCase):
                 self.fail('A missing ledger was opened')
         self.assertEqual(503, error.exception.status)
         self.assertFalse(self.store.records.path.exists())
+
+    def test_symlinked_owner_sidecar_is_refused(self):
+        with self.store.lock, owner_ledger.transaction(self.store, write=True, initialize=True):
+            pass
+        sidecar = self.store.records.path
+        target = sidecar.with_name('original.sqlite')
+        sidecar.rename(target)
+        try:
+            sidecar.symlink_to(target)
+        except (NotImplementedError, OSError):
+            self.skipTest('Symlink creation is unavailable')
+        with self.store.lock, self.assertRaises(HttpError) as error:
+            with owner_ledger.transaction(self.store):
+                pass
+        self.assertEqual(503, error.exception.status)
+
+    def test_store_rejects_a_different_valid_owner_ledger(self):
+        other = Store(self.store.path.with_name('other-state.json'))
+        for store in (self.store, other):
+            with store.lock, owner_ledger.transaction(store, write=True, initialize=True):
+                pass
+        other.records.path.replace(self.store.records.path)
+        with self.store.lock, self.assertRaises(HttpError) as error:
+            with owner_ledger.transaction(self.store):
+                pass
+        self.assertEqual(503, error.exception.status)
