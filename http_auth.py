@@ -1363,7 +1363,7 @@ class Service:
             return False
         return self._raw_now() - float(issued_raw) >= float(lifetime)
 
-    def _credential_expired(self, credential, moment):
+    def _credential_expired(self, credential, moment, *, raw_moment=None):
         """Agent deadlines belong to the key; worker/legacy clock rules stay unchanged.
 
         Older kits cap issued_raw with their own fixed30-day rule. A longer-lived agent
@@ -1386,7 +1386,8 @@ class Service:
                 if any(isinstance(x, bool) or not isinstance(x, (int, float)) or
                        not math.isfinite(x) for x in values):
                     return True
-                return moment >= values[0] or self._raw_now() >= values[1]
+                raw_now = self._raw_now() if raw_moment is None else raw_moment
+                return moment >= values[0] or raw_now >= values[1]
             except (TypeError, ValueError, OverflowError):
                 return True
         return self._expired(moment, expires_at=credential.get('expires_at'),
@@ -2846,10 +2847,11 @@ class Service:
             return raw
         return min(float(raw), cap)
 
-    def agent_credential_expiry_view(self, credential, moment=None):
+    def agent_credential_expiry_view(self, credential, moment=None, *, working=None, raw_moment=None):
         """Secret-free expiry metadata, also safe for a project's owner controls."""
         moment = self._expiry_now() if moment is None else moment
-        working = self._credential_live(credential, moment)
+        if working is None:
+            working = self._credential_live(credential, moment, raw_moment=raw_moment)
         expires = self.credential_effective_expiry(credential)
         deadline = expires if isinstance(expires, (int, float)) and \
             not isinstance(expires, bool) else None
@@ -2857,14 +2859,15 @@ class Service:
         if credential.get('agent_id') and 'agent_raw_expires_at' in credential and working:
             raw = self.credential_effective_raw_expiry(credential)
             if isinstance(raw, (int, float)) and not isinstance(raw, bool):
-                raw_remaining = raw - self._raw_now()
+                raw_now = self._raw_now() if raw_moment is None else raw_moment
+                raw_remaining = raw - raw_now
                 remaining = raw_remaining if remaining is None else min(remaining, raw_remaining)
         return {'id': credential['id'],
                 'expires_at': now_iso(deadline) if deadline is not None else None,
                 'working': bool(working), 'revoked': bool(credential.get('revoked')),
                 'expires_soon': bool(working and remaining is not None and remaining <= 7 * 86400)}
 
-    def credential_view(self, credential, moment=None):
+    def credential_view(self, credential, moment=None, *, working=None, raw_moment=None):
         view = {'id': credential['id'], 'project': credential['project_id'],
                 'agent': credential.get('agent_id'),
                 'label': credential['label'], 'scopes': list(credential['scopes']),
@@ -2872,7 +2875,8 @@ class Service:
                 'created_at': credential['created_at'], 'last_used': credential.get('last_used'),
                 'expires_at': now_iso(credential['expires_at'])}
         if credential.get('agent_id'):
-            view.update(self.agent_credential_expiry_view(credential, moment=moment))
+            view.update(self.agent_credential_expiry_view(
+                credential, moment=moment, working=working, raw_moment=raw_moment))
         # A waived name is shown as allowed, by whom and when (kittrial-5bb.188 item 4): it is
         # not colliding and it does write. Never actor_rows_checked: the two are distinct.
         if isinstance(credential.get('actor_waived'), dict):
@@ -3419,10 +3423,12 @@ class Service:
         return [c for c in self.state['credentials'].values()
                 if c.get('agent_id') == agent['id']]
 
-    def _credential_live(self, credential, moment=None):
+    def _credential_live(self, credential, moment=None, *, raw_moment=None):
         """Whether a credential still works: not revoked, and not expired on either clock."""
         moment = self._expiry_now() if moment is None else moment
-        return not credential.get('revoked') and not self._credential_expired(credential, moment)
+        if raw_moment is None:
+            return not credential.get('revoked') and not self._credential_expired(credential, moment)
+        return not credential.get('revoked') and not self._credential_expired(credential, moment, raw_moment=raw_moment)
 
     def _scope_names(self, scopes):
         """A caller's list of scopes as a tuple in the order given, or None when none was sent.
@@ -3525,15 +3531,15 @@ class Service:
             self.state['credentials'].pop(credential['id'], None)
             self.state['credential_tokens'].pop(credential.get('token_hash'), None)
 
-    def _wake_credential_snapshot(self, agent, rows, moment):
-        """Build ONE consistent wake-status credential snapshot from the same rows shown on the card (r10 PM-2 / R1)."""
+    def _wake_credential_snapshot(self, agent, liveness, moment):
+        """Build ONE consistent wake-status credential snapshot reusing per-key liveness decisions (r11 r10-wake-liveness)."""
         creds = []
-        for raw in rows:
+        for raw, is_live in liveness:
             if not isinstance(raw, dict):
                 continue
             item = {
                 'id': raw.get('id'),
-                'working': bool(self._credential_live(raw, moment)),
+                'working': bool(is_live),
                 'revoked': bool(raw.get('revoked')),
                 'expires_at': self.credential_effective_expiry(raw),
             }
@@ -3547,17 +3553,24 @@ class Service:
             'credentials': creds,
         }
 
-    def _agent_credentials_shown(self, agent, moment=None, *, wake_snapshots=None):
+    def _agent_credentials_shown(self, agent, moment=None, *, wake_snapshots=None, raw_moment=None):
         """What an agent read carries: bounded whether or not anything was pruned yet (a
-        credential also stops working by expiry, with no write)."""
+        credential also stops working by expiry, with no write).
+
+        Evaluates liveness ONCE per key at the page's clock snapshot and reuses that single
+        decision for live/dead selection, card display, and wake evaluation (r11 r10-wake-liveness).
+        """
         moment = self._expiry_now() if moment is None else moment
+        raw_now = self._raw_now() if raw_moment is None else raw_moment
         rows = sorted(self._agent_credentials(agent), key=self._credential_age)
+        liveness = [(c, bool(self._credential_live(c, moment, raw_moment=raw_now))) for c in rows]
         if wake_snapshots is not None:
-            wake_snapshots[agent['id']] = self._wake_credential_snapshot(agent, rows, moment)
-        live = [c for c in rows if self._credential_live(c, moment)]
-        dead = [c for c in rows if not self._credential_live(c, moment)][-AGENT_DEAD_CREDENTIALS_KEPT:]
-        shown = sorted(live + dead, key=self._credential_age)
-        return [dict(self.credential_view(c, moment=moment), working=self._credential_live(c, moment)) for c in shown]
+            wake_snapshots[agent['id']] = self._wake_credential_snapshot(agent, liveness, moment)
+        live = [(c, is_live) for c, is_live in liveness if is_live]
+        dead = [(c, is_live) for c, is_live in liveness if not is_live][-AGENT_DEAD_CREDENTIALS_KEPT:]
+        shown = sorted(live + dead, key=lambda pair: self._credential_age(pair[0]))
+        return [dict(self.credential_view(c, moment=moment, working=is_live, raw_moment=raw_now), working=is_live)
+                for c, is_live in shown]
 
     # -- an agent's history (kittrial-5bb.365) ---------------------------------------
     #: The audit actions that make an agent's history, and the word each is shown as.
@@ -3700,9 +3713,10 @@ class Service:
                                                    if event.get('target_credential_ids') is not None else None)})
             return rows
 
-    def agent_view(self, agent, principal, moment=None, *, wake_snapshots=None):
+    def agent_view(self, agent, principal, moment=None, *, wake_snapshots=None, raw_moment=None):
         """The owner-visible agent record. The path never leaks to anyone else."""
         moment = self._expiry_now() if moment is None else moment
+        raw_now = self._raw_now() if raw_moment is None else raw_moment
         owner_sees_path = bool(principal.superuser or
                                principal.user_id == agent['owner'])
         scopes, source = self.agent_scopes(agent, moment=moment)
@@ -3722,7 +3736,8 @@ class Service:
             'last_seen_at': agent.get('last_seen_at'),
             # Every credential that works (at most AGENT_MAX_CREDENTIALS) and the newest few that
             # do not; ``working`` says which is which (an expired one is not ``revoked``).
-            'credentials': self._agent_credentials_shown(agent, moment=moment, wake_snapshots=wake_snapshots),
+            'credentials': self._agent_credentials_shown(agent, moment=moment, wake_snapshots=wake_snapshots,
+                                                         raw_moment=raw_now),
             # What the agent may do, which is what a new credential for it carries when no list
             # is sent (kittrial-5bb.208); null when nothing says. ``scopes_source``: ``set`` (kept on
             # the agent record: given when it was made or by a renewal that sent a list),
@@ -5828,30 +5843,35 @@ class Service:
         """Agents the principal may administer: its own, or every agent for a superuser."""
         with self.store.lock:
             moment = self._expiry_now() if moment is None else moment
+            raw_now = self._raw_now()
             self._refresh_authority(principal, moment=moment)
             agents = [a for a in self.state['agents'].values()
                       if principal.superuser or a['owner'] == principal.user_id]
             agents.sort(key=lambda a: a['id'])
-            return [self.agent_view(a, principal, moment=moment, wake_snapshots=wake_snapshots) for a in agents]
+            return [self.agent_view(a, principal, moment=moment, wake_snapshots=wake_snapshots, raw_moment=raw_now)
+                    for a in agents]
 
     def agent_page(self, principal, offset, limit, *, unconfirmed=False, moment=None, wake_snapshots=None):
         """Select a bounded owner-visible page before building credential/card views."""
         with self.store.lock:
             moment = self._expiry_now() if moment is None else moment
+            raw_now = self._raw_now()
             self._refresh_authority(principal, moment=moment)
             agents = [a for a in self.state['agents'].values()
                       if principal.superuser or a['owner'] == principal.user_id]
             if unconfirmed:
                 agents = [a for a in agents if self.agent_scopes(a, moment=moment)[1] != 'set']
             agents.sort(key=lambda a: a['id'])
-            return [self.agent_view(a, principal, moment=moment, wake_snapshots=wake_snapshots) for a in agents[offset:offset + limit]], len(agents)
+            return [self.agent_view(a, principal, moment=moment, wake_snapshots=wake_snapshots, raw_moment=raw_now)
+                    for a in agents[offset:offset + limit]], len(agents)
 
     def get_agent(self, principal, agent_id, moment=None, *, wake_snapshots=None):
         with self.store.lock:
             moment = self._expiry_now() if moment is None else moment
+            raw_now = self._raw_now()
             self._refresh_authority(principal, moment=moment)
             agent = self._agent_owned(principal, agent_id)
-            return self.agent_view(agent, principal, moment=moment, wake_snapshots=wake_snapshots)
+            return self.agent_view(agent, principal, moment=moment, wake_snapshots=wake_snapshots, raw_moment=raw_now)
 
     def agent_for_credential(self, principal, moment=None):
         """The agent behind an agent credential, for ``GET /v1/agents/me``."""

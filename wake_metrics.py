@@ -1,19 +1,37 @@
 #!/usr/bin/env python3
-"""Bounded server-side wake-latency metrics log (kittrial-5bb.637).
+"""Best-effort server-side wake-latency metrics log (kittrial-5bb.637).
 
 Lives beside ``wake_log.py`` under ``<project>/.wake-metrics/episodes.json``
 with a lock-free per-project append-only journal (``journal-YYYYMMDD.jsonl``,
-``O_APPEND`` + ``fsync``, zero lock and zero thread on the HTTP request path,
-r10 PM ruling). Journal entries fold into ``episodes.json`` under
-``episodes.lock`` in journal order on reads, writes, or server shutdown.
+``O_APPEND`` + ``fsync``).
 
-Reuses ``wake_status.py``'s non-blocking ``flock``/``msvcrt`` + ``O_NOFOLLOW`` +
-verified directory handle + atomic replace + lazy ``fcntl`` Windows-safe pattern
-and ``waits.nearest_rank_percentile`` so wait metrics and wake metrics share
-identical quantile math.
+Best-effort contract (kittrial-5bb.637 r11, PM stop rule 01a23ea5):
+- Metrics NEVER block or fail the wake or close HTTP paths: HTTP handlers
+  dispatch journal appends off the request path via ``dispatch_best_effort``
+  so ``POST /v1/agents/me/wake-status`` (window-closed) and ``/me/next`` never
+  wait on metrics disk I/O or fsync stalls.
+- Loss CAN occur and is explicitly counted in ``dropped_events`` and
+  ``dropped_by_reason`` (visible on ``GET /v1/projects/{pid}/wake-metrics``
+  and ``GET /v1/agents/{aid}/wake-metrics``) across every loss path:
+  - ``oversize-line``: a journal line exceeds ``MAX_JOURNAL_LINE_BYTES`` (4096 B)
+    on write or fold (multi-task ``mark_polled`` batches are split automatically
+    at encoded-byte boundaries to avoid dropping normal polls);
+  - ``torn-line``: a truncated/corrupt journal line or torn trailing tail;
+  - ``append-failed``: journal append/fsync or wrapper I/O error;
+  - ``queue-full``: best-effort async queue full (``BEST_EFFORT_QUEUE_MAX``)
+    during sustained metrics-disk stalls;
+  - ``file-replaced``: journal shrank below its folded offset (externally
+    replaced/truncated) or became non-regular;
+  - ``unreadable-store``: existing ``episodes.json`` is corrupt/unreadable
+    (preserved untouched rather than clobbered).
+  - An abrupt ``SIGKILL`` before the async best-effort dispatcher flushes queued
+    events to ``journal-YYYYMMDD.jsonl`` can also lose queued in-memory events;
+    clean server shutdown drains via ``flush_best_effort`` + ``fold_pending``.
 
-Records zero free text: only bounded IDs, closed event kinds, and UTC timestamps.
+Records zero free text: only bounded IDs, closed event kinds, closed drop
+reasons, and UTC timestamps.
 """
+import collections
 import contextlib
 import json
 import os
@@ -27,6 +45,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 SCHEMA = 'wake-metrics-v1'
+DELIVERY_MODE = 'best-effort'
 DIRECTORY = '.wake-metrics'
 FILENAME = 'episodes.json'
 JOURNAL_PREFIX = 'journal-'
@@ -40,6 +59,17 @@ JOURNAL_GC_GRACE_SECONDS = 3600
 LOCK_BUDGET_SECONDS = 10.0  # withstands multi-second fsync stalls under load (kittrial-5bb.637 r8)
 FOREGROUND_LOCK_BUDGET_SECONDS = 0.2
 LOCK_POLL_SECONDS = 0.005
+BEST_EFFORT_QUEUE_MAX = 512
+
+DROP_REASONS = (
+    'queue-full',
+    'append-failed',
+    'oversize-line',
+    'torn-line',
+    'file-replaced',
+    'unreadable-store',
+)
+DROP_REASON_SET = frozenset(DROP_REASONS)
 
 
 class WakeMetricsUnreadable(OSError):
@@ -62,6 +92,130 @@ _MEM_LOCK = threading.Lock()
 _MEM_STORES = {}  # key -> list[dict]
 _PENDING_LOCK = threading.Lock()
 _PENDING_DIRS = set()  # set of (str(project_dir), str(project_id))
+
+# Process-local best-effort drop counters (write/dispatch/unreadable paths)
+_DROP_LOCK = threading.Lock()
+_PROCESS_DROPS = {}  # project_id -> {reason: count}
+
+# Best-effort non-blocking async metrics dispatcher (r11: wake/close paths never wait on metrics I/O)
+_BE_LOCK = threading.Lock()
+_BE_QUEUE = collections.deque()
+_BE_WORKER = None
+_BE_IN_FLIGHT = 0
+
+
+def record_drop(project_id, reason, count=1):
+    """Increment the best-effort dropped-event counter for ``(project_id, reason)``."""
+    if not project_id or count <= 0:
+        return
+    clean_reason = reason if reason in DROP_REASON_SET else 'append-failed'
+    pid = str(project_id)
+    with _DROP_LOCK:
+        bucket = _PROCESS_DROPS.setdefault(pid, {})
+        bucket[clean_reason] = int(bucket.get(clean_reason, 0)) + int(count)
+
+
+def clear_drop_counts(project_id=None):
+    """Test helper to reset in-process drop counters."""
+    with _DROP_LOCK:
+        if project_id is None:
+            _PROCESS_DROPS.clear()
+        else:
+            _PROCESS_DROPS.pop(str(project_id), None)
+
+
+def _process_drop_counts(project_id):
+    with _DROP_LOCK:
+        return dict(_PROCESS_DROPS.get(str(project_id)) or {})
+
+
+def _drain_best_effort():
+    global _BE_WORKER, _BE_IN_FLIGHT
+    try:
+        while True:
+            with _BE_LOCK:
+                if not _BE_QUEUE:
+                    _BE_WORKER = None
+                    return
+                pid, fn, on_error = _BE_QUEUE.popleft()
+                _BE_IN_FLIGHT += 1
+            try:
+                fn()
+            except Exception as err:
+                record_drop(pid, 'append-failed')
+                if on_error is not None:
+                    try:
+                        on_error(err)
+                    except Exception:
+                        pass
+            finally:
+                with _BE_LOCK:
+                    _BE_IN_FLIGHT = max(0, _BE_IN_FLIGHT - 1)
+    finally:
+        with _BE_LOCK:
+            if _BE_WORKER is threading.current_thread():
+                _BE_WORKER = None
+
+
+def _ensure_be_worker_locked():
+    global _BE_WORKER
+    if _BE_WORKER is None or not _BE_WORKER.is_alive():
+        worker = threading.Thread(target=_drain_best_effort, name='wake-metrics-best-effort', daemon=True)
+        _BE_WORKER = worker
+        worker.start()
+
+
+def dispatch_best_effort(project_id, fn, *, on_error=None):
+    """Enqueue a best-effort metrics write off the HTTP request path (never blocks wake/close)."""
+    pid = str(project_id or '')
+    overflow = False
+    with _BE_LOCK:
+        if len(_BE_QUEUE) >= BEST_EFFORT_QUEUE_MAX:
+            overflow = True
+            # Still ensure a live worker drains the backlog even on overflow (prevents dead-worker wedging).
+            _ensure_be_worker_locked()
+        else:
+            _BE_QUEUE.append((pid, fn, on_error))
+            _ensure_be_worker_locked()
+    if overflow:
+        record_drop(pid, 'queue-full')
+        err = RuntimeError('wake-metrics best-effort queue full (%d)' % BEST_EFFORT_QUEUE_MAX)
+        if on_error is not None:
+            try:
+                on_error(err)
+            except Exception:
+                pass
+        else:
+            try:
+                print('wake-metrics: dropped event (project=%s): %s' % (pid, err), file=sys.stderr, flush=True)
+            except Exception:
+                pass
+
+
+def has_pending_best_effort():
+    with _BE_LOCK:
+        return bool(_BE_QUEUE) or _BE_IN_FLIGHT > 0
+
+
+def flush_best_effort(timeout=5.0):
+    """Wait up to ``timeout`` seconds for queued best-effort dispatches to finish."""
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    while True:
+        with _BE_LOCK:
+            idle = (not _BE_QUEUE) and (_BE_IN_FLIGHT == 0)
+            worker = _BE_WORKER
+        if idle:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        if worker is not None and worker.is_alive():
+            remaining = max(0.005, deadline - time.monotonic())
+            worker.join(timeout=min(0.05, remaining))
+        else:
+            with _BE_LOCK:
+                if _BE_QUEUE:
+                    _ensure_be_worker_locked()
+            time.sleep(0.005)
 
 
 def _parse_iso(value):
@@ -108,7 +262,7 @@ def journal_path(project_dir):
 
 def has_pending_journal():
     with _PENDING_LOCK:
-        return bool(_PENDING_DIRS)
+        return bool(_PENDING_DIRS) or has_pending_best_effort()
 
 
 @contextlib.contextmanager
@@ -129,7 +283,16 @@ def _empty_meta():
         'journal_offsets': {},
         'journal_torn_lines': 0,
         'journal_last_torn': {},
+        'journal_dropped_by_reason': {},
     }
+
+
+def _record_meta_drop(meta, reason, count=1):
+    if count <= 0:
+        return
+    clean_reason = reason if reason in DROP_REASON_SET else 'torn-line'
+    bucket = meta.setdefault('journal_dropped_by_reason', {})
+    bucket[clean_reason] = int(bucket.get(clean_reason, 0)) + int(count)
 
 
 def _encode_doc(entries, meta=None):
@@ -144,6 +307,9 @@ def _encode_doc(entries, meta=None):
         last_torn = meta.get('journal_last_torn')
         if isinstance(last_torn, dict) and last_torn:
             doc['journal_last_torn'] = last_torn
+        dropped_by_reason = meta.get('journal_dropped_by_reason')
+        if isinstance(dropped_by_reason, dict) and dropped_by_reason:
+            doc['journal_dropped_by_reason'] = dropped_by_reason
     return (json.dumps(doc, separators=(',', ':')) + '\n').encode('utf-8')
 
 
@@ -206,6 +372,12 @@ def _read_file_doc(path, *, dir_fd=None, leaf_name=None, strict=False):
                 meta['journal_last_torn'] = {
                     str(k): int(v) for k, v in doc['journal_last_torn'].items()
                     if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool) and v >= 0
+                }
+            if isinstance(doc.get('journal_dropped_by_reason'), dict):
+                meta['journal_dropped_by_reason'] = {
+                    str(k): int(v) for k, v in doc['journal_dropped_by_reason'].items()
+                    if isinstance(k, str) and k in DROP_REASON_SET
+                    and isinstance(v, int) and not isinstance(v, bool) and v > 0
                 }
             return [e for e in doc['entries'] if isinstance(e, dict)], meta
         if strict:
@@ -271,8 +443,17 @@ def _list_journal_leaves(mdir, dir_fd=None):
 
 
 def _append_journal_op(project_dir, project_id, op_record):
-    """Append one bounded JSON line to the per-project journal (O_APPEND, no lock, no thread, fsync)."""
+    """Append one bounded JSON line to the per-project journal (O_APPEND, no lock, fsync)."""
     import wake_status
+    payload_bytes = json.dumps(op_record, separators=(',', ':')).encode('utf-8')
+    if len(payload_bytes) > MAX_JOURNAL_LINE_BYTES:
+        record_drop(project_id, 'oversize-line')
+        try:
+            print('wake-metrics: dropped oversize journal line (%d > %d bytes, project=%s)'
+                  % (len(payload_bytes), MAX_JOURNAL_LINE_BYTES, project_id), file=sys.stderr, flush=True)
+        except Exception:
+            pass
+        return
     with wake_status._open_verified_dir(project_dir, DIRECTORY, create=True) as (mdir, dir_fd):
         leaf = _journal_leaf_for_now()
         jpath = mdir / leaf
@@ -287,7 +468,7 @@ def _append_journal_op(project_dir, project_id, op_record):
             if wake_status._is_reparse_or_link(st) or not stat.S_ISREG(st.st_mode):
                 raise OSError('Refusing non-regular wake-metrics journal file')
             # Leading + trailing newline isolates any prior crash-torn last line on its own line.
-            line = b'\n' + json.dumps(op_record, separators=(',', ':')).encode('utf-8') + b'\n'
+            line = b'\n' + payload_bytes + b'\n'
             wake_status._write_all(fd, line)
             os.fsync(fd)
         finally:
@@ -443,6 +624,8 @@ def _fold_journal_into_entries(mdir, dir_fd, entries, meta, *, record_warnings=T
             try:
                 wake_status._check_not_link(jpath)
             except OSError:
+                _record_meta_drop(meta, 'file-replaced')
+                meta_changed = True
                 continue
         flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0)
         try:
@@ -452,6 +635,8 @@ def _fold_journal_into_entries(mdir, dir_fd, entries, meta, *, record_warnings=T
         try:
             st = os.fstat(fd)
             if wake_status._is_reparse_or_link(st) or not stat.S_ISREG(st.st_mode):
+                _record_meta_drop(meta, 'file-replaced')
+                meta_changed = True
                 continue
             file_size = st.st_size
             file_mtime = st.st_mtime
@@ -460,7 +645,14 @@ def _fold_journal_into_entries(mdir, dir_fd, entries, meta, *, record_warnings=T
                 start_off = 0
                 offsets[leaf] = 0
                 last_torn.pop(leaf, None)
+                _record_meta_drop(meta, 'file-replaced')
                 meta_changed = True
+                if record_warnings:
+                    try:
+                        print('wake-metrics: journal %s shrank/replaced (size %d < offset); resetting offset'
+                              % (leaf, file_size), file=sys.stderr, flush=True)
+                    except Exception:
+                        pass
             if start_off < file_size:
                 os.lseek(fd, start_off, os.SEEK_SET)
                 remaining = min(file_size - start_off, MAX_JOURNAL_FOLD_BYTES)
@@ -489,6 +681,7 @@ def _fold_journal_into_entries(mdir, dir_fd, entries, meta, *, record_warnings=T
                 if frag.strip():
                     if last_torn.get(leaf) != pos:
                         meta['journal_torn_lines'] = int(meta.get('journal_torn_lines') or 0) + 1
+                        _record_meta_drop(meta, 'torn-line')
                         last_torn[leaf] = pos
                         meta_changed = True
                         if record_warnings:
@@ -498,15 +691,27 @@ def _fold_journal_into_entries(mdir, dir_fd, entries, meta, *, record_warnings=T
                             except Exception:
                                 pass
                 else:
-                    # Pure trailing whitespace without newline: advance past it.
                     pos += len(frag)
                 break
             line_bytes = raw[idx:nl]
             next_pos = pos + (nl - idx) + 1
             stripped = line_bytes.strip()
             if stripped:
-                parsed_ok = False
-                if len(stripped) <= MAX_JOURNAL_LINE_BYTES:
+                if len(stripped) > MAX_JOURNAL_LINE_BYTES:
+                    if last_torn.get(leaf) != pos:
+                        _record_meta_drop(meta, 'oversize-line')
+                        meta_changed = True
+                        if record_warnings:
+                            try:
+                                print('wake-metrics: skipped oversize journal line in %s at offset %d (%d bytes)'
+                                      % (leaf, pos, len(stripped)), file=sys.stderr, flush=True)
+                            except Exception:
+                                pass
+                    if last_torn.get(leaf) == pos:
+                        last_torn.pop(leaf, None)
+                        meta_changed = True
+                else:
+                    parsed_ok = False
                     try:
                         op_rec = record_json.loads(stripped.decode('utf-8'))
                         if isinstance(op_rec, dict) and op_rec.get('op') in _VALID_OPS:
@@ -518,19 +723,20 @@ def _fold_journal_into_entries(mdir, dir_fd, entries, meta, *, record_warnings=T
                                     entries_changed = True
                     except (ValueError, UnicodeError):
                         parsed_ok = False
-                if not parsed_ok:
-                    if last_torn.get(leaf) != pos:
-                        meta['journal_torn_lines'] = int(meta.get('journal_torn_lines') or 0) + 1
-                        meta_changed = True
-                        if record_warnings:
-                            try:
-                                print('wake-metrics: skipped torn journal line in %s at offset %d'
-                                      % (leaf, pos), file=sys.stderr, flush=True)
-                            except Exception:
-                                pass
-                    if last_torn.get(leaf) == pos:
-                        last_torn.pop(leaf, None)
-                        meta_changed = True
+                    if not parsed_ok:
+                        if last_torn.get(leaf) != pos:
+                            meta['journal_torn_lines'] = int(meta.get('journal_torn_lines') or 0) + 1
+                            _record_meta_drop(meta, 'torn-line')
+                            meta_changed = True
+                            if record_warnings:
+                                try:
+                                    print('wake-metrics: skipped torn journal line in %s at offset %d'
+                                          % (leaf, pos), file=sys.stderr, flush=True)
+                                except Exception:
+                                    pass
+                        if last_torn.get(leaf) == pos:
+                            last_torn.pop(leaf, None)
+                            meta_changed = True
             pos = next_pos
             idx = nl + 1
 
@@ -543,7 +749,6 @@ def _fold_journal_into_entries(mdir, dir_fd, entries, meta, *, record_warnings=T
                 and (now_epoch - file_mtime) > JOURNAL_GC_GRACE_SECONDS):
             gc_leaves.append(leaf)
 
-    # Prune offsets for journal files that no longer exist on disk.
     live_set = set(leaves)
     for stale in [k for k in list(offsets.keys()) if k not in live_set]:
         offsets.pop(stale, None)
@@ -567,6 +772,8 @@ def fold_journal(project_dir, project_id, *, budget=None):
 
     Idempotent: calling twice produces zero double counting and skips redundant writes.
     """
+    if has_pending_best_effort():
+        flush_best_effort(timeout=FOREGROUND_LOCK_BUDGET_SECONDS)
     if project_dir is None:
         with _MEM_LOCK:
             return {'folded': 0, 'torn_lines': 0, 'entries': len(_MEM_STORES.get(str(project_id)) or [])}
@@ -609,13 +816,15 @@ def fold_journal(project_dir, project_id, *, budget=None):
 
 
 def fold_pending(timeout=None):
-    """Fold all project directories that appended journal entries in this process (used on clean server shutdown)."""
+    """Drain best-effort dispatches and fold all project directories with pending journal entries (server shutdown)."""
     budget_total = LOCK_BUDGET_SECONDS if timeout is None else max(0.0, float(timeout))
+    deadline = time.monotonic() + budget_total
+    if has_pending_best_effort():
+        flush_best_effort(timeout=max(0.0, deadline - time.monotonic()))
     with _PENDING_LOCK:
         targets = list(_PENDING_DIRS)
     if not targets:
         return True
-    deadline = time.monotonic() + budget_total
     all_ok = True
     for pdir_str, pid in targets:
         rem = max(0.0, deadline - time.monotonic())
@@ -667,6 +876,8 @@ def _mutate_entries(project_dir, project_id, fn, *, budget=None):
 
 
 def load_entries(project_dir, project_id):
+    if has_pending_best_effort():
+        flush_best_effort(timeout=FOREGROUND_LOCK_BUDGET_SECONDS)
     if project_dir is None:
         with _MEM_LOCK:
             return [dict(e) for e in (_MEM_STORES.get(str(project_id)) or [])]
@@ -676,8 +887,6 @@ def load_entries(project_dir, project_id):
             leaves = _list_journal_leaves(mdir, dir_fd=dir_fd)
             if not leaves:
                 return _read_file_entries(mdir / FILENAME, dir_fd=dir_fd, leaf_name=FILENAME)
-            # Fold pending journal under lock when available; if lock is currently busy,
-            # overlay in memory so readers still see every accepted journal event without blocking.
             lock_leaf = 'episodes.lock'
             lock_path = mdir / lock_leaf
             try:
@@ -700,9 +909,46 @@ def load_entries(project_dir, project_id):
                 kept, _ = _trim_entries(entries, meta)
                 return kept
             except WakeMetricsUnreadable:
+                record_drop(project_id, 'unreadable-store')
                 return []
     except OSError:
         return []
+
+
+def load_drop_stats(project_dir, project_id):
+    """Return combined persisted + in-process dropped-event stats for ``project_id``."""
+    by_reason = _process_drop_counts(project_id)
+    if project_dir is not None:
+        import wake_status
+        try:
+            with wake_status._open_verified_dir(project_dir, DIRECTORY, create=False) as (mdir, dir_fd):
+                _entries, meta = _read_file_doc(mdir / FILENAME, dir_fd=dir_fd, leaf_name=FILENAME, strict=False)
+                for reason, cnt in (meta.get('journal_dropped_by_reason') or {}).items():
+                    if reason in DROP_REASON_SET and isinstance(cnt, int) and cnt > 0:
+                        by_reason[reason] = int(by_reason.get(reason, 0)) + cnt
+        except OSError:
+            pass
+    cleaned = {k: int(v) for k, v in sorted(by_reason.items()) if k in DROP_REASON_SET and int(v) > 0}
+    return {
+        'dropped_events': sum(cleaned.values()),
+        'dropped_by_reason': cleaned,
+    }
+
+
+def merge_drop_stats(stats_list):
+    """Combine multiple per-project drop-stat dicts (for owner multi-project agent wake-metrics)."""
+    combined = {}
+    for st in stats_list or ():
+        if not isinstance(st, dict):
+            continue
+        for reason, cnt in (st.get('dropped_by_reason') or {}).items():
+            if reason in DROP_REASON_SET and isinstance(cnt, int) and cnt > 0:
+                combined[reason] = int(combined.get(reason, 0)) + cnt
+    cleaned = {k: int(v) for k, v in sorted(combined.items()) if int(v) > 0}
+    return {
+        'dropped_events': sum(cleaned.values()),
+        'dropped_by_reason': cleaned,
+    }
 
 
 def clear_memory_store(project_id=None):
@@ -761,6 +1007,29 @@ def record_event(project_dir, *, project, task, agent_id, event_kind, t_event=No
     return _mutate_entries(project_dir, project, apply, budget=budget)
 
 
+def _split_poll_batches(agent_id, task_list, ts):
+    """Split a poll task list so every encoded journal line stays <= MAX_JOURNAL_LINE_BYTES."""
+    batches = []
+    current = []
+    for task_id in task_list:
+        candidate = current + [task_id]
+        rec = {'op': 'mark_polled', 'agent_id': str(agent_id), 'tasks': candidate, 't_polled': ts}
+        encoded_len = len(json.dumps(rec, separators=(',', ':')).encode('utf-8'))
+        if encoded_len <= MAX_JOURNAL_LINE_BYTES:
+            current = candidate
+        else:
+            if current:
+                batches.append(current)
+                current = [task_id]
+            else:
+                # Single task_id alone exceeds MAX_JOURNAL_LINE_BYTES: let _append_journal_op record oversize-line drop.
+                batches.append([task_id])
+                current = []
+    if current:
+        batches.append(current)
+    return batches
+
+
 def mark_polled(project_dir, *, project, agent_id, tasks, t_polled=None, budget=None, journal=False):
     """Stamp ``t_polled`` on open episodes for ``agent_id`` whose task was served in /me/next or /wait."""
     task_list = sorted({str(t) for t in (tasks or []) if t})
@@ -769,12 +1038,13 @@ def mark_polled(project_dir, *, project, agent_id, tasks, t_polled=None, budget=
     ts = _iso_utc(t_polled)
 
     if journal and project_dir is not None:
-        _append_journal_op(project_dir, project, {
-            'op': 'mark_polled',
-            'agent_id': str(agent_id),
-            'tasks': task_list,
-            't_polled': ts,
-        })
+        for batch in _split_poll_batches(agent_id, task_list, ts):
+            _append_journal_op(project_dir, project, {
+                'op': 'mark_polled',
+                'agent_id': str(agent_id),
+                'tasks': batch,
+                't_polled': ts,
+            })
         return 0
 
     task_set = set(task_list)
@@ -822,7 +1092,7 @@ def mark_first_write(project_dir, *, project, task, agent_id, t_first_write=None
     return _mutate_entries(project_dir, project, apply, budget=budget)
 
 
-def summarize(entries, *, agent_id=None):
+def summarize(entries, *, agent_id=None, drop_stats=None):
     """Summarize episodes using ``waits.nearest_rank_percentile`` (shared quantile math)."""
     from waits import nearest_rank_percentile
     filtered = [e for e in (entries or []) if isinstance(e, dict)
@@ -840,10 +1110,16 @@ def summarize(entries, *, agent_id=None):
             'p95_ms': nearest_rank_percentile(durs, 95),
             'max_ms': max(durs) if durs else None,
         }
+    stats = drop_stats if isinstance(drop_stats, dict) else {'dropped_events': 0, 'dropped_by_reason': {}}
+    dropped_by_reason = dict(stats.get('dropped_by_reason') or {})
+    dropped_events = int(stats.get('dropped_events') or sum(dropped_by_reason.values()))
     return {
         'schema': SCHEMA,
+        'delivery_mode': DELIVERY_MODE,
         'total_episodes': len(filtered),
         'completed_episodes': sum(v['completed'] for v in by_kind.values()),
+        'dropped_events': dropped_events,
+        'dropped_by_reason': dropped_by_reason,
         'by_kind': by_kind,
         'recent': filtered[-20:],
     }

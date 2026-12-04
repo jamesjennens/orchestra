@@ -2247,6 +2247,7 @@ class WakePathR8HttpTests(ServerHarness):
             }, token=w_tok)
             # 4. mark_first_write via worker task comment
             self.request('POST', f'/v1/projects/{pid}/tasks/{tid}/comments', {'text': 'working'}, token=w_tok)
+            wm.flush_best_effort(timeout=5.0)
 
         logged = buf.getvalue()
         for op in ('record_event', 'mark_polled', 'mark_dispatched', 'mark_first_write'):
@@ -2701,6 +2702,9 @@ with urllib.request.urlopen(req, timeout=5) as resp:
 elapsed = time.monotonic() - t_start
 print(f'POST {{status}} {{elapsed:.3f}}', flush=True)
 if mode == 'kill9':
+    # Ensure best-effort dispatch has completed the journal append before SIGKILL (testing append->fold crash durability)
+    wm.flush_best_effort(timeout=5.0)
+    print('APPENDED', flush=True)
     # Wait to be SIGKILLed (kill -9) by parent before any fold runs
     sys.stdin.readline()
     os._exit(0)
@@ -2727,6 +2731,8 @@ sys.exit(0)
                         proc_k.stdin.flush()
                         post_k = proc_k.stdout.readline().strip()
                         self.assertTrue(post_k.startswith('POST 200 '), f'Unexpected kill9 response: {post_k!r}')
+                        appended_k = proc_k.stdout.readline().strip()
+                        self.assertEqual('APPENDED', appended_k)
                         # kill -9 while lock is held (strictly between append and fold!)
                         proc_k.kill()
                         proc_k.wait(timeout=5)
@@ -2915,6 +2921,8 @@ for i in range(count):
         pid, f'{{pid}}-t{{i:03d}}', w_aid, 'assignment',
         t_event=http_service.now_iso(t0 + i), episode_id=f'ep-m3-{{i:03d}}',
     )
+import wake_metrics as _wm
+assert _wm.flush_best_effort(timeout=60.0), 'flush_best_effort timed out'
 print(pid, flush=True)
 os._exit(0)
 """
@@ -2922,7 +2930,7 @@ os._exit(0)
                 with wm._file_lock(mdir_b / 'episodes.lock', dir_fd=dfd_b, leaf_name='episodes.lock'):
                     res = subprocess.run(
                         [sys.executable, '-c', b_script, str(pdir_b), str(state_b), str(t0 - 500), str(count)],
-                        capture_output=True, text=True, timeout=30,
+                        capture_output=True, text=True, timeout=90,
                     )
                     self.assertEqual(0, res.returncode, f'Backlog child failed: stderr={res.stderr!r}')
                     pid_b = res.stdout.strip()
@@ -3053,6 +3061,204 @@ os._exit(0)
         self.assertEqual('awake', card['wake']['wake_state'],
                          f'Key rotation (1 -> 2 -> 1) overlapping roster page produced false alert: {card["wake"]}')
         self.assertIsNone(card['wake']['wake_reason'])
+
+
+class WakePathR11HttpTests(ServerHarness):
+    """r11 regression pins for codexrev r10 REQUEST CHANGES (01a23f7c: close-ack, wake-liveness, stop-rule best-effort metrics)."""
+
+    _setup_project_and_agents = WakePathProjectionTests._setup_project_and_agents
+
+    def test_r11_close_ack_does_not_wait_on_slow_metrics_journal_sink(self):
+        """r10-close-ack (MUST [CLOSE]): window-closed POST returns well under 2s even when metrics journal append/fsync stalls 2.5s."""
+        import http_service, tempfile, time, wake_metrics as wm
+        from unittest.mock import patch
+
+        admin, pid, (w_aid, _w_actor, w_tok), _, _, _ = self._setup_project_and_agents()
+        tid = f'{pid}-r11-close'
+        with tempfile.TemporaryDirectory() as td:
+            pdir = Path(td)
+            t0 = int(self.service._now())
+            self.service._now = lambda: float(t0 + 10)
+            wm.record_event(pdir, project=pid, task=tid, agent_id=w_aid, event_kind='assignment', t_event=t0)
+            wm.mark_polled(pdir, project=pid, agent_id=w_aid, tasks=[tid], t_polled=t0 + 5)
+
+            orig_append = wm._append_journal_op
+
+            def slow_append(project_dir, project_id, op_record):
+                time.sleep(2.5)
+                return orig_append(project_dir, project_id, op_record)
+
+            with patch.object(http_service.ApiHandler, '_wake_metrics_dir', lambda _self, _p: pdir), \
+                 patch.object(wm, '_append_journal_op', side_effect=slow_append):
+                start = time.monotonic()
+                resp = self.request('POST', '/v1/agents/me/wake-status', {
+                    'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+                    'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 6,
+                    'poll_seconds': 60, 'status': 'not-awake', 'reason': 'window-closed',
+                    'last_wake_at': http_service.now_iso(t0 + 10),
+                }, token=w_tok)
+                elapsed = time.monotonic() - start
+                self.assertEqual(200, resp.status, resp.data)
+                self.assertLess(elapsed, 1.5, f'window-closed POST waited {elapsed:.3f}s on slow metrics journal sink')
+                if hasattr(wm, 'flush_best_effort'):
+                    self.assertTrue(wm.flush_best_effort(timeout=6.0))
+
+            entries = wm.load_entries(pdir, pid)
+            self.assertEqual(1, len(entries))
+            self.assertEqual(wm._iso_utc(t0 + 10), entries[0]['t_dispatched'])
+
+    def test_r11_wake_liveness_single_decision_per_key_across_clock_advance(self):
+        """r10-wake-liveness (MUST [WAKE]): advancing _raw_now mid-card never produces working=false alongside wake_state=awake."""
+        from unittest.mock import patch
+
+        admin, pid, (w_aid, _w_actor, w_tok), _, _, _ = self._setup_project_and_agents()
+        self.assertEqual(200, self.request('PATCH', f'/v1/agents/{w_aid}', {'role': 'worker'}, token=admin).status)
+        self.assertEqual(200, self.request('POST', '/v1/agents/me/wake-status', {
+            'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+            'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 6,
+            'poll_seconds': 60, 'status': 'awake',
+        }, token=w_tok).status)
+
+        base_ts = float(int(self.service._now()))
+        base_raw = base_ts
+        with self.service.store.lock:
+            creds = self.service._agent_credentials(self.service.state['agents'][w_aid])
+            keep = creds[-1]
+            for extra in creds[:-1]:
+                self.service.state['credentials'].pop(extra['id'], None)
+                self.service.state['credential_tokens'].pop(extra.get('token_hash'), None)
+            keep['revoked'] = False
+            keep.pop('revoked_at', None)
+            keep['expires_at'] = base_ts + 3600
+            keep['agent_written_raw'] = base_raw
+            keep['agent_issued_raw'] = base_raw
+            keep['agent_raw_expires_at'] = base_raw + 10.0
+            self.service.store.save()
+
+        self.service._now = lambda: base_ts
+        self.service._expiry_now = lambda: base_ts
+
+        # Simulate raw clock advancing past agent_raw_expires_at after call k of _credential_live
+        # (k=1 advances right after first liveness decision; k=2 advances between snapshot & card display on r10).
+        for trigger_call in (1, 2):
+            raw_box = [base_raw + 5.0]
+            self.service._raw_now = lambda: raw_box[0]
+            orig_live = self.service._credential_live
+            target_calls = [0]
+
+            def live_advancing_clock(credential, moment=None, **kwargs):
+                res = orig_live(credential, moment, **kwargs)
+                if isinstance(credential, dict) and credential.get('agent_id') == w_aid:
+                    target_calls[0] += 1
+                    if target_calls[0] >= trigger_call:
+                        raw_box[0] = base_raw + 20.0
+                return res
+
+            with patch.object(self.service, '_credential_live', side_effect=live_advancing_clock):
+                resp = self.request('GET', '/v1/agents?limit=20', token=admin)
+            self.assertEqual(200, resp.status, resp.data)
+            card = next(item for item in resp.data['items'] if item['id'] == w_aid)
+            self.assertEqual(1, len(card['credentials']))
+            cred_working = card['credentials'][0]['working']
+            wake_state = card['wake']['wake_state']
+            # Card display and wake evaluation MUST agree on the single liveness decision
+            if cred_working:
+                self.assertEqual('awake', wake_state, f'trigger={trigger_call}: card working=True but wake={card["wake"]}')
+            else:
+                self.assertEqual('not-awake', wake_state, f'trigger={trigger_call}: card working=False but wake={card["wake"]}')
+                self.assertEqual('no-working-credential', card['wake']['wake_reason'])
+
+        # Next GET (now unambiguously expired at base_raw + 20.0) says working=False AND no-working-credential
+        resp2 = self.request('GET', '/v1/agents?limit=20', token=admin)
+        self.assertEqual(200, resp2.status, resp2.data)
+        card2 = next(item for item in resp2.data['items'] if item['id'] == w_aid)
+        self.assertFalse(card2['credentials'][0]['working'])
+        self.assertEqual('not-awake', card2['wake']['wake_state'])
+        self.assertEqual('no-working-credential', card2['wake']['wake_reason'])
+
+    def test_r11_best_effort_drop_counter_and_large_poll_batch_split(self):
+        """r10-stop-rule-metrics: 50-task poll splits cleanly without dropping, and every loss path increments visible dropped_events."""
+        import http_service, io, sys, tempfile, threading, wake_metrics as wm
+        from unittest.mock import patch
+
+        admin, pid, (w_aid, w_actor, w_tok), _, _, _ = self._setup_project_and_agents()
+        wm.clear_drop_counts(pid) if hasattr(wm, 'clear_drop_counts') else None
+        with tempfile.TemporaryDirectory() as td:
+            pdir = Path(td)
+            t0 = int(self.service._now()) - 60
+            # 1. 50 long task IDs (> 5,100 bytes as one JSON line) must split at byte boundary and stamp t_polled
+            long_tasks = [f'{pid}-task-{"a" * 65}-{i:03d}' for i in range(50)]
+            wm.record_event(pdir, project=pid, task=long_tasks[-1], agent_id=w_aid,
+                            event_kind='assignment', t_event=t0, episode_id='ep-r11-50', journal=True)
+            wm.mark_polled(pdir, project=pid, agent_id=w_aid, tasks=long_tasks, t_polled=t0 + 10, journal=True)
+            entries = wm.load_entries(pdir, pid)
+            self.assertEqual(1, len(entries))
+            self.assertEqual(wm._iso_utc(t0 + 10), entries[0]['t_polled'],
+                             f'50-ID poll batch must split cleanly without being dropped as torn: {entries}')
+
+            # 2. Induce every documented loss path and verify dropped_events / dropped_by_reason on BOTH endpoints
+            jpath = wm.journal_path(pdir)
+            # (a) Oversize line in journal (> MAX_JOURNAL_LINE_BYTES)
+            with open(jpath, 'ab') as fh:
+                fh.write(b'\n{"op":"mark_polled","pad":"' + (b'x' * (wm.MAX_JOURNAL_LINE_BYTES + 200)) + b'"}\n')
+            # (b) Torn trailing line
+            with open(jpath, 'ab') as fh:
+                fh.write(b'\n{"op":"record_event","task":"torn-tail')
+            buf = io.StringIO()
+            with patch.object(sys, 'stderr', buf):
+                wm.fold_journal(pdir, pid)
+            # (c) Replaced / truncated journal file (shorter than recorded offset)
+            with open(jpath, 'wb') as fh:
+                fh.write(b'')
+            with patch.object(sys, 'stderr', buf):
+                wm.fold_journal(pdir, pid)
+
+            # (d) Append failure via HTTP wrapper
+            tid = f'{pid}-r11-drop'
+            self.backend.state['tasks'][tid] = {
+                'id': tid, 'project_id': pid, 'title': 'Drop counter pin',
+                'status': 'in_progress', 'assignee': w_actor, 'review_state': 'none',
+            }
+            with patch.object(http_service.ApiHandler, '_wake_metrics_dir', lambda _self, _p: pdir), \
+                 patch.object(sys, 'stderr', buf), \
+                 patch.object(wm, '_append_journal_op', side_effect=OSError('simulated disk full')):
+                self.request('POST', f'/v1/projects/{pid}/tasks/{tid}/comments', {'text': 'ping'}, token=admin)
+                if hasattr(wm, 'flush_best_effort'):
+                    wm.flush_best_effort(timeout=5.0)
+
+            # (e) Best-effort queue overflow
+            gate = threading.Event()
+            started = threading.Event()
+
+            def block_worker():
+                started.set()
+                gate.wait(timeout=5.0)
+
+            try:
+                if hasattr(wm, 'dispatch_best_effort'):
+                    with patch.object(sys, 'stderr', buf):
+                        wm.dispatch_best_effort(pid, block_worker)
+                        self.assertTrue(started.wait(timeout=5.0))
+                        with patch.object(wm, 'BEST_EFFORT_QUEUE_MAX', 2):
+                            wm.dispatch_best_effort(pid, lambda: None)
+                            wm.dispatch_best_effort(pid, lambda: None)
+                            wm.dispatch_best_effort(pid, lambda: None)  # triggers queue-full drop
+            finally:
+                gate.set()
+                if hasattr(wm, 'flush_best_effort'):
+                    wm.flush_best_effort(timeout=5.0)
+
+            with patch.object(http_service.ApiHandler, '_wake_metrics_dir', lambda _self, _p: pdir):
+                proj_m = self.request('GET', f'/v1/projects/{pid}/wake-metrics', token=admin)
+                agent_m = self.request('GET', f'/v1/agents/{w_aid}/wake-metrics', token=admin)
+            self.assertEqual(200, proj_m.status, proj_m.data)
+            self.assertEqual(200, agent_m.status, agent_m.data)
+            for label, data in (('project', proj_m.data), ('agent', agent_m.data)):
+                self.assertEqual('best-effort', data.get('delivery_mode'), f'{label}: {data}')
+                by_r = data.get('dropped_by_reason') or {}
+                for reason in ('oversize-line', 'torn-line', 'file-replaced', 'append-failed', 'queue-full'):
+                    self.assertGreaterEqual(by_r.get(reason, 0), 1, f'{label} missing {reason} drop: {data}')
+                self.assertEqual(sum(by_r.values()), data.get('dropped_events'), f'{label} sum mismatch: {data}')
 
 
 if __name__ == '__main__':

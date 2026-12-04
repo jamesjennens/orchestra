@@ -11742,12 +11742,22 @@ class ApiHandler(BaseHTTPRequestHandler):
             import wake_metrics
             mdir = self._wake_metrics_dir(project_id)
             ts = t_event or now_iso(self.service._now())
-            wake_metrics.record_event(
+        except Exception as err:
+            try:
+                import wake_metrics
+                wake_metrics.record_drop(project_id, 'append-failed')
+            except Exception:
+                pass
+            self._log_wake_metrics_drop('record_event', detail, err)
+            return
+        wake_metrics.dispatch_best_effort(
+            project_id,
+            lambda: wake_metrics.record_event(
                 mdir, project=project_id, task=task_id, agent_id=agent_id,
                 event_kind=event_kind, t_event=ts, episode_id=episode_id, journal=True,
-            )
-        except Exception as err:
-            self._log_wake_metrics_drop('record_event', detail, err)
+            ),
+            on_error=lambda err: self._log_wake_metrics_drop('record_event', detail, err),
+        )
 
     def _wake_metrics_mark_polled(self, agent_id, project_tasks):
         if not agent_id or not project_tasks:
@@ -11764,13 +11774,21 @@ class ApiHandler(BaseHTTPRequestHandler):
             detail = 'project=%s agent=%s' % (pid, agent_id)
             try:
                 mdir = self._wake_metrics_dir(pid)
-                wake_metrics.mark_polled(
-                    mdir, project=pid, agent_id=agent_id, tasks=list(tasks), t_polled=ts, journal=True,
-                )
+                tasks_copy = list(tasks)
             except Exception as err:
+                wake_metrics.record_drop(pid, 'append-failed')
                 self._log_wake_metrics_drop('mark_polled', detail, err)
+                continue
+            wake_metrics.dispatch_best_effort(
+                pid,
+                lambda _mdir=mdir, _pid=pid, _tasks=tasks_copy: wake_metrics.mark_polled(
+                    _mdir, project=_pid, agent_id=agent_id, tasks=_tasks, t_polled=ts, journal=True,
+                ),
+                on_error=lambda err, _detail=detail: self._log_wake_metrics_drop('mark_polled', _detail, err),
+            )
 
     def _wake_metrics_mark_dispatched(self, principal, agent_id, last_wake_at):
+        """Dispatch best-effort mark_dispatched off the wake-status close POST critical path (r11)."""
         if not agent_id or not last_wake_at or principal is None:
             return
         try:
@@ -11788,15 +11806,21 @@ class ApiHandler(BaseHTTPRequestHandler):
             detail = 'project=%s agent=%s' % (pid, agent_id)
             try:
                 # r3 item 7 (authorization): reauthorize live per-project access BEFORE resolving
-                # any project directory or opening a metrics store (never stamp a former project).
+                # any project directory or enqueueing metrics work (never stamp a former project).
                 if not self._agent_may_read(principal, pid, moment=moment):
                     continue
                 mdir = self._wake_metrics_dir(pid)
-                wake_metrics.mark_dispatched(
-                    mdir, project=pid, agent_id=agent_id, t_dispatched=last_wake_at, journal=True,
-                )
             except Exception as err:
+                wake_metrics.record_drop(pid, 'append-failed')
                 self._log_wake_metrics_drop('mark_dispatched', detail, err)
+                continue
+            wake_metrics.dispatch_best_effort(
+                pid,
+                lambda _mdir=mdir, _pid=pid: wake_metrics.mark_dispatched(
+                    _mdir, project=_pid, agent_id=agent_id, t_dispatched=last_wake_at, journal=True,
+                ),
+                on_error=lambda err, _detail=detail: self._log_wake_metrics_drop('mark_dispatched', _detail, err),
+            )
 
     def _wake_metrics_mark_first_write(self, project_id, task_id, agent_id, t_first_write):
         if not project_id or not task_id or not agent_id:
@@ -11805,12 +11829,22 @@ class ApiHandler(BaseHTTPRequestHandler):
         try:
             import wake_metrics
             mdir = self._wake_metrics_dir(project_id)
-            wake_metrics.mark_first_write(
+        except Exception as err:
+            try:
+                import wake_metrics
+                wake_metrics.record_drop(project_id, 'append-failed')
+            except Exception:
+                pass
+            self._log_wake_metrics_drop('mark_first_write', detail, err)
+            return
+        wake_metrics.dispatch_best_effort(
+            project_id,
+            lambda: wake_metrics.mark_first_write(
                 mdir, project=project_id, task=task_id, agent_id=agent_id,
                 t_first_write=t_first_write, journal=True,
-            )
-        except Exception as err:
-            self._log_wake_metrics_drop('mark_first_write', detail, err)
+            ),
+            on_error=lambda err: self._log_wake_metrics_drop('mark_first_write', detail, err),
+        )
 
     @route('POST', r'/v1/agents/me/wake-status')
     def agents_me_wake_status(self, ctx):
@@ -11841,23 +11875,26 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/wake-metrics')
     def project_wake_metrics(self, ctx):
-        """Coordinator/owner read of wake-latency episodes and nearest-rank percentiles (kittrial-5bb.637)."""
+        """Coordinator/owner read of best-effort wake-latency episodes, percentiles, and dropped-event counts (kittrial-5bb.637)."""
         import wake_metrics
         self._project(ctx, CAP_COORDINATE)
         pid = ctx.params['pid']
-        entries = wake_metrics.load_entries(self._wake_metrics_dir(pid), pid)
-        summary = wake_metrics.summarize(entries)
+        mdir = self._wake_metrics_dir(pid)
+        entries = wake_metrics.load_entries(mdir, pid)
+        drop_stats = wake_metrics.load_drop_stats(mdir, pid)
+        summary = wake_metrics.summarize(entries, drop_stats=drop_stats)
         return 200, dict(summary, project=pid, generated_at=now_iso(self.service._now()))
 
     @route('GET', r'/v1/agents/(?P<aid>' + ID + r')/wake-metrics')
     def agent_wake_metrics(self, ctx):
-        """Owner/superuser read of one agent's wake-latency episodes across caller-visible projects (M3)."""
+        """Owner/superuser read of one agent's best-effort wake-latency episodes and drop counts across caller-visible projects (M3)."""
         import wake_metrics
         from types import SimpleNamespace
         self.require(ctx, CAP_AGENTS)
         aid = ctx.params['aid']
         agent = self.service.get_agent(ctx.principal, aid)
         all_entries = []
+        drop_stats_list = []
         for pid in agent.get('projects') or []:
             pid_ctx = SimpleNamespace(principal=ctx.principal, params={'pid': pid})
             try:
@@ -11866,8 +11903,12 @@ class ApiHandler(BaseHTTPRequestHandler):
                 if err.status in (403, 404):
                     continue
                 raise
-            all_entries.extend(wake_metrics.load_entries(self._wake_metrics_dir(pid), pid))
-        summary = wake_metrics.summarize(all_entries, agent_id=aid)
+            mdir = self._wake_metrics_dir(pid)
+            all_entries.extend(wake_metrics.load_entries(mdir, pid))
+            drop_stats_list.append(wake_metrics.load_drop_stats(mdir, pid))
+        summary = wake_metrics.summarize(
+            all_entries, agent_id=aid, drop_stats=wake_metrics.merge_drop_stats(drop_stats_list),
+        )
         return 200, dict(summary, agent=aid, generated_at=now_iso(self.service._now()))
 
     @route('GET', r'/v1/agents/me/next')
