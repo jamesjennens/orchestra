@@ -196,7 +196,7 @@ class NoUnguardedParseTests(unittest.TestCase):
         'capability_misses.py': (1, 'the telemetry file the kit writes; any failure starts a new log'),
         'claiming.py': (2, 'the project\'s own .claiming.json, with damaged or unreadable files failing closed'),
         # kittrial-5bb.592 r5: the Agents page index, the kit's own file (read_index answers no index on any failure).
-        'agent_page_direct.py': (1, "the kit's own Agents page index file"),
+        'agent_page_direct.py': (2, "the kit's own Agents page index file, and dolt's answer whose nesting is the query's own (the JSON-typed columns are read as text and parsed one by one with the guard)"),
         'client.py': (18, "the endpoint's own answer and client-local configuration, state, attachment and trace answer records"),
         'coordination.py': (7, 'bd output'),
         'endpoint.py': (6, 'bd output, host tracker metadata, and the fail-closed dependency guard'),
@@ -336,7 +336,7 @@ class NoUnguardedParseTests(unittest.TestCase):
             # and listener.socket (stale Unix socket cleanup) through the guard.
             'office_dolt.py': 1,
             'task_files.py': 9,
-            # kittrial-5bb.592 r5: the JSON columns of the Agents page's direct read (comment text, metadata).
+            # kittrial-5bb.592 r5: the JSON-typed columns of the Agents page's direct read (metadata), one by one.
             'agent_page_direct.py': 1,
             'artifacts.py': 1, 'briefing.py': 4, 'coordination.py': 4, 'endpoint.py': 17,
             'export_requirements.py': 1, 'feedback.py': 3, 'guidance.py': 3,

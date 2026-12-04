@@ -74,9 +74,25 @@ def _second(value):
     return value
 
 
+#: The JSON-typed columns read (bd 1.2.2: issues.metadata, dependencies.metadata). They are what others wrote and can
+#: nest, so they are read as TEXT: the answer's own nesting is then the query's (fixed and shallow) and each of these
+#: texts is parsed alone with the guard (``_json_text``).
+JSON_TEXT_COLUMNS = frozenset({'metadata'})
+
+
 def _json_object(columns, alias=''):
     prefix = alias + '.' if alias else ''
-    return 'JSON_OBJECT(%s)' % ', '.join("'%s', %s`%s`" % (c, prefix, c) for c in columns)
+    return 'JSON_OBJECT(%s)' % ', '.join(
+        ("'%s', CAST(%s`%s` AS CHAR)" if c in JSON_TEXT_COLUMNS else "'%s', %s`%s`") % (c, prefix, c) for c in columns)
+
+
+def _json_text(value):
+    """A JSON-typed column's text, parsed with the guard (bounded nesting; a ValueError fails the batch and the work
+    path reads). A value that is not text is as dolt gave it."""
+    if isinstance(value, str):
+        import record_json
+        return record_json.loads(value)
+    return value
 
 
 def _project_queries(pid, db, entry):
@@ -191,10 +207,10 @@ def parse_answer(text):
             raise ValueError('An answer that is not one tagged row')
         tag, value = rows[0]['q'], rows[0].get('j')
         if isinstance(value, str):
-            # Server mode prints a JSON column as JSON text; it carries what others wrote (comment text, dependency
-            # metadata), so the guarded parse: bounded nesting, a ValueError (the batch fails, the work path reads).
-            import record_json
-            value = record_json.loads(value)
+            # Server mode prints a JSON column as JSON text. Its nesting is the query's own (fixed and shallow): every
+            # value in it is a scalar or a string, the JSON-typed columns included (read as text, JSON_TEXT_COLUMNS),
+            # so the fast parser reads it; ValueError if it is not JSON.
+            value = json.loads(value)
         if tag in found:
             raise ValueError('A tag answered twice')
         if not isinstance(value, list):
@@ -227,6 +243,8 @@ def export_rows(answer, pid):
     for issue in answer.get('%s/rows' % pid) or []:
         row = {'_type': 'issue'}
         cleaned = _clean(issue, ISSUE_COLUMNS)
+        if 'metadata' in cleaned:
+            cleaned['metadata'] = _json_text(cleaned['metadata'])
         if cleaned.get('metadata') in ({}, '{}'):
             cleaned.pop('metadata')
         row.update(cleaned)
@@ -236,7 +254,7 @@ def export_rows(answer, pid):
             dep = {'issue_id': dep_row.get('issue_id'), 'depends_on_id': dep_row.get('depends_on_issue_id'),
                    'type': dep_row.get('type'), 'created_at': _when(dep_row.get('created_at')),
                    'created_by': dep_row.get('created_by'),
-                   'metadata': json.dumps(dep_row.get('metadata') or {}, separators=(',', ':'))}
+                   'metadata': json.dumps(_json_text(dep_row.get('metadata')) or {}, separators=(',', ':'))}
             if dep_row.get('depends_on_status') is not None:
                 dep['depends_on_status'] = dep_row['depends_on_status']
             deps.append(dep)

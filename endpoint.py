@@ -1809,7 +1809,9 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
             # nothing in bd, so the runner saw no write; they are writes all the same (review
             # of kittrial-5bb.97). One that was already recorded (`reconciled`) wrote nothing.
             if action=='handoff' and len(args)==2 and isinstance(result,dict) and result.get('reconciled') is False:runner.wrote=True
-            return {'returncode':0,'stdout':json.dumps(result,ensure_ascii=False,indent=2)+'\n','stderr':warning_text(run_warnings)}
+            # The direct read's caller parses the answer at once: compact (the C encoder), not indented (0.3 s a page).
+            return {'returncode':0,'stdout':json.dumps(result,ensure_ascii=False,indent=None if rows is not None else 2)+'\n',
+                    'stderr':warning_text(run_warnings)}
         with held_coordination_lock(path,shared=coordination_lock_shared(request,action,args)):
             return guarded_write(root,request,journal_path(path),work_effect,
                                authority_config=authority_config,
