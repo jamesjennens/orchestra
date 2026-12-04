@@ -255,7 +255,7 @@ export async function start(root, options = {}) {
           link('/admin/users', 'People & access')) : null,
         h('div', { class: 'rail-foot' },
           h('div', { class: 'who' }, h('span', { class: 'avatar', 'aria-hidden': 'true' }, initials(ctx.me.display_name)),
-            h('div', { style: null }, h('div', { class: 'who-name' }, ctx.me.display_name), h('div', { class: 'small muted' }, ctx.me.superuser ? 'Superuser' : '@' + (ctx.me.username || '')))),
+            h('div', { style: null }, h('div', { class: 'who-name' }, ctx.me.display_name), h('div', { class: 'small muted' }, ctx.me.superuser ? 'Superuser' : (ctx.me.username || '')))),
           h('div', { class: 'actions' },
             h('a', { class: 'btn', href: ctx.href('/account') }, 'Account'),
             h('button', { type: 'button', onclick: ctx.signOut }, 'Sign out')))),

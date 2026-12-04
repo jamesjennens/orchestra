@@ -4698,6 +4698,16 @@ class AuthExpiryMonotonicClockCase(unittest.TestCase):
         self.service.redeem_reset(created['id'], issued['reset_value'],
                                   'another-password-9')
 
+    def test_expiry_just_inside_every_window_still_works_through_the_body_route(self):
+        created, token = self.make_user()
+        issued = self.service.issue_reset(self.admin, created['id'])
+        secret = self.service.issue_credential(self.admin, self.project)['secret']
+        self.clock[0] += self.service.session_idle - 1
+        self.assertEqual(created['id'], self.service.authenticate(token).user_id)
+        self.assertEqual(self.admin.user_id, self.service.authenticate(secret).user_id)
+        redeemed = self.service.redeem_reset('alex', issued['reset_value'], 'another-password-9')
+        self.assertEqual(created['id'], redeemed['id'])
+
     # -- items issued after a corrected jump -----------------------------------
     def test_an_item_issued_after_a_corrected_jump_is_not_dead_on_arrival(self):
         created, _ = self.make_user()

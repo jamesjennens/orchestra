@@ -1786,8 +1786,11 @@ class Service:
                     throttle_names.append(candidate['username'])
             if not throttle_names:
                 throttle_names.append(normalized)
+            pending_slots = []
             for throttle_name in throttle_names:
-                self._check_throttle(throttle_name, source, shared_source)
+                self._check_throttle(throttle_name, source, shared_source, deferred_slots=pending_slots)
+            for slots, key, now, interval in pending_slots:
+                self._take_slot(slots, key, now, interval)
             record = self.state['reset_tokens'].get(digest)
             token_user_id = record.get('user_id') if isinstance(record, dict) else None
             user = self.state['users'].get(token_user_id) if token_user_id else None
@@ -1914,7 +1917,7 @@ class Service:
                 del slots[min(slots, key=slots.get)]
         slots[key] = now
 
-    def _check_throttle(self, username, source, shared_source=False):
+    def _check_throttle(self, username, source, shared_source=False, deferred_slots=None):
         """Refuse with 429 when this attempt is over a limit; raises nothing when it may be checked.
 
         The pair count (account, source group) refuses outright, as it always did, with a
@@ -1926,8 +1929,9 @@ class Service:
         slow too: over its limit a count lets one checked attempt through per slot and
         answers 429 with Retry-After for the rest. Every wait is worked out first and the
         slots are taken only when the attempt goes through, all under the store's lock, so
-        two at once cannot both take a slot and a refused attempt takes none. A source that
-        signed in to this account in the last 30 days skips both aggregates: someone failing
+        two at once cannot both take a slot and a refused attempt takes none. A caller checking
+        several names can defer the exact writes to one commit after every name passes. A source
+        that signed in to this account in the last 30 days skips both aggregates: someone failing
         against the name elsewhere cannot lock its user out.
         """
         with self.store.lock:
@@ -1959,12 +1963,18 @@ class Service:
                 error = throttled('Too many sign-in attempts. Try again in %d seconds.' % wait)
                 error.retry_after = wait
                 raise error
+            writes = []
             if pair_over:
-                self._take_slot(self._slot_pair, pair, now, PAIR_SLOT_SECONDS)
+                writes.append((self._slot_pair, pair, now, PAIR_SLOT_SECONDS))
             if account_over:
-                self._take_slot(self._slot_account, account, now, ACCOUNT_SLOT_SECONDS)
+                writes.append((self._slot_account, account, now, ACCOUNT_SLOT_SECONDS))
             if source_over:
-                self._take_slot(self._slot_source, group, now, SOURCE_SLOT_SECONDS)
+                writes.append((self._slot_source, group, now, SOURCE_SLOT_SECONDS))
+            if deferred_slots is not None:
+                deferred_slots.extend(writes)
+                return
+            for slots, key, checked_at, interval in writes:
+                self._take_slot(slots, key, checked_at, interval)
 
     def _record_failure(self, username, source, shared_source=False):
         """One failure feeds all three counts, from a known source too."""

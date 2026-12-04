@@ -20,7 +20,7 @@ export async function users(ctx) {
     host.replaceChildren(rows.length ? h('div', { class: 'table-wrap' }, h('table', null,
       h('thead', null, h('tr', null, h('th', { scope: 'col' }, 'Person'), h('th', { scope: 'col' }, 'Access'), h('th', { scope: 'col', class: 'hide-narrow' }, 'Created'), h('th', { scope: 'col' }, h('span', { class: 'visually-hidden' }, 'Actions')))),
       h('tbody', null, rows.map((u) => h('tr', null,
-        h('td', null, h('div', { class: 'toolbar' }, h('span', { class: 'avatar', 'aria-hidden': 'true' }, initials(u.display_name)), h('div', null, h('div', { class: 'title' }, u.display_name), h('div', { class: 'sub' }, '@' + u.username, ' · ', h('code', null, u.id))))),
+        h('td', null, h('div', { class: 'toolbar' }, h('span', { class: 'avatar', 'aria-hidden': 'true' }, initials(u.display_name)), h('div', null, h('div', { class: 'title' }, u.display_name), h('div', { class: 'sub' }, u.username, ' · ', h('code', null, u.id))))),
         h('td', null, u.disabled ? h('span', { class: 'chip crit' }, 'Disabled') : u.superuser ? h('span', { class: 'chip plain' }, 'Superuser') : h('span', { class: 'chip ok' }, 'Active')),
         h('td', { class: 'hide-narrow muted' }, time(u.created_at)),
         h('td', null, u.disabled ? null : h('div', { class: 'actions' },
@@ -46,7 +46,7 @@ export async function users(ctx) {
     const others = people.filter((u) => !u.project_grant);
     const limitForm = (u) => {
       const form = h('form', { class: 'toolbar', novalidate: true, 'data-grant': u.id },
-        h('span', null, h('strong', null, u.display_name), ` (@${u.username}): ${u.projects_created + ((u.projects_held || []).length)} of ${u.project_grant.limit} in use`, (u.projects_held || []).length ? ` (${u.projects_held.length} not finished or not registered: ${u.projects_held.join(', ')})` : ''),
+        h('span', null, h('strong', null, u.display_name), ` (${u.username}): ${u.projects_created + ((u.projects_held || []).length)} of ${u.project_grant.limit} in use`, (u.projects_held || []).length ? ` (${u.projects_held.length} not finished or not registered: ${u.projects_held.join(', ')})` : ''),
         h('label', { class: 'visually-hidden', for: 'limit-' + u.id }, 'Limit for ' + u.display_name),
         h('input', { id: 'limit-' + u.id, name: 'limit', type: 'number', min: 1, max: 100, value: String(u.project_grant.limit) }),
         h('button', { type: 'submit' }, 'Change limit'),
@@ -66,7 +66,7 @@ export async function users(ctx) {
     };
     const add = others.length ? h('form', { class: 'form', novalidate: true, id: 'grant-add' },
       h('div', { class: 'form-row' },
-        field({ id: 'g-account', label: 'Account', type: 'select', value: others[0].id, options: others.map((u) => [u.id, `${u.display_name} (@${u.username})`]) }),
+        field({ id: 'g-account', label: 'Account', type: 'select', value: others[0].id, options: others.map((u) => [u.id, `${u.display_name} (${u.username})`]) }),
         field({ id: 'g-limit', label: 'Projects at one time', type: 'number', value: '5', hint: 'From 1 to 100. Archived projects do not count.' })),
       h('div', null, h('button', { type: 'submit', class: 'primary' }, 'Allow creating projects'))) : null;
     if (add) add.addEventListener('submit', async (event) => {
@@ -138,6 +138,6 @@ export async function account(ctx) {
   // Once the form is in the page (kittrial-5bb.503).
   setTimeout(() => focusFirstEmpty(form));
   return h('div', { class: 'stack' },
-    pageHead({ title: 'Account', lede: `Signed in as @${ctx.me.username || ctx.me.id}${ctx.me.superuser ? ' · superuser' : ''}.` }),
+    pageHead({ title: 'Account', lede: `Signed in as ${ctx.me.username || ctx.me.id}${ctx.me.superuser ? ' · superuser' : ''}.` }),
     h('section', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', { class: 'small' }, 'Change password')), h('div', { class: 'panel-body' }, form)));
 }

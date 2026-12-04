@@ -2864,6 +2864,24 @@ _PASSWORD_FORMS_RUN = {}
 FOCUS_KEYS = ('signInFocus', 'signInFocusKeptWhenTyping', 'redeemFocus', 'accountFocus')
 
 
+class LoginNameCopyCase(unittest.TestCase):
+    def assert_bare_usernames(self, name):
+        text = (WEB / 'js' / name).read_text(encoding='utf-8')
+        self.assertIsNone(re.search(r"(?:['\"]@['\"]\s*\+|@\$\{)", text), name)
+
+    def test_admin_view_shows_bare_usernames(self):
+        self.assert_bare_usernames('views/admin.js')
+
+    def test_app_shell_shows_a_bare_username(self):
+        self.assert_bare_usernames('app.js')
+
+    def test_project_view_shows_bare_usernames(self):
+        self.assert_bare_usernames('views/project.js')
+
+    def test_invite_views_show_bare_usernames(self):
+        self.assert_bare_usernames('views/invites.js')
+
+
 class PasswordPageCase(unittest.TestCase):
     """The two web password forms state the server's rule and refuse a mismatch (5bb.363)."""
 
