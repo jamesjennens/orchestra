@@ -7398,12 +7398,10 @@ class ApiHandler(BaseHTTPRequestHandler):
                 # marks that with replay_status (200 metadata-only for issue routes).
                 # The header carries the time of the write, as kept with the stored answer.
                 self._written_at = self.service.idempotency_written_at(ctx.principal, project_id, idem_route, key)
-                self._last_mutate_replayed = True
                 return (replay_status or value), response
             digest = value
             # 'new' or 'reconcile': both proceed with the reserved digest; a canonical
             # reconcile re-invokes with the durable operation identity.
-        self._last_mutate_replayed = False
         WRITTEN.at = None
         try:
             if serialize:
@@ -7474,9 +7472,6 @@ class ApiHandler(BaseHTTPRequestHandler):
             write_ts = at or now_iso(self.service._now())
             writes = self.service.__dict__.setdefault('_agent_last_write_at', {})
             writes[ctx.principal.agent_id] = write_ts
-            tid = (ctx.params or {}).get('tid') if isinstance(ctx.params, dict) else None
-            if project_id and tid:
-                self._wake_metrics_mark_first_write(project_id, tid, ctx.principal.agent_id, write_ts)
         with self.service.store.lock:
             if audit_success:
                 event = self.service.audit(ctx.request_id, ctx.principal, route_name, 'committed',
@@ -11505,31 +11500,6 @@ class ApiHandler(BaseHTTPRequestHandler):
             self.service.__dict__['_wake_status_store'] = store
         return store
 
-    def _wake_metrics_dir(self, project_id):
-        if isinstance(self.backend, EndpointBackend):
-            import admin
-            try:
-                pdir = admin.project_dir(Path(self.backend.root), project_id)
-                if pdir.is_dir():
-                    return pdir
-            except ValueError:
-                return None
-        place = getattr(self.backend, 'files_project', None)
-        if place is not None:
-            try:
-                pdir = place(project_id)
-                if pdir is not None:
-                    return pdir
-            except Exception:
-                pass
-        return self.service.store.path.parent / 'wake-metrics' / str(project_id)
-
-    def _is_registered_agent(self, actor):
-        if not isinstance(actor, str) or not actor:
-            return False
-        with self.service.store.lock:
-            return actor in (self.service.state.get('agents') or {})
-
     def _wake_credential_record(self, raw, moment):
         """Internal wake-status credential summary with capped 366-day expiry (r9 R8-2)."""
         item = {
@@ -11723,136 +11693,6 @@ class ApiHandler(BaseHTTPRequestHandler):
             enriched.append(updated)
         return enriched
 
-    @staticmethod
-    def _log_wake_metrics_drop(operation, detail, err):
-        print(
-            'wake-metrics: dropped %s (%s): %s'
-            % (operation, detail, ascii(str(err)[:200]) or type(err).__name__),
-            file=sys.stderr,
-            flush=True,
-        )
-
-    def _wake_metrics_record_event(self, project_id, task_id, agent_id, event_kind, t_event=None, episode_id=None):
-        if not project_id or not task_id or not agent_id:
-            return
-        if not self._is_registered_agent(agent_id):
-            return
-        detail = 'project=%s task=%s agent=%s kind=%s' % (project_id, task_id, agent_id, event_kind)
-        try:
-            import wake_metrics
-            mdir = self._wake_metrics_dir(project_id)
-            ts = t_event or now_iso(self.service._now())
-        except Exception as err:
-            try:
-                import wake_metrics
-                wake_metrics.record_drop(project_id, 'append-failed')
-            except Exception:
-                pass
-            self._log_wake_metrics_drop('record_event', detail, err)
-            return
-        wake_metrics.dispatch_best_effort(
-            project_id,
-            lambda: wake_metrics.record_event(
-                mdir, project=project_id, task=task_id, agent_id=agent_id,
-                event_kind=event_kind, t_event=ts, episode_id=episode_id, journal=True,
-            ),
-            on_error=lambda err: self._log_wake_metrics_drop('record_event', detail, err),
-        )
-
-    def _wake_metrics_mark_polled(self, agent_id, project_tasks):
-        if not agent_id or not project_tasks:
-            return
-        try:
-            import wake_metrics
-            ts = now_iso(self.service._now())
-        except Exception as err:
-            try:
-                import wake_metrics
-                for pid, tasks in project_tasks.items():
-                    if tasks:
-                        wake_metrics.record_drop(pid, 'append-failed')
-            except Exception:
-                pass
-            self._log_wake_metrics_drop('mark_polled', 'agent=%s' % agent_id, err)
-            return
-        for pid, tasks in project_tasks.items():
-            if not tasks:
-                continue
-            detail = 'project=%s agent=%s' % (pid, agent_id)
-            try:
-                mdir = self._wake_metrics_dir(pid)
-                tasks_copy = list(tasks)
-            except Exception as err:
-                wake_metrics.record_drop(pid, 'append-failed')
-                self._log_wake_metrics_drop('mark_polled', detail, err)
-                continue
-            wake_metrics.dispatch_best_effort(
-                pid,
-                lambda _mdir=mdir, _pid=pid, _tasks=tasks_copy: wake_metrics.mark_polled(
-                    _mdir, project=_pid, agent_id=agent_id, tasks=_tasks, t_polled=ts, journal=True,
-                ),
-                on_error=lambda err, _detail=detail: self._log_wake_metrics_drop('mark_polled', _detail, err),
-            )
-
-    def _wake_metrics_mark_dispatched(self, principal, agent_id, last_wake_at):
-        """Dispatch best-effort mark_dispatched off the wake-status close POST critical path (r11)."""
-        if not agent_id or not last_wake_at or principal is None:
-            return
-        try:
-            import wake_metrics
-            moment = self.service._expiry_now()
-            projects = []
-            with self.service.store.lock:
-                rec = (self.service.state.get('agents') or {}).get(agent_id)
-                if isinstance(rec, dict):
-                    projects = list(rec.get('projects') or [])
-        except Exception as err:
-            self._log_wake_metrics_drop('mark_dispatched', 'agent=%s' % agent_id, err)
-            return
-        for pid in projects:
-            detail = 'project=%s agent=%s' % (pid, agent_id)
-            try:
-                # r3 item 7 (authorization): reauthorize live per-project access BEFORE resolving
-                # any project directory or enqueueing metrics work (never stamp a former project).
-                if not self._agent_may_read(principal, pid, moment=moment):
-                    continue
-                mdir = self._wake_metrics_dir(pid)
-            except Exception as err:
-                wake_metrics.record_drop(pid, 'append-failed')
-                self._log_wake_metrics_drop('mark_dispatched', detail, err)
-                continue
-            wake_metrics.dispatch_best_effort(
-                pid,
-                lambda _mdir=mdir, _pid=pid: wake_metrics.mark_dispatched(
-                    _mdir, project=_pid, agent_id=agent_id, t_dispatched=last_wake_at, journal=True,
-                ),
-                on_error=lambda err, _detail=detail: self._log_wake_metrics_drop('mark_dispatched', _detail, err),
-            )
-
-    def _wake_metrics_mark_first_write(self, project_id, task_id, agent_id, t_first_write):
-        if not project_id or not task_id or not agent_id:
-            return
-        detail = 'project=%s task=%s agent=%s' % (project_id, task_id, agent_id)
-        try:
-            import wake_metrics
-            mdir = self._wake_metrics_dir(project_id)
-        except Exception as err:
-            try:
-                import wake_metrics
-                wake_metrics.record_drop(project_id, 'append-failed')
-            except Exception:
-                pass
-            self._log_wake_metrics_drop('mark_first_write', detail, err)
-            return
-        wake_metrics.dispatch_best_effort(
-            project_id,
-            lambda: wake_metrics.mark_first_write(
-                mdir, project=project_id, task=task_id, agent_id=agent_id,
-                t_first_write=t_first_write, journal=True,
-            ),
-            on_error=lambda err: self._log_wake_metrics_drop('mark_first_write', detail, err),
-        )
-
     @route('POST', r'/v1/agents/me/wake-status')
     def agents_me_wake_status(self, ctx):
         """Bridge reports its own wakeability status to a dedicated per-agent sidecar (kittrial-5bb.637).
@@ -11876,47 +11716,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             raise not_implemented(str(err)) from None
         except wake_status.WakeStatusBusy:
             raise busy('Wake-status store is momentarily busy; retry shortly.', retry_after=15) from None
-        if wrote and record.get('last_wake_at'):
-            self._wake_metrics_mark_dispatched(ctx.principal, agent_id, record['last_wake_at'])
         return 200, {'wake_status': record, 'wrote': wrote, 'links': {'self': '/v1/agents/me'}}
-
-    @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/wake-metrics')
-    def project_wake_metrics(self, ctx):
-        """Coordinator/owner read of best-effort wake-latency episodes, percentiles, and dropped-event counts (kittrial-5bb.637)."""
-        import wake_metrics
-        self._project(ctx, CAP_COORDINATE)
-        pid = ctx.params['pid']
-        mdir = self._wake_metrics_dir(pid)
-        entries = wake_metrics.load_entries(mdir, pid)
-        drop_stats = wake_metrics.load_drop_stats(mdir, pid)
-        summary = wake_metrics.summarize(entries, drop_stats=drop_stats)
-        return 200, dict(summary, project=pid, generated_at=now_iso(self.service._now()))
-
-    @route('GET', r'/v1/agents/(?P<aid>' + ID + r')/wake-metrics')
-    def agent_wake_metrics(self, ctx):
-        """Owner/superuser read of one agent's best-effort wake-latency episodes and drop counts across caller-visible projects (M3)."""
-        import wake_metrics
-        from types import SimpleNamespace
-        self.require(ctx, CAP_AGENTS)
-        aid = ctx.params['aid']
-        agent = self.service.get_agent(ctx.principal, aid)
-        all_entries = []
-        drop_stats_list = []
-        for pid in agent.get('projects') or []:
-            pid_ctx = SimpleNamespace(principal=ctx.principal, params={'pid': pid})
-            try:
-                self._project(pid_ctx, CAP_READ)
-            except HttpError as err:
-                if err.status in (403, 404):
-                    continue
-                raise
-            mdir = self._wake_metrics_dir(pid)
-            all_entries.extend(wake_metrics.load_entries(mdir, pid))
-            drop_stats_list.append(wake_metrics.load_drop_stats(mdir, pid))
-        summary = wake_metrics.summarize(
-            all_entries, agent_id=aid, drop_stats=wake_metrics.merge_drop_stats(drop_stats_list),
-        )
-        return 200, dict(summary, agent=aid, generated_at=now_iso(self.service._now()))
 
     @route('GET', r'/v1/agents/me/next')
     def agents_me_next(self, ctx):
@@ -11948,12 +11748,6 @@ class ApiHandler(BaseHTTPRequestHandler):
         if next_action is None and not projects:
             next_action = {'kind': 'no-project', 'reason': self.NO_PROJECT_NEXT_ACTION, 'actionable': False}
         last_write_at = (self.service.__dict__.get('_agent_last_write_at') or {}).get(agent.get('id'))
-        polled_map = {}
-        for act in attention['actions']:
-            if act.get('actionable') is True and act.get('project') and act.get('task'):
-                polled_map.setdefault(act['project'], []).append(act['task'])
-        if polled_map:
-            self._wake_metrics_mark_polled(agent.get('id'), polled_map)
         return 200, {
             'agent': agent,
             'attention': self._agent_attention_view(agent, attention),
@@ -12129,12 +11923,6 @@ class ApiHandler(BaseHTTPRequestHandler):
         if warnings:
             view['warnings'] = warnings
         self._fold_notes(view, self._notes_waking(ctx.principal), since)
-        polled_wait = {}
-        for r in rows:
-            if isinstance(r, dict) and r.get('project') and r.get('task'):
-                polled_wait.setdefault(r['project'], []).append(r['task'])
-        if polled_wait:
-            self._wake_metrics_mark_polled(agent.get('id'), polled_wait)
         view['agent'] = agent.get('id')
         view['generated_at'] = now_iso(self.service._now())
         view['manual_cadence'] = ('Read this route again to see a change; it never blocks, '
@@ -14170,31 +13958,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                         ctx, self.backend.get_task(ctx.params['pid'], ctx.params['tid']), payload.get('assignee'))
                     return write()
             return write()
-        prev_assignee = None
-        try:
-            before_task = self.backend.get_task(ctx.params['pid'], ctx.params['tid'])
-            if isinstance(before_task, dict):
-                prev_assignee = before_task.get('assignee')
-        except Exception:
-            pass
-        status, body = self._mutate(ctx,'tasks.assign',ctx.params['pid'],assign,capability=CAP_COORDINATE,
-                                    serialize=False,canonical=True,audit_metadata={'task':ctx.params['tid']})
-        if status < 300 and not getattr(self, '_last_mutate_replayed', False):
-            t_ev = (body.get('server_time') if isinstance(body, dict) else None) or now_iso(self.service._now())
-            new_assignee = payload.get('assignee')
-            caller_agent = getattr(ctx.principal, 'agent_id', None)
-            notice_obj = (body.get('notice') if isinstance(body, dict) and isinstance(body.get('notice'), dict) else {})
-            op_ref = (notice_obj.get('operation_id') or (body.get('comment_id') if isinstance(body, dict) else None)
-                      or ctx.idempotency_key or t_ev)
-            if new_assignee and new_assignee != prev_assignee and new_assignee != caller_agent:
-                self._wake_metrics_record_event(
-                    ctx.params['pid'], ctx.params['tid'], new_assignee, 'assignment', t_ev,
-                    episode_id='assign:%s:%s' % (op_ref, new_assignee))
-            if prev_assignee and prev_assignee != new_assignee and prev_assignee != caller_agent:
-                self._wake_metrics_record_event(
-                    ctx.params['pid'], ctx.params['tid'], prev_assignee, 'reassignment-away', t_ev,
-                    episode_id='reassign:%s:%s' % (op_ref, prev_assignee))
-        return status, body
+        return self._mutate(ctx,'tasks.assign',ctx.params['pid'],assign,capability=CAP_COORDINATE,
+                            serialize=False,canonical=True,audit_metadata={'task':ctx.params['tid']})
 
     TASK_CHILD_FIELDS = ('title', 'description', 'type', 'assignee', 'priority')
 
@@ -14386,18 +14151,9 @@ class ApiHandler(BaseHTTPRequestHandler):
                 raise UncertainOutcome()
             public = {'comment': {k: result[k] for k in ('id', 'issue_id', 'author', 'text', 'created_at') if k in result}}
             return public, public
-        status, body = self._mutate(ctx, 'tasks.comment', pid, comment, status=201,
-                                    capability=CAP_TASKS, serialize=False, canonical=True,
-                                    audit_metadata={'task': tid, 'text_bytes': text_bytes})
-        if status < 300 and not getattr(self, '_last_mutate_replayed', False) and isinstance(before_task, dict):
-            assignee = before_task.get('assignee')
-            if assignee and assignee != getattr(ctx.principal, 'agent_id', None):
-                t_ev = (body.get('server_time') if isinstance(body, dict) else None) or now_iso(self.service._now())
-                comment_obj = body.get('comment') if isinstance(body, dict) and isinstance(body.get('comment'), dict) else {}
-                cid = comment_obj.get('id') or ctx.idempotency_key or t_ev
-                self._wake_metrics_record_event(pid, tid, assignee, 'comment-or-note', t_ev,
-                                                episode_id='comment:%s' % cid)
-        return status, body
+        return self._mutate(ctx, 'tasks.comment', pid, comment, status=201,
+                            capability=CAP_TASKS, serialize=False, canonical=True,
+                            audit_metadata={'task': tid, 'text_bytes': text_bytes})
 
     @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/tasks')
     def tasks_list(self, ctx):
@@ -17120,33 +16876,9 @@ class ApiHandler(BaseHTTPRequestHandler):
             if payload.get('operation') == 'contribute':
                 result = http_open_items_advice(result, ctx.params['pid'], ctx.params['tid'])
             return result, result
-        status, body = self._mutate(ctx, 'reviews.add', ctx.params['pid'], add, status=201,
-                                    capability=capability, serialize=False, canonical=True,
-                                    audit_metadata=same_person)
-        if status < 300 and not getattr(self, '_last_mutate_replayed', False):
-            op = payload.get('operation')
-            t_ev = (body.get('server_time') if isinstance(body, dict) else None) or now_iso(self.service._now())
-            caller_agent = getattr(ctx.principal, 'agent_id', None)
-            rec_id = ((body.get('record') or {}).get('id') if isinstance(body, dict) and isinstance(body.get('record'), dict) else None) or (
-                (body.get('request') or {}).get('id') if isinstance(body, dict) and isinstance(body.get('request'), dict) else None) or (
-                body.get('id') if isinstance(body, dict) else None) or ctx.idempotency_key or t_ev
-            if op == 'request-changes':
-                try:
-                    task = self.backend.get_task(ctx.params['pid'], ctx.params['tid'])
-                except Exception:
-                    task = None
-                assignee = task.get('assignee') if isinstance(task, dict) else None
-                if assignee and assignee != caller_agent:
-                    self._wake_metrics_record_event(
-                        ctx.params['pid'], ctx.params['tid'], assignee, 'request-changes', t_ev,
-                        episode_id='rc:%s' % rec_id)
-            elif op == 'request-review':
-                reviewer = payload.get('reviewer')
-                if isinstance(reviewer, str) and reviewer and reviewer != caller_agent:
-                    self._wake_metrics_record_event(
-                        ctx.params['pid'], ctx.params['tid'], reviewer, 'review-request', t_ev,
-                        episode_id='rr:%s:%s' % (rec_id, reviewer))
-        return status, body
+        return self._mutate(ctx, 'reviews.add', ctx.params['pid'], add, status=201,
+                            capability=capability, serialize=False, canonical=True,
+                            audit_metadata=same_person)
 
     #: Said to somebody whose own party (themselves, their owner, their owner's other agent)
     #: has a standing recommendation for the contribution. It names the two ways on from there.
@@ -19058,12 +18790,6 @@ class GuardedServer(ThreadingHTTPServer):
         if adapter is not None:
             self.host_notes = None
             adapter.close()
-        try:
-            import wake_metrics
-            if wake_metrics.has_pending_journal():
-                wake_metrics.fold_pending(timeout=wake_metrics.LOCK_BUDGET_SECONDS)
-        except Exception:
-            pass
         # Also for a server that never finished starting (the base class calls this when its
         # bind fails): nothing here may need a field that is made later.
         self._stopping.set()
