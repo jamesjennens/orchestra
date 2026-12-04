@@ -569,11 +569,10 @@ def apply_native(payload, actor, run, project, spec, operator=False, operators=N
             raise ValueError('Native %s content mismatch' % spec.noun)
     revision, record = spec.build_record(payload, task, existing)
     spec.require_bound_key(task, payload, existing)
-    if getattr(spec, 'check_revision_reconciled', False):
+    kind_checks_replay = getattr(spec, 'check_revision_reconciled', False)
+    if kind_checks_replay:
         spec.check_revision(payload, revision, existing, record, task, reconciled=reconciled)
     else:
-        check_identical_revision(existing, revision, record, reconciled,
-                                 lambda: _revision_replay_refusal(row, spec, revision, record))
         spec.check_revision(payload, revision, existing, record, task)
     spec.check_accept_request(payload, task, revision, existing, record, journal, prior, reconciled, row)
     bound = spec.check_acceptance(payload, existing, record, operator, row)
@@ -604,6 +603,9 @@ def apply_native(payload, actor, run, project, spec, operator=False, operators=N
             evidence_body = None
         else:
             evidence_body = candidate
+    if not kind_checks_replay:
+        check_identical_revision(existing, revision, record, reconciled,
+                                 lambda: _revision_replay_refusal(row, spec, revision, record))
     if prior is None or prior.get('status') != 'complete' or created:
         # A pending receipt is written only immediately before a real native write,
         # so every refusal above reserves nothing.
