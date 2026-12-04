@@ -84,3 +84,48 @@ class OwnerLedgerConnectionTests(unittest.TestCase):
             with owner_ledger.transaction(self.store):
                 pass
         self.assertEqual(503, error.exception.status)
+
+    def test_f2_first_schema_failure_can_retry_after_reopening(self):
+        # Fail mid-schema, after one CREATE has succeeded in the transaction.
+        definitions = dict(owner_ledger.SCHEMA)
+        definitions['owner_steward_events'] = '('
+        with self.store.lock, patch.object(owner_ledger, 'SCHEMA', definitions):
+            with self.assertRaises(HttpError) as error:
+                with owner_ledger.transaction(self.store, write=True, initialize=True):
+                    self.fail('The first initialization unexpectedly succeeded')
+        self.assertEqual(503, error.exception.status)
+        reopened = Store(self.store.path)
+        with reopened.lock, owner_ledger.transaction(reopened, write=True, initialize=True) as db:
+            self.assertEqual(0, db.execute('SELECT count(*) FROM owner_stewards').fetchone()[0])
+        with reopened.lock, owner_ledger.transaction(reopened) as db:
+            self.assertIsNotNone(db)
+
+    def test_failed_binding_promotion_can_retry_after_reopening(self):
+        save = self.store.save
+        writes = []
+
+        def interrupt_promotion():
+            writes.append(None)
+            if len(writes) == 2:
+                raise OSError('Fixture interrupted binding promotion')
+            save()
+
+        with self.store.lock, patch.object(self.store, 'save', side_effect=interrupt_promotion):
+            with self.assertRaises(HttpError) as error:
+                with owner_ledger.transaction(self.store, write=True, initialize=True):
+                    pass
+        self.assertEqual(503, error.exception.status)
+        reopened = Store(self.store.path)
+        self.assertEqual(reopened.state, self.store.state)
+        with closing(sqlite3.connect(reopened.records.path)) as db:
+            committed = db.execute('SELECT value FROM meta WHERE key=?',
+                                   (owner_ledger.INSTANCE_MARKER,)).fetchone()[0]
+        with reopened.lock, owner_ledger.transaction(reopened) as db:
+            self.assertIsNone(db)
+        with reopened.lock, owner_ledger.transaction(reopened, write=True, initialize=True) as db:
+            instance = db.execute('SELECT value FROM meta WHERE key=?',
+                                  (owner_ledger.INSTANCE_MARKER,)).fetchone()[0]
+            self.assertEqual(committed, instance)
+        restored = Store(self.store.path)
+        self.assertEqual(committed, restored.state[owner_ledger.INSTANCE_MARKER])
+        self.assertEqual(owner_ledger.SCHEMA_VERSION, restored.state[owner_ledger.REQUIRED_MARKER])

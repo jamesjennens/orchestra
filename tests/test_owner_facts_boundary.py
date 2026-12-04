@@ -194,6 +194,136 @@ class OwnerFactsBoundaryTests(unittest.TestCase):
         later = f.expect(200, f.request('GET', query + '&cursor=' + first['next_cursor'], token=f.owner))
         self.assertNotEqual(first['items'][0]['id'], later['items'][0]['id'])
 
+    def _agent(self, person, *, grant=False):
+        f = self.fixture
+        made = f.expect(201, f.request('POST', '/v1/agents', {
+            'name': 'Fixture agent', 'working_directory': '/home/fixture/agent',
+            'projects': [f.source],
+        }, token=person))
+        if grant:
+            path = f"/v1/projects/{f.source}/agents/{made['agent']['id']}/coordinator"
+            f.expect(200, f.request('PUT', path, {}, token=f.owner))
+        return made['credential']['secret']
+
+    def _import_preview(self):
+        f = self.fixture
+        return dict(dry_run=True, manifest=dict(
+            schema_version=1, source_task=f.source + '-fixture-register', subject_id=f.james,
+            rows=[dict(source_row='fixture-1', type='fact', stated_on='2026-12-03',
+                       status='current', statement='Synthetic import statement.')]))
+
+    def test_m1_subject_agent_cannot_draft_as_the_person(self):
+        f = self.fixture
+        agent = self._agent(f.owner)
+        body = dict(subject_id=f.james, type='fact', stated_on='2026-12-03',
+                    statement='Synthetic draft.')
+        f.expect(403, f.request('POST', f.path(), body, token=agent, key='agent-draft'))
+        f.expect(201, f.request('POST', f.path(), body, token=f.owner, key='person-draft'))
+
+    def test_m2_granted_steward_agent_cannot_import(self):
+        f = self.fixture
+        f.expect(200, f.provision())
+        agent = self._agent(f.steward, grant=True)
+        f.expect(200, f.request('GET', f.path(), token=agent))
+        path = f.path(suffix='/import')
+        preview = self._import_preview()
+        f.expect(200, f.request('POST', path, preview, token=f.steward))
+        f.expect(403, f.request('POST', path, preview, token=agent))
+
+    def test_m3_demoted_stewards_review_cannot_authorize_publication(self):
+        f = self.fixture
+        f.expect(200, f.provision())
+        draft = f.expect(201, f.draft())
+        f.expect(200, f.action(draft, 'safety-review', safety_confirmed=True))
+        f.member(f.source, f.pm, 'viewer', f.owner)
+        f.expect(403, f.action(draft, 'publish', f.owner))
+
+    def test_m4_curated_cursor_is_bound_to_the_actor(self):
+        f = self.fixture
+        f.current()
+        draft = f.expect(201, f.draft(key='second', statement='Second synthetic fact.'))
+        f.expect(200, f.action(draft, 'publish', key='publish-second', safety_confirmed=True))
+        agent = self._agent(f.steward, grant=True)
+        path = f.path() + '?limit=1'
+        f.expect(200, f.request('GET', path, token=agent))
+        first = f.expect(200, f.request('GET', path, token=f.steward))
+        self.assertTrue(first['next_cursor'])
+        continuation = path + '&cursor=' + first['next_cursor']
+        f.expect(200, f.request('GET', continuation, token=f.steward))
+        f.expect(409, f.request('GET', continuation, token=agent))
+
+    def test_m5_personal_cursor_is_bound_to_current_project_memberships(self):
+        f = self.fixture
+        f.member(f.area, f.james, 'viewer', f.coordinator)
+        f.expect(201, f.draft())
+        f.expect(201, f.draft(key='second', statement='Second synthetic draft.'))
+        path = '/v1/me/owner?status=draft&limit=1'
+        first = f.expect(200, f.request('GET', path, token=f.owner))
+        self.assertTrue(first['next_cursor'])
+        continuation = path + '&cursor=' + first['next_cursor']
+        f.expect(200, f.request('GET', continuation, token=f.owner))
+        f.expect(200, f.request('DELETE', f'/v1/projects/{f.area}/members/{f.james}', token=f.coordinator))
+        f.expect(409, f.request('GET', continuation, token=f.owner))
+        fresh = f.expect(200, f.request('GET', path, token=f.owner))
+        self.assertEqual(first['items'], fresh['items'])
+
+    def test_m6_personal_page_omits_drafts_from_former_projects(self):
+        f = self.fixture
+        f.member(f.area, f.james, 'viewer', f.coordinator)
+        draft = f.expect(201, f.request('POST', f.path(f.area), dict(
+            subject_id=f.james, type='fact', stated_on='2026-12-03', statement='Synthetic draft.'),
+            token=f.coordinator, key='area-draft'))
+        path = '/v1/me/owner?status=draft'
+        before = f.expect(200, f.request('GET', path, token=f.owner))
+        self.assertEqual([draft['id']], [row['id'] for row in before['items']])
+        f.expect(200, f.request('DELETE', f'/v1/projects/{f.area}/members/{f.james}', token=f.coordinator))
+        after = f.expect(200, f.request('GET', path, token=f.owner))
+        self.assertEqual([], after['items'])
+
+    def test_m8_unrelated_coordinators_cannot_open_a_private_draft(self):
+        f = self.fixture
+        f.expect(200, f.provision())
+        draft = f.expect(201, f.draft())
+        f.member(f.source, f.alex, 'coordinator', f.owner)
+        f.member(f.source, f.admin_user['id'], 'coordinator', f.owner)
+        agent = self._agent(f.coordinator, grant=True)
+        path = f.path(suffix='/' + draft['id'])
+        for bearer in (f.coordinator, agent, f.admin):
+            f.expect(200, f.request('GET', f.path(), token=bearer))
+            f.expect(404, f.request('GET', path, token=bearer))
+        f.expect(200, f.request('GET', path, token=f.steward))
+        f.expect(200, f.request('GET', path, token=f.owner))
+
+    def test_m9_admin_cannot_provision_a_viewer_as_steward(self):
+        f = self.fixture
+        f.expect(422, f.request('PUT', '/v1/admin/owner-stewards', dict(
+            project_id=f.source, subject_id=f.james, steward_id=f.blair, enabled=True), token=f.admin))
+        f.expect(200, f.provision())
+
+    def test_m13_subject_safety_review_returns_forbidden(self):
+        f = self.fixture
+        f.expect(200, f.provision())
+        draft = f.expect(201, f.draft())
+        f.expect(403, f.action(draft, 'safety-review', f.owner, safety_confirmed=True))
+        f.expect(200, f.action(draft, 'safety-review', safety_confirmed=True))
+
+    def test_b5b_revoked_steward_cannot_replay_a_confirmed_import(self):
+        f = self.fixture
+        f.expect(200, f.provision())
+        path = f.path(suffix='/import')
+        preview = self._import_preview()
+        dry = f.expect(200, f.request('POST', path, preview, token=f.steward))
+        payload = dict(preview, dry_run=False, safety_confirmed=True, manifest_sha256=dry['manifest_sha256'])
+
+        def confirm():
+            return f.request('POST', path, payload, token=f.steward, key='confirmed-import')
+
+        original_result = f.expect(200, confirm())
+        self.assertEqual(1, original_result['created'])
+        self.assertEqual(original_result, f.expect(200, confirm()))
+        f.expect(200, f.provision(enabled=False))
+        f.expect(403, confirm())
+
     def test_http_cli_reads_curated_contract_using_an_area_only_session(self):
         import http_client
 
