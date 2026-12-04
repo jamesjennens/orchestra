@@ -1616,6 +1616,18 @@ class InProcessBackend:
             if not isinstance(base_commit, str) or not re.fullmatch(r'[0-9a-f]{40}', base_commit):
                 raise invalid('base_commit must be a full 40-character lowercase SHA')
             delivery = payload.get('delivery')
+            if isinstance(delivery, dict):
+                from review_workflow import validate
+                canonical = {key: value for key, value in payload.items() if key in {
+                    'schema_version', 'operation', 'operation_id', 'task', 'previous',
+                    'repository', 'commit', 'base_commit', 'delivery', 'summary',
+                    'supersedes', 'follows'}}
+                canonical['task'] = task['id']
+                canonical['operation_id'] = payload.get('operation_id') or operation_key or 'inproc-pending'
+                try:
+                    validate(canonical, task['id'])
+                except ValueError as error:
+                    raise invalid(str(error)) from None
             branch = None
             if digest is None and isinstance(delivery, dict):
                 # The canonical review protocol's delivery object (review_workflow):
@@ -1647,7 +1659,13 @@ class InProcessBackend:
             if isinstance(delivery, dict) and delivery.get('kind') == 'remote':
                 delivery_block = {'kind': 'remote', 'remote': delivery['remote'].strip(), 'branch': branch.strip()}
             elif isinstance(delivery, dict) and delivery.get('kind') == 'bundle':
-                delivery_block = {'kind': 'bundle', 'path': str(delivery.get('path') or ''), 'sha256': digest}
+                delivery_block = {'kind': 'bundle', 'sha256': digest}
+                if 'attachment' in delivery:
+                    delivery_block['attachment'] = delivery['attachment']
+                    if 'bytes' in delivery:
+                        delivery_block['bytes'] = delivery['bytes']
+                else:
+                    delivery_block['path'] = str(delivery.get('path') or '')
             elif branch is not None:
                 delivery_block = {'kind': 'remote', 'remote': '', 'branch': branch}
             else:
@@ -1679,6 +1697,13 @@ class InProcessBackend:
                                 every, task['id'], '/v1/projects/%s/tasks/%s' % (project_id, task['id']))
                         return answer
                     raise invalid('Operation ID already used with different payload or actor')
+            if 'attachment' in delivery_block:
+                from review_workflow import verify_bundle_attachment
+                try:
+                    verify_bundle_attachment({'delivery': delivery_block},
+                                             self.files_project(project_id), task['id'])
+                except ValueError as error:
+                    raise invalid(str(error)) from None
             current = [r for r in contributions if r['kind'] == 'contribution']
             if current and commit.lower() == current[-1]['commit'].lower():
                 review_id, answered = self._active_changes_requested_review(contributions, current[-1]['id'])
