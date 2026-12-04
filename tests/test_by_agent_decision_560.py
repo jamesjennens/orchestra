@@ -11,10 +11,13 @@ import copy
 import sys
 import unittest
 from pathlib import Path
+from threading import RLock
+from types import SimpleNamespace
 
 KIT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(KIT))
 import http_authority as ha
+from http_auth import Service
 
 NOW = 1_000_000.0
 P = 'p1'
@@ -338,6 +341,111 @@ class GrantJudgedAsTheService(unittest.TestCase):
         state['agent_approval'] = {P: {'mode': 'by-agent', 'set_by': 'olly', 'set_at': 'then'}}
         state['users'] = None
         self.assertEqual('olly', ha.agent_approval_mode(state, P)['set_by_display_name'])
+
+
+class CredentialLivenessParity(unittest.TestCase):
+    def setUp(self):
+        self.state = base_state()
+        self.credential = self.state['credentials']['c_heron']
+        self.now = 40_000_000.0
+        self.raw = self.now - 1800
+        self.credential['expires_at'] = self.now + 3600
+        self.service = Service(SimpleNamespace(
+            state=self.state, lock=RLock(), now=lambda: self.raw,
+            records=SimpleNamespace(monotonic_now=lambda: self.now),
+        ))
+
+    def caps(self):
+        return ha.credential_capabilities(self.state, self.credential, self.state['users']['cora'], P,
+                                          now=self.now, raw_now=self.raw)
+
+    def assert_liveness(self, live):
+        with self.subTest(reader='authentication expiry'):
+            self.assertEqual(live, self.service._credential_live(self.credential))
+        with self.subTest(reader='standing'):
+            self.assertEqual((live, True), self.service.agent_review_standing('heron', P))
+        with self.subTest(reader='approval'):
+            self.assertEqual(live, self.service.agent_approves('heron', P))
+        with self.subTest(reader='capabilities'):
+            self.assertEqual(live, ha.CAP_REVIEWS in self.caps())
+            self.assertEqual(live, ha.CAP_APPROVE in self.caps())
+
+    def test_age_cap_includes_exact_boundary_and_uses_latest_write(self):
+        edge = self.now - ha.CREDENTIAL_MAX_AGE_SECONDS
+        self.credential['agent_issued_raw'] = self.now - 368 * 86400
+        self.assert_liveness(False)
+        self.credential['agent_written_raw'] = edge
+        self.assert_liveness(False)
+        self.credential['agent_written_raw'] = edge + 1
+        self.assert_liveness(True)
+
+    def test_explicit_raw_expiry_uses_raw_clock_and_includes_exact_boundary(self):
+        self.credential['agent_raw_expires_at'] = self.raw + 1
+        self.assert_liveness(True)
+        self.credential['agent_raw_expires_at'] = self.raw
+        self.assert_liveness(False)
+        self.credential['agent_raw_expires_at'] = self.raw - 1
+        self.assert_liveness(False)
+
+    def test_legacy_credentials_keep_both_the_optional_age_and_stored_cutoffs(self):
+        self.assert_liveness(True)
+        self.credential['expires_at'] = self.now
+        self.assert_liveness(False)
+        self.credential['expires_at'] += 1
+        edge = self.raw - self.service.credential_ttl
+        self.credential['issued_raw'] = edge
+        self.assert_liveness(False)
+        self.credential['issued_raw'] += 1
+        self.assert_liveness(True)
+
+    def test_invalid_deadlines_and_revocation_fail_closed(self):
+        for field in ('expires_at', 'agent_raw_expires_at'):
+            for invalid in (None, 'tomorrow', True, float('nan'), float('inf'), 10 ** 350):
+                with self.subTest(field=field, value=invalid):
+                    self.credential[field] = invalid
+                    self.assert_liveness(False)
+            if field == 'expires_at':
+                self.credential['expires_at'] = self.now + 1
+            else:
+                del self.credential['agent_raw_expires_at']
+        self.credential['revoked'] = True
+        self.assert_liveness(False)
+
+    def test_review_standing_preserves_issuer_role_scope_and_owner_approval(self):
+        self.assert_liveness(True)
+        self.credential['user_id'] = 'bob'
+        self.assertEqual((False, True), self.service.agent_review_standing('heron', P))
+        self.assertFalse(self.service.agent_approves('heron', P))
+        self.credential['user_id'] = 'cora'
+        self.credential['scopes'] = ['read']
+        self.assertEqual((False, True), self.service.agent_review_standing('heron', P))
+        self.assertNotIn(ha.CAP_REVIEWS, self.caps())
+        self.credential['scopes'] = ['reviews']
+        self.state['memberships'][P]['cora'] = 'contributor'
+        self.assertEqual((True, False), self.service.agent_review_standing('heron', P))
+        self.assertFalse(self.service.agent_approves('heron', P))
+        self.assertNotIn(ha.CAP_APPROVE, self.caps())
+        self.state['memberships'][P]['cora'] = 'viewer'
+        self.assertEqual((False, False), self.service.agent_review_standing('heron', P))
+        self.assertNotIn(ha.CAP_REVIEWS, self.caps())
+
+    def test_capability_projection_requires_trusted_agent_clocks(self):
+        self.credential['agent_raw_expires_at'] = self.raw + 1
+        owner = self.state['users']['cora']
+        self.assertEqual(frozenset(), ha.credential_capabilities(self.state, self.credential, owner, P))
+        for bad_raw in (None, float('nan'), float('inf'), True):
+            self.assertEqual(frozenset(), ha.credential_capabilities(
+                self.state, self.credential, owner, P, now=self.now, raw_now=bad_raw))
+
+    def test_authority_decision_uses_the_same_deadline(self):
+        self.credential['agent_raw_expires_at'] = self.raw + 1
+        request = dict(via='credential', user_id='cora', credential_id='c_heron',
+                       project=P, capability=ha.CAP_REVIEWS, now=self.now, raw_now=self.raw)
+        self.assertEqual({'role': 'credential'}, ha.decide(self.state, request))
+        self.credential['agent_raw_expires_at'] = self.raw
+        with self.assertRaises(ha.AuthorityDenied) as raised:
+            ha.decide(self.state, request)
+        self.assertEqual((401, ha.CREDENTIAL_EXPIRED_MESSAGE), (raised.exception.status, raised.exception.message))
 
 
 if __name__ == '__main__':
