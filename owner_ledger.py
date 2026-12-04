@@ -25,6 +25,7 @@ MAX_PAGE_BYTES = 65536
 SCHEMA_MARKER = 'owner_ledger_schema'
 REQUIRED_MARKER = 'owner_ledger_expected'
 INSTANCE_MARKER = 'owner_ledger_instance'
+PENDING_MARKER = 'owner_ledger_pending_instance'
 SCHEMA_VERSION = 1
 PROHIBITED = re.compile(
     r'\b[a-z][a-z0-9+.-]*:(?=\S)|(?<![\w/])/(?=\S)|(?<!\\)\\\\(?=[^\\\s])'
@@ -159,57 +160,86 @@ def connection(path):
         yield db
 
 
+def _inventory(db):
+    metadata = dict(db.execute('SELECT key,value FROM meta WHERE key IN (?,?)',
+                               (SCHEMA_MARKER, INSTANCE_MARKER)))
+    tables = {row[0] for row in db.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'owner_%'")}
+    return metadata, tables
+
+
+def _valid_instance(instance):
+    return isinstance(instance, str) and re.fullmatch(r'[0-9a-f]{64}', instance) is not None
+
+
+def _matches(instance, metadata, tables):
+    return (metadata.get(SCHEMA_MARKER) == SCHEMA_VERSION
+            and metadata.get(INSTANCE_MARKER) == instance and SCHEMA.keys() <= tables)
+
+
+def _save_binding(store, binding):
+    keys = (PENDING_MARKER, REQUIRED_MARKER, INSTANCE_MARKER)
+    previous = {key: store.state[key] for key in keys if key in store.state}
+    for key in previous:
+        del store.state[key]
+    store.state.update(binding)
+    try:
+        store.save()
+    except BaseException:
+        for key in binding:
+            del store.state[key]
+        store.state.update(previous)
+        raise
+
+
 @contextmanager
 def transaction(store, *, write=False, initialize=False):
     """Open the service sidecar without creating an empty replacement.
 
-    Schema initialization is transactional. The durable state marker is persisted
-    before the first owner effect so a lost sidecar cannot silently reopen empty.
-    The caller holds the authority lock, including when that marker is written.
+    Persist a pending identity, commit the schema with that identity, then bind it
+    before the first owner effect. The caller holds the authority lock throughout.
     """
     try:
         with connection(store.records.path) as db:
             deadline = time.monotonic() + 1.0
             db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
             db.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
-            metadata = dict(db.execute('SELECT key,value FROM meta WHERE key IN (?,?)',
-                                       (SCHEMA_MARKER, INSTANCE_MARKER)))
-            marker = metadata.get(SCHEMA_MARKER)
-            tables = {row[0] for row in db.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'owner_%'")}
-            if marker is None:
-                if REQUIRED_MARKER in store.state or INSTANCE_MARKER in store.state or metadata or tables:
+            metadata, tables = _inventory(db)
+            pending = store.state.get(PENDING_MARKER)
+            if REQUIRED_MARKER in store.state or INSTANCE_MARKER in store.state:
+                instance = store.state.get(INSTANCE_MARKER)
+                if (PENDING_MARKER in store.state or store.state.get(REQUIRED_MARKER) != SCHEMA_VERSION
+                        or not _valid_instance(instance) or not _matches(instance, metadata, tables)):
+                    raise unavailable()
+            else:
+                if PENDING_MARKER in store.state and not _valid_instance(pending):
+                    raise unavailable()
+                if (metadata or tables) and (pending is None or not _matches(pending, metadata, tables)):
                     raise unavailable()
                 if not initialize:
                     yield None
                     return
-                # Save the new identity without holding a SQLite writer lock across
-                # the state-file lock. No owner effect can occur before both commits.
+                # Never hold a SQLite writer lock while taking the state-file lock.
                 db.commit()
-                instance = secrets.token_hex(32)
-                store.state.update({REQUIRED_MARKER: SCHEMA_VERSION, INSTANCE_MARKER: instance})
-                try:
-                    store.save()
-                except BaseException:
-                    store.state.pop(REQUIRED_MARKER, None)
-                    store.state.pop(INSTANCE_MARKER, None)
-                    raise
+                if pending is None:
+                    pending = secrets.token_hex(32)
+                    _save_binding(store, {PENDING_MARKER: pending})
                 db.execute('BEGIN IMMEDIATE')
-                for name, definition in SCHEMA.items():
-                    db.execute('CREATE TABLE ' + name + ' ' + definition)
-                for index in INDEXES:
-                    db.execute(index)
-                db.execute("INSERT INTO owner_ledger_generation VALUES ('public', 0)")
-                db.executemany('INSERT INTO meta(key,value) VALUES (?,?)',
-                               ((SCHEMA_MARKER, SCHEMA_VERSION), (INSTANCE_MARKER, instance)))
+                metadata, tables = _inventory(db)
+                if not metadata and not tables:
+                    for name, definition in SCHEMA.items():
+                        db.execute('CREATE TABLE ' + name + ' ' + definition)
+                    for index in INDEXES:
+                        db.execute(index)
+                    db.execute("INSERT INTO owner_ledger_generation VALUES ('public', 0)")
+                    db.executemany('INSERT INTO meta(key,value) VALUES (?,?)',
+                                   ((SCHEMA_MARKER, SCHEMA_VERSION), (INSTANCE_MARKER, pending)))
+                elif not _matches(pending, metadata, tables):
+                    raise unavailable()
                 db.commit()
+                _save_binding(store, {REQUIRED_MARKER: SCHEMA_VERSION, INSTANCE_MARKER: pending})
                 db.execute('BEGIN IMMEDIATE')
-            else:
-                instance = store.state.get(INSTANCE_MARKER)
-                if (marker != SCHEMA_VERSION or store.state.get(REQUIRED_MARKER) != SCHEMA_VERSION
-                        or not SCHEMA.keys() <= tables or not isinstance(instance, str)
-                        or re.fullmatch(r'[0-9a-f]{64}', instance) is None
-                        or metadata.get(INSTANCE_MARKER) != instance):
+                if not _matches(pending, *_inventory(db)):
                     raise unavailable()
             yield db
     except (sqlite3.Error, OSError):

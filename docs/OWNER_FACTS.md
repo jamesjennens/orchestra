@@ -83,3 +83,11 @@ Have the steward prepare a reviewed, sanitized manifest on the installation that
 4. Back up the HTTP state with its SQLite record sidecar using the documented service backup. Restore both files from the same backup. The owner ledger checks their shared instance ID on every read and write and requires a regular sidecar file. For records from an unbound pre-release ledger, transfer a reviewed export into a newly initialized owner ledger.
 
 Use the local owner ledger for new statements after cutover. During the home installation pilot, the PM relays approved statements by hand according to the rollout decision.
+
+## Recover an interrupted initialization
+
+After a failed first provision or draft, correct the underlying storage problem and retry the authorized request. Reuse the original idempotency key for a draft. Initialization can resume with the pending instance ID whether the schema transaction rolled back or committed before promotion.
+
+If the ledger still returns 503, stop the service and keep protected copies of the current HTTP state and SQLite sidecar. For a missing or mismatched bound sidecar, restore the state and sidecar from the same documented service backup. Restart and check the ledger with an authorized read. Keep both current copies for recovery of any changes made after the backup.
+
+An earlier pre-release build could write a bound ID before creating any owner tables. If service records confirm the very first initialization failed and inspection of the matching sidecar confirms it has no owner tables or owner metadata, restore a paired backup from before that initialization and retry. If the sidecar is missing, contains owner data, or its history is uncertain, preserve the files and recover from a verified matching backup before retrying. Leave the binding markers intact during diagnosis.
