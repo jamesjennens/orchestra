@@ -138,6 +138,20 @@ class DirectPage(held.Members, fixes.Harness, rb.RealBdLabelAliasTests):
         self.assertTrue(all(isinstance(state, dict) for state in given), given)
         self.assertEqual(1, len({id(state) for state in given}))
 
+    def test_an_old_comment_edited_in_place_moves_the_guard(self):
+        # r7 (codexrev 4): the comment guard counted ids only, so an in-place edit of an old comment on a closed task
+        # left it unchanged and the warm queue could omit a task the full queue includes. The guard covers content now.
+        noted = self.bd('comments', 'add', self.closed, 'An old comment on a closed task')
+        self.assertEqual(0, noted.returncode, noted.stderr)
+        self.page()
+        self.assertIs(True, self.page()[0]['complete'])
+        self.sql("UPDATE `comments` SET `text` = 'Kind: contribution-review-v1\n{edited in place' "
+                 "WHERE `issue_id` = '%s'" % self.closed)
+        edited, counts = self.page()
+        self.assertIs(False, edited['complete'])
+        self.assertGreaterEqual(counts.get('work', 0), 1)
+        self.assertIs(True, self.page()[0]['complete'])
+
     def sql(self, statement):
         done = self.bd('sql', statement)
         self.assertEqual(0, done.returncode, done.stderr)

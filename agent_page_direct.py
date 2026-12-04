@@ -31,8 +31,10 @@ import re
 #: A dolt database name: a lowercase letter, then 1 to 63 of [a-z0-9_] (MySQL's 64-character limit; the kit's own
 #: project names are shorter, admin.validate_name, and bd may add '_'). ASCII only (PM ruling (b)).
 DATABASE_NAME = re.compile(r'[a-z][a-z0-9_]{1,63}', re.ASCII)
-#: A tracker issue id: '<prefix>-<suffix>' with optional '.<n>' children (event rows are '<task>.<n>'). ASCII only.
-ISSUE_ID = re.compile(r'[a-z][a-z0-9_]*-[A-Za-z0-9]+(?:\.[0-9]+)*', re.ASCII)
+#: A tracker issue id: '<prefix>-<suffix>', the suffix one or more hyphen-separated segments (bd's own merge slot is
+#: 'pp-merge-slot'), with optional '.<n>' children (event rows are '<task>.<n>'). ASCII letters, digits, '_', '-' and
+#: '.' only, so a quote, a backslash, ';', a newline or NUL never matches.
+ISSUE_ID = re.compile(r'[a-z][a-z0-9_]*-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*(?:\.[0-9]+)*', re.ASCII)
 #: The index time as the database prints it, to the second. ASCII only: without re.ASCII, \d matches e.g. U+0663.
 SECOND = re.compile(r'\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01]) ([01]\d|2[0-3]):[0-5]\d:[0-5]\d', re.ASCII)
 #: The only server the direct client connects to (dolt_argv), and so the only registered host a project may name to be

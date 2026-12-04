@@ -161,5 +161,33 @@ class Parity(rules.RulesHelpers, unittest.TestCase):
                     endpoint.execute(self.root, {'project': 'pp', 'actor': READER, 'action': action, 'args': args},
                                      rows=forged)
 
+    def test_the_rows_read_is_the_open_rows_and_the_kept_closed_ones_only(self):
+        # r7 (codexrev 5): the budget pin counted dolt processes and work calls, not rows. Four tasks: open, closed
+        # with a pending change request (kept), closed and approved, closed and never reviewed. With T after all of
+        # them, the batch selects the open rows and the kept one, and NOT the two old closed ones; a broadened query
+        # (an old unrelated closed issue selected) fails here.
+        import time
+        self.deployment(review_workflow_writes=True)
+        opened = self.task('Budget open')
+        kept = self.task('Budget closed, a request pending', assignee='worker')
+        self.request_changes(kept)
+        self.close(kept)
+        approved = self.task('Budget closed and approved', assignee='worker')
+        self.approve(approved)
+        self.close(approved)
+        unrelated = self.task('Budget closed, never reviewed')
+        self.close(unrelated)
+        time.sleep(2.1)                                        # T = the clock floored, minus 1 s: past every close
+        clock = direct.run_batch(self.root, direct.build_guard_batch([('pp', 'pp')]))['_/clock'][0]['t']
+        entry = {'t': direct.index_time(clock), 'closed_open': [kept]}
+        answer = direct.run_batch(self.root, direct.build_batch([('pp', 'pp')], {'pp': entry}))
+        selected = {r['id'] for r in answer['pp/rows'] if r.get('issue_type') != 'event'}
+        exported = [r for r in self.rows() if r.get('_type', 'issue') == 'issue' and r.get('issue_type') != 'event']
+        expected = {r['id'] for r in exported if r.get('status') != 'closed'} | {kept}
+        self.assertIn(opened, selected)
+        self.assertNotIn(approved, selected)
+        self.assertNotIn(unrelated, selected)
+        self.assertEqual(expected, selected)
+
 if __name__ == '__main__':
     unittest.main()

@@ -37,6 +37,18 @@ class RowsAndIndex(unittest.TestCase):
                 direct.export_rows({'alpha/rows': [row]}, 'alpha')
         self.assertEqual(['alpha-1'], [r['id'] for r in direct.export_rows({'alpha/rows': [{'id': 'alpha-1'}]}, 'alpha')])
 
+    def test_the_ids_bd_actually_writes_are_usable(self):
+        # Real bd ids found by the real-bd pins: the merge slot every project has is 'pp-merge-slot' (a hyphenated
+        # suffix); task ids are '<prefix>-<hash>' and children '<task>.<n>'. Each is a usable id, in a row and as kept.
+        for value in ('pp-merge-slot', 'pp-bby', 'kittrial-5bb.592', 'pp-c2i.1.3', 'big-s09553', 'alpha_x-ab-cd.2'):
+            with self.subTest(id=value):
+                self.assertEqual([value], [r['id'] for r in direct.export_rows({'alpha/rows': [{'id': value}]}, 'alpha')])
+                self.assertIn("'%s'" % value, direct.build_batch([('alpha', 'alpha')], {
+                    'alpha': {'t': '2026-12-04 10:00:00', 'closed_open': [value]}}))
+        for value in ('pp--x', 'pp-x-', '-pp-x', 'pp-', 'pp-x..1', 'pp-x.a', 'PP-x', 'pp x-1'):
+            with self.subTest(refused=value), self.assertRaises(ValueError):
+                direct.export_rows({'alpha/rows': [{'id': value}]}, 'alpha')
+
     def test_closed_open_must_be_an_array(self):
         tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)
         project = Path(tmp.name)
