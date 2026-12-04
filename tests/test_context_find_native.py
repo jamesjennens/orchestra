@@ -186,6 +186,37 @@ class NativeFindTests(unittest.TestCase):
         self.assertEqual('partial', answer['stale'])
         self.assertIsNone(answer['cursor'])
 
+    def test_commentless_native_merge_slot_preserves_protected_hits(self):
+        import capability_records
+        import reference_records
+        import requirement_records
+        import test_capability_records as caps
+        import test_reference_records as refs
+        slot = self.project.name + '-merge-slot'
+        if any(source['id'] == slot for source in self.case.export_rows()):
+            self.native(['delete', slot, '--force'])
+        self.native(['merge-slot', 'create', '--json'])
+        native_slot = next(source for source in self.case.export_rows() if source['id'] == slot)
+        self.assertNotIn('comments', native_slot)
+        parent = json.loads(self.native(['create', 'Commentless slot parent', '--json']))['id']
+        self.addCleanup(self.native, ['delete', parent, '--force'])
+        payload = refs.entry(operation_id='commentless-ref', key='search.commentless',
+                             title='Winnowgate reference', statement='A Winnowgate native rule.', owner='person:owner')
+        reference_records.apply_native(payload, 'worker', self.native, self.project)
+        payload = caps.entry(operation_id='commentless-cap', key='search.commentless',
+                             name='Winnowgate capability', summary='A Winnowgate native capability.', owner='person:owner')
+        capability_records.apply_native(payload, 'worker', self.native, self.project)
+        payload = dict(schema_version=1, operation_id='commentless-req', operation='draft',
+                       kind='requirement', parent=parent, key='R96', title='Winnowgate requirement',
+                       description='A Winnowgate native requirement.', acceptance_state='draft')
+        requirement_records.apply_native(payload, 'worker', self.native, self.project)
+        decision = json.loads(self.native(['create', 'Winnowgate decision', '--type', 'decision', '--json']))['id']
+        self.addCleanup(self.native, ['delete', decision, '--force'])
+        for index, kind in enumerate(('ref', 'cap', 'requirement', 'decision')):
+            answer = self.find('commentless-slot-' + kind, 'winnowgate', '--kind', kind,
+                               exports=1 if index == 0 else 0)
+            self.assertEqual(1, answer['total'], answer)
+
     def test_merge_slot_reference_capability_and_requirement_rows_are_withheld_on_native_snapshot(self):
         parent = json.loads(self.native(['create', 'Merge slot record parent', '--json']))['id']
         requirement = self.owned_records('slot', parent)

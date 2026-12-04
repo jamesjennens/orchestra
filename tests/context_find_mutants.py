@@ -102,7 +102,13 @@ MUTANTS = {
         FIND, 'if excluded:\n                    budget.check()', 'if False:\n                    budget.check()',
         (REF + 'test_event_or_gate_anchor_withholds_only_its_lookup_key',
          READER + 'test_event_requirement_withholds_the_kind_with_no_lookup_key',
-         NATIVE + 'test_event_reference_conflict_is_withheld_on_native_snapshot')),
+         NATIVE + 'test_event_reference_conflict_is_withheld_on_native_snapshot',
+         NATIVE + 'test_event_requirement_without_lookup_key_withholds_native_kind')),
+    'missing-comments-are-not-damage': (
+        FIND, "comments = original.get('comments')\n                if comments is None:\n                    comments = ()",
+        "comments = original.get('comments')\n                if comments is None:\n                    pass",
+        (SEARCH + 'test_excluded_rows_without_comments_preserve_readable_protected_records',
+         NATIVE + 'test_commentless_native_merge_slot_preserves_protected_hits')),
     'authority-keep-counting-after-revocation': (
         ENDPOINT, "if view['attestation'] != 'counts' and task in visible_decisions:",
         "if view['attestation'] == 'unknown' and task in visible_decisions:",

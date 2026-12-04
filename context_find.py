@@ -661,6 +661,8 @@ def search(rows, project, actor, options, scope, *, operators=(), project_path=N
                 # The own readers can see a labelled or record-bearing excluded row.
                 # Excluding its body cannot establish that another anchor wins.
                 comments = original.get('comments')
+                if comments is None:
+                    comments = ()
                 if not isinstance(comments, (list, tuple)) or any(
                         not isinstance(comment, dict) for comment in comments):
                     if protected:

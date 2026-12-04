@@ -167,6 +167,52 @@ class SearchTests(unittest.TestCase):
                 self.assertEqual('partial', answer['stale'])
                 self.assertIsNone(answer['cursor'])
 
+    def test_excluded_rows_without_comments_preserve_readable_protected_records(self):
+        import requirement_http
+        import test_capability_records as caps
+        import test_reference_records as refs
+        import test_requirement_records as requirements
+        from coordination import MERGE_SLOT_SUFFIX
+
+        def own(case):
+            self.addCleanup(case.doCleanups)
+            case.setUp()
+            return case
+
+        ref = own(refs.ReferenceCase('runTest'))
+        ref.propose(statement='commentless slot orthogonal evidence')
+        cap = own(caps.CapabilityCase('runTest'))
+        cap.propose(summary='commentless slot orthogonal evidence')
+        req = own(requirements.RequirementRecordTests('runTest'))
+        req.apply(req.draft(description='commentless slot orthogonal evidence'))
+
+        def served_requirements(rows, check):
+            return requirement_http.read_snapshot(req.project, PROJECT, ['list'], rows,
+                                                  req.native, [refs.OPERATOR], check_budget=check)
+
+        sources = {
+            'ref': (ref.native.rows[0], ref.project, {}),
+            'cap': (cap.native.rows[0], cap.project, {}),
+            'requirement': (req.native.row('req-1'), req.project,
+                            {'requirement_reader': served_requirements}),
+            'decision': (row('sample-decision', issue_type='decision',
+                             text='commentless slot orthogonal evidence'), None,
+                         {'decision_reader': lambda source: dict(source, attestation='not-attested'),
+                          'clock': lambda: 0}),
+        }
+        shapes = (('slot', PROJECT + MERGE_SLOT_SUFFIX, 'task'),
+                  ('event', 'sample-event', 'event'), ('gate', 'sample-gate', 'gate'))
+        for kind, (anchor, project_path, extra) in sources.items():
+            options = dict(args=['--kind', kind], operators=[refs.OPERATOR],
+                           project_path=project_path, **extra)
+            for shape, task, issue_type in shapes:
+                with self.subTest(kind=kind, shape=shape):
+                    excluded = row(task, issue_type=issue_type)
+                    del excluded['comments']
+                    answer = search([excluded, anchor], **options)
+                    self.assertEqual(1, answer['total'], answer)
+                    self.assertEqual('current', answer['stale'], answer)
+
     def test_merge_slot_and_event_malformed_comments_mark_coverage_partial(self):
         from coordination import MERGE_SLOT_SUFFIX
         selected = ['--kind', 'ref', '--kind', 'cap', '--kind', 'requirement']

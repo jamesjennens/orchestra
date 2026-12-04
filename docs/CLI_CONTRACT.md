@@ -2869,10 +2869,12 @@ wall time and can reduce the time left for selected documents. Separate per-kind
 permissions would need their own isolated corpus budget before this route could
 offer independent recall or response timing.
 When an excluded anchor may conflict with a protected record, find withholds the
-matching keys, including keys carried by event, gate or merge-slot rows. If the
-keys cannot be determined, or such a row's comments are not a list or contain a
-non-object entry, find withholds every selected protected kind and reports
-partial coverage. A malformed row that cannot be attributed to a kind can
+matching keys, including keys carried by event, gate or merge-slot rows. If an
+affected row's keys cannot be determined, find withholds that protected kind.
+A missing comments field is an empty ledger, not damage. If such a row's comments
+are present but not a list, or contain a non-object entry, find withholds every
+selected protected kind and reports partial coverage. A malformed row that cannot
+be attributed to a kind can
 conservatively withhold every selected protected kind in the project. On
 readable rows, a bare `reference` label with neither a key label nor a readable
 record comment is insufficient to identify an anchor in find and in the
