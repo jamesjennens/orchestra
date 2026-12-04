@@ -68,6 +68,9 @@ class OwnerTodoTests(unittest.TestCase):
         self.assertNotIn('owner_replies', self.inbox(self.f.coordinator))
         self.assertNotIn('owner_replies', self.inbox(self.f.owner))
         note, = self.inbox(self.f.steward)['owner_replies']
+        notes = f'/v1/projects/{self.f.source}/notes'
+        self.assertEqual([note], self.request(200, 'GET', notes, token=self.f.steward)['owner_replies'])
+        self.assertNotIn('owner_replies', self.request(200, 'GET', notes, token=self.f.coordinator))
         self.assertEqual((row['id'], 'Use the scheduled date.'), (note['todo_id'], note['body']))
         self.request(404, 'POST', f"/v1/projects/{self.f.source}/owner-replies/{note['id']}/seen",
                      {}, token=self.f.coordinator)
@@ -137,6 +140,8 @@ class OwnerTodoTests(unittest.TestCase):
         self.request(409, 'GET', '/v1/me/owner/todos?limit=1&cursor=' + page['next_cursor'])
         archive = self.request(200, 'GET', '/v1/me/owner/todos?status=archive')
         self.assertEqual([first['id']], [row['id'] for row in archive['items']])
+        restored = self.effect(200, archive['items'][0], 'reopen', reason='Return it to the open list.')
+        self.assertEqual('open', self.read(restored)['status'])
         self.assertNotIn('owner_replies', self.inbox(self.f.steward))
 
     def test_actor_and_multiline_or_sensitive_content_are_refused(self):

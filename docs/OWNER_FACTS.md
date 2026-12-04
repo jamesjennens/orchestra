@@ -53,6 +53,51 @@ Capture the owner's words, condensed to one line, on the day they state them. In
 
 Use `owner-facts list --project PROJECT` for the curated list and `owner-facts mine` for the signed-in subject's list. Both support `--status`, `--type`, `--q`, `--limit` and a continuation cursor. The curated route is `GET /v1/projects/P/owner-facts`. Its schema is `owner-facts-v1` and its item kind is `owner-statement-v1`. Read projections are bounded to 50 records and 64 KiB per request. The curated read needs no project link to the register's origin.
 
+## Tasks for you
+
+From **My work**, open the owner to-do card. **Tasks for you** groups open items by
+Now, Next office visit and No rush. The owner can save one line as an answer.
+An overdue item stays open until someone acts. Its default describes the
+suggested outcome. The answer moves to **Archive** and an addressed reply goes to
+the original raiser's inbox. A recipient can mark the reply seen. A designated
+steward can reassign a reply if its recipient loses access.
+
+Coordinators use their active source project to raise a to-do for an eligible
+owner. Send a JSON file with `subject_id`, `horizon`, `title`, `reason` and
+`default_text`. Valid horizons are `now`, `next-office-visit` and `no-rush`.
+Optional `due_at` takes an ISO date and time with a timezone, such as
+`2026-12-18T17:00:00-05:00`. Optional `links` follows the statement format.
+The same content exclusions apply to prompts and answers.
+
+```sh
+python3 http_client.py owner-todo add --project research --file todo.json --idempotency-key KEY
+python3 http_client.py owner-todo list
+python3 http_client.py owner-todo list --status archive
+python3 http_client.py owner-todo inbox
+```
+
+Use `owner-todo get --project PROJECT --id ID` for the latest revision.
+For `answer`, supply `expected_revision` and `answer` in the request file.
+For `close`, `cancel` or `reopen`, supply `expected_revision` and a short
+`reason`. Reopening applies to archived items without an answer. For `promote`,
+supply `expected_revision`, `type` and the condensed `statement` plus any intended
+`links`. The promotion creates a private draft linked to the answer. Use the
+statement safety review and publication steps above to publish it.
+`reassign` takes `expected_revision`, `recipient_kind` (`account` or `agent`),
+`recipient_id` and `reason`. Every effect with a request file requires its own
+operation key. `owner-todo seen --project PROJECT --id REPLY_ID` acknowledges one
+addressed reply.
+
+For a confined SSH coordinator, use `host-notes enroll` with
+`--scope owner-todos` and the project, principal and approval options above.
+Use `coordinator owner-todos add --file todo.json --request-id KEY`,
+`coordinator owner-todos inbox` and `coordinator owner-todos seen REPLY_ID`.
+`coordinator owner-todos wait` returns an initial fingerprint and unread
+pointers. Pass it as `--since FINGERPRINT --timeout SECONDS` to wait up to
+50 seconds. An SSH actor session rotation keeps the exact project-principal
+recipient. Web agents receive address-scoped pointers on their existing wait
+route and read the reply from `/v1/me/notes`.
+
 ## Import a reviewed legacy register
 
 Have the steward prepare a reviewed, sanitized manifest on the installation that owns the source register. Use the approved export for the register being migrated. Keep the original register and the approved artifact until totals and selected routes have been checked. Use consistent opaque source row IDs across reruns. Review all text and reasons for excluded material. Limit each batch to 200 rows and include any new successors referenced in it. A later batch may refer to a successor already imported from the same register for the same owner.

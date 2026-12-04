@@ -1140,6 +1140,16 @@ def _build_parser():
                             help='read only the step ledger: the writes still owed, in order')
     ledger.add_argument('project');ledger.add_argument('task')
     ledger.add_argument('--target', help='target branch to compare with the held merge slot')
+    todo = sub.add_parser('owner-todo', help='manage private owner to-dos and addressed replies')
+    todo.add_argument('operation', choices=('list', 'get', 'add', 'answer', 'close', 'cancel',
+                                            'reopen', 'promote', 'reassign', 'inbox', 'seen'))
+    todo.add_argument('--project')
+    todo.add_argument('--id')
+    todo.add_argument('--status', choices=('open', 'archive'))
+    todo.add_argument('--limit', type=int)
+    todo.add_argument('--cursor')
+    todo.add_argument('--file', help='JSON request body for writes')
+    todo.add_argument('--idempotency-key', help='reuse exactly this key after an uncertain result')
     facts = sub.add_parser('owner-facts', help='read, capture or publish owner statements')
     facts.add_argument('operation', choices=('list', 'mine', 'get', 'record', 'safety-review', 'publish',
                                              'supersede', 'withdraw', 'import', 'provision'))
@@ -1330,6 +1340,33 @@ def main(argv=None):
             return 0
         if args.command == 'ledger':
             print(json.dumps(client.ledger(args.project, args.task, args.target), indent=2))
+            return 0
+        if args.command == 'owner-todo':
+            op = args.operation
+            if op not in ('list', 'inbox') and not args.project:
+                parser.error('owner-todo %s requires --project' % op)
+            project = '/v1/projects/' + quote(args.project or '', safe='')
+            base = project + '/owner-todos' if args.project else '/v1/me/owner/todos'
+            if op == 'inbox':
+                result = client.request('GET', '/v1/me/notes')
+            elif op == 'list':
+                query = urlencode({k: v for k, v in vars(args).items()
+                                   if k in ('status', 'limit', 'cursor') and v is not None})
+                result = client.request('GET', base + ('?' + query if query else ''))
+            else:
+                if op != 'add' and not args.id:
+                    parser.error('owner-todo %s requires --id' % op)
+                item = quote(args.id or '', safe='')
+                if op == 'get':
+                    result = client.request('GET', base + '/' + item)
+                elif op == 'seen':
+                    result = client.request('POST', project + '/owner-replies/' + item + '/seen', {})
+                else:
+                    if not args.file or not args.idempotency_key:
+                        parser.error('owner-todo %s requires --file and --idempotency-key' % op)
+                    path = base if op == 'add' else '%s/%s/%s' % (base, item, op)
+                    result = client.request('POST', path, _lifecycle_body_file(args.file), key=args.idempotency_key)
+            print(json.dumps(result, indent=2))
             return 0
         if args.command == 'owner-facts':
             op = args.operation

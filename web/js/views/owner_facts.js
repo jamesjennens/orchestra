@@ -1,5 +1,6 @@
 import { h } from '../dom.js';
 import { describe } from '../ui.js';
+import { ownerNav } from './owner_todos.js';
 
 function route(base, filters) {
   const query = new URLSearchParams(Object.entries(filters).filter(([, value]) => value)).toString();
@@ -37,7 +38,7 @@ export async function page(ctx, { pid } = {}) {
     h('a', { class: 'btn', 'aria-current': mode === status ? 'page' : null,
       href: ctx.href(route(base, { status: mode, q })) }, labels[mode])));
   const body = h('section', { class: 'stack', 'aria-labelledby': 'owner-facts-title' },
-    h('h1', { id: 'owner-facts-title' }, 'Facts and decisions'), tabs, searchForm);
+    h('h1', { id: 'owner-facts-title' }, 'Facts and decisions'), pid ? null : ownerNav(ctx, 'facts'), tabs, searchForm);
   try {
     const result = await ctx.api.ownerFacts(pid, Object.fromEntries(Object.entries(filters).filter(([, value]) => value)));
     if (result.items.length) {
