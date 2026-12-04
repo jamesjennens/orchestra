@@ -24,10 +24,12 @@ class HostOwnerTodoTests(unittest.TestCase):
         (project / '.sessions.json').write_text(json.dumps(dict(
             schema_version=1, records={}, owners={'original': 'lane:one', 'rotated': 'lane:one',
                                                    'other': 'lane:two'})))
-        self.service = Service(Store(self.root / 'state.json'))
+        store = Store(self.root / 'state.json')
+        self.password = 'synthetic tests only'
+        self.subject = Service.bootstrap_superuser(store, 'alex', self.password)['id']
+        self.service = Service(store)
         self.service.state['projects']['north'] = {'id': 'north', 'archived': False}
-        self.service.state['memberships']['north'] = {'person-alex': 'owner'}
-        self.service.state['users']['person-alex'] = {'id': 'person-alex', 'display_name': 'Alex'}
+        self.service.state['memberships']['north'] = {self.subject: 'owner'}
         self.service.store.save()
         self.enroll(scope='notes')
         running = host_notes.start(self.root, self.service, lambda *_: False)
@@ -47,7 +49,7 @@ class HostOwnerTodoTests(unittest.TestCase):
         return endpoint.execute(self.root, request, key_projects=projects, key_principal=principal)
 
     def add(self, **options):
-        body = dict(subject_id='person-alex', horizon='now', title='Synthetic date', reason='Pick a date.',
+        body = dict(subject_id=self.subject, horizon='now', title='Synthetic date', reason='Pick a date.',
                     default_text='Keep the current date.')
         body.update(options.pop('fields', {}))
         return self.request('add', '--request-id', 'fixture-1', attachment=body, **options)
@@ -61,9 +63,11 @@ class HostOwnerTodoTests(unittest.TestCase):
         self.enroll(scope='owner-facts')
         self.assertEqual(403, self.add().get('owner_todos_status'))
         self.enroll()
-        for options in (dict(projects=None), dict(principal=None), dict(actor='other'), dict(projects=('south',))):
+        for options in (dict(projects=None), dict(principal=None), dict(actor='other')):
             with self.subTest(options=options):
                 self.assertEqual(403, self.add(**options).get('owner_todos_status'))
+        with self.assertRaisesRegex(ValueError, 'Unknown/uninitialized project'):
+            self.add(projects=('south',))
         self.assertEqual(422, self.add(fields={'raiser_id': 'lane:two'}).get('owner_todos_status'))
         self.assertEqual(422, self.add(recipient='lane:two').get('owner_todos_status'))
         row = self.body(self.add())
@@ -73,9 +77,6 @@ class HostOwnerTodoTests(unittest.TestCase):
         self.assertEqual(403, self.add().get('owner_todos_status'))
 
     def test_addressed_reply_wakes_only_the_exact_project_principal_and_has_no_body(self):
-        from http_auth import Principal
-        from owner_todos import OwnerTodos
-
         self.enroll()
         self.enroll('lane:two')
         row = self.body(self.add())
@@ -83,10 +84,10 @@ class HostOwnerTodoTests(unittest.TestCase):
         baseline = self.body(self.request('wait'))
         other_baseline = self.body(self.request('wait', **other))
 
-        subject = Principal('person-alex', 'Alex', False, 'session', 'actor-alex')
-        # The synthetic session is confined to this in-process service. The exact HTTP session path
-        # and authority refresh are exercised in the loopback HTTP fixture.
-        self.service._refresh_authority = lambda *_args, **_kwargs: None
+        from owner_todos import OwnerTodos
+
+        session = self.service.login('alex', self.password)
+        subject = self.service.authenticate(session['session_token'])
         OwnerTodos(self.service).change_todo(subject, 'north', row['id'], 'answer', 'answer-fixture',
                                              {'expected_revision': 1, 'answer': 'Synthetic private answer.'})
         changed = self.body(self.request('wait', '--since', baseline['fingerprint'], actor='rotated'))

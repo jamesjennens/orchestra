@@ -1593,6 +1593,23 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         except host_notes.Refusal as error:
             return {'returncode':2,'stdout':'','stderr':str(error)+'\n','host_notes_status':error.status}
     if (request.get('action') == 'coordinator' and isinstance(request.get('args'), list)
+            and request['args'][:1] == ['owner-todos']):
+        import host_notes
+        try:
+            if authority_config is not None or key_principal is None or key_projects is None:
+                raise host_notes.Refusal(403, host_notes.FORBIDDEN)
+            if set(request) - {'project', 'actor', 'action', 'args', 'attachments'}:
+                raise host_notes.Refusal(422, 'Host owner to-do identity comes from the confined launcher')
+            scope = host_notes.OWNER_TODOS_SCOPE
+            forwarded = dict(project=request.get('project'), actor=request.get('actor'), principal=key_principal,
+                             projects=sorted(key_projects), scope=scope,
+                             payload=host_notes.parse_owner_todo(request['args'][1:], request.get('attachments', {})))
+            host_notes.authorize(root, forwarded, scope=scope)
+            result = host_notes.call(root, forwarded)
+            return {'returncode': 0, 'stdout': json.dumps(result, ensure_ascii=False) + '\n', 'stderr': ''}
+        except host_notes.Refusal as error:
+            return {'returncode': 2, 'stdout': '', 'stderr': str(error) + '\n', 'owner_todos_status': error.status}
+    if (request.get('action') == 'coordinator' and isinstance(request.get('args'), list)
             and request['args'][:1] == ['owner-facts']):
         import host_notes
         from owner_facts import HOST_UNAVAILABLE, parse_host_read
