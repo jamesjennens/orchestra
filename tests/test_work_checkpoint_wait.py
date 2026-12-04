@@ -2,6 +2,7 @@
 import copy
 import sys
 import unittest
+from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -10,6 +11,66 @@ import briefing
 import work
 from test_briefing import rows, checkpoint, append_checkpoint, TASK
 import test_work_queue
+import test_waits
+
+
+class NamedMoveTests(unittest.TestCase):
+    def plan(self, explicit=True):
+        t = test_waits
+        started = t.BASE_NOW - timedelta(hours=1)
+        row = t.make_task('pp-1', t.LANE_A)
+        t.add_checkpoint(row, 'plan', started, with_provenance=True,
+                         next_action='Wait for coordinator verification' if not explicit else 'Await verification')
+        if explicit:
+            t.add_lane_state(row, 'lane', 'plan', started, expect_by=t.iso(t.BASE_NOW))
+        return row, started
+
+    def read(self, row):
+        t = test_waits
+        return work.queue([row], t.LANE_A, ['--mine'], operators=[t.COORD])['items'][0]
+
+    def test_waiting_plan_moves_to_coordinator_until_authorized_verdict(self):
+        t = test_waits
+        for explicit in (True, False):
+            with self.subTest(explicit=explicit):
+                row, started = self.plan(explicit)
+                for text, author in [('Received, checking', t.COORD), ('VERIFIED', t.OTHER)]:
+                    row['comments'].append(t.make_comment('ack-' + author, text, author, started + timedelta(minutes=1)))
+                item = self.read(row)
+                self.assertEqual((item['whose_move'], item['next_actor'], item['next_actor_id']),
+                                 ('coordinator', 'coordinator', t.COORD))
+                if explicit:
+                    self.assertEqual(item['due_at'], t.iso(t.BASE_NOW))
+                row['comments'].append(t.make_comment('answer', 'VERIFIED', t.COORD, started + timedelta(minutes=2)))
+                item = self.read(row)
+                self.assertEqual((item['whose_move'], item['next_actor']), ('you', 'assignee'))
+
+    def test_own_job_does_not_move_to_coordinator(self):
+        t = test_waits
+        row, started = self.plan(False)
+        t.add_lane_state(row, 'own-job', 'plan', started, state='waiting-on-own-job',
+                         waiting_on=None, job='unit tests', expect_by=t.iso(t.BASE_NOW))
+        item = self.read(row)
+        self.assertEqual((item['whose_move'], item['next_actor']), ('you', 'assignee'))
+
+    def test_named_request_changes_and_legacy_request(self):
+        t = test_waits
+        began = t.BASE_NOW - timedelta(hours=1)
+        for named in (False, True):
+            with self.subTest(named=named):
+                row = t.make_task('pp-1', t.LANE_A)
+                t.add_contribution(row, 'delivery', began)
+                payload = dict(schema_version=1, operation='request-changes', operation_id='review',
+                               task=row['id'], previous='delivery', contribution='delivery',
+                               items=[{'id': 'fix', 'text': 'Correct the input.'}])
+                if named:
+                    payload.update(next_actor_id=t.LANE_A, due_at=t.iso(t.BASE_NOW))
+                t.add_review_record(row, 'review', began + timedelta(minutes=1), t.COORD, payload)
+                item = self.read(row)
+                self.assertEqual((item['review_state'], item['next_actor_id']),
+                                 ('changes-requested', t.LANE_A))
+                self.assertEqual(item.get('due_at'), t.iso(t.BASE_NOW) if named else None)
+                self.assertEqual(item.get('move_needs_triage', False), not named)
 
 
 class CheckpointWaitTests(unittest.TestCase):

@@ -23,7 +23,7 @@ import admin
 import agent_prompts
 import http_service
 import program_isolation
-from http_auth import Service, Store
+from http_auth import Service, Store, now_iso
 from test_coordinator_agent_md import BUNDLE, node_json
 from test_program_links import LinkCase, item, statement
 import program_links as pl
@@ -79,6 +79,27 @@ class NoteCase(LinkCase):
 
 
 class SendTests(NoteCase):
+
+    def test_due_note_keeps_its_deadline_through_read_retry_and_settlement(self):
+        due_at = now_iso(self.clock[0] + 300)
+        payload = {'to_project': 'north', 'text': TEXT, 'due_at': due_at}
+        path = '/v1/projects/prog/notes'
+        sender = self.tokens['cleo']
+        key = 'due-note-1'
+        first = self.request('POST', path, payload, token=sender, key=key)
+        self.assertEqual(201, first.status, first.data)
+        self.assertEqual(due_at, first.data['due_at'])
+        retry = self.request('POST', path, payload, token=sender, key=key)
+        self.assertEqual(first.data['id'], retry.data['id'])
+        self.assertEqual(due_at, self.box(self.tokens['nora'])['items'][0]['due_at'])
+        changed = self.request('POST', path, dict(payload, due_at=now_iso(self.clock[0] + 301)),
+                               token=sender, key=key)
+        self.assertEqual(409, changed.status, changed.data)
+        noted = self.request('POST', '/v1/projects/north/notes/%s/noted' % first.data['id'], {},
+                             token=self.tokens['nora'], key='note-done-1')
+        self.assertEqual(200, noted.status, noted.data)
+        stored = self.box(self.tokens['nora'])['items'][0]
+        self.assertEqual((stored['due_at'], stored['settled']['how']), (due_at, 'noted'))
 
     def test_a_coordinator_writes_to_a_linked_project_both_ways_and_needs_no_right_there(self):
         # cleo and Rook are in nothing of north's; nora is in nothing of prog's.
