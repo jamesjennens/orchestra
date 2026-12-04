@@ -600,13 +600,16 @@ class HeartbeatIntervalTests(CarrierCase):
     def test_a_burst_of_beats_does_no_extra_scan_and_no_write_and_repeats_the_first_answer(self):
         secret, agent = self.carrier('carl')
         nudge_id = self.ask(self.ids['carl'])
-        first = self.beat(secret, [self.ids['carl']])
-        stamp, entry = self.state(nudge_id)['carrier_seen_ts'], dict(self.service.state['nudge_carriers'][agent])
-        baseline = self.reads(secret)
-        for gap in (1, 4, 5, 7):
-            self.later(gap)
-            again, saves, scans = self.measured(lambda: self.beat(secret, [self.ids['carl']], kind='bridge'))
-            self.assertEqual((200, first.data, baseline, 0), (again.status, again.data, saves, scans))
+        started_at = self.service._now()
+        with mock.patch.object(self.service, '_now', return_value=started_at) as clock:
+            first = self.beat(secret, [self.ids['carl']])
+            stamp = self.state(nudge_id)['carrier_seen_ts']
+            entry = dict(self.service.state['nudge_carriers'][agent])
+            baseline = self.reads(secret)
+            for elapsed in (1, 5, 10, nudges.CARRIER_MIN_INTERVAL - 1):
+                clock.return_value = started_at + elapsed
+                again, saves, scans = self.measured(lambda: self.beat(secret, [self.ids['carl']], kind='bridge'))
+                self.assertEqual((200, first.data, baseline, 0), (again.status, again.data, saves, scans))
         self.assertEqual(stamp, self.state(nudge_id)['carrier_seen_ts'])
         self.assertEqual(entry, self.service.state['nudge_carriers'][agent])
 
