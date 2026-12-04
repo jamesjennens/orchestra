@@ -6962,6 +6962,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         self._written_at = None                         # one connection serves request after request
         self._agents_page_timing = None
         self._agents_page_fallback = None
+        self._agents_page_final = None
         self._agents_page_direct_ms = None
         request_id = self._request_id()
         self._current_request_id = request_id
@@ -12325,8 +12326,13 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     AGENT_PAGE_PHASES = ('claiming', 'work', 'own')
 
-    def _agent_page_project_reads(self, principal, agents, moment):
-        """Read each page project once, then re-authorize the completed batch."""
+    def _agent_page_project_reads(self, principal, agents, moment, refresh=None):
+        """Read each page project once, then re-authorize the completed batch.
+
+        ``refresh``, when given, is called under the same store lock right after the final authority check, and its
+        answer is kept in ``self._agents_page_final``: everything permission-dependent the response shows (the cards,
+        their owner-grantable lists, the total and the cursor) comes from it, not from before the reads (r7,
+        codexrev 6). The complete flag counts only the projects that survived that check."""
         projects = dict.fromkeys(pid for agent in agents for pid in agent['projects'])
         was_superuser = principal.superuser
         # kittrial-5bb.592 r5: the caller's authorized projects are fixed BEFORE any read (PM b, V1); their queues come
@@ -12388,8 +12394,11 @@ class ApiHandler(BaseHTTPRequestHandler):
             self.service.check_authority(principal, None, CAP_AGENTS, moment=moment)
             if was_superuser and not principal.superuser:
                 raise forbidden('Agent list authority changed')
-            return {pid: read for pid, read in loaded.items()
-                    if self._agent_may_read(principal, pid, moment=moment if read['work'] is not None else None)}
+            final = {pid: read for pid, read in loaded.items()
+                     if self._agent_may_read(principal, pid, moment=moment if read['work'] is not None else None)}
+            self._agents_page_fallback = [pid for pid in (self._agents_page_fallback or []) if pid in final]
+            self._agents_page_final = refresh() if refresh is not None else None
+            return final
 
     def _agent_page_timing(self, count, page_reads):
         # kittrial-5bb.592 r5: the direct read IS the queue read for the projects it answered, so its time is counted
@@ -12411,9 +12420,16 @@ class ApiHandler(BaseHTTPRequestHandler):
             unconfirmed = ctx.query.get('unconfirmed', 'false')
             if unconfirmed not in ('true', 'false'):
                 raise invalid('unconfirmed must be true or false')
-            agents, total, multiple_owners = self.service.agent_page(ctx.principal, state['o'], limit,
-                                                                    unconfirmed=unconfirmed == 'true', moment=moment)
-            page_reads = self._agent_page_project_reads(ctx.principal, agents, moment)
+            def page():
+                return self.service.agent_page(ctx.principal, state['o'], limit, unconfirmed=unconfirmed == 'true',
+                                               moment=moment)
+            agents, total, multiple_owners = page()
+            # r7 (codexrev 6): the page is taken again under the store lock right after the final authority check,
+            # and every card, the total and the cursor come from that one.
+            page_reads = self._agent_page_project_reads(ctx.principal, agents, moment, refresh=page)
+            final = getattr(self, '_agents_page_final', None)
+            if final is not None:
+                agents, total, multiple_owners = final
             items = self._agent_items(ctx.principal, agents, moment=moment, page_reads=page_reads)
             self._agents_page_timing = self._agent_page_timing(len(items), page_reads)
             # kittrial-5bb.592 r5 (PM e): complete is false when any project on this page took the work path instead

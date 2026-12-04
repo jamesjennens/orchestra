@@ -294,6 +294,37 @@ class DirectPins(attention.EndpointAttentionTests):
         self.assertEqual({}, prepared)
         self.assertEqual([], calls)
 
+    def test_the_final_authority_decides_every_card_field_and_the_complete_flag(self):
+        # authority-secrets-budget (codexrev 6): the locked re-check filtered the project reads, but the cards (their
+        # owner-grantable project lists), the total, the cursor and the complete flag were built before it. Here alex
+        # loses beta while the direct read runs: the answer offers beta nowhere, and beta's fallback, from before the
+        # final check, does not make the page incomplete.
+        beta = self.create_project(self.admin, 'Beta')
+        user = self.service.authenticate(self.people['alex']).user_id
+        added = self.request('PUT', '/v1/projects/%s/members/%s' % (beta, user), {'role': 'contributor'},
+                             token=self.admin)
+        self.assertIn(added.status, (200, 201), added.data)
+        changed = self.request('PATCH', '/v1/agents/' + self.agent_id, {'projects': [self.project, beta]},
+                               token=self.people['alex'])
+        self.assertEqual(200, changed.status, changed.data)
+        before = self.page()
+        self.assertIn(beta, before.data['items'][0]['owner_grantable_projects'])
+        snapshot = self.snapshot()
+
+        def revoke_during_read(project_ids, **kwargs):
+            with self.service.store.lock:
+                self.service.state['memberships'][beta].pop(user)
+                self.service.store.save()
+            return {pid: (snapshot if pid == self.project else None) for pid in project_ids}
+        with patch.object(self.backend, 'agent_page_direct', create=True, side_effect=revoke_during_read):
+            answer = self.page()
+        self.assertEqual(200, answer.status, answer.data)
+        body = json.dumps(answer.data)
+        for item in answer.data['items']:
+            self.assertNotIn(beta, item.get('owner_grantable_projects') or [])
+        self.assertIs(True, answer.data['complete'], 'a project dropped by the final check makes nothing incomplete')
+        self.assertEqual(len(answer.data['items']), answer.data['total'])
+
 
 for name in unittest.defaultTestLoader.getTestCaseNames(attention.EndpointAttentionTests):
     if name not in DirectPins.__dict__:
