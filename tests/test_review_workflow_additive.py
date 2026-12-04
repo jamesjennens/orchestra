@@ -1220,6 +1220,30 @@ class EndpointReviewSwitchTests(unittest.TestCase):
         self.assertTrue(callable(seen['owners']))
         self.assertEqual(seen['owners'](), {})
 
+    def test_only_the_trusted_service_supplies_the_work_attention_clock(self):
+        from datetime import datetime
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import endpoint
+
+        marker = self.root / 'deployment.private.json'
+        marker.write_text(json.dumps({'password': 'not-used', 'operators': ['coord']}), encoding='utf-8')
+        stamp = '2026-11-23T12:00:00Z'
+        request = {'project': 'example', 'actor': 'worker', 'action': 'work', 'args': ['--attention'],
+                   'attention_now': stamp}
+
+        def effect(root, request, journal, execute, **kwargs):
+            return execute()
+
+        with (patch.object(endpoint, 'guarded_write', side_effect=effect),
+              patch.object(work, 'execute', return_value={'items': []}) as execute):
+            endpoint.execute(self.root, request)
+            self.assertNotIn('attention_now', execute.call_args.kwargs)
+            endpoint.execute(self.root, request, authority_config=SimpleNamespace(store=self.root / 'state.json'),
+                             require_authority=True)
+            self.assertEqual(execute.call_args.kwargs.get('attention_now'),
+                             datetime.fromisoformat(stamp.replace('Z', '+00:00')))
+
     def test_a_malformed_switch_is_off_and_warns_on_the_endpoint(self):
         seen, answer = self._run('yes')
         self.assertFalse(seen['review_writes'])
