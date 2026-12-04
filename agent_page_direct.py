@@ -191,7 +191,10 @@ def parse_answer(text):
             raise ValueError('An answer that is not one tagged row')
         tag, value = rows[0]['q'], rows[0].get('j')
         if isinstance(value, str):
-            value = json.loads(value)           # server mode prints a JSON column as JSON text; ValueError if not
+            # Server mode prints a JSON column as JSON text; it carries what others wrote (comment text, dependency
+            # metadata), so the guarded parse: bounded nesting, a ValueError (the batch fails, the work path reads).
+            import record_json
+            value = record_json.loads(value)
         if tag in found:
             raise ValueError('A tag answered twice')
         if not isinstance(value, list):
