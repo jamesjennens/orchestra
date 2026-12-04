@@ -638,6 +638,17 @@ class EndpointAssignmentTargetTests(_EndpointRootMixin, unittest.TestCase):
             roster.assert_not_called()
             export.assert_not_called()
 
+    def test_assignment_with_unreadable_deployment_keeps_the_roster_error(self):
+        marker = self.root / 'deployment.private.json'
+        fault = PermissionError(13, 'Permission denied', str(marker))
+        with mock.patch.object(endpoint, 'configured_operators', side_effect=fault), \
+             mock.patch('admin.resolve_http_state_path', side_effect=fault), \
+             mock.patch.object(endpoint.subprocess, 'run') as run:
+            with self.assertRaisesRegex(ValueError, 'the web roster could not be read') as refused:
+                self.bd(['update', 'pp-1', '--assignee=unknown-worker'])
+            self.assertNotIn(str(marker), str(refused.exception))
+            run.assert_not_called()
+
     def test_disabled_agent_still_counts_as_a_display_name_collision(self):
         import assignee_names
 
