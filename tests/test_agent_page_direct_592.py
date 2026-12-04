@@ -151,5 +151,37 @@ class TheRows(unittest.TestCase):
             direct.index_time('2026-12-03T16:21:32')
 
 
+
+class TheJsonColumns(unittest.TestCase):
+    """The two JSON-typed columns read (issues.metadata, dependencies.metadata) are what others wrote and can nest.
+    They come as text (CAST ... AS CHAR), so the answer's own nesting is the query's (fixed, shallow) and the fast C
+    parser reads it; each metadata text is parsed alone with the guard (record_json.loads)."""
+
+    def test_the_batch_reads_the_json_columns_as_text(self):
+        sql = direct.build_batch([('alpha', 'alpha')], {'alpha': {'t': '2026-12-03 16:00:00', 'closed_open': []}})
+        self.assertIn('CAST(i.`metadata` AS CHAR)', sql)
+        self.assertIn('CAST(x.`metadata` AS CHAR)', sql)
+        self.assertNotIn("'metadata', i.`metadata`", sql)
+        self.assertNotIn("'metadata', x.`metadata`", sql)
+
+    def row(self, issue_meta, dep_meta):
+        return {'alpha/rows': [{'id': 'alpha-1', 'status': 'open', 'priority': 2, 'metadata': issue_meta,
+                                '_deps': [{'issue_id': 'alpha-1', 'depends_on_issue_id': 'alpha-2', 'type': 'blocks',
+                                           'metadata': dep_meta, 'depends_on_status': 'open'}]}]}
+
+    def test_metadata_text_is_read_back_as_before(self):
+        row = direct.export_rows(self.row('{"k": [1, {"n": 2}]}', '{"a": 1}'), 'alpha')[0]
+        self.assertEqual({'k': [1, {'n': 2}]}, row['metadata'])
+        self.assertEqual('{"a":1}', row['dependencies'][0]['metadata'])
+        empty = direct.export_rows(self.row('{}', '{}'), 'alpha')[0]
+        self.assertNotIn('metadata', empty)
+        self.assertEqual('{}', empty['dependencies'][0]['metadata'])
+
+    def test_deeply_nested_metadata_is_refused_not_parsed(self):
+        deep = '[' * 300 + ']' * 300
+        for issue_meta, dep_meta in ((deep, '{}'), ('{}', deep)):
+            with self.subTest(issue=issue_meta[:3], dep=dep_meta[:3]), self.assertRaises(ValueError):
+                direct.export_rows(self.row(issue_meta, dep_meta), 'alpha')
+
 if __name__ == '__main__':
     unittest.main()
