@@ -2453,7 +2453,7 @@ def projection(ordered, voids=None, invalid=None, refused=None, positions=None, 
                     raise ValueError('At most 20 unresolved review items are allowed')
                 approved = False
             elif op == 'respond':
-                last_response = dict(metadata)
+                last_response = dict(metadata, contribution=current)
                 for item in p['resolutions']:
                     key = (item['request'], item['item'])
                     if key in pending:

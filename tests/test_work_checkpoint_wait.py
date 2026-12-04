@@ -292,6 +292,10 @@ class AttentionAddendumTests(unittest.TestCase):
                     event.update(operation_id='revision', previous=previous,
                                  supersedes=previous, commit='4' * 40)
                 t.add_review_record(row, 'latest-move', start + timedelta(minutes=2), t.LANE_A, event)
+                if operation == 'respond':
+                    note = dict(request, operation_id='note', previous='latest-move',
+                                items=[{'id': 'note', 'text': 'Optional.', 'severity': 'note'}])
+                    t.add_review_record(row, 'note', start + timedelta(minutes=3), t.COORD, note)
                 for args in ([], ['--mine']):
                     [item] = work.queue([row], t.LANE_A, args, operators=[t.COORD])['items']
                     self.assertEqual((item['next_actor'], item.get('next_actor_id'), item.get('move_source')),

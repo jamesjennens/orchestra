@@ -462,8 +462,9 @@ def named_move(row, review, role, plan_wait, coordinator, coordinator_allowed):
                 response = review.get('last_response') or {}
                 delivery = review.get('contribution') or {}
                 response_id = response.get('comment_id')
-                source = (response_id if response_id and response_id == review.get('latest_comment_id')
-                          else delivery.get('comment_id'))
+                delivery_id = delivery.get('comment_id')
+                source = (response_id if delivery_id and response.get('contribution') == delivery_id
+                          else delivery_id)
     result = {}
     if verdict is not None:
         if verdict.get('next_actor_id') == recipient and recipient:
