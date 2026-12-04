@@ -187,9 +187,15 @@ class CarrierReadTests(CarrierCase):
         config = {'recipient': recipient, 'carrier': carrier, 'kind': 'desktop'}
         self.assertEqual(404, self.request('PUT', inbox + '/enrollment', config, token=self.tokens['dave']).status)
         self.assertEqual(200, self.request('PUT', inbox + '/enrollment', config, token=self.tokens['carl']).status)
+        attention = self.request('GET', '/v1/projects/%s/attention' % project, token=self.tokens['carl'])
+        self.assertEqual(200, attention.status, attention.data)
+        persisted = {row['id'] for row in self.service.state['wake_requests'].values()
+                     if row['recipient'] == recipient}
+        self.assertTrue(persisted)
         feed = self.request('GET', inbox, token=secret)
         self.assertEqual(200, feed.status, feed.data)
         request = next(item for item in feed.data['items'] if item['recipient'] == recipient)
+        self.assertIn(request['id'], persisted)
         path = inbox + '/' + request['id']
         self.assertEqual(404, self.request('POST', path + '/claim', {}, token=other).status)
         lease = self.request('POST', path + '/claim', {}, token=secret)

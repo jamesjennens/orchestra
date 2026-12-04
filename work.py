@@ -1148,6 +1148,7 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
     wait_ledger = None
     deadlines = []
     candidates = []
+    wake_complete = True
     from review_state import is_integration_warning, reverts_by_task
     if reverts is None:
         revert_map,revert_problems=reverts_by_task(rows,operators,journal)
@@ -1419,6 +1420,7 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
         plan_wait = None
         open_waits = []
         episodes = []
+        wait_read = True
         if row.get('status') != 'closed' and (a.attention or a.wake_candidates or
                 (state == 'none' and checkpoint_data and checkpoint_data.get('history'))):
             if wait_ledger is None:
@@ -1429,7 +1431,7 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
                     checkpoint_data=checkpoint_data, snapshot=full,
                 )
             except (ValueError, TypeError, KeyError):
-                open_waits = []
+                wait_read = False
             if state == 'none':
                 plan_wait = coordinator_plan_wait(open_waits, coordinator_allowed)
         move,move_text,role=move_decision(state,row['id'],bool(subject) and actor_holds(row.get('assignee'), subject),
@@ -1451,13 +1453,15 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
         if own_coordinator_move and not plan_wait:
             move = 'you'
             move_text = 'This is your coordinator move. Read review ' + row['id'] + '.'
-        if a.wake_candidates:
+        if a.wake_candidates and wait_read:
             from wake_delivery import task_move
             assignment = assignment_notices(row, project, None, limit=1)['items'] if role == 'assignee' else []
             candidate = task_move(project, row, role, named, review, plan_wait, episodes,
                                   assignment[0]['comment_id'] if assignment else None)
             if candidate:
                 candidates.append(candidate)
+        elif a.wake_candidates:
+            wake_complete = False
         if not a.attention and set(named) == {'next_actor_id'}:
             named = {}
         if a.attention:
@@ -1612,7 +1616,8 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
                                         'complete': not attention_service or len(deadlines) <= bound,
                                         'next_offset': bound if not attention_service and bound < len(deadlines) else None}
     if a.wake_candidates:
-        result['wake_candidates'] = {'items': candidates[:1000], 'complete': len(candidates) <= 1000}
+        result['wake_candidates'] = {'items': candidates[:1000],
+                                     'complete': wake_complete and not unparseable_count and len(candidates) <= 1000}
     # Additive (kittrial-5bb.352): the project's claiming setting this page was built
     # with, and the sentence an empty listing carries under `assigned` so a reader (and
     # the Bridge's empty-list message) can say why nothing is offered.
