@@ -39,8 +39,8 @@ FLAG_NAMES = ('waiting_too_long', 'expect_by_passed', 'your_move_idle', 'holder_
 #: raw value (the shape kittrial-5bb.613 matches on the waiting list).
 WAITS_UNREADABLE = 'waits-unreadable'
 COVERAGE = ('One lane per registered session name; a task with no lane reads as its assignee actor. '
-            'The declared state, who it waits on and expect_by come from the newest usable '
-            'Kind: lane-state-v1 record; inferred true marks a row whose state is not declared. '
+            'The held row shows its current checkpoint and any declared deadline; active wait '
+            'flags use the effective deadline. Inferred true marks a row whose state is not declared. '
             'needs_investigation is a lane-raised fault (reason, since, age) shown until a coordinator '
             'clears it; it changes no move. '
             'Read-only, from one export and the session registry; no per-task comment scan.')
@@ -371,6 +371,7 @@ def held_task(row, task, actor, now, threshold, review=None, error=None, comment
     """
     from lane_state import parse_moment
     import waits as waits_mod
+    from briefing import same_activity_actor
     if error is not None:
         state = work_state = 'error'
         move, next_actor_value, text = 'unknown', 'operator', error
@@ -435,6 +436,8 @@ def held_task(row, task, actor, now, threshold, review=None, error=None, comment
     elif checkpoint is not None:
         checkpoint_id = str(checkpoint[1].get('id'))
         since = checkpoint[1].get('created_at')
+    if checkpoint is not None and same_activity_actor(checkpoint[1].get('author'), actor):
+        checkpoint_id = str(checkpoint[1]['id'])
 
     # Delegate active wait determination to waits.py (ONE canonical implementation, kittrial-5bb.598).
     # Non-waiting declared states ('working', 'idle') and wake timers (not_before) remain above;
@@ -463,13 +466,22 @@ def held_task(row, task, actor, now, threshold, review=None, error=None, comment
     own_job = declared and wait_state == OWN_JOB_STATE
     active_wait = None if own_job or not open_waits else open_waits[0]
     inferred_flag = False
+    wait_origin_checkpoint = declared_expect_by = None
     if active_wait is not None:
         wait_state = active_wait.get('state') or wait_state
         waiting_on = active_wait.get('waiting_on')
         inferred_flag = bool(active_wait.get('inferred'))
         declared = not inferred_flag
-        if active_wait.get('origin_checkpoint'):
-            checkpoint_id = active_wait['origin_checkpoint']
+        wait_origin_checkpoint = active_wait.get('origin_checkpoint')
+        latest_wait_checkpoint = active_wait.get('latest_checkpoint')
+        if latest_wait_checkpoint:
+            checkpoint_id = latest_wait_checkpoint
+            paired = waits_mod._paired_holder_lane_states(row, task, actor).get(latest_wait_checkpoint)
+            if paired is not None and paired[1].get('state') in WAITING_ON_STATES:
+                # An unusable date can keep the canonical wait open through its default.
+                date = paired[1].get('expect_by')
+                if moment(date) is not None:
+                    declared_expect_by = date
         if active_wait.get('started_at'):
             since = active_wait['started_at']
         # When the episode has a declared expect_by, take its effective expect_by (72 h cap,
@@ -478,6 +490,10 @@ def held_task(row, task, actor, now, threshold, review=None, error=None, comment
         # idle_minutes stays the sole threshold and wait --coordinator sees no extra wakes.
         expect_by = None if active_wait.get('expect_by_defaulted') else active_wait.get('expect_by')
     elif own_job:
+        if (payload.get('checkpoint') == checkpoint_id
+                and same_activity_actor(record_comment.get('author'), actor)
+                and same_activity_actor(checkpoint_comment.get('author'), actor)):
+            declared_expect_by = payload.get('expect_by')
         # kittrial-5bb.588 r2 (S4): an own-job wait is dated from the start of its episode, so
         # re-posting it slides neither the 4 h default nor the declared wait's "since".
         from lane_state import own_job_episode_start
@@ -546,6 +562,7 @@ def held_task(row, task, actor, now, threshold, review=None, error=None, comment
         'state': wait_state,
         'waiting_on': waiting_on,
         'expect_by': expect_by,
+        'declared_expect_by': declared_expect_by,
         'job': job,
         # kittrial-5bb.588 r7: the lane's OWN fact, from its newest record (payload, None without one), whatever
         # decided `declared`: a waits.py wait from another source never adds a fact, and never hides the lane's.
@@ -557,6 +574,7 @@ def held_task(row, task, actor, now, threshold, review=None, error=None, comment
         'declared': declared,
         'inferred': inferred_flag if active_wait is not None else not declared,
         'checkpoint': checkpoint_id,
+        'wait_origin_checkpoint': wait_origin_checkpoint,
         'state_since': since,
         'state_age_seconds': age,
         'no_checkpoint': checkpoint is None,

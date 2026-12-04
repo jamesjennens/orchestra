@@ -356,6 +356,10 @@ export function lanesPanel(ctx, project) {
     const review = `Review ${entry.review_state || 'none'}, move ${entry.whose_move || 'unknown'} to ${entry.next_actor || 'unknown'}`;
     const waited = laneWaitingWords(entry);
     const late = (entry.flags || []).includes('expect_by_passed') || (entry.flags || []).includes('waiting_too_long');
+    const effectiveDeadline = entry.expect_by_effective || entry.expect_by;
+    const recordedDeadline = entry.declared_expect_by;
+    const showRecordedDeadline = recordedDeadline && (!effectiveDeadline ||
+      Date.parse(recordedDeadline) !== Date.parse(effectiveDeadline));
     return h('li', { class: 'lane-task', 'data-task': entry.task, 'data-inferred': entry.inferred ? 'true' : null },
       h('a', { class: 'title', href: ctx.href(`/p/${project.id}/t/${entry.task}`), title: review }, entry.title || entry.task),
       h('div', { class: 'sub mono' }, entry.task),
@@ -373,7 +377,10 @@ export function lanesPanel(ctx, project) {
       localFactLine(entry.local_fact),
       h('div', { class: 'small muted' },
         'In that state ', ageText(entry.state_age_seconds),
-        (entry.expect_by_effective || entry.expect_by) ? [' · expected ', time(entry.expect_by_effective || entry.expect_by)] : null,
+        showRecordedDeadline
+          ? [' · ', h('span', {}, 'recorded deadline ', time(recordedDeadline)),
+            late || !effectiveDeadline ? null : [' · ', h('span', {}, 'effective deadline ', time(effectiveDeadline))]]
+          : effectiveDeadline ? [' · expected ', time(effectiveDeadline)] : null,
         // The holder's own wake time (kittrial-5bb.509): the SERVER says whether it has
         // come due (not_before_due); this page never reads a clock of its own.
         entry.not_before ? (entry.not_before_due
@@ -383,7 +390,9 @@ export function lanesPanel(ctx, project) {
       // A late wait says so in words: the Late chip plus the plain sentence it
       // explains (mock-up lanes.html:60 'Late / expected today 20:00, 2 hours ago').
       late ? h('div', { class: 'small' }, h('span', { class: 'chip warn', 'data-flag': 'late' }, 'Late'), ' ',
-        'expected ', (entry.expect_by_effective || entry.expect_by) ? time(entry.expect_by_effective || entry.expect_by) : h('span', { class: 'muted' }, 'no date was given'),
+        showRecordedDeadline ? 'effective deadline ' : 'expected ',
+        effectiveDeadline ? time(effectiveDeadline)
+          : h('span', { class: 'muted' }, showRecordedDeadline ? 'unavailable' : 'no date was given'),
         entry.state_age_seconds != null ? [', waited ', ageText(entry.state_age_seconds)] : null) : null,
       // A row the read could not declare is GUESSED from the checkpoint text, and says so.
       entry.inferred ? h('div', { class: 'small', 'data-inferred': 'true' },
