@@ -411,7 +411,8 @@ class Manager:
             if not isinstance(value, dict):
                 raise ValueError()
             if not notes_scope:
-                if any(value.get(k) != self.service.state.get(k) for k in ('owner_ledger_expected', 'projects')):
+                if any(value.get(k) != self.service.state.get(k)
+                       for k in ('owner_ledger_expected', 'owner_ledger_instance', 'projects')):
                     raise ValueError()
                 return
             if any(value.get(k) != self.service.state.get(k) for k in ('coordinator_notes', 'host_note_requests')):

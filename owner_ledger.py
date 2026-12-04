@@ -8,6 +8,7 @@ import datetime
 import re
 import secrets
 import sqlite3
+import stat
 import time
 import unicodedata
 
@@ -23,9 +24,11 @@ MAX_IMPORT_ROWS = 200
 MAX_PAGE_BYTES = 65536
 SCHEMA_MARKER = 'owner_ledger_schema'
 REQUIRED_MARKER = 'owner_ledger_expected'
+INSTANCE_MARKER = 'owner_ledger_instance'
 SCHEMA_VERSION = 1
 PROHIBITED = re.compile(
-    r'https?://|\b(?:office[ _-]*(?:door[ _-]*)?(?:code|pin)|client[ _-]*data|personal[ _-]*matters?)\b'
+    r'\b[a-z][a-z0-9+.-]*:(?=\S)|(?<![\w/])/(?=\S)|(?<!\\)\\\\(?=[^\\\s])'
+    r'|\b(?:office[ _-]*(?:door[ _-]*)?(?:code|pin)|client[ _-]*data|personal[ _-]*matters?)\b'
     r'|\b(?:pass(?:word|phrase)|secret|api[ _-]*key|access[ _-]*token|credential)\s*[:=]'
     r'|\bbearer\s+[A-Za-z0-9._~+/-]+|-----BEGIN [A-Z ]*PRIVATE KEY-----'
     r'|\bssh-(?:rsa|ed25519)\s+[A-Za-z0-9+/]+'
@@ -144,7 +147,9 @@ def search_text(value):
 @contextmanager
 def connection(path):
     """Open the existing owner ledger with the service's durable SQLite policy."""
-    uri = path.resolve().as_uri() + '?mode=rw'
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise unavailable()
+    uri = path.absolute().as_uri() + '?mode=rw'
     db = sqlite3.connect(uri, timeout=30, isolation_level=None, uri=True)
     with closing(db), db:
         db.row_factory = sqlite3.Row
@@ -167,34 +172,43 @@ def transaction(store, *, write=False, initialize=False):
             deadline = time.monotonic() + 1.0
             db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
             db.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
-            marker = db.execute('SELECT value FROM meta WHERE key=?', (SCHEMA_MARKER,)).fetchone()
+            metadata = dict(db.execute('SELECT key,value FROM meta WHERE key IN (?,?)',
+                                       (SCHEMA_MARKER, INSTANCE_MARKER)))
+            marker = metadata.get(SCHEMA_MARKER)
             tables = {row[0] for row in db.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'owner_%'")}
             if marker is None:
-                if REQUIRED_MARKER in store.state or tables:
+                if REQUIRED_MARKER in store.state or INSTANCE_MARKER in store.state or metadata or tables:
                     raise unavailable()
                 if not initialize:
                     yield None
                     return
+                instance = secrets.token_hex(32)
                 for name, definition in SCHEMA.items():
                     db.execute('CREATE TABLE ' + name + ' ' + definition)
                 for index in INDEXES:
                     db.execute(index)
                 db.execute("INSERT INTO owner_ledger_generation VALUES ('public', 0)")
-                db.execute('INSERT INTO meta(key,value) VALUES (?,?)', (SCHEMA_MARKER, SCHEMA_VERSION))
-                db.commit()
-                db.execute('BEGIN IMMEDIATE')
-            elif marker[0] != SCHEMA_VERSION or not SCHEMA.keys() <= tables:
-                raise unavailable()
-            if write and REQUIRED_MARKER not in store.state:
-                store.state[REQUIRED_MARKER] = SCHEMA_VERSION
+                db.executemany('INSERT INTO meta(key,value) VALUES (?,?)',
+                               ((SCHEMA_MARKER, SCHEMA_VERSION), (INSTANCE_MARKER, instance)))
+                # Persist the binding before the first owner effect. A failed state save
+                # rolls back the empty schema. An interrupted pair fails closed at reopen.
+                store.state.update({REQUIRED_MARKER: SCHEMA_VERSION, INSTANCE_MARKER: instance})
                 try:
                     store.save()
                 except BaseException:
                     store.state.pop(REQUIRED_MARKER, None)
+                    store.state.pop(INSTANCE_MARKER, None)
                     raise
-            if REQUIRED_MARKER in store.state and store.state[REQUIRED_MARKER] != SCHEMA_VERSION:
-                raise unavailable()
+                db.commit()
+                db.execute('BEGIN IMMEDIATE')
+            else:
+                instance = store.state.get(INSTANCE_MARKER)
+                if (marker != SCHEMA_VERSION or store.state.get(REQUIRED_MARKER) != SCHEMA_VERSION
+                        or not SCHEMA.keys() <= tables or not isinstance(instance, str)
+                        or re.fullmatch(r'[0-9a-f]{64}', instance) is None
+                        or metadata.get(INSTANCE_MARKER) != instance):
+                    raise unavailable()
             yield db
     except (sqlite3.Error, OSError):
         raise unavailable() from None

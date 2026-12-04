@@ -6844,8 +6844,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                     # kittrial-5bb.418: a deferred JSON body refused before it was read is drained
                     # for a clean close only up to the normal body limit, never the upload's 64 MiB.
                     self._linger_cap = self.max_body
-            payload, auth_source = self._read_request(method, anonymous, params, csrf,
-                                                      request_id, stream=stream or deferred)
+            payload, auth_source = self._read_request(method, anonymous, params, csrf, request_id,
+                                                      stream=stream or deferred, route_name=name)
             # The semantic route target is the method plus the concrete path (with the
             # real account/project/task id substituted). It is the idempotency
             # namespace, so two different targets never share a receipt.
@@ -7137,7 +7137,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             raise invalid('Request body must be a JSON object')
         return payload
 
-    def _read_request(self, method, anonymous, params, csrf, request_id, stream=False):
+    def _read_request(self, method, anonymous, params, csrf, request_id, stream=False, route_name=None):
         body = b'' if stream else self._read_body()
         payload = None
         if body:
@@ -7148,9 +7148,10 @@ class ApiHandler(BaseHTTPRequestHandler):
                 # Bounded nesting (kittrial-5bb.108): a body nested deeper than the kit ever
                 # writes is refused here, as bad JSON, and never reaches a route or the
                 # operation journal. It used to be an HTTP 500.
-                # Duplicate requirement fields must not silently choose one of
-                # two reasons or successors before closed-schema validation.
-                if re.fullmatch(r'/v1/projects/[^/]+/requirements(?:/.*)?', urlsplit(self.path).path):
+                # Closed record schemas apply to every key before digesting the request.
+                owner_write = route_name in {'owner_steward_provision', 'owner_facts_draft',
+                                             'owner_facts_change', 'owner_facts_import'}
+                if owner_write or re.fullmatch(r'/v1/projects/[^/]+/requirements(?:/.*)?', urlsplit(self.path).path):
                     from export_requirements import _unique
                     payload = record_json.loads(body, object_pairs_hook=_unique)
                 else:

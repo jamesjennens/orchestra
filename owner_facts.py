@@ -259,12 +259,15 @@ class OwnerFacts:
                 is_recorder = actor_identity(principal) == row['recorded_by']
                 grant = self.steward(db, project, row['subject'])
                 is_steward = principal.via == 'session' and grant is not None and principal.user_id == grant['steward']
-            if row['status'] != 'draft' and not is_subject:
-                self.member(principal, project, CAP_COORDINATE, moment=moment)
-            elif row['status'] == 'draft' and not (is_subject or is_recorder or is_steward):
-                raise not_found()
-            elif row['status'] == 'draft' and not is_subject:
-                self.member(principal, project, CAP_COORDINATE, moment=moment)
+            if not is_subject:
+                if row['status'] == 'draft' and not (is_recorder or is_steward):
+                    raise not_found()
+                try:
+                    self.member(principal, project, CAP_COORDINATE, moment=moment)
+                except HttpError as error:
+                    if error.status == 403:
+                        raise not_found() from None
+                    raise
             return self.dto(row, self.link_reader(principal, moment))
 
     def link_reader(self, principal, moment):
