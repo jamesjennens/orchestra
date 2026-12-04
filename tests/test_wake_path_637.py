@@ -2247,7 +2247,6 @@ class WakePathR8HttpTests(ServerHarness):
             }, token=w_tok)
             # 4. mark_first_write via worker task comment
             self.request('POST', f'/v1/projects/{pid}/tasks/{tid}/comments', {'text': 'working'}, token=w_tok)
-            wm.flush_retries(timeout=5.0)
 
         logged = buf.getvalue()
         for op in ('record_event', 'mark_polled', 'mark_dispatched', 'mark_first_write'):
@@ -2515,7 +2514,6 @@ class WakePathR9HttpTests(ServerHarness):
                     t.join(timeout=5.0)
                 self.assertEqual(200, resp.status, resp.data)
                 self.assertLess(elapsed, 1.5, f'window-closed POST took {elapsed:.3f}s (>= Bridge 2s deadline)')
-                self.assertTrue(wm.flush_retries(timeout=5.0), 'Background wake-metrics retry must finish cleanly')
 
             self.assertEqual([], holder_err)
             entries = wm.load_entries(pdir, pid)
@@ -2634,6 +2632,427 @@ class WakePathR9HttpTests(ServerHarness):
             scans_n = measure_scans()
             self.assertEqual(scans_0, scans_n,
                              f'After revoking {idx} dead worker(s), credential scans grew from {scans_0} to {scans_n}')
+
+
+class WakePathR10HttpTests(ServerHarness):
+    """r10 regression pins for PM ruling (01a23ea5) and codexrev r9 REQUEST CHANGES (01a23ea2)."""
+
+    _setup_project_and_agents = WakePathProjectionTests._setup_project_and_agents
+
+    def test_r10_pm1_kill9_and_shutdown_between_append_and_fold_lose_no_event(self):
+        """PM-1 / M1: kill -9 (SIGKILL) between append and fold AND normal server shutdown under lock lose zero events."""
+        import json, subprocess, sys, tempfile, time, wake_metrics as wm, wake_status as ws
+
+        repo_root = str(Path(__file__).resolve().parent.parent)
+        with tempfile.TemporaryDirectory() as td:
+            t0 = int(time.time()) - 20
+            child_script = f"""
+import json, os, sys, threading, time, urllib.request
+sys.path.insert(0, {repo_root!r})
+from pathlib import Path
+import http_auth, http_service, wake_metrics as wm
+
+mode = sys.argv[1]
+pdir = Path(sys.argv[2])
+state_path = Path(sys.argv[3])
+t0 = int(sys.argv[4])
+
+store = http_auth.Store(state_path)
+http_auth.Service.bootstrap_superuser(store, 'admin', 'admin-pass-1234', 'Admin')
+service = http_auth.Service(store)
+service._now = lambda: float(t0 + 10)
+service._expiry_now = lambda: float(t0 + 10)
+admin_tok = service.login('admin', 'admin-pass-1234')['session_token']
+backend = http_service.InProcessBackend(service)
+admin_p = service.authenticate(admin_tok)
+proj_res = service.create_project(admin_p, 'M1')
+pid = proj_res['id'] if isinstance(proj_res, dict) and 'id' in proj_res else proj_res['project']['id']
+tid = pid + '-t1'
+created = service.create_agent(admin_p, name='WorkerM1', working_directory='/tmp/wm1', projects=[pid], role='worker')
+w_aid = created['agent']['id']
+secret = created['credential']['secret']
+backend.state['tasks'][tid] = {{'id': tid, 'project_id': pid, 'title': 'M1 task', 'status': 'in_progress', 'assignee': created['agent']['actor'], 'review_state': 'none'}}
+wm.record_event(pdir, project=pid, task=tid, agent_id=w_aid, event_kind='assignment', t_event=t0, episode_id='ep-m1-' + mode)
+wm.mark_polled(pdir, project=pid, agent_id=w_aid, tasks=[tid], t_polled=t0 + 5)
+
+http_service.ApiHandler._wake_metrics_dir = lambda _self, _p: pdir
+httpd = http_service.create_server(service, backend, host='127.0.0.1', port=0, web_root=None)
+port = httpd.server_address[1]
+threading.Thread(target=httpd.serve_forever, daemon=True).start()
+
+print('READY ' + pid, flush=True)
+assert sys.stdin.readline().strip() == 'GO'
+
+payload = json.dumps({{
+    'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+    'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 6,
+    'poll_seconds': 60, 'status': 'not-awake', 'reason': 'window-closed',
+    'last_wake_at': http_service.now_iso(t0 + 10),
+}}).encode('utf-8')
+req = urllib.request.Request(
+    f'http://127.0.0.1:{{port}}/v1/agents/me/wake-status',
+    data=payload,
+    headers={{'Authorization': 'Bearer ' + secret, 'Content-Type': 'application/json'}},
+    method='POST',
+)
+t_start = time.monotonic()
+with urllib.request.urlopen(req, timeout=5) as resp:
+    status = resp.status
+elapsed = time.monotonic() - t_start
+print(f'POST {{status}} {{elapsed:.3f}}', flush=True)
+if mode == 'kill9':
+    # Wait to be SIGKILLed (kill -9) by parent before any fold runs
+    sys.stdin.readline()
+    os._exit(0)
+httpd.shutdown()
+httpd.server_close()
+sys.exit(0)
+"""
+            # Part A: kill -9 (SIGKILL) between append and fold loses zero events
+            pdir_k = Path(td) / 'proj_kill9'
+            pdir_k.mkdir()
+            state_k = Path(td) / 'http-state-kill9.json'
+            proc_k = subprocess.Popen(
+                [sys.executable, '-c', child_script, 'kill9', str(pdir_k), str(state_k), str(t0)],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                ready_k = proc_k.stdout.readline().strip()
+                if not ready_k.startswith('READY '):
+                    self.fail(f'kill9 child failed setup: ready={ready_k!r}, stderr={proc_k.stderr.read()!r}')
+                pid_k = ready_k.split()[1]
+                with ws._open_verified_dir(pdir_k, wm.DIRECTORY, create=True) as (mdir_k, dfd_k):
+                    with wm._file_lock(mdir_k / 'episodes.lock', dir_fd=dfd_k, leaf_name='episodes.lock'):
+                        proc_k.stdin.write('GO\n')
+                        proc_k.stdin.flush()
+                        post_k = proc_k.stdout.readline().strip()
+                        self.assertTrue(post_k.startswith('POST 200 '), f'Unexpected kill9 response: {post_k!r}')
+                        # kill -9 while lock is held (strictly between append and fold!)
+                        proc_k.kill()
+                        proc_k.wait(timeout=5)
+            finally:
+                if proc_k.poll() is None:
+                    proc_k.kill()
+                    proc_k.wait(timeout=5)
+                for s in (proc_k.stdin, proc_k.stdout, proc_k.stderr):
+                    if s is not None:
+                        s.close()
+            entries_k = wm.load_entries(pdir_k, pid_k)
+            ep_k = next((e for e in entries_k if e.get('episode_id') == 'ep-m1-kill9'), None)
+            self.assertIsNotNone(ep_k, f'Missing episode after kill -9 + load_entries: {entries_k}')
+            self.assertEqual(wm._iso_utc(t0 + 10), ep_k.get('t_dispatched'),
+                             f'kill -9 between append and fold lost t_dispatched: {ep_k}')
+
+            # Part B: normal server shutdown while 0.8s lock held -> raw episodes.json has t_dispatched on exit 0
+            pdir_s = Path(td) / 'proj_shutdown'
+            pdir_s.mkdir()
+            state_s = Path(td) / 'http-state-shutdown.json'
+            proc_s = subprocess.Popen(
+                [sys.executable, '-c', child_script, 'shutdown', str(pdir_s), str(state_s), str(t0)],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                ready_s = proc_s.stdout.readline().strip()
+                if not ready_s.startswith('READY '):
+                    self.fail(f'shutdown child failed setup: ready={ready_s!r}, stderr={proc_s.stderr.read()!r}')
+                with ws._open_verified_dir(pdir_s, wm.DIRECTORY, create=True) as (mdir_s, dfd_s):
+                    with wm._file_lock(mdir_s / 'episodes.lock', dir_fd=dfd_s, leaf_name='episodes.lock'):
+                        proc_s.stdin.write('GO\n')
+                        proc_s.stdin.flush()
+                        post_s = proc_s.stdout.readline().strip()
+                        self.assertTrue(post_s.startswith('POST 200 '), f'Unexpected shutdown response: {post_s!r}')
+                        time.sleep(0.8)
+                _out_s, err_s = proc_s.communicate(timeout=10)
+            finally:
+                if proc_s.poll() is None:
+                    proc_s.kill()
+                    proc_s.communicate()
+                for s in (proc_s.stdin, proc_s.stdout, proc_s.stderr):
+                    if s is not None:
+                        s.close()
+            self.assertEqual(0, proc_s.returncode, f'Shutdown child exit={proc_s.returncode}, stderr={err_s!r}')
+            self.assertEqual('', err_s.strip(), f'Unexpected shutdown stderr: {err_s!r}')
+            raw_doc = json.loads((pdir_s / wm.DIRECTORY / wm.FILENAME).read_text(encoding='utf-8'))
+            ep_s = next((e for e in raw_doc.get('entries', []) if e.get('episode_id') == 'ep-m1-shutdown'), None)
+            self.assertIsNotNone(ep_s, f'Missing episode in raw episodes.json after normal shutdown: {raw_doc}')
+            self.assertEqual(wm._iso_utc(t0 + 10), ep_s.get('t_dispatched'),
+                             f'Normal server shutdown dropped pending t_dispatched: {ep_s}')
+
+    def test_r10_pm2_folding_twice_is_idempotent_and_preserves_order_and_large_backlog(self):
+        """PM-1 / M2 / M3: ordered fold across contended writes, idempotent double-folding (no double counting), and >256 backlog across kill -9."""
+        import http_service, json, subprocess, sys, tempfile, threading, time, wake_metrics as wm, wake_status as ws
+        from unittest.mock import patch
+
+        admin, pid, (w_aid, w_actor, w_tok), _, _, _ = self._setup_project_and_agents()
+        tid = f'{pid}-r10-m2'
+        self.backend.state['tasks'][tid] = {
+            'id': tid, 'project_id': pid, 'title': 'M2 ordering pin',
+            'status': 'in_progress', 'assignee': w_actor, 'review_state': 'none',
+        }
+        pid2 = self.create_project(admin, 'OtherProj')
+        tid2 = f'{pid2}-r10-other'
+        self.backend.state['tasks'][tid2] = {
+            'id': tid2, 'project_id': pid2, 'title': 'Other project task',
+            'status': 'in_progress', 'assignee': w_actor, 'review_state': 'none',
+        }
+        self.assertEqual(200, self.request('PATCH', f'/v1/agents/{w_aid}', {'projects': [pid, pid2]}, token=admin).status)
+
+        t0 = int(self.service._now()) - 30
+        now_box = [float(t0)]
+        self.service._now = lambda: now_box[0]
+        self.service._expiry_now = lambda: now_box[0]
+
+        with tempfile.TemporaryDirectory() as td:
+            pdir = Path(td) / 'p1'
+            pdir2 = Path(td) / 'p2'
+            pdir.mkdir()
+            pdir2.mkdir()
+            dirs = {pid: pdir, pid2: pdir2}
+            with patch.object(http_service.ApiHandler, '_wake_metrics_dir', lambda _self, p: dirs.get(p, pdir)):
+                acq1, acq2 = threading.Event(), threading.Event()
+                rel1, rel2 = threading.Event(), threading.Event()
+                errs = []
+
+                def hold(target_dir, acq, rel):
+                    try:
+                        with ws._open_verified_dir(target_dir, wm.DIRECTORY, create=True) as (mdir, dfd):
+                            with wm._file_lock(mdir / 'episodes.lock', dir_fd=dfd, leaf_name='episodes.lock'):
+                                acq.set()
+                                rel.wait(timeout=5.0)
+                    except BaseException as exc:
+                        errs.append(exc)
+
+                t_other = threading.Thread(target=hold, args=(pdir2, acq2, rel2))
+                t_main = threading.Thread(target=hold, args=(pdir, acq1, rel1))
+                t_other.start()
+                t_main.start()
+                self.assertTrue(acq2.wait(timeout=5.0))
+                self.assertTrue(acq1.wait(timeout=5.0))
+                try:
+                    self.assertIn(self.request('POST', f'/v1/projects/{pid2}/tasks/{tid2}/comments', {'text': 'busy'}, token=admin).status, (200, 201))
+                    r1 = self.request('POST', f'/v1/projects/{pid}/tasks/{tid}/comments', {'text': 'wake up'}, token=admin)
+                    self.assertIn(r1.status, (200, 201), r1.data)
+
+                    rel1.set()
+                    t_main.join(timeout=5.0)
+
+                    now_box[0] = float(t0 + 5)
+                    self.assertEqual(200, self.request('GET', '/v1/agents/me/next', token=w_tok).status)
+
+                    now_box[0] = float(t0 + 10)
+                    self.assertEqual(200, self.request('POST', '/v1/agents/me/wake-status', {
+                        'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+                        'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 6,
+                        'poll_seconds': 60, 'status': 'awake',
+                        'last_wake_at': http_service.now_iso(t0 + 10),
+                    }, token=w_tok).status)
+
+                    now_box[0] = float(t0 + 15)
+                    self.assertIn(self.request('POST', f'/v1/projects/{pid}/tasks/{tid}/comments', {'text': 'working on it'}, token=w_tok).status, (200, 201))
+                finally:
+                    rel1.set()
+                    rel2.set()
+                    t_main.join(timeout=5.0)
+                    t_other.join(timeout=5.0)
+
+            self.assertEqual([], errs)
+            # Fold twice (and a third time after resetting journal_offsets to 0!) -> must be 100% idempotent
+            wm.fold_journal(pdir, pid)
+            wm.fold_journal(pdir, pid)
+            ep_path = pdir / wm.DIRECTORY / wm.FILENAME
+            doc = json.loads(ep_path.read_text(encoding='utf-8'))
+            doc['journal_offsets'] = {}
+            ep_path.write_text(json.dumps(doc), encoding='utf-8')
+            wm.fold_journal(pdir, pid)
+
+            entries = wm.load_entries(pdir, pid)
+            self.assertEqual(1, len(entries), f'Double-folding must not double count: {entries}')
+            ep = entries[0]
+            self.assertEqual('completed', ep['outcome'], f'Deferred record_event was overtaken: {ep}')
+            self.assertEqual(wm._iso_utc(t0 + 5), ep['t_polled'])
+            self.assertEqual(wm._iso_utc(t0 + 10), ep['t_dispatched'])
+            self.assertEqual(wm._iso_utc(t0 + 15), ep['t_first_write'])
+            self.assertEqual(15000, ep['latency_ms'])
+            s = wm.summarize(entries)
+            self.assertEqual((1, 1), (s['total_episodes'], s['completed_episodes']))
+
+            # Part B: 260-event backlog (> r9's 256 cap) + abrupt death -> zero loss, exact order, idempotent re-fold
+            repo_root = str(Path(__file__).resolve().parent.parent)
+            count = 260
+            pdir_b = Path(td) / 'p_backlog'
+            pdir_b.mkdir()
+            state_b = Path(td) / 'http-state-b.json'
+            b_script = f"""
+import os, sys
+sys.path.insert(0, {repo_root!r})
+from pathlib import Path
+import http_auth, http_service
+
+pdir = Path(sys.argv[1])
+state_path = Path(sys.argv[2])
+t0 = int(sys.argv[3])
+count = int(sys.argv[4])
+
+store = http_auth.Store(state_path)
+http_auth.Service.bootstrap_superuser(store, 'admin', 'admin-pass-1234', 'Admin')
+service = http_auth.Service(store)
+service._now = lambda: float(t0)
+service._expiry_now = lambda: float(t0)
+admin_tok = service.login('admin', 'admin-pass-1234')['session_token']
+admin_p = service.authenticate(admin_tok)
+proj_res = service.create_project(admin_p, 'M3')
+pid = proj_res['id'] if isinstance(proj_res, dict) and 'id' in proj_res else proj_res['project']['id']
+created = service.create_agent(admin_p, name='WorkerM3', working_directory='/tmp/wm3', projects=[pid], role='worker')
+w_aid = created['agent']['id']
+
+handler = object.__new__(http_service.ApiHandler)
+handler.service = service
+handler.backend = http_service.InProcessBackend(service)
+handler._wake_metrics_dir = lambda _p: pdir
+
+for i in range(count):
+    handler._wake_metrics_record_event(
+        pid, f'{{pid}}-t{{i:03d}}', w_aid, 'assignment',
+        t_event=http_service.now_iso(t0 + i), episode_id=f'ep-m3-{{i:03d}}',
+    )
+print(pid, flush=True)
+os._exit(0)
+"""
+            with ws._open_verified_dir(pdir_b, wm.DIRECTORY, create=True) as (mdir_b, dfd_b):
+                with wm._file_lock(mdir_b / 'episodes.lock', dir_fd=dfd_b, leaf_name='episodes.lock'):
+                    res = subprocess.run(
+                        [sys.executable, '-c', b_script, str(pdir_b), str(state_b), str(t0 - 500), str(count)],
+                        capture_output=True, text=True, timeout=30,
+                    )
+                    self.assertEqual(0, res.returncode, f'Backlog child failed: stderr={res.stderr!r}')
+                    pid_b = res.stdout.strip()
+            wm.fold_journal(pdir_b, pid_b)
+            wm.fold_journal(pdir_b, pid_b)
+            entries_b = wm.load_entries(pdir_b, pid_b)
+            self.assertEqual(count, len(entries_b), f'Expected all {count} backlog events, got {len(entries_b)}')
+            self.assertEqual([f'ep-m3-{i:03d}' for i in range(count)], [e['episode_id'] for e in entries_b])
+
+    def test_r10_pm3_close_post_under_2s_with_3_25s_lock_holder(self):
+        """PM-1 / R8-1: close POST stays well under 2s with a 3.25s episodes.lock holder and lands via journal fold."""
+        import http_service, tempfile, threading, time, wake_metrics as wm, wake_status as ws
+        from unittest.mock import patch
+
+        admin, pid, (w_aid, _w_actor, w_tok), _, _, _ = self._setup_project_and_agents()
+        tid = f'{pid}-r10-pm3'
+        with tempfile.TemporaryDirectory() as td:
+            pdir = Path(td)
+            t0 = int(self.service._now())
+            self.service._now = lambda: float(t0 + 10)
+            wm.record_event(pdir, project=pid, task=tid, agent_id=w_aid, event_kind='assignment', t_event=t0)
+            wm.mark_polled(pdir, project=pid, agent_id=w_aid, tasks=[tid], t_polled=t0 + 5)
+
+            acquired = threading.Event()
+            holder_err = []
+
+            def hold_325():
+                try:
+                    with ws._open_verified_dir(pdir, wm.DIRECTORY, create=True) as (mdir, dfd):
+                        with wm._file_lock(mdir / 'episodes.lock', dir_fd=dfd, leaf_name='episodes.lock'):
+                            acquired.set()
+                            time.sleep(3.25)
+                except BaseException as exc:
+                    holder_err.append(exc)
+
+            with patch.object(http_service.ApiHandler, '_wake_metrics_dir', lambda _self, _p: pdir):
+                t = threading.Thread(target=hold_325)
+                t.start()
+                self.assertTrue(acquired.wait(timeout=5.0))
+                try:
+                    start = time.monotonic()
+                    resp = self.request('POST', '/v1/agents/me/wake-status', {
+                        'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+                        'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 6,
+                        'poll_seconds': 60, 'status': 'not-awake', 'reason': 'window-closed',
+                        'last_wake_at': http_service.now_iso(t0 + 10),
+                    }, token=w_tok)
+                    elapsed = time.monotonic() - start
+                finally:
+                    t.join(timeout=6.0)
+            self.assertEqual([], holder_err)
+            self.assertEqual(200, resp.status, resp.data)
+            self.assertLess(elapsed, 2.0, f'window-closed POST took {elapsed:.3f}s (>= 2.0s deadline)')
+            entries = wm.load_entries(pdir, pid)
+            self.assertEqual(1, len(entries))
+            self.assertEqual(wm._iso_utc(t0 + 10), entries[0]['t_dispatched'])
+
+    def test_r10_pm4_torn_last_line_is_skipped_and_recorded_never_fatal(self):
+        """PM-1: a torn last journal line is skipped and recorded (never fatal), idempotent on re-fold, and later appends still land."""
+        import io, json, sys, tempfile, wake_metrics as wm
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td:
+            pdir = Path(td)
+            pid = 'p637torn'
+            wm.record_event(pdir, project=pid, task=f'{pid}-t1', agent_id='agent_1',
+                            event_kind='assignment', t_event='2026-12-04T01:00:00Z',
+                            episode_id='ep-valid-1', journal=True)
+            jpath = wm.journal_path(pdir)
+            with open(jpath, 'ab') as fh:
+                fh.write(b'\n{"op":"record_event","task":"torn-incomplete')
+
+            buf = io.StringIO()
+            with patch.object(sys, 'stderr', buf):
+                r1 = wm.fold_journal(pdir, pid)
+                r2 = wm.fold_journal(pdir, pid)
+            self.assertEqual(1, r1['torn_lines'], f'First fold must record 1 torn line: {r1}')
+            self.assertEqual(1, r2['torn_lines'], f'Second fold must stay at 1 torn line (idempotent): {r2}')
+            self.assertIn('torn', buf.getvalue().lower())
+            entries = wm.load_entries(pdir, pid)
+            self.assertEqual(['ep-valid-1'], [e['episode_id'] for e in entries])
+            raw_doc = json.loads((pdir / wm.DIRECTORY / wm.FILENAME).read_text(encoding='utf-8'))
+            self.assertEqual(1, raw_doc.get('journal_torn_lines'))
+
+            # A subsequent valid append AFTER the torn last line must not be corrupted by it
+            wm.record_event(pdir, project=pid, task=f'{pid}-t2', agent_id='agent_1',
+                            event_kind='assignment', t_event='2026-12-04T01:01:00Z',
+                            episode_id='ep-valid-2', journal=True)
+            r3 = wm.fold_journal(pdir, pid)
+            self.assertEqual(1, r3['torn_lines'], f'Valid append after torn line must not add torn count: {r3}')
+            entries_after = wm.load_entries(pdir, pid)
+            self.assertEqual(['ep-valid-1', 'ep-valid-2'], [e['episode_id'] for e in entries_after])
+
+    def test_r10_r1_key_rotation_in_middle_of_page_stays_awake(self):
+        """PM-2 / R1: key rotation (issue replacement then revoke old: 1 -> 2 -> 1) overlapping GET /v1/agents stays awake."""
+        from unittest.mock import patch
+
+        admin, pid, (w_aid, _w_actor, w_tok), _, _, _ = self._setup_project_and_agents()
+        self.assertEqual(200, self.request('PATCH', f'/v1/agents/{w_aid}', {'role': 'worker'}, token=admin).status)
+        self.assertEqual(200, self.request('POST', '/v1/agents/me/wake-status', {
+            'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+            'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 6,
+            'poll_seconds': 60, 'status': 'awake',
+        }, token=w_tok).status)
+        with self.service.store.lock:
+            cids = [c['id'] for c in self.service._agent_credentials(self.service.state['agents'][w_aid])]
+        for extra_cid in cids[:-1]:
+            self.assertIn(self.request('POST', f'/v1/agents/{w_aid}/credentials/{extra_cid}/revoke', {}, token=admin).status, (200, 204))
+        old_cid = cids[-1]
+
+        orig_page = self.service.agent_page
+        rotated = [False]
+
+        def rotate_after_page(*args, **kwargs):
+            result = orig_page(*args, **kwargs)
+            if not rotated[0]:
+                rotated[0] = True
+                owner = self.service.authenticate(admin)
+                self.service.issue_agent_credential(owner, w_aid, scopes=['tasks', 'checkpoints', 'reviews', 'feedback'])
+                self.service.revoke_agent_credential(owner, w_aid, old_cid)
+            return result
+
+        with patch.object(self.service, 'agent_page', side_effect=rotate_after_page):
+            resp = self.request('GET', '/v1/agents?limit=20', token=admin)
+        self.assertEqual(200, resp.status, resp.data)
+        self.assertTrue(rotated[0])
+        card = next(item for item in resp.data['items'] if item['id'] == w_aid)
+        self.assertEqual('awake', card['wake']['wake_state'],
+                         f'Key rotation (1 -> 2 -> 1) overlapping roster page produced false alert: {card["wake"]}')
+        self.assertIsNone(card['wake']['wake_reason'])
 
 
 if __name__ == '__main__':

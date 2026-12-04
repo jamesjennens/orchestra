@@ -2,21 +2,25 @@
 """Bounded server-side wake-latency metrics log (kittrial-5bb.637).
 
 Lives beside ``wake_log.py`` under ``<project>/.wake-metrics/episodes.json``
-(with an in-memory fallback for disposable/in-process backends without a host
-project directory). Reuses ``wake_log.py``'s non-blocking ``flock`` +
-``O_NOFOLLOW`` + atomic rename + lazy ``fcntl`` Windows-safe pattern and
-``waits.nearest_rank_percentile`` so wait metrics and wake metrics share
+with a lock-free per-project append-only journal (``journal-YYYYMMDD.jsonl``,
+``O_APPEND`` + ``fsync``, zero lock and zero thread on the HTTP request path,
+r10 PM ruling). Journal entries fold into ``episodes.json`` under
+``episodes.lock`` in journal order on reads, writes, or server shutdown.
+
+Reuses ``wake_status.py``'s non-blocking ``flock``/``msvcrt`` + ``O_NOFOLLOW`` +
+verified directory handle + atomic replace + lazy ``fcntl`` Windows-safe pattern
+and ``waits.nearest_rank_percentile`` so wait metrics and wake metrics share
 identical quantile math.
 
 Records zero free text: only bounded IDs, closed event kinds, and UTC timestamps.
 """
-import collections
 import contextlib
 import json
 import os
 import re
 import secrets
 import stat
+import sys
 import threading
 import time
 from datetime import datetime, timezone
@@ -25,75 +29,22 @@ from pathlib import Path
 SCHEMA = 'wake-metrics-v1'
 DIRECTORY = '.wake-metrics'
 FILENAME = 'episodes.json'
+JOURNAL_PREFIX = 'journal-'
+JOURNAL_SUFFIX = '.jsonl'
+JOURNAL_LEGACY_FILENAME = 'journal.jsonl'
 MAX_ENTRIES = 500
 MAX_BYTES = 131072
+MAX_JOURNAL_LINE_BYTES = 4096
+MAX_JOURNAL_FOLD_BYTES = 4 * 1024 * 1024
+JOURNAL_GC_GRACE_SECONDS = 3600
 LOCK_BUDGET_SECONDS = 10.0  # withstands multi-second fsync stalls under load (kittrial-5bb.637 r8)
-FOREGROUND_LOCK_BUDGET_SECONDS = 0.2  # keeps wake-status close POST well inside Bridge's 2s timeout (r9)
+FOREGROUND_LOCK_BUDGET_SECONDS = 0.2
 LOCK_POLL_SECONDS = 0.005
-RETRY_QUEUE_MAX = 256
 
 
 class WakeMetricsUnreadable(OSError):
     """Raised when an existing episodes.json cannot be read/parsed cleanly (never clobber history)."""
 
-
-_RETRY_LOCK = threading.Lock()
-_RETRY_QUEUE = collections.deque()
-_RETRY_WORKER = None
-
-
-def _drain_retries():
-    global _RETRY_WORKER
-    while True:
-        with _RETRY_LOCK:
-            if not _RETRY_QUEUE:
-                _RETRY_WORKER = None
-                return
-            fn, on_error = _RETRY_QUEUE.popleft()
-        try:
-            fn()
-        except Exception as err:
-            if on_error is not None:
-                try:
-                    on_error(err)
-                except Exception:
-                    pass
-
-
-def enqueue_retry(fn, *, on_error=None):
-    """Queue a contended wake-metrics write off the request critical path (r9 R8-1)."""
-    global _RETRY_WORKER
-    full = False
-    with _RETRY_LOCK:
-        if len(_RETRY_QUEUE) >= RETRY_QUEUE_MAX:
-            full = True
-        else:
-            _RETRY_QUEUE.append((fn, on_error))
-            if _RETRY_WORKER is None or not _RETRY_WORKER.is_alive():
-                worker = threading.Thread(target=_drain_retries, name='wake-metrics-retry', daemon=True)
-                _RETRY_WORKER = worker
-                worker.start()
-    if full and on_error is not None:
-        on_error(RuntimeError('wake-metrics retry queue full (%d)' % RETRY_QUEUE_MAX))
-
-
-def flush_retries(timeout=5.0):
-    """Wait for any queued wake-metrics background retries to drain (used by tests)."""
-    deadline = time.monotonic() + float(timeout)
-    while time.monotonic() < deadline:
-        with _RETRY_LOCK:
-            worker = _RETRY_WORKER
-            empty = not _RETRY_QUEUE
-        if worker is None or not worker.is_alive():
-            if empty:
-                return True
-        else:
-            remaining = max(0.01, deadline - time.monotonic())
-            worker.join(timeout=min(0.05, remaining))
-            continue
-        time.sleep(0.005)
-    with _RETRY_LOCK:
-        return not _RETRY_QUEUE and (_RETRY_WORKER is None or not _RETRY_WORKER.is_alive())
 
 EVENT_KINDS = (
     'assignment',
@@ -104,10 +55,13 @@ EVENT_KINDS = (
 )
 EVENT_KIND_SET = frozenset(EVENT_KINDS)
 OUTCOMES = frozenset({'open', 'completed', 'not-awake'})
+_VALID_OPS = frozenset({'record_event', 'mark_polled', 'mark_dispatched', 'mark_first_write'})
 
 _SAFE_ID = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.:/@-]{0,160}\Z')
 _MEM_LOCK = threading.Lock()
 _MEM_STORES = {}  # key -> list[dict]
+_PENDING_LOCK = threading.Lock()
+_PENDING_DIRS = set()  # set of (str(project_dir), str(project_id))
 
 
 def _parse_iso(value):
@@ -143,6 +97,20 @@ def _iso_utc(dt):
     return dt.strftime('%Y-%m-%dT%H:%M:%S.%f')[:-3] + 'Z'
 
 
+def _journal_leaf_for_now():
+    return '%s%s%s' % (JOURNAL_PREFIX, datetime.now(timezone.utc).strftime('%Y%m%d'), JOURNAL_SUFFIX)
+
+
+def journal_path(project_dir):
+    """Return the active append-only journal path for ``project_dir``."""
+    return Path(project_dir) / DIRECTORY / _journal_leaf_for_now()
+
+
+def has_pending_journal():
+    with _PENDING_LOCK:
+        return bool(_PENDING_DIRS)
+
+
 @contextlib.contextmanager
 def _file_lock(lock_path, budget=None, *, dir_fd=None, leaf_name=None):
     """Cross-thread and cross-process non-blocking lock reusing wake_status's Windows/no-fcntl safe lock (M8)."""
@@ -156,19 +124,43 @@ def _file_lock(lock_path, budget=None, *, dir_fd=None, leaf_name=None):
         raise TimeoutError(str(err)) from None
 
 
-def _trim_entries(entries):
+def _empty_meta():
+    return {
+        'journal_offsets': {},
+        'journal_torn_lines': 0,
+        'journal_last_torn': {},
+    }
+
+
+def _encode_doc(entries, meta=None):
+    doc = {'schema': SCHEMA, 'entries': entries}
+    if isinstance(meta, dict):
+        offsets = meta.get('journal_offsets')
+        if isinstance(offsets, dict) and offsets:
+            doc['journal_offsets'] = offsets
+        torn = meta.get('journal_torn_lines')
+        if isinstance(torn, int) and torn > 0:
+            doc['journal_torn_lines'] = torn
+        last_torn = meta.get('journal_last_torn')
+        if isinstance(last_torn, dict) and last_torn:
+            doc['journal_last_torn'] = last_torn
+    return (json.dumps(doc, separators=(',', ':')) + '\n').encode('utf-8')
+
+
+def _trim_entries(entries, meta=None):
     kept = entries[-MAX_ENTRIES:]
     while kept:
-        blob = (json.dumps({'schema': SCHEMA, 'entries': kept}, separators=(',', ':')) + '\n').encode('utf-8')
+        blob = _encode_doc(kept, meta)
         if len(blob) <= MAX_BYTES:
             return kept, blob
         kept = kept[max(1, len(kept) // 10):]
-    blob = (json.dumps({'schema': SCHEMA, 'entries': []}, separators=(',', ':')) + '\n').encode('utf-8')
+    blob = _encode_doc([], meta)
     return [], blob
 
 
-def _read_file_entries(path, *, dir_fd=None, leaf_name=None, strict=False):
+def _read_file_doc(path, *, dir_fd=None, leaf_name=None, strict=False):
     import wake_status
+    meta = _empty_meta()
     try:
         target = leaf_name if dir_fd is not None else str(path)
         if dir_fd is None and os.path.lexists(str(path)):
@@ -177,13 +169,13 @@ def _read_file_entries(path, *, dir_fd=None, leaf_name=None, strict=False):
         try:
             fd = os.open(target, flags, **({'dir_fd': dir_fd} if dir_fd is not None else {}))
         except FileNotFoundError:
-            return []
+            return [], meta
         try:
             st = os.fstat(fd)
             if wake_status._is_reparse_or_link(st) or not stat.S_ISREG(st.st_mode) or st.st_size > MAX_BYTES * 2:
                 if strict:
                     raise WakeMetricsUnreadable('Refusing unreadable or oversized wake-metrics file: %s' % (path,))
-                return []
+                return [], meta
             chunks = []
             total = 0
             limit = MAX_BYTES * 2 + 1
@@ -197,13 +189,25 @@ def _read_file_entries(path, *, dir_fd=None, leaf_name=None, strict=False):
             if len(raw) > MAX_BYTES * 2:
                 if strict:
                     raise WakeMetricsUnreadable('Wake-metrics file exceeds size limit: %s' % (path,))
-                return []
+                return [], meta
         finally:
             os.close(fd)
         import record_json
         doc = record_json.loads(raw.decode('utf-8'))
         if isinstance(doc, dict) and doc.get('schema') == SCHEMA and isinstance(doc.get('entries'), list):
-            return [e for e in doc['entries'] if isinstance(e, dict)]
+            if isinstance(doc.get('journal_offsets'), dict):
+                meta['journal_offsets'] = {
+                    str(k): int(v) for k, v in doc['journal_offsets'].items()
+                    if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool) and v >= 0
+                }
+            if isinstance(doc.get('journal_torn_lines'), int) and not isinstance(doc.get('journal_torn_lines'), bool):
+                meta['journal_torn_lines'] = max(0, doc['journal_torn_lines'])
+            if isinstance(doc.get('journal_last_torn'), dict):
+                meta['journal_last_torn'] = {
+                    str(k): int(v) for k, v in doc['journal_last_torn'].items()
+                    if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool) and v >= 0
+                }
+            return [e for e in doc['entries'] if isinstance(e, dict)], meta
         if strict:
             raise WakeMetricsUnreadable('Malformed wake-metrics document: %s' % (path,))
     except WakeMetricsUnreadable:
@@ -212,11 +216,425 @@ def _read_file_entries(path, *, dir_fd=None, leaf_name=None, strict=False):
     except (OSError, ValueError, UnicodeError) as err:
         if strict:
             raise WakeMetricsUnreadable('Unable to read wake-metrics file %s: %s' % (path, err)) from err
-    return []
+    return [], meta
+
+
+def _read_file_entries(path, *, dir_fd=None, leaf_name=None, strict=False):
+    entries, _meta = _read_file_doc(path, dir_fd=dir_fd, leaf_name=leaf_name, strict=strict)
+    return entries
+
+
+def _write_file_doc(mdir, dir_fd, entries, meta=None):
+    import wake_status
+    path = mdir / FILENAME
+    _kept, blob = _trim_entries(entries, meta)
+    tmp_leaf = '.episodes.%d.%d.%s.tmp' % (os.getpid(), threading.get_ident(), secrets.token_hex(6))
+    tmp_target = tmp_leaf if dir_fd is not None else str(mdir / tmp_leaf)
+    dst_target = FILENAME if dir_fd is not None else str(path)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0)
+    fd = os.open(tmp_target, flags, 0o600, **({'dir_fd': dir_fd} if dir_fd is not None else {}))
+    try:
+        tst = os.fstat(fd)
+        if wake_status._is_reparse_or_link(tst) or not stat.S_ISREG(tst.st_mode):
+            raise OSError('Refusing non-regular temporary metrics file')
+        wake_status._write_all(fd, blob)
+        os.fsync(fd)
+        os.close(fd)
+        fd = None
+        wake_status._atomic_replace(tmp_target, dst_target, dir_fd=dir_fd)
+    except BaseException:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_target, **({'dir_fd': dir_fd} if dir_fd is not None else {}))
+        except OSError:
+            pass
+        raise
+    return _kept
+
+
+def _list_journal_leaves(mdir, dir_fd=None):
+    try:
+        names = os.listdir(dir_fd) if dir_fd is not None else os.listdir(str(mdir))
+    except OSError:
+        return []
+    leaves = [
+        name for name in names
+        if name == JOURNAL_LEGACY_FILENAME
+        or (name.startswith(JOURNAL_PREFIX) and name.endswith(JOURNAL_SUFFIX))
+    ]
+    leaves.sort()
+    return leaves
+
+
+def _append_journal_op(project_dir, project_id, op_record):
+    """Append one bounded JSON line to the per-project journal (O_APPEND, no lock, no thread, fsync)."""
+    import wake_status
+    with wake_status._open_verified_dir(project_dir, DIRECTORY, create=True) as (mdir, dir_fd):
+        leaf = _journal_leaf_for_now()
+        jpath = mdir / leaf
+        target = leaf if dir_fd is not None else str(jpath)
+        if dir_fd is None and os.path.lexists(str(jpath)):
+            wake_status._check_not_link(jpath)
+        flags = (os.O_WRONLY | os.O_CREAT | os.O_APPEND
+                 | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0))
+        fd = os.open(target, flags, 0o600, **({'dir_fd': dir_fd} if dir_fd is not None else {}))
+        try:
+            st = os.fstat(fd)
+            if wake_status._is_reparse_or_link(st) or not stat.S_ISREG(st.st_mode):
+                raise OSError('Refusing non-regular wake-metrics journal file')
+            # Leading + trailing newline isolates any prior crash-torn last line on its own line.
+            line = b'\n' + json.dumps(op_record, separators=(',', ':')).encode('utf-8') + b'\n'
+            wake_status._write_all(fd, line)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    with _PENDING_LOCK:
+        _PENDING_DIRS.add((str(Path(project_dir)), str(project_id)))
+
+
+def _apply_record_event(entries, *, project, task, agent_id, event_kind, ts, eid, dedupe=False):
+    if dedupe:
+        for existing in entries:
+            if existing.get('episode_id') == eid:
+                return dict(existing), False
+    entry = {
+        'episode_id': eid,
+        'project': str(project),
+        'task': str(task),
+        'agent_id': str(agent_id),
+        'event_kind': event_kind,
+        't_event': ts,
+        't_polled': None,
+        't_dispatched': None,
+        't_first_write': None,
+        'latency_ms': None,
+        'outcome': 'open',
+    }
+    entries.append(entry)
+    return dict(entry), True
+
+
+def _apply_mark_polled(entries, *, agent_id, task_set, ts):
+    if not task_set:
+        return 0, False
+    polled_dt = _parse_iso(ts)
+    count = 0
+    for e in entries:
+        if (e.get('agent_id') == str(agent_id) and e.get('outcome') == 'open'
+                and e.get('t_polled') is None and e.get('task') in task_set):
+            ev_dt = _parse_iso(e.get('t_event'))
+            if ev_dt is None or polled_dt is None or polled_dt >= ev_dt:
+                e['t_polled'] = ts
+                count += 1
+    return count, count > 0
+
+
+def _apply_mark_dispatched(entries, *, agent_id, ts):
+    disp_dt = _parse_iso(ts)
+    if disp_dt is None:
+        return 0, False
+    eligible = []
+    for idx, e in enumerate(entries):
+        if (e.get('agent_id') == str(agent_id) and e.get('outcome') == 'open'
+                and e.get('t_dispatched') is None and e.get('t_polled') is not None):
+            ev_dt = _parse_iso(e.get('t_event'))
+            polled_dt = _parse_iso(e.get('t_polled'))
+            if ev_dt is not None and polled_dt is not None and ev_dt <= polled_dt <= disp_dt:
+                eligible.append((ev_dt, idx, e))
+    eligible.sort(key=lambda item: (item[0], item[1]))
+    for _ev_dt, _idx, e in eligible:
+        e['t_dispatched'] = ts
+    count = len(eligible)
+    return count, count > 0
+
+
+def _apply_mark_first_write(entries, *, task, agent_id, ts):
+    write_dt = _parse_iso(ts)
+    completed = 0
+    for e in entries:
+        if (e.get('agent_id') == str(agent_id) and e.get('task') == str(task)
+                and e.get('outcome') == 'open'):
+            ev_dt = _parse_iso(e.get('t_event'))
+            if ev_dt is not None and write_dt is not None and write_dt >= ev_dt:
+                e['t_first_write'] = ts
+                e['latency_ms'] = max(0, int(round((write_dt - ev_dt).total_seconds() * 1000)))
+                e['outcome'] = 'completed'
+                completed += 1
+    return completed, completed > 0
+
+
+def _apply_journal_op(entries, op_rec):
+    op = op_rec.get('op')
+    if op == 'record_event':
+        project = op_rec.get('project')
+        task = op_rec.get('task')
+        agent_id = op_rec.get('agent_id')
+        event_kind = op_rec.get('event_kind')
+        ts = op_rec.get('t_event')
+        eid = op_rec.get('episode_id')
+        if (event_kind not in EVENT_KIND_SET or not isinstance(eid, str) or not eid
+                or not isinstance(ts, str) or _parse_iso(ts) is None
+                or not (_SAFE_ID.fullmatch(str(project or ''))
+                        and _SAFE_ID.fullmatch(str(task or ''))
+                        and _SAFE_ID.fullmatch(str(agent_id or '')))):
+            return False, False
+        _res, changed = _apply_record_event(
+            entries, project=project, task=task, agent_id=agent_id,
+            event_kind=event_kind, ts=ts, eid=eid[:120], dedupe=True,
+        )
+        return True, changed
+    if op == 'mark_polled':
+        agent_id = op_rec.get('agent_id')
+        tasks = op_rec.get('tasks')
+        ts = op_rec.get('t_polled')
+        if not isinstance(agent_id, str) or not isinstance(tasks, list) or not isinstance(ts, str) or _parse_iso(ts) is None:
+            return False, False
+        task_set = {str(t) for t in tasks if isinstance(t, str) and t}
+        _cnt, changed = _apply_mark_polled(entries, agent_id=agent_id, task_set=task_set, ts=ts)
+        return True, changed
+    if op == 'mark_dispatched':
+        agent_id = op_rec.get('agent_id')
+        ts = op_rec.get('t_dispatched')
+        if not isinstance(agent_id, str) or not isinstance(ts, str) or _parse_iso(ts) is None:
+            return False, False
+        _cnt, changed = _apply_mark_dispatched(entries, agent_id=agent_id, ts=ts)
+        return True, changed
+    if op == 'mark_first_write':
+        agent_id = op_rec.get('agent_id')
+        task = op_rec.get('task')
+        ts = op_rec.get('t_first_write')
+        if not isinstance(agent_id, str) or not isinstance(task, str) or not isinstance(ts, str) or _parse_iso(ts) is None:
+            return False, False
+        _cnt, changed = _apply_mark_first_write(entries, task=task, agent_id=agent_id, ts=ts)
+        return True, changed
+    return False, False
+
+
+def _fold_journal_into_entries(mdir, dir_fd, entries, meta, *, record_warnings=True):
+    """Fold all unfolded journal lines in ``mdir`` into ``entries`` in journal order.
+
+    Returns ``(folded_ops, entries_changed, meta_changed, gc_leaves)``.
+    """
+    import record_json
+    import wake_status
+
+    leaves = _list_journal_leaves(mdir, dir_fd=dir_fd)
+    if not leaves:
+        return 0, False, False, []
+
+    offsets = meta.setdefault('journal_offsets', {})
+    last_torn = meta.setdefault('journal_last_torn', {})
+    today_leaf = _journal_leaf_for_now()
+    now_epoch = time.time()
+
+    folded_ops = 0
+    entries_changed = False
+    meta_changed = False
+    gc_leaves = []
+
+    for leaf in leaves:
+        jpath = mdir / leaf
+        target = leaf if dir_fd is not None else str(jpath)
+        if dir_fd is None and os.path.lexists(str(jpath)):
+            try:
+                wake_status._check_not_link(jpath)
+            except OSError:
+                continue
+        flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0)
+        try:
+            fd = os.open(target, flags, **({'dir_fd': dir_fd} if dir_fd is not None else {}))
+        except OSError:
+            continue
+        try:
+            st = os.fstat(fd)
+            if wake_status._is_reparse_or_link(st) or not stat.S_ISREG(st.st_mode):
+                continue
+            file_size = st.st_size
+            file_mtime = st.st_mtime
+            start_off = offsets.get(leaf, 0)
+            if start_off > file_size:
+                start_off = 0
+                offsets[leaf] = 0
+                last_torn.pop(leaf, None)
+                meta_changed = True
+            if start_off < file_size:
+                os.lseek(fd, start_off, os.SEEK_SET)
+                remaining = min(file_size - start_off, MAX_JOURNAL_FOLD_BYTES)
+                chunks = []
+                got = 0
+                while got < remaining:
+                    chunk = os.read(fd, remaining - got)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    got += len(chunk)
+                raw = b''.join(chunks)
+            else:
+                raw = b''
+        finally:
+            os.close(fd)
+
+        pos = start_off
+        idx = 0
+        raw_len = len(raw)
+        while idx < raw_len:
+            nl = raw.find(b'\n', idx)
+            if nl == -1:
+                # Trailing incomplete fragment without newline = torn last line.
+                frag = raw[idx:]
+                if frag.strip():
+                    if last_torn.get(leaf) != pos:
+                        meta['journal_torn_lines'] = int(meta.get('journal_torn_lines') or 0) + 1
+                        last_torn[leaf] = pos
+                        meta_changed = True
+                        if record_warnings:
+                            try:
+                                print('wake-metrics: skipped torn last journal line in %s at offset %d'
+                                      % (leaf, pos), file=sys.stderr, flush=True)
+                            except Exception:
+                                pass
+                else:
+                    # Pure trailing whitespace without newline: advance past it.
+                    pos += len(frag)
+                break
+            line_bytes = raw[idx:nl]
+            next_pos = pos + (nl - idx) + 1
+            stripped = line_bytes.strip()
+            if stripped:
+                parsed_ok = False
+                if len(stripped) <= MAX_JOURNAL_LINE_BYTES:
+                    try:
+                        op_rec = record_json.loads(stripped.decode('utf-8'))
+                        if isinstance(op_rec, dict) and op_rec.get('op') in _VALID_OPS:
+                            valid, mutated = _apply_journal_op(entries, op_rec)
+                            if valid:
+                                parsed_ok = True
+                                folded_ops += 1
+                                if mutated:
+                                    entries_changed = True
+                    except (ValueError, UnicodeError):
+                        parsed_ok = False
+                if not parsed_ok:
+                    if last_torn.get(leaf) != pos:
+                        meta['journal_torn_lines'] = int(meta.get('journal_torn_lines') or 0) + 1
+                        meta_changed = True
+                        if record_warnings:
+                            try:
+                                print('wake-metrics: skipped torn journal line in %s at offset %d'
+                                      % (leaf, pos), file=sys.stderr, flush=True)
+                            except Exception:
+                                pass
+                    if last_torn.get(leaf) == pos:
+                        last_torn.pop(leaf, None)
+                        meta_changed = True
+            pos = next_pos
+            idx = nl + 1
+
+        if pos != offsets.get(leaf, 0):
+            offsets[leaf] = pos
+            meta_changed = True
+
+        if (leaf != today_leaf and leaf != JOURNAL_LEGACY_FILENAME
+                and pos == file_size and leaf not in last_torn
+                and (now_epoch - file_mtime) > JOURNAL_GC_GRACE_SECONDS):
+            gc_leaves.append(leaf)
+
+    # Prune offsets for journal files that no longer exist on disk.
+    live_set = set(leaves)
+    for stale in [k for k in list(offsets.keys()) if k not in live_set]:
+        offsets.pop(stale, None)
+        last_torn.pop(stale, None)
+        meta_changed = True
+
+    return folded_ops, entries_changed, meta_changed, gc_leaves
+
+
+def _unlink_gc_leaves(mdir, dir_fd, gc_leaves):
+    for leaf in gc_leaves:
+        target = leaf if dir_fd is not None else str(mdir / leaf)
+        try:
+            os.unlink(target, **({'dir_fd': dir_fd} if dir_fd is not None else {}))
+        except OSError:
+            pass
+
+
+def fold_journal(project_dir, project_id, *, budget=None):
+    """Fold any unfolded journal entries for ``project_dir`` into ``episodes.json`` under lock.
+
+    Idempotent: calling twice produces zero double counting and skips redundant writes.
+    """
+    if project_dir is None:
+        with _MEM_LOCK:
+            return {'folded': 0, 'torn_lines': 0, 'entries': len(_MEM_STORES.get(str(project_id)) or [])}
+    import wake_status
+    try:
+        cm = wake_status._open_verified_dir(project_dir, DIRECTORY, create=False)
+    except OSError:
+        return {'folded': 0, 'torn_lines': 0, 'entries': 0}
+    try:
+        with cm as (mdir, dir_fd):
+            leaves = _list_journal_leaves(mdir, dir_fd=dir_fd)
+            if not leaves:
+                entries, meta = _read_file_doc(mdir / FILENAME, dir_fd=dir_fd, leaf_name=FILENAME, strict=False)
+                return {
+                    'folded': 0,
+                    'torn_lines': int(meta.get('journal_torn_lines') or 0),
+                    'entries': len(entries),
+                }
+            lock_leaf = 'episodes.lock'
+            lock_path = mdir / lock_leaf
+            with _file_lock(lock_path, budget=budget, dir_fd=dir_fd, leaf_name=lock_leaf):
+                entries, meta = _read_file_doc(mdir / FILENAME, dir_fd=dir_fd, leaf_name=FILENAME, strict=True)
+                folded_ops, entries_changed, meta_changed, gc_leaves = _fold_journal_into_entries(
+                    mdir, dir_fd, entries, meta, record_warnings=True,
+                )
+                for leaf in gc_leaves:
+                    meta['journal_offsets'].pop(leaf, None)
+                    meta['journal_last_torn'].pop(leaf, None)
+                    meta_changed = True
+                if entries_changed or meta_changed:
+                    entries = _write_file_doc(mdir, dir_fd, entries, meta)
+                    _unlink_gc_leaves(mdir, dir_fd, gc_leaves)
+                return {
+                    'folded': folded_ops,
+                    'torn_lines': int(meta.get('journal_torn_lines') or 0),
+                    'entries': len(entries),
+                }
+    except FileNotFoundError:
+        return {'folded': 0, 'torn_lines': 0, 'entries': 0}
+
+
+def fold_pending(timeout=None):
+    """Fold all project directories that appended journal entries in this process (used on clean server shutdown)."""
+    budget_total = LOCK_BUDGET_SECONDS if timeout is None else max(0.0, float(timeout))
+    with _PENDING_LOCK:
+        targets = list(_PENDING_DIRS)
+    if not targets:
+        return True
+    deadline = time.monotonic() + budget_total
+    all_ok = True
+    for pdir_str, pid in targets:
+        rem = max(0.0, deadline - time.monotonic())
+        try:
+            fold_journal(Path(pdir_str), pid, budget=rem)
+            with _PENDING_LOCK:
+                _PENDING_DIRS.discard((pdir_str, pid))
+        except Exception as err:
+            all_ok = False
+            try:
+                print('wake-metrics: fold_pending deferred (project=%s): %s' % (pid, err),
+                      file=sys.stderr, flush=True)
+            except Exception:
+                pass
+    return all_ok
 
 
 def _mutate_entries(project_dir, project_id, fn, *, budget=None):
-    """Apply ``fn(entries) -> (result, changed)`` under lock; skip disk write when ``not changed`` (S3)."""
+    """Apply ``fn(entries) -> (result, changed)`` under lock (folding any pending journal first); skip disk write when unchanged."""
     if project_dir is None:
         key = str(project_id)
         with _MEM_LOCK:
@@ -232,36 +650,19 @@ def _mutate_entries(project_dir, project_id, fn, *, budget=None):
         lock_leaf = 'episodes.lock'
         lock_path = mdir / lock_leaf
         with _file_lock(lock_path, budget=budget, dir_fd=dir_fd, leaf_name=lock_leaf):
-            entries = _read_file_entries(path, dir_fd=dir_fd, leaf_name=FILENAME, strict=True)
+            entries, meta = _read_file_doc(path, dir_fd=dir_fd, leaf_name=FILENAME, strict=True)
+            _folded, j_changed, meta_changed, gc_leaves = _fold_journal_into_entries(
+                mdir, dir_fd, entries, meta, record_warnings=True,
+            )
             res, changed = fn(entries)
-            if not changed:
+            for leaf in gc_leaves:
+                meta['journal_offsets'].pop(leaf, None)
+                meta['journal_last_torn'].pop(leaf, None)
+                meta_changed = True
+            if not (changed or j_changed or meta_changed):
                 return res
-            _kept, blob = _trim_entries(entries)
-            tmp_leaf = '.episodes.%d.%d.%s.tmp' % (os.getpid(), threading.get_ident(), secrets.token_hex(6))
-            tmp_target = tmp_leaf if dir_fd is not None else str(mdir / tmp_leaf)
-            dst_target = FILENAME if dir_fd is not None else str(path)
-            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0)
-            fd = os.open(tmp_target, flags, 0o600, **({'dir_fd': dir_fd} if dir_fd is not None else {}))
-            try:
-                tst = os.fstat(fd)
-                if wake_status._is_reparse_or_link(tst) or not stat.S_ISREG(tst.st_mode):
-                    raise OSError('Refusing non-regular temporary metrics file')
-                wake_status._write_all(fd, blob)
-                os.fsync(fd)
-                os.close(fd)
-                fd = None
-                wake_status._atomic_replace(tmp_target, dst_target, dir_fd=dir_fd)
-            except BaseException:
-                if fd is not None:
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        pass
-                try:
-                    os.unlink(tmp_target, **({'dir_fd': dir_fd} if dir_fd is not None else {}))
-                except OSError:
-                    pass
-                raise
+            _write_file_doc(mdir, dir_fd, entries, meta)
+            _unlink_gc_leaves(mdir, dir_fd, gc_leaves)
             return res
 
 
@@ -272,7 +673,34 @@ def load_entries(project_dir, project_id):
     import wake_status
     try:
         with wake_status._open_verified_dir(project_dir, DIRECTORY, create=False) as (mdir, dir_fd):
-            return _read_file_entries(mdir / FILENAME, dir_fd=dir_fd, leaf_name=FILENAME)
+            leaves = _list_journal_leaves(mdir, dir_fd=dir_fd)
+            if not leaves:
+                return _read_file_entries(mdir / FILENAME, dir_fd=dir_fd, leaf_name=FILENAME)
+            # Fold pending journal under lock when available; if lock is currently busy,
+            # overlay in memory so readers still see every accepted journal event without blocking.
+            lock_leaf = 'episodes.lock'
+            lock_path = mdir / lock_leaf
+            try:
+                with _file_lock(lock_path, budget=FOREGROUND_LOCK_BUDGET_SECONDS, dir_fd=dir_fd, leaf_name=lock_leaf):
+                    entries, meta = _read_file_doc(mdir / FILENAME, dir_fd=dir_fd, leaf_name=FILENAME, strict=True)
+                    _folded, j_changed, meta_changed, gc_leaves = _fold_journal_into_entries(
+                        mdir, dir_fd, entries, meta, record_warnings=True,
+                    )
+                    for leaf in gc_leaves:
+                        meta['journal_offsets'].pop(leaf, None)
+                        meta['journal_last_torn'].pop(leaf, None)
+                        meta_changed = True
+                    if j_changed or meta_changed:
+                        entries = _write_file_doc(mdir, dir_fd, entries, meta)
+                        _unlink_gc_leaves(mdir, dir_fd, gc_leaves)
+                    return entries
+            except TimeoutError:
+                entries, meta = _read_file_doc(mdir / FILENAME, dir_fd=dir_fd, leaf_name=FILENAME, strict=False)
+                _fold_journal_into_entries(mdir, dir_fd, entries, meta, record_warnings=False)
+                kept, _ = _trim_entries(entries, meta)
+                return kept
+            except WakeMetricsUnreadable:
+                return []
     except OSError:
         return []
 
@@ -286,21 +714,31 @@ def clear_memory_store(project_id=None):
             _MEM_STORES.pop(str(project_id), None)
 
 
-def record_event(project_dir, *, project, task, agent_id, event_kind, t_event=None, episode_id=None, budget=None):
+def record_event(project_dir, *, project, task, agent_id, event_kind, t_event=None, episode_id=None, budget=None, journal=False):
     """Open a wake-latency episode when an event commits for ``agent_id`` (deduplicated by ``episode_id``, M10)."""
     if event_kind not in EVENT_KIND_SET:
         raise ValueError('Unknown wake event_kind: %r' % (event_kind,))
     if not (_SAFE_ID.fullmatch(str(project)) and _SAFE_ID.fullmatch(str(task)) and _SAFE_ID.fullmatch(str(agent_id))):
         raise ValueError('Invalid identifier for wake metrics')
     ts = _iso_utc(t_event)
-    eid = (episode_id or ('ep-%s-%s-%s' % (event_kind, task, ts.replace(':', '').replace('-', ''))))[:120]
+    if episode_id is not None:
+        eid = str(episode_id)[:120]
+    elif journal:
+        eid = ('ep-%s-%s-%s-%s' % (event_kind, task, ts.replace(':', '').replace('-', ''), secrets.token_hex(4)))[:120]
+    else:
+        eid = ('ep-%s-%s-%s' % (event_kind, task, ts.replace(':', '').replace('-', '')))[:120]
 
-    def apply(entries):
-        if episode_id is not None:
-            for existing in entries:
-                if existing.get('episode_id') == eid:
-                    return dict(existing), False
-        entry = {
+    if journal and project_dir is not None:
+        _append_journal_op(project_dir, project, {
+            'op': 'record_event',
+            'episode_id': eid,
+            'project': str(project),
+            'task': str(task),
+            'agent_id': str(agent_id),
+            'event_kind': event_kind,
+            't_event': ts,
+        })
+        return {
             'episode_id': eid,
             'project': str(project),
             'task': str(task),
@@ -313,76 +751,73 @@ def record_event(project_dir, *, project, task, agent_id, event_kind, t_event=No
             'latency_ms': None,
             'outcome': 'open',
         }
-        entries.append(entry)
-        return dict(entry), True
+
+    def apply(entries):
+        return _apply_record_event(
+            entries, project=project, task=task, agent_id=agent_id,
+            event_kind=event_kind, ts=ts, eid=eid, dedupe=(episode_id is not None),
+        )
 
     return _mutate_entries(project_dir, project, apply, budget=budget)
 
 
-def mark_polled(project_dir, *, project, agent_id, tasks, t_polled=None, budget=None):
+def mark_polled(project_dir, *, project, agent_id, tasks, t_polled=None, budget=None, journal=False):
     """Stamp ``t_polled`` on open episodes for ``agent_id`` whose task was served in /me/next or /wait."""
-    task_set = {str(t) for t in (tasks or []) if t}
-    if not task_set:
+    task_list = sorted({str(t) for t in (tasks or []) if t})
+    if not task_list:
         return 0
     ts = _iso_utc(t_polled)
-    polled_dt = _parse_iso(ts)
+
+    if journal and project_dir is not None:
+        _append_journal_op(project_dir, project, {
+            'op': 'mark_polled',
+            'agent_id': str(agent_id),
+            'tasks': task_list,
+            't_polled': ts,
+        })
+        return 0
+
+    task_set = set(task_list)
 
     def apply(entries):
-        count = 0
-        for e in entries:
-            if (e.get('agent_id') == str(agent_id) and e.get('outcome') == 'open'
-                    and e.get('t_polled') is None and e.get('task') in task_set):
-                ev_dt = _parse_iso(e.get('t_event'))
-                if ev_dt is None or polled_dt is None or polled_dt >= ev_dt:
-                    e['t_polled'] = ts
-                    count += 1
-        return count, count > 0
+        return _apply_mark_polled(entries, agent_id=agent_id, task_set=task_set, ts=ts)
 
     return _mutate_entries(project_dir, project, apply, budget=budget)
 
 
-def mark_dispatched(project_dir, *, project, agent_id, t_dispatched=None, budget=None):
+def mark_dispatched(project_dir, *, project, agent_id, t_dispatched=None, budget=None, journal=False):
     """Stamp ``t_dispatched`` only on open, ALREADY-POLLED episodes in time order where ``t_dispatched >= t_polled >= t_event`` (M10)."""
     ts = _iso_utc(t_dispatched)
-    disp_dt = _parse_iso(ts)
+
+    if journal and project_dir is not None:
+        _append_journal_op(project_dir, project, {
+            'op': 'mark_dispatched',
+            'agent_id': str(agent_id),
+            't_dispatched': ts,
+        })
+        return 0
 
     def apply(entries):
-        if disp_dt is None:
-            return 0, False
-        eligible = []
-        for idx, e in enumerate(entries):
-            if (e.get('agent_id') == str(agent_id) and e.get('outcome') == 'open'
-                    and e.get('t_dispatched') is None and e.get('t_polled') is not None):
-                ev_dt = _parse_iso(e.get('t_event'))
-                polled_dt = _parse_iso(e.get('t_polled'))
-                if ev_dt is not None and polled_dt is not None and ev_dt <= polled_dt <= disp_dt:
-                    eligible.append((ev_dt, idx, e))
-        eligible.sort(key=lambda item: (item[0], item[1]))
-        for _ev_dt, _idx, e in eligible:
-            e['t_dispatched'] = ts
-        count = len(eligible)
-        return count, count > 0
+        return _apply_mark_dispatched(entries, agent_id=agent_id, ts=ts)
 
     return _mutate_entries(project_dir, project, apply, budget=budget)
 
 
-def mark_first_write(project_dir, *, project, task, agent_id, t_first_write=None, budget=None):
+def mark_first_write(project_dir, *, project, task, agent_id, t_first_write=None, budget=None, journal=False):
     """Complete open episodes for ``(agent_id, task)`` on the agent's first accepted kit write."""
     ts = _iso_utc(t_first_write)
-    write_dt = _parse_iso(ts)
+
+    if journal and project_dir is not None:
+        _append_journal_op(project_dir, project, {
+            'op': 'mark_first_write',
+            'agent_id': str(agent_id),
+            'task': str(task),
+            't_first_write': ts,
+        })
+        return 0
 
     def apply(entries):
-        completed = 0
-        for e in entries:
-            if (e.get('agent_id') == str(agent_id) and e.get('task') == str(task)
-                    and e.get('outcome') == 'open'):
-                ev_dt = _parse_iso(e.get('t_event'))
-                if ev_dt is not None and write_dt is not None and write_dt >= ev_dt:
-                    e['t_first_write'] = ts
-                    e['latency_ms'] = max(0, int(round((write_dt - ev_dt).total_seconds() * 1000)))
-                    e['outcome'] = 'completed'
-                    completed += 1
-        return completed, completed > 0
+        return _apply_mark_first_write(entries, task=task, agent_id=agent_id, ts=ts)
 
     return _mutate_entries(project_dir, project, apply, budget=budget)
 
