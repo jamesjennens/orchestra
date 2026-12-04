@@ -142,7 +142,8 @@ class ScopeTests(CarrierCase):
                 self.assertEqual(403, answer.status, '%s answered %s' % (name, answer.status))
         self.assertGreater(swept, 100)
         self.assertEqual([], open_routes)
-        self.assertEqual({'me_nudges', 'me_carrier', 'me_nudge_claim', 'me_nudge_outcome'}, http_service.CARRIER_ROUTES)
+        self.assertEqual({'me_nudges', 'me_carrier', 'me_nudge_claim', 'me_nudge_outcome',
+                          'wake_requests', 'wake_request_step'}, http_service.CARRIER_ROUTES)
 
 
 SAMPLES = ('a1', '1', 'abc123', 'a.b', 'a.b-c', 'p-' + '0' * 12, 'nudge-' + '0' * 24, '0' * 8, 'usr_' + '0' * 16, 'cred_' + '0' * 16,
@@ -177,6 +178,27 @@ def fill(pattern):
 
 
 class CarrierReadTests(CarrierCase):
+    def test_wake_enrollment_and_begin_recheck_the_live_recipient(self):
+        secret, carrier = self.carrier('carl')
+        other, _ = self.carrier('dave')
+        project = self.project
+        inbox = '/v1/projects/%s/wake-requests' % project
+        recipient = self.ids['carl']
+        config = {'recipient': recipient, 'carrier': carrier, 'kind': 'desktop'}
+        self.assertEqual(404, self.request('PUT', inbox + '/enrollment', config, token=self.tokens['dave']).status)
+        self.assertEqual(200, self.request('PUT', inbox + '/enrollment', config, token=self.tokens['carl']).status)
+        feed = self.request('GET', inbox, token=secret)
+        self.assertEqual(200, feed.status, feed.data)
+        request = next(item for item in feed.data['items'] if item['recipient'] == recipient)
+        path = inbox + '/' + request['id']
+        self.assertEqual(404, self.request('POST', path + '/claim', {}, token=other).status)
+        lease = self.request('POST', path + '/claim', {}, token=secret)
+        self.assertEqual(200, lease.status, lease.data)
+        with self.service.store.lock:
+            self.backend.state['tasks'][request['task']]['assignee'] = self.ids['dave']
+        refused = self.request('POST', path + '/begin', {'lease': lease.data['lease']}, token=secret)
+        self.assertEqual(409, refused.status, refused.data)
+
     def test_a_carrier_lists_only_its_own_accounts_lanes_and_only_five_fields(self):
         secret, _ = self.carrier('carl')
         self.ask(self.ids['dave'])

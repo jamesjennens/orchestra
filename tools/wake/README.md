@@ -56,6 +56,52 @@ file; a directory that holds anything else is refused, not used or deleted.
     linux/crontab.example           a cron line doing the same
     macos/com.orchestra.wake.plist   launchd agent at login and every N minutes
 
+## Enrolled wake carrier
+
+The foreground tool `python3 tools/wake_carrier.py --config PRIVATE.json`
+consumes durable wake offers for one project. Run it on the recipient's
+machine while signed into the account that owns the carrier and its enrolled
+sessions. Reuse the same private config on restart. The process holds an
+exclusive local lock and polls at 30-second intervals with 1,200-second
+renewals.
+
+Use a dedicated agent credential with the `nudges` scope and put its token in
+the private configuration file with `server`, `project` and `token`.
+In the owner's authenticated Kit session, send
+`PUT /v1/projects/PROJECT/wake-requests/enrollment` with `recipient` set to
+the exact Kit actor, `carrier` set to the dedicated agent's ID, and `kind`
+set to `desktop` or `parked`. Use `kind=off` in that request to stop delivery
+and withdraw pending offers for that actor. The server rechecks ownership,
+live project membership and the current move during claim and before issuing
+the single-use delivery authorization.
+
+For Desktop, configure `desktop_bindings` as a mapping from each exact Kit
+actor to the enrolled chat's exact `local_` ID. Keep this mapping on the local
+machine. The signed-in owner's `desktop_module` supplies
+`verify(local_id)` and `send(local_id, signal, request_id)`. The verification
+callback returns `active` only after confirming the exact session belongs to
+that account and can be addressed through its supported transport. Use
+`inactive` for a confirmed inactive session and `unknown` for uncertain
+reachability. The delivery callback returns `accepted`, `inactive`, `busy`,
+`unavailable`, or `unsupported`. A retryable result means the callback knows
+it sent nothing. Use a timeout shorter than 45 seconds. Keep the fixed signal
+and request ID when forwarding the call.
+
+For a parked lane, `parked_module` supplies `idle_claim()` and
+`resume_if_idle(lease, signal)` for the lane's own enrolled runner. For more
+than one parked actor, use a separate carrier and config for each. The runner
+issues a lease from its own idle prompt and consumes the lease together with
+the prompt-state check. If the prompt changed, the runner returns false.
+A regular foreground Kit wait already returns in the same turn.
+
+An accepted delivery remains distinct from the first successful Kit write
+on the task or note. The recipient's authorized project attention displays
+an expired delivery, a disconnected carrier, a missing first write, or an
+inactive target. The inactive entry retains one pending owner action keyed
+by request ID. The owner can reopen the enrolled chat and consult the project
+attention. Test the supported callback on one synthetic enrolled Desktop
+chat and confirm its first Kit write before enrolling real sessions.
+
 The core script is shared by Linux and macOS: POSIX sh, the shell's own
 noclobber (`set -C`, an `O_EXCL` create) of `"$LOCK/pid"` as the lock step,
 `kill -0` for the pid check, and `rm -f "$LOCK/pid"` then `rmdir "$LOCK"` to
