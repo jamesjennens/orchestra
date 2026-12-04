@@ -26,8 +26,10 @@ TOKEN_VALUE = re.compile(r'(iface\.[a-z][a-z0-9]*(?:[.-][a-z0-9]+)*\.v[1-9][0-9]
 STATES = ('draft', 'accepted', 'deprecated', 'retired')
 CONTENT_FIELDS = ('key', 'name', 'meaning', 'owner_project', 'owner', 'schema', 'compatibility',
                   'replaces', 'state', 'review_by', 'tags')
+REVISION_FIELDS = CONTENT_FIELDS + ('decision_record',)
 ENTRY_FIELDS = ('schema_version', 'revision', *CONTENT_FIELDS, 'acceptance_state', 'successor', 'sha256')
-OPTIONAL_ENTRY_FIELDS = ('attribution',)
+OPTIONAL_ENTRY_FIELDS = ('attribution', 'decision_record')
+BREAKING_CHANGE = 'breaking-by-decision'
 ATTRIBUTION_PATTERN = re.compile(
     r'written by host operator ([A-Za-z0-9][A-Za-z0-9_.@/-]{0,160}) on behalf of area ([A-Za-z0-9][A-Za-z0-9_.-]{0,160})\Z'
 )
@@ -117,8 +119,19 @@ def validate_content(payload):
     refs.valid_owner(payload.get('owner'))
     schema(payload.get('schema'))
     comp = payload.get('compatibility')
-    if not isinstance(comp, dict) or set(comp) != {'rule', 'change'} or comp['rule'] != 'additive-within-major' or comp['change'] not in ('initial', 'additive'):
-        raise ValueError('compatibility must declare additive-within-major and initial or additive')
+    if (not isinstance(comp, dict) or set(comp) != {'rule', 'change'}
+            or comp['rule'] != 'additive-within-major' or comp['change'] not in ('initial', 'additive', BREAKING_CHANGE)):
+        raise ValueError('compatibility must declare additive-within-major and initial, additive or ' + BREAKING_CHANGE)
+    if comp['change'] == BREAKING_CHANGE:
+        if '-draft.' not in payload['key']:
+            raise ValueError(BREAKING_CHANGE + ' is allowed only on keys containing -draft.')
+        if payload.get('operation') in ('propose', 'draft') or payload.get('revision') == 1:
+            raise ValueError(BREAKING_CHANGE + ' requires a later revision of an existing draft key')
+        decision = payload.get('decision_record')
+        if not isinstance(decision, str) or not refs.ISSUE_ID.fullmatch(decision):
+            raise ValueError(BREAKING_CHANGE + ' requires decision_record with a native decision ID')
+    elif 'decision_record' in payload:
+        raise ValueError('decision_record is reserved for ' + BREAKING_CHANGE)
     if payload.get('replaces') is not None:
         valid_key(payload['replaces'], 'replaces')
         a, b = KEY.fullmatch(payload['key']), KEY.fullmatch(payload['replaces'])
@@ -204,6 +217,8 @@ def parse_entry(body):
 
 def entry_record(payload, revision, acceptance_state):
     record = {name: deepcopy(payload.get(name)) for name in CONTENT_FIELDS}
+    if 'decision_record' in payload:
+        record['decision_record'] = payload['decision_record']
     record['tags'] = list(payload.get('tags', []))
     record.update(schema_version=1, revision=revision, acceptance_state=acceptance_state, successor=None)
     ctx = _CONTEXT.get()
@@ -238,9 +253,7 @@ def pre_write(payload, run, operators=None, project=None):
             if record['owner_project'] not in ctx.areas()[0]:
                 raise Refusal('Defining area is not a currently linked readable program member')
     if payload['operation'] in ('propose', 'revise', 'draft'):
-        ctx = _CONTEXT.get()
-        if ctx is None:
-            raise Refusal('Interface writes need an authorized project context')
+        ctx.check_breaking_decision(payload)
         ctx.propose(payload)
 
 
@@ -261,7 +274,7 @@ KIND = keyed_entries.AnchoredKind(
     anchor_description='Interface register anchor for %s. Use interface get %s; not a work item.',
     close_reason='interface register anchor (not a work item)', valid_key=valid_key,
     parse_entry=parse_entry, validate_entry=validate_entry, entry_record=entry_record,
-    validate_content=validate_content, content_fields=CONTENT_FIELDS,
+    validate_content=validate_content, content_fields=REVISION_FIELDS,
     write_time_rules=write_time_rules, pre_write=pre_write, acceptance_rules=acceptance_rules,
     extra_records={'interface-verification':interface_verification.read_record})
 
@@ -736,11 +749,24 @@ class ProgramContext:
         if area not in areas:
             raise Refusal('The defining area must be a currently linked readable program member')
 
+    def check_breaking_decision(self, record):
+        if record['compatibility']['change'] != BREAKING_CHANGE:
+            return
+        # This context is the program in whose register the interface is stored.
+        if self.rows(self.project) is None:
+            raise Refusal('Program snapshot is unavailable to verify decision_record')
+        decision = self.row(self.project, record['decision_record'])
+        if decision is None:
+            raise Refusal('decision_record must name an existing decision in the program')
+        if decision.get('issue_type') != 'decision':
+            raise Refusal('decision_record must have native issue type decision')
+
     def accept(self, record):
         entries, incomplete = catalog(self.own(), self.operators)
         if incomplete or any(e['state'] in ('malformed', 'unsupported', 'conflicted') for e in entries):
             raise Refusal('Interface catalog is incomplete; acceptance refused')
         self.check_stored_authority(record)
+        self.check_breaking_decision(record)
         areas, _complete, _hidden = self.areas()
         if record['owner_project'] not in areas:
             raise Refusal('Defining area is not a currently linked readable program member')
@@ -762,7 +788,7 @@ class ProgramContext:
         current = next((e.get('record') for e in entries if e['key'] == record['key']), None)
         lifecycle_only = (current is not None and record['state'] in ('deprecated','retired')
                           and record['state'] != current['state']
-                          and all(record[k] == current[k] for k in CONTENT_FIELDS if k != 'state'))
+                          and all(record.get(k) == current.get(k) for k in REVISION_FIELDS if k != 'state'))
         if current is None:
             if record['compatibility']['change'] != 'initial' or record['state'] != 'accepted':
                 raise Refusal('The first accepted interface declares initial and state accepted')
@@ -781,7 +807,7 @@ class ProgramContext:
                 raise Refusal('A retired interface major cannot be reactivated')
             if record['owner_project'] != current['owner_project'] or record['replaces'] != current['replaces']:
                 raise Refusal('An interface revision cannot change its defining area or replacement')
-            if not lifecycle_only and record['compatibility']['change'] != 'additive':
+            if not lifecycle_only and record['compatibility']['change'] not in ('additive', BREAKING_CHANGE):
                 raise Refusal('Later revisions within a major must declare additive')
             if record['state'] == 'draft':
                 raise Refusal('An accepted revision cannot have draft lifecycle')
@@ -901,7 +927,7 @@ def resume_transition(path,plan,run,operators):
         raise Refusal('Predecessor advanced beyond pending transition; reconcile before retrying')
     if number not in revisions:
         prior=revisions.get(number-1)
-        if prior is None or any(prior[k]!=wanted[k] for k in CONTENT_FIELDS if k!='state'):
+        if prior is None or any(prior.get(k)!=wanted.get(k) for k in REVISION_FIELDS if k!='state'):
             raise Refusal('Predecessor content changed; transition remains pending')
     # Re-read each leg to reconcile a lost write response without duplicating a comment.
     for body in (plan['evidence'],KIND.entry_comment(wanted)):

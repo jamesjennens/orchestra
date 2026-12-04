@@ -15065,7 +15065,7 @@ class ApiHandler(BaseHTTPRequestHandler):
     @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/interfaces/(?P<key>' + CAPABILITY_KEY + r')/revisions')
     def interfaces_revise(self,ctx):
         import interface_records
-        fields=interface_records.CONTENT_FIELDS+('revision','expected_revision','expected_sha256')
+        fields=interface_records.REVISION_FIELDS+('revision','expected_revision','expected_sha256')
         return self._records_write(ctx,'interfaces.revise','revise',fields,'An interface revision')
 
     @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/interfaces/(?P<key>' + CAPABILITY_KEY + r')/verify')

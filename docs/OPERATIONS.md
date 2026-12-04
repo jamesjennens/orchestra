@@ -3597,6 +3597,15 @@ journal, not a second database. A configured operator may use
 - `accept`: accepts a reviewed draft revision with F3 acceptance evidence,
   producing the accepted successor revision (`revision + 1`).
 
+For a breaking revision of an existing key containing `-draft.`, set
+`compatibility.change` to `breaking-by-decision` and supply the exact native
+`decision_record` ID from the register's program. The issue must have type
+`decision` and be readable through the existing program snapshot at both
+revision and acceptance time. The ID is part of the content hash and appears in
+`interface get` and native history. Use a new key for a frozen interface's
+breaking change. Upgrade register readers before writing the new value because
+earlier versions reject revisions that carry it.
+
 The acting `--actor` must be a plain (non-HTTP-shaped) configured host operator
 on `deployment.private.json`'s strict operator allowlist before any native read
 and again inside the final mutation lock. `admin.py` refuses reserved
