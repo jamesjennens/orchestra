@@ -64,7 +64,7 @@ from http_authority import (ALL_CAPABILITIES, CAP_ACCOUNTS_ADMIN, CAP_AGENT_SELF
                             ROLE_CAPABILITIES, ROLES, SCOPE_CAPABILITIES, SCHEMA_VERSION,
                             JOURNAL_MAX_SKEW_SECONDS, JOURNAL_SUSPECT_SETTLE_SECONDS,
                             CREDENTIAL_EXPIRED_MESSAGE, CREDENTIAL_MAX_AGE_DAYS,
-                            CREDENTIAL_REVOKED_MESSAGE,
+                            CREDENTIAL_REVOKED_MESSAGE, CREDENTIAL_TTL_SECONDS,
                             credential_age_expired, credential_expiry_cap,
                             AuthorityDenied, authority_request, clock_advance,
                             clock_persist, clock_report, clock_state,
@@ -105,7 +105,6 @@ SESSION_LIMIT_SENTENCE = (
     '%d (5 minutes to 24 hours), the absolute limit a whole number of hours from %d to %d '
     '(1 hour to 7 days), and the absolute limit must not be shorter than the idle limit '
     '(got idle %r and absolute %r).')
-CREDENTIAL_TTL_SECONDS = 30 * 24 * 60 * 60
 AGENT_CREDENTIAL_DAYS_DEFAULT = 30
 #: The same ceiling the shared read cap applies (kittrial-5bb.294 item 4): one source.
 AGENT_CREDENTIAL_DAYS_MAX = CREDENTIAL_MAX_AGE_DAYS
@@ -1337,8 +1336,7 @@ class Service:
     def _raw_now(self):
         """The raw host clock (:meth:`Store.now`).
 
-        It is *not* a decision clock on its own: only :meth:`_expired` may use it, as the
-        real-lifetime half of an expiry comparison.
+        Auth expiry combines this real-lifetime clock with the monotone decision clock.
         """
         return self.store.now()
 
@@ -1378,17 +1376,11 @@ class Service:
         the field falls back to its issuance stamp. The same shared cap is applied by the
         canonical endpoint.
         """
+        if credential.get('agent_id'):
+            return http_authority.agent_credential_expired(credential, moment, self._raw_now(),
+                                                           legacy_ttl=self.credential_ttl)
         if credential_age_expired(credential, moment):
             return True
-        if credential.get('agent_id') and 'agent_raw_expires_at' in credential:
-            values = (credential.get('expires_at'), credential['agent_raw_expires_at'])
-            try:
-                if any(isinstance(x, bool) or not isinstance(x, (int, float)) or
-                       not math.isfinite(x) for x in values):
-                    return True
-                return moment >= values[0] or self._raw_now() >= values[1]
-            except (TypeError, ValueError, OverflowError):
-                return True
         return self._expired(moment, expires_at=credential.get('expires_at'),
                              issued_raw=credential.get('issued_raw'), lifetime=self.credential_ttl)
 
@@ -2271,17 +2263,16 @@ class Service:
         moment = self._expiry_now()
         if self._live_item_expired(moment, principal):
             return frozenset()
+        request = authority_request(principal, project_id, CAP_READ, now=moment, raw_now=self._raw_now())
         try:
-            decide(self.state, authority_request(principal, project_id, CAP_READ),
-                   now=moment)
+            decide(self.state, request, credential_ttl=self.credential_ttl)
         except AuthorityDenied:
             return frozenset()
         caps = set()
         for capability in (CAP_READ, CAP_TASKS, CAP_CHECKPOINTS, CAP_REVIEWS, CAP_FEEDBACK,
                            CAP_PROPOSALS, CAP_APPROVE, CAP_PROJECT_ADMIN):
             try:
-                decide(self.state, authority_request(principal, project_id, capability),
-                       now=moment)
+                decide(self.state, dict(request, capability=capability), credential_ttl=self.credential_ttl)
                 caps.add(capability)
             except AuthorityDenied:
                 continue
@@ -2312,8 +2303,8 @@ class Service:
         try:
             decision = decide(self.state,
                               authority_request(principal, project_id, capability,
-                                                now=moment),
-                              allow_self_user=allow_self_user)
+                                                now=moment, raw_now=self._raw_now()),
+                              allow_self_user=allow_self_user, credential_ttl=self.credential_ttl)
         except AuthorityDenied as denied:
             raise HttpError(denied.status, denied.code, denied.message, denied.detail)
         if allow_self_user is not None and principal.user_id == allow_self_user:
@@ -3160,7 +3151,7 @@ class Service:
             # Candidate 1112a: .521's one request moment (``moment``), judged by .560's agent_grant_effective.
             return http_authority.agent_grant_effective(self.state, agent_id, project_id,
                                                         self._expiry_now() if moment is None else moment,
-                                                        self._raw_now())
+                                                        self._raw_now(), legacy_ttl=self.credential_ttl)
 
     def agent_review_standing(self, agent_id, project_id, moment=None):
         """``(may_review, owner_approves)`` for one agent in one project, from live state.
@@ -3170,7 +3161,6 @@ class Service:
         owner can approve in that project. Used to decide which review work an agent is
         shown (kittrial-5bb.115); it grants nothing.
         """
-        from http_authority import credential_capabilities
         with self.store.lock:
             agent = self.state['agents'].get(agent_id)
             if not isinstance(agent, dict) or not agent.get('enabled') or \
@@ -3182,12 +3172,15 @@ class Service:
             role = self.state.get('memberships', {}).get(project_id, {}).get(owner['id'])
             approves = bool(owner.get('superuser')) or CAP_APPROVE in ROLE_CAPABILITIES.get(role, frozenset())
             moment = self._expiry_now() if moment is None else moment
+            raw = self._raw_now()
             for credential in self.state.get('credentials', {}).values():
                 if not isinstance(credential, dict) or credential.get('agent_id') != agent_id or \
-                        credential.get('revoked') or credential.get('expires_at', 0) <= moment:
+                        credential.get('user_id') != owner['id']:
                     continue
                 try:
-                    if CAP_REVIEWS in credential_capabilities(self.state, credential, owner, project_id):
+                    if CAP_REVIEWS in http_authority.credential_capabilities(
+                            self.state, credential, owner, project_id, now=moment, raw_now=raw,
+                            legacy_ttl=self.credential_ttl):
                         return True, approves
                 except AuthorityDenied:
                     continue
@@ -4880,7 +4873,8 @@ class Service:
         with self.store.lock:
             return (http_authority.agent_approval_mode(self.state, project_id),
                     http_authority.by_agent_approval(self.state, project_id, agent_id, author, assignee,
-                                                     self._expiry_now(), names=names, raw_now=self._raw_now()))
+                                                     self._expiry_now(), names=names, raw_now=self._raw_now(),
+                                                     legacy_ttl=self.credential_ttl))
 
     def _end_coordinator_grants(self, agent, project_ids, principal, request_id, reason):
         """Delete the agent's coordinator AND release grants in each of ``project_ids``.

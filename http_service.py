@@ -4170,12 +4170,12 @@ class EndpointBackend:
             # configuration (``self.authority_store``), not request data. The decision
             # time is the service's monotone expiry clock, so the canonical endpoint
             # re-check cannot revive an item expired by a backward step.
-            # The web-lifecycle writers also get the raw host clock: integration judges an
-            # agent key's raw deadline against it (kittrial-5bb.560 r2).
+            # Carry the raw clock for agent credentials and lifecycle integration,
+            # which also judges the approving agent's key against that clock.
+            raw_now = (self.service._raw_now() if getattr(principal, 'agent_id', None) or
+                       route.startswith('lifecycle.') else None)
             authority = authority_request(principal, project_id, capability,
-                                          now=self.service._expiry_now(),
-                                          raw_now=(self.service._raw_now() if route.startswith('lifecycle.')
-                                                   else None))
+                                          now=self.service._expiry_now(), raw_now=raw_now)
             if self.service.approval_by_another_party and (
                     route.startswith('references.') or route.startswith('capabilities.') or route.startswith('interfaces.')):
                 authority['approval_by_another_party'] = True
