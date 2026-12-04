@@ -1222,7 +1222,7 @@ class Service:
                  login_max_attempts=LOGIN_MAX_ATTEMPTS, public_url=None,
                  lookup_max=LOOKUP_MAX_PER_WINDOW, lookup_window=LOOKUP_WINDOW_SECONDS,
                  approval_by_another_party=False, agent_credential_days=_AGENT_LIFETIME_DEFAULT,
-                 password_min_length=DEFAULT_PASSWORD_MIN):
+                 password_min_length=DEFAULT_PASSWORD_MIN, desktop_wakes_enabled=False):
         self.store = store
         # Built by the paged roster, then kept current for pages doing native reads
         # outside the store lock. Only candidate IDs are shared, never decisions.
@@ -1237,6 +1237,7 @@ class Service:
         #: docs/WEB_COORDINATOR_DESIGN.md, kittrial-5bb.199). OFF unless the operator turns it
         #: on: with it off every review rule is exactly what it was.
         self.approval_by_another_party = approval_by_another_party is True
+        self.desktop_wakes_enabled = desktop_wakes_enabled is True
         self.session_idle = session_idle
         self.session_absolute = session_absolute
         #: The installation's password minimum (kittrial-5bb.363), default 5 (kittrial-5bb.547). Every
@@ -5138,6 +5139,10 @@ class Service:
         if list(principal.scopes) != [NUDGES_SCOPE] or not isinstance(agent, dict) or not agent.get('enabled'):
             raise forbidden('A carrier credential is required')
         return agent
+
+    def wake_transport_enabled(self, kind):
+        """Only the service operator can enable Desktop delivery after its canary."""
+        return kind == 'parked' or (kind == 'desktop' and self.desktop_wakes_enabled)
 
     def wake_recipient_live(self, enrollment, role=None):
         """A registered actor and carrier still held by their one live project member."""

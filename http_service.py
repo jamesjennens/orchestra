@@ -18067,11 +18067,13 @@ class ApiHandler(BaseHTTPRequestHandler):
             raise not_found('Wake request not found')
         return {entry['recipient']: entry for entry in (self.service.state.get('wake_enrollments') or {}).values()
                 if entry['project'] == project and entry['carrier'] == agent['id']
-                and entry['owner'] == ctx.principal.user_id}
+                and entry['owner'] == ctx.principal.user_id
+                and self.service.wake_transport_enabled(entry['kind'])}
 
     def _owned_wake_bindings(self, ctx, project):
         return {entry['recipient']: entry for entry in (self.service.state.get('wake_enrollments') or {}).values()
                 if entry['project'] == project and entry['owner'] == ctx.principal.user_id
+                and self.service.wake_transport_enabled(entry['kind'])
                 and self.service.wake_recipient_live(entry)
                 and (self.service._is_person_session(ctx.principal)
                      or self._lanes_actor(ctx.principal) == entry['recipient'])}
@@ -19740,6 +19742,8 @@ def main(argv=None):
     # (--approval-by-another) must not turn the rule on (kittrial-5bb.199 review).
     parser = argparse.ArgumentParser(description='Orchestra authenticated HTTP service', allow_abbrev=False)
     parser.add_argument('--host-notes', action='store_true', help='enable the private Linux host-notes adapter (requires enrollments)')
+    parser.add_argument('--enable-desktop-wakes', action='store_true',
+                        help='enable Desktop wake delivery after its deployment canary (default off)')
     parser.add_argument('--state', required=True, help='private service state path (outside source)')
     parser.add_argument('--host', default='127.0.0.1')
     parser.add_argument('--port', type=int, default=8443)
@@ -19927,6 +19931,7 @@ def main(argv=None):
     service = Service(store, public_url=args.public_url, approval_by_another_party=args.approval_by_another_party,
                       agent_credential_days=args.agent_credential_days,
                       password_min_length=password_min_length,
+                      desktop_wakes_enabled=args.enable_desktop_wakes,
                       session_idle=session_idle, session_absolute=session_absolute)
     service.LOGINS_PER_ADDRESS = args.logins_per_address
     backend = build_backend(service, args)

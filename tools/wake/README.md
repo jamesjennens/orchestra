@@ -65,6 +65,13 @@ sessions. Reuse the same private config on restart. The process holds an
 exclusive local lock and polls at 30-second intervals with 1,200-second
 renewals.
 
+Desktop delivery is off by default. The HTTP service operator enables it
+with the startup flag `--enable-desktop-wakes` after the deployment canary.
+While the setting is off, the service withholds Desktop offers and refuses
+delivery authorization even for an existing lease. Parked lanes have their
+own enrollment. Removing the flag disables Desktop delivery on the next
+service start.
+
 Use a dedicated agent credential with the `nudges` scope and put its token in
 the private configuration file with `server`, `project` and `token`.
 In the owner's authenticated Kit session, send
@@ -100,8 +107,11 @@ on the task or note. The recipient's authorized project attention displays
 an expired delivery, a disconnected carrier, a missing first write, or an
 inactive target. The inactive entry retains one pending owner action keyed
 by request ID. The owner can reopen the enrolled chat and consult the project
-attention. Test the supported callback on one synthetic enrolled Desktop
-chat and confirm its first Kit write before enrolling real sessions.
+attention. For the deployment canary, the PM uses a consented synthetic chat
+in its own signed-in Desktop account with the flag enabled in the canary setup.
+Verify delivery to the exact `local_` ID and archive the synthetic chat.
+Record acceptance and any observed first Kit write separately. Enable
+delivery for real sessions after the canary passes.
 
 The core script is shared by Linux and macOS: POSIX sh, the shell's own
 noclobber (`set -C`, an `O_EXCL` create) of `"$LOCK/pid"` as the lock step,
