@@ -224,11 +224,16 @@ class Desktop:
 class ParkedLane:
     """An idle agent cooperatively grants a lease and atomically consumes it when resuming."""
 
-    def __init__(self, idle_claim, resume_if_idle):
+    def __init__(self, recipient, idle_claim, resume_if_idle):
+        if not isinstance(recipient, str) or not recipient:
+            raise ValueError('A parked runner requires its exact Kit actor')
+        self.recipient = recipient
         self.idle_claim = idle_claim
         self.resume_if_idle = resume_if_idle
 
     def deliver(self, recipient, key):
+        if recipient != self.recipient:
+            return 'unsupported'
         lease = self.idle_claim()
         return 'accepted' if lease and self.resume_if_idle(lease, RESUME_SIGNAL) else 'busy'
 
