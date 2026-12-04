@@ -1,10 +1,13 @@
 """Owned checkpoint waits survive the compact recurring work read."""
 import copy
+import json
+import threading
 import sys
 import unittest
 from datetime import timedelta
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 sys.path[:0] = [str(Path(__file__).resolve().parents[1]), str(Path(__file__).resolve().parent)]
 import briefing
@@ -151,6 +154,187 @@ class NamedMoveTests(unittest.TestCase):
         [item] = result['deadline_attention']['items']
         self.assertEqual(item['reasons'], ['move-overdue'])
         self.assertEqual(item['deferral'], {'until': resume, 'reason': 'Waiting for the build window.'})
+
+
+class AttentionAddendumTests(unittest.TestCase):
+    def approval(self, task='pp-1', recipient=None):
+        t = test_waits
+        row = t.make_task(task, t.LANE_A)
+        began = t.BASE_NOW - timedelta(minutes=20)
+        t.add_contribution(row, 'delivery', began)
+        verdict = dict(schema_version=1, operation='approve', operation_id='approved',
+                       task=task, previous='delivery', contribution='delivery', summary='Reviewed.')
+        if recipient is not None:
+            verdict.update(next_actor_id=recipient, due_at=t.iso(t.BASE_NOW - timedelta(minutes=5)))
+        t.add_review_record(row, 'approved', began + timedelta(minutes=10), t.COORD, verdict)
+        return row
+
+    def test_approval_verdict_keeps_its_actor_due_and_source_under_attention(self):
+        t = test_waits
+        due = t.iso(t.BASE_NOW - timedelta(minutes=5))
+        for operators in ([t.COORD], [t.COORD, t.OTHER]):
+            with self.subTest(operators=operators):
+                row = self.approval(recipient=t.COORD)
+                result = work.queue([row], t.COORD, ['--attention'], operators=operators, now=t.BASE_NOW)
+                [task] = result['items']
+                self.assertEqual((task.get('next_actor_id'), task.get('due_at'), task.get('move_source')),
+                                 (t.COORD, due, 'approved'))
+                self.assertNotIn('plan_answer_pending', task)
+                [attention] = result['deadline_attention']['items']
+                self.assertEqual((attention['recipient'], attention['due_at'], attention['source']),
+                                 (t.COORD, due, 'approved'))
+                self.assertEqual(attention['reasons'], ['move-overdue'])
+
+    def test_legacy_and_demoted_approvals_keep_verdict_triage_under_attention(self):
+        t = test_waits
+        for recipient in (None, t.OTHER):
+            with self.subTest(recipient=recipient):
+                row = self.approval(recipient=recipient)
+                result = work.queue([row], t.COORD, ['--attention'], operators=[t.COORD], now=t.BASE_NOW)
+                [task] = result['items']
+                self.assertTrue(task.get('move_needs_triage'))
+                self.assertNotIn('plan_answer_pending', task)
+                self.assertNotIn('due_at', task)
+                [attention] = result['deadline_attention']['items']
+                self.assertEqual(attention['source'], 'approved')
+                self.assertEqual(attention['reasons'], ['verdict-metadata-missing'])
+
+    def test_only_checkpoint_waits_can_be_plan_waits(self):
+        t = test_waits
+        delivery = dict(source='delivery-awaiting-integration', waiting_on='coordinator',
+                        state='waiting-on-coordinator', role_has_no_members=False, page_eligible=True)
+        plan = dict(delivery, source='lane-state-v1')
+        self.assertEqual(work.coordinator_plan_wait([delivery, plan], lambda _: True), plan)
+
+    def deferral(self, resume):
+        t = test_waits
+        row = t.make_task('pp-1', t.LANE_A)
+        began = t.BASE_NOW - timedelta(hours=1)
+        t.add_contribution(row, 'delivery', began)
+        t.add_review_record(row, 'review', began + timedelta(minutes=1), t.COORD,
+                            dict(schema_version=1, operation='request-changes', operation_id='review',
+                                 task=row['id'], previous='delivery', contribution='delivery',
+                                 items=[{'id': 'fix', 'text': 'Fix.'}], next_actor_id=t.LANE_A,
+                                 due_at=t.iso(t.BASE_NOW - timedelta(minutes=5))))
+        t.add_checkpoint(row, 'cp', t.BASE_NOW, with_provenance=True)
+        t.add_lane_state(row, 'deferred', 'cp', t.BASE_NOW, state='working', waiting_on=None,
+                         not_before=resume, defer_reason='Build window.')
+        return row
+
+    def test_attention_accepts_the_lane_records_own_not_before_formats(self):
+        t = test_waits
+        hour = t.BASE_NOW + timedelta(hours=1)
+        for spelling in (hour.isoformat(sep=' '), hour.strftime('%Y-%m-%dt%H:%M:%Sz'),
+                         hour.strftime('%Y-%m-%dT%H:%MZ')):
+            with self.subTest(spelling=spelling):
+                result = work.queue([self.deferral(spelling)], t.LANE_A, ['--attention'],
+                                    operators=[t.COORD], now=t.BASE_NOW)
+                [attention] = result['deadline_attention']['items']
+                self.assertEqual(attention['deferral'], {'until': spelling, 'reason': 'Build window.'})
+
+    def test_bad_deferral_time_keeps_this_item_and_other_tasks_visible(self):
+        t = test_waits
+        row = self.deferral((t.BASE_NOW + timedelta(hours=1)).isoformat())
+        # An invalid lane value from a damaged row may be rejected during
+        # lane-state selection or by the read-time parser. The deadline survives.
+        row['comments'][-1]['text'] = row['comments'][-1]['text'].replace(
+            (t.BASE_NOW + timedelta(hours=1)).isoformat(), '0001-01-01T00:00:00+01:00')
+        other = self.approval(task='pp-2', recipient=t.COORD)
+        result = work.queue([row, other], t.COORD, ['--attention'], operators=[t.COORD],
+                            now=t.BASE_NOW, attention_service=True)
+        items = {item['task']: item for item in result['deadline_attention']['items']}
+        self.assertEqual(set(items), {'pp-1', 'pp-2'})
+        self.assertNotIn('deferral', items['pp-1'])
+
+    def test_my_attention_includes_my_approval_move_and_legacy_triage(self):
+        t = test_waits
+        rows = [self.approval('pp-own', t.COORD), self.approval('pp-triage'),
+                self.approval('pp-other', t.OTHER)]
+        result = work.queue(rows, t.COORD, ['--mine', '--attention'],
+                            operators=[t.COORD, t.OTHER], now=t.BASE_NOW)
+        items = {item['task']: item for item in result['items']}
+        self.assertEqual(set(items), {'pp-own', 'pp-triage'})
+        self.assertEqual(items['pp-own']['whose_move'], 'you')
+        self.assertTrue(items['pp-triage']['move_needs_triage'])
+        self.assertEqual({item['task'] for item in result['deadline_attention']['items']},
+                         {'pp-own', 'pp-triage'})
+
+    def test_plain_work_names_the_reviewer_after_a_response_or_new_delivery(self):
+        t = test_waits
+        for operation in ('respond', 'contribute'):
+            with self.subTest(operation=operation):
+                row = t.make_task('pp-1', t.LANE_A)
+                start = t.BASE_NOW - timedelta(hours=1)
+                t.add_contribution(row, 'delivery', start)
+                previous = 'delivery'
+                if operation == 'respond':
+                    request = dict(schema_version=1, operation='request-changes', operation_id='review',
+                                   task=row['id'], previous=previous, contribution='delivery',
+                                   items=[{'id': 'fix', 'text': 'Fix.'}])
+                    t.add_review_record(row, 'review', start + timedelta(minutes=1), t.COORD, request)
+                    event = dict(schema_version=1, operation='respond', operation_id='response',
+                                 task=row['id'], previous='review', contribution='delivery',
+                                 resolutions=[{'request': 'review', 'item': 'fix', 'reason': 'Fixed.',
+                                               'evidence': 'Test passed.'}])
+                else:
+                    event = json.loads(row['comments'][0]['text'].split('\n', 1)[1])
+                    event.update(operation_id='revision', previous=previous,
+                                 supersedes=previous, commit='4' * 40)
+                t.add_review_record(row, 'latest-move', start + timedelta(minutes=2), t.LANE_A, event)
+                for args in ([], ['--mine']):
+                    [item] = work.queue([row], t.LANE_A, args, operators=[t.COORD])['items']
+                    self.assertEqual((item['next_actor'], item.get('next_actor_id'), item.get('move_source')),
+                                     ('reviewer', t.COORD, 'latest-move'))
+
+
+class InProcessAttentionAddendumTests(unittest.TestCase):
+    def backend(self, row, records=(), state='none', requests=(), checkpoints=()):
+        from http_service import InProcessBackend
+        canonical = {'contributions': {row['id']: list(records)}, 'checkpoints': {row['id']: list(checkpoints)}}
+        backend = InProcessBackend(SimpleNamespace(state={'canonical': canonical},
+                                                   store=SimpleNamespace(lock=threading.RLock())))
+        backend._project_rows = Mock(return_value=[row])
+        backend._review_view = Mock(return_value={'state': state, 'requests': list(requests)})
+        return backend
+
+    def test_in_process_attention_keeps_the_holders_saved_checkpoint_deferral(self):
+        t = test_waits
+        row = t.make_task('pp-1', t.LANE_A)
+        began = t.iso(t.BASE_NOW - timedelta(hours=1))
+        due = t.iso(t.BASE_NOW - timedelta(minutes=5))
+        until = (t.BASE_NOW + timedelta(hours=1)).isoformat(sep=' ')
+        saved = {'id': 'checkpoint', 'actor': t.LANE_A, 'created_at': t.iso(t.BASE_NOW),
+                 'lane_state': {'schema_version': 1, 'task': row['id'], 'checkpoint': 'checkpoint',
+                                'state': 'working', 'not_before': until, 'defer_reason': 'Build window.'}}
+        records = [{'kind': 'contribution', 'id': 'delivery', 'created_at': began},
+                   {'kind': 'request-changes', 'id': 'review', 'created_at': began,
+                    'next_actor_id': t.LANE_A, 'due_at': due}]
+        backend = self.backend(row, records, 'changes-requested',
+                               [{'status': 'open', 'request': 'review'}], [saved])
+        [item] = backend.deadline_snapshot('pp', t.BASE_NOW)['items']
+        self.assertEqual(item['deferral'], {'until': until, 'reason': 'Build window.'})
+
+    def test_in_process_attention_uses_a_pending_review_invitations_recipient(self):
+        t = test_waits
+        row = t.make_task('pp-1', t.LANE_A)
+        began = t.iso(t.BASE_NOW - timedelta(hours=5))
+        records = [{'kind': 'contribution', 'id': 'delivery', 'created_at': began},
+                   {'kind': 'request-review', 'id': 'invite', 'created_at': began,
+                    'contribution_id': 'delivery', 'actor': t.LANE_A, 'reviewer': t.OTHER}]
+        backend = self.backend(row, records, 'awaiting-review')
+        [item] = backend.deadline_snapshot('pp', t.BASE_NOW)['items']
+        self.assertEqual((item['recipient'], item['source']), (t.OTHER, 'invite'))
+
+    def test_endpoint_attention_passes_the_captured_service_clock(self):
+        t = test_waits
+        from http_service import EndpointBackend
+        backend = object.__new__(EndpointBackend)
+        backend.service = SimpleNamespace(bind_actor=lambda *args: 'reviewer', _expiry_now=lambda: 7)
+        backend._run = Mock(return_value={'deadline_attention': {'items': []}})
+        principal = SimpleNamespace(via='session', user_id='reviewer', credential_id=None,
+                                    session_hash='example')
+        self.assertEqual(backend.deadline_snapshot('pp', t.BASE_NOW, principal), {'items': []})
+        self.assertEqual(backend._run.call_args.kwargs['extra'], {'attention_now': t.BASE_NOW.isoformat()})
 
 
 class CheckpointWaitTests(unittest.TestCase):
