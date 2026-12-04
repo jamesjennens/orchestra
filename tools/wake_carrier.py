@@ -17,7 +17,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from http_authority import file_lock
 from http_client import Client, HttpApiError
-from tools.nudge.supervisor import open_config
+from tools.nudge.supervisor import Refused, open_config
 from wake_delivery import Carrier, Desktop, ParkedLane
 
 
@@ -63,6 +63,6 @@ if __name__ == '__main__':
         main()
     except KeyboardInterrupt:
         sys.exit(0)
-    except (HttpApiError, OSError, ValueError, ImportError, KeyError):
+    except (HttpApiError, Refused, OSError, ValueError, ImportError, KeyError, TypeError, AttributeError):
         print('Wake carrier stopped. Check the local enrollment and the Kit carrier authorization.', file=sys.stderr)
         sys.exit(2)
