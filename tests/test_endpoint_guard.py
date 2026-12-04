@@ -621,6 +621,23 @@ class EndpointAssignmentTargetTests(_EndpointRootMixin, unittest.TestCase):
             roster.assert_not_called()
             export.assert_not_called()
 
+    def test_lifecycle_row_refusals_precede_an_unreadable_assignee_roster(self):
+        event = {'id': 'pp-event', 'title': 'State change: deployed → failed',
+                 'description': 'Set deployed to failed', 'issue_type': 'event',
+                 'status': 'open', 'labels': [], 'comments': []}
+        with mock.patch.object(endpoint, '_assignment_rosters', return_value=([], None)) as roster, \
+             mock.patch.object(endpoint, '_assignee_export_rows', return_value=[]) as export, \
+             mock.patch.object(endpoint.subprocess, 'run', _rows_run([event])):
+            for args, reason in (
+                    (['update', event['id'], '--assignee=unknown-worker'], 'editing a lifecycle event'),
+                    (['update', event['id'], '-a', 'agent_0123456789abcdef'], 'editing a lifecycle event'),
+                    (['create', 'fixture child', '--parent', event['id'], '-a=unknown-worker'],
+                     'linking a new row to a lifecycle event')):
+                with self.subTest(args=args), self.assertRaisesRegex(ValueError, reason):
+                    self.bd(args)
+            roster.assert_not_called()
+            export.assert_not_called()
+
     def test_disabled_agent_still_counts_as_a_display_name_collision(self):
         import assignee_names
 
