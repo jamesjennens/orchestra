@@ -474,7 +474,7 @@ def named_move(row, review, role, plan_wait, coordinator, coordinator_allowed):
 
 
 def coordinator_plan_wait(open_waits, coordinator_allowed):
-    return next((entry for entry in open_waits if entry['page_eligible'] and
+    return next((entry for entry in open_waits if entry.get('page_eligible') and
                  ((entry['waiting_on'] == 'coordinator' and not entry['role_has_no_members']) or
                   (entry['state'] == 'waiting-on-coordinator' and
                    coordinator_allowed(entry['waiting_on'])))), None)
@@ -495,7 +495,7 @@ def deadline_attention(row, review, role, named, waits, resolver, now, checkpoin
             reasons.append('move-overdue')
             due.append((stamp, named['due_at']))
     for wait in waits:
-        if not wait['overdue'] or not wait['page_eligible']:
+        if not wait.get('page_eligible') or not wait['overdue']:
             continue
         if 'wait-overdue' not in reasons:
             reasons.append('wait-overdue')

@@ -780,6 +780,20 @@ python3 admin.py review-writes off --actor OPERATOR
 
 The actor must be on the deployment operator allowlist. Until the switch is on, a deployment may roll back to the previous kit safely: no chain it wrote can contain a shape that kit refuses. After it is on, the rollback position is the one described under "Rollback compatibility" below.
 
+Named verdicts extend `approve` and `request-changes` with optional
+`next_actor_id` and `due_at`. The SSH and HTTP writers require
+`review_workflow_writes` to store either field. Existing records stay readable
+with the switch off and exact retries of stored verdicts still reconcile. Review
+help advertises the supported field names independently of the installed write
+setting.
+
+A kit before named verdicts validates the earlier field set exactly. Before
+upgrading an installation that already has `review_workflow_writes` on,
+turn it off if that older kit is still the rollback target. Once a named
+verdict is written, keep a reader that understands it or reconcile the record
+with the operator's void procedure before reverting to an older reader.
+Disabling writes preserves stored verdicts.
+
 ### Rollback compatibility of the additive operations
 
 `withdraw`, `request-review`, `resolve-item`, `decline-review`, `attest`, `hold` and `release-hold` are new `operation` values in the same reserved `Kind: contribution-review-v1` chain, and `severity`, the request-changes `summary` and the `disposition` fields are optional additions to existing operations. **Records written before this change keep validating and reading unchanged** in this kit: an item without `severity` reads as `blocking`, a request-changes without `summary` is unchanged, and `note_requests`/`pending_review_requests`/`declined_review_requests`/`withdrawal`/`attestation`/`holds` read empty or null. In the other direction an older kit meets an `operation` it does not know inside a task's chain, fails closed on that chain ("Malformed contribution-review history; operator reconciliation required") and needs an operator void or an upgraded kit - it never silently misreads the record. That is exactly why writing them is behind `review_workflow_writes`: with the switch off (the default) a deployment that may still be rolled back never writes a shape the older kit cannot read, and the coordinator turns it on once the rollback target reads them. The same limits as the `assignee_at_approval` snapshot apply: decide the rollback position before deploying, and use `admin.py void-record` to reconcile a chain an older kit cannot read.

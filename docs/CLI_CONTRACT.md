@@ -564,28 +564,43 @@ An open coordinator wait from the current holder's checkpoint gives the
 coordinator the plan answer when the wait has a live recipient. A qualifying
 verdict or a superseding checkpoint ends the wait. `next_actor` remains a role.
 `next_actor_id` names the recipient where the current record and project
-authority identify one.
+authority identify one. Plain `work` omits a bare `next_actor_id` when it would
+be the only additional move field. `move_source` identifies the originating
+verdict, plan-wait episode or review invitation. `move_needs_triage: true`
+signals a verdict without a usable recipient deadline. `plan_answer_pending:
+true` marks a coordinator's outstanding plan answer.
 
 An `approve` or `request-changes` payload can carry `next_actor_id` and
-`due_at`, an ISO-8601 time with seconds and an offset. Requested changes name
-the current assignee. Approvals name a current project coordinator for the
+`due_at`, an ISO-8601 time with seconds and an offset. New verdicts carrying
+either field require `review_workflow_writes`. Review help advertises the fields
+as supported by the reader in either switch state. Requested changes name the
+current assignee. Approvals name a current project coordinator for the
 integration step. Older records remain readable and missing or stale metadata
 appears in coordinator triage. `coordinator notes send` and `reply` accept
 `--due-at`. The HTTP notes route accepts the same value as `due_at`.
 
-`work --attention` includes the caller's task deadlines and the coordinator's
-triage in `deadline_attention`. The HTTP route
-`GET /v1/projects/{project}/attention` includes the caller's overdue inbox
-notes. Program coordinators can pass `scope=program` to include task deadlines
-in mutually linked areas they can read. Notes follow the usual inbox authority.
-Each row groups reasons for one task or one note.
+`work --attention` includes the caller's task deadlines and coordinator triage in
+`deadline_attention` as `items`, `total`, `complete` and `next_offset`. Each
+task item has `task`, `role`, `recipient`, `source`, `due_at` and `reasons`.
+The recipient, source and due time may be null. An active holder deferral adds
+`deferral` with `until` and `reason`. Task reasons are
+`verdict-metadata-missing`, `move-overdue`, `wait-overdue` and
+`review-start-overdue`. A task may carry more than one reason.
+
+`GET /v1/projects/{project}/attention` adds `project` to each task item and
+includes overdue inbox notes with `note`, `project`, `due_at` and `reasons:
+["note-overdue"]`. Program coordinators can pass `scope=program` to include
+task deadlines in mutually linked areas they can read. Notes follow the usual
+inbox authority. The HTTP per-project scan takes at most 1,000 task items in
+deadline order and reports `complete: false` when that limit truncates results.
 
 `Review started: CONTRIBUTION_ID` records the start in a plain task comment.
 It counts only from a current reviewer or coordinator on that revision. The
 original delivery wait still ages until the review is answered. A holder can
 declare a deferral by giving their current checkpoint's lane state a
-`not_before` and a `defer_reason`. The overdue entry retains its deadline and
-shows the active deferral.
+`not_before` and a `defer_reason`. New writes carrying `defer_reason` require
+`lane_state_defer_writes`. The overdue entry retains its deadline and shows
+the active deferral.
 
 Malformed/conflicting checkpoint history gives null counts. These fields do not
 set review state or lifecycle facts. See [BRIEFINGS.md](BRIEFINGS.md) for limits,
@@ -2305,7 +2320,7 @@ lists the read-only rounds view's display bounds separately in `rounds_limits`.
 | `review` | `attest` `sha256` / `bytes` | 64-hex digest / a non-negative integer (both optional; a `verified` bundle observation needs the declared digest and a positive byte count) |
 | `review` | `release-hold` `hold` | the record comment id of one OPEN hold |
 | `review` | open `request-review` requests per requester | 10 (project-wide) |
-| `review` | writing a new shape (`withdraw`, `request-review`, `resolve-item`, `decline-review`, `attest`, `hold`, `release-hold`, item `severity`, request-changes `summary`) | refused unless `deployment.private.json` sets `review_workflow_writes` true (`admin.py review-writes on`); readers always understand them |
+| `review` | writing a new shape (`withdraw`, `request-review`, `resolve-item`, `decline-review`, `attest`, `hold`, `release-hold`, item `severity`, request-changes `summary`, verdict `next_actor_id` or `due_at`) | refused unless `deployment.private.json` sets `review_workflow_writes` true (`admin.py review-writes on`); readers always understand them |
 | `review` | `repository`, delivery `remote`, bundle `path` | <= 1000 characters each |
 | `review` | delivery `branch` | <= 300 characters |
 | `review` | item `text`; resolution `reason`, `evidence` | <= 1000 characters each |

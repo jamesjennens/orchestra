@@ -37,7 +37,8 @@ per-installation setting ``review_workflow_writes`` in the deployment
 configuration (``deployment.private.json``, read by
 ``admin.review_workflow_writes`` and supplied by the endpoint) is on; it is OFF by
 default. ``withdraw``, ``resolve-item``, ``request-review``, ``decline-review``,
-an item ``severity`` and a request-changes ``summary`` are all new record shapes
+an item ``severity``, a request-changes ``summary``, and the verdict fields
+``next_actor_id`` and ``due_at`` are all new record shapes
 an older kit fails closed on, so a deployment that may still be rolled back to
 one must not write them. The coordinator turns the switch on
 (``admin.py review-writes on``) once the rollback target is a kit that reads
@@ -431,16 +432,14 @@ def new_write_field(payload):
     op = payload.get('operation')
     if op in NEW_WRITE_OPERATIONS:
         return 'operation ' + str(op)
+    named = [field for field in MOVE_FIELDS if field in payload] if op in ('approve', 'request-changes') else []
     if op == 'request-changes':
-        named = []
         if 'summary' in payload:
             named.append('summary')
         if any(isinstance(item, dict) and item.get('severity') is not None
                for item in payload.get('items') or []):
             named.append('item severity')
-        if named:
-            return 'request-changes ' + ' and '.join(named)
-    return None
+    return op + ' ' + ' and '.join(named) if named else None
 
 
 def new_write_requested(payload):
@@ -459,13 +458,16 @@ def new_write_refusal(payload):
     operation = payload.get('operation')
     boundary = ('kittrial-5bb.10 (verifier attestations and integration holds)'
                 if operation in ('attest', 'hold', 'release-hold') else 'kittrial-5bb.94')
+    if operation in ('approve', 'request-changes') and any(field in payload for field in MOVE_FIELDS):
+        boundary = 'kittrial-5bb.623 (named verdicts)'
     return ('Review workflow ' + (new_write_field(payload) or str(operation)) +
             ' writes a new record shape that a kit built before ' + boundary + ' cannot read. '
             'This installation has review_workflow_writes off (the default); the readers here '
             'understand the new operations and fields already, so this is a write switch, not a '
             'read limit. An operator turns it on with `admin.py review-writes on --actor OPERATOR` '
             'on the coordination host, once the rollback target is a kit that reads the new shapes. '
-            'A legacy request-changes item without severity and without a summary is unaffected.')
+            'Legacy verdicts without move fields and legacy request-changes items without severity or summary '
+            'are unaffected.')
 
 
 def author_key(value):

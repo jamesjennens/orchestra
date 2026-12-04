@@ -685,6 +685,9 @@ class InProcessBackend:
     #: The installation switch for invite links (kittrial-5bb.578): OFF. This service-local backend has
     #: no deployment configuration, so a test or a local trial sets it; nothing else does.
     invites_enabled = False
+    # Disposable local installations use the same opt-in write semantics.
+    review_workflow_writes = False
+    lane_state_defer_writes = False
 
     def __init__(self, service, actor_namespace=None, *, delivery_roots=(), delivery_serve_max_bytes=None,
                  serving_repos=None, serving_target_ref=None):
@@ -1570,6 +1573,7 @@ class InProcessBackend:
                            for item in checkpoints if isinstance(item.get('lane_state'), dict)]
                 lane_state.validate(declared, task['id'], now=moment,
                                     began=lane_state.own_job_write_began(history, record['actor'], moment))
+                lane_state.check_defer_write(declared, self.lane_state_defer_writes)
             except ValueError as error:
                 raise invalid(str(error)) from None
             if (isinstance(declared, dict) and 'not_before' in declared
@@ -1733,7 +1737,7 @@ class InProcessBackend:
         actor = payload.get('actor') or principal.actor
         move_fields = {}
         if operation in ('request-changes', 'approve'):
-            from review_workflow import verdict_move_fields as read_move_fields
+            from review_workflow import new_write_refusal, verdict_move_fields as read_move_fields
             move_fields = read_move_fields(payload)
         if operation == 'approve':
             # kittrial-5bb.516: an approve summary is checked as the canonical write checks it
@@ -1752,17 +1756,22 @@ class InProcessBackend:
         summary = (payload.get('summary') or '')[:1200]
         operation_id = payload.get('operation_id')
         named = payload.get('contribution')
-        if operation == 'approve' and isinstance(operation_id, str) and operation_id and reg_status != 'none':
+        if operation == 'approve' and isinstance(operation_id, str) and operation_id:
             for stored in contributions:
                 if stored.get('kind') != 'approve' or stored.get('operation_id') != operation_id:
+                    continue
+                stored_move = read_move_fields(stored)
+                if reg_status == 'none' and not (move_fields or stored_move):
                     continue
                 if (
                     stored.get('actor') == actor
                     and (named is None or stored.get('contribution_id') == named)
                     and stored.get('summary') == summary
-                    and read_move_fields(stored) == move_fields
+                    and stored_move == move_fields
                 ):
                     ans = {'review': stored, 'task_version': task['version']}
+                    if reg_status == 'none':
+                        return ans
                     std_w = self._standards_store(project_id, writable=True)
                     so = review_standards.read_signoff_for_contribution(
                         std_w,
@@ -1788,6 +1797,8 @@ class InProcessBackend:
                             ]
                     return ans
                 raise invalid('Operation ID already used with different payload or actor')
+        if operation == 'approve' and move_fields and not self.review_workflow_writes:
+            raise invalid(new_write_refusal(payload))
         # A review names the revision it judges (canonical ``contribution``); a stale
         # reviewer who read an older revision is refused instead of judging new work.
         if named is not None and named != current[-1]['id']:
@@ -1808,6 +1819,8 @@ class InProcessBackend:
                             and read_move_fields(stored) == move_fields:
                         return {'review': stored, 'task_version': task['version']}
                     raise invalid('Operation ID already used with different payload or actor')
+            if move_fields and not self.review_workflow_writes:
+                raise invalid(new_write_refusal(payload))
             if move_fields.get('next_actor_id') is not None and move_fields['next_actor_id'] != task.get('assignee'):
                 raise invalid('next_actor_id must be the current task assignee')
             blocking = [i for i in items if i.get('severity') != 'note'] if items else (
@@ -1973,7 +1986,7 @@ class InProcessBackend:
             record['needs_respond'] = True
             if isinstance(operation_id, str) and operation_id:
                 record['operation_id'] = operation_id
-        if operation == 'approve' and isinstance(eff_op_id, str) and eff_op_id and reg_status != 'none':
+        if operation == 'approve' and isinstance(eff_op_id, str) and eff_op_id and (reg_status != 'none' or move_fields):
             record['operation_id'] = eff_op_id
         if operation == 'respond':
             record['resolutions'] = resolutions
@@ -2363,14 +2376,9 @@ class InProcessBackend:
                 scope, lane_actor = program_view.lanes_scope_for_area(lanes_as, area, state, 'program',
                                                                       lanes_as is not None)
                 area_rows = native.get(area) if area in native else self._project_rows(area)
-                from lanes import read as lanes_read
-                lane_page = lanes_read(
-                    [dict(task, issue_type=task.get('issue_type') or 'task', labels=task.get('labels') or [],
-                          dependencies=task.get('dependencies') or [], comments=task.get('comments') or [])
-                     for task in area_rows],
-                    lane_actor, {'schema_version': 1, 'records': {}},
-                    ['--idle-minutes', str(idle_minutes), '--limit', str(program_view.LANE_ROWS_MAX)],
-                    journal=None, scope=scope)
+                lane_page = self.lanes_read(
+                    area, None, ['--idle-minutes', str(idle_minutes), '--limit', str(program_view.LANE_ROWS_MAX)],
+                    lane_actor, scope=scope, project_rows=area_rows)
                 areas.append(program_view.area_row(
                     area, state, program_view.area_details([], lane_page['flags'], lane_page)))
         requirements = {'items': [], 'total': 0, 'next_offset': None, 'scope': program_view.REQUIREMENTS_SCOPE}
@@ -2938,7 +2946,7 @@ class InProcessBackend:
                 'omitted': max(0, len(remaining) - NEWER_MAX),
                 'note': 'Event history has no per-entry digests. Reading clears nothing; reconcile with task history.'}
 
-    def lanes_read(self, project_id, principal, args, actor, scope='own'):
+    def lanes_read(self, project_id, principal, args, actor, scope='own', *, project_rows=None):
         """One page of the lanes board over this backend's own rows (kittrial-5bb.263).
 
         The board's aging and its three flags live in ``lanes.py`` only, so this backend
@@ -2950,10 +2958,11 @@ class InProcessBackend:
         from datetime import datetime, timezone
         from lanes import read as lanes_read
         from sessions import read_registry
+        if project_rows is None:
+            project_rows = self._project_rows(project_id)
         rows = [dict(task, issue_type=task.get('issue_type') or 'task',
                      labels=task.get('labels') or [], dependencies=task.get('dependencies') or [],
-                     comments=task.get('comments') or [])
-                for task in self._project_rows(project_id)]
+                     comments=task.get('comments') or []) for task in project_rows]
         registry = getattr(self, 'session_registry', None)
         if not isinstance(registry, dict):
             registry = {'schema_version': 1, 'records': {}}
@@ -3058,11 +3067,15 @@ class InProcessBackend:
         from review_state import next_actor
         from review_workflow import verdict_move_fields
         from waits import _AuthorityResolver, _http_project_role_members, _task_episodes_and_waits
-        from work import deadline_attention, deadline_order, named_move
+        from work import coordinator_plan_wait, deadline_attention, deadline_order, named_move
         with self.service.store.lock:
             authority = _AuthorityResolver(project_id, authority_state=self.service.state)
             coord = _http_project_role_members(self.service.state, project_id, ('owner', 'coordinator'))
             single = next(iter(coord)) if len(coord) == 1 else None
+
+            def coordinator_allowed(who):
+                return authority.matches(who, 'coordinator')
+
             found = []
             for row in self._project_rows(project_id):
                 if row.get('status') == 'closed':
@@ -3086,11 +3099,10 @@ class InProcessBackend:
                     review['approval_move'] = dict(source=approval['id'], **verdict_move_fields(approval))
                 role = next_actor(state, row.get('assignee'), False, pending_items=len(active))
                 waits, _ = _task_episodes_and_waits(row, project_id, now, authority, review=review)
-                plan = next((entry for entry in waits if state == 'none' and entry['page_eligible']
-                             and entry['waiting_on'] == 'coordinator'), None)
+                plan = coordinator_plan_wait(waits, coordinator_allowed) if state == 'none' else None
                 if plan is not None:
                     role = 'coordinator'
-                named = named_move(row, review, role, plan, single, lambda who: authority.matches(who, 'coordinator'))
+                named = named_move(row, review, role, plan, single, coordinator_allowed)
                 item = deadline_attention(row, review, role, named, waits, authority, now)
                 if item:
                     found.append(item)

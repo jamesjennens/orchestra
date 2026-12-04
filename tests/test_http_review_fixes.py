@@ -1033,11 +1033,39 @@ class NamedVerdictRetryCase(unittest.TestCase):
                 with unittest.mock.patch('review_standards.read_signoff_for_contribution', return_value=None):
                     exact = backend._review_add(principal, 'project', payload)
                     self.assertEqual(stored, exact['review'])
-                    for key in ('next_actor_id', 'due_at'):
-                        changed = {name: value for name, value in payload.items() if name != key}
-                        with self.subTest(field=key), self.assertRaisesRegex(
-                                http_service.HttpError, 'different payload or actor'):
-                            backend._review_add(principal, 'project', changed)
+                    for key, other in (('next_actor_id', 'other'), ('due_at', now_iso(time.time() + 600))):
+                        without = {name: value for name, value in payload.items() if name != key}
+                        for changed in (without, dict(payload, **{key: other})):
+                            with self.subTest(field=key), self.assertRaisesRegex(
+                                    http_service.HttpError, 'different payload or actor'):
+                                backend._review_add(principal, 'project', changed)
+
+    def test_in_process_named_verdict_requires_opt_in_and_reconciles_without_standards(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from http_auth import now_iso
+        import http_service
+
+        backend = http_service.InProcessBackend(SimpleNamespace(state={'canonical': {}}, _now=time.time))
+        task = {'id': 'task-1', 'version': 1, 'assignee': 'holder'}
+        contribution = {'kind': 'contribution', 'id': 'contribution-1'}
+        backend.state['contributions'] = {task['id']: [contribution]}
+        backend._task = Mock(return_value=task)
+        backend._event = Mock()
+        principal = SimpleNamespace(actor='reviewer')
+        verdict = {'task_id': task['id'], 'operation': 'approve', 'operation_id': 'approve-1',
+                   'contribution': contribution['id'], 'summary': 'Reviewed.',
+                   'due_at': now_iso(time.time() + 300)}
+        with self.assertRaisesRegex(http_service.HttpError, 'review_workflow_writes off'):
+            backend._review_add(principal, 'project', verdict)
+        self.assertEqual([contribution], backend.state['contributions'][task['id']])
+        backend.review_workflow_writes = True
+        sent = backend._review_add(principal, 'project', verdict)
+        backend.review_workflow_writes = False
+        retry = backend._review_add(principal, 'project', verdict)
+        self.assertEqual(sent['review'], retry['review'])
+        with self.assertRaisesRegex(http_service.HttpError, 'different payload or actor'):
+            backend._review_add(principal, 'project', dict(verdict, due_at=now_iso(time.time() + 600)))
 
 
 class HttpClientEveryReviewOperationCase(EndpointCase):

@@ -44,14 +44,17 @@ explicitly installed and authorized launcher, or that person must restart it.
 Use the ordinary configured client prefix, including its project and actor:
 
 ```
-b coordinator notes send --to OTHER --file note.txt --request-id STABLE-ID
+b coordinator notes send --to OTHER --file note.txt --request-id STABLE-ID [--due-at ISO_TIME]
 b coordinator notes inbox
 b coordinator notes sent
-b coordinator notes reply cnote-ID --to OTHER --file reply.txt --request-id REPLY-ID
+b coordinator notes reply cnote-ID --to OTHER --file reply.txt --request-id REPLY-ID [--due-at ISO_TIME]
 b coordinator notes noted cnote-ID --request-id ACK-ID
 b coordinator notes wait --timeout 45
 b coordinator notes wait --timeout 45 --since RETURNED-FINGERPRINT
 ```
+
+Send and reply accept an optional `--due-at` value in ISO-8601 with seconds
+and a timezone offset. Keep the deadline identical when retrying a request.
 
 Use the full returned `cnote-...` id. `--file` is local UTF-8 attachment transport,
 never a file path opened by the server. Reuse the identical request id and payload
