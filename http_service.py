@@ -6937,6 +6937,15 @@ class ApiHandler(BaseHTTPRequestHandler):
                         'idempotency key, it may be carried out twice.')
 
     def _dispatch(self, method):
+        # kittrial-5bb.592 r5 (ruling 2026-12-04T08:39Z, option 2): one auth-clock reading per request. authenticate
+        # takes it and the route reuses it (Service._expiry_now); each reading is a SQLite commit with an fsync.
+        self.service.begin_request_clock()
+        try:
+            return self._dispatch_served(method)
+        finally:
+            self.service.end_request_clock()
+
+    def _dispatch_served(self, method):
         if getattr(self, '_guarded', False):
             self.server.unwatch(self.connection)        # the request line and headers are here: the service's time now
         self._written_at = None                         # one connection serves request after request
@@ -11872,7 +11881,9 @@ class ApiHandler(BaseHTTPRequestHandler):
                 if not self._sleep_unless_gone(pause):
                     break
                 # Each pass re-decides the caller's authority; a revoked credential or a lost
-                # grant raises here and the wait ends with that refusal.
+                # grant raises here and the wait ends with that refusal. Each pass takes its own clock
+                # reading (kittrial-5bb.592 r5): the request's first one must not stand for a long wait.
+                self.service.begin_request_clock()
                 agent = self.service.agent_for_credential(ctx.principal)
                 pass_began = time.monotonic()
                 view = self._coordinator_pass(ctx, agent, idle_minutes, comments is not None, since)

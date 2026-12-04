@@ -1806,8 +1806,29 @@ class Service:
         This is the *monotone half* of an auth expiry; :meth:`_expired` adds the item's
         real age on the raw host clock as the other half, so a floor pinned ahead by a
         corrected forward jump cannot stretch a lifetime.
+
+        kittrial-5bb.592 r5 (ruling 2026-12-04T08:39Z, option 2): each reading is a SQLite commit with an fsync once
+        the clock has moved, so while a request clock is open on this thread (``begin_request_clock``: the HTTP
+        handler opens one per request, and the blocking wait one per pass) the first reading is the request's and
+        every later one on it reuses it. Outside a request every call reads the clock, as before.
         """
+        local = self.__dict__.setdefault('_request_clock', threading.local())
+        if getattr(local, 'open', False):
+            if local.moment is None:
+                local.moment = self.store.records.monotonic_now()
+            return local.moment
         return self.store.records.monotonic_now()
+
+    def begin_request_clock(self):
+        """Open a request clock on this thread: the next ``_expiry_now`` reads, the ones after it reuse that reading.
+        Opening it again starts a new reading (the blocking wait does so before each pass)."""
+        local = self.__dict__.setdefault('_request_clock', threading.local())
+        local.open, local.moment = True, None
+
+    def end_request_clock(self):
+        """Close this thread's request clock: every ``_expiry_now`` reads the clock again."""
+        local = self.__dict__.setdefault('_request_clock', threading.local())
+        local.open, local.moment = False, None
 
     def _raw_now(self):
         """The raw host clock (:meth:`Store.now`).
