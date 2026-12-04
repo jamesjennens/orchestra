@@ -77,6 +77,7 @@ class HostTests(NoteCase):
         due = now_iso(self.clock[0] + 300)
         send = ['send', '--to', 'north', '--request-id', 'due-send', '--due-at', due]
         first = self.host(send, text=TEXT)
+        self.assertEqual(due, first['note'].get('due_at'))
         retried = self.host(send, text=TEXT)
         self.assertTrue(retried['reconciled'])
         self.assertEqual(first['note']['id'], retried['note']['id'])
