@@ -22,6 +22,8 @@ PASSWORD = 'synthetic-Dolt-pass-7f3a'
 ANSWER = '{}\n\n{"rows": [{"j":[{"t":"2026-12-03 16:21:32.147162"}],"q":"_/clock"}]}\n'
 
 
+@unittest.skipUnless(os.name == 'posix' and Path('/proc/self/cmdline').exists(),
+                     'the fake dolt is a POSIX script that reads /proc (r6, Neon CI); the direct read is Linux-only')
 class Runner(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

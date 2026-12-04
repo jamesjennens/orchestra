@@ -20,6 +20,13 @@ import http_service  # noqa: E402
 import test_agent_attention as attention  # noqa: E402
 
 
+try:                                    # the endpoint imports fcntl (POSIX); the direct read is Linux-only (r6, Neon CI)
+    import endpoint as _endpoint  # noqa: F401,E402
+except ImportError:  # pragma: no cover - Windows
+    _endpoint = None
+
+
+@unittest.skipIf(_endpoint is None, 'the endpoint imports fcntl (POSIX-only); the direct read is Linux-only')
 class DirectPins(attention.EndpointAttentionTests):
     def page(self, token=None):
         self.calls.clear()
@@ -144,6 +151,52 @@ class DirectPins(attention.EndpointAttentionTests):
                 with patch.object(endpoint, 'execute', side_effect=over_rows):
                     direct_snapshot, _kept = self.backend._direct_snapshot(self.project, [])
                 self.assertEqual(worked, direct_snapshot)
+
+    def test_a_batch_without_the_rows_tag_falls_back_and_leaves_the_index(self):
+        # r6, Neon MUST-2 (PM e): an answer with the clock and a matching guard but no '<pid>/rows' gave an empty page
+        # marked complete, and rewrote the index with no kept rows. Now that project takes the work path and its index
+        # is untouched.
+        import agent_page_direct as direct
+        path = admin.project_dir(Path(self.backend.root), self.project)
+        fingerprint = direct.context_fingerprint(Path(self.backend.root), path)
+        guard = {'cn': 2, 'cx': 7, 'ln': 0, 'lx': 0}
+        direct.write_index(path, direct.new_index('pp_db', '2026-12-04 10:00:00.0', ['%s-kept' % self.project], guard,
+                                                  fingerprint))
+        before = (path / direct.INDEX_NAME).read_bytes()
+        answer = {'_/clock': [{'t': '2026-12-04 17:00:00.000000'}], '%s/guard' % self.project: [dict(guard)]}
+        with patch.object(direct, 'direct_candidates', return_value={self.project: (path, 'pp_db', fingerprint)}), \
+                patch.object(direct, 'run_batch', return_value=answer):
+            got = self.backend.agent_page_direct([self.project])
+        self.assertEqual({self.project: None}, got)
+        self.assertEqual(before, (path / direct.INDEX_NAME).read_bytes())
+
+    def test_the_direct_read_is_not_tried_off_linux(self):
+        # r6 (Neon CI): the direct path is Linux-only; elsewhere every project takes the work path, with no batch run.
+        import agent_page_direct as direct
+        path = admin.project_dir(Path(self.backend.root), self.project)
+        fingerprint = direct.context_fingerprint(Path(self.backend.root), path)
+        direct.write_index(path, direct.new_index('pp_db', '2026-12-04 10:00:00.0', [],
+                                                  {'cn': 0, 'cx': 0, 'ln': 0, 'lx': 0}, fingerprint))
+        candidate = {self.project: (path, 'pp_db', fingerprint)}
+        calls = []
+        with patch.object(direct, 'direct_candidates', return_value=candidate), \
+                patch.object(direct, 'run_batch', side_effect=lambda *a, **k: calls.append(a) or {}):
+            self.backend.agent_page_direct([self.project])
+        self.assertEqual(1, len(calls))                  # on Linux, with a candidate and an index, the batch runs
+        calls.clear()
+        with patch.object(http_service.sys, 'platform', 'win32'), \
+                patch.object(direct, 'direct_candidates', return_value=candidate), \
+                patch.object(direct, 'run_batch', side_effect=lambda *a, **k: calls.append(a) or {}):
+            self.assertEqual({self.project: None}, self.backend.agent_page_direct([self.project]))
+        self.assertEqual([], calls)
+
+    def test_the_candidates_are_the_direct_modules_over_the_whole_root(self):
+        # r6, Neon MUST-1/MUST-3: the service takes its candidates from agent_page_direct.direct_candidates over the
+        # deployment root (symlinked .beads refused; the owners counted over every project).
+        import agent_page_direct as direct
+        with patch.object(direct, 'direct_candidates', return_value={}) as spy:
+            self.backend._direct_candidates([self.project])
+        spy.assert_called_once_with(Path(self.backend.root), [self.project])
 
 
 for name in unittest.defaultTestLoader.getTestCaseNames(attention.EndpointAttentionTests):
