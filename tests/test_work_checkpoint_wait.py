@@ -344,6 +344,17 @@ class InProcessAttentionAddendumTests(unittest.TestCase):
         self.assertFalse(any(item['role'] == 'coordinator'
                              for item in backend.deadline_snapshot('pp', t.BASE_NOW)['items']))
 
+    def test_in_process_attention_does_not_turn_an_empty_coordinator_role_into_a_plan_move(self):
+        t = test_waits
+        row = t.make_task('pp-1', t.LANE_A)
+        start = t.BASE_NOW - timedelta(hours=2)
+        t.add_checkpoint(row, 'plan', start, with_provenance=True)
+        t.add_lane_state(row, 'lane', 'plan', start, waiting_on='coordinator',
+                         expect_by=t.iso(t.BASE_NOW - timedelta(minutes=5)))
+        [item] = self.backend(row).deadline_snapshot('pp', t.BASE_NOW)['items']
+        self.assertEqual(item['role'], 'assignee')
+        self.assertEqual(item['recipient'], t.LANE_A)
+
     def test_in_process_attention_uses_a_pending_review_invitations_recipient(self):
         t = test_waits
         row = t.make_task('pp-1', t.LANE_A)
