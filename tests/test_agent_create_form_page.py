@@ -52,6 +52,7 @@ class CreateFormTests(unittest.TestCase):
         self.assertEqual({
             'structureAtOnce', 'ownerChoiceStartsWithYourAccount', 'sameOrderAfterTheAgentsArrive',
             'placeholderReplacedInPlace', 'accountsFillTheOwnerChoiceInPlace',
+            'closedRowHasNoDetailsContent',  # kittrial-5bb.630: the closed table row keeps the card content out
             'oneWorkingCredentialKeepsDetailsClosed', 'severalWorkingCredentialsOpenDetails',
             'rowSaysHowManyWork', 'everyWorkingCredentialHasItsRevoke', 'rowKeepsOnlyTheKeyAction',
             'detailsHoldTheRest', 'createDialogSaysYouNeedNotSaveItNow',

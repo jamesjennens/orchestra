@@ -6185,8 +6185,14 @@ class Service:
                     'secret_available': False}
 
     def revoke_agent_credential(self, principal, agent_id, credential_id,
-                                request_id=None):
-        """Revoke in memory; the HTTP boundary saves without resurrecting access."""
+                                request_id=None, keep=None):
+        """Revoke in memory; the HTTP boundary saves without resurrecting access.
+
+        ``keep`` (kittrial-5bb.630 r2, codexrev M4): a superseded-key revoke names the newer key it keeps, and it is
+        verified here, under the store lock, before anything changes: this agent's, not this key, not revoked, working
+        now, of the same scope set, and newer. Otherwise 409 and nothing is revoked or audited. Without ``keep`` the
+        revoke is unchanged.
+        """
         if principal is None or principal.via == 'credential':
             raise forbidden('Session authority required to revoke an agent credential')
         with self.store.lock:
@@ -6196,6 +6202,10 @@ class Service:
             if not isinstance(credential, dict) or \
                     credential.get('agent_id') != agent['id']:
                 raise not_found('Credential not found')
+            # codexrev M2 (r2 review): a supplied keep is verified BEFORE the already-revoked no-op, so success on a
+            # guarded revoke always means the kept key held at that moment.
+            if keep is not None:
+                self._require_kept_credential(agent, credential, keep)
             if credential.get('revoked'):
                 # A retry after a failed save can persist the pending revocation,
                 # without claiming another revocation or appending a second event.
@@ -6206,6 +6216,17 @@ class Service:
             self._audit_agent_credential(principal, agent, credential, 'agents.credentials.revoked',
                                          before, request_id)
         return {'id': credential_id, 'agent': agent['id'], 'revoked': True}
+
+    def _require_kept_credential(self, agent, credential, keep):
+        """Refuse (409) unless ``keep`` names a newer working key of the same scopes on the same agent."""
+        kept = self.state['credentials'].get(keep) if isinstance(keep, str) else None
+        ok = (isinstance(kept, dict) and keep != credential.get('id') and kept.get('agent_id') == agent['id']
+              and not kept.get('revoked') and self._credential_live(kept, self._expiry_now())
+              and sorted(kept.get('scopes') or []) == sorted(credential.get('scopes') or [])
+              and isinstance(kept.get('created_at'), str) and isinstance(credential.get('created_at'), str)
+              and kept['created_at'] > credential['created_at'])
+        if not ok:
+            raise conflict('The key to keep is no longer a newer working key of the same scopes; nothing was revoked')
 
     # -- idempotency -----------------------------------------------------------
     def _idempotency_key(self, principal, project_id, route, key):

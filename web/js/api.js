@@ -633,7 +633,8 @@ export function createApi(transport, binaryTransport = fetchBinaryTransport) {
     // With no list the new credential carries what the agent has; a list sets what it has from now on
     // (kittrial-5bb.208). The page sends a list only from "What it may do" on the agent's card.
     issueAgentCredential: (aid, scopes) => mutate('POST', `/v1/agents/${aid}/credentials`, scopes ? { label: 'web: new secret', scopes } : { label: 'web: new secret' }),
-    revokeAgentCredential: (aid, cid) => mutate('POST', `/v1/agents/${aid}/credentials/${cid}/revoke`, {}),
+    // keep (kittrial-5bb.630 r2): the newer key a superseded-key revoke keeps; the server verifies it. Omitted: a plain revoke.
+    revokeAgentCredential: (aid, cid, keep) => mutate('POST', `/v1/agents/${aid}/credentials/${cid}/revoke`, keep ? { keep } : {}),
     extendAgentCredential: (aid, cid) => mutate('POST', `/v1/agents/${aid}/credentials/${cid}/extend`, {}),
     extendProjectAgentCredential: (pid, aid, cid) => mutate('POST', `/v1/projects/${pid}/agents/${aid}/credentials/${cid}/extend`, {}),
     // requirement proposals (identity is the session's; the submitter is never sent)
