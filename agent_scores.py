@@ -39,8 +39,10 @@ lane declaring it; ``own_move_stalls_total`` holds only the faults of the lane's
 import hashlib
 import json
 import math
+import os
 import re
 import statistics
+import time
 from collections import namedtuple
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -93,8 +95,19 @@ SCORE_TOP_FIELDS = ('claims_held', 'claims_refuted', 'refuted_items', 'subject_m
 CLAIM_TAG = 'claim_mismatch'
 #: Optional field on a review payload naming the harness that wrote it.
 DECLARED_TOOL = 'declared_tool'
-CACHE_FORMAT = 1
+CACHE_FORMAT = 2
 CACHE_KIND = 'scores-v1'
+#: How long after it was computed a cached report answers. The rolling window moves with time
+#: alone (a delivery ages out of it), so a file is reused only inside this bound whatever the
+#: tracker's generation says; format 2 files carry ``computed_at`` for that check.
+SCORES_CACHE_TIME_BUCKET_SECONDS = 60
+#: The parts of the authority document every request rewrites (a session's or a credential's
+#: last use, an agent's last seen, the audit trail). They are inputs of no score, so a change
+#: in them alone keeps a cached report valid; every other part is an input of the context key.
+VOLATILE_STATE_KEYS = ('sessions', 'credentials', 'credential_tokens', 'reset_tokens', 'audit', 'canonical',
+                       'cursor_key')
+VOLATILE_AGENT_KEYS = ('last_seen_at',)
+VOLATILE_USER_KEYS = ('password',)
 TURNAROUND = ('delivery_to_verdict', 'delivery_to_recommend', 'verdict_to_respond', 'verdict_to_next_round')
 #: The nudge reason that marks a lane stalled at its own prompt (nudges.py).
 STALLED_NUDGE = 'stalled-at-prompt'
@@ -104,6 +117,14 @@ _FAMILY_NUMBERED = re.compile(r'[a-z]+\d+')
 
 _Attribution = namedtuple('_Attribution', ('model', 'source', 'harness', 'first_seen'))
 _UNSPECIFIED = _Attribution(UNSPECIFIED, UNSPECIFIED, UNSPECIFIED, None)
+
+
+class ScoresBudgetExceeded(ValueError):
+    """The read ran out of its work budget before every task was folded.
+
+    Raised before any partial result is returned or cached: the caller answers that the
+    project was not read within its budget instead of a report that is silently short.
+    """
 
 
 def model_key(raw):
@@ -672,7 +693,9 @@ class _Attributor:
         """The agent's model history as ``[(first_seen, entry)]``, unreadable entries dropped, oldest first.
 
         Each entry carries a normalised ``model`` key: ``normalized_model`` when the registry wrote one,
-        else ``model_key(model)``.
+        else ``model_key(model)``. A dated clear (the registry's ``cleared`` entry: the agent's model
+        was unset at ``first_seen_at``) is kept with the model ``unspecified``: it ENDS the model
+        before it, so a later undeclared record is not credited to the cleared model.
         """
         dated = []
         for entry in agent.get('model_history') or ():
@@ -680,8 +703,9 @@ class _Attributor:
                 continue
             at = moment(entry.get('first_seen_at'))
             model = model_key(entry.get('normalized_model') or entry.get('model'))
-            if at is not None and model != UNSPECIFIED:
-                dated.append((at, dict(entry, model=model)))
+            if at is None or (model == UNSPECIFIED and entry.get('cleared') is not True):
+                continue
+            dated.append((at, dict(entry, model=model)))
         dated.sort(key=lambda pair: pair[0])
         return dated
 
@@ -740,6 +764,10 @@ class _Attributor:
             in_force = [(first, entry) for first, entry in history if first <= at]
             if in_force:
                 first, entry = in_force[-1]
+                if entry.get('cleared') is True:
+                    # The registry's dated clear is in force: no declared model in this interval.
+                    return _Attribution(UNSPECIFIED, 'agent-history', self._known(entry.get('harness'), tool),
+                                        self._date(first))
                 return _Attribution(entry['model'], 'agent-history', self._known(entry.get('harness'), tool),
                                     self._date(first))
         # 3. The comment predates the history, or its time is unreadable: the model in force today.
@@ -1221,7 +1249,7 @@ def _score_nudges(fold):
 
 
 def compute_scores(rows, now=None, days=30, scope='all', actor=None, own_actors=None, authority_state=None,
-                   nudges=None, project=None, coordinators=None):
+                   nudges=None, project=None, coordinators=None, deadline=None):
     """The scores of every lane in ``rows`` (tracker export rows), or of the own lanes under scope ``own``.
 
     ``now`` defaults to the current UTC time; ``days`` is the window (1..365) a record's own time must
@@ -1230,6 +1258,8 @@ def compute_scores(rows, now=None, days=30, scope='all', actor=None, own_actors=
     stalled-prompt nudges, kept when their ``project_id`` is ``None`` or ``project``. ``coordinators``
     names the actors allowed to void an assessment besides its assessor. Under ``scope='own'`` the own
     set is ``own_actors`` (plus ``actor``); no other lane's name or model appears anywhere in the result.
+    ``deadline`` is a ``time.monotonic()`` moment the fold must be done by: checked before every
+    task, it raises ``ScoresBudgetExceeded`` instead of answering a report that is silently short.
     """
     if days is not None and (isinstance(days, bool) or not isinstance(days, int) or not 1 <= days <= DAYS_MAX):
         raise ValueError('Invalid scores read: days must be an integer 1..%d or all' % DAYS_MAX)
@@ -1249,6 +1279,8 @@ def compute_scores(rows, now=None, days=30, scope='all', actor=None, own_actors=
                  {_key(name) for name in (coordinators or ()) if isinstance(name, str)},
                  authority_state, _model_records(rows), _clears(rows))
     for row in rows:
+        if deadline is not None and time.monotonic() > deadline:
+            raise ScoresBudgetExceeded('The scores read ran out of its work budget before every task was folded')
         if row.get('malformed') or row.get('issue_type') not in (None, 'task') or not isinstance(row.get('id'), str):
             continue
         fold.tasks += 1
@@ -1305,45 +1337,93 @@ LIMIT_DEFAULT = 50
 LIMIT_MAX = 100
 
 
+def _without(record, keys):
+    return {key: value for key, value in record.items() if key not in keys} if isinstance(record, dict) else record
+
+
+def _stable_state(authority_state):
+    """The authority document without the parts every request rewrites (see ``VOLATILE_*``)."""
+    stable = {}
+    for key, value in authority_state.items():
+        if key in VOLATILE_STATE_KEYS:
+            continue
+        if key == 'agents':
+            if isinstance(value, dict):
+                stable[key] = {name: _without(agent, VOLATILE_AGENT_KEYS) for name, agent in value.items()}
+                continue
+            if isinstance(value, list):
+                stable[key] = [_without(agent, VOLATILE_AGENT_KEYS) for agent in value]
+                continue
+        elif key == 'users' and isinstance(value, dict):
+            stable[key] = {name: _without(user, VOLATILE_USER_KEYS) for name, user in value.items()}
+            continue
+        stable[key] = value
+    return stable
+
+
 def _context_key(authority_state, nudges, coordinators, project_name):
-    """Compact digest of non-tracker inputs (agent models/history, nudges, coordinators) for cache coherence."""
+    """Digest of every non-tracker input of a cached report, for cache coherence.
+
+    The authority document minus what every request rewrites (``VOLATILE_STATE_KEYS``, a user's
+    password hash, an agent's last-seen stamp): a membership, a role, a coordinator grant or an
+    agent's model history each move the key, while a session's last use does not. The project's
+    nudges and the coordinator set are digested with it. ``None`` state, no nudges and no
+    coordinators key as ``''`` (no authority context at all). A document that cannot be
+    canonicalised keys to a fresh random value, so it is never served from the cache.
+    """
     if authority_state is None and not nudges and not coordinators:
         return ''
-    agents = {}
-    raw_agents = authority_state.get('agents') if isinstance(authority_state, dict) else None
-    listed = raw_agents.values() if isinstance(raw_agents, dict) else (raw_agents if isinstance(raw_agents, list) else ())
-    for agent in listed:
-        if not isinstance(agent, dict):
-            continue
-        aid = agent.get('id') or agent.get('actor')
-        if isinstance(aid, str) and aid:
-            agents[aid] = {
-                'model': agent.get('model'),
-                'tool': agent.get('tool'),
-                'model_first_seen_at': agent.get('model_first_seen_at'),
-                'model_history': agent.get('model_history') or [],
-            }
+    state = _stable_state(authority_state) if isinstance(authority_state, dict) else {}
     nudge_sig = [
         (n.get('id'), n.get('actor'), n.get('reason'), n.get('created_at'), n.get('project_id'))
         for n in (nudges or ())
         if isinstance(n, dict) and n.get('project_id') in (None, project_name)
     ]
     coord_sig = sorted(_key(c) for c in (coordinators or ()) if isinstance(c, str))
-    blob = canonical_bytes({'agents': agents, 'nudges': nudge_sig, 'coordinators': coord_sig})
+    try:
+        blob = canonical_bytes({'state': state, 'nudges': nudge_sig, 'coordinators': coord_sig})
+    except (TypeError, ValueError, RecursionError):
+        import uuid
+        return 'unkeyed-' + uuid.uuid4().hex
     return hashlib.sha256(blob).hexdigest()
 
 
+def _now_of(now):
+    """``now`` as an aware UTC datetime: a datetime as given (naive reads as UTC), a moment's
+    text, else the current time."""
+    if isinstance(now, datetime):
+        return now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now
+    return moment(now) or datetime.now(timezone.utc)
+
+
 def _cache_bytes(result, key, days, context=''):
-    """The whole cache as one file: a header line, then the canonical result bytes."""
+    """The whole cache as one file: a header line, then the canonical result bytes.
+
+    The header carries ``computed_at``, the moment the result was computed for (its own
+    ``generated_at``): a reader serves the file only inside ``SCORES_CACHE_TIME_BUCKET_SECONDS``
+    of that moment, because the rolling window moves with time alone.
+    """
     payload = canonical_bytes(result)
     header = {'format': CACHE_FORMAT, 'kind': CACHE_KIND, 'key': key, 'days': days, 'context': context,
+              'computed_at': result.get('generated_at'),
               'bytes': len(payload), 'sha256': hashlib.sha256(payload).hexdigest()}
     return json.dumps(header, sort_keys=True, separators=(',', ':')).encode('utf-8') + b'\n' + payload
 
 
-def _cached_scores(cache, key, days, context=''):
-    """The stored result for ``key``, ``days`` and ``context``, or ``None``: absent, foreign, corrupt or torn."""
-    raw = read_cache._read_no_follow(cache / CACHE_FILE)
+def _within_bucket(header, now):
+    """Whether the file's ``computed_at`` is inside the time bucket ending at ``now``.
+
+    A file from the future (the clock moved backwards since it was written) is a miss too.
+    """
+    computed = moment(header.get('computed_at')) if isinstance(header, dict) else None
+    if computed is None or now is None:
+        return False
+    return 0 <= (now - computed).total_seconds() <= SCORES_CACHE_TIME_BUCKET_SECONDS
+
+
+def _stored_scores(raw, key, days, context, now):
+    """The stored result in ``raw`` for ``key``, ``days``, ``context`` and ``now``'s bucket, or
+    ``None``: absent, foreign, stale, corrupt or torn."""
     if raw is None:
         return None
     try:
@@ -1354,7 +1434,8 @@ def _cached_scores(cache, key, days, context=''):
                 or header.get('key') != key or header.get('days') != days \
                 or header.get('context', '') != context \
                 or header.get('bytes') != len(body.encode('utf-8')) \
-                or header.get('sha256') != hashlib.sha256(body.encode('utf-8')).hexdigest():
+                or header.get('sha256') != hashlib.sha256(body.encode('utf-8')).hexdigest() \
+                or not _within_bucket(header, now):
             return None
         result = record_json.loads(body)
     except (ValueError, UnicodeDecodeError, RecursionError):
@@ -1362,61 +1443,90 @@ def _cached_scores(cache, key, days, context=''):
     return result if isinstance(result, dict) and isinstance(result.get('coverage'), dict) else None
 
 
+def _cached_scores(cache, key, days, context='', now=None):
+    """The stored result (path form, for platforms without directory descriptors), or ``None``."""
+    return _stored_scores(read_cache._read_no_follow(cache / CACHE_FILE), key, days, context, now)
+
+
 def _fresh_scores(run, now, days, *, scope='all', actor=None, own_actors=None,
-                  authority_state=None, nudges=None, project=None, coordinators=None, rows_loader=None):
+                  authority_state=None, nudges=None, project=None, coordinators=None, rows_loader=None,
+                  deadline=None):
     rows = rows_loader() if callable(rows_loader) else record_json.loads_rows(run(['export', '--all']))
+    if deadline is not None and time.monotonic() > deadline:
+        # The rows alone used up the budget: the fold is not started, and nothing partial is answered.
+        raise ScoresBudgetExceeded('The scores read ran out of its work budget materializing the project')
     result = compute_scores(rows, now=now, days=days, scope=scope, actor=actor, own_actors=own_actors,
                             authority_state=authority_state, nudges=nudges, project=project,
-                            coordinators=coordinators)
+                            coordinators=coordinators, deadline=deadline)
     result['coverage']['cache_hit'] = False
     return result
 
 
 def cached_project_scores(root, project, run, now=None, days=30, *, scope='all', actor=None,
                           own_actors=None, authority_state=None, nudges=None, coordinators=None,
-                          rows_loader=None):
+                          rows_loader=None, budget_seconds=None):
     """Project scores served from ``.read-cache/scores-v1.json`` while the tracker generation is unchanged.
 
     The key is ``read_cache.project_generation`` (the tracker's HEAD); a project with no generation is
     computed fresh every time and never cached. Under ``scope='own'`` the shared full-project cache is
-    never read or written so no other lane's data can leak across scopes. The read refuses a symlink
-    (``_read_no_follow``); a miss computes, then writes one file under the ``read_cache`` discipline
-    (``os.replace`` over the name, which replaces a planted symlink rather than following it). A corrupt
-    or torn file is a miss and is rewritten, so the cache self-heals. ``coverage.cache_hit`` says which
-    path answered.
+    never read or written so no other lane's data can leak across scopes. A file answers only while
+    its generation, its authority context (``_context_key``) and its computed moment
+    (``SCORES_CACHE_TIME_BUCKET_SECONDS``) hold: the tracker, the registry or time alone moving is
+    a miss. The directory is PINNED (``read_cache.pin_cache_directory``): the read and the write
+    go through the descriptor of the directory that was checked, never through the name again,
+    so a symlink or another directory swapped in after the check is neither read nor written;
+    on a platform without directory descriptors the path functions apply (no-follow open, one
+    rename over the name). A corrupt or torn file is a miss and is rewritten, so the cache
+    self-heals. ``coverage.cache_hit`` says which path answered. ``budget_seconds`` bounds the
+    fold (``compute_scores``); a read that runs out raises ``ScoresBudgetExceeded`` and caches
+    nothing.
     """
     project = Path(project)
+    deadline = None if budget_seconds is None else time.monotonic() + max(0.0, float(budget_seconds))
     if scope != 'all':
         return _fresh_scores(run, now, days, scope=scope, actor=actor, own_actors=own_actors,
                              authority_state=authority_state, nudges=nudges, project=project.name,
-                             coordinators=coordinators, rows_loader=rows_loader)
+                             coordinators=coordinators, rows_loader=rows_loader, deadline=deadline)
     key = read_cache.project_generation(root, project.name)
     if key is None:
         return _fresh_scores(run, now, days, scope='all', authority_state=authority_state,
                              nudges=nudges, project=project.name, coordinators=coordinators,
-                             rows_loader=rows_loader)
+                             rows_loader=rows_loader, deadline=deadline)
     context = _context_key(authority_state, nudges, coordinators, project.name)
-    cache = read_cache._cache_directory(project)
-    if cache is not None:
-        stored = _cached_scores(cache, key, days, context=context)
+    now_at = _now_of(now)
+    dir_fd, verdict = read_cache.pin_cache_directory(project)
+    try:
+        if verdict == 'pinned':
+            stored = _stored_scores(read_cache.read_at(dir_fd, CACHE_FILE), key, days, context, now_at)
+        elif verdict == 'unsupported':
+            cache = read_cache._cache_directory(project)
+            stored = _cached_scores(cache, key, days, context=context, now=now_at) if cache is not None else None
+        else:
+            stored = None
         if stored is not None:
             stored['coverage']['cache_hit'] = True
             return stored
-    result = _fresh_scores(run, now, days, scope='all', authority_state=authority_state,
-                           nudges=nudges, project=project.name, coordinators=coordinators,
-                           rows_loader=rows_loader)
-    try:
-        (project / read_cache.CACHE_DIR).mkdir(mode=0o700, exist_ok=True)
-    except OSError:
+        result = _fresh_scores(run, now, days, scope='all', authority_state=authority_state,
+                               nudges=nudges, project=project.name, coordinators=coordinators,
+                               rows_loader=rows_loader, deadline=deadline)
+        try:
+            if verdict == 'absent':
+                (project / read_cache.CACHE_DIR).mkdir(mode=0o700, exist_ok=True)
+                dir_fd, verdict = read_cache.pin_cache_directory(project)
+            payload = _cache_bytes(result, key, days, context=context)
+            if verdict == 'pinned':
+                read_cache.write_one_file_at(dir_fd, payload, name=CACHE_FILE)
+            elif verdict == 'unsupported':
+                (project / read_cache.CACHE_DIR).mkdir(mode=0o700, exist_ok=True)
+                cache = read_cache._cache_directory(project)
+                if cache is not None:
+                    read_cache._write_one_file(cache, payload, name=CACHE_FILE)
+        except OSError:
+            pass
         return result
-    cache = read_cache._cache_directory(project)
-    if cache is None:
-        return result
-    try:
-        read_cache._write_one_file(cache, _cache_bytes(result, key, days, context=context), name=CACHE_FILE)
-    except OSError:
-        return result
-    return result
+    finally:
+        if dir_fd is not None:
+            os.close(dir_fd)
 
 
 # ----------------------------------------------------------------------------------------------
@@ -1509,8 +1619,14 @@ def _model_matches(row, wanted_model):
     return row.get('model') == want or row.get('model_family') == want
 
 
-def filter_scores(report, *, lane=None, model=None, limit=LIMIT_DEFAULT, offset=0):
-    """Filter and paginate one scores report (``by_lane``, ``by_lane_model``, ``by_model``)."""
+def filter_scores(report, *, lane=None, model=None, limit=LIMIT_DEFAULT, offset=0, full=False):
+    """Filter and paginate one scores report (``by_lane``, ``by_lane_model``, ``by_model``).
+
+    ``full`` filters without paging: every matching row is returned and ``pagination.limit`` is
+    ``None``. The cross-project roll-up reads whole reports this way and pages the MERGED lists
+    (``merge_project_scores``); a per-project page merged as if it were the whole report would
+    make the roll-up's totals counts of truncated lists.
+    """
     limit = parse_limit(limit)
     offset = parse_offset(offset)
     lanes = list(report.get('by_lane') or [])
@@ -1529,14 +1645,17 @@ def filter_scores(report, *, lane=None, model=None, limit=LIMIT_DEFAULT, offset=
         kept_actors = {_key(r.get('actor')) for r in pairs}
         lanes = [r for r in lanes if _key(r.get('actor')) in kept_actors]
     total_lanes, total_pairs, total_models = len(lanes), len(pairs), len(models)
-    sliced_lanes = lanes[offset:offset + limit]
-    sliced_pairs = pairs[offset:offset + limit]
-    sliced_models = models[offset:offset + limit]
-    truncated = (offset + limit < total_lanes or offset + limit < total_pairs or offset + limit < total_models)
+    if full:
+        limit, truncated = None, False
+    else:
+        lanes, pairs, models = (lanes[offset:offset + limit], pairs[offset:offset + limit],
+                                models[offset:offset + limit])
+        truncated = (offset + limit < total_lanes or offset + limit < total_pairs
+                     or offset + limit < total_models)
     out = dict(report)
-    out['by_lane'] = sliced_lanes
-    out['by_lane_model'] = sliced_pairs
-    out['by_model'] = sliced_models
+    out['by_lane'] = lanes
+    out['by_lane_model'] = pairs
+    out['by_model'] = models
     out['pagination'] = {
         'limit': limit, 'offset': offset,
         'total_lanes': total_lanes, 'total_lane_models': total_pairs, 'total_models': total_models,
@@ -1703,6 +1822,13 @@ def rescope_report_own(report, own_actors):
     out['by_lane'] = lanes
     out['by_lane_model'] = pairs
     out['by_model'] = models
+    page = report.get('pagination')
+    if isinstance(page, dict):
+        # The narrowed rows get the page the caller asked for (a whole report stays whole):
+        # no total counts a lane that is no longer the caller's.
+        whole = page.get('limit') is None
+        out = filter_scores(out, limit=LIMIT_DEFAULT if whole else page.get('limit'),
+                            offset=page.get('offset') or 0, full=whole)
     return out
 
 

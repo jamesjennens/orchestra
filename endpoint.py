@@ -45,7 +45,7 @@ from reserved_comments import (attachment_value_refusal, bd_flag_values, carries
                                is_merge_slot_id, shown_token, write_targets, MERGE_SLOT_LABEL, MERGE_SLOT_SUFFIX,
                                reserved_label_in_args, refuse_http_actor, status_change_targets, title_change_targets,
                                unresolved_bd_flags)
-from http_authority import AuthorityConfig, NativeRunner, CAP_APPROVE, CAP_COORDINATE, CAP_PROJECT_ADMIN, CAP_RECORDS, verified_web_authority, block_mismatch_denial, required_capability, descriptor_actor_denial, http_actor_denial, is_mutating_invocation, journal_path, run_guarded, stamp_write
+from http_authority import AuthorityConfig, NativeRunner, CAP_APPROVE, CAP_COORDINATE, CAP_PROJECT_ADMIN, CAP_READ, CAP_RECORDS, verified_web_authority, block_mismatch_denial, required_capability, descriptor_actor_denial, http_actor_denial, is_mutating_invocation, journal_path, run_guarded, stamp_write
 
 #: One warning per line on stderr (kittrial-5bb.197 review request 01a12894, item 6):
 #: the configuration warnings and the native warnings are collected in one list, and
@@ -1052,6 +1052,37 @@ def key_project_refusal(request,key_projects):
     if not isinstance(project,str) or project not in key_projects:
         raise ValueError('Unknown/uninitialized project')
 
+def scores_own_actors(request, path, actor, authority_config, key_principal, lanes_owners):
+    """The lane identities a scores read under scope ``own`` folds besides ``actor``, or ``None``.
+
+    Request data never widens the fold (kittrial-5bb.650.4 Slice 1 review, item 1). On the
+    bound-key route the set is derived HERE from the project's session registry: every actor
+    bound to the key's principal, plus the actor itself (a damaged registry folds the actor
+    alone). On the web route the service sends the set it computed (the caller's registered
+    agents); it is taken only under a live ``read`` descriptor for this exact project, and
+    without one the caller's own lane alone is folded.
+    """
+    listed = request.get('own_actors') if isinstance(request, dict) else None
+    if not isinstance(listed, list):
+        return None
+    if key_principal is not None:
+        try:
+            registry = lanes_owners() if callable(lanes_owners) else dict(lanes_owners or {})
+        except Exception:
+            registry = {}
+        mine = {name for name, principal in registry.items()
+                if isinstance(name, str) and name and principal == key_principal}
+        mine.add(actor)
+        return sorted(mine)
+    if authority_config is None:
+        return None
+    try:
+        verified = verified_web_authority(request, authority_config, CAP_READ, path.name)
+    except Exception:
+        verified = False
+    return [x for x in listed if isinstance(x, str)] if verified else None
+
+
 def lanes_scope_for(actor,operators,key_principal,owners=None):
     """The lanes read's route isolation (kittrial-5bb.263): ``'all'`` or ``'own'``.
 
@@ -1769,8 +1800,18 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                                 ]
                     except Exception:
                         read_context['authority_state'] = None
-                if action == 'scores' and isinstance(request, dict) and isinstance(request.get('own_actors'), list):
-                    read_context['own_actors'] = [x for x in request['own_actors'] if isinstance(x, str)]
+                if action == 'scores':
+                    # The own set is decided here (never taken from request data as sent), and the
+                    # roll-up's two transport parameters travel as fields: ``full`` (a whole
+                    # report the caller merges before paging) and ``budget_seconds`` (what is
+                    # left of the caller's work budget for this project's fold).
+                    read_context['own_actors'] = scores_own_actors(request, path, actor, authority_config,
+                                                                   key_principal, lanes_owners)
+                    if isinstance(request, dict):
+                        read_context['full'] = request.get('full') is True
+                        budget = request.get('budget_seconds')
+                        read_context['budget_seconds'] = (float(budget) if isinstance(budget, (int, float))
+                                                           and not isinstance(budget, bool) else None)
             if action in ('review','scores') and authority_config is not None:
                 try:
                     import http_authority

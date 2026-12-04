@@ -3177,8 +3177,13 @@ class InProcessBackend:
                 rows, task['id'], actor, body, run,
                 independent_check=self._score_independent_check(principal, project_id, actor)))
 
-    def scores_read(self, project_id, principal, args, actor, scope='own', own_actors=None):
-        """Project scores over this backend's own rows (kittrial-5bb.650.4)."""
+    def scores_read(self, project_id, principal, args, actor, scope='own', own_actors=None,
+                    full=False, budget_seconds=None):
+        """Project scores over this backend's own rows (kittrial-5bb.650.4).
+
+        ``full`` answers the whole (filtered) report for the caller to merge before paging;
+        ``budget_seconds`` bounds the fold and a read that runs out raises ``ScoresBudgetExceeded``.
+        """
         from datetime import datetime, timezone
         import agent_scores
         parsed = agent_scores.parse_read_args(list(args))
@@ -3207,13 +3212,15 @@ class InProcessBackend:
             for aid in ((self.service.state.get('coordinators') or {}).get(project_id) or {}):
                 coordinators.add(aid)
         now = datetime.fromtimestamp(self.service._now(), tz=timezone.utc)
+        deadline = (None if budget_seconds is None
+                    else time.monotonic() + max(0.0, float(budget_seconds)))
         report = agent_scores.compute_scores(
             rows, now=now, days=parsed['days'], scope=scope, actor=actor, own_actors=own_actors,
             authority_state=self.service.state, nudges=raw_nudges, project=project_id,
-            coordinators=coordinators)
+            coordinators=coordinators, deadline=deadline)
         return agent_scores.filter_scores(
             report, lane=parsed['lane'], model=parsed['model'],
-            limit=parsed['limit'], offset=parsed['offset'])
+            limit=parsed['limit'], offset=parsed['offset'], full=full)
 
     def coordinator_wait(self, project_id, principal, idle_minutes, comments=False):
         """The disposable model's queue and board at one locked state."""
@@ -4969,17 +4976,31 @@ class EndpointBackend:
             raise uncertain('The canonical lanes read returned an unexpected shape')
         return payload
 
-    def scores_read(self, project_id, principal, args, actor, scope, own_actors=None):
-        """Per-project scores through the endpoint's ``scores`` action (kittrial-5bb.650.4)."""
+    def scores_read(self, project_id, principal, args, actor, scope, own_actors=None,
+                    full=False, budget_seconds=None):
+        """Per-project scores through the endpoint's ``scores`` action (kittrial-5bb.650.4).
+
+        ``full`` asks for the whole (filtered) report, which the caller merges before paging;
+        ``budget_seconds`` is what is left of the caller's work budget for this project's fold.
+        The endpoint decides the own set itself under the verified read descriptor; the set the
+        service computed travels beside it for the host's own check.
+        """
         authority = (authority_request(principal, project_id, CAP_READ, now=self.service._expiry_now())
                      if principal is not None else None)
         extra = {'lanes_scope': scope}
         if own_actors is not None:
             extra['own_actors'] = sorted(own_actors)
+        if full:
+            extra['full'] = True
+        if budget_seconds is not None:
+            extra['budget_seconds'] = float(budget_seconds)
         reply = self._endpoint('scores', project_id, actor, list(args),
                                authority=authority,
                                require_authority=principal is not None, extra=extra)
         payload = self._checked(reply, reading=True)
+        if isinstance(payload, dict) and payload.get('budget_exceeded') is True:
+            raise HttpError(503, 'budget_exceeded',
+                            'The canonical scores read ran out of its work budget; the project was not read')
         if not isinstance(payload, dict):
             raise uncertain('The canonical scores read returned an unexpected shape')
         return payload
@@ -17400,6 +17421,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         ``scope='own'`` with ``by_model`` strictly scoped to their own lane(s).
         """
         self._project(ctx, CAP_READ)
+        import agent_scores
         pid = ctx.params['pid']
         days, lane, model, limit, offset = self._scores_query(
             ctx, ('days', 'lane', 'model', 'limit', 'offset'), limit_max=100)
@@ -17408,83 +17430,106 @@ class ApiHandler(BaseHTTPRequestHandler):
         args = self._scores_args(days, limit, offset, lane=lane, model=model)
         read = self.backend.scores_read(
             pid, ctx.principal, args, self._lanes_actor(ctx.principal), scope, own_actors=own_actors)
+        # The answer's scope is the one in force AFTER the read (kittrial-5bb.650.4 Slice 1
+        # review, item 2): the read may have taken a while, and a project the caller lost
+        # meanwhile is the same uniform 404 as before the read.
+        with self.service.store.lock:
+            moment_after = self.service._expiry_now()
+            self.service._refresh_authority(ctx.principal, moment=moment_after)
+            self.service._check_authority_locked(ctx.principal, pid, CAP_READ, moment=moment_after)
+            scope, basis, role = self._lanes_scope(ctx.principal, pid)
+            if scope == 'own':
+                read = agent_scores.rescope_report_own(read, self._own_actors_locked(ctx.principal, pid))
         body = dict(read, project=pid, scope_basis=basis, scope_role=role)
         return 200, body
 
     #: Wall-clock budget for cross-project scores aggregation before returning partial results.
     CROSS_SCORES_BUDGET_SECONDS = 15.0
 
-    @route('GET', r'/v1/scores')
-    def scores_cross_project(self, ctx):
-        """Cross-project scores for the authenticated caller (kittrial-5bb.650.4).
+    def _live_scores_candidates_locked(self, principal, moment, agent_id=None):
+        """Project ids whose scores ``principal`` may read right now, in listing order.
 
-        Enumerates only live ``CAP_READ`` projects (capped at ``ME_WORK_MAX_PROJECTS = 50``),
-        applies per-project ``_lanes_scope``, and re-checks live authorization under
-        ``store.lock`` after all reads so any project revoked or downgraded mid-read is
-        dropped or narrowed to ``own`` before returning.
+        The caller holds ``store.lock``. Every project is one live
+        :meth:`Service.check_authority` decision at ``moment``, the same decision the
+        route boundary takes, so a project the caller lost while a read ran is no
+        candidate afterwards. With ``agent_id`` only a live, enabled agent's own projects
+        are candidates (a disabled or deleted agent has none).
         """
-        import agent_scores
-        days, lane, model, limit, offset = self._scores_query(
-            ctx, ('days', 'lane', 'model', 'limit', 'offset'), limit_max=50)
-        principal = ctx.principal
-        moment = self.service._expiry_now()
         agent_projects = None
-        if principal.via == 'credential' and principal.agent_id:
-            with self.service.store.lock:
-                agent = (self.service.state.get('agents') or {}).get(principal.agent_id)
-                if not isinstance(agent, dict) or not agent.get('enabled'):
-                    raise forbidden('Agent is disabled')
-                agent_projects = set(agent.get('projects') or ())
+        if agent_id is not None:
+            live_agent = (self.service.state.get('agents') or {}).get(agent_id)
+            if not isinstance(live_agent, dict) or not live_agent.get('enabled'):
+                return []
+            agent_projects = set(live_agent.get('projects') or ())
         candidates = []
-        for project in self.service.list_projects(principal):
+        for project in self.service.list_projects(principal, moment=moment):
             if project.get('archived'):
                 continue
             pid = project['id']
             if agent_projects is not None and pid not in agent_projects:
                 continue
-            if CAP_READ not in self.service.capabilities_for(principal, pid):
+            try:
+                self.service._check_authority_locked(principal, pid, CAP_READ, moment=moment)
+            except HttpError:
                 continue
             candidates.append(pid)
-        truncated = len(candidates) > ME_WORK_MAX_PROJECTS
-        selected = candidates[:ME_WORK_MAX_PROJECTS]
+        return candidates
+
+    @route('GET', r'/v1/scores')
+    def scores_cross_project(self, ctx):
+        """Cross-project scores for the authenticated caller (kittrial-5bb.650.4).
+
+        Whole reports are read from the live ``CAP_READ`` projects (the first
+        ``ME_WORK_MAX_PROJECTS`` in listing order), each with its share of
+        :data:`CROSS_SCORES_BUDGET_SECONDS`, and merged before anything is paged, so the
+        totals are counts of the whole answer. The response's project list, truncation
+        flag, own lane sets and ``unavailable`` rows are rebuilt from the authority in
+        force AFTER the last read under ``store.lock``: a project revoked or downgraded
+        mid-read is dropped or narrowed to ``own`` before returning, and a project that
+        is readable now but was not read is named ``not_read``.
+        """
+        import agent_scores
+        days, lane, model, limit, offset = self._scores_query(
+            ctx, ('days', 'lane', 'model', 'limit', 'offset'), limit_max=50)
+        principal = ctx.principal
+        agent_id = principal.agent_id if principal.via == 'credential' and principal.agent_id else None
+        with self.service.store.lock:
+            selected = self._live_scores_candidates_locked(
+                principal, self.service._expiry_now(), agent_id=agent_id)[:ME_WORK_MAX_PROJECTS]
         actor = self._lanes_actor(principal)
         read_args = self._scores_args(days, 100, 0)
-        raw_reads = []
-        unavailable = []
-        partial = False
+        budget = self.CROSS_SCORES_BUDGET_SECONDS
         started = time.monotonic()
+        failures, skipped, raw_reads = {}, {}, []
         for pid in selected:
-            if raw_reads and (time.monotonic() - started) > self.CROSS_SCORES_BUDGET_SECONDS:
-                partial = True
-                unavailable.append({'project': pid, 'reason': 'budget_exceeded'})
+            # The budget is checked before EVERY read: a read that failed still took its time.
+            remaining = budget - (time.monotonic() - started)
+            if remaining <= 0:
+                skipped[pid] = 'budget_exceeded'
                 continue
             scope, basis, _ = self._lanes_scope(principal, pid)
             own_actors = self.service.agent_own_actors(principal, pid) if scope == 'own' else None
             try:
-                report = self.backend.scores_read(pid, principal, read_args, actor, scope, own_actors=own_actors)
-            except HttpError as err:
-                unavailable.append({'project': pid, 'reason': err.code})
+                report = self.backend.scores_read(
+                    pid, principal, read_args, actor, scope, own_actors=own_actors,
+                    full=True, budget_seconds=remaining)
+            except (HttpError, agent_scores.ScoresBudgetExceeded) as err:
+                failures[pid] = err.code if isinstance(err, HttpError) else 'budget_exceeded'
                 continue
             raw_reads.append((pid, scope, basis, report))
-        # Post-read re-authorization under store.lock (Plan §5.2; kills M4).
-        kept = []
+        # Post-read re-authorization under store.lock (Plan §5.2; kills M4): the answer's
+        # project list, scopes and lane sets are the ones in force now, not at read time.
+        reads = dict((pid, (read_scope, read_basis, report)) for pid, read_scope, read_basis, report in raw_reads)
+        kept, unavailable = [], []
         with self.service.store.lock:
             moment_after = self.service._expiry_now()
-            self.service._refresh_authority(principal, moment=moment_after)
-            live_agent_projects = None
-            if principal.via == 'credential' and principal.agent_id:
-                live_agent = (self.service.state.get('agents') or {}).get(principal.agent_id)
-                if not isinstance(live_agent, dict) or not live_agent.get('enabled'):
-                    live_agent_projects = set()
-                else:
-                    live_agent_projects = set(live_agent.get('projects') or ())
-            for pid, read_scope, read_basis, report in raw_reads:
-                if live_agent_projects is not None and pid not in live_agent_projects:
+            live = self._live_scores_candidates_locked(principal, moment_after, agent_id=agent_id)
+            for pid in live[:ME_WORK_MAX_PROJECTS]:
+                read = reads.get(pid)
+                if read is None:
+                    unavailable.append({'project': pid, 'reason': failures.get(pid) or skipped.get(pid) or 'not_read'})
                     continue
-                try:
-                    self.service._check_authority_locked(principal, pid, CAP_READ, moment=moment_after)
-                except HttpError:
-                    continue
+                read_scope, read_basis, report = read
                 eff_scope = read_scope
                 if read_scope == 'all':
                     still_all = read_basis == 'operator'
@@ -17495,21 +17540,26 @@ class ApiHandler(BaseHTTPRequestHandler):
                         except HttpError:
                             still_all = False
                     if not still_all:
-                        own_now = self._own_actors_locked(principal, pid)
-                        report = agent_scores.rescope_report_own(report, own_now)
                         eff_scope = 'own'
+                if eff_scope == 'own':
+                    report = agent_scores.rescope_report_own(report, self._own_actors_locked(principal, pid))
                 kept.append({'project': pid, 'scope': eff_scope, 'report': report})
         body = agent_scores.merge_project_scores(
             kept, now=now_iso(self.service._now()), days=days,
             lane=lane, model=model, limit=limit, offset=offset)
         body['unavailable'] = unavailable
-        body['truncated'] = truncated
-        body['partial'] = partial
+        body['truncated'] = len(live) > ME_WORK_MAX_PROJECTS
+        body['partial'] = bool(unavailable)
         return 200, body
 
     @route('GET', r'/v1/agents/(?P<aid>' + ID + r')/scores')
     def agent_scores_get(self, ctx):
-        """Per-agent scores across the agent's projects readable by the owner/superuser (kittrial-5bb.650.4)."""
+        """Per-agent scores across the agent's projects readable by the owner/superuser (kittrial-5bb.650.4).
+
+        Whole reports are read with their share of :data:`CROSS_SCORES_BUDGET_SECONDS` and
+        merged before paging; the coverage, the agent's actor and model are the ones in
+        force after the last read.
+        """
         import agent_scores
         principal = ctx.principal
         if principal.via == 'credential':
@@ -17521,47 +17571,48 @@ class ApiHandler(BaseHTTPRequestHandler):
         days, _lane, model, limit, offset = self._scores_query(
             ctx, ('days', 'model', 'limit', 'offset'), limit_max=50)
         agent_actor = agent['actor']
-        candidates = []
-        for pid in agent.get('projects') or ():
-            if CAP_READ not in self.service.capabilities_for(principal, pid):
-                continue
-            candidates.append(pid)
-        truncated = len(candidates) > ME_WORK_MAX_PROJECTS
-        selected = candidates[:ME_WORK_MAX_PROJECTS]
+        with self.service.store.lock:
+            selected = self._live_scores_candidates_locked(principal, moment, agent_id=aid)[:ME_WORK_MAX_PROJECTS]
         read_args = self._scores_args(days, 100, 0, lane=agent_actor)
-        raw_reads = []
-        unavailable = []
+        budget = self.CROSS_SCORES_BUDGET_SECONDS
+        started = time.monotonic()
+        failures, skipped, raw_reads = {}, {}, []
         for pid in selected:
+            remaining = budget - (time.monotonic() - started)
+            if remaining <= 0:
+                skipped[pid] = 'budget_exceeded'
+                continue
             try:
                 report = self.backend.scores_read(
-                    pid, principal, read_args, agent_actor, 'own', own_actors={agent_actor})
-            except HttpError as err:
-                unavailable.append({'project': pid, 'reason': err.code})
+                    pid, principal, read_args, agent_actor, 'own', own_actors={agent_actor},
+                    full=True, budget_seconds=remaining)
+            except (HttpError, agent_scores.ScoresBudgetExceeded) as err:
+                failures[pid] = err.code if isinstance(err, HttpError) else 'budget_exceeded'
                 continue
             raw_reads.append((pid, report))
-        kept = []
+        kept, unavailable = [], []
         with self.service.store.lock:
             moment_after = self.service._expiry_now()
             self.service._check_authority_locked(principal, None, CAP_AGENTS, moment=moment_after)
             live_agent = self.service._agent_owned(principal, aid)
-            live_projects = set(live_agent.get('projects') or ())
-            for pid, report in raw_reads:
-                if pid not in live_projects:
-                    continue
-                try:
-                    self.service._check_authority_locked(principal, pid, CAP_READ, moment=moment_after)
-                except HttpError:
+            live = self._live_scores_candidates_locked(principal, moment_after, agent_id=aid)
+            reads = dict(raw_reads)
+            for pid in live[:ME_WORK_MAX_PROJECTS]:
+                report = reads.get(pid)
+                if report is None:
+                    unavailable.append({'project': pid, 'reason': failures.get(pid) or skipped.get(pid) or 'not_read'})
                     continue
                 kept.append({'project': pid, 'scope': 'own', 'report': report})
         body = agent_scores.merge_project_scores(
             kept, now=now_iso(self.service._now()), days=days,
             lane=agent_actor, model=model, limit=limit, offset=offset)
         body['agent_id'] = aid
-        body['actor'] = agent_actor
-        body['model'] = agent.get('model')
-        body['model_first_seen_at'] = agent.get('model_first_seen_at')
+        body['actor'] = live_agent.get('actor') or agent_actor
+        body['model'] = live_agent.get('model')
+        body['model_first_seen_at'] = live_agent.get('model_first_seen_at')
         body['unavailable'] = unavailable
-        body['truncated'] = truncated
+        body['truncated'] = len(live) > ME_WORK_MAX_PROJECTS
+        body['partial'] = bool(unavailable)
         return 200, body
 
     def _project_score_write_capability(self, ctx):

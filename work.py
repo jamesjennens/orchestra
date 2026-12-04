@@ -1513,7 +1513,8 @@ def _scores_coordinators(operators, authority_state, project_name, actor=None, v
 def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None,review_writes=None,
             independent_approval=False,coordinator_writes=False,owners=None,verified_web_authority=False,
             lanes_scope='all',provenance_writes=True,identity_names=None,comment_authority=None,
-            authority_state=None,git_observation=None,standards_context=None,own_actors=None,nudges=None):
+            authority_state=None,git_observation=None,standards_context=None,own_actors=None,nudges=None,
+            full=False,budget_seconds=None):
     """``independent_approval``, ``coordinator_writes`` and ``owners`` are the slices
     6 and 7 settings and the project's actor -> principal map (kittrial-5bb.197),
     supplied by the endpoint; all default OFF/absent, so nothing changes for an
@@ -1550,12 +1551,20 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                 return host_snapshot(classified, run=run, project=path)
             coordinators=_scores_coordinators(operators,authority_state,path.name,
                                               actor=actor,verified_web_authority=verified_web_authority)
-            report=agent_scores.cached_project_scores(
-                path.parent.parent, path, run, days=parsed['days'], scope=lanes_scope,
-                actor=actor, own_actors=own_actors, authority_state=authority_state,
-                nudges=nudges, coordinators=coordinators, rows_loader=_load_score_rows)
+            try:
+                report=agent_scores.cached_project_scores(
+                    path.parent.parent, path, run, days=parsed['days'], scope=lanes_scope,
+                    actor=actor, own_actors=own_actors, authority_state=authority_state,
+                    nudges=nudges, coordinators=coordinators, rows_loader=_load_score_rows,
+                    budget_seconds=budget_seconds)
+            except agent_scores.ScoresBudgetExceeded:
+                # The caller's work budget ran out before every task was folded: the project was
+                # NOT read within it, and the answer says so instead of a report that is short.
+                return {'budget_exceeded':True,'project':path.name,'budget_seconds':budget_seconds}
+            # ``full`` (the cross-project roll-up): the whole report, which the caller merges
+            # before paging; otherwise one page of this project's report.
             return agent_scores.filter_scores(report, lane=parsed['lane'], model=parsed['model'],
-                                              limit=parsed['limit'], offset=parsed['offset'])
+                                              limit=parsed['limit'], offset=parsed['offset'],full=full)
     if action in ('work','wait','waiting'):
         summary_ids = None
         if action == 'work' and args[:1] == ['summary']:

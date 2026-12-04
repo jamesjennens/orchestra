@@ -2976,6 +2976,9 @@ def descriptor_actor_denial(request, authority_config, reserved):
 #: (``project_creation.SERVICE_ACTIONS``).
 BLOCK_CAPABILITIES = {
     'work': {'lanes': CAP_READ, 'summary': CAP_READ},
+    # Agent scores are a read of the project's rows (kittrial-5bb.650.4 Slice 1): the service
+    # sends its read descriptor, so without this entry every web scores read was refused here.
+    'scores': CAP_READ,
     # The HTTP coordinator read uses exactly this canonical wait form. Other
     # wait forms have no web authority entry and cannot inherit its wider view.
     'wait': {'--coordinator': CAP_COORDINATE},

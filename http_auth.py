@@ -5749,16 +5749,29 @@ class Service:
 
     @staticmethod
     def _apply_agent_model(agent, model, moment_iso, tool=None):
-        """Record an agent's current model, first-seen date and bounded model history (kittrial-5bb.650.4)."""
+        """Record an agent's current model, first-seen date and bounded model history (kittrial-5bb.650.4).
+
+        Clearing the model (``model is None``) records WHEN: the history ends with a dated clear
+        (``cleared``), so an undeclared delivery after it is the unspecified bucket for that
+        interval and never credited to the cleared model, while records before the clear keep
+        theirs (the review's time-correct attribution rule). A model set again after a clear is
+        a new first-seen date.
+        """
         import agent_scores
-        if model is None:
-            agent['model'] = None
-            agent['model_first_seen_at'] = None
-            return
-        norm = agent_scores.model_key(model)
         harness = agent.get('tool') if tool is None else tool
         harness = harness or None
         history = [dict(entry) for entry in (agent.get('model_history') or ()) if isinstance(entry, dict)]
+        if model is None:
+            agent['model'] = None
+            agent['model_first_seen_at'] = None
+            if not history or history[-1].get('cleared') is not True:
+                history.append({'model': None, 'normalized_model': None, 'harness': harness,
+                                'first_seen_at': moment_iso, 'cleared': True})
+                if len(history) > AGENT_MODEL_HISTORY_MAX:
+                    history = history[-AGENT_MODEL_HISTORY_MAX:]
+                agent['model_history'] = history
+            return
+        norm = agent_scores.model_key(model)
         if history and history[-1].get('normalized_model') == norm and history[-1].get('harness') == harness:
             first_seen = history[-1].get('first_seen_at') or moment_iso
         else:
