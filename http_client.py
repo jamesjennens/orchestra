@@ -322,9 +322,10 @@ class Client:
     def get_project(self, project):
         return self.request('GET', '/v1/projects/%s' % quote(project, safe=''))
 
-    def assignment_roster(self, project, limit=100, cursor=None):
+    def assignment_roster(self, project, limit=100, cursor=None, include_scores=False):
         query={'limit':limit}
         if cursor is not None:query['cursor']=cursor
+        if include_scores:query['include_scores']='true'
         return self.request('GET','/v1/projects/%s/assignment-roster' % quote(project,safe='') + '?' + urlencode(query))
 
     def decision_attestation(self, project, decision):
@@ -1148,6 +1149,8 @@ def _build_parser():
     roster.add_argument('project')
     roster.add_argument('--limit', type=int, default=100)
     roster.add_argument('--cursor')
+    roster.add_argument('--with-scores', action='store_true',
+                        help='attach compact 30-day score_summary per eligible candidate')
     attestation = sub.add_parser('decision-attestation', help="a decision's exact text, its digest and how it reads now")
     attestation.add_argument('project')
     attestation.add_argument('decision')
@@ -1390,7 +1393,8 @@ def main(argv=None):
             print(json.dumps(result, indent=2))
             return 0
         if args.command == 'assignment-roster':
-            print(json.dumps(client.assignment_roster(args.project,args.limit,args.cursor),indent=2))
+            print(json.dumps(client.assignment_roster(args.project,args.limit,args.cursor,
+                                                      include_scores=args.with_scores),indent=2))
             return 0
         if args.command == 'decision-attestation':
             print(json.dumps(client.decision_attestation(args.project,args.decision),indent=2))
