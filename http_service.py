@@ -17584,9 +17584,10 @@ class ApiHandler(BaseHTTPRequestHandler):
                      'agents': agents, 'agent_prompts': prompts,
                      'truncated': truncated, 'unavailable': unavailable,
                      'generated_at': generated_at}
-        attention = owner_todos.OwnerTodos(self.service).home_attention(principal)
-        if attention:
-            view['owner_attention'] = attention
+        if getattr(self.service, 'store', None) is not None:
+            attention = owner_todos.OwnerTodos(self.service).home_attention(principal)
+            if attention:
+                view['owner_attention'] = attention
         return 200, view
 
     def _agent_prompt_projects(self, agent, owner, classified, settings):
