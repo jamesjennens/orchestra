@@ -13,11 +13,13 @@ import unittest
 from pathlib import Path
 from threading import RLock
 from types import SimpleNamespace
+from unittest.mock import patch
 
 KIT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(KIT))
 import http_authority as ha
-from http_auth import Service
+from http_auth import Principal, Service
+from http_service import ApiHandler
 
 NOW = 1_000_000.0
 P = 'p1'
@@ -386,6 +388,32 @@ class CredentialLivenessParity(unittest.TestCase):
         self.assert_liveness(False)
         self.credential['agent_raw_expires_at'] = self.raw - 1
         self.assert_liveness(False)
+
+    def test_agent_review_actions_shares_one_raw_clock_reading(self):
+        self.credential['agent_raw_expires_at'] = self.raw + 1
+        handler = ApiHandler.__new__(ApiHandler)
+        handler.service = self.service
+        owner = Principal('cora', 'Cora', False, 'session', 'cora')
+        agent = self.state['agents']['heron']
+        for reading, live in ((self.raw, True), (self.raw + 1, False), (None, False)):
+            with self.subTest(reading=reading):
+                observed = []
+
+                def record(method):
+                    def read(*args, **kwargs):
+                        result = method(*args, **kwargs)
+                        observed.append(result)
+                        return result
+                    return read
+
+                standing = record(self.service.agent_review_standing)
+                approval = record(self.service.agent_approves)
+                with patch.object(self.service, '_raw_now', side_effect=[reading, self.raw + 1]) as clock, \
+                        patch.object(self.service, 'agent_review_standing', side_effect=standing), \
+                        patch.object(self.service, 'agent_approves', side_effect=approval):
+                    handler._agent_review_actions(owner, agent, P, [], {}, moment=self.now)
+                self.assertEqual([(live, True), live], observed)
+                self.assertEqual(1, clock.call_count)
 
     def test_legacy_credentials_keep_both_the_optional_age_and_stored_cutoffs(self):
         self.assert_liveness(True)
