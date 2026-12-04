@@ -1320,6 +1320,7 @@ function writeWizardStorage(state) {
       os: state.os,
       role: state.role || 'worker',
       noproxy: state.noproxy === true,
+      wokenExternally: state.wokenExternally === true,
     }));
   } catch { /* ignore storage errors */ }
 }
@@ -1492,7 +1493,7 @@ function setupDialog(ctx, source, { secret = null, certificate = null, created =
   closeSetupWizard();
   let payload = setupText.secretlessPayload(source, location.origin);
   const hasCertificate = Boolean(certificate);
-  const files = () => [['agent.json', setupText.agentJson(payload)], ['AGENT.md', setupText.agentGuide(payload, { hasCertificate, bridge: state.runs !== 'none', noproxy: state.noproxy })]];
+  const files = () => [['agent.json', setupText.agentJson(payload)], ['AGENT.md', setupText.agentGuide(payload, { hasCertificate, bridge: state.runs !== 'none', noproxy: state.noproxy, wokenExternally: state.runs === 'none' && state.wokenExternally })]];
   const folder = payload.workingDirectory;
   // The address the extension must use is the one this page is connected to, not the configured
   // public address, which may be a name that does not resolve from this person's network.
@@ -1515,6 +1516,7 @@ function setupDialog(ctx, source, { secret = null, certificate = null, created =
     routeKnown,
     createOrder: Boolean(created || (same && same.createOrder === true)),
     noproxy: Boolean(same && same.noproxy),
+    wokenExternally: Boolean(same && same.wokenExternally),
     role: (same && setupText.BRIDGE_ROLES.includes(same.role) && same.role) || (agent.role === 'reviewer' ? 'reviewer' : 'worker'),
     coordinatorProject: null,
     screen: 'system',
@@ -1527,7 +1529,7 @@ function setupDialog(ctx, source, { secret = null, certificate = null, created =
     issued,
   };
   if (!setupText.OS_CHOICES.some(([v]) => v === state.os)) state.os = 'windows';
-  const prompt = setupText.setupPrompt(payload, { role: state.role, certificate, bridgeServer, bridge: state.runs !== 'none', noproxy: state.noproxy });
+  const prompt = setupText.setupPrompt(payload, { role: state.role, certificate, bridgeServer, bridge: state.runs !== 'none', noproxy: state.noproxy, wokenExternally: state.runs === 'none' && state.wokenExternally });
   const plan = () => setupText.screenPlan({ bridge: state.bridge, vscode: state.runs !== 'none', os: state.os, hasCertificate, noproxy: state.noproxy, certAfterSecret: state.createOrder });
   const needsRouteChoice = () => hasCertificate && Boolean(state.secretValue) && !state.routeKnown;
   if (state.secretValue) {
@@ -1626,7 +1628,14 @@ function setupDialog(ctx, source, { secret = null, certificate = null, created =
       h('label', { class: 'small' }, h('input', { type: 'checkbox', 'data-noproxy-choice': 'true', checked: state.noproxy,
         onchange: (event) => { state.noproxy = event.target.checked; persist(); showProgress(); } }),
       ' Bypass a command-line proxy for this Orchestra server only (optional).'),
-      h('p', { class: 'small', 'data-no-bridge-watch': 'true', hidden: state.runs !== 'none' }, 'Without the Bridge, keep the background watch in AGENT.md running to receive work.'),
+      h('label', { class: 'small', 'data-woken-externally-row': 'true', hidden: state.runs !== 'none' },
+        h('input', { type: 'checkbox', 'data-woken-externally-choice': 'true', checked: state.wokenExternally,
+          onchange: (event) => { state.wokenExternally = event.target.checked; persist(); showProgress(); } }),
+        ' Something else wakes this agent (Orchestra Bridge, the kit’s tools/wake, or the harness’s scheduler).'),
+      h('p', { class: 'small', 'data-no-bridge-watch': 'true', hidden: state.runs !== 'none' },
+        state.wokenExternally
+          ? 'AGENT.md omits the background watch loop because an external waker triggers each turn.'
+          : 'Without the Bridge, keep the background watch in AGENT.md running to receive work.'),
       setupText.osKind(state.os) === 'windows'
         ? h('p', { class: 'small muted', 'data-windows-policy': 'true' }, 'On Windows, if VS Code terminals hang or the agent gets no command output, see “Windows: VS Code terminals hang or show no output” in docs/ONBOARDING.md.')
         : null,
@@ -1744,7 +1753,7 @@ function setupDialog(ctx, source, { secret = null, certificate = null, created =
       h('p', { class: 'small' }, 'Pick the agent’s folder. Two small files are written there; neither holds the secret.'),
       saveFilesRow(),
       more(h('p', { class: 'small muted' }, 'It writes .orchestra/agent.json and .orchestra/AGENT.md and adds .orchestra/ to an existing .gitignore. Or paste this prompt into the agent’s own chat, opened in its folder; it does the same and puts the server address into your credential file:'),
-        h('div', { class: 'copy-row' }, copyButton(SETUP_PROMPT_LABEL, () => setupText.setupPrompt(payload, { role: state.role, certificate, bridgeServer, bridge: state.runs !== 'none', noproxy: state.noproxy }), { what: 'Setup prompt' })),
+        h('div', { class: 'copy-row' }, copyButton(SETUP_PROMPT_LABEL, () => setupText.setupPrompt(payload, { role: state.role, certificate, bridgeServer, bridge: state.runs !== 'none', noproxy: state.noproxy, wokenExternally: state.runs === 'none' && state.wokenExternally }), { what: 'Setup prompt' })),
         fileBlock(setupText.CONFIG_PATH, files()[0][1], folder, setupText.CONFIG_PATH),
         fileBlock(setupText.GUIDE_PATH, files()[1][1], folder, setupText.GUIDE_PATH)),
     ],
@@ -1810,7 +1819,7 @@ function setupDialog(ctx, source, { secret = null, certificate = null, created =
   async function saveRole(role) {
     state.role = role;
     if (dialog.wizard) {
-      dialog.wizard.prompt = setupText.setupPrompt(payload, { role: state.role, certificate, bridgeServer, bridge: state.runs !== 'none', noproxy: state.noproxy });
+      dialog.wizard.prompt = setupText.setupPrompt(payload, { role: state.role, certificate, bridgeServer, bridge: state.runs !== 'none', noproxy: state.noproxy, wokenExternally: state.runs === 'none' && state.wokenExternally });
     }
     persist();
     wizard.clearError();
@@ -1874,7 +1883,7 @@ function setupDialog(ctx, source, { secret = null, certificate = null, created =
     // Candidate 1112a: files() reads the current payload (kittrial-5bb.559), so the re-read agent's
     // agent.json and AGENT.md follow from the reassignment above; nothing to patch in place.
     if (dialog.wizard) {
-      dialog.wizard.prompt = setupText.setupPrompt(payload, { role: state.role, certificate, bridgeServer, bridge: state.runs !== 'none', noproxy: state.noproxy });
+      dialog.wizard.prompt = setupText.setupPrompt(payload, { role: state.role, certificate, bridgeServer, bridge: state.runs !== 'none', noproxy: state.noproxy, wokenExternally: state.runs === 'none' && state.wokenExternally });
     }
     if (!payload.coordinates.includes(pid)) {
       if (!(payload.coordinateGrantableProjects || []).includes(pid)) {
@@ -1894,7 +1903,7 @@ function setupDialog(ctx, source, { secret = null, certificate = null, created =
   // ---- moving between screens ----------------------------------------------------------------
   function persist() {
     touchKeepAlive();
-    writeWizardStorage({ agentId: payload.agentId, screen: state.screen, bridge: state.bridge, runs: state.runs, routeChosen: state.routeKnown, createOrder: state.createOrder, os: state.os, role: state.role, noproxy: state.noproxy });
+    writeWizardStorage({ agentId: payload.agentId, screen: state.screen, bridge: state.bridge, runs: state.runs, routeChosen: state.routeKnown, createOrder: state.createOrder, os: state.os, role: state.role, noproxy: state.noproxy, wokenExternally: state.wokenExternally });
   }
 
   // The badge counts the screens of the chosen path; the heading below it is the screen's one title
@@ -1903,8 +1912,15 @@ function setupDialog(ctx, source, { secret = null, certificate = null, created =
   function showProgress() {
     const list = plan();
     progress.textContent = `Step ${list.indexOf(state.screen) + 1} of ${list.length}`;
+    const wokenRow = [...screenNode.querySelectorAll('label')].find((l) => l.getAttribute('data-woken-externally-row') === 'true');
+    if (wokenRow) wokenRow.hidden = state.runs !== 'none';
     const watchHint = [...screenNode.querySelectorAll('p')].find((p) => p.getAttribute('data-no-bridge-watch') === 'true');
-    if (watchHint) watchHint.hidden = state.runs !== 'none';
+    if (watchHint) {
+      watchHint.hidden = state.runs !== 'none';
+      watchHint.textContent = state.wokenExternally
+        ? 'AGENT.md omits the background watch loop because an external waker triggers each turn.'
+        : 'Without the Bridge, keep the background watch in AGENT.md running to receive work.';
+    }
   }
 
   function render() {
