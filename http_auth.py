@@ -4062,6 +4062,12 @@ class Service:
         settled = note.get('settled')
         if not (settled is None or (isinstance(settled, dict) and settled.get('how') in self.NOTE_SETTLED)):
             return False
+        if 'due_at' in note:
+            from lane_state import due_moment
+            try:
+                due_moment(note['due_at'])
+            except ValueError:
+                return False
         if 'kind' in note:
             # A member note (kittrial-5bb.508): written inside one project, to its coordinator role, or back to
             # the one member whose thread it is. Any other shape is damage and reads as no note.
@@ -4187,6 +4193,7 @@ class Service:
         settled = note.get('settled')
         return {'id': note['id'], 'kind': 'member', 'project': note['to']['project'], 'thread': note['thread'],
                 'reply_to': note.get('reply_to'), 'created_at': note['created_at'], 'text': note['text'],
+                **({'due_at': note['due_at']} if 'due_at' in note else {}),
                 'from': {'kind': sender.get('kind') if sender.get('kind') in ('person', 'agent') else 'person',
                          'name': sender.get('name'), 'project': sender['project'],
                          'you': sender.get('kind') == 'person' and sender.get('user_id') == user_id},
@@ -4194,7 +4201,8 @@ class Service:
                 'settled': {'how': settled['how'], 'at': settled.get('at')} if settled else None,
                 'unread': note['to']['role'] == 'member' and settled is None}
 
-    def write_member_note(self, principal, project, text, reply_to, mode, *, throttle=True, allow_any_member=False):
+    def write_member_note(self, principal, project, text, reply_to, mode, *, throttle=True, allow_any_member=False,
+                          due_at=None):
         """Keep one member note in ``project`` (kittrial-5bb.508). Returns ``(note, dropped)``.
 
         ``mode='coordinators'``: a PERSON's session (never an agent's credential) holding contributor, coordinator
@@ -4268,6 +4276,8 @@ class Service:
                                  'installation': None}),
                     'text': text, 'reply_to': reply_to, 'thread': parent['thread'] if parent else None,
                     'created_at': now, 'settled': None}
+            if due_at is not None:
+                note['due_at'] = due_at
             note['thread'] = note['thread'] or note['id']
             settling = []
             if parent is not None and mode == 'member':
@@ -4351,7 +4361,8 @@ class Service:
             return any(n['id'] == note_id and n['to']['project'] == project_id and n['to'].get('role') == 'member'
                        and n['to'].get('user_id') == user_id for n in self._notes())
 
-    def write_note(self, principal, from_project, to_project, text, reply_to, linked, unlinked_sentence, *, persist=True):
+    def write_note(self, principal, from_project, to_project, text, reply_to, linked, unlinked_sentence, *,
+                   persist=True, due_at=None):
         """Keep one note from ``from_project``'s coordinator to ``to_project``'s coordinator role.
 
         The route holds CAP_COORDINATE in ``from_project`` and passes ``linked``, its live program-link check.
@@ -4395,6 +4406,8 @@ class Service:
                     'to': {'project': to_project, 'role': 'coordinator', 'installation': None},
                     'text': text, 'reply_to': reply_to, 'thread': parent['thread'] if parent else None,
                     'created_at': now, 'settled': None}
+            if due_at is not None:
+                note['due_at'] = due_at
             note['thread'] = note['thread'] or note['id']
             if parent is not None and parent['settled'] is None:
                 parent['settled'] = {'by': principal.user_id or getattr(principal, 'principal', None), 'actor': principal.actor, 'at': now, 'how': 'replied',

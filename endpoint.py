@@ -1749,13 +1749,15 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
             read_context = {}
             if action in ('work', 'wait', 'waiting') and args[:1] != ['summary']:
                 read_context['comment_authority'] = comment_contact_authority(root,path,operators,authority_config)
-                if (action == 'wait' and '--coordinator' in args) or (action == 'work' and args[:1] == ['lanes']) or action == 'waiting':
-                    store = authority_config.store if authority_config is not None else (root / 'http-state.json')
-                    try:
-                        import http_authority
-                        read_context['authority_state'] = http_authority.read_state(store)
-                    except Exception:
-                        read_context['authority_state'] = None
+                store = authority_config.store if authority_config is not None else (root / 'http-state.json')
+                try:
+                    import http_authority
+                    read_context['authority_state'] = http_authority.read_state(store)
+                except (OSError, ValueError, http_authority.AuthorityDenied):
+                    read_context['authority_state'] = None
+                read_context['attention_service'] = authority_config is not None and require_authority
+            if action == 'review':
+                read_context['comment_authority'] = comment_contact_authority(root,path,operators,authority_config)
             if action=='review' and authority_config is not None:
                 try:
                     import http_authority

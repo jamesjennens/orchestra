@@ -72,6 +72,45 @@ class NamedMoveTests(unittest.TestCase):
                 self.assertEqual(item.get('due_at'), t.iso(t.BASE_NOW) if named else None)
                 self.assertEqual(item.get('move_needs_triage', False), not named)
 
+    def test_review_start_attention_uses_delivery_even_with_only_an_invitation(self):
+        t = test_waits
+        row = t.make_task('pp-1', t.LANE_A)
+        began = t.BASE_NOW - timedelta(hours=5)
+        t.add_contribution(row, 'delivery', began)
+        t.add_review_record(row, 'invite', began + timedelta(minutes=1), t.LANE_A,
+                            dict(schema_version=1, operation='request-review', operation_id='invite',
+                                 task=row['id'], previous='delivery', contribution='delivery', reviewer=t.COORD))
+        def attention():
+            return work.queue([row], t.COORD, ['--attention'], operators=[t.COORD],
+                              now=t.BASE_NOW)['deadline_attention']['items']
+        [item] = attention()
+        self.assertIn('review-start-overdue', item['reasons'])
+        row['comments'].append(t.make_comment('start', 'Review started: delivery', t.OTHER,
+                                              began + timedelta(minutes=2)))
+        self.assertIn('review-start-overdue', attention()[0]['reasons'])
+        row['comments'].append(t.make_comment('actual-start', 'Review started: delivery', t.COORD,
+                                              began + timedelta(minutes=3)))
+        self.assertNotIn('review-start-overdue', attention()[0]['reasons'])
+
+    def test_overdue_move_stays_visible_with_holder_deferral(self):
+        t = test_waits
+        begun = t.BASE_NOW - timedelta(hours=5)
+        row = t.make_task('pp-1', t.LANE_A)
+        t.add_contribution(row, 'delivery', begun)
+        t.add_review_record(row, 'review', begun + timedelta(minutes=1), t.COORD,
+                            dict(schema_version=1, operation='request-changes', operation_id='review',
+                                 task=row['id'], previous='delivery', contribution='delivery',
+                                 items=[{'id': 'fix', 'text': 'Correct the input.'}],
+                                 next_actor_id=t.LANE_A, due_at=t.iso(t.BASE_NOW - timedelta(minutes=1))))
+        t.add_checkpoint(row, 'cp', t.BASE_NOW, with_provenance=True)
+        resume = t.iso(t.BASE_NOW + timedelta(hours=1))
+        t.add_lane_state(row, 'deferred', 'cp', t.BASE_NOW, state='working', waiting_on=None,
+                         not_before=resume, defer_reason='Waiting for the build window.')
+        result = work.queue([row], t.LANE_A, ['--attention'], operators=[t.COORD], now=t.BASE_NOW)
+        [item] = result['deadline_attention']['items']
+        self.assertEqual(item['reasons'], ['move-overdue'])
+        self.assertEqual(item['deferral'], {'until': resume, 'reason': 'Waiting for the build window.'})
+
 
 class CheckpointWaitTests(unittest.TestCase):
     def fixture(self, **changes):

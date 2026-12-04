@@ -99,7 +99,8 @@ REQUIRED_FIELDS = ('schema_version', 'task', 'state')
 #: rule. ``reason`` and ``about_task`` belong to ``needs-investigation`` only, ``job`` to
 #: ``waiting-on-own-job`` only, ``local_fact`` allows any state. The written record's field set is exactly
 #: these eleven (``job`` and ``local_fact`` are absent from older records; schema_version stays 1).
-OPTIONAL_FIELDS = ('checkpoint', 'waiting_on', 'expect_by', 'not_before', 'reason', 'about_task', 'job', 'local_fact')
+OPTIONAL_FIELDS = ('checkpoint', 'waiting_on', 'expect_by', 'not_before', 'reason', 'about_task', 'job', 'local_fact',
+                   'defer_reason')
 FIELDS = REQUIRED_FIELDS + OPTIONAL_FIELDS
 
 #: A ``not_before`` may be set at most this far ahead (kittrial-5bb.509): a wake time is
@@ -132,6 +133,18 @@ def parse_moment(value, label='expect_by'):
     if moment.tzinfo is None or moment.utcoffset() is None:
         raise ValueError('%s must carry a timezone offset or Z, so the wait can be aged: %r' % (label, value))
     return moment.astimezone(timezone.utc)
+
+
+def due_moment(value, label='due_at'):
+    """Validate a bounded deadline independently of any caller's clock."""
+    if not isinstance(value, str) or len(value) > 40 or not re.fullmatch(
+        r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})', value, re.ASCII
+    ):
+        raise ValueError('%s must be an ISO-8601 timestamp with an offset' % label)
+    try:
+        return parse_moment(value, label)
+    except (ValueError, OverflowError):
+        raise ValueError('%s must be an ISO-8601 timestamp with an offset' % label) from None
 
 
 def _waiting_on_problems(value):
@@ -338,6 +351,11 @@ def problems(payload, task, checkpoint=None, now=None, began=None):
                              % (name, state, FAULT_STATE))
     if 'local_fact' in payload:
         found.extend(local_fact_problems(payload['local_fact']))
+    if 'defer_reason' in payload:
+        if 'not_before' not in payload:
+            found.append('Invalid lane state: defer_reason needs not_before')
+        else:
+            found.extend(problem.replace('reason', 'defer_reason') for problem in _reason_problems(payload['defer_reason']))
     if 'expect_by' in payload:
         try:
             expected = parse_moment(payload['expect_by'])

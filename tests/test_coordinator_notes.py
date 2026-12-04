@@ -80,6 +80,54 @@ class NoteCase(LinkCase):
 
 class SendTests(NoteCase):
 
+    def test_program_attention_drops_an_area_that_loses_read_authority(self):
+        pat = self.tokens['pat']
+        membership = '/v1/projects/north/members/' + self.ids['pat']
+        self.assertEqual(200, self.request('PUT', membership, {'role': 'viewer'}, token=self.admin).status)
+        item = {'task': 'north-demo', 'due_at': now_iso(self.clock[0] - 1),
+                'reasons': ['move-overdue'], 'role': 'assignee', 'recipient': 'owner'}
+        path = '/v1/projects/prog/attention?scope=program'
+        reader = self.backend.deadline_snapshot
+
+        def snapshot(project, now, principal):
+            return {'items': [item], 'complete': True} if project == 'north' else reader(project, now, principal)
+
+        with patch.object(self.backend, 'deadline_snapshot', side_effect=snapshot):
+            visible = self.request('GET', path, token=pat)
+        self.assertEqual(200, visible.status)
+        self.assertEqual([item['task']], [row['task'] for row in visible.data['items']])
+
+        def revoke_during_read(project, now, principal):
+            if project == 'north':
+                self.assertEqual(200, self.request('DELETE', membership, token=self.admin).status)
+            return snapshot(project, now, principal)
+
+        with patch.object(self.backend, 'deadline_snapshot', side_effect=revoke_during_read):
+            lost = self.request('GET', path, token=pat)
+        self.assertEqual(200, lost.status)
+        self.assertEqual((lost.data['items'], lost.data['total'], lost.data['next_cursor']), ([], 0, None))
+
+    def test_overdue_note_attention_is_limited_to_live_addressees(self):
+        path = '/v1/projects/north/attention'
+        due_at = now_iso(self.clock[0] + 300)
+        made = self.request('POST', '/v1/projects/prog/notes',
+                            {'to_project': 'north', 'text': TEXT, 'due_at': due_at},
+                            token=self.tokens['cleo'], key='due-attention-note')
+        self.assertEqual(201, made.status, made.data)
+
+        def notes(token):
+            found = self.request('GET', path, token=token)
+            self.assertEqual(200, found.status, found.data)
+            return [item['note'] for item in found.data['items'] if 'note' in item]
+
+        self.assertEqual([], notes(self.tokens['nora']))
+        self.clock[0] += 301
+        self.assertEqual([made.data['id']], notes(self.tokens['nora']))
+        self.assertEqual([], notes(self.tokens['vera']))
+        self.assertEqual(200, self.request('POST', '/v1/projects/north/notes/%s/noted' % made.data['id'], {},
+                                          token=self.tokens['nora'], key='attention-note-settled').status)
+        self.assertEqual([], notes(self.tokens['nora']))
+
     def test_due_note_keeps_its_deadline_through_read_retry_and_settlement(self):
         due_at = now_iso(self.clock[0] + 300)
         payload = {'to_project': 'north', 'text': TEXT, 'due_at': due_at}

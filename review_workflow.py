@@ -114,9 +114,10 @@ EXTRA = {
 }
 #: Fields an operation accepts in addition to ``EXTRA``; each is optional and
 #: additive to the operation's exact legacy field set.
+MOVE_FIELDS = ('next_actor_id', 'due_at')
 OPTIONAL = {
     'contribute': {'follows'},
-    'request-changes': {'summary'},
+    'request-changes': {'summary', *MOVE_FIELDS},
     'request-review': {'summary'},
     'withdraw': {'disposition'},
     'resolve-item': {'disposition'},
@@ -125,8 +126,31 @@ OPTIONAL = {
     # never invents a digest (kittrial-5bb.10).
     'attest': {'sha256', 'bytes'},
     # The server-recorded basis of an approval (kittrial-5bb.515); see ``APPROVAL_BASIS``.
-    'approve': {'approval_basis'},
+    'approve': {'approval_basis', *MOVE_FIELDS},
 }
+
+
+def verdict_move_fields(payload):
+    """The optional operational fields of a verdict, validated on read and write."""
+    fields = {key: payload[key] for key in MOVE_FIELDS if key in payload}
+    if 'next_actor_id' in fields:
+        actor = fields['next_actor_id']
+        if not isinstance(actor, str) or not REVIEWER.fullmatch(actor):
+            raise ValueError('Invalid next_actor_id identity')
+    if 'due_at' in fields:
+        from lane_state import due_moment
+        due_moment(fields['due_at'])
+    return fields
+
+
+def check_verdict_recipient(operation, fields, assignee, coordinator_allowed):
+    recipient = fields.get('next_actor_id')
+    if recipient is None:
+        return
+    if operation == 'request-changes' and recipient != assignee:
+        raise ValueError('next_actor_id must be the current task assignee')
+    if operation == 'approve' and not coordinator_allowed(recipient):
+        raise ValueError('next_actor_id must be an active coordinator for this project')
 #: The operation values that write a NEW record shape (kittrial-5bb.94 item 3,
 #: extended by kittrial-5bb.10). Every one is refused unless the per-installation
 #: ``review_workflow_writes`` setting is on; the readers understand them either way.
@@ -664,6 +688,8 @@ def validate(p, task):
     if p['previous'] is not None:
         identity(p['previous'])
     op = p['operation']
+    if op in ('request-changes', 'approve'):
+        verdict_move_fields(p)
     if op == 'contribute':
         limited(p['repository'], 'repository'); limited(p['summary'], 'summary')
         for key in ('commit', 'base_commit'):
@@ -2402,7 +2428,7 @@ def projection(ordered, voids=None, invalid=None, refused=None, positions=None, 
                                  # The reviewer's additive request summary travels with
                                  # each item, so `review TASK` returns it in structured
                                  # form instead of only in raw history (item 4).
-                                 summary=p.get('summary'))
+                                 summary=p.get('summary'), **verdict_move_fields(p))
                     # Only a blocking item holds up approval; a note is recorded and
                     # stays visible, but never blocks (kittrial-5bb.94 item 2).
                     (notes if severity == 'note' else pending)[(cid, item['id'])] = entry
@@ -2668,6 +2694,8 @@ def projection(ordered, voids=None, invalid=None, refused=None, positions=None, 
     # let it through, taken from the record's own field and never read out of the summary. An approval written
     # before the field existed carries no such key, and the sentence in its summary is then plain text.
     basis = approving[0].get(APPROVAL_BASIS) if approved and approving else None
+    if approved and approving:
+        answer['approval_move'] = dict(source=str(approving[1]['id']), **verdict_move_fields(approving[0]))
     if isinstance(basis, str) and basis in APPROVAL_BASES:
         answer['approval_basis'] = {'basis': basis, 'text': APPROVAL_BASES[basis],
                                     'comment_id': str(approving[1]['id']), 'author': approving[1]['author'],
@@ -3150,7 +3178,7 @@ def open_review_requests_by(rows, actor, operators=None, journal=None):
 
 def execute(rows, task, actor, payload, run, operators=None, journal=None, review_writes=None,
             independent_approval=False, coordinator_writes=False, owners=None, verified_web_authority=False,
-            verifiers=None, identity_names=None):
+            verifiers=None, identity_names=None, move_coordinator=None):
     """Validate, CAS and append once; return receipt and projected review state.
 
     ``journal`` is the project directory holding the host-issued
@@ -3244,6 +3272,12 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, revie
                 shown='%s (%s)' % (name,assigned)
         raise ValueError('Only the current assigned owner may contribute/respond%s; resume or '
                          'handoff first' % ('; this task is assigned to '+shown if shown else ''))
+    if payload['operation'] in ('request-changes', 'approve'):
+        check_verdict_recipient(
+            payload['operation'], verdict_move_fields(payload), issue.get('assignee'),
+            move_coordinator or (lambda recipient: (verified_web_authority and recipient == actor)
+                                 or listed_operator_actor(recipient, operators, load_party_owners(owners)[0])),
+        )
     if payload['operation'] in ('request-changes', 'request-review', 'decline-review') and closed:
         raise ValueError('Reopen the closed task explicitly before requesting changes or a review')
     if payload['operation'] == 'withdraw':
