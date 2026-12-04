@@ -144,29 +144,61 @@ if 'sql-server' in args:
                 except ValueError:
                     return False
 
+            def _write_json_atomic(path, obj):
+                tmp = '%s.tmp.%d' % (path, os.getpid())
+                with open(tmp, 'w', encoding='utf-8') as f:
+                    f.write(json.dumps(obj))
+                os.replace(tmp, path)
+
+            def _read_monotonic_field(path, field):
+                try:
+                    with open(path, encoding='utf-8') as f:
+                        data = json.loads(f.read())
+                except (OSError, ValueError):
+                    return None
+                if not isinstance(data, dict):
+                    return None
+                val = data.get(field)
+                if val is None or isinstance(val, bool):
+                    return None
+                try:
+                    return float(val)
+                except (TypeError, ValueError):
+                    return None
+
             def _end_record(reason, marker_at):
-                # r6/r7/r8: rewrite the armed record with WHY the gate ended and
-                # the parentage at both ends, so an early exit names its own
-                # mechanism instead of leaving it to inference - a passing run's
-                # record shows reason 'ack'. r8 adds both raw facts the reason
-                # was derived from (marker seen, ack seen) and the marker's age,
-                # so 'bound-after-marker' with marker seen and no ack is exactly
-                # 'the SIGINT was sent and never handled'.
+                # r6/r7/r8/r9: rewrite the armed record atomically with WHY the
+                # gate ended and the parentage at both ends, so an early exit
+                # names its own mechanism instead of leaving it to inference -
+                # a passing run's record shows reason 'ack'. r8 adds both raw
+                # facts (marker seen, ack seen) and marker_age_at_end; r9 takes
+                # marker_at from the sender's published MONOTONIC timestamp in
+                # SIGINT_SENT_FLAG (not the fake's own observation time) and
+                # records marker_monotonic, ack_monotonic, and
+                # ack_after_marker_seconds so late observation neither extends
+                # the post-marker bound nor erodes the recorded delay.
+                now = time.monotonic()
+                if marker_at is None:
+                    marker_at = _read_monotonic_field(SIGINT_SENT_FLAG, 'sent_monotonic')
+                ack_at = _read_monotonic_field(SIGINT_ACK_FLAG, 'ack_monotonic')
                 gate_record['gate_end_reason'] = reason
                 gate_record['marker_seen_at_end'] = os.path.exists(SIGINT_SENT_FLAG)
                 gate_record['ack_seen_at_end'] = os.path.exists(SIGINT_ACK_FLAG)
+                gate_record['marker_monotonic'] = marker_at
+                gate_record['ack_monotonic'] = ack_at
                 gate_record['marker_age_at_end'] = (
-                    None if marker_at is None else round(time.monotonic() - marker_at, 3))
+                    None if marker_at is None else round(max(0.0, now - marker_at), 3))
+                gate_record['ack_after_marker_seconds'] = (
+                    None if (marker_at is None or ack_at is None)
+                    else round(ack_at - marker_at, 3))
                 gate_record['owner_state_at_end'] = (
                     'unconfigured' if owner_pid <= 0
                     else ('alive' if _owner_alive(owner_pid) else 'dead'))
                 gate_record['ppid_at_exit'] = os.getppid()
-                with open(GATE_ARMED_FLAG, 'w', encoding='utf-8') as f:
-                    f.write(json.dumps(gate_record))
-            with open(GATE_ARMED_FLAG, 'w', encoding='utf-8') as f:
-                f.write(json.dumps(gate_record))
+                _write_json_atomic(GATE_ARMED_FLAG, gate_record)
+            _write_json_atomic(GATE_ARMED_FLAG, gate_record)
             if gate_unbounded:
-                # kittrial-5bb.643 r6/r7/r8: load- AND lineage-independent window.
+                # kittrial-5bb.643 r6/r7/r8/r9: load- AND lineage-independent window.
                 # r5 keyed the leak-break on getppid(); koopa then produced a
                 # clean exit before the SIGINT with the runner still alive,
                 # so the fake's parentage is an environment detail the gate
@@ -190,12 +222,14 @@ if 'sql-server' in args:
                 # runner had inherited SIG_IGN for SIGINT from a background
                 # start - now closes the window on a clock of its own and the
                 # record names it, instead of the 300 s stop deadline being
-                # the only thing left to end the run.
+                # the only thing left to end the run. r9 anchors that clock to
+                # the sender's atomically published sent_monotonic timestamp
+                # (never the fake's own late observation time).
                 marker_at = None
                 bound_expired = False
                 while not os.path.exists(SIGINT_ACK_FLAG) and (owner_pid <= 0 or _owner_alive(owner_pid)):
-                    if marker_at is None and os.path.exists(SIGINT_SENT_FLAG):
-                        marker_at = time.monotonic()
+                    if marker_at is None:
+                        marker_at = _read_monotonic_field(SIGINT_SENT_FLAG, 'sent_monotonic')
                     if (marker_at is not None and gate_after_marker > 0
                             and time.monotonic() - marker_at >= gate_after_marker):
                         bound_expired = True
@@ -213,8 +247,8 @@ if 'sql-server' in args:
                 gate_until = time.monotonic() + gate_seconds
                 marker_at = None
                 while not os.path.exists(SIGINT_ACK_FLAG) and time.monotonic() < gate_until:
-                    if marker_at is None and os.path.exists(SIGINT_SENT_FLAG):
-                        marker_at = time.monotonic()
+                    if marker_at is None:
+                        marker_at = _read_monotonic_field(SIGINT_SENT_FLAG, 'sent_monotonic')
                     time.sleep(0.02)
                 _end_record('ack' if os.path.exists(SIGINT_ACK_FLAG) else 'bound', marker_at)
             time.sleep(ignore_sigterm)
@@ -440,10 +474,8 @@ def sigint_late_exit_note(root, dolt_pid, err, runner_state=None):
     if 'was stopped while its temporary Dolt was being stopped' in err:
         return ''
     clean = (Path(root) / 'fake-dolt-clean-exit.flag').is_file()
-    armed = Path(root) / 'fake-dolt-gate-armed.flag'
-    armed_text = (armed.read_text(encoding='utf-8').strip()
-                  if armed.is_file() else 'no-armed-record')
-    return (' [kittrial-5bb.643 r2/r5/r6/r7/r8 late-exit shape: stderr has no stop-window notice, '
+    armed_text = gate_armed_text(root)
+    return (' [kittrial-5bb.643 r2/r5/r6/r7/r8/r9 late-exit shape: stderr has no stop-window notice, '
             'so the restore never acknowledged the SIGINT inside its stop window; '
             'the stop completed and the runner ran on (10 s .review-writes.lock wait, '
             'exit 3) (fake clean-exit flag=%s, fake pid alive=%s, gate record=%s, '
@@ -452,14 +484,99 @@ def sigint_late_exit_note(root, dolt_pid, err, runner_state=None):
                runner_sigint_record(root)))
 
 
-# kittrial-5bb.643 r8: how long the unbounded gate keeps waiting once the test
-# has SENT the signal. The pins' own patience is 90 s from the send; a window
-# that closes 40 s after the marker, plus the fake's 3.5 s linger and the
-# restore's exit, fails NAMED around 45 s - well inside the patience - and
-# never as the runner's 300 s stop deadline running past it.
+# kittrial-5bb.643 r8/r9: the pins' outer communicate() patience is 90 s from
+# the send. A missing-ack run must close the post-marker gate, complete the
+# fake's 3.5 s linger, and finish restore-new's post-stop shutdown (including
+# the 10 s .review-writes.lock wait on --restore-http-state) BEFORE that outer
+# wait fires. The maximum accepted post-marker bound is derived independently
+# from the outer wait minus shutdown headroom, never from
+# GATE_AFTER_MARKER_SECONDS itself, so raising GATE_AFTER_MARKER_SECONDS (e.g.
+# to 110 s) cannot silently raise the check that pins it.
+SIGINT_OUTER_WAIT_SECONDS = 90.0
+SIGINT_SHUTDOWN_HEADROOM_SECONDS = 30.0
+SIGINT_MAX_GATE_AFTER_MARKER_SECONDS = (
+    SIGINT_OUTER_WAIT_SECONDS - SIGINT_SHUTDOWN_HEADROOM_SECONDS
+)
 GATE_AFTER_MARKER_SECONDS = 40.0
 
 RUNNER_SIGINT_RECORD = 'fake-dolt-runner-sigint.json'
+
+
+def write_json_atomic(path, payload):
+    """Write a complete JSON document atomically via temp file + os.replace."""
+    target = Path(path)
+    tmp = target.with_name('%s.tmp.%d.%d' % (target.name, os.getpid(), threading.get_ident()))
+    tmp.write_text(json.dumps(payload), encoding='utf-8')
+    os.replace(tmp, target)
+
+
+def write_sigint_sent_marker(root, sent_monotonic=None):
+    """kittrial-5bb.643 r9: atomically publish the sender's MONOTONIC timestamp."""
+    mono = time.monotonic() if sent_monotonic is None else float(sent_monotonic)
+    record = {
+        'pid': os.getpid(),
+        'sent_monotonic': mono,
+        'sent_wall': time.time(),
+    }
+    write_json_atomic(Path(root) / 'fake-dolt-sigint-sent.flag', record)
+    return record
+
+
+def write_sigint_ack(root, pid=None, ack_monotonic=None):
+    """kittrial-5bb.643 r9: atomically publish a monotonic SIGINT ack record."""
+    mono = time.monotonic() if ack_monotonic is None else float(ack_monotonic)
+    record = {
+        'pid': os.getpid() if pid is None else int(pid),
+        'ack_monotonic': mono,
+    }
+    write_json_atomic(Path(root) / 'fake-dolt-sigint-ack.flag', record)
+    return record
+
+
+def read_sigint_ack(root):
+    """kittrial-5bb.643 r9: read the runner's atomic JSON SIGINT ack record."""
+    path = Path(root) / 'fake-dolt-sigint-ack.flag'
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    val = data.get('ack_monotonic')
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        data['ack_monotonic'] = float(val)
+    except (TypeError, ValueError):
+        return None
+    return data
+
+
+def gate_armed_text(root):
+    """Return the armed gate record text for named diagnostics."""
+    armed = Path(root) / 'fake-dolt-gate-armed.flag'
+    return (armed.read_text(encoding='utf-8').strip()
+            if armed.is_file() else 'no-armed-record')
+
+
+def is_armed_gate_record_valid(armed, expected_pid, max_after_marker=SIGINT_MAX_GATE_AFTER_MARKER_SECONDS):
+    """kittrial-5bb.643 r4/r5/r8/r9: validate an armed gate record against an independent budget."""
+    if not isinstance(armed, dict) or armed.get('pid') != int(expected_pid):
+        return False
+    bound = armed.get('gate_seconds')
+    after_marker = armed.get('gate_after_marker_seconds')
+    if bound == 'unbounded':
+        try:
+            val = float(after_marker)
+        except (TypeError, ValueError):
+            return False
+        return 0.0 < val <= float(max_after_marker)
+    try:
+        return float(bound) > 0.0
+    except (TypeError, ValueError):
+        return False
 
 # kittrial-5bb.643 r8: every SIGINT runner starts with this, right after
 # ``root`` is bound and before anything restores. A process started as a
@@ -715,8 +832,29 @@ class OfficeRuntimeMixin:
         if proc.stderr is not None:
             proc.stderr.close()
 
+    def assert_sigint_gate_budget(self, after_marker=GATE_AFTER_MARKER_SECONDS,
+                                  outer_wait=SIGINT_OUTER_WAIT_SECONDS,
+                                  headroom=SIGINT_SHUTDOWN_HEADROOM_SECONDS):
+        """kittrial-5bb.643 r9: pin the post-marker gate bound independently of its own constant."""
+        max_bound = float(outer_wait) - float(headroom)
+        self.assertGreater(float(after_marker), 0.0,
+                           'post-marker gate bound must be positive (kittrial-5bb.643 r9 budget pin): %r'
+                           % (after_marker,))
+        self.assertLessEqual(
+            float(after_marker), max_bound,
+            'post-marker gate bound (%s s) exceeds the independent ceiling (%s s = %s s outer wait '
+            '- %s s shutdown headroom; kittrial-5bb.643 r9 budget pin)'
+            % (after_marker, max_bound, outer_wait, headroom))
+
+    def resume_and_kill_fake_dolt(self, pid):
+        try:
+            os.kill(pid, signal.SIGCONT)
+        except OSError:
+            pass
+        self.kill_fake_dolt(pid)
+
     def communicate_named(self, proc, timeout, what, dolt_pid, runner_state):
-        """kittrial-5bb.643 r8: the test's own patience expires as a NAMED failure.
+        """kittrial-5bb.643 r8/r9: the test's own patience expires as a NAMED failure.
 
         A ``TimeoutExpired`` out of ``communicate`` is a bare traceback (the r7
         hang shape: nothing said why). Here it becomes a failure that carries the
@@ -728,12 +866,11 @@ class OfficeRuntimeMixin:
         try:
             return proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
-            gate_armed = self.root / 'fake-dolt-gate-armed.flag'
-            self.fail('%s did not exit within %d s of SIGINT (kittrial-5bb.643 r8 named patience): '
+            self.fail('%s did not exit within %g s of SIGINT (kittrial-5bb.643 r8/r9 named patience): '
                       'gate record=%s; fake pid alive=%s; runner signal state before the send=%s; '
                       'runner signal state now=%s; runner SIGINT record=%s; flags=%r'
                       % (what, timeout,
-                         gate_armed.read_text(encoding='utf-8').strip() if gate_armed.is_file() else 'no-armed-record',
+                         gate_armed_text(self.root),
                          pid_alive(dolt_pid), runner_state, signal_state(proc.pid),
                          runner_sigint_record(self.root),
                          sorted(p.name for p in self.root.glob('fake-dolt-*'))))
@@ -1426,6 +1563,11 @@ except admin.TerminatedBySignal as exc:
         # signal ends the window on its own clock and the record names it;
         # (3) the test's patience expires named, carrying the gate record and
         # the runner's kernel signal state read just before the send.
+        # r9: pin the post-marker gate bound independently of its own constant
+        # (so raising GATE_AFTER_MARKER_SECONDS fails immediately rather than
+        # widening the check), and anchor both gate deadline and ack delay to
+        # atomically published MONOTONIC timestamps.
+        self.assert_sigint_gate_budget(GATE_AFTER_MARKER_SECONDS)
         self.set_fake_dolt_behavior(ignore_sigterm_seconds=3.5, sigint_gate_seconds='unbounded',
                                     gate_owner_pid=os.getpid(),
                                     gate_after_marker_seconds=GATE_AFTER_MARKER_SECONDS)
@@ -1451,24 +1593,26 @@ except admin.TerminatedBySignal as exc:
         self.addCleanup(restore_backup_status)
 
         runner = self.base / 'run_sigint_stop.py'
-        runner.write_text('''import json, os, sys
+        runner.write_text('''import json, os, sys, time
 from pathlib import Path
 from unittest import mock
 sys.path.insert(0, %r)
 import admin
 import office_dolt
 root = %r
-%s# kittrial-5bb.643 r7: the restore acknowledges the SIGINT exactly where it
-# receives it - the KeyboardInterrupt unwinding the Dolt stop call - so the
-# ack flag is written there and nowhere else; the fake's gate releases only
-# on this, never on the test's sent marker.
+%s# kittrial-5bb.643 r7/r9: the restore acknowledges the SIGINT exactly where it
+# receives it - the KeyboardInterrupt unwinding the Dolt stop call - publishing
+# its own MONOTONIC timestamp atomically; the fake's gate releases only on this,
+# never on the test's sent marker.
 ack_flag = Path(root) / 'fake-dolt-sigint-ack.flag'
 _real_stop = office_dolt.stop_process
 def _ack_stop(child, deadline):
     try:
         return _real_stop(child, deadline)
     except KeyboardInterrupt:
-        ack_flag.write_text(str(os.getpid()), encoding='utf-8')
+        tmp = ack_flag.with_name(ack_flag.name + '.tmp.%%d' %% os.getpid())
+        tmp.write_text(json.dumps({'pid': os.getpid(), 'ack_monotonic': time.monotonic()}), encoding='utf-8')
+        os.replace(tmp, ack_flag)
         raise
 def fake_add(r, name, **kw):
     (r / 'projects' / name).mkdir(parents=True, exist_ok=True)
@@ -1494,29 +1638,20 @@ with mock.patch.object(admin, 'add_project', side_effect=fake_add), \\
         gate_armed = self.root / 'fake-dolt-gate-armed.flag'
 
         def stop_window_armed():
-            # kittrial-5bb.643 r4/r5: the stop window counts as open only when
-            # the fake that announced it (sigterm flag pid) also confirmed its
-            # gate is armed with a positive or unbounded bound; a defeated or
-            # stale fixture fails here, named, instead of discarding SIGINT on
-            # an exited child. r8: an unbounded gate must also publish its
-            # post-marker bound (positive and no larger than the constant the
-            # pins set), so a fixture that could hold the window for the whole
-            # patience again is refused here, by name.
+            # kittrial-5bb.643 r4/r5/r8/r9: the stop window counts as open only
+            # when the fake that announced it (sigterm flag pid) also confirmed
+            # its gate is armed within the independent post-marker ceiling
+            # (SIGINT_MAX_GATE_AFTER_MARKER_SECONDS), never self-referentially
+            # against GATE_AFTER_MARKER_SECONDS.
             pid_text = (sigterm_flag.read_text(encoding='utf-8').strip()
                         if sigterm_flag.is_file() else '')
-            if not pid_text:
-                return False
-            if not gate_armed.is_file():
+            if not pid_text or not gate_armed.is_file():
                 return False
             try:
                 armed = json.loads(gate_armed.read_text(encoding='utf-8'))
             except ValueError:
                 return False
-            bound = armed.get('gate_seconds')
-            after_marker = armed.get('gate_after_marker_seconds')
-            return (armed.get('pid') == int(pid_text)
-                    and (bound == 'unbounded' or float(bound or 0) > 0)
-                    and (bound != 'unbounded' or 0 < float(after_marker or 0) <= GATE_AFTER_MARKER_SECONDS))
+            return is_armed_gate_record_valid(armed, int(pid_text))
 
         def gate_failure_note():
             behavior_file = self.root / 'fake-dolt-behavior.json'
@@ -1561,12 +1696,12 @@ with mock.patch.object(admin, 'add_project', side_effect=fake_add), \\
         self.assertFalse(runner_state.get('sigint_ignored'),
                          'the restore has SIGINT ignored at the kernel level (%r): the signal '
                          'would be discarded, no ack would follow, and the gate would hold '
-                         '(kittrial-5bb.643 r7 hang shape; runner SIGINT record=%r)'
-                         % (runner_state, runner_sigint_record(self.root)))
+                         '(kittrial-5bb.643 r7 hang shape; runner SIGINT record=%r; gate record=%s)'
+                         % (runner_state, runner_sigint_record(self.root), gate_armed_text(self.root)))
+        sent_monotonic = time.monotonic()
         proc.send_signal(signal.SIGINT)
-        sigint_sent = self.root / 'fake-dolt-sigint-sent.flag'
-        sigint_sent.write_text(str(time.time()), encoding='utf-8')
-        _, err = self.communicate_named(proc, 90, 'the restore', dolt_pid, runner_state)
+        sent_record = write_sigint_sent_marker(self.root, sent_monotonic=sent_monotonic)
+        _, err = self.communicate_named(proc, SIGINT_OUTER_WAIT_SECONDS, 'the restore', dolt_pid, runner_state)
         self.assertEqual(proc.returncode, 130, 'expected SIGINT exit 130, got %r (stderr=%r)%s'
                          % (proc.returncode, err,
                             sigint_late_exit_note(self.root, dolt_pid, err, runner_state)))
@@ -1591,26 +1726,34 @@ with mock.patch.object(admin, 'add_project', side_effect=fake_add), \\
         self.assertEqual(self.state_path.read_bytes(), before_http)
         self.assertTrue(wait_for(lambda: not pid_alive(dolt_pid), timeout=8))
         self.assertEqual(list(self.root.glob('.restore-dolt-*.log')), [])
-        # kittrial-5bb.643 r7: the gate must have ended on the restore's
-        # acknowledgment, not on the sent marker - the whole r7 handshake.
+        # kittrial-5bb.643 r7/r8/r9: the gate must have ended on the restore's
+        # acknowledgment, with monotonic timestamps proving the ack arrived
+        # inside the independent post-marker budget.
         gate_final = json.loads(gate_armed.read_text(encoding='utf-8'))
         self.assertEqual(gate_final.get('gate_end_reason'), 'ack',
                          "stop-window gate ended without the restore's SIGINT acknowledgment "
                          '(kittrial-5bb.643 r7 handshake): %r' % (gate_final,))
-        self.assertTrue((self.root / 'fake-dolt-sigint-ack.flag').is_file(),
-                        'the restore never wrote its SIGINT ack (kittrial-5bb.643 r7 handshake)')
-        # kittrial-5bb.643 r8: the record now carries the raw facts and the
-        # marker's age. On immediate delivery the ack can beat the fake's next
-        # poll of the sent marker (marker_age_at_end is None), which is faster
-        # than the bound; whenever the fake did see the marker first, the ack
-        # must still have arrived inside the post-marker bound.
+        ack_record = read_sigint_ack(self.root)
+        self.assertIsNotNone(ack_record,
+                             'the restore never wrote a monotonic SIGINT ack (kittrial-5bb.643 r7/r9 handshake)')
+        self.assertEqual(ack_record.get('pid'), proc.pid)
+        ack_delay = ack_record['ack_monotonic'] - sent_record['sent_monotonic']
+        self.assertGreaterEqual(ack_delay, 0.0)
+        self.assertLess(ack_delay, GATE_AFTER_MARKER_SECONDS,
+                        'ack arrived after the post-marker bound (kittrial-5bb.643 r9): delay=%.3f gate=%r'
+                        % (ack_delay, gate_final))
+        self.assertLess(ack_delay, SIGINT_MAX_GATE_AFTER_MARKER_SECONDS,
+                        'ack arrived after the independent ceiling (kittrial-5bb.643 r9): delay=%.3f gate=%r'
+                        % (ack_delay, gate_final))
         self.assertTrue(gate_final.get('ack_seen_at_end'),
                         'gate record lacks ack fact (kittrial-5bb.643 r8 record): %r' % (gate_final,))
+        self.assertEqual(gate_final.get('ack_monotonic'), ack_record['ack_monotonic'],
+                         'gate record ack_monotonic must match runner ack (kittrial-5bb.643 r9): %r' % (gate_final,))
         self.assertIn('marker_seen_at_end', gate_final,
                       'gate record lacks marker_seen_at_end key (kittrial-5bb.643 r8 record): %r' % (gate_final,))
-        if gate_final.get('marker_age_at_end') is not None:
-            self.assertLess(float(gate_final['marker_age_at_end']), GATE_AFTER_MARKER_SECONDS,
-                            'ack arrived after the post-marker bound (kittrial-5bb.643 r8): %r' % (gate_final,))
+        if gate_final.get('marker_monotonic') is not None:
+            self.assertEqual(gate_final['marker_monotonic'], sent_record['sent_monotonic'],
+                             'gate record must anchor to sent_monotonic (kittrial-5bb.643 r9): %r' % (gate_final,))
 
         # Clear degraded backup-status before plain restore-new check so expected stderr is exact.
         restore_backup_status()
@@ -1631,21 +1774,23 @@ with mock.patch.object(admin, 'add_project', side_effect=fake_add), \\
                                     gate_owner_pid=os.getpid(),
                                     gate_after_marker_seconds=GATE_AFTER_MARKER_SECONDS)
         runner_plain = self.base / 'run_sigint_stop_plain.py'
-        runner_plain.write_text('''import json, os, sys
+        runner_plain.write_text('''import json, os, sys, time
 from pathlib import Path
 from unittest import mock
 sys.path.insert(0, %r)
 import admin
 import office_dolt
 root = %r
-%s# kittrial-5bb.643 r7: same acknowledgment handshake as the first runner.
+%s# kittrial-5bb.643 r7/r9: same atomic monotonic acknowledgment handshake as the first runner.
 ack_flag = Path(root) / 'fake-dolt-sigint-ack.flag'
 _real_stop = office_dolt.stop_process
 def _ack_stop(child, deadline):
     try:
         return _real_stop(child, deadline)
     except KeyboardInterrupt:
-        ack_flag.write_text(str(os.getpid()), encoding='utf-8')
+        tmp = ack_flag.with_name(ack_flag.name + '.tmp.%%d' %% os.getpid())
+        tmp.write_text(json.dumps({'pid': os.getpid(), 'ack_monotonic': time.monotonic()}), encoding='utf-8')
+        os.replace(tmp, ack_flag)
         raise
 def fake_add(r, name, **kw):
     (r / 'projects' / name).mkdir(parents=True, exist_ok=True)
@@ -1674,17 +1819,17 @@ with mock.patch.object(admin, 'add_project', side_effect=fake_add), \\
                           'second temporary Dolt died before the marker handshake '
                           '(kittrial-5bb.643 r5 shape)'
                           % proc2.returncode)
-        # kittrial-5bb.643 r8: same deliverability check and named patience as phase 1.
+        # kittrial-5bb.643 r8/r9: same deliverability check (carrying armed gate record) and named patience as phase 1.
         runner_state2 = signal_state(proc2.pid)
         self.assertFalse(runner_state2.get('sigint_ignored'),
                          'the second restore has SIGINT ignored at the kernel level (%r): the signal '
                          'would be discarded, no ack would follow, and the gate would hold '
-                         '(kittrial-5bb.643 r7 hang shape; runner SIGINT record=%r)'
-                         % (runner_state2, runner_sigint_record(self.root)))
+                         '(kittrial-5bb.643 r7 hang shape; runner SIGINT record=%r; gate record=%s)'
+                         % (runner_state2, runner_sigint_record(self.root), gate_armed_text(self.root)))
+        sent_monotonic2 = time.monotonic()
         proc2.send_signal(signal.SIGINT)
-        sigint_sent2 = self.root / 'fake-dolt-sigint-sent.flag'
-        sigint_sent2.write_text(str(time.time()), encoding='utf-8')
-        _, err2 = self.communicate_named(proc2, 90, 'the second restore', dolt_pid2, runner_state2)
+        sent_record2 = write_sigint_sent_marker(self.root, sent_monotonic=sent_monotonic2)
+        _, err2 = self.communicate_named(proc2, SIGINT_OUTER_WAIT_SECONDS, 'the second restore', dolt_pid2, runner_state2)
         self.assertEqual(proc2.returncode, 130, 'expected SIGINT exit 130, got %r (stderr=%r)%s'
                          % (proc2.returncode, err2,
                             sigint_late_exit_note(self.root, dolt_pid2, err2, runner_state2)))
@@ -1695,21 +1840,36 @@ with mock.patch.object(admin, 'add_project', side_effect=fake_add), \\
         )
         self.assertNotIn('()', err2)
         self.assertTrue(wait_for(lambda: not pid_alive(dolt_pid2), timeout=8))
-        # kittrial-5bb.643 r7/r8: same handshake check as phase 1, raw facts included.
+        # kittrial-5bb.643 r7/r8/r9: same handshake and monotonic ack check as phase 1.
         gate_final2 = json.loads(gate_armed.read_text(encoding='utf-8'))
         self.assertEqual(gate_final2.get('gate_end_reason'), 'ack',
                          "second stop-window gate ended without the restore's SIGINT "
                          'acknowledgment (kittrial-5bb.643 r7 handshake): %r' % (gate_final2,))
+        ack_record2 = read_sigint_ack(self.root)
+        self.assertIsNotNone(ack_record2,
+                             'the second restore never wrote a monotonic SIGINT ack (kittrial-5bb.643 r7/r9 handshake)')
+        self.assertEqual(ack_record2.get('pid'), proc2.pid)
+        ack_delay2 = ack_record2['ack_monotonic'] - sent_record2['sent_monotonic']
+        self.assertGreaterEqual(ack_delay2, 0.0)
+        self.assertLess(ack_delay2, GATE_AFTER_MARKER_SECONDS,
+                        'second ack arrived after the post-marker bound (kittrial-5bb.643 r9): delay=%.3f gate=%r'
+                        % (ack_delay2, gate_final2))
+        self.assertLess(ack_delay2, SIGINT_MAX_GATE_AFTER_MARKER_SECONDS,
+                        'second ack arrived after the independent ceiling (kittrial-5bb.643 r9): delay=%.3f gate=%r'
+                        % (ack_delay2, gate_final2))
         self.assertTrue(gate_final2.get('ack_seen_at_end'),
                         'second gate record lacks ack fact (kittrial-5bb.643 r8 record): %r'
                         % (gate_final2,))
+        self.assertEqual(gate_final2.get('ack_monotonic'), ack_record2['ack_monotonic'],
+                         'second gate record ack_monotonic must match runner ack (kittrial-5bb.643 r9): %r'
+                         % (gate_final2,))
         self.assertIn('marker_seen_at_end', gate_final2,
                       'second gate record lacks marker_seen_at_end key (kittrial-5bb.643 r8 record): %r'
                       % (gate_final2,))
-        if gate_final2.get('marker_age_at_end') is not None:
-            self.assertLess(float(gate_final2['marker_age_at_end']), GATE_AFTER_MARKER_SECONDS,
-                            'second ack arrived after the post-marker bound (kittrial-5bb.643 r8): %r'
-                            % (gate_final2,))
+        if gate_final2.get('marker_monotonic') is not None:
+            self.assertEqual(gate_final2['marker_monotonic'], sent_record2['sent_monotonic'],
+                             'second gate record must anchor to sent_monotonic (kittrial-5bb.643 r9): %r'
+                             % (gate_final2,))
 
     def test_pin_sigint_delayed_after_marker_still_lands_in_open_stop_window(self):
         """r7 NOTE: SIGINT whose delivery is delayed past the sent marker still lands inside the open stop window."""
@@ -1735,6 +1895,12 @@ with mock.patch.object(admin, 'add_project', side_effect=fake_add), \\
         # be delivered - a second way to hang. The helper now counts the 15 s
         # from the sent marker itself (gated on the armed record), so the
         # delay is 'after the marker' on every host, however slow the restore.
+        # r9: pin the post-marker bound independently, publish complete atomic
+        # MONOTONIC timestamps for both the sent marker and the runner's ack,
+        # and measure the delayed delivery against the runner's own ack
+        # timestamp so late observation by a paused fake Dolt neither erodes
+        # the delay floor nor extends the post-marker bound.
+        self.assert_sigint_gate_budget(GATE_AFTER_MARKER_SECONDS)
         self.set_fake_dolt_behavior(ignore_sigterm_seconds=3.5, sigint_gate_seconds='unbounded',
                                     gate_owner_pid=os.getpid(),
                                     gate_after_marker_seconds=GATE_AFTER_MARKER_SECONDS)
@@ -1746,33 +1912,43 @@ sys.path.insert(0, %r)
 import admin
 import office_dolt
 root = %r
-%s# kittrial-5bb.643 r7: same acknowledgment handshake as the other runners -
-# the ack is written where the KeyboardInterrupt unwinds the Dolt stop.
+%s# kittrial-5bb.643 r7/r9: same atomic monotonic acknowledgment handshake as the
+# other runners - the ack is written where KeyboardInterrupt unwinds the Dolt stop.
 ack_flag = Path(root) / 'fake-dolt-sigint-ack.flag'
 _real_stop = office_dolt.stop_process
 def _ack_stop(child, deadline):
     try:
         return _real_stop(child, deadline)
     except KeyboardInterrupt:
-        ack_flag.write_text(str(os.getpid()), encoding='utf-8')
+        tmp = ack_flag.with_name(ack_flag.name + '.tmp.%%d' %% os.getpid())
+        tmp.write_text(json.dumps({'pid': os.getpid(), 'ack_monotonic': time.monotonic()}), encoding='utf-8')
+        os.replace(tmp, ack_flag)
         raise
-# kittrial-5bb.643 r7/r8: hold SIGINT kernel-pending in every thread (the
+# kittrial-5bb.643 r7/r8/r9: hold SIGINT kernel-pending in every thread (the
 # helper below inherits the blocked mask), then release it DELAY_SECONDS
-# after the test's SENT marker - delivery genuinely after the marker, not a
-# handler-side sleep, which would freeze the restore's own progress and hide
-# the window-closing race this pin exists to expose. r8: the count used to
-# start at the runner's start, which a slow restore could outlive (helper
-# gone, SIGINT still blocked, signal never deliverable); it now starts at the
-# marker, gated on the armed record so a stale marker cleared at the fake's
-# startup can never trigger it.
+# after the sender's published sent_monotonic timestamp in SIGINT_SENT_FLAG -
+# delivery genuinely after the marker, not a handler-side sleep, which would
+# freeze the restore's own progress and hide the window-closing race.
 DELAY_SECONDS = 15.0
 armed_flag = Path(root) / 'fake-dolt-gate-armed.flag'
 sent_flag = Path(root) / 'fake-dolt-sigint-sent.flag'
 def _release_sigint():
     until = time.monotonic() + 120.0
-    while time.monotonic() < until and not (armed_flag.exists() and sent_flag.exists()):
+    sent_mono = None
+    while time.monotonic() < until:
+        if armed_flag.exists() and sent_flag.exists():
+            try:
+                sent_mono = float(json.loads(sent_flag.read_text(encoding='utf-8'))['sent_monotonic'])
+                break
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
         time.sleep(0.05)
-    time.sleep(DELAY_SECONDS)
+    if sent_mono is not None:
+        remaining = (sent_mono + DELAY_SECONDS) - time.monotonic()
+        if remaining > 0:
+            time.sleep(remaining)
+    else:
+        time.sleep(DELAY_SECONDS)
     signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT})
 signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
 threading.Thread(target=_release_sigint, daemon=True).start()
@@ -1808,12 +1984,7 @@ with mock.patch.object(admin, 'add_project', side_effect=fake_add), \\
                 armed = json.loads(gate_armed.read_text(encoding='utf-8'))
             except ValueError:
                 return False
-            bound = armed.get('gate_seconds')
-            after_marker = armed.get('gate_after_marker_seconds')
-            # r8: same post-marker bound requirement as the other pins.
-            return (armed.get('pid') == int(pid_text)
-                    and (bound == 'unbounded' or float(bound or 0) > 0)
-                    and (bound != 'unbounded' or 0 < float(after_marker or 0) <= GATE_AFTER_MARKER_SECONDS))
+            return is_armed_gate_record_valid(armed, int(pid_text))
 
         self.assertTrue(wait_for(stop_window_armed, timeout=90),
                         'delayed-delivery temporary Dolt did not arm its stop-window gate '
@@ -1829,25 +2000,26 @@ with mock.patch.object(admin, 'add_project', side_effect=fake_add), \\
                           'the delayed-delivery restore exited before SIGINT was sent (%r); '
                           'with an unbounded ack gate the stop window cannot close first '
                           '(kittrial-5bb.643 r7 shape)' % proc.returncode)
-        # kittrial-5bb.643 r8: here SIGINT is blocked on purpose (the delay), so
-        # the deliverability check is 'caught by the runner's handler and not
-        # ignored' - the handler is the one the preamble installed.
+        # kittrial-5bb.643 r8/r9: here SIGINT is blocked on purpose (the delay),
+        # so the deliverability check is 'caught by the runner's handler and not
+        # ignored'; the refusal also carries the armed gate record.
         runner_state = signal_state(proc.pid)
         self.assertFalse(runner_state.get('sigint_ignored'),
                          'the delayed-delivery restore has SIGINT ignored at the kernel level (%r): '
                          'the signal would be discarded once unblocked, no ack would follow, and the gate '
-                         'would hold (kittrial-5bb.643 r7 hang shape; runner SIGINT record=%r)'
-                         % (runner_state, runner_sigint_record(self.root)))
+                         'would hold (kittrial-5bb.643 r7 hang shape; runner SIGINT record=%r; gate record=%s)'
+                         % (runner_state, runner_sigint_record(self.root), gate_armed_text(self.root)))
         self.assertTrue(runner_state.get('sigint_caught') and runner_state.get('sigint_blocked'),
                         'the delayed-delivery runner should hold SIGINT caught and blocked before the '
                         'send (kittrial-5bb.643 r7 ordering): %r' % (runner_state,))
+        sent_monotonic = time.monotonic()
         proc.send_signal(signal.SIGINT)
-        sigint_sent = self.root / 'fake-dolt-sigint-sent.flag'
-        sigint_sent.write_text(str(time.time()), encoding='utf-8')
+        sent_record = write_sigint_sent_marker(self.root, sent_monotonic=sent_monotonic)
         # The delivery is released by the runner's helper thread 15 s after
-        # the window armed (r8); the gate holds until the restore's ack, so the
+        # sent_monotonic (r8/r9); the gate holds until the restore's ack, so the
         # stop window is still open when the KeyboardInterrupt finally unwinds it.
-        _, err = self.communicate_named(proc, 90, 'the delayed-delivery restore', dolt_pid, runner_state)
+        _, err = self.communicate_named(
+            proc, SIGINT_OUTER_WAIT_SECONDS, 'the delayed-delivery restore', dolt_pid, runner_state)
         self.assertEqual(proc.returncode, 130, 'expected SIGINT exit 130, got %r (stderr=%r)%s'
                          % (proc.returncode, err,
                             sigint_late_exit_note(self.root, dolt_pid, err, runner_state)))
@@ -1872,19 +2044,263 @@ with mock.patch.object(admin, 'add_project', side_effect=fake_add), \\
         self.assertTrue(gate_final.get('marker_seen_at_end'),
                         'the sent marker must precede the delayed delivery '
                         '(kittrial-5bb.643 r7 ordering): %r' % (gate_final,))
-        # kittrial-5bb.643 r8: the record's marker age now proves the delay - the
-        # ack came well after the marker (the helper holds the signal 15 s; a
-        # starved observer erodes the reading, so the floor is 5 s, far above
-        # the ~0.05 s an immediate delivery would show) and inside the bound.
         self.assertTrue(gate_final.get('ack_seen_at_end'),
                         'delayed-delivery gate record lacks the ack fact (kittrial-5bb.643 r8 record): %r'
                         % (gate_final,))
-        self.assertGreaterEqual(float(gate_final.get('marker_age_at_end') or 0), 5.0,
-                                'the delayed delivery was not delayed (kittrial-5bb.643 r8 record): %r'
+        # kittrial-5bb.643 r9: measure the delayed delivery from the sender's
+        # published monotonic marker to the runner's own monotonic ack timestamp
+        # (independent of when a possibly starved fake Dolt polled the marker).
+        ack_record = read_sigint_ack(self.root)
+        self.assertIsNotNone(ack_record,
+                             'delayed-delivery runner never wrote a monotonic SIGINT ack (kittrial-5bb.643 r9)')
+        self.assertEqual(ack_record.get('pid'), proc.pid)
+        ack_delay = ack_record['ack_monotonic'] - sent_record['sent_monotonic']
+        self.assertGreaterEqual(ack_delay, 5.0,
+                                'the delayed delivery was not delayed (kittrial-5bb.643 r9 runner ack): '
+                                'ack_delay=%.3f gate=%r' % (ack_delay, gate_final))
+        self.assertLess(ack_delay, GATE_AFTER_MARKER_SECONDS,
+                        'delayed ack arrived after the post-marker bound (kittrial-5bb.643 r9): '
+                        'ack_delay=%.3f gate=%r' % (ack_delay, gate_final))
+        self.assertLess(ack_delay, SIGINT_MAX_GATE_AFTER_MARKER_SECONDS,
+                        'delayed ack arrived after the independent ceiling (kittrial-5bb.643 r9): '
+                        'ack_delay=%.3f gate=%r' % (ack_delay, gate_final))
+        self.assertEqual(gate_final.get('marker_monotonic'), sent_record['sent_monotonic'],
+                         'delayed gate record did not anchor to sent_monotonic (kittrial-5bb.643 r9): %r'
+                         % (gate_final,))
+        self.assertEqual(gate_final.get('ack_monotonic'), ack_record['ack_monotonic'],
+                         'delayed gate record ack_monotonic must match runner ack (kittrial-5bb.643 r9): %r'
+                         % (gate_final,))
+        self.assertGreaterEqual(float(gate_final.get('ack_after_marker_seconds') or 0), 5.0,
+                                'delayed gate record ack_after_marker_seconds eroded (kittrial-5bb.643 r9): %r'
                                 % (gate_final,))
-        self.assertLess(float(gate_final.get('marker_age_at_end')), GATE_AFTER_MARKER_SECONDS,
-                        'delayed ack arrived after the post-marker bound (kittrial-5bb.643 r8): %r'
-                        % (gate_final,))
+        self.assertGreaterEqual(float(gate_final.get('marker_age_at_end') or 0), 5.0,
+                                'delayed gate marker_age_at_end eroded below delay floor (kittrial-5bb.643 r9): %r'
+                                % (gate_final,))
+        self.assertGreaterEqual(float(gate_final.get('marker_age_at_end') or 0), round(ack_delay, 3) - 0.01,
+                                'gate closed earlier than runner ack relative to sent_monotonic '
+                                '(kittrial-5bb.643 r9): ack_delay=%.3f gate=%r' % (ack_delay, gate_final))
+
+    def test_pin_sigint_gate_clock_starts_at_marker_not_observer(self):
+        """r9 MUST (gate-clock-from-marker): pausing the fake across the send neither extends the bound nor erodes ack delay."""
+        sigterm_flag = self.root / 'fake-dolt-sigterm.flag'
+        gate_armed = self.root / 'fake-dolt-gate-armed.flag'
+
+        def _clear_flags():
+            for name in ('fake-dolt-sigterm.flag', 'fake-dolt-sigint-sent.flag',
+                         'fake-dolt-sigint-ack.flag', 'fake-dolt-clean-exit.flag',
+                         'fake-dolt-gate-armed.flag'):
+                p = self.root / name
+                if p.exists():
+                    p.unlink()
+
+        def _spawn_and_arm(after_marker_s, log_name):
+            _clear_flags()
+            self.set_fake_dolt_behavior(ignore_sigterm_seconds=0.2, sigint_gate_seconds='unbounded',
+                                        gate_owner_pid=os.getpid(),
+                                        gate_after_marker_seconds=after_marker_s)
+            db_env = office_dolt.db_server_env(admin.environment(self.root))
+            child = office_dolt.spawn_process(
+                office_dolt.dolt_command(self.root), self.root, self.base / log_name, db_env)
+            self.addCleanup(self.resume_and_kill_fake_dolt, child.pid)
+            self.assertTrue(wait_for(lambda: port_up(self.db_port), timeout=15),
+                            'fake dolt did not open db port for %s' % log_name)
+            child.terminate()
+            def _armed():
+                pid_text = sigterm_flag.read_text(encoding='utf-8').strip() if sigterm_flag.is_file() else ''
+                if not pid_text or not gate_armed.is_file():
+                    return False
+                try:
+                    armed = json.loads(gate_armed.read_text(encoding='utf-8'))
+                except ValueError:
+                    return False
+                return is_armed_gate_record_valid(armed, int(pid_text))
+            self.assertTrue(wait_for(_armed, timeout=15),
+                            'fake dolt did not arm its gate for %s (armed=%s)' % (log_name, gate_armed_text(self.root)))
+            return child
+
+        # 1. late-bound: ack disabled, armed fake paused 2.5 s across the send with a 4.0 s bound.
+        # Gate must close at ~4.0 s from sent_monotonic (NOT 2.5 + 4.0 = 6.5 s from late observation).
+        child1 = _spawn_and_arm(4.0, 'late-bound.log')
+        os.kill(child1.pid, signal.SIGSTOP)
+        try:
+            sent1 = write_sigint_sent_marker(self.root)
+            time.sleep(2.5)
+        finally:
+            os.kill(child1.pid, signal.SIGCONT)
+        self.assertEqual(child1.wait(timeout=10), 0)
+        exited1_mono = time.monotonic()
+        elapsed1 = exited1_mono - sent1['sent_monotonic']
+        gate1 = json.loads(gate_armed.read_text(encoding='utf-8'))
+        self.assertEqual(gate1.get('gate_end_reason'), 'bound-after-marker', '%r' % (gate1,))
+        self.assertTrue(gate1.get('marker_seen_at_end'), '%r' % (gate1,))
+        self.assertFalse(gate1.get('ack_seen_at_end'), '%r' % (gate1,))
+        self.assertGreaterEqual(elapsed1, 4.0, 'late-bound closed before bound: elapsed=%.3f gate=%r' % (elapsed1, gate1))
+        self.assertLess(elapsed1, 5.8,
+                        'late-bound extended the 4.0 s bound by the 2.5 s observer pause: '
+                        'elapsed=%.3f gate=%r' % (elapsed1, gate1))
+        self.assertGreaterEqual(float(gate1.get('marker_age_at_end') or 0), 4.0, '%r' % (gate1,))
+        self.assertLess(float(gate1.get('marker_age_at_end')), 5.6, '%r' % (gate1,))
+        self.assertEqual(gate1.get('marker_monotonic'), sent1['sent_monotonic'], '%r' % (gate1,))
+        self.assertIsNone(gate1.get('ack_monotonic'), '%r' % (gate1,))
+        self.assertEqual(gate1.get('owner_state_at_end'), 'alive', '%r' % (gate1,))
+        self.assertIn('ppid_at_start', gate1)
+        self.assertIn('ppid_at_arm', gate1)
+        self.assertIn('ppid_at_exit', gate1)
+
+        # 2. late-observer (before ack): armed fake paused 2.0 s across the send, ack written at 2.6 s.
+        # Gate must report marker_age_at_end >= 2.4 s (NOT ~0.6 s from late observation).
+        child2 = _spawn_and_arm(8.0, 'late-observer-pre.log')
+        os.kill(child2.pid, signal.SIGSTOP)
+        try:
+            sent2 = write_sigint_sent_marker(self.root)
+            time.sleep(2.0)
+        finally:
+            os.kill(child2.pid, signal.SIGCONT)
+        time.sleep(0.6)
+        ack2 = write_sigint_ack(self.root, pid=os.getpid())
+        self.assertEqual(child2.wait(timeout=10), 0)
+        gate2 = json.loads(gate_armed.read_text(encoding='utf-8'))
+        self.assertEqual(gate2.get('gate_end_reason'), 'ack', '%r' % (gate2,))
+        self.assertTrue(gate2.get('marker_seen_at_end'), '%r' % (gate2,))
+        self.assertTrue(gate2.get('ack_seen_at_end'), '%r' % (gate2,))
+        self.assertGreaterEqual(float(gate2.get('marker_age_at_end') or 0), 2.4,
+                                'late-observer eroded marker_age_at_end: %r' % (gate2,))
+        self.assertEqual(gate2.get('marker_monotonic'), sent2['sent_monotonic'], '%r' % (gate2,))
+        self.assertEqual(gate2.get('ack_monotonic'), ack2['ack_monotonic'], '%r' % (gate2,))
+        self.assertGreaterEqual(float(gate2.get('ack_after_marker_seconds') or 0), 2.4, '%r' % (gate2,))
+        self.assertLess(float(gate2.get('ack_after_marker_seconds')), 8.0, '%r' % (gate2,))
+
+        # 3. late-observer (paused past ack): ack arrives at 1.2 s while fake is still paused until 1.8 s.
+        # Fake must still read sent_monotonic and ack_monotonic on exit rather than recording None.
+        child3 = _spawn_and_arm(8.0, 'late-observer-post.log')
+        os.kill(child3.pid, signal.SIGSTOP)
+        try:
+            sent3 = write_sigint_sent_marker(self.root)
+            time.sleep(1.2)
+            ack3 = write_sigint_ack(self.root, pid=os.getpid())
+            time.sleep(0.6)
+        finally:
+            os.kill(child3.pid, signal.SIGCONT)
+        self.assertEqual(child3.wait(timeout=10), 0)
+        gate3 = json.loads(gate_armed.read_text(encoding='utf-8'))
+        self.assertEqual(gate3.get('gate_end_reason'), 'ack', '%r' % (gate3,))
+        self.assertTrue(gate3.get('marker_seen_at_end'), '%r' % (gate3,))
+        self.assertTrue(gate3.get('ack_seen_at_end'), '%r' % (gate3,))
+        self.assertGreaterEqual(float(gate3.get('marker_age_at_end') or 0), 1.7, '%r' % (gate3,))
+        self.assertEqual(gate3.get('marker_monotonic'), sent3['sent_monotonic'], '%r' % (gate3,))
+        self.assertEqual(gate3.get('ack_monotonic'), ack3['ack_monotonic'], '%r' % (gate3,))
+        self.assertGreaterEqual(float(gate3.get('ack_after_marker_seconds') or 0), 1.1, '%r' % (gate3,))
+        self.assertLess(float(gate3.get('ack_after_marker_seconds')), 8.0, '%r' % (gate3,))
+
+    def test_pin_sigint_missing_ack_closes_gate_before_outer_wait_and_budget_is_independent(self):
+        """r9 SHOULD (budget-pin-independent): budget ceiling is independent and missing ack ends bound-after-marker before outer wait."""
+        # Independent budget checks: raising GATE_AFTER_MARKER_SECONDS (e.g. to 110 s)
+        # cannot widen the accepted ceiling or satisfy is_armed_gate_record_valid.
+        self.assert_sigint_gate_budget(GATE_AFTER_MARKER_SECONDS)
+        self.assertFalse(
+            is_armed_gate_record_valid(
+                {'pid': 12345, 'gate_seconds': 'unbounded', 'gate_after_marker_seconds': 110.0},
+                12345),
+            'armed-record check must reject a post-marker bound (110 s) past the independent ceiling')
+        self.assertFalse(
+            is_armed_gate_record_valid(
+                {'pid': 12345, 'gate_seconds': 'unbounded', 'gate_after_marker_seconds': 0.0},
+                12345),
+            'armed-record check must reject a non-positive post-marker bound')
+        self.assertTrue(
+            is_armed_gate_record_valid(
+                {'pid': 12345, 'gate_seconds': 'unbounded',
+                 'gate_after_marker_seconds': GATE_AFTER_MARKER_SECONDS},
+                12345))
+
+        # Real missing-ack run using GATE_AFTER_MARKER_SECONDS and SIGINT_OUTER_WAIT_SECONDS:
+        # runner intentionally ignores SIGINT so no ack is ever written; gate must close on
+        # bound-after-marker and the runner must finish BEFORE the 90 s outer communicate wait.
+        self.set_fake_dolt_behavior(ignore_sigterm_seconds=3.5, sigint_gate_seconds='unbounded',
+                                    gate_owner_pid=os.getpid(),
+                                    gate_after_marker_seconds=GATE_AFTER_MARKER_SECONDS)
+        runner = self.base / 'run_sigint_missing_ack.py'
+        runner.write_text('''import json, os, signal, sys
+from pathlib import Path
+from unittest import mock
+sys.path.insert(0, %r)
+import admin
+import office_dolt
+root = %r
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+(Path(root) / %r).write_text(json.dumps({
+    'pid': os.getpid(),
+    'inherited': 'ignored-by-test',
+    'installed': 'SIG_IGN',
+}), encoding='utf-8')
+def fake_add(r, name, **kw):
+    (r / 'projects' / name).mkdir(parents=True, exist_ok=True)
+    return {'project': name, 'database': name, 'prefix': name}
+sys.argv = ['admin.py', '--root', root, 'restore-new', 'src', 'dstsigintnoack']
+with mock.patch.object(admin, 'add_project', side_effect=fake_add), \\
+     mock.patch.object(admin, 'native_restore', return_value='restored'), \\
+     mock.patch.object(admin, 'finish_restore', return_value=None), \\
+     mock.patch.object(office_dolt, 'DOLT_STOP_SECONDS', 300):
+    admin.run_main()
+''' % (str(KIT), str(self.root), RUNNER_SIGINT_RECORD), encoding='utf-8')
+        proc = subprocess.Popen(
+            [sys.executable, str(runner)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding='utf-8',
+        )
+        self.addCleanup(self.stop_proc, proc)
+        sigterm_flag = self.root / 'fake-dolt-sigterm.flag'
+        gate_armed = self.root / 'fake-dolt-gate-armed.flag'
+
+        def stop_window_armed():
+            pid_text = (sigterm_flag.read_text(encoding='utf-8').strip()
+                        if sigterm_flag.is_file() else '')
+            if not pid_text or not gate_armed.is_file():
+                return False
+            try:
+                armed = json.loads(gate_armed.read_text(encoding='utf-8'))
+            except ValueError:
+                return False
+            return is_armed_gate_record_valid(armed, int(pid_text))
+
+        self.assertTrue(wait_for(stop_window_armed, timeout=90),
+                        'missing-ack temporary Dolt did not arm its stop-window gate (armed=%s)'
+                        % gate_armed_text(self.root))
+        dolt_pid = int(sigterm_flag.read_text(encoding='utf-8').strip())
+        self.addCleanup(self.kill_fake_dolt, dolt_pid)
+        self.assertIsNone(proc.poll())
+        runner_state = signal_state(proc.pid)
+        self.assertTrue(runner_state.get('sigint_ignored'),
+                        'missing-ack test runner should have SIGINT ignored: %r' % (runner_state,))
+        sent_monotonic = time.monotonic()
+        proc.send_signal(signal.SIGINT)
+        sent_record = write_sigint_sent_marker(self.root, sent_monotonic=sent_monotonic)
+        _, err = self.communicate_named(
+            proc, SIGINT_OUTER_WAIT_SECONDS, 'the missing-ack restore', dolt_pid, runner_state)
+        elapsed = time.monotonic() - sent_record['sent_monotonic']
+        self.assertEqual(proc.returncode, 0,
+                         'expected missing-ack plain restore to finish after bound-after-marker, '
+                         'got %r (stderr=%r, gate=%s)'
+                         % (proc.returncode, err, gate_armed_text(self.root)))
+        self.assertTrue(wait_for(lambda: not pid_alive(dolt_pid), timeout=8))
+        gate_final = json.loads(gate_armed.read_text(encoding='utf-8'))
+        self.assertEqual(gate_final.get('gate_end_reason'), 'bound-after-marker',
+                         'missing-ack gate must close on bound-after-marker before outer wait: %r'
+                         % (gate_final,))
+        self.assertTrue(gate_final.get('marker_seen_at_end'), '%r' % (gate_final,))
+        self.assertFalse(gate_final.get('ack_seen_at_end'), '%r' % (gate_final,))
+        self.assertEqual(gate_final.get('marker_monotonic'), sent_record['sent_monotonic'], '%r' % (gate_final,))
+        self.assertIsNone(gate_final.get('ack_monotonic'), '%r' % (gate_final,))
+        self.assertEqual(gate_final.get('owner_state_at_end'), 'alive', '%r' % (gate_final,))
+        self.assertIn('ppid_at_start', gate_final)
+        self.assertIn('ppid_at_arm', gate_final)
+        self.assertIn('ppid_at_exit', gate_final)
+        self.assertGreaterEqual(float(gate_final.get('marker_age_at_end') or 0),
+                                GATE_AFTER_MARKER_SECONDS - 0.05, '%r' % (gate_final,))
+        self.assertLess(float(gate_final.get('marker_age_at_end')),
+                        SIGINT_MAX_GATE_AFTER_MARKER_SECONDS, '%r' % (gate_final,))
+        self.assertLess(elapsed, SIGINT_OUTER_WAIT_SECONDS,
+                        'missing-ack run exceeded outer wait: elapsed=%.3f gate=%r'
+                        % (elapsed, gate_final))
 
     def test_pin_cleanup_stale_restore_logs_keeps_symlinks_dirs_subfolders_and_other_logs(self):
         """r4 SHOULD-1 (C1, C1b, C2, C2b): cleanup_stale_restore_logs removes only regular root .restore-dolt-*.log files."""
