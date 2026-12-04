@@ -55,14 +55,14 @@ Use `owner-facts list --project PROJECT` for the curated list and `owner-facts m
 
 ## Import a reviewed legacy register
 
-Have the steward prepare a reviewed, sanitized manifest on the installation that owns the source register. For the pilot register, use the approved export of `program-4qw0`. Keep the original register and the approved artifact until totals and selected routes have been checked. Use consistent opaque source row IDs across reruns. Review all text and reasons for excluded material. Limit each batch to 200 rows and include any new successors referenced in it. A later batch may refer to a successor already imported from the same register for the same owner.
+Have the steward prepare a reviewed, sanitized manifest on the installation that owns the source register. Use the approved export for the register being migrated. Keep the original register and the approved artifact until totals and selected routes have been checked. Use consistent opaque source row IDs across reruns. Review all text and reasons for excluded material. Limit each batch to 200 rows and include any new successors referenced in it. A later batch may refer to a successor already imported from the same register for the same owner.
 
 ```json
 {
   "dry_run": true,
   "manifest": {
     "schema_version": 1,
-    "source_task": "program-4qw0",
+    "source_task": "program-example",
     "subject_id": "acct_EXAMPLE_OWNER",
     "rows": [
       {

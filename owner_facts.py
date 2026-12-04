@@ -290,7 +290,7 @@ class OwnerFacts:
                     stated_on=row['stated_on'], statement=row['statement'],
                     superseded_by=row['superseded_by'],
                     recorded_by={'id': row['recorded_by'], 'name': row['recorded_name']},
-                    links=[link for link in json.loads(row['links']) if can_read(link['project_id'])])
+                    links=[link for link in ledger.decode(row['links']) if can_read(link['project_id'])])
 
     def read(self, principal, project, filters):
         with self.store.lock:

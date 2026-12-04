@@ -5,7 +5,6 @@ receipts share a SQLite transaction and are independent of the expiring HTTP rec
 """
 from contextlib import contextmanager
 import datetime
-import json
 import re
 import secrets
 import sqlite3
@@ -13,6 +12,7 @@ import time
 import unicodedata
 
 from http_auth import HttpError, canonical_json, conflict, invalid, request_hash
+import record_json
 
 KIND = 'owner-statement-v1'
 RECORD_ID = r'of-[a-f0-9]{32}'
@@ -65,6 +65,13 @@ INDEXES = (
 
 def unavailable():
     return HttpError(503, 'owner_ledger_unavailable', 'Owner records are unavailable. Retry with the same key.')
+
+
+def decode(value):
+    try:
+        return record_json.loads(value)
+    except (TypeError, ValueError):
+        raise unavailable() from None
 
 
 def fields(body, *, required, optional=()):
@@ -267,7 +274,7 @@ def replay(db, identity, digest):
         return None
     if row['digest'] != digest:
         raise conflict('Idempotency key already used for a different owner record request')
-    return json.loads(row['result'])
+    return decode(row['result'])
 
 
 def remember(db, identity, digest, result, now):
