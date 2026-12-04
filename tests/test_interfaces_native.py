@@ -348,10 +348,36 @@ class NativeInterfaceBreakingDecisionTests(NativeProgramViewInterfacesBase):
         }, token=self.owner, key='draft-key-initial-accept')
         self.assertEqual(200, accepted.status, accepted.data)
         change = {'rule': 'additive-within-major', 'change': 'breaking-by-decision'}
-        revised = h.request('POST', path + '/revisions', dict(
+        revision = dict(
             initial, compatibility=change, decision_record=decision, expected_revision=2,
-            expected_sha256=accepted.data['sha256']), token=self.owner, key='draft-key-breaking')
+            expected_sha256=accepted.data['sha256'])
+        before = self.r.bd('export', '--all').stdout
+        refused = h.request('POST', path + '/revisions', revision, token=self.owner, key='draft-key-breaking')
+        self.assertEqual(409, refused.status, refused.data)
+        self.assertIn('interface_breaking_writes', str(refused.data))
+        self.assertEqual(before, self.r.bd('export', '--all').stdout)
+        admin_py = Path(__file__).resolve().parents[1] / 'admin.py'
+
+        def switch(action, actor='ops'):
+            return subprocess.run([sys.executable, str(admin_py), '--root', str(self.root),
+                                   'interface-breaking-writes', action, '--actor', actor],
+                                  env=native_fixture.admin.environment(self.root), capture_output=True,
+                                  text=True, timeout=30)
+
+        denied = switch('on', actor='unlisted')
+        self.assertNotEqual(0, denied.returncode)
+        self.assertIn('operator', denied.stderr)
+        status = switch('status')
+        self.assertEqual(0, status.returncode, status.stderr)
+        self.assertFalse(json.loads(status.stdout)['interface_breaking_writes'])
+        enabled = switch('on')
+        self.assertEqual(0, enabled.returncode, enabled.stderr)
+        self.assertTrue(json.loads(enabled.stdout)['interface_breaking_writes'])
+        revised = h.request('POST', path + '/revisions', revision, token=self.owner, key='draft-key-breaking')
         self.assertEqual(200, revised.status, revised.data)
+        disabled = switch('off')
+        self.assertEqual(0, disabled.returncode, disabled.stderr)
+        self.assertFalse(json.loads(disabled.stdout)['interface_breaking_writes'])
         response = h.request('GET', path, token=self.owner)
         self.assertEqual(200, response.status, response.data)
         self.assertEqual(decision, response.data['proposed']['decision_record'])

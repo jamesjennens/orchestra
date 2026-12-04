@@ -1,7 +1,10 @@
 """Decision-backed revisions of draft-designated interface keys."""
+import json
 import unittest
+from unittest.mock import patch
 
 import interface_records as ir
+from requirements import canonical_bytes, content_hash
 import test_interfaces as fixture
 
 
@@ -21,6 +24,11 @@ class BreakingDecisionTests(unittest.TestCase):
         f = self.fixture
         return ir.get(f.native.rows, key, [f.native.actor])
 
+    def context(self, enabled=True):
+        ctx = self.fixture.context()
+        ctx.breaking_writes = enabled
+        return ctx
+
     def revision(self, key=DRAFT_KEY, **overrides):
         f = self.fixture
         first = f.apply(fixture.payload(key=key, operation_id='initial-' + key))
@@ -39,7 +47,7 @@ class BreakingDecisionTests(unittest.TestCase):
         previous = sorted(journal.glob('*.json'))
         writes = len(f.native.writes())
         with self.assertRaisesRegex(ValueError, reason):
-            f.apply(revision, ctx=ctx)
+            f.apply(revision, ctx=ctx or self.context())
         self.assertEqual(writes, len(f.native.writes()))
         self.assertEqual(previous, sorted(journal.glob('*.json')))
 
@@ -48,7 +56,7 @@ class BreakingDecisionTests(unittest.TestCase):
         key = 'iface.quotes-draft.preview.v1'
         revision = self.revision(key)
         old = self.get(key)['record']
-        result = f.apply(revision)
+        result = f.apply(revision, ctx=self.context())
         pending = self.get(key)['proposed']
         self.assertEqual(old, self.get(key)['record'])
         self.assertNotIn('decision_record', old)
@@ -57,7 +65,7 @@ class BreakingDecisionTests(unittest.TestCase):
         self.assertEqual(result['sha256'], pending['sha256'])
         with self.assertRaisesRegex(ValueError, 'hash'):
             ir.validate_entry(dict(pending, decision_record='prog-another-decision'))
-        f.accept(pending, operation='accept-breaking')
+        f.accept(pending, operation='accept-breaking', ctx=self.context())
         current = self.get(key)['record']
         self.assertEqual(DECISION, current['decision_record'])
         self.assertEqual(BREAKING, current['compatibility'])
@@ -93,6 +101,7 @@ class BreakingDecisionTests(unittest.TestCase):
         allowed = {'prog', 'area'}
         f = self.fixture
         ctx = ir.ProgramContext('prog', f.projects.get, operators=[f.native.actor], may_read=allowed.__contains__)
+        ctx.breaking_writes = True
         ctx.prepare(revision)
         self.assertIn('prog', ctx.cache)
         allowed.remove('prog')
@@ -109,11 +118,117 @@ class BreakingDecisionTests(unittest.TestCase):
 
     def test_acceptance_rechecks_the_reviewed_records_decision(self):
         f = self.fixture
-        f.apply(self.revision())
+        f.apply(self.revision(), ctx=self.context())
         pending = self.get(DRAFT_KEY)['proposed']
         f.native.row(DECISION)['issue_type'] = 'task'
         writes = len(f.native.writes())
         with self.assertRaisesRegex(ValueError, r'decision_record.*issue type decision'):
-            f.accept(pending, operation='accept-retyped-decision')
+            f.accept(pending, operation='accept-retyped-decision', ctx=self.context())
         self.assertEqual(writes, len(f.native.writes()))
         self.assertEqual(pending, self.get(DRAFT_KEY)['proposed'])
+
+    def test_default_off_preserves_the_old_register_and_unrelated_writes(self):
+        f = self.fixture
+        revision = self.revision()
+        ordinary = f.apply(fixture.payload(operation_id='ordinary-initial'))
+        self.assert_refused(revision, r'interface_breaking_writes.*off', f.context())
+
+        parse = ir.parse_entry
+
+        def old_reader(body):
+            record = parse(body)
+            if record is not None and (set(record) - {'attribution'} != set(ir.ENTRY_FIELDS)
+                                       or record['compatibility']['change'] not in ('initial', 'additive')):
+                return None
+            return record
+
+        with patch.object(ir.KIND, 'parse_entry', side_effect=old_reader):
+            entries, incomplete = ir.catalog(f.native.rows, [f.native.actor])
+            self.assertEqual([], incomplete)
+            self.assertEqual({'accepted', 'draft-only'}, {entry['state'] for entry in entries})
+            f.accept(f.entry()['proposed'], operation='ordinary-accept')
+            current = f.entry()['record']
+            self.assertEqual(ordinary['revision'] + 1, current['revision'])
+            f.apply(fixture.payload(operation='revise', operation_id='ordinary-revise',
+                                    revision=current['revision'] + 1, expected_sha256=current['sha256'],
+                                    compatibility={'rule': 'additive-within-major', 'change': 'additive'}))
+            f.apply(fixture.payload(key='iface.unrelated.v1', operation_id='unrelated-propose'))
+
+    def test_switch_off_reads_existing_breaking_revision_and_refuses_accepting_it(self):
+        f = self.fixture
+        f.apply(self.revision(), ctx=self.context())
+        pending = self.get(DRAFT_KEY)['proposed']
+        self.assertEqual(DECISION, pending['decision_record'])
+        journal = f.path / '.interface-requests'
+        before = {path.name: path.read_bytes() for path in journal.glob('*.json')}
+        writes = len(f.native.writes())
+        with self.assertRaisesRegex(ValueError, r'interface_breaking_writes.*off'):
+            f.accept(pending, operation='accept-while-off', ctx=self.context(False))
+        self.assertEqual(writes, len(f.native.writes()))
+        self.assertEqual(before, {path.name: path.read_bytes() for path in journal.glob('*.json')})
+        self.assertEqual(pending, self.get(DRAFT_KEY)['proposed'])
+        f.accept(pending, operation='accept-while-off', ctx=self.context())
+        self.assertEqual(DECISION, self.get(DRAFT_KEY)['record']['decision_record'])
+
+    def test_default_off_refuses_the_host_writer_before_a_receipt(self):
+        f = self.fixture
+        revision = self.revision()
+        ctx = f.context()
+        ctx.host_operator = f.native.actor
+        journal = f.path / '.interface-requests'
+        before = {path.name: path.read_bytes() for path in journal.glob('*.json')}
+        writes = len(f.native.writes())
+        with ir.context(ctx), self.assertRaisesRegex(ValueError, r'interface_breaking_writes.*off'):
+            ir.apply_host(revision, f.native.actor, f.native, f.path, operators=[f.native.actor])
+        self.assertEqual(writes, len(f.native.writes()))
+        self.assertEqual(before, {path.name: path.read_bytes() for path in journal.glob('*.json')})
+
+    def test_only_an_explicit_boolean_true_enables_interface_breaking_writes(self):
+        import admin
+
+        root = self.fixture.path
+        marker = root / 'deployment.private.json'
+        self.assertFalse(admin.interface_breaking_writes(root))
+        for configured in ({'review_workflow_writes': True}, {'interface_breaking_writes': False},
+                           {'interface_breaking_writes': 'true'}, {'interface_breaking_writes': 1},
+                           {'interface_breaking_writes': True}):
+            with self.subTest(configured=configured):
+                marker.write_text(json.dumps(configured), encoding='utf-8')
+                self.assertEqual(configured.get('interface_breaking_writes') is True,
+                                 admin.interface_breaking_writes(root))
+
+    def test_switch_off_refuses_automatic_deprecation_that_would_copy_breaking_shape(self):
+        f = self.fixture
+        f.apply(self.revision(), ctx=self.context())
+        f.accept(self.get(DRAFT_KEY)['proposed'], operation='accept-breaking', ctx=self.context())
+        successor = DRAFT_KEY.removesuffix('.v1') + '.v2'
+        f.apply(fixture.payload(key=successor, replaces=DRAFT_KEY, operation_id='successor-propose'))
+        pending = self.get(successor)['proposed']
+        writes = len(f.native.writes())
+        with self.assertRaisesRegex(ValueError, r'interface_breaking_writes.*off'):
+            f.accept(pending, operation='successor-accept', ctx=self.context(False))
+        self.assertEqual(writes, len(f.native.writes()))
+        f.accept(pending, operation='successor-accept', ctx=self.context())
+        record = self.get(DRAFT_KEY)['record']
+        self.assertEqual('deprecated', record['state'])
+        self.assertEqual(DECISION, record['decision_record'])
+
+    def test_breaking_by_decision_label_is_exact_at_revision_and_acceptance(self):
+        f = self.fixture
+        revision = self.revision()
+        row = f.native.row(self.get(DRAFT_KEY)['native_id'])
+        valid = ir.entry_record(revision, revision['revision'], 'draft')
+        for change in ('Breaking-by-decision', 'BREAKING-BY-DECISION', 'breaking-by-decision '):
+            with self.subTest(change=change):
+                compatibility = dict(BREAKING, change=change)
+                self.assert_refused(dict(revision, compatibility=compatibility), r'compatibility must declare')
+                invalid = dict(valid, compatibility=compatibility)
+                invalid['sha256'] = content_hash(invalid)
+                comment = f.native.add_comment(row['id'], ir.ENTRY_PREFIX + canonical_bytes(invalid).decode())
+                writes = len(f.native.writes())
+                try:
+                    with self.assertRaisesRegex(ValueError, r'malformed|operator repair'):
+                        f.accept(invalid, operation='accept-lookalike', ctx=self.context())
+                    self.assertEqual(writes, len(f.native.writes()))
+                finally:
+                    row['comments'].remove(comment)
