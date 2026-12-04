@@ -6,12 +6,19 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-import endpoint
 import host_notes
 from http_auth import Service, Store
 
+try:
+    import endpoint
+except ModuleNotFoundError as error:
+    if error.name != 'fcntl':
+        raise
+    endpoint = None
 
-@unittest.skipUnless(os.name == 'posix' and hasattr(socket, 'AF_UNIX'), 'private Linux adapter')
+
+@unittest.skipUnless(endpoint is not None and os.name == 'posix' and hasattr(socket, 'AF_UNIX'),
+                     'Private host adapter requires fcntl and Unix sockets')
 class HostOwnerTodoTests(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory(prefix='owner-todo-host-', dir=os.environ.get('ORCHESTRA_TEST_TMP'))
