@@ -828,6 +828,59 @@ class EndpointAttentionTests(fixes.EndpointCase):
         self.assertEqual([1, 1, 1], [card['attention']['counts']['to_review'] for card in narrowed.data['items']])
         self.assertEqual(credentials.scans, 1, 'credential scans with worker-named rows and approving reviewers')
 
+    def test_agents_page_refreshes_worker_index_in_place_after_an_empty_roster(self):
+        alex, blair = self.people['alex'], self.people['blair']
+        owner = self.service.authenticate(alex).user_id
+        promoted = self.request('PUT', '/v1/projects/%s/members/%s' % (self.project, owner),
+                                {'role': 'owner'}, token=self.admin)
+        self.assertEqual(200, promoted.status, promoted.data)
+        changed = self.request('PATCH', '/v1/agents/' + self.agent_id, {'role': 'reviewer'}, token=alex)
+        self.assertEqual(200, changed.status, changed.data)
+        made = self.request('POST', '/v1/agents',
+                            {'name': 'Osprey', 'working_directory': '/home/alex/osprey',
+                             'projects': [self.project], 'role': 'reviewer'}, token=alex)
+        self.assertEqual(201, made.status, made.data)
+        for agent_id in (self.agent_id, made.data['agent']['id']):
+            grant = self.request('PUT', '/v1/projects/%s/agents/%s/coordinator' % (self.project, agent_id),
+                                 {}, token=blair)
+            self.assertEqual(200, grant.status, grant.data)
+            self.assertTrue(self.service.agent_approves(agent_id, self.project))
+
+        # Seed both historical issuers before the first page. Issuing after the empty
+        # page would populate its index directly and hide a missing roster refresh.
+        old = self.issue_credential(blair, self.project, label='Shared', actor='shared-lane')
+        revoked = self.request('POST', '/v1/projects/%s/worker-credentials/%s/revoke'
+                               % (self.project, old['id']), {}, token=blair)
+        self.assertEqual(204, revoked.status, revoked.data)
+        shared = self.issue_credential(alex, self.project, label='Shared', actor='shared-lane')
+        separate = self.issue_credential(blair, self.project, label='Separate', actor='separate-lane')
+        for task, credential in zip(self.tasks, (shared, separate)):
+            actor = credential['actor'] + '/shift'
+            token = credential['secret']
+            claimed = self.request('POST', self.base(task) + '/claim', {'actor': actor}, token=token)
+            self.assertEqual(200, claimed.status, claimed.data)
+            self.review(token, task, 'contribute', previous=None, actor=actor, **fixes.CONTRIBUTION)
+        self.service.approval_by_another_party = True
+
+        empty = self.request('GET', '/v1/agents?limit=2', token=blair)
+        self.assertEqual(200, empty.status, empty.data)
+        self.assertEqual((0, []), (empty.data['total'], empty.data['items']))
+        index = self.service._page_worker_credential_ids
+        self.assertEqual({}, index)
+
+        full = self.request('GET', '/v1/agents', token=alex)
+        page = self.request('GET', '/v1/agents?limit=2', token=alex)
+        for response in (full, page):
+            self.assertEqual(200, response.status, response.data)
+            self.assertEqual(2, response.data['total'])
+            for card in response.data['items']:
+                del card['attention']['computed_at']
+        review_counts = [card['attention']['counts']['to_review'] for card in full.data['items']]
+        self.assertEqual([1, 1], review_counts)
+        self.assertEqual(review_counts, [card['attention']['counts']['to_review'] for card in page.data['items']])
+        self.assertEqual(full.data['items'], page.data['items'])
+        self.assertIs(index, self.service._page_worker_credential_ids)
+
     def test_page_passes_only_its_agent_ids_to_standing_checks(self):
         alex = self.people['alex']
         changed = self.request('PATCH', '/v1/agents/' + self.agent_id, {'role': 'reviewer'}, token=alex)
