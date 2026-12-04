@@ -41,6 +41,8 @@ class NamedMoveTests(unittest.TestCase):
                                  ('coordinator', 'coordinator', t.COORD))
                 if explicit:
                     self.assertEqual(item['due_at'], t.iso(t.BASE_NOW))
+                [owed] = work.queue([row], t.COORD, ['--mine'], operators=[t.COORD])['items']
+                self.assertEqual((owed['whose_move'], owed['next_actor']), ('you', 'coordinator'))
                 row['comments'].append(t.make_comment('answer', 'VERIFIED', t.COORD, started + timedelta(minutes=2)))
                 item = self.read(row)
                 self.assertEqual((item['whose_move'], item['next_actor']), ('you', 'assignee'))

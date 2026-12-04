@@ -473,6 +473,13 @@ def named_move(row, review, role, plan_wait, coordinator, coordinator_allowed):
     return result
 
 
+def coordinator_plan_wait(open_waits, coordinator_allowed):
+    return next((entry for entry in open_waits if entry['page_eligible'] and
+                 ((entry['waiting_on'] == 'coordinator' and not entry['role_has_no_members']) or
+                  (entry['state'] == 'waiting-on-coordinator' and
+                   coordinator_allowed(entry['waiting_on'])))), None)
+
+
 def deadline_attention(row, review, role, named, waits, resolver, now, checkpoint_data=None):
     """Group deadline reasons on this task and preserve any active deferral."""
     from briefing import same_activity_actor
@@ -1247,13 +1254,18 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
         work_state=review.get('work_state',state)
         from task_assignment import notices as assignment_notices
         notices=assignment_notices(row,journal.name if journal is not None else '',actor)
+        coordinator_candidate = False
         if owner is not None and not actor_holds(row.get('assignee'), owner):
 
             # A first-class review request (kittrial-5bb.94 item 4) puts the task in
             # the NAMED reviewer's queue even though they are not its assignee.
             named=[request for request in (review.get('pending_review_requests') or [])
                    if author_key(request.get('reviewer'))==author_key(owner)]
-            if not named and not (a.mine and notices['total']):continue
+            if not named and not (a.mine and notices['total']):
+                if a.mine and coordinator_allowed(owner) and state == 'none':
+                    coordinator_candidate = True
+                else:
+                    continue
         # The named review requests OF THE SUBJECT: on `--mine` the caller's own, and on
         # `--owner ACTOR` ACTOR's (the queue that read answers for; kittrial-5bb.288), so a
         # row that is in the queue only because they were named says so and their move is
@@ -1393,14 +1405,16 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
                 (state == 'none' and checkpoint_data and checkpoint_data.get('history'))):
             if wait_ledger is None:
                 wait_ledger = load_frozen_ledger(journal)
-            open_waits, _ = _task_episodes_and_waits(
-                row, project, now, authority, review=review, ledger=wait_ledger,
-                checkpoint_data=checkpoint_data, snapshot=full,
-            )
-            plan_wait = next((entry for entry in open_waits if entry['page_eligible'] and
-                              ((entry['waiting_on'] == 'coordinator' and not entry['role_has_no_members']) or
-                               (entry['state'] == 'waiting-on-coordinator' and
-                                coordinator_allowed(entry['waiting_on'])))), None)
+            try:
+                open_waits, _ = _task_episodes_and_waits(
+                    row, project, now, authority, review=review, ledger=wait_ledger,
+                    checkpoint_data=checkpoint_data, snapshot=full,
+                )
+            except (ValueError, TypeError, KeyError):
+                open_waits = []
+            plan_wait = coordinator_plan_wait(open_waits, coordinator_allowed)
+        if coordinator_candidate and not plan_wait:
+            continue
         move,move_text,role=move_decision(state,row['id'],bool(subject) and actor_holds(row.get('assignee'), subject),
                                           named_reviewer=review_request,pending_items=pending_items,
                                           redelivered=redelivered,assignee=row.get('assignee'),
@@ -1412,6 +1426,8 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
         named = named_move(row, review, role, plan_wait, coordinator, coordinator_allowed)
         if plan_wait is not None and role == 'coordinator':
             named['plan_answer_pending'] = True
+        if not a.attention and set(named) == {'next_actor_id'}:
+            named = {}
         if a.attention:
             entry = deadline_attention(row, review, role, named, open_waits, authority, now, checkpoint_data)
             if entry and (attention_service or attention_for(entry, actor, coordinator_allowed(actor))):
