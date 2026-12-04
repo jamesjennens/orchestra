@@ -329,6 +329,36 @@ class NativeProgramViewInterfacesBase(NativeInterfaceTests):
         return {use['area'] for row in section.get('items') or [] for use in row['consumers']}
 
 
+class NativeInterfaceBreakingDecisionTests(NativeProgramViewInterfacesBase):
+    def test_http_breaking_by_decision_round_trips_through_the_native_register(self):
+        self.build_program(ghost=False)
+        key = 'iface.quotes-draft.v1'
+        base = '/v1/projects/pp/interfaces'
+        h = self.harness
+        decision = json.loads(self.r.bd('create', 'Allow synthetic draft change',
+                                        '--type', 'decision', '--json').stdout)['id']
+        initial = payload(key=key, owner_project='north')
+        for field in ('operation', 'operation_id', 'schema_version', 'revision', 'expected_sha256'):
+            initial.pop(field)
+        proposal = h.request('POST', base, initial, token=self.owner, key='draft-key-initial')
+        self.assertEqual(201, proposal.status, proposal.data)
+        path = base + '/' + key
+        accepted = h.request('POST', path + '/accept', {
+            'expected_revision': 1, 'record_sha256': proposal.data['sha256'], 'evidence': 'Synthetic initial review',
+        }, token=self.owner, key='draft-key-initial-accept')
+        self.assertEqual(200, accepted.status, accepted.data)
+        change = {'rule': 'additive-within-major', 'change': 'breaking-by-decision'}
+        revised = h.request('POST', path + '/revisions', dict(
+            initial, compatibility=change, decision_record=decision, expected_revision=2,
+            expected_sha256=accepted.data['sha256']), token=self.owner, key='draft-key-breaking')
+        self.assertEqual(200, revised.status, revised.data)
+        response = h.request('GET', path, token=self.owner)
+        self.assertEqual(200, response.status, response.data)
+        self.assertEqual(decision, response.data['proposed']['decision_record'])
+        self.assertEqual(change, response.data['proposed']['compatibility'])
+        self.assertNotIn('decision_record', response.data['record'])
+
+
 class NativeProgramViewInterfacesGateTests(NativeProgramViewInterfacesBase):
     def test_program_view_interfaces_gate_through_the_real_stack(self):
         # No ghost here: a linked area with no project makes every read incomplete, even the owner's.
