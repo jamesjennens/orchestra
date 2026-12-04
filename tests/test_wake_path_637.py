@@ -2519,5 +2519,69 @@ class WakePathR12HttpTests(ServerHarness):
                          f'Current card scopes_differ drifted across boundary: {c_card}')
 
 
+class WakePathR13HttpTests(ServerHarness):
+    """Fail-first pins for kittrial-5bb.637 r13 (r12-ci-500-legacy-inference)."""
+
+    _setup_project_and_agents = WakePathProjectionTests._setup_project_and_agents
+
+    def test_r13_legacy_agent_expired_wider_credential_returns_200_with_single_decision(self):
+        """A legacy agent whose only wider credential has expired gets 200 and no scope from it,
+        even when agent_scopes is wrapped with its public 2-arg (agent, moment=None) signature,
+        while still evaluating _credential_live once per key across the card."""
+        from unittest.mock import patch
+
+        admin, pid, _, _, _, _ = self._setup_project_and_agents()
+        r_ag = self.request('POST', '/v1/agents', {
+            'name': 'r13-legacy-only-wider', 'projects': [pid], 'scopes': ['read', 'tasks'],
+        }, token=admin)
+        self.assertEqual(201, r_ag.status, r_ag.data)
+        aid = r_ag.data['agent']['id']
+        wider_cid = r_ag.data['credential']['id']
+
+        with self.service.store.lock:
+            agent = self.service.state['agents'][aid]
+            agent.pop('scopes', None)
+            agent.pop('scopes_source', None)
+            cred = self.service.state['credentials'][wider_cid]
+            cred['expires_at'] = 0
+            cred.pop('issued_raw', None)
+            cred.pop('agent_raw_expires_at', None)
+            self.service.store.save()
+
+        real_scopes = self.service.agent_scopes
+        scoped_calls = []
+
+        def two_arg_scopes(ag, moment=None):
+            scoped_calls.append(moment)
+            return real_scopes(ag, moment=moment)
+
+        orig_live = self.service._credential_live
+        per_key = {}
+
+        def counting_live(credential, moment=None, **kwargs):
+            if isinstance(credential, dict) and credential.get('agent_id') == aid:
+                cid = credential['id']
+                per_key[cid] = per_key.get(cid, 0) + 1
+            return orig_live(credential, moment, **kwargs)
+
+        with patch.object(self.service, '_expiry_now', return_value=0), \
+             patch.object(self.service, '_now', return_value=100), \
+             patch.object(self.service, 'agent_scopes', side_effect=two_arg_scopes), \
+             patch.object(self.service, '_credential_live', side_effect=counting_live):
+            resp = self.request('GET', f'/v1/agents/{aid}', token=admin)
+            page = self.request('GET', '/v1/agents?unconfirmed=true&limit=50', token=admin)
+
+        self.assertEqual(200, resp.status, resp.data)
+        self.assertIsNone(resp.data['scopes'])
+        self.assertEqual('unknown', resp.data['scopes_source'])
+        self.assertEqual([], resp.data['scopes_differ'])
+        self.assertFalse(resp.data['credentials'][0]['working'])
+        self.assertEqual(200, page.status, page.data)
+        self.assertTrue(any(item['id'] == aid for item in page.data['items']))
+        # Once for GET /v1/agents/{aid}, once for GET /v1/agents?unconfirmed=1 (never doubled per card).
+        self.assertEqual(2, per_key.get(wider_cid), f'Expected 1 decision per request, got {per_key}')
+        self.assertGreaterEqual(len(scoped_calls), 2)
+
+
 if __name__ == '__main__':
     unittest.main()

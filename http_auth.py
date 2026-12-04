@@ -3452,7 +3452,7 @@ class Service:
             raise invalid('The verify scope is a standalone verifier credential scope and is never combined with another scope')
         return tuple(names)
 
-    def agent_scopes(self, agent, moment=None, *, raw_moment=None, liveness=None):
+    def agent_scopes(self, agent, moment=None):
         """What an agent may do, and where that is known from: ``(scopes, source)``.
 
         ``set``: the list on the agent record, written when the agent is made and by a renewal
@@ -3477,11 +3477,12 @@ class Service:
                                                   for scope in stored) or len(stored) != len(set(stored)):
                 return None, 'unknown'
             return tuple(stored), 'inferred' if agent.get('scopes_source') == 'inferred' else 'set'
+        moment = self._expiry_now() if moment is None else moment
+        liveness = self._active_liveness(agent.get('id'), moment)
         if liveness is not None:
             live_creds = [credential for credential, is_live in liveness if is_live]
         else:
-            moment = self._expiry_now() if moment is None else moment
-            raw_now = self._raw_now() if raw_moment is None else raw_moment
+            raw_now = self._raw_now()
             live_creds = [credential for credential in self._agent_credentials(agent)
                           if self._credential_live(credential, moment, raw_moment=raw_now)]
         lists = {tuple(scope for scope in CREDENTIAL_SCOPES if scope in (credential.get('scopes') or ()))
@@ -3558,6 +3559,38 @@ class Service:
             'last_credential_end_unknown': bool(agent.get('last_credential_end_unknown')),
             'credentials': creds,
         }
+
+    @contextmanager
+    def _liveness_scope(self, agent_id, moment, liveness):
+        """Expose one per-key liveness snapshot to public scope helpers without altering their signature (r13)."""
+        if liveness is None or moment is None or isinstance(moment, bool):
+            yield
+            return
+        local = getattr(self, '_liveness_local', None)
+        if local is None:
+            local = threading.local()
+            self._liveness_local = local
+        stack = getattr(local, 'stack', None)
+        if stack is None:
+            stack = []
+            local.stack = stack
+        stack.append((agent_id, moment, liveness))
+        try:
+            yield
+        finally:
+            stack.pop()
+
+    def _active_liveness(self, agent_id, moment):
+        if moment is None or isinstance(moment, bool):
+            return None
+        local = getattr(self, '_liveness_local', None)
+        stack = getattr(local, 'stack', None) if local is not None else None
+        if not stack:
+            return None
+        for entry_id, entry_moment, entry_liveness in reversed(stack):
+            if entry_id == agent_id and not isinstance(entry_moment, bool) and entry_moment == moment:
+                return entry_liveness
+        return None
 
     def _agent_credential_liveness(self, agent, moment, raw_now, rows=None):
         """Evaluate liveness ONCE per key at the page's clock snapshot (kittrial-5bb.637 r12)."""
@@ -3735,7 +3768,9 @@ class Service:
             liveness = self._agent_credential_liveness(agent, moment, raw_now)
         owner_sees_path = bool(principal.superuser or
                                principal.user_id == agent['owner'])
-        scopes, source = self.agent_scopes(agent, moment=moment, raw_moment=raw_now, liveness=liveness)
+        with self._liveness_scope(agent['id'], moment, liveness):
+            scopes, source = self.agent_scopes(agent, moment=moment)
+            scopes_differ = self.agent_scope_differences(agent, moment=moment)
         view = {
             'id': agent['id'], 'name': agent['name'], 'owner': agent['owner'],
             'owner_display_name': self._owner_name(agent['owner']),
@@ -3770,7 +3805,7 @@ class Service:
             # the same; else []. A read for whoever reads the agent record: its account, a
             # superuser, and the agent itself on /v1/agents/me. It says only that they differ:
             # an account may have narrowed its agent on purpose and left the older credential.
-            'scopes_differ': self.agent_scope_differences(agent, moment=moment, raw_moment=raw_now, liveness=liveness),
+            'scopes_differ': scopes_differ,
         }
         if agent.get('created_by'):
             view['created_by'] = agent['created_by']
@@ -5614,13 +5649,14 @@ class Service:
                         % (secret_file['windows'], secret_file['posix'], AGENT_SECRET_ENV),
         }
 
-    def agent_scope_differences(self, agent, moment=None, *, raw_moment=None, liveness=None):
+    def agent_scope_differences(self, agent, moment=None):
         """The distinct scope lists of an agent's working credentials, when there is more than one."""
+        moment = self._expiry_now() if moment is None else moment
+        liveness = self._active_liveness(agent.get('id'), moment)
         if liveness is not None:
             live_creds = [credential for credential, is_live in liveness if is_live]
         else:
-            moment = self._expiry_now() if moment is None else moment
-            raw_now = self._raw_now() if raw_moment is None else raw_moment
+            raw_now = self._raw_now()
             live_creds = [credential for credential in self._agent_credentials(agent)
                           if self._credential_live(credential, moment, raw_moment=raw_now)]
         lists = {tuple(scope for scope in CREDENTIAL_SCOPES if scope in (credential.get('scopes') or ()))
@@ -5889,8 +5925,9 @@ class Service:
                     if 'scopes' not in a:
                         liv = self._agent_credential_liveness(a, moment, raw_now)
                         liveness_by_agent[a['id']] = liv
-                    if self.agent_scopes(a, moment=moment, raw_moment=raw_now, liveness=liv)[1] != 'set':
-                        filtered.append(a)
+                    with self._liveness_scope(a['id'], moment, liv):
+                        if self.agent_scopes(a, moment=moment)[1] != 'set':
+                            filtered.append(a)
                 agents = filtered
             agents.sort(key=lambda a: a['id'])
             return [self.agent_view(a, principal, moment=moment, wake_snapshots=wake_snapshots,
