@@ -771,6 +771,247 @@ class EndpointCase(RegisteredProjects, Harness):
                             body, token=token, key=key)
 
 
+class Task610DeliveryCase(EndpointCase):
+    def setup_project(self):
+        result = super().setup_project()
+        (self.canonical_root / 'deployment.private.json').write_text(
+            json.dumps({'review_workflow_writes': True}), encoding='utf-8')
+        return result
+
+    def _task(self, token, project, title):
+        task_id = self.create_task(token, project, title).data['id']
+        claimed = self.request('POST', '/v1/projects/%s/tasks/%s/claim' % (project, task_id),
+                               {}, token=token)
+        self.assertEqual(200, claimed.status, claimed.data)
+        return task_id
+
+    def _attachment(self, project, task, body):
+        import hashlib
+        import task_files
+        digest = hashlib.sha256(body).hexdigest()
+        root = self.canonical_root / project
+        task_files.blob_path(root, digest, create=True).write_bytes(body)
+        entry = {'schema_version': 1, 'task': task, 'sha256': digest,
+                 'name': 'jjbp-xz6b-slice-b.bundle', 'bytes': len(body),
+                 'media_type': task_files.OPAQUE, 'direction': 'from-worker', 'note': None,
+                 'by': 'alex', 'at': '2026-11-28T00:00:00Z', 'record_comment': 'file-comment',
+                 'withdrawn': None}
+        task_files._write_entry(root, entry)
+        return entry
+
+    def _canonical_attachment_body(self, entry, body, operation_id):
+        return {'operation': 'contribute', 'schema_version': 1,
+                'operation_id': operation_id, 'previous': None, 'supersedes': None,
+                'repository': 'https://example.org/team/repository.git',
+                'commit': 'a' * 40, 'base_commit': 'b' * 40,
+                'delivery': {'kind': 'bundle', 'attachment': entry['name'],
+                             'sha256': entry['sha256'], 'bytes': len(body)},
+                'summary': 'Canonical task-file attachment'}
+
+    def test_reconstructed_raw_payload_names_missing_fields_and_canonical_attachment_is_accepted(self):
+        alex, project = self.setup_project()
+        task_id = self._task(alex, project, 'task 610 reconstructed payload')
+        body = b'reconstructed bundle payload'
+        entry = self._attachment(project, task_id, body)
+        raw = {'operation': 'contribute',
+               'repository': 'https://github.com/jamesjennens/office-platform-contract.git',
+               'commit': 'b4e6ba03' + 'a' * 32, 'base_commit': '17a0e5a5' + 'b' * 32,
+               'delivery': {'kind': 'bundle', 'attachment': entry['name'],
+                            'sha256': entry['sha256'], 'bytes': len(body)},
+               'summary': 'Synthetic task 610 reproduction'}
+        response = self.request('POST', '/v1/projects/%s/tasks/%s/reviews' % (project, task_id),
+                                raw, token=alex, key='task610-raw-exact')
+        self.assertEqual(422, response.status, response.data)
+        self.assertIn('Canonical review payload is missing fields: previous, supersedes',
+                      json.dumps(response.data))
+        canonical = dict(raw, schema_version=1, previous=None, supersedes=None)
+        accepted = self.request('POST', '/v1/projects/%s/tasks/%s/reviews' % (project, task_id),
+                                canonical, token=alex, key='task610-canonical-exact')
+        self.assertEqual(201, accepted.status, accepted.data)
+        row = next(row for row in self.canonical_rows() if row['id'] == task_id)
+        stored = json.loads(row['comments'][-1]['text'].split('\n', 1)[1])
+        self.assertEqual(canonical['delivery'], stored['delivery'])
+
+    def test_bundle_path_repository_matrix_and_nested_branch_refusal(self):
+        alex, project = self.setup_project()
+        base = {'operation': 'contribute', 'schema_version': 1, 'previous': None,
+                'repository': 'https://example.org/team/repository.git',
+                'commit': 'a' * 40, 'base_commit': 'b' * 40, 'supersedes': None,
+                'delivery': {'kind': 'bundle', 'path': 'scratch:/tmp/revision.bundle',
+                             'sha256': 'c' * 64},
+                'summary': 'Synthetic delivery shape check'}
+        for name in ('branchless', 'github', 'private', 'bare-name', 'nested-branch', 'no-repository'):
+            with self.subTest(name=name):
+                body = json.loads(json.dumps(base))
+                if name == 'github':
+                    body['repository'] = 'https://github.com/jamesjennens/office-platform-contract.git'
+                elif name == 'private':
+                    body['repository'] = 'ssh://git.private.example/team/repository.git'
+                elif name == 'bare-name':
+                    body['repository'] = 'office-platform-contract'
+                elif name == 'nested-branch':
+                    body['delivery']['branch'] = 'worker/task-610'
+                elif name == 'no-repository':
+                    del body['repository']
+                task_id = self._task(alex, project, 'task 610 ' + name)
+                response = self.request('POST', '/v1/projects/%s/tasks/%s/reviews' % (project, task_id),
+                                        body, token=alex, key='task610-' + name)
+                if name in ('branchless', 'github', 'private', 'bare-name'):
+                    self.assertEqual(201, response.status, (name, response.data))
+                else:
+                    self.assertEqual(422, response.status, (name, response.data))
+                if name == 'nested-branch':
+                    self.assertIn('Invalid bundle delivery fields: unknown field(s): branch',
+                                  json.dumps(response.data))
+                if name == 'no-repository':
+                    self.assertIn('Canonical review payload is missing fields: repository',
+                                  json.dumps(response.data))
+
+    def test_attachment_write_is_refused_off_and_accepted_on_by_route(self):
+        alex, project = self.setup_project()
+        task_id = self._task(alex, project, 'task 610 write gate')
+        body = b'gated bundle'
+        entry = self._attachment(project, task_id, body)
+        payload = self._canonical_attachment_body(entry, body, 'task610-route-gate')
+        (self.canonical_root / 'deployment.private.json').write_text(
+            json.dumps({'review_workflow_writes': False}), encoding='utf-8')
+        route = '/v1/projects/%s/tasks/%s/reviews' % (project, task_id)
+        refused = self.request('POST', route, payload, token=alex, key='task610-route-off')
+        self.assertEqual(422, refused.status, refused.data)
+        self.assertIn('contribute delivery attachment', json.dumps(refused.data))
+        row = next(row for row in self.canonical_rows() if row['id'] == task_id)
+        self.assertFalse(any('contribution-review-v1' in comment['text'] for comment in row['comments']))
+        (self.canonical_root / 'deployment.private.json').write_text(
+            json.dumps({'review_workflow_writes': True}), encoding='utf-8')
+        accepted = self.request('POST', route, payload, token=alex, key='task610-route-on')
+        self.assertEqual(201, accepted.status, accepted.data)
+
+    def test_route_verifies_blob_digest_before_native_write(self):
+        import task_files
+        alex, project = self.setup_project()
+        task_id = self._task(alex, project, 'task 610 route digest verification')
+        body = b'abcdef'
+        entry = self._attachment(project, task_id, body)
+        root = self.canonical_root / project
+        task_files.blob_path(root, entry['sha256']).write_bytes(b'Xbcdef')
+        payload = self._canonical_attachment_body(entry, body, 'task610-route-tampered')
+        response = self.request('POST', '/v1/projects/%s/tasks/%s/reviews' % (project, task_id),
+                                payload, token=alex, key='task610-route-tampered')
+        self.assertEqual(422, response.status, response.data)
+        self.assertIn('Bundle attachment SHA256 does not match the stored task file',
+                      json.dumps(response.data))
+        row = next(row for row in self.canonical_rows() if row['id'] == task_id)
+        self.assertFalse(any('contribution-review-v1' in comment['text'] for comment in row['comments']))
+
+
+class Task610InProcessDeliveryCase(EndpointCase):
+    def make_backend(self):
+        self.canonical_root = self.tmp / 'canonical'
+        backend = InProcessBackend(self.service)
+        backend.files_root = self.tmp / 'in-process-files'
+        return backend
+
+    def in_process_body(self, task_id, digest, size):
+        return {'operation': 'contribute', 'schema_version': 1, 'previous': None,
+                'operation_id': 'task610-in-process-' + task_id,
+                'supersedes': None, 'repository': 'example-repository',
+                'commit': 'a' * 40, 'base_commit': 'b' * 40,
+                'delivery': {'kind': 'bundle', 'attachment': 'revision.bundle',
+                             'sha256': digest, 'bytes': size},
+                'summary': 'in-process preservation'}
+
+    def test_in_process_delivery_record_preserves_attachment_and_bytes(self):
+        import hashlib
+        import task_files
+        alex, project = self.setup_project()
+        task_id = self.create_task(alex, project, 'in-process attachment').data['id']
+        claimed = self.request('POST', '/v1/projects/%s/tasks/%s/claim' % (project, task_id),
+                               {}, token=alex)
+        self.assertEqual(200, claimed.status, claimed.data)
+        content = b'in-process bundle bytes'
+        digest = hashlib.sha256(content).hexdigest()
+        root = self.backend.files_project(project)
+        blob = task_files.blob_path(root, digest, create=True)
+        blob.write_bytes(content)
+        entry = {'schema_version': 1, 'task': task_id, 'sha256': digest,
+                 'name': 'revision.bundle', 'bytes': len(content),
+                 'media_type': task_files.OPAQUE, 'direction': 'from-worker', 'note': None,
+                 'by': 'alex', 'at': '2026-11-28T00:00:00Z', 'record_comment': 'file-comment',
+                 'withdrawn': None}
+        task_files._write_entry(root, entry)
+        body = self.in_process_body(task_id, digest, len(content))
+        route = '/v1/projects/%s/tasks/%s/reviews' % (project, task_id)
+        response = self.request('POST', route, body, token=alex, key='task610-in-process')
+        self.assertEqual(201, response.status, response.data)
+        self.assertEqual(body['delivery'], self.backend.task_delivery_record(project, task_id)['delivery'])
+        entry['withdrawn'] = {'by': 'alex', 'at': '2026-11-28T01:00:00Z'}
+        task_files._write_entry(root, entry)
+        blob.unlink()
+        retry = self.request('POST', route, body, token=alex, key='task610-in-process-retry')
+        self.assertEqual(201, retry.status, retry.data)
+        self.assertTrue(retry.data['reconciled'])
+
+    def test_in_process_attachment_must_be_a_live_verified_task_file(self):
+        alex, project = self.setup_project()
+        task_id = self.create_task(alex, project, 'in-process missing attachment').data['id']
+        claimed = self.request('POST', '/v1/projects/%s/tasks/%s/claim' % (project, task_id),
+                               {}, token=alex)
+        self.assertEqual(200, claimed.status, claimed.data)
+        body = self.in_process_body(task_id, 'c' * 64, 6)
+        response = self.request('POST', '/v1/projects/%s/tasks/%s/reviews' % (project, task_id),
+                                body, token=alex, key='task610-in-process-missing')
+        self.assertEqual(422, response.status, response.data)
+        self.assertIn('Bundle attachment is not a live task file of this task with the declared SHA256 and bytes',
+                      json.dumps(response.data))
+        self.assertEqual([], self.backend.state['contributions'][task_id])
+
+    def test_in_process_contribution_keeps_the_idempotency_operation_id_default(self):
+        alex, project = self.setup_project()
+        task_id = self.create_task(alex, project, 'in-process operation id default').data['id']
+        claimed = self.request('POST', '/v1/projects/%s/tasks/%s/claim' % (project, task_id),
+                               {}, token=alex)
+        self.assertEqual(200, claimed.status, claimed.data)
+        body = self.in_process_body(task_id, 'c' * 64, 6)
+        del body['operation_id']
+        body['delivery'] = {'kind': 'bundle', 'path': 'host:/tmp/revision.bundle',
+                            'sha256': 'c' * 64}
+        response = self.request('POST', '/v1/projects/%s/tasks/%s/reviews' % (project, task_id),
+                                body, token=alex, key='task610-in-process-operation-default')
+        self.assertEqual(201, response.status, response.data)
+        self.assertTrue(response.data['contribution']['id'])
+
+    def test_in_process_bundle_delivery_uses_the_canonical_shape_rules(self):
+        alex, project = self.setup_project()
+        cases = [
+            ('path-and-attachment', 'give exactly one of path or attachment'),
+            ('nested-branch', 'unknown field(s): branch'),
+            ('boolean-bytes', 'Invalid bundle bytes: expected a non-negative integer'),
+            ('path-and-bytes', 'bytes is allowed only with attachment'),
+        ]
+        for name, message in cases:
+            with self.subTest(name=name):
+                task_id = self.create_task(alex, project, 'in-process ' + name).data['id']
+                claimed = self.request('POST', '/v1/projects/%s/tasks/%s/claim' % (project, task_id),
+                                       {}, token=alex)
+                self.assertEqual(200, claimed.status, claimed.data)
+                body = self.in_process_body(task_id, 'c' * 64, 6)
+                if name == 'path-and-attachment':
+                    body['delivery']['path'] = 'host:/tmp/revision.bundle'
+                    del body['delivery']['bytes']
+                elif name == 'nested-branch':
+                    body['delivery']['branch'] = 'worker/task-610'
+                elif name == 'boolean-bytes':
+                    body['delivery']['bytes'] = True
+                else:
+                    body['delivery'] = {'kind': 'bundle', 'path': 'host:/tmp/revision.bundle',
+                                        'sha256': 'c' * 64, 'bytes': 6}
+                response = self.request('POST', '/v1/projects/%s/tasks/%s/reviews' % (project, task_id),
+                                        body, token=alex, key='task610-in-process-' + name)
+                self.assertEqual(422, response.status, response.data)
+                self.assertIn(message, json.dumps(response.data))
+                self.assertEqual([], self.backend.state['contributions'][task_id])
+
+
 class CanonicalProtocolCase(EndpointCase):
     """1. canonical-protocol: argv, exact review fields, and history paging."""
 
