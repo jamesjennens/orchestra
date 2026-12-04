@@ -4244,9 +4244,30 @@ that project with `limit` and an opaque `next_cursor`. It exposes actor, name an
 kind, without credentials or new access grants. Eligibility is checked again under
 the canonical project and live-authority locks when assignment takes effect.
 
+A host CLI or bound SSH assignment uses the installation's roster. Set
+`http_state` in `deployment.private.json` to the same absolute path the HTTP
+service uses. With no setting, the resolver looks for `http-state.json` in the
+runtime root. Keep the state file private to the service account with mode 0600.
+The endpoint reads as its OS account. A bound SSH endpoint that runs under
+another OS account receives the roster refusal for that private file.
+The wrapper refuses an unreadable deployment configuration at launch. On the
+running endpoint, an unreadable configured roster is reported in the assignment
+reply. With no configured or default state, known native identities remain
+assignable. HTTP IDs and unresolved targets require a readable live roster.
+The raw assignment path uses one complete tracker export for the history lookup
+when an assignee is explicitly named. Omitting the assignee or clearing it skips
+the roster and export.
+
 An assignment body carries exactly `expected_assignee`, `assignee`, `reason`,
 `allow_pending_review` and `allow_held_slot`. Unassigned means JSON `null`, not an
-empty or guessed identity. Both flags are explicit booleans. The reason is literal
+empty or guessed identity. The incoming `assignee` may also be a display name of
+at most 120 printable characters. An exact actor ID takes precedence. The reserved
+HTTP ID shape is only eligible for an exact ID lookup. A display
+name must be unique among project identities, including identities currently
+ineligible for assignment. Actors recorded in project history keep their exact
+IDs. The assignment and its notice use the resolved actor ID. An agent assigning
+itself through the HTTP route uses its exact ID, which invokes the claim capacity
+check. Both flags are explicit booleans. The reason is literal
 plain text, up to 1000 characters. The request requires an `Idempotency-Key`; reuse
 the same key and body after an uncertain result. The current assignee must match
 the expected one. Stale holders, disabled or removed identities, foreign project

@@ -44,6 +44,20 @@ class AssignmentRecords(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.notice(dict(self.request(), assignee='worker-old'))
 
+    def test_display_text_is_only_allowed_for_the_unresolved_target(self):
+        display = dict(self.request(), assignee='Équipe ' + 'x' * 113)
+        assignment.validate_request(display, resolve_assignee=True)
+        with self.assertRaisesRegex(ValueError, 'assignee'):
+            assignment.validate_request(display)
+        with self.assertRaisesRegex(ValueError, 'assignee'):
+            self.notice(display)
+        for field in ('expected_assignee', 'operation_id'):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, field):
+                assignment.validate_request(dict(display, **{field: 'Display name'}), resolve_assignee=True)
+        for value in ('', ' ', 'x' * 121, 'Two\nLines', 'Hidden\u202ename', '\x00'):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'printable'):
+                assignment.validate_request(dict(display, assignee=value), resolve_assignee=True)
+
     def test_reason_is_bounded_literal_unicode_and_bad_text_refuses(self):
         reason = '<img src=x onerror=alert(1)> — finish this slice\nSecond line\twith literal data'
         notice = self.notice(dict(self.request(), reason=reason))

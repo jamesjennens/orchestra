@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "operation_id": "kittrial-5bb-587-assignee-resolution",
+  "key": "tasks.assignee-resolution",
+  "name": "Resolving task assignees on the host, bound SSH and HTTP",
+  "aliases": [
+    "resolve assignee display name",
+    "first assignment for checked-in agents"
+  ],
+  "summary": "Host and bound SSH assignments use the same target checks for every caller allowed to assign. A project-granted agent or registered native session can be assigned by exact actor ID or unique display name. Native assignment reads the trusted deployment state or the runtime default, and HTTP uses its own configured state. A reserved HTTP ID always requires an exact match. Display-name uniqueness includes identities that are currently ineligible. When the shared deployment configuration is readable, raw row and namespace refusals precede the roster lookup. An unreadable deployment file keeps the assignment diagnostic. For a write that passes the guards, an unavailable roster produces a refusal for HTTP IDs and unresolved targets. Known native identities remain assignable on standalone runtimes. HTTP accepts at most 120 printable characters in the assignee field, checks current eligibility and stores the resolved ID. An agent uses its exact ID when assigning itself through HTTP so the capacity check applies.",
+  "requirements": [],
+  "anchors": [
+    "docs/HTTP_DEPLOYMENT.md#contributor-comments-assignment-and-checkpoint-forms"
+  ],
+  "code": [
+    "endpoint.py::_assignment_rosters",
+    "endpoint.py::_resolved_bd_assignee",
+    "endpoint.py::execute",
+    "http_service.py::ApiHandler.task_assign",
+    "task_assignment.py::validate_request",
+    "reserved_comments.py::bd_flag_value_slots",
+    "assignee_names.py::resolve"
+  ],
+  "tests": [
+    "tests/test_web_task_assignment.py::NativeAssignmentTests.test_fresh_checked_in_agent_can_be_assigned_by_id_and_name_from_all_routes",
+    "tests/test_web_task_assignment.py::NativeAssignmentTests.test_ineligible_project_account_keeps_a_shared_display_name_ambiguous",
+    "tests/test_web_task_assignment.py::NativeAssignmentTests.test_host_and_bound_ssh_refuse_a_roster_file_their_os_user_cannot_read",
+    "tests/test_assignee_names_endpoint.py::AssigneeNameEndpointTests.test_raw_operator_assign_reports_missing_roster_for_an_unknown_name",
+    "tests/test_assignee_names_endpoint.py::AssigneeNameEndpointTests.test_non_operator_host_assigns_a_registered_display_name_as_its_actor",
+    "tests/test_web_task_assignment.py::NativeAssignmentTests.test_http_id_shape_requires_an_exact_id_on_host_ssh_and_web",
+    "tests/test_web_task_assignment.py::NativeAssignmentTests.test_disabled_agent_keeps_a_project_display_name_ambiguous",
+    "tests/test_endpoint_guard.py::EndpointAssignmentTargetTests.test_lifecycle_row_refusals_precede_an_unreadable_assignee_roster",
+    "tests/test_endpoint_guard.py::EndpointAssignmentTargetTests.test_assignment_with_unreadable_deployment_keeps_the_roster_error",
+    "tests/test_raw_lifecycle_native.py::NativeLifecycleTests.test_event_assignee_refusal_precedes_an_unreadable_roster"
+  ],
+  "owner": "person:orchestra-coordinator",
+  "tags": [
+    "assignment",
+    "agents",
+    "ssh"
+  ]
+}

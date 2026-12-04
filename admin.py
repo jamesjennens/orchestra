@@ -6610,14 +6610,15 @@ def backup_copy(root,destination,require_clean=False,all_or_nothing=False):
 HTTP_STATE_JSON='http-state.json'
 HTTP_STATE_RECORDS='http-state.json.records.sqlite3'
 
-def resolve_http_state_path(root, named=None):
+def resolve_http_state_path(root, named=None, *, strict=False):
     """(path, where-from) of the runtime's live HTTP state file, or (None, None).
 
     In order: an explicit --http-state PATH; an optional ``http_state`` path in
     deployment.private.json (the office config is operator-private and has no fixed
     home, so the deployment records the same path for the backup); the office default
     ``<root>/http-state.json`` when that file exists. A runtime with none of these has
-    no web state to back up (kittrial-5bb.331).
+    no web state to back up (kittrial-5bb.331). Authorization callers use
+    strict mode so a damaged configuration is distinct from an absent one.
     """
     if named is not None:
         if not isinstance(named,str) or not named.strip():
@@ -6625,10 +6626,18 @@ def resolve_http_state_path(root, named=None):
         return Path(named),'flag'
     try:
         value=config(root).get('http_state')
+    except FileNotFoundError:
+        if strict and (root/'deployment.private.json').is_symlink():
+            raise
+        value=None
     except (ValueError,OSError):
+        if strict:
+            raise
         value=None
     if isinstance(value,str) and value.strip():
         return Path(value),'deployment'
+    if strict and value is not None:
+        raise ConfigurationUnreadable('The deployment http_state must be a nonempty path')
     default=root/HTTP_STATE_JSON
     if default.is_file():
         return default,'default'
