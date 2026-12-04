@@ -51,7 +51,7 @@ def main(argv=None):
         adapters['desktop'] = Desktop(config['desktop_bindings'], module.send, module.verify)
     if config.get('parked_module'):
         module = importlib.import_module(config['parked_module'])
-        adapters['parked'] = ParkedLane(module.idle_claim, module.resume_if_idle)
+        adapters['parked'] = ParkedLane(config['parked_recipient'], module.idle_claim, module.resume_if_idle)
     client = Client(config['server'], timeout=25).use_credential(config['token'])
     carrier = Carrier(client.request, config['project'], adapters)
     with file_lock(path.with_name(path.name + '.lock'), timeout=0):

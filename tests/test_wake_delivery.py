@@ -98,11 +98,15 @@ class AdapterTests(unittest.TestCase):
 
     def test_busy_or_changed_prompt_cannot_run_resume(self):
         events = []
-        adapter = wake.ParkedLane(lambda: None, lambda lease, signal: events.append((lease, signal)))
+        adapter = wake.ParkedLane(RECIPIENT, lambda: None, lambda lease, signal: events.append((lease, signal)))
         self.assertEqual('busy', adapter.deliver(RECIPIENT, self.id()))
-        adapter = wake.ParkedLane(lambda: 'idle-lease', lambda lease, signal: False)
+        adapter = wake.ParkedLane(RECIPIENT, lambda: 'idle-lease', lambda lease, signal: False)
         self.assertEqual('busy', adapter.deliver(RECIPIENT, self.id()))
         self.assertEqual([], events)
+
+    def test_parked_runner_refuses_another_enrolled_actor_before_touching_its_prompt(self):
+        adapter = wake.ParkedLane(RECIPIENT, self.fail, self.fail)
+        self.assertEqual('unsupported', adapter.deliver('another-enrolled-actor', self.id()))
 
     def test_withdrawn_claim_or_begin_never_calls_the_sender(self):
         from http_client import HttpApiError

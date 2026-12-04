@@ -87,9 +87,10 @@ reachability. The delivery callback returns `accepted`, `inactive`, `busy`,
 it sent nothing. Use a timeout shorter than 45 seconds. Keep the fixed signal
 and request ID when forwarding the call.
 
-For a parked lane, `parked_module` supplies `idle_claim()` and
-`resume_if_idle(lease, signal)` for the lane's own enrolled runner. For more
-than one parked actor, use a separate carrier and config for each. The runner
+For a parked lane, set `parked_recipient` to the exact enrolled Kit actor.
+`parked_module` supplies `idle_claim()` and `resume_if_idle(lease, signal)`
+for that actor's runner. For more than one parked actor, use a separate carrier
+and config for each. The runner
 issues a lease from its own idle prompt and consumes the lease together with
 the prompt-state check. If the prompt changed, the runner returns false.
 A regular foreground Kit wait already returns in the same turn.
