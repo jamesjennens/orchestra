@@ -190,6 +190,13 @@ class Queue:
                 found.append(view)
         return sorted(found, key=lambda item: (item['created_at'], item['id']))
 
+    def receipts(self, project, recipients, limit=20):
+        observed = [self.public(row) for row in self.rows.values()
+                    if row['project'] == project and row['recipient'] in recipients
+                    and row['state'] != 'withdrawn' and 'accepted_at' in row]
+        observed.sort(key=lambda item: (item['accepted_at'], item['id']), reverse=True)
+        return observed[:limit]
+
 
 class Desktop:
     """Local-only mapping to enrolled opaque session IDs. The transport belongs to the app."""

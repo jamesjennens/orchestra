@@ -12127,7 +12127,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                         except ValueError:
                             body['wake_error'] = 'Wake receipt quota exhausted'
                     issues = queue.attention(pid, bindings)
-                    body.update(wake_issues=issues[:50], wake_issues_more=len(issues) > 50)
+                    body.update(wake_issues=issues[:50], wake_issues_more=len(issues) > 50,
+                                wake_receipts=queue.receipts(pid, bindings))
         return 200, body
 
     def _fold_notes(self, view, notes, since):
