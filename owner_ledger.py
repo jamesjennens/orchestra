@@ -3,7 +3,7 @@
 The service authority lock encloses effects. Records, immutable events, and operation
 receipts share a SQLite transaction and are independent of the expiring HTTP receipts.
 """
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import datetime
 import re
 import secrets
@@ -142,6 +142,19 @@ def search_text(value):
 
 
 @contextmanager
+def connection(path):
+    """Open the existing owner ledger with the service's durable SQLite policy."""
+    uri = path.resolve().as_uri() + '?mode=rw'
+    db = sqlite3.connect(uri, timeout=30, isolation_level=None, uri=True)
+    with closing(db), db:
+        db.row_factory = sqlite3.Row
+        db.execute('PRAGMA busy_timeout = 30000')
+        db.execute('PRAGMA journal_mode = WAL')
+        db.execute('PRAGMA synchronous = FULL')
+        yield db
+
+
+@contextmanager
 def transaction(store, *, write=False, initialize=False):
     """Open the service sidecar without creating an empty replacement.
 
@@ -150,7 +163,7 @@ def transaction(store, *, write=False, initialize=False):
     The caller holds the authority lock, including when that marker is written.
     """
     try:
-        with store.records._connection(timeout=0.4, existing=True) as db:
+        with connection(store.records.path) as db:
             deadline = time.monotonic() + 1.0
             db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
             db.execute('BEGIN IMMEDIATE' if write else 'BEGIN')

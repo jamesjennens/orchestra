@@ -618,7 +618,7 @@ class RecordStore:
         self._ensure()
 
     @contextmanager
-    def _connection(self, *, timeout=30, existing=False):
+    def _connection(self):
         """One SQLite connection, committed and CLOSED when the ``with`` block ends.
 
         ``sqlite3``'s own context manager commits or rolls back but never closes (P3,
@@ -627,13 +627,12 @@ class RecordStore:
         an arbitrary moment. ``contextlib.closing`` around it keeps that commit and adds
         the close. Nothing keeps a connection between calls: each ``with`` is its own.
         """
-        path = self.path.resolve().as_uri() + '?mode=rw' if existing else str(self.path)
-        connection = sqlite3.connect(path, timeout=timeout, isolation_level=None, uri=existing)
+        connection = sqlite3.connect(str(self.path), timeout=30, isolation_level=None)
+        connection.row_factory = sqlite3.Row
+        connection.execute('PRAGMA busy_timeout = 30000')
+        connection.execute('PRAGMA journal_mode = WAL')
+        connection.execute('PRAGMA synchronous = FULL')
         with closing(connection), connection:
-            connection.row_factory = sqlite3.Row
-            if not existing:
-                connection.execute('PRAGMA journal_mode = WAL')
-            connection.execute('PRAGMA synchronous = FULL')
             yield connection
 
     #: Schema of the record store. Schema 2 (revision 11) adds ``expires_confirmed``,
