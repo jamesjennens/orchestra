@@ -86,7 +86,8 @@ class AdapterTests(unittest.TestCase):
     def test_exact_desktop_ids_route_even_when_display_names_overlap(self):
         seen = []
         adapter = wake.Desktop({'agent_a': 'local_first', 'agent_b': 'local_second'},
-                               lambda target, signal, key: seen.append((target, signal, key)) or 'accepted')
+                               lambda target, signal, key: seen.append((target, signal, key)) or 'accepted',
+                               lambda session: 'active')
         self.assertEqual('accepted', adapter.deliver('agent_b', 'wake-1'))
         self.assertEqual([('local_second', wake.RESUME_SIGNAL, 'wake-1')], seen)
         self.assertEqual('unsupported', adapter.deliver('same-display-name', 'wake-2'))
@@ -99,3 +100,22 @@ class AdapterTests(unittest.TestCase):
         adapter = wake.ParkedLane(lambda: 'idle-lease', lambda lease, signal: False)
         self.assertEqual('busy', adapter.deliver(RECIPIENT, self.id()))
         self.assertEqual([], events)
+
+    def test_withdrawn_claim_or_begin_never_calls_the_sender(self):
+        from http_client import HttpApiError
+        for withdrawn in ('claim', 'begin'):
+            with self.subTest(withdrawn=withdrawn):
+                calls = []
+                def request(method, path, body=None):
+                    if method == 'GET':
+                        return {'cursor': 'opaque', 'items': [
+                            {'id': 'wake-' + 'a' * 64, 'kind': 'desktop', 'recipient': RECIPIENT}
+                        ]}
+                    step = path.rsplit('/', 1)[1]
+                    calls.append(step)
+                    if step == withdrawn:
+                        raise HttpApiError(409, 'conflict', 'withdrawn')
+                    return {'lease': 'a' * 32, 'deliver': True}
+                adapter = wake.Desktop({RECIPIENT: 'local_test'}, self.fail, lambda session: 'active')
+                wake.Carrier(request, PROJECT, {'desktop': adapter}).pass_once()
+                self.assertEqual(['claim', 'begin'] if withdrawn == 'begin' else ['claim'], calls)

@@ -1755,7 +1755,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                     read_context['authority_state'] = http_authority.read_state(store)
                 except (OSError, ValueError, http_authority.AuthorityDenied):
                     read_context['authority_state'] = None
-                read_context['attention_service'] = authority_config is not None and require_authority
+                read_context['attention_service'] = authority_config is not None
             if action == 'review':
                 read_context['comment_authority'] = comment_contact_authority(root,path,operators,authority_config)
             if action=='review' and authority_config is not None:

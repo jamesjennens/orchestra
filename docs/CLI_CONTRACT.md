@@ -587,6 +587,11 @@ declare a deferral by giving their current checkpoint's lane state a
 `not_before` and a `defer_reason`. The overdue entry retains its deadline and
 shows the active deferral.
 
+For a lane in a foreground `client.py wait`, the wait returns to the same
+turn. Parked lanes and Desktop chats can opt into project
+`wake-requests` through a carrier credential. See
+[the wake carrier runbook](../tools/wake/README.md).
+
 Malformed/conflicting checkpoint history gives null counts. These fields do not
 set review state or lifecycle facts. See [BRIEFINGS.md](BRIEFINGS.md) for limits,
 direction dispositions and compatibility with older kits.
