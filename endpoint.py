@@ -1340,53 +1340,6 @@ def held_coordination_lock(path,shared=False):
         yield
 
 
-class RowsOnly(RuntimeError):
-    """A step of the direct read asked for native state; the caller falls back to the work path."""
-
-
-def work_over_rows(root,name,actor,args,rows,authority_config=None,authority_state=None):
-    """The `work` read's answer over ROWS the caller already holds (kittrial-5bb.592 r5, the Agents page's direct read).
-
-    The settings are built as ``work_effect`` builds them for a `work` read without a bound key: the review-workflow
-    and provenance switches, the coordinator rules (and the owner registry only when a rule needs it), the operators,
-    the verifiers, the assignee display names and the comment-contact authority. The read holds the project's
-    coordination lock exactly as the `work` action does (``coordination_lock_shared``). The rows replace only the
-    export read (``work.execute(..., rows=...)``); a step that would need native state refuses (RowsOnly), and the
-    caller then uses the work path for this project. ``authority_state``: the live authority document the caller
-    parsed ONCE for the whole page, used here instead of a parse per project.
-    """
-    path=project_dir(root,name)
-    if not path.is_dir():raise ValueError('Unknown project')
-    def run(argv):
-        raise RowsOnly('The direct read holds no native state')
-    runner=NativeRunner(run, project=path)
-    switch_warnings=[]
-    review_writes=configured_review_writes(root,warnings=switch_warnings)
-    from briefing import checkpoint_writes_enabled
-    provenance_writes=checkpoint_writes_enabled(root)
-    rules=configured_coordinator_rules(root,warnings=switch_warnings)
-    registry_rule='coordinator_writes' if rules['coordinator_writes'] else 'independent_approval'
-    owners=owner_loader(path,registry_rule) if (rules['coordinator_writes'] or rules['independent_approval']) else None
-    operators=configured_operators(root)
-    request={'project':name,'actor':actor,'action':'work','args':list(args)}
-    from work import execute as work_execute
-    with held_coordination_lock(path,shared=coordination_lock_shared(request,'work',list(args))):
-        return work_execute(path,actor,'work',list(args),{},runner,
-                            operators=operators,
-                            verifiers=configured_verifiers(root),
-                            review_writes=review_writes,
-                            provenance_writes=provenance_writes,
-                            independent_approval=rules['independent_approval'],
-                            coordinator_writes=rules['coordinator_writes'],
-                            owners=owners,
-                            verified_web_authority=False,
-                            lanes_scope='all',
-                            identity_names=assignee_display_names(root,path,authority_config,state=authority_state),
-                            comment_authority=comment_contact_authority(root,path,operators,authority_config,
-                                                                        state=authority_state),
-                            rows=rows)
-
-
 def trace_answer(root,path,name,args,actor,authority_config=None,key_projects=None,by_service=False,project_path=None):
     """(answer, warnings) of one trace page (kittrial-5bb.425). Under a shared lock: the export from the read
     cache, the live membership (whose lines count: the round's publication line, the owner-only decision
@@ -1600,19 +1553,26 @@ def program_answer(root,path,name,args,actor,authority_config=None,key_projects=
     return result,''.join(run_warnings)
 
 
-def execute(root,request,authority_config=None,require_authority=False,key_projects=None,key_principal=None,frame=None):
+def execute(root,request,authority_config=None,require_authority=False,key_projects=None,key_principal=None,frame=None,rows=None,authority_state=None):
     key_project_refusal(request,key_projects)
+    # ``rows`` and ``authority_state`` (kittrial-5bb.592 r5, the Agents page's direct read) are Python-only arguments of
+    # this one path, after its gate: main's stdin loop never passes them and a request's own fields never become them.
     # kittrial-5bb.454 (the trust boundary): an HTTP-shaped actor, or a look-alike, is refused on every action of a
     # host route before any action is answered, so no native row a host route writes carries one.
     refuse_http_actor(request.get('actor') if isinstance(request,dict) else None,authority_config is not None)
     import interface_lock
     try:
-        return _execute(root,request,authority_config,require_authority,key_projects,key_principal,frame)
+        return _execute(root,request,authority_config,require_authority,key_projects,key_principal,frame,
+                        rows=rows,authority_state=authority_state)
     except interface_lock.Busy as error:
         return {'returncode':2,'stdout':'','stderr':str(error)+'\n','records_status':503}
 
 
-def _execute(root,request,authority_config=None,require_authority=False,key_projects=None,key_principal=None,frame=None):
+def _execute(root,request,authority_config=None,require_authority=False,key_projects=None,key_principal=None,frame=None,
+             rows=None,authority_state=None):
+    # kittrial-5bb.592 r5: rows the caller holds answer the `work` read only (the Agents page's direct read).
+    if rows is not None and not (isinstance(request,dict) and request.get('action')=='work'):
+        raise ValueError('Rows are given only to the work read')
     if isinstance(request,dict) and request.get('action')=='delivery':
         from review_workflow import DELIVERY_SSH_ONLY_HTTP
         raise ValueError(DELIVERY_SSH_ONLY_HTTP)
@@ -1723,6 +1683,10 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         if not isinstance(args,list) or any(not isinstance(x,str) or '\0' in x for x in args):raise ValueError('Expected argument list')
         run_warnings=[]
         def run(argv):
+            if rows is not None:
+                # kittrial-5bb.592 r5: the direct read holds its rows; a step that would read bd refuses, and the caller
+                # reads this project the work path's way instead.
+                raise ValueError('The direct read holds no native state')
             stdout,warnings=native.split(native.run(native.argv(root,path,actor,argv),environment(root)))
             if warnings:run_warnings.append(warnings)
             return stdout
@@ -1798,7 +1762,8 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         def work_effect():
             read_context = {}
             if action in ('work', 'wait', 'waiting') and args[:1] != ['summary']:
-                read_context['comment_authority'] = comment_contact_authority(root,path,operators,authority_config)
+                read_context['comment_authority'] = comment_contact_authority(root,path,operators,authority_config,
+                                                                              state=authority_state)
                 if (action == 'wait' and '--coordinator' in args) or (action == 'work' and args[:1] == ['lanes']) or action == 'waiting':
                     store = authority_config.store if authority_config is not None else (root / 'http-state.json')
                     try:
@@ -1836,7 +1801,8 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                                 owners=owners,
                                 verified_web_authority=verified_web_authority(request,authority_config,CAP_APPROVE,name),
                                 lanes_scope=lanes_scope,
-                                identity_names=assignee_display_names(root,path,authority_config),
+                                identity_names=assignee_display_names(root,path,authority_config,state=authority_state),
+                                rows=rows,
                                 **read_context)
             # A handoff request and a decline are recorded in the kit's handoff journal and move
             # nothing in bd, so the runner saw no write; they are writes all the same (review

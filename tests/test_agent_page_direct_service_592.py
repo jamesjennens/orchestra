@@ -121,7 +121,7 @@ class DirectPage(held.Members, fixes.Harness, rb.RealBdLabelAliasTests):
         import endpoint
         import http_authority
         self.page()
-        real_read, real_over = http_authority.read_state, endpoint.work_over_rows
+        real_read, real_over = http_authority.read_state, endpoint.execute
         calls, given = [], []
 
         def over(*args, **kwargs):
@@ -129,7 +129,7 @@ class DirectPage(held.Members, fixes.Harness, rb.RealBdLabelAliasTests):
             return real_over(*args, **kwargs)
         with unittest.mock.patch.object(http_authority, 'read_state',
                                         side_effect=lambda *a, **k: calls.append(a) or real_read(*a, **k)), \
-                unittest.mock.patch.object(endpoint, 'work_over_rows', side_effect=over):
+                unittest.mock.patch.object(endpoint, 'execute', side_effect=over):
             data, counts = self.page()
         self.assertIs(True, data['complete'])
         self.assertEqual(0, counts.get('work', 0), counts)

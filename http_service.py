@@ -6153,14 +6153,21 @@ class EndpointBackend:
         return {pid: entry for pid, entry in found.items() if len(owners[entry[1]]) == 1}
 
     def _direct_snapshot(self, project_id, rows, authority_state=None):
-        """The queue snapshot over the direct read's rows, by the work code (endpoint.work_over_rows), paged and
-        bounded exactly as agent_snapshot pages the work path (the same loop), and the closed rows it kept."""
+        """The queue snapshot over the direct read's rows: the endpoint's own `work` action (endpoint.execute, behind its
+        project gate, kittrial-5bb.218) given the rows, paged and bounded as the work path is (the same loop), and the
+        closed rows it kept."""
         import endpoint
         from http_authority import AuthorityConfig
         config = AuthorityConfig(self.authority_store, self.authority_lock, self.actor_namespace)
-        snapshot = self._paged_queue(project_id, lambda args: endpoint.work_over_rows(
-            Path(self.root), project_id, self.actor_namespace + '/read', args, rows, authority_config=config,
-            authority_state=authority_state), True)
+
+        def read(args):
+            reply = endpoint.execute(Path(self.root), {'project': project_id, 'actor': self.actor_namespace + '/read',
+                                                       'action': 'work', 'args': list(args)},
+                                     authority_config=config, rows=rows, authority_state=authority_state)
+            if not isinstance(reply, dict) or reply.get('returncode') != 0:
+                raise uncertain('The direct read was refused')
+            return json.loads(reply.get('stdout') or 'null')
+        snapshot = self._paged_queue(project_id, read, True)
         kept = [item['id'] for item in snapshot['items']
                 if item.get('status') == 'closed' and isinstance(item.get('id'), str)]
         return snapshot, kept

@@ -1,7 +1,7 @@
 """kittrial-5bb.592 r5: the parity guard (PM d), on a REAL pinned bd in server mode.
 
 The direct read (one read-only batch, rows assembled in `bd export`'s shape, then `work` over them with the
-endpoint's own settings: endpoint.work_over_rows) must answer EXACTLY what the endpoint's `work` read answers over
+endpoint's own `work` action: endpoint.execute(..., rows=ROWS), behind the same gate) must answer EXACTLY what the endpoint's `work` read answers over
 `bd export --all`: the same rows in the same queue order, every field. Cases:
 - open, claimed and blocked tasks; a dependency on a CLOSED blocker; labels;
 - a closed task with a pending change request (kept), and a closed approved task (not kept);
@@ -23,6 +23,14 @@ ARGS = ['--limit', '100', '--offset', '0', '--json']
 READER = 'http/read'
 
 
+def direct_work(root, args, rows, **kwargs):
+    """The direct read's `work` answer: endpoint.execute with the rows it holds (a Python-only argument)."""
+    reply = rules.fixture.endpoint.execute(root, {'project': 'pp', 'actor': READER, 'action': 'work', 'args': list(args)},
+                                           rows=rows, **kwargs)
+    assert reply['returncode'] == 0, reply
+    return json.loads(reply['stdout'])
+
+
 @unittest.skipIf(rules.fixture.endpoint is None, 'endpoint imports fcntl (POSIX-only)')
 @unittest.skipIf(rules.fixture.BD is None, 'no real bd binary (set ORCHESTRA_BD_BIN or put bd on PATH)')
 class Parity(rules.RulesHelpers, unittest.TestCase):
@@ -34,7 +42,7 @@ class Parity(rules.RulesHelpers, unittest.TestCase):
     def direct_path(self, index_entry):
         answer = direct.run_batch(self.root, direct.build_batch([('pp', 'pp')], {'pp': index_entry}))
         rows = direct.export_rows(answer, 'pp')
-        return rows, rules.fixture.endpoint.work_over_rows(self.root, 'pp', READER, list(ARGS), rows), answer
+        return rows, direct_work(self.root, ARGS, rows), answer
 
     def request_changes(self, task, actor='worker'):
         made = json.loads(self.contribute(task, actor)['stdout'])['comment_id']
@@ -122,12 +130,36 @@ class Parity(rules.RulesHelpers, unittest.TestCase):
         answer = direct.run_batch(self.root, direct.build_batch([('pp', 'pp')], {'pp': {'t': '1970-01-01 00:00:00',
                                                                                       'closed_open': []}}))
         rows = direct.export_rows(answer, 'pp')
-        endpoint = rules.fixture.endpoint
-        plain = endpoint.work_over_rows(self.root, 'pp', READER, list(ARGS), rows)
+        plain = direct_work(self.root, ARGS, rows)
         state = http_authority.read_state(self.root / 'http-state.json') if (self.root / 'http-state.json').exists() else {}
         with unittest.mock.patch.object(http_authority, 'read_state', side_effect=AssertionError('read again')):
-            given = endpoint.work_over_rows(self.root, 'pp', READER, list(ARGS), rows, authority_state=state)
+            given = direct_work(self.root, ARGS, rows, authority_state=state)
         self.assertEqual([r['task'] for r in plain['items']], [r['task'] for r in given['items']])
+
+    def test_rows_reach_only_the_work_action_and_never_from_the_request(self):
+        # kittrial-5bb.218: execute is the only path into an action, its project gate first. Rows are a Python-only
+        # argument of that one path: a request that carries them is answered from bd as always, and any other action
+        # given rows is refused.
+        self.deployment()
+        made = self.task('Rows gate')
+        forged = [{'_type': 'issue', 'id': 'pp-forged', 'title': 'forged', 'status': 'open', 'priority': 2,
+                   'issue_type': 'task', 'created_at': '2026-10-01T10:00:00Z', 'updated_at': '2026-10-01T10:00:00Z'}]
+        endpoint = rules.fixture.endpoint
+        reply = endpoint.execute(self.root, {'project': 'pp', 'actor': READER, 'action': 'work', 'args': list(ARGS),
+                                             'rows': forged})
+        self.assertEqual(0, reply['returncode'], reply)
+        listed = [r['task'] for r in json.loads(reply['stdout'])['items']]
+        self.assertIn(made, listed)
+        self.assertNotIn('pp-forged', listed)
+        self.assertIn('pp-forged', [r['task'] for r in direct_work(self.root, ARGS, forged)['items']])
+        # Actions that answer without rows (probed on bd 1.2.2) are refused with rows, by the rows rule itself.
+        for action, args in (('review', [made]), ('waiting', []), ('bd', ['show', made, '--json'])):
+            with self.subTest(action=action):
+                plain = endpoint.execute(self.root, {'project': 'pp', 'actor': READER, 'action': action, 'args': args})
+                self.assertEqual(0, plain['returncode'], plain)
+                with self.assertRaisesRegex(ValueError, 'only to the work read'):
+                    endpoint.execute(self.root, {'project': 'pp', 'actor': READER, 'action': action, 'args': args},
+                                     rows=forged)
 
 if __name__ == '__main__':
     unittest.main()

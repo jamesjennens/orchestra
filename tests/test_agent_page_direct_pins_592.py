@@ -134,12 +134,14 @@ class DirectPins(attention.EndpointAttentionTests):
                 def run(action, project_id, actor, args, *rest, **kwargs):
                     return page(args[args.index('--offset') + 1], '--whole' in args)
 
-                def over_rows(root, name, actor, args, rows, authority_config=None, authority_state=None):
-                    return page(args[args.index('--offset') + 1], '--whole' in args)
+                def over_rows(root, request, *rest, rows=None, **kwargs):
+                    args = request['args']
+                    return {'returncode': 0, 'stderr': '', 'stdout': json.dumps(
+                        page(args[args.index('--offset') + 1], '--whole' in args))}
                 with patch.object(self.backend, '_run', side_effect=run):
                     worked = self.backend.review_queue(self.project, stop_if_over_bound=True)
                 import endpoint
-                with patch.object(endpoint, 'work_over_rows', side_effect=over_rows):
+                with patch.object(endpoint, 'execute', side_effect=over_rows):
                     direct_snapshot, _kept = self.backend._direct_snapshot(self.project, [])
                 self.assertEqual(worked, direct_snapshot)
 
