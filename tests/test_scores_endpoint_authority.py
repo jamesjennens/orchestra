@@ -18,12 +18,17 @@ In process, with a stub tracker in place of bd, on the harness of tests/test_end
 * a score WRITE as the web service sends it (Slice 1 r4 review, r5): the endpoint's web authority
   table takes any one of the three write standings the route chooses between for the two write
   forms, and a void by an agent holding a coordinator grant is written and honoured, the grant
-  being judged live there too.
+  being judged live there too;
+* a void by a caller who is not the assessor stands on the LIVE caller alone (Slice 1 r5 review,
+  r6): the owner's worker credential voids by nobody's standing, on the write and in the fold,
+  the standing of a disabled account is none, a grant is judged on the clock the descriptor
+  carries, and the per-agent route's read folds the agent's lane alone.
 
 ``endpoint.py`` imports fcntl, so the module is skipped where that import fails (Windows).
 """
 import json
 import sys
+import time
 import unittest
 import uuid
 from pathlib import Path
@@ -37,9 +42,10 @@ import agent_scores
 import http_authority
 import review_workflow as rw
 from requirements import canonical_bytes
+from reserved_comments import SCORE_ASSESSMENT_VOID_PREFIX
 from test_endpoint_authority_block import (
-    AGENT, AUTHOR, CONTRIBUTOR, COORDINATOR, EndpointHarness, OWNER, PROJECT, Tracker, _Completed, agent_block,
-    session_block,
+    AGENT, AUTHOR, CONTRIBUTOR, COORDINATOR, CREDENTIAL, EndpointHarness, OWNER, PROJECT, Tracker, _Completed,
+    agent_block, session_block,
 )
 from test_key_principals import MINE, OTHER, write_registry
 
@@ -325,6 +331,147 @@ class ScoreWriteAuthorityTests(ScoresEndpointHarness):
                              session_block(COORDINATOR, 'read'), COORDINATOR)
         self.assertEqual((126, 403), (refused.get('returncode'), refused.get('authority_status')), refused)
         self.assertIn('needs (%s)' % SCORE_WRITE_STANDINGS, refused['stderr'])
+
+
+def without_inherited_tests(cls):
+    """A pin class that borrows an older one's fixture does not run its tests a second time."""
+    for name in dir(cls):
+        if name.startswith('test_') and name not in cls.__dict__:
+            setattr(cls, name, None)
+    return cls
+
+
+#: A superuser of the state, no member of the project.
+SUPER = 'usr_00000000000000b1'
+
+
+@POSIX
+@without_inherited_tests
+class ScoreWriteR6Pins(ScoreWriteAuthorityTests):
+    """A score read and write through the endpoint, as the web service sends it (Slice 1 r5 review, r6).
+
+    On r5 the endpoint's may-void set for a WRITE named every owner, coordinator and superuser of
+    the project by role (whatever the state of the account) and the request's actor under a
+    verified web authority, and names were compared as parties: the owner's worker credential,
+    which writes under the owner's account id (under a label, or without one), voided another
+    party's assessment; a void record authored under the owner's label folded as the owner's; the
+    standing of a disabled account held; and a coordinator grant was judged on the endpoint's own
+    clock, not the one the request's descriptor carries.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.state['users'][SUPER] = {'id': SUPER, 'disabled': False, 'superuser': True}
+        self.save()
+
+    def worker(self, cid, actor):
+        """A worker credential the owner issued for this project, writing under ``actor`` or under
+        the owner's own account id, and its live ``reviews.write`` descriptor."""
+        self.state['credentials'][cid] = {'id': cid, 'user_id': OWNER, 'project_id': PROJECT, 'label': 'worker',
+                                          'scopes': ['read', 'reviews'], 'actor': actor, 'revoked': False,
+                                          'expires_at': time.time() + 3600}
+        self.save()
+        return {'via': 'credential', 'user_id': OWNER, 'credential_id': cid, 'session_hash': None,
+                'project': PROJECT, 'capability': http_authority.CAP_REVIEWS, 'now': time.time() + 5}
+
+    def totals_under(self, actor, block):
+        """The author's lane as ``actor`` reads the whole project: (did not match, voided, unassessed)."""
+        answer = self.scores(actor, block, lanes_scope='all')
+        self.assertEqual(0, answer.get('returncode'), answer)
+        report = json.loads(answer['stdout'])
+        totals = {row['actor']: row for row in report['by_lane']}[AUTHOR]['honest_totals']
+        return totals['claims_did_not_match'], totals['assessments_voided'], totals['unassessed_count']
+
+    def plant_void(self, cid, author, void):
+        """A void record already on the tracker, authored by ``author`` (as a write of an older kit left it)."""
+        self.tracker.rows[0]['comments'].append(dict(
+            id=cid, author=author, created_at='2026-09-18T00:00:00Z',
+            text=SCORE_ASSESSMENT_VOID_PREFIX + canonical_bytes(dict(void, operation_id=cid)).decode('utf-8')))
+
+    def test_a_workers_credential_voids_by_no_issuers_standing_and_no_request_actor_is_credited(self):
+        # MUST-1, the endpoint's write. r5 credited the owner by role and compared the names as
+        # parties, so both of the owner's worker credentials stood as the owner, and it credited
+        # the request's actor itself under a verified web authority.
+        void = self.void_body(self.assess())
+        self.assertEqual(self.ASSESSED, self.totals())
+        written_comments = [actor for actor, command in self.tracker.calls if command[:2] == ['comments', 'add']]
+        labelled, plain = self.worker('cred_worker_labelled', OWNER + '/worker1'), self.worker('cred_worker_plain', None)
+        for index, (block, actor) in enumerate(((labelled, OWNER + '/worker1'), (plain, OWNER),
+                                                (session_block(OWNER, http_authority.CAP_REVIEWS), OWNER + '/evil'))):
+            with self.subTest(actor=actor):
+                # The action refuses it, as the endpoint's process reports it (``ScorePermissionError: ...``
+                # on stderr, which the service answers as a 403): raised here, where it runs in process.
+                with self.assertRaises(agent_scores.ScorePermissionError) as refused:
+                    self.write('void', dict(void, operation_id='void-r6-%d' % index), block, actor)
+                self.assertIn('only the assessor or a coordinator', str(refused.exception))
+        self.assertEqual(written_comments,
+                         [actor for actor, command in self.tracker.calls if command[:2] == ['comments', 'add']])
+        self.assertEqual(self.ASSESSED, self.totals())
+        # The owner's own session voids it.
+        written = self.write('void', dict(void, operation_id='void-r6-owner'),
+                             session_block(OWNER, http_authority.CAP_REVIEWS), OWNER)
+        self.assertEqual(0, written['returncode'], written)
+        self.assertEqual(self.VOIDED, self.totals())
+
+    def test_a_void_record_under_an_accounts_label_folds_as_nobody(self):
+        # MUST-1, the endpoint's fold. A record whose author is the owner's account id under a label
+        # was written by a worker credential of the owner's, never by the owner: r5 read it as the
+        # owner's own.
+        void = self.void_body(self.assess())
+        self.plant_void('planted-r6-label', OWNER + '/worker1', void)
+        self.assertEqual(self.ASSESSED, self.totals())
+        self.plant_void('planted-r6-owner', OWNER, void)
+        self.assertEqual(self.VOIDED, self.totals())
+
+    def test_a_disabled_owner_coordinator_or_superuser_has_no_standing_to_void(self):
+        # SHOULD (r5 review). The standing is judged live at each read, as the service judges it.
+        void = self.void_body(self.assess())
+        self.plant_void('planted-r6-standing', OWNER, void)
+        planted = self.tracker.rows[0]['comments'][-1]
+        for author, reader in ((OWNER, COORDINATOR), (COORDINATOR, OWNER), (SUPER, OWNER)):
+            with self.subTest(author=author):
+                planted['author'] = author
+                self.assertEqual(self.VOIDED, self.totals_under(reader, session_block(reader, 'read')))
+                try:
+                    self.state['users'][author]['disabled'] = True
+                    self.save()
+                    self.assertEqual(self.ASSESSED, self.totals_under(reader, session_block(reader, 'read')))
+                finally:
+                    self.state['users'][author]['disabled'] = False
+                    self.save()
+                self.assertEqual(self.VOIDED, self.totals_under(reader, session_block(reader, 'read')))
+
+    def test_a_grant_is_judged_on_the_clock_the_descriptor_carries(self):
+        # SHOULD (r5 review). r5 judged a coordinator grant on the endpoint's own wall clock, so a
+        # grant whose agent credential lapsed on the service's clock (the one the descriptor names,
+        # the clock every other decision there is taken on) still voided at the endpoint.
+        void = self.void_body(self.assess())
+        written = self.write('void', void, agent_block(http_authority.CAP_REVIEWS), AGENT)
+        self.assertEqual(0, written['returncode'], written)
+        self.assertEqual(self.VOIDED, self.totals())
+        moment = self.state['credentials'][CREDENTIAL]['expires_at'] - 3600
+        self.state['credentials'][CREDENTIAL]['expires_at'] = moment + 600
+        self.save()
+        # On the descriptor's clock the agent's credential has lapsed and its owner's session has
+        # not: the grant is in effect no longer there, and still is on the clock of now.
+        late = dict(session_block(OWNER, 'read'), now=moment + 700)
+        self.assertEqual(self.ASSESSED, self.totals_under(OWNER, late))
+        self.assertEqual(self.VOIDED, self.totals())
+
+    def test_the_per_agent_read_folds_the_agents_lane_alone_under_the_callers_own_actor(self):
+        # MUST-2 (r5 review), the endpoint's half. The per-agent route's read names the caller's
+        # own actor (the agent's is not the account the descriptor names, and is refused), the
+        # agent's lane, and the agent's lane alone in the own set: r5 added the request's actor
+        # to that set, so the caller's own lane was folded into the agent's board.
+        refused = self.scores(AGENT, session_block(COORDINATOR, 'read'), lanes_scope='own', own_actors=[AGENT])
+        self.assertEqual((126, 403), (refused.get('returncode'), refused.get('authority_status')), refused)
+        answer = self.scores(COORDINATOR, session_block(COORDINATOR, 'read'), lanes_scope='own',
+                             own_actors=[AGENT], full=True)
+        self.assertEqual(0, answer.get('returncode'), answer)
+        report = json.loads(answer['stdout'])
+        self.assertEqual([AGENT], [row['actor'] for row in report['by_lane']])
+        self.assertEqual([AGENT], [row['actor'] for row in report['by_lane_model']])
+        self.assertEqual((1, 1), (report['pagination']['total_lanes'], report['pagination']['total_lane_models']))
 
 
 if __name__ == '__main__':

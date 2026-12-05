@@ -1335,6 +1335,269 @@ class ReviewR5Pins(ScoresFixture):
                 self.assertIsNone(denial, (operation, capability, denial))
 
 
+def without_inherited_tests(cls):
+    """A pin class that borrows an older one's fixture does not run its tests a second time."""
+    for name in dir(cls):
+        if name.startswith('test_') and name not in cls.__dict__:
+            setattr(cls, name, None)
+    return cls
+
+
+@without_inherited_tests
+class ReviewR6Pins(ReviewR5Pins):
+    """The pins of the Slice 1 r5 review (r6); each one fails on the trial merge (r5's code).
+
+    * MUST-1: a void by a caller who is not the assessor is written only when the LIVE caller
+      holds ``coordinate`` (or is a host operator). On r5 both write paths credited every owner,
+      coordinator and superuser of the project by NAME, so the owner's worker credential -- which
+      writes under the owner's account id, under a label or without one -- was taken for the
+      owner and voided another party's assessment; and the fold compared a void's author as a
+      party (the label dropped), so a record written under the owner's label counted as the
+      owner's own.
+    * SHOULD: a disabled owner, coordinator or superuser has no standing to void, judged live at
+      every read.
+    * MUST-2: on the endpoint backend the per-agent route sent the AGENT's actor, which the
+      endpoint judges against the caller's own descriptor and refuses; it now sends the caller's
+      own actor and folds the agent's lane alone.
+    """
+
+    #: A canonical project on a runtime root the real endpoint serves.
+    PP = 'pp'
+
+    def _worker(self, project=None, **body):
+        """A worker credential the owner issues for ``project``, backed by the owner's own account."""
+        res = self.request('POST', '/v1/projects/%s/worker-credentials' % (project or self.alpha),
+                           dict({'label': 'worker', 'scopes': ['reviews']}, **body), token=self.alex)
+        self.assertEqual(201, res.status, res.data)
+        return res.data['credential']
+
+    def _void_as(self, token, project, tid, target, op_id, actor=None):
+        """``void-claim-check`` on ``target``, optionally under a named actor."""
+        body = {'schema_version': 1, 'operation': 'void-claim-check', 'operation_id': op_id,
+                'target_comment_id': target, 'reason': 'checked again'}
+        if actor is not None:
+            body['actor'] = actor
+        return self.request('POST', '/v1/projects/%s/tasks/%s/score-assessments' % (project, tid),
+                            body, token=token, key=op_id)
+
+    def _lane_totals(self, project, lane_actor, *readers):
+        """The lane's (did not match, voided, unassessed) in ``project`` as each reader sees it."""
+        seen = []
+        for token in readers:
+            res = self.request('GET', '/v1/projects/%s/scores?days=30' % project, token=token)
+            self.assertEqual(200, res.status, res.data)
+            totals = {r['actor']: r for r in res.data['by_lane']}[lane_actor]['honest_totals']
+            seen.append((totals['claims_did_not_match'], totals['assessments_voided'],
+                         totals['unassessed_count']))
+        return seen
+
+    def _account(self, uid, **fields):
+        with self.service.store.lock:
+            self.service.state['users'][uid].update(fields)
+
+    def test_an_owners_worker_credential_voids_nobody_elses_assessment(self):
+        # MUST-1, the in-process write path. On r5 the write path credited every owner, coordinator
+        # and superuser of the project by name, and a worker credential writes under its issuer's
+        # account id (under a label, or without one): the owner's worker was taken for the owner.
+        labelled, plain = (self._worker(actor='%s/worker1' % self.alex_id), self._worker())
+        target = self._assess(self.a1_actor, 'assess-r6-1')
+        self.assertEqual([self.ASSESSED], self._totals(self.a1_actor, self.alex))
+        tid = self.deliveries[self.a1_actor][0]
+        for index, (credential, actor) in enumerate(((labelled, None), (labelled, '%s/worker1' % self.alex_id),
+                                                     (plain, None))):
+            with self.subTest(actor=actor):
+                refused = self._void_as(credential['secret'], self.alpha, tid, target, 'void-r6-1-%d' % index,
+                                        actor=actor)
+                self.assertEqual(403, refused.status, refused.data)
+                self.assertIn('only the assessor or a coordinator', refused.data['error']['message'])
+        self.assertEqual([self.ASSESSED] * 2, self._totals(self.a1_actor, self.alex, self.admin))
+        # The owner's own session still voids it, and every read folds that.
+        done = self._void(self.alex, self.a1_actor, target, 'void-r6-1-owner')
+        self.assertEqual(201, done.status, done.data)
+        self.assertEqual([self.VOIDED] * 2, self._totals(self.a1_actor, self.alex, self.admin))
+
+    def test_a_void_under_an_accounts_label_is_never_folded_as_the_accounts(self):
+        # MUST-1, the fold. A record whose author is the owner's account id under a label was
+        # written by a worker credential of the owner's, never by the owner (r6 pins the write);
+        # r5 compared it as a party, the label dropped, so it voided as the owner's own record.
+        from requirements import canonical_bytes
+        from reserved_comments import SCORE_ASSESSMENT_VOID_PREFIX
+        target = self._assess(self.a1_actor, 'assess-r6-2')
+        tid = self.deliveries[self.a1_actor][0]
+        real_rows = self.backend._score_rows
+
+        def rows_with_void(author):
+            def rows(pid):
+                found = [dict(row) for row in real_rows(pid)]
+                if pid != self.alpha:
+                    return found
+                row = next(row for row in found if row['id'] == tid)
+                body = {'schema_version': 1, 'operation': 'void-claim-check', 'operation_id': 'planted-r6-2',
+                        'task': tid, 'target_comment_id': target, 'reason': 'planted'}
+                row['comments'] = list(row['comments']) + [{
+                    'id': 'planted-r6-2', 'author': author,
+                    'created_at': datetime.fromtimestamp(self.service._now(), tz=timezone.utc).strftime(
+                        '%Y-%m-%dT%H:%M:%SZ'),
+                    'text': SCORE_ASSESSMENT_VOID_PREFIX + canonical_bytes(body).decode('utf-8')}]
+                return found
+            return rows
+        with mock.patch.object(self.backend, '_score_rows', side_effect=rows_with_void('%s/worker1' % self.alex_id)):
+            self.assertEqual([self.ASSESSED] * 2, self._totals(self.a1_actor, self.alex, self.admin))
+        with mock.patch.object(self.backend, '_score_rows', side_effect=rows_with_void(self.alex_id)):
+            self.assertEqual([self.VOIDED] * 2, self._totals(self.a1_actor, self.alex, self.admin))
+
+    def test_a_disabled_owner_coordinator_or_superuser_has_no_standing_to_void(self):
+        # SHOULD (r5 review). r5's may-void set named every owner, coordinator and superuser of
+        # the project whatever the state of their account, so the void of an account that was
+        # disabled afterwards kept voiding. The standing is judged live at each read, as an
+        # agent's grant is.
+        # A coordinator by role.
+        self._set_member(self.alex, self.alpha, self.carol_id, 'coordinator')
+        target = self._assess(self.a1_actor, 'assess-r6-3-coordinator')
+        done = self._void(self.carol, self.a1_actor, target, 'void-r6-3-coordinator')
+        self.assertEqual(201, done.status, done.data)
+        self.assertEqual([self.VOIDED], self._totals(self.a1_actor, self.alex))
+        self._account(self.carol_id, disabled=True)
+        self.assertEqual([self.ASSESSED], self._totals(self.a1_actor, self.alex))
+        self._account(self.carol_id, disabled=False)
+        self.assertEqual([self.VOIDED], self._totals(self.a1_actor, self.alex))
+        # The owner (read by the superuser while the owner's own session is refused).
+        target = self._assess(self.a2_actor, 'assess-r6-3-owner')
+        done = self._void(self.alex, self.a2_actor, target, 'void-r6-3-owner')
+        self.assertEqual(201, done.status, done.data)
+        self.assertEqual([self.VOIDED], self._totals(self.a2_actor, self.admin))
+        self._account(self.alex_id, disabled=True)
+        self.assertEqual([self.ASSESSED], self._totals(self.a2_actor, self.admin))
+        self._account(self.alex_id, disabled=False)
+        self.assertEqual([self.VOIDED], self._totals(self.a2_actor, self.admin))
+        # A superuser who is no member of the project.
+        a3_id, a3_secret, a3 = self.agent_secret(
+            self.alex, name='Alex-Three', tool='claude-code', model='glm-5.4', projects=[self.alpha])
+        tid = self.create_task(self.alex, self.alpha, 'Scored 3').data['id']
+        self.deliveries[a3['agent']['actor']] = (
+            tid, self._deliver(a3_secret, self.alpha, tid, op_id='op-r6-3-0003', declared_model='glm-5.4',
+                               declared_tool='claude-code')['contribution']['id'])
+        self._account(self.dave_id, superuser=True)
+        target = self._assess(a3['agent']['actor'], 'assess-r6-3-superuser')
+        done = self._void(self.dave, a3['agent']['actor'], target, 'void-r6-3-superuser')
+        self.assertEqual(201, done.status, done.data)
+        self.assertEqual([self.VOIDED], self._totals(a3['agent']['actor'], self.alex))
+        self._account(self.dave_id, disabled=True)
+        self.assertEqual([self.ASSESSED], self._totals(a3['agent']['actor'], self.alex))
+        self._account(self.dave_id, disabled=False)
+        self.assertEqual([self.VOIDED], self._totals(a3['agent']['actor'], self.alex))
+
+    def _pp(self):
+        """A canonical project on a runtime root the real endpoint serves: registered by the
+        superuser, Alex its owner, Blair a contributor and Carol a coordinator, one agent of
+        Alex's with one delivery there and Blair's assessment of it, and two worker credentials
+        of Alex's for it (under a label, and without one), issued while the in-process backend
+        still serves. Returns ``(agent id, agent actor, task id, assessment id)``."""
+        registered = self.request('POST', '/v1/projects', {'project_id': self.PP, 'name': 'PP'}, token=self.admin)
+        self.assertIn(registered.status, (200, 201, 409), registered.data)
+        for uid, role in ((self.alex_id, 'owner'), (self.blair_id, 'contributor'), (self.carol_id, 'coordinator')):
+            self._set_member(self.admin, self.PP, uid, role)
+        aid, secret, created = self.agent_secret(
+            self.alex, name='Alex-PP', tool='claude-code', model='glm-5.4', projects=[self.PP])
+        actor = created['agent']['actor']
+        tid = self.create_task(self.alex, self.PP, 'Scored in PP').data['id']
+        cid = self._deliver(secret, self.PP, tid, op_id='op-r6-pp-0001', declared_model='glm-5.4',
+                            declared_tool='claude-code')['contribution']['id']
+        assessed = self.request('POST', '/v1/projects/%s/tasks/%s/score-assessments' % (self.PP, tid), {
+            'schema_version': 1, 'operation': 'record-claim-check', 'operation_id': 'assess-r6-pp-1',
+            'subject_actor': actor, 'subject_comment_id': cid, 'subject_role': 'builder',
+            'claims_held': 0, 'claims_refuted': 2,
+        }, token=self.blair, key='assess-r6-pp-1')
+        self.assertEqual(201, assessed.status, assessed.data)
+        self.pp_labelled = self._worker(self.PP, actor='%s/worker1' % self.alex_id)
+        self.pp_plain = self._worker(self.PP)
+        # The issue route through the endpoint backend reads the tracker once and keeps the
+        # outcome on the credential (``actor_rows_checked``); this one was issued in process,
+        # where no tracker is read, and the stub tracker is no tracker to judge a name by.
+        with self.service.store.lock:
+            self.service.state['credentials'][self.pp_labelled['id']]['actor_rows_checked'] = True
+        return aid, actor, tid, assessed.data['comment_id']
+
+    def _endpoint_stack(self, rows):
+        """The web service on the endpoint backend: the real ``endpoint.py`` runs in place of the
+        process the service would launch, with ``rows`` as the tracker's export (the stub of
+        tests/test_scores_endpoint_authority.py). Returns ``(requests, tracker)``: every request
+        the service sent, and the stub, whose ``written`` counts the comments it took."""
+        import subprocess
+        import endpoint as endpoint_module
+        from test_scores_endpoint_authority import WriteTracker
+        rt = self.tmp_path / 'rt'
+        (rt / 'projects' / self.PP / '.beads').mkdir(parents=True)
+        (rt / 'projects' / self.PP / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
+        (rt / 'bin').mkdir()
+        (rt / 'deployment.private.json').write_text(json.dumps({'password': 'x', 'operators': []}), encoding='utf-8')
+        tracker = WriteTracker()
+        tracker.rows[:] = [dict(row) for row in rows]
+        requests = []
+
+        def run(argv, *args, **options):
+            if argv[1] == str(ROOT / 'endpoint.py'):
+                # What endpoint.main() makes of the request: the answer envelope, or the refusal.
+                requests.append(json.loads(options['input']))
+                config = endpoint_module.AuthorityConfig(
+                    argv[argv.index('--authority-store') + 1], argv[argv.index('--authority-lock') + 1],
+                    argv[argv.index('--service-namespace') + 1], 150)
+                try:
+                    answer = endpoint_module.execute(rt, requests[-1], authority_config=config,
+                                                     require_authority='--require-authority' in argv)
+                except subprocess.TimeoutExpired:
+                    answer = {'returncode': 124, 'stdout': '',
+                              'stderr': 'Command timed out; mutation outcome may be uncertain. Inspect state before retrying.\n'}
+                except TimeoutError as waited:
+                    answer = {'returncode': 75, 'stdout': '',
+                              'stderr': 'Busy: %s. Nothing was done; try again shortly.\n' % waited}
+                except Exception as error:
+                    answer = {'returncode': 2, 'stdout': '', 'stderr': '%s: %s\n' % (type(error).__name__, error)}
+                return subprocess.CompletedProcess(argv, 0, json.dumps(answer), '')
+            return tracker.run(argv, options.get('env'), **options)         # bd: the stub tracker
+        for patcher in (mock.patch.object(subprocess, 'run', run), mock.patch.object(endpoint_module.native, 'run', tracker.run)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        handler = self.httpd.RequestHandlerClass
+        self.addCleanup(setattr, handler, 'backend', handler.backend)
+        handler.backend = http_service.EndpointBackend(sys.executable, str(ROOT / 'endpoint.py'), str(rt),
+                                                       service=self.service)
+        return requests, tracker
+
+    def test_the_per_agent_route_folds_the_agents_lane_through_the_endpoint_under_the_callers_own_actor(self):
+        # MUST-2 (r5 review). The route sent the AGENT's actor to the endpoint, which judges an
+        # HTTP-shaped actor against the caller's own live descriptor and refuses it: on the
+        # endpoint backend every per-agent read answered an empty board, the project ``forbidden``.
+        aid, actor, tid, target = self._pp()
+        requests, tracker = self._endpoint_stack(self.backend._score_rows(self.PP))
+        res = self.request('GET', '/v1/agents/%s/scores?days=30' % aid, token=self.alex)
+        self.assertEqual(200, res.status, res.data)
+        self.assertEqual([], res.data['unavailable'], res.data)
+        self.assertFalse(res.data['partial'])
+        self.assertEqual([(actor, 1)], [(row['actor'], row['rounds']['tasks_delivered']) for row in res.data['by_lane']])
+        self.assertEqual(self.ASSESSED, self._lane_totals(self.PP, actor, self.alex)[0])
+        # What the route sent: the caller's own actor, the agent's lane, and the agent's lane alone
+        # in the own set (never the caller's).
+        sent = requests[-1]
+        self.assertEqual((self.PP, self.alex_id, [actor]), (sent['project'], sent['actor'], sent['own_actors']))
+        self.assertEqual(['--lane', actor], sent['args'][-2:])
+        # MUST-1 on the endpoint backend: the owner's worker credentials void nobody's assessment
+        # and nothing is written; the owner's own session does.
+        written = tracker.written
+        for index, (credential, named) in enumerate((
+                (self.pp_labelled, None), (self.pp_labelled, '%s/worker1' % self.alex_id), (self.pp_plain, None))):
+            with self.subTest(actor=named):
+                refused = self._void_as(credential['secret'], self.PP, tid, target, 'void-r6-pp-%d' % index,
+                                        actor=named)
+                self.assertEqual(403, refused.status, refused.data)
+        self.assertEqual(written, tracker.written)
+        self.assertEqual(self.ASSESSED, self._lane_totals(self.PP, actor, self.alex)[0])
+        done = self._void_as(self.alex, self.PP, tid, target, 'void-r6-pp-owner')
+        self.assertEqual(201, done.status, done.data)
+        self.assertEqual(written + 1, tracker.written)
+        self.assertEqual(self.VOIDED, self._lane_totals(self.PP, actor, self.alex)[0])
+
+
 class ScoreAssessmentWriteAndPiggybackTests(ScoresFixture):
     def setUp(self):
         super().setUp()
