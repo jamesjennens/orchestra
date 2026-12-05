@@ -2456,6 +2456,59 @@ class HttpStandardsEndpointSuite(_HttpStandardsMixin, Harness):
         self.pid = self.new_project('Main Project', 'mainproj')
 
 
+@POSIX
+class FastRealEndpointBackendContractTests(Harness):
+    """The in-process endpoint double keeps ``EndpointBackend._ask``'s contract (kittrial-5bb.650.4 r5).
+
+    Slice 1 r4 gave ``_ask`` a ``deadline`` and ``_endpoint`` sends it as a 13th positional argument; the
+    double's ``_ask`` still took 12, so every HttpStandardsEndpointSuite test failed in setUp with a 500
+    (CI 47525728397) while the modules the slice ran stayed green.
+    """
+
+    def make_backend(self):
+        self.delivery_root = self.tmp / 'bundles'
+        self.delivery_root.mkdir(parents=True, exist_ok=True)
+        self.canonical_root = self.tmp / 'canonical'
+        (self.canonical_root / 'projects').mkdir(parents=True, exist_ok=True)
+        self.trackers = {}
+        return FastRealEndpointBackend(self.canonical_root, service=self.service, trackers=self.trackers)
+
+    def test_a_request_whose_deadline_has_passed_is_not_sent(self):
+        deadline = time.monotonic() - 1.0
+        with mock.patch.object(endpoint, 'execute', side_effect=AssertionError('sent')) as sent:
+            with self.assertRaises(http_service.HttpError) as refused:
+                self.backend._endpoint('bd', 'mainproj', 'http/read', ['list', '--limit', '1', '--json'],
+                                       check_usable=False, deadline=deadline)
+        self.assertEqual((503, 'budget_exceeded'), (refused.exception.status, refused.exception.code))
+        self.assertTrue(getattr(refused.exception, 'nothing_done', False))
+        self.assertEqual(0, sent.call_count)
+
+    def test_the_double_ask_takes_what_the_base_class_sends(self):
+        import inspect
+        sent = list(inspect.signature(http_service.EndpointBackend._ask).parameters)
+        taken = list(inspect.signature(FastRealEndpointBackend._ask).parameters)
+        self.assertEqual(sent, taken)
+
+    def test_what_is_left_of_the_deadline_is_decided_at_the_send(self):
+        deadline = time.monotonic() + 30.0
+        seen = {}
+
+        def _execute(root, payload, authority_config=None, require_authority=False):
+            seen['budget'] = payload['budget_seconds']
+            seen['timeout'] = authority_config.terminal_endpoint_timeout
+            return {'returncode': 0, 'stdout': '', 'stderr': ''}
+
+        with mock.patch.object(endpoint, 'execute', side_effect=_execute) as sent:
+            self.backend._endpoint('scores', 'mainproj', 'http/read', ['lanes'],
+                                   extra={'budget_seconds': lambda: deadline - time.monotonic()},
+                                   deadline=deadline)
+        self.assertEqual(1, sent.call_count)
+        # Asked at the send: no more than the whole budget, and the authority wait no more than
+        # what was left then (the double's own timeout is far larger).
+        self.assertTrue(0 < seen['budget'] <= seen['timeout'] <= 30.0, seen)
+        self.assertLess(seen['timeout'], self.backend.timeout)
+
+
 class WebAndRouteSweepStandardsTests(Harness):
     """Route-sweep confinement for verify credentials + Node browser UI execution."""
 
