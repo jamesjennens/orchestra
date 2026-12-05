@@ -419,7 +419,9 @@ class WakeCarrierTests(CarrierCase):
         row = self.service.state['wake_requests'][offer['id']]
         self.assertNotIn('first_write_at', row)
         task = '/v1/projects/%s/tasks/%s' % (self.project, offer['task'])
-        edit = self.request('PATCH', task, {'title': 'Recipient updated the task'}, token=self.tokens['carl'])
+        version = self.backend.state['tasks'][offer['task']]['version']
+        edit = self.request('PATCH', task, {'title': 'Recipient updated the task', 'version': version},
+                            token=self.tokens['carl'])
         self.assertEqual(200, edit.status, edit.data)
         self.assertGreaterEqual(row.get('first_write_at', 0), row['accepted_at'])
 
