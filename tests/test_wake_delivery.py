@@ -169,6 +169,26 @@ class QueueTests(unittest.TestCase):
         self.assertFalse(self.queue.result(self.request_id, 'other-carrier', lease, 'accepted'))
         self.assertTrue(self.queue.result(self.request_id, LANE, lease, 'accepted'))
 
+    def test_an_expired_unbegun_lease_cannot_replay_the_previous_attempts_result(self):
+        original = self.queue.claim(self.request_id, LANE)
+        self.assertTrue(self.queue.begin(self.request_id, LANE, original))
+        self.assertTrue(self.queue.result(self.request_id, LANE, original, 'busy'))
+        retry = wake.Queue(self.state, NOW + 15)
+        unbegun = retry.claim(self.request_id, LANE)
+        expired = wake.Queue(self.state, NOW + 15 + wake.LEASE_SECONDS)
+        expired.observe(PROJECT, {RECIPIENT}, [MOVE])
+        self.assertEqual('pending', expired.rows[self.request_id]['state'])
+        self.assertFalse(expired.result(self.request_id, LANE, unbegun, 'busy'))
+
+    def test_an_old_terminal_receipt_keeps_its_exact_replay(self):
+        lease = self.queue.claim(self.request_id, LANE)
+        self.assertTrue(self.queue.begin(self.request_id, LANE, lease))
+        self.assertTrue(self.queue.result(self.request_id, LANE, lease, 'accepted'))
+        self.queue.rows[self.request_id].pop('reported_lease', None)
+        restored = wake.Queue(copy.deepcopy(self.state), NOW + 60)
+        self.assertTrue(restored.result(self.request_id, LANE, lease, 'accepted'))
+        self.assertFalse(restored.result(self.request_id, LANE, lease, 'busy'))
+
     def test_overdue_boundary_is_distinct_and_repeated_reads_keep_both_ids(self):
         move = dict(MOVE, due_at='2023-11-14T22:13:21Z')
         [active] = self.queue.observe(PROJECT, {RECIPIENT}, [move])
