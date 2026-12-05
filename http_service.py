@@ -8613,7 +8613,8 @@ class ApiHandler(BaseHTTPRequestHandler):
     def _contains_same_person_approval(self, summary, recommending=False):
         return self._basis_sentence_in(summary, recommending) is not None
 
-    def _agent_approval_refusal(self, principal, names, assignee, author, project, setting=None):
+    def _agent_approval_refusal(self, principal, names, assignee, author, project, setting=None, *,
+                                credential_ids=None):
         """``(refusal or None, setting)`` for an agent approver the party rule refused (kittrial-5bb.438).
 
         Only asked once :meth:`_own_party_refusal` has refused an AGENT, which holds an effective
@@ -8634,7 +8635,9 @@ class ApiHandler(BaseHTTPRequestHandler):
         if setting is not None and setting.get('mode') != 'by-agent':
             return self._own_party_refusal(names, assignee, author, project, True), setting
         agent_id = principal.agent_id if isinstance(principal.agent_id, str) else ''
-        setting, decision = self.service.by_agent_approval(project, agent_id, author, assignee, names)
+        setting, decision = self.service.by_agent_approval(project, agent_id, author, assignee, names,
+                                                           credential_ids=credential_ids,
+                                                           worker_credential_ids=self._page_worker_credential_ids)
         if decision.allowed:
             return None, dict(setting, basis=decision.basis)
         if decision.refusal in ('strict', 'no-grant'):
@@ -8676,7 +8679,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         if 'approval_basis' in payload:
             raise invalid('approval_basis is set by the server')
 
-    def _approval_permission(self, principal, pid, author, assignee, setting=None, can_approve=None):
+    def _approval_permission(self, principal, pid, author, assignee, setting=None, can_approve=None, *,
+                             credential_ids=None):
         """Whether ``principal`` may approve a delivery now, and why (kittrial-5bb.518). Informational: it grants nothing.
 
         The answer is the approve route's own, because it asks the functions the route asks and decides
@@ -8696,7 +8700,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         if by_agent or self.service.approval_by_another_party:
             refusal = self._own_party_refusal(names, assignee, author, pid, by_agent)
             if refusal and by_agent:
-                refusal, setting = self._agent_approval_refusal(principal, names, assignee, author, pid, setting)
+                refusal, setting = self._agent_approval_refusal(principal, names, assignee, author, pid, setting,
+                                                               credential_ids=credential_ids)
         agent_id = principal.agent_id if isinstance(principal.agent_id, str) else ''
         # The case is a LABEL, read with the service functions the route reads, in the route's order. It decides
         # nothing: may_approve and the refusal above come from the route's functions alone.
@@ -8708,7 +8713,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                 cases.append('own-person')
             elif self.service.other_agent_of_same_person(agent_id, target):
                 cases.append('another-agent')
-            elif self.service.worker_credential_of_same_person(agent_id, target, pid):
+            elif self.service.worker_credential_of_same_person(
+                    agent_id, target, pid, worker_credential_ids=self._page_worker_credential_ids):
                 # Refused under by-person and damaged, where it is a name of the party like any other.
                 cases.append('worker-credential' if setting['mode'] == 'by-agent' else 'own-worker-credential')
             elif agent_id and target.split('/', 1)[0].casefold() == agent_id.casefold():
@@ -8755,7 +8761,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         own, shared_name, held, what_next = self.OWN_PARTY_AGENT if agent else (
             self.OWN_PARTY, self.OWN_PARTY_SHARED, self.OWN_PARTY_ASSIGNEE, self.OWN_PARTY_NEXT)
         if not self._independent_all(names, [author], project, agent):
-            shared = len(self.service.actor_parties(author, project, agent)) > 1 if isinstance(author, str) else False
+            shared = len(self._actor_parties(author, project, agent)) > 1 if isinstance(author, str) else False
             return (shared_name % author if shared else own) + what_next
         if not self._independent_all(names, [assignee], project, agent):
             return held + what_next
@@ -8765,6 +8771,9 @@ class ApiHandler(BaseHTTPRequestHandler):
         """Whether EVERY one of ``names`` is of another party than all of ``parties``."""
         names = [name for name in names if isinstance(name, str) and name]
         return len(self._independent(names, parties, project, full)) == len(names)
+
+    def _actor_parties(self, actor, project, full):
+        return self.service.actor_parties(actor, project, full, worker_credential_ids=self._page_worker_credential_ids)
 
     def _independent(self, actors, parties, project=None, full=False):
         """The ``actors`` who are a different PERSON from every one of ``parties``.
@@ -8779,9 +8788,9 @@ class ApiHandler(BaseHTTPRequestHandler):
         taken = set()
         for party in parties:
             if isinstance(party, str) and party:
-                taken |= self.service.actor_parties(party, project, full)
+                taken |= self._actor_parties(party, project, full)
         return [actor for actor in actors
-                if isinstance(actor, str) and not (self.service.actor_parties(actor, project, full) & taken)]
+                if isinstance(actor, str) and not (self._actor_parties(actor, project, full) & taken)]
 
     @staticmethod
     def _read_parties(assignee, author):
@@ -12455,17 +12464,21 @@ class ApiHandler(BaseHTTPRequestHandler):
         return self._mutate(ctx, 'agents.create', None, create, status=201,
                             capability=CAP_AGENTS, replay_status=200, replay_check=replay_check)
 
-    def _agent_items(self, principal, agents=None, moment=None, *, page_reads=None):
+    def _agent_items(self, principal, agents=None, moment=None, *, page_reads=None, page_credential_ids=None):
         moment = self.service._expiry_now() if moment is None else moment
         items = []
         for agent in self.service.list_agents(principal, moment=moment) if agents is None else agents:
             # One read per project for all the agents listed, not one per agent.
-            attention = self._agent_attention(principal, agent, many=True, moment=moment, page_reads=page_reads)
+            credential_ids = None if page_credential_ids is None else page_credential_ids[agent['id']]
+            attention = self._agent_attention(principal, agent, many=True, moment=moment,
+                                              page_reads=page_reads, credential_ids=credential_ids)
             items.append(dict(agent, attention=self._agent_attention_view(agent, attention),
                               resume_prompt=self._agent_resume_prompt(agent, attention)))
         return items
 
     AGENT_PAGE_PHASES = ('claiming', 'work', 'own')
+    # Set only while rendering a paged roster, including its review-queue reads.
+    _page_worker_credential_ids = None
 
     def _agent_page_project_reads(self, principal, agents, moment):
         """Read each page project once, then re-authorize the completed batch."""
@@ -12515,10 +12528,15 @@ class ApiHandler(BaseHTTPRequestHandler):
             unconfirmed = ctx.query.get('unconfirmed', 'false')
             if unconfirmed not in ('true', 'false'):
                 raise invalid('unconfirmed must be true or false')
-            agents, total, multiple_owners = self.service.agent_page(ctx.principal, state['o'], limit,
-                                                                    unconfirmed=unconfirmed == 'true', moment=moment)
-            page_reads = self._agent_page_project_reads(ctx.principal, agents, moment)
-            items = self._agent_items(ctx.principal, agents, moment=moment, page_reads=page_reads)
+            agents, total, multiple_owners, credential_ids, worker_ids = self.service.agent_page(
+                ctx.principal, state['o'], limit, unconfirmed=unconfirmed == 'true', moment=moment)
+            self._page_worker_credential_ids = worker_ids
+            try:
+                page_reads = self._agent_page_project_reads(ctx.principal, agents, moment)
+                items = self._agent_items(ctx.principal, agents, moment=moment, page_reads=page_reads,
+                                          page_credential_ids=credential_ids)
+            finally:
+                self._page_worker_credential_ids = None
             self._agents_page_timing = self._agent_page_timing(len(items), page_reads)
             # kittrial-5bb.630 (C4): whether the page may offer "Extend all expiring"; unreadable is the usual 503.
             read = getattr(self.backend, 'get_agent_credential_extend_all', None)
@@ -13032,7 +13050,7 @@ class ApiHandler(BaseHTTPRequestHandler):
     #: At most this many reviewer actions are listed per read; the counts stay exact.
     AGENT_REVIEW_LIMIT = 20
 
-    def _agent_review_actions(self, principal, agent, project_id, rows, counts, moment=None):
+    def _agent_review_actions(self, principal, agent, project_id, rows, counts, moment=None, *, credential_ids=None):
         """The review work one agent is shown in one project: the actions to list.
 
         Two kinds, both at the priority of claimable work and listed before it
@@ -13055,8 +13073,9 @@ class ApiHandler(BaseHTTPRequestHandler):
         """
         agent_id = agent.get('id')
         actor = agent.get('actor') or agent_id
-        may_review, owner_approves = self.service.agent_review_standing(agent_id, project_id, moment=moment)
-        approves = self.service.agent_approves(agent_id, project_id, moment=moment)
+        may_review, owner_approves = self.service.agent_review_standing(agent_id, project_id, moment=moment,
+                                                                       credential_ids=credential_ids)
+        approves = self.service.agent_approves(agent_id, project_id, moment=moment, credential_ids=credential_ids)
         if not may_review and not approves:
             return []
         # kittrial-5bb.438: under the project's default agent-approval setting a granted agent may approve the
@@ -13074,7 +13093,9 @@ class ApiHandler(BaseHTTPRequestHandler):
             # One decision for the list, the hint and the approve route (kittrial-5bb.540): its ``basis`` is the
             # one the approval record would carry, the author's when the author is of this agent's party.
             decision = (self.service.by_agent_approval(project_id, agent_id, row.get('contribution_author'),
-                                                       row.get('assignee'), [actor])[1] if by_agent else None)
+                                                       row.get('assignee'), [actor], credential_ids=credential_ids,
+                                                       worker_credential_ids=self._page_worker_credential_ids)[1]
+                        if by_agent else None)
             same_person = bool(decision and decision.allowed)
             if not same_person and not self._independent([actor], parties, project_id):
                 continue
@@ -13104,7 +13125,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                           + 'You hold the coordinator grant in this project: review it, then approve it or request '
                             'changes.')
                 permission = self._approval_permission(asker, project_id, row.get('contribution_author'),
-                                                       row.get('assignee'), setting, True)
+                                                       row.get('assignee'), setting, True,
+                                                       credential_ids=credential_ids)
                 reason += ' %s (agent_approval: %s; case: %s)' % (permission['reason'], permission['setting']['mode'],
                                                                   permission['case'])
             elif recommended_by and owner_approves:
@@ -13358,7 +13380,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                 'guidance_version': item.get('guidance_version'),
                 'links': {'project': '/v1/projects/%s' % project_id}}
 
-    def _agent_attention(self, principal, agent, many=False, role=None, moment=None, *, page_reads=None):
+    def _agent_attention(self, principal, agent, many=False, role=None, moment=None, *, page_reads=None,
+                         credential_ids=None):
         """Owner/agent-visible attention, computed at read time from bounded reads.
 
         Each granted project passes the task route's live-authority check
@@ -13599,7 +13622,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             # deliveries awaiting review while keeping CAP_REVIEWS for its own deliveries.
             if effective_role != 'worker':
                 review_actions += self._agent_review_actions(
-                    principal, agent, project_id, read['tasks'], counts, moment=moment)
+                    principal, agent, project_id, read['tasks'], counts, moment=moment, credential_ids=credential_ids)
         # Counts cover the read pages; incomplete-source counts are lower bounds.
         # Only the collected suggestions are capped,
         # so a long claimable list can never hide the agent's own feedback.
