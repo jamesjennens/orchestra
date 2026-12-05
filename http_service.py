@@ -6235,15 +6235,16 @@ class EndpointBackend:
         ``{'operators': [...], 'sessions': [{'actor', 'name', 'principal'}] or None,
         'sessions_note'}``. Kept for :data:`HOST_NAMES_SECONDS` per project unless ``fresh``.
         An endpoint that predates the action refuses it as an unknown action (``HttpError``).
-        ``timeout`` bounds the question itself (what is left of a caller's deadline).
+        ``timeout`` bounds the question itself (what is left of a caller's deadline); a question
+        without one is sent as it always was, with no timeout named.
         """
         cache = self.__dict__.setdefault('_host_coordination', {})
         now = time.monotonic()
         held = cache.get(project_id)
         if not fresh and held is not None and now - held[0] < self.HOST_NAMES_SECONDS:
             return held[1]
-        result = self._run('host-coordination', project_id, self.actor_namespace + '/read', [],
-                           timeout=timeout)
+        asked = {} if timeout is None else {'timeout': timeout}
+        result = self._run('host-coordination', project_id, self.actor_namespace + '/read', [], **asked)
         if not isinstance(result, dict):
             raise HttpError(502, 'bad_gateway', 'The server answered the host-coordination read with no document')
         cache[project_id] = (now, result)
