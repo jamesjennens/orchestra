@@ -104,7 +104,10 @@ class Queue:
             self.changed = True
 
     def observe(self, project, recipients, moves, allowed=None, *, complete=True):
-        """Reconcile one project snapshot and defer new moves for recipients at their limit."""
+        """Reconcile a project snapshot and defer new requests for recipients at their limit.
+
+        Only a complete snapshot can withdraw an unseen offer for a still-bound recipient.
+        """
         from lane_state import due_moment
         allowed = recipients if allowed is None else allowed
         incoming = {}

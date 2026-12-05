@@ -137,6 +137,16 @@ class QueueTests(unittest.TestCase):
         self.assertEqual('second', offer['project'])
         self.assertIn(self.request_id, self.queue.rows)
 
+    def test_expired_sending_lease_frees_quota_in_the_same_scan(self):
+        lease = self.queue.claim(self.request_id, LANE)
+        self.assertTrue(self.queue.begin(self.request_id, LANE, lease))
+        later = wake.Queue(self.state, NOW + wake.LEASE_SECONDS)
+        next_move = dict(MOVE, source='second-move-for-same-actor')
+        with mock.patch.object(wake, 'MAX_REQUESTS', 1):
+            [offer] = later.observe(PROJECT, {RECIPIENT}, [next_move, MOVE])
+        self.assertEqual(next_move['source'], offer['source'])
+        self.assertEqual('delivery-outcome-unknown', later.rows[self.request_id]['issue'])
+
     def test_heartbeat_writes_once_per_idle_interval(self):
         key = wake.identity(PROJECT, RECIPIENT, 'heartbeat', None, 'carrier')
         self.queue.heartbeat(PROJECT, RECIPIENT)
