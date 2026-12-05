@@ -3626,12 +3626,14 @@ python3 admin.py --root ROOT interface-breaking-writes off --actor OPERATOR
 
 Before any new-shaped revision has been written, keeping the switch off
 preserves compatibility with older readers. Once a revision exists, turning
-the switch off stops additional writes of this shape. Earlier readers still
-classify the affected anchor as malformed and can refuse writes on unrelated
-keys in the same program. Keep a compatible reader in service. To return to
-an earlier reader, restore the verified pre-write program backup before
-downgrading, using the protected backup and project cutover procedure in
-this section. Recover subsequent program writes separately.
+the switch off stops additional writes of this shape. An earlier reader such
+as the kit at `3892e4be` reports the affected anchor as malformed. Reads still
+work. Every interface propose, revise, and accept in that program is refused,
+including on unrelated keys. A pending transition cannot be completed or
+abandoned. Keep a compatible reader in service. To return to an earlier
+reader, restore the verified pre-write program backup before downgrading, using
+the protected backup and project cutover procedure in this section. Recover
+subsequent program writes separately.
 
 `void-record` is an operator repair for malformed or conflicting comments that
 meet the void policy. A compatible reader treats a valid

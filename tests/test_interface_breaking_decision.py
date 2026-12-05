@@ -213,6 +213,68 @@ class BreakingDecisionTests(unittest.TestCase):
         self.assertEqual('deprecated', record['state'])
         self.assertEqual(DECISION, record['decision_record'])
 
+    def cut_breaking_predecessor_deprecation(self):
+        f = self.fixture
+        f.apply(self.revision(), ctx=self.context())
+        f.accept(self.get(DRAFT_KEY)['proposed'], operation='accept-breaking', ctx=self.context())
+        successor = DRAFT_KEY.removesuffix('.v1') + '.v2'
+        f.apply(fixture.payload(key=successor, replaces=DRAFT_KEY, operation_id='successor-propose'))
+        proposed = self.get(successor)['proposed']
+        operation = 'successor-accept'
+        native_type = type(f.native)
+        native_call = native_type.__call__
+
+        def cut(native, args):
+            if args[:2] == ['comments', 'add'] and len(args) > 3 and args[3].startswith(ir.ENTRY_PREFIX):
+                record = ir.parse_entry(args[3])
+                if record and record['key'] == DRAFT_KEY and record['state'] == 'deprecated':
+                    raise RuntimeError('cut before deprecated revision comment')
+            return native_call(native, args)
+
+        with patch.object(native_type, '__call__', cut):
+            with self.assertRaisesRegex(RuntimeError, 'cut before deprecated revision'):
+                f.accept(proposed, operation=operation, ctx=self.context())
+        self.assertEqual('accepted', self.get(successor)['record']['state'])
+        self.assertEqual('accepted', self.get(DRAFT_KEY)['record']['state'])
+        plan = f.path / '.interface-transitions' / (content_hash({'operation_id': operation}) + '.json')
+        pending = json.loads(plan.read_text())
+        self.assertEqual('pending', pending['status'])
+        self.assertEqual(BREAKING, pending['record']['compatibility'])
+        self.assertEqual(DECISION, pending['record']['decision_record'])
+        return proposed, operation, plan
+
+    def test_switch_off_refuses_exact_retry_of_pending_breaking_deprecation(self):
+        f = self.fixture
+        proposed, operation, plan = self.cut_breaking_predecessor_deprecation()
+        writes, pending = f.native.writes(), plan.read_bytes()
+        with self.assertRaisesRegex(ir.Refusal, r'interface_breaking_writes.*off'):
+            f.accept(proposed, operation=operation, ctx=self.context(False))
+        self.assertEqual(writes, f.native.writes())
+        self.assertEqual(pending, plan.read_bytes())
+
+        f.accept(proposed, operation=operation, ctx=self.context())
+        self.assertEqual('deprecated', self.get(DRAFT_KEY)['record']['state'])
+        self.assertEqual('complete', json.loads(plan.read_text())['status'])
+
+    def test_switch_off_refuses_operator_recovery_of_pending_breaking_deprecation(self):
+        f = self.fixture
+        _, operation, plan = self.cut_breaking_predecessor_deprecation()
+        writes, pending = f.native.writes(), plan.read_bytes()
+
+        def reconcile(enabled):
+            with ir.context(self.context(enabled)):
+                return ir.reconcile(f.path, operation, fixture.OPERATOR, 'Finish state-only deprecation',
+                                    'complete', f.native, operators=[fixture.OPERATOR])
+
+        with self.assertRaisesRegex(ir.Refusal, r'interface_breaking_writes.*off'):
+            reconcile(False)
+        self.assertEqual(writes, f.native.writes())
+        self.assertEqual(pending, plan.read_bytes())
+
+        self.assertTrue(reconcile(True)['transition_complete'])
+        self.assertEqual('deprecated', self.get(DRAFT_KEY)['record']['state'])
+        self.assertEqual('complete', json.loads(plan.read_text())['status'])
+
     def test_breaking_by_decision_label_is_exact_at_revision_and_acceptance(self):
         f = self.fixture
         revision = self.revision()

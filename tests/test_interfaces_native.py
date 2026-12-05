@@ -385,6 +385,50 @@ class NativeInterfaceBreakingDecisionTests(NativeProgramViewInterfacesBase):
         self.assertNotIn('decision_record', response.data['record'])
 
 
+class NativeHostBreakingDecisionTests(NativeProgramViewInterfacesBase):
+    def test_interface_apply_writes_a_breaking_draft_with_the_switch_on(self):
+        import interface_records as ir
+
+        self.build_program(ghost=False)
+        admin_py = Path(__file__).resolve().parents[1] / 'admin.py'
+        state = str(self.harness.service.store.path)
+        body_path = self.root / 'breaking-host-interface.json'
+        key = 'iface.host-quotes-draft.v1'
+        decision = json.loads(self.r.bd('create', 'Allow synthetic host draft change',
+                                        '--type', 'decision', '--json').stdout)['id']
+
+        def admin(*args):
+            result = subprocess.run([sys.executable, str(admin_py), '--root', str(self.root), *args],
+                                    env=native_fixture.admin.environment(self.root), capture_output=True,
+                                    text=True, timeout=60)
+            self.assertEqual(0, result.returncode, result.stderr)
+            return json.loads(result.stdout)
+
+        def apply(body):
+            body_path.write_text(json.dumps(body), encoding='utf-8')
+            return admin('interface-apply', 'pp', '--actor', 'ops', '--file', str(body_path), '--state', state)
+
+        initial = apply(payload(operation='draft', operation_id='host-breaking-initial', key=key,
+                                owner_project='north', acceptance_state='accepted',
+                                acceptance=acceptance(decision_id=decision)))
+        self.assertEqual('accepted', initial['lifecycle'])
+        enabled = admin('interface-breaking-writes', 'on', '--actor', 'ops')
+        self.assertTrue(enabled['interface_breaking_writes'])
+
+        change = {'rule': 'additive-within-major', 'change': 'breaking-by-decision'}
+        revision = initial['revision'] + 1
+        written = apply(payload(operation='revise', operation_id='host-breaking-revise', key=key,
+                                owner_project='north', revision=revision, expected_sha256=initial['sha256'],
+                                compatibility=change, decision_record=decision))
+        self.assertEqual((initial['native_id'], revision, 'draft'),
+                         (written['native_id'], written['revision'], written['lifecycle']))
+        row, = json.loads(self.r.bd('show', written['native_id'], '--include-comments', '--json').stdout)
+        record = ir.KIND.existing_revisions(row)[revision]
+        self.assertEqual(change, record['compatibility'])
+        self.assertEqual(decision, record['decision_record'])
+        self.assertEqual(written['sha256'], record['sha256'])
+
+
 class NativeProgramViewInterfacesGateTests(NativeProgramViewInterfacesBase):
     def test_program_view_interfaces_gate_through_the_real_stack(self):
         # No ghost here: a linked area with no project makes every read incomplete, even the owner's.
