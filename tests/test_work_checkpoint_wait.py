@@ -377,6 +377,15 @@ class InProcessAttentionAddendumTests(unittest.TestCase):
         self.assertEqual(backend.deadline_snapshot('pp', t.BASE_NOW, principal), {'items': []})
         self.assertEqual(backend._run.call_args.kwargs.get('extra'), {'attention_now': t.BASE_NOW.isoformat()})
 
+    def test_endpoint_wake_scan_passes_the_captured_service_clock(self):
+        from http_service import EndpointBackend
+        backend = object.__new__(EndpointBackend)
+        backend.actor_namespace = 'fixture'
+        backend._run = Mock(return_value={'wake_candidates': {'items': []}})
+        now = test_waits.BASE_NOW
+        self.assertEqual({'items': []}, backend.wake_snapshot('pp', now))
+        self.assertEqual(backend._run.call_args.kwargs.get('extra'), {'attention_now': now.isoformat()})
+
 
 class CheckpointWaitTests(unittest.TestCase):
     def fixture(self, **changes):

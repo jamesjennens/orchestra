@@ -368,6 +368,43 @@ class WakeCarrierTests(CarrierCase):
         denied = self.request('POST', inbox + '/' + offer['id'] + '/claim', {}, token=other)
         self.assertEqual(([], 404), (empty.data['items'], denied.status))
 
+    def test_a_viewer_cannot_receive_assigned_work_from_a_surviving_enrollment(self):
+        inbox, secret, recipient = self.enrolled()
+        offer = self.offer(inbox, secret, recipient)
+        self.assertEqual(200, self.member('carl', 'viewer').status)
+        reply = self.request('GET', inbox, token=secret)
+        self.assertEqual(200, reply.status, reply.data)
+        self.assertEqual([], reply.data['items'])
+        self.assertEqual('withdrawn', self.service.state['wake_requests'][offer['id']]['state'])
+
+    def test_a_full_projects_enrollments_do_not_block_another_project(self):
+        import wake_delivery
+        reply = self.request('POST', '/v1/projects', {'name': 'Second Wake Project'}, token=self.admin)
+        self.assertEqual(201, reply.status, reply.data)
+        second = reply.data['id']
+        self.assertEqual(200, self.member('dave', 'contributor', token=self.admin, project=second).status)
+        _, carrier = self.carrier('dave', 'MultiProjectCarrier', projects=[self.project, second])
+        body = {'recipient': self.ids['dave'], 'carrier': carrier, 'kind': 'parked'}
+        with mock.patch.object(wake_delivery, 'MAX_ENROLLMENTS', 1, create=True):
+            inbox, _, _ = self.enrolled()
+            full = self.request('PUT', inbox + '/enrollment', body, token=self.tokens['dave'])
+            free = self.request('PUT', '/v1/projects/%s/wake-requests/enrollment' % second, body,
+                                token=self.tokens['dave'])
+        self.assertEqual((503, 200), (full.status, free.status), (full.data, free.data))
+
+    def test_wall_clock_rollback_does_not_keep_a_sending_lease_live(self):
+        import wake_delivery
+        inbox, secret, recipient = self.enrolled()
+        started = self.service._expiry_now()
+        with mock.patch.object(self.service, '_expiry_now', return_value=started) as decision, \
+                mock.patch.object(self.service, '_now', return_value=started) as wall:
+            offer, path, lease = self.wake_begin(inbox, secret, recipient)
+            decision.return_value += wake_delivery.LEASE_SECONDS
+            wall.return_value -= 100
+            up = self.request('GET', inbox, token=secret)
+            self.assertEqual(200, up.status, up.data)
+            self.assertEqual('failed', self.service.state['wake_requests'][offer['id']]['state'])
+
     def test_feed_reports_expired_sending_and_refuses_a_late_acceptance(self):
         import wake_delivery
         inbox, secret, recipient = self.enrolled()
@@ -428,15 +465,21 @@ class WakeCarrierTests(CarrierCase):
     def test_another_live_carriers_scan_withdraws_a_departed_recipients_rows(self):
         inbox, carl, recipient = self.enrolled()
         _, dave, dave_recipient = self.enrolled('dave')
+        _, _, disabled_recipient = self.enrolled('cora')
         offer = self.offer(inbox, carl, recipient)
         still_bound = self.offer(inbox, dave, dave_recipient)
         member = '/v1/projects/%s/members/%s' % (self.project, recipient)
         removed = self.request('DELETE', member, token=self.tokens['olive'])
         self.assertEqual(200, removed.status, removed.data)
+        self.assertEqual(404, self.request('GET', inbox, token=carl).status)
+        with self.service.store.lock:
+            self.service.state['users'][disabled_recipient]['disabled'] = True
         feed = self.request('GET', inbox, token=dave)
         self.assertEqual(200, feed.status, feed.data)
         self.assertIn(still_bound['id'], {item['id'] for item in feed.data['items']})
         self.assertEqual('withdrawn', self.service.state['wake_requests'][offer['id']]['state'])
+        remaining = {entry['recipient'] for entry in self.service.state['wake_enrollments'].values()}
+        self.assertEqual({dave_recipient}, remaining)
 
 
 class ClaimAndOutcomeTests(CarrierCase):

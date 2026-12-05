@@ -1,6 +1,10 @@
 """Durable recipient wakes and prompt-safe local adapters."""
 import copy
+import os
+import stat
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest import mock
 
 import wake_delivery as wake
@@ -121,6 +125,50 @@ class QueueTests(unittest.TestCase):
         self.assertNotEqual(offer['id'], self.request_id)
         self.assertEqual('withdrawn', self.queue.rows[self.request_id]['state'])
 
+    def test_a_full_project_does_not_consume_another_projects_request_quota(self):
+        with mock.patch.object(wake, 'MAX_REQUESTS', 1):
+            another = dict(MOVE, recipient='other-actor', source='other-move')
+            with self.assertRaisesRegex(ValueError, 'quota'):
+                self.queue.observe(PROJECT, {'other-actor'}, [another])
+            move = dict(MOVE, project='second', task='second-1')
+            [offer] = self.queue.observe('second', {RECIPIENT}, [move])
+        self.assertEqual('second', offer['project'])
+        self.assertIn(self.request_id, self.queue.rows)
+
+    def test_old_receipts_are_pruned_across_projects_without_reoffering_a_terminal_move(self):
+        lease = self.queue.claim(self.request_id, LANE)
+        self.assertTrue(self.queue.begin(self.request_id, LANE, lease))
+        self.assertTrue(self.queue.result(self.request_id, LANE, lease, 'accepted'))
+        other_move = dict(MOVE, project='second', task='second-1')
+        [other] = self.queue.observe('second', {RECIPIENT}, [other_move])
+        self.queue.observe('second', {RECIPIENT}, [])
+        later = wake.Queue(self.state, NOW + 86401)
+        later.withdraw_unbound({(PROJECT, RECIPIENT), ('second', RECIPIENT)})
+        self.assertNotIn(self.request_id, later.rows)
+        self.assertNotIn(other['id'], later.rows)
+        self.assertEqual([], later.observe(PROJECT, {RECIPIENT}, [MOVE]))
+        next_move = dict(MOVE, source='next-move')
+        [new] = later.observe(PROJECT, {RECIPIENT}, [next_move])
+        self.assertNotEqual(self.request_id, new['id'])
+
+    def test_a_reclaimed_retry_cannot_report_before_begin(self):
+        first = self.queue.claim(self.request_id, LANE)
+        self.assertTrue(self.queue.begin(self.request_id, LANE, first))
+        self.assertTrue(self.queue.result(self.request_id, LANE, first, 'busy'))
+        self.assertTrue(self.queue.result(self.request_id, LANE, first, 'busy'))
+        later = wake.Queue(self.state, NOW + 15)
+        second = later.claim(self.request_id, LANE)
+        self.assertNotEqual(first, second)
+        self.assertFalse(later.result(self.request_id, LANE, second, 'busy'))
+        self.assertTrue(later.begin(self.request_id, LANE, second))
+        self.assertTrue(later.result(self.request_id, LANE, second, 'accepted'))
+
+    def test_result_is_bound_to_the_carrier_that_began_the_lease(self):
+        lease = self.queue.claim(self.request_id, LANE)
+        self.assertTrue(self.queue.begin(self.request_id, LANE, lease))
+        self.assertFalse(self.queue.result(self.request_id, 'other-carrier', lease, 'accepted'))
+        self.assertTrue(self.queue.result(self.request_id, LANE, lease, 'accepted'))
+
     def test_overdue_boundary_is_distinct_and_repeated_reads_keep_both_ids(self):
         move = dict(MOVE, due_at='2023-11-14T22:13:21Z')
         [active] = self.queue.observe(PROJECT, {RECIPIENT}, [move])
@@ -186,3 +234,42 @@ class AdapterTests(unittest.TestCase):
                 adapter = wake.Desktop({RECIPIENT: 'local_test'}, self.fail, lambda session: 'active')
                 wake.Carrier(request, PROJECT, {'desktop': adapter}).pass_once()
                 self.assertEqual(['claim', 'begin'] if withdrawn == 'begin' else ['claim'], calls)
+
+
+@unittest.skipUnless(os.name == 'posix', 'Wake carrier file checks require POSIX')
+class CarrierLockTests(unittest.TestCase):
+    def setUp(self):
+        scratch = TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.path = Path(scratch.name) / 'carrier.lock'
+
+    def test_creates_a_private_regular_lock_and_reuses_it_after_release(self):
+        from tools.wake_carrier import Refused, carrier_lock
+        with carrier_lock(self.path):
+            self.assertEqual(0o600, stat.S_IMODE(self.path.stat().st_mode))
+            with self.assertRaises(Refused), carrier_lock(self.path):
+                self.fail('Two open descriptions acquired the same carrier lock')
+        with carrier_lock(self.path):
+            self.assertTrue(self.path.is_file())
+
+    def test_refuses_a_symlink_without_creating_its_target(self):
+        from tools.wake_carrier import Refused, carrier_lock
+        target = self.path.with_name('unused')
+        self.path.symlink_to(target)
+        with self.assertRaises(Refused), carrier_lock(self.path):
+            self.fail('A symlink was locked')
+        self.assertFalse(target.exists())
+
+    def test_refuses_a_fifo(self):
+        from tools.wake_carrier import Refused, carrier_lock
+        os.mkfifo(self.path, 0o600)
+        with self.assertRaises(Refused), carrier_lock(self.path):
+            self.fail('A FIFO was locked')
+
+    def test_refuses_a_file_with_a_different_descriptor_owner(self):
+        from tools.wake_carrier import Refused, carrier_lock
+        self.path.touch(mode=0o600)
+        owner = self.path.stat().st_uid
+        with mock.patch('tools.wake_carrier.os.getuid', return_value=owner + 1):
+            with self.assertRaises(Refused), carrier_lock(self.path):
+                self.fail('A foreign-owned descriptor was locked')
