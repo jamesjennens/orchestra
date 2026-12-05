@@ -335,7 +335,7 @@ def cursor_scope(query):
     Hashing the whole query would bind the cursor to itself and make every second
     page fail as stale.
     """
-    return {key: value for key, value in query.items() if key != 'cursor'}
+    return {key: value for key, value in query.items() if key not in ('cursor', 'silent_cursor')}
 
 
 def cursor_binding(principal, project_id, query):
@@ -533,6 +533,11 @@ def _redact_agent_secret(result):
 class UncertainOutcome(Exception):
     """A canonical mutation may have committed but its result was not observed."""
 
+    def __init__(self, message=None, *, detail=None):
+        super().__init__(message or '')
+        self.message = message
+        self.detail = detail
+
 
 # The canonical Beads project name rule, as admin.validate_name enforces it on the host
 # and endpoint.py on every request: 2-24 lowercase letters/digits, beginning with a letter.
@@ -685,6 +690,7 @@ class InProcessBackend:
     #: The installation switch for invite links (kittrial-5bb.578): OFF. This service-local backend has
     #: no deployment configuration, so a test or a local trial sets it; nothing else does.
     invites_enabled = False
+    agent_credential_extend_all = False   # kittrial-5bb.630: tests turn it on
 
     def __init__(self, service, actor_namespace=None, *, delivery_roots=(), delivery_serve_max_bytes=None,
                  serving_repos=None, serving_target_ref=None):
@@ -742,6 +748,9 @@ class InProcessBackend:
 
     def get_invites_enabled(self):
         return self.invites_enabled is True
+
+    def get_agent_credential_extend_all(self):
+        return self.agent_credential_extend_all is True
 
     def get_delivery_serve_max_bytes(self):
         return int(self.delivery_serve_max_bytes)
@@ -1616,6 +1625,18 @@ class InProcessBackend:
             if not isinstance(base_commit, str) or not re.fullmatch(r'[0-9a-f]{40}', base_commit):
                 raise invalid('base_commit must be a full 40-character lowercase SHA')
             delivery = payload.get('delivery')
+            if isinstance(delivery, dict):
+                from review_workflow import validate
+                canonical = {key: value for key, value in payload.items() if key in {
+                    'schema_version', 'operation', 'operation_id', 'task', 'previous',
+                    'repository', 'commit', 'base_commit', 'delivery', 'summary',
+                    'supersedes', 'follows'}}
+                canonical['task'] = task['id']
+                canonical['operation_id'] = payload.get('operation_id') or operation_key or 'inproc-pending'
+                try:
+                    validate(canonical, task['id'])
+                except ValueError as error:
+                    raise invalid(str(error)) from None
             branch = None
             if digest is None and isinstance(delivery, dict):
                 # The canonical review protocol's delivery object (review_workflow):
@@ -1647,7 +1668,13 @@ class InProcessBackend:
             if isinstance(delivery, dict) and delivery.get('kind') == 'remote':
                 delivery_block = {'kind': 'remote', 'remote': delivery['remote'].strip(), 'branch': branch.strip()}
             elif isinstance(delivery, dict) and delivery.get('kind') == 'bundle':
-                delivery_block = {'kind': 'bundle', 'path': str(delivery.get('path') or ''), 'sha256': digest}
+                delivery_block = {'kind': 'bundle', 'sha256': digest}
+                if 'attachment' in delivery:
+                    delivery_block['attachment'] = delivery['attachment']
+                    if 'bytes' in delivery:
+                        delivery_block['bytes'] = delivery['bytes']
+                else:
+                    delivery_block['path'] = str(delivery.get('path') or '')
             elif branch is not None:
                 delivery_block = {'kind': 'remote', 'remote': '', 'branch': branch}
             else:
@@ -1679,6 +1706,13 @@ class InProcessBackend:
                                 every, task['id'], '/v1/projects/%s/tasks/%s' % (project_id, task['id']))
                         return answer
                     raise invalid('Operation ID already used with different payload or actor')
+            if 'attachment' in delivery_block:
+                from review_workflow import verify_bundle_attachment
+                try:
+                    verify_bundle_attachment({'delivery': delivery_block},
+                                             self.files_project(project_id), task['id'])
+                except ValueError as error:
+                    raise invalid(str(error)) from None
             current = [r for r in contributions if r['kind'] == 'contribution']
             if current and commit.lower() == current[-1]['commit'].lower():
                 review_id, answered = self._active_changes_requested_review(contributions, current[-1]['id'])
@@ -2769,12 +2803,11 @@ class InProcessBackend:
                          **self._agent_fields(task, review)})
         return {'tasks': rows, 'complete': True}
 
-    def _agent_fields(self, task, review):
+    def _agent_fields(self, task, review, comment_caller=None):
         saved=(self.state.get('checkpoints') or {}).get(task['id'])
         last=saved[-1] if isinstance(saved,list) and saved and isinstance(saved[-1],dict) else None
         unreadable=saved is not None and (not isinstance(saved,list) or
                    (bool(saved) and (last is None or not isinstance(last.get('open_items'),list))))
-        at=last.get('created_at') if last and not unreadable else None
         # The superseding-redelivery fact of the canonical row (kittrial-5bb.253 item 1), so
         # the next-actions answer can hand it to `review_move` as the `work` row does.
         open_requests=[r for r in review['requests'] if r['status']=='open']
@@ -2782,7 +2815,17 @@ class InProcessBackend:
         # The one rule from work.py, not a copy (kittrial-5bb.264 item 4).
         from work import is_redelivery
         from briefing import MARKER_DIGEST, WAKE_NO_CHECKPOINT, fields_digest
-        redelivered=is_redelivery(contribution_id, open_requests)
+        fields = {
+            'assignee_comment_pending': not unreadable and self._assignee_comment_pending(task, comment_caller),
+            'pending_change_requests': [r['id'] for r in open_requests][:20],
+            'open_items': None if unreadable else (len(last['open_items']) if last else 0),
+            'blocking_items': None if unreadable else sum(item.get('kind') in ('blocker', 'dependency')
+                                                          for item in last['open_items'] if isinstance(item, dict)) if last else 0,
+            'redelivered': is_redelivery(contribution_id, open_requests),
+        }
+        if comment_caller is not None:
+            fields.update(self._coordinator_comment_fields(task, saved, unreadable, comment_caller))
+            return fields
         # This disposable model keeps no per-entry checkpoint digests, so its coverage
         # is unknown and the stable marker is honestly null (kittrial-5bb.351); the
         # counts are the same summary its brief route already answers with.
@@ -2790,13 +2833,7 @@ class InProcessBackend:
         # checkpoint; the position fields (open items, checkpoint_at) stay the newest record's.
         base=self._own_baseline_checkpoint(task,saved,last) if last and not unreadable else None
         activity=self._agent_activity_summary(task,base) if base else None
-        return {'assignee_comment_pending':self._assignee_comment_pending(task) if not unreadable else False,
-                'pending_change_requests':[r['id'] for r in review['requests'] if r['status']=='open'][:20],
-                'open_items':None if unreadable else (len(last.get('open_items') or []) if last else 0),
-                'blocking_items':None if unreadable else sum(item.get('kind') in ('blocker','dependency')
-                                                            for item in (last.get('open_items') or []) if isinstance(item,dict)) if last else 0,
-                'redelivered':redelivered,
-                'checkpoint_at':at,
+        return {**fields, 'checkpoint_at':last.get('created_at') if last and not unreadable else None,
                 'newer_activity':self._other_agent_activity(task,base) if base else None,
                 'newer_activity_marker':None,
                 # The current title/description/acceptance digest (kittrial-5bb.367 F2b):
@@ -2815,7 +2852,27 @@ class InProcessBackend:
                 'wake_summary':(self._agent_wake_summary(task,base,activity) if base else
                                 WAKE_NO_CHECKPOINT if not unreadable else None)}
 
-    def _assignee_comment_pending(self, task):
+    @staticmethod
+    def _coordinator_comment_fields(task, saved, unreadable, caller):
+        from activity import build_entries
+        from briefing import coordinator_comment_baseline, coordinator_comment_fields, newer_selection
+        if unreadable:
+            return coordinator_comment_fields(task, caller)
+        try:
+            baseline = coordinator_comment_baseline(
+                ((record, record.get('actor')) for record in saved or []), task.get('assignee'), caller)
+            entries = build_entries(hide_records([task]))
+            for entry in entries:
+                entry.pop('issue_title', None)
+            if baseline is None:
+                return coordinator_comment_fields(task, caller, coverage='snapshot', entries=entries)
+            at = baseline.get('created_at')
+            coverage, selected, *_ = newer_selection({'entries': entries}, None, at)
+            return coordinator_comment_fields(task, caller, at, coverage, selected)
+        except (ValueError, TypeError, KeyError):
+            return coordinator_comment_fields(task, caller)
+
+    def _assignee_comment_pending(self, task, comment_caller=None):
         from briefing import pending_other_comments, same_activity_actor, comment_author_allowed
         from review_workflow import EXTRA
         owner = task.get('assignee')
@@ -2836,7 +2893,8 @@ class InProcessBackend:
                 acknowledged = identity
         return pending_other_comments(entries, owner, acknowledged=acknowledged,
             authority=lambda author: comment_author_allowed(author, operators=(), authority=self.service.state,
-                                                           project=task.get('project_id')))
+                                                           project=task.get('project_id')),
+            comment_caller=comment_caller)
 
     def _wait_activity_marker(self, task):
         """The stable wait marker of one in-process task (kittrial-5bb.369).
@@ -2848,10 +2906,13 @@ class InProcessBackend:
         is its own entry and never moves the marker.
         """
         from briefing import activity_marker, fields_digest, same_activity_actor
+        from reserved_comments import is_wait_meta_comment
         events = [(index, event) for index, event in enumerate(self.state.get('events') or [])
                   if isinstance(event, dict) and event.get('task') == task['id']]
         others = [(index, event) for index, event in events
-                  if not same_activity_actor(event.get('actor'),task.get('assignee'))]
+                  if not same_activity_actor(event.get('actor'),task.get('assignee'))
+                  and event.get('action') != 'wait-snooze'
+                  and not is_wait_meta_comment(event.get('detail'))]
         newest = max(others, key=lambda pair: (pair[1].get('time') or '', pair[0])) if others else None
         entry = None
         if newest is not None:
@@ -2930,7 +2991,7 @@ class InProcessBackend:
                 'omitted': max(0, len(remaining) - NEWER_MAX),
                 'note': 'Event history has no per-entry digests. Reading clears nothing; reconcile with task history.'}
 
-    def lanes_read(self, project_id, principal, args, actor, scope='own'):
+    def lanes_read(self, project_id, principal, args, actor, scope='own', comment_caller=None):
         """One page of the lanes board over this backend's own rows (kittrial-5bb.263).
 
         The board's aging and its three flags live in ``lanes.py`` only, so this backend
@@ -2977,7 +3038,147 @@ class InProcessBackend:
                           now=datetime.fromtimestamp(self.service._now(), tz=timezone.utc),
                           operators=operators, journal=None, scope=scope,
                           project=project_id, authority_state=self.service.state,
-                          extra_live_sessions=extra_live_sessions)
+                          extra_live_sessions=extra_live_sessions, comment_caller=comment_caller)
+
+    def _memory_wait_inputs(self, project_id):
+        from sessions import read_registry
+        rows = [dict(task, issue_type=task.get('issue_type') or 'task',
+                     labels=task.get('labels') or [], dependencies=task.get('dependencies') or [],
+                     comments=list(task.get('comments') or []))
+                for task in self._project_rows(project_id)]
+        registry = getattr(self, 'session_registry', None)
+        pdir = None
+        root = getattr(self, 'root', None)
+        if root is not None:
+            cand = Path(root) / 'projects' / project_id
+            if not cand.is_symlink() and cand.is_dir():
+                pdir = cand
+        if not isinstance(registry, dict):
+            registry = {'schema_version': 1, 'records': {}}
+            if pdir is not None:
+                try:
+                    registry = read_registry(pdir)
+                except Exception:
+                    registry = {'schema_version': 1, 'records': {}}
+        operators = None
+        coord_fn = getattr(self, 'host_coordination', None)
+        if callable(coord_fn):
+            try:
+                coord = coord_fn(project_id)
+                if isinstance(coord, dict) and isinstance(coord.get('operators'), list):
+                    operators = list(coord['operators'])
+            except Exception:
+                pass
+        return rows, registry, operators, pdir
+
+    def _memory_snooze_status(self, project_id, pdir=None):
+        import wait_snooze
+        if pdir is not None:
+            status = wait_snooze.load_snoozes_with_status(pdir)
+            combined = {eid: list(items) for eid, items in (status.get('entries') or {}).items()}
+        else:
+            status = {
+                'entries': {}, 'comment_ids': {}, 'incomplete': False,
+                'skipped_files': 0, 'damaged_files': [], 'warnings': [],
+            }
+            combined = {}
+        mem = (self.state.get('wait_snoozes') or {}).get(project_id) or {}
+        for eid, items in mem.items():
+            combined.setdefault(eid, []).extend(items)
+        status = dict(status, entries=combined)
+        return status
+
+    def _memory_snoozes(self, project_id, pdir=None):
+        return self._memory_snooze_status(project_id, pdir=pdir)['entries']
+
+    def waiting_read(self, project_id, principal, args, actor, scope='own'):
+        """One page of open waits, silent lanes, or daily metrics from waits.py (kittrial-5bb.598 Slice 2)."""
+        from datetime import datetime, timezone
+        import waits as waits_mod
+        rows, registry, operators, pdir = self._memory_wait_inputs(project_id)
+        now = datetime.fromtimestamp(self.service._now(), tz=timezone.utc)
+        snooze_status = self._memory_snooze_status(project_id, pdir=pdir)
+        return waits_mod.read(
+            rows, actor, registry, list(args), now=now, operators=operators,
+            journal=pdir, scope=scope, project=project_id,
+            authority_state=self.service.state,
+            snoozes=snooze_status['entries'], snooze_status=snooze_status,
+        )
+
+    def waiting_snooze(self, project_id, principal, body, actor, actor_display=None):
+        """Record one transparent, episode-keyed wait snooze in MemoryBackend (kittrial-5bb.598 Slice 2)."""
+        from datetime import datetime, timezone
+        import wait_snooze
+        import waits as waits_mod
+        with self.service.store.lock:
+            rows, registry, operators, pdir = self._memory_wait_inputs(project_id)
+            now = datetime.fromtimestamp(self.service._now(), tz=timezone.utc)
+            snooze_status = self._memory_snooze_status(project_id, pdir=pdir)
+            snoozes = snooze_status['entries']
+            computed = waits_mod.compute_waits(
+                rows, now=now, project=project_id, registry=registry, operators=operators,
+                authority_state=self.service.state, journal=pdir,
+                snoozes=snoozes, snooze_status=snooze_status,
+            )
+            target_task = body.get('task') if isinstance(body, dict) else None
+            target_ep = body.get('episode_id') if isinstance(body, dict) else None
+            found = next((w for w in computed['waits'] + computed['silent']
+                          if isinstance(target_task, str) and isinstance(target_ep, str)
+                          and w.get('task') == target_task and w.get('episode_id') == target_ep), None)
+            members = (self.service.state.get('memberships') or {}).get(project_id) or {}
+            is_human_owner = bool(
+                principal is not None and principal.via == 'session'
+                and (members.get(principal.user_id) == 'owner' or principal.superuser)
+            )
+            def write_comment(tid, text):
+                task_row = self.state.get('tasks', {}).get(tid)
+                if not isinstance(task_row, dict):
+                    return None
+                cid = 'c-snooze-%d' % (len(task_row.get('comments') or []) + 1)
+                stamp = now_iso(self.service._now())
+                task_row.setdefault('comments', []).append({
+                    'id': cid, 'issue_id': tid, 'author': actor, 'text': text, 'created_at': stamp,
+                })
+                return cid
+            task_row_for_comments = self.state.get('tasks', {}).get(target_task) if isinstance(target_task, str) else None
+            task_comments = list(task_row_for_comments.get('comments') or ()) if isinstance(task_row_for_comments, dict) else None
+            existing_for_ep = (
+                snoozes.get(target_ep, ()) if isinstance(target_ep, str) else ()
+            ) if pdir is None else None
+            try:
+                result = wait_snooze.apply(
+                    body, actor=actor, actor_display=actor_display or actor,
+                    caller_user_id=principal.user_id if principal is not None else None,
+                    wait_record=found, now=now, journal=pdir,
+                    existing_entries=existing_for_ep,
+                    resolver=computed['resolver'], authority_state=self.service.state,
+                    project=project_id, is_human_project_owner=is_human_owner,
+                    write_comment=write_comment, task_comments=task_comments,
+                )
+            except wait_snooze.SnoozeUncertain as exc:
+                detail = {}
+                if exc.comment_id is not None:
+                    detail['comment_id'] = exc.comment_id
+                if isinstance(body, dict) and isinstance(body.get('request_id'), str):
+                    detail['request_id'] = body['request_id']
+                raise UncertainOutcome(str(exc), detail=detail or None) from None
+            except wait_snooze.SnoozeRefusal as exc:
+                code = {403: 'forbidden', 404: 'not_found', 409: 'conflict', 422: 'invalid'}.get(exc.status, 'invalid')
+                raise HttpError(exc.status, code, str(exc)) from None
+            if pdir is None and not result.get('replayed'):
+                self.state.setdefault('wait_snoozes', {}).setdefault(project_id, {}).setdefault(
+                    result['payload']['episode_id'], []
+                ).append(result['payload'])
+            return {
+                'task': result['payload']['task'],
+                'episode_id': result['payload']['episode_id'],
+                'comment_id': result['comment_id'],
+                'snooze': result['snooze'],
+                'snooze_count': result['snooze_count'],
+                'waited_on_party': result['waited_on_party'],
+                'suppresses_owner_notice': result['suppresses_owner_notice'],
+                'reconciled': bool(result.get('reconciled')),
+            }
 
     def coordinator_wait(self, project_id, principal, idle_minutes, comments=False):
         """The disposable model's queue and board at one locked state."""
@@ -2986,8 +3187,9 @@ class InProcessBackend:
         from work import move_decision
         with self.service.store.lock:
             actor = self.service.bind_actor(principal, None)
+            queue = self.review_queue(project_id, comment_caller=actor) if comments else self.review_queue(project_id)
             rows = []
-            for item in self.review_queue(project_id)['items']:
+            for item in queue['items']:
                 row = waiting.normalize_item(dict(item, task=item['id']))
                 row['whose_move'], _text, row['next_actor'] = move_decision(
                     row['review_state'], row['task'], claim_limit.actor_holds(row['owner'], actor),
@@ -2996,8 +3198,11 @@ class InProcessBackend:
                     comment_pending=attention_field(item, 'assignee_comment_pending') is True)
                 rows.append(row)
             pointers = waiting.comment_pointers(self._project_rows(project_id), actor) if comments else None
+            board_kwargs = {'scope': 'all'}
+            if comments:
+                board_kwargs['comment_caller'] = actor
             board = self.lanes_read(project_id, principal, ['--idle-minutes', str(idle_minutes),
-                                    '--limit', str(LANES_LIMIT_MAX)], actor, scope='all')
+                                    '--limit', str(LANES_LIMIT_MAX)], actor, **board_kwargs)
             filtered = self.service.filter_coordinator_wait_lanes(project_id, board)
             view = waiting.coordinator_view(rows, filtered, pointers)
             nudge_by_actor = {
@@ -3017,7 +3222,7 @@ class InProcessBackend:
                             row['nudge'] = dict(nudge_by_actor[key])
             return view
 
-    def review_queue(self, project_id):
+    def review_queue(self, project_id, comment_caller=None):
         """Every task with current work, highest-attention review states first.
 
         Mirrors ``work.queue``: a closed task stays listed only while its review is
@@ -3038,7 +3243,8 @@ class InProcessBackend:
                 review['open_requests'],
                 pending_request_ids=[r['id'] for r in review['requests'] if r['status'] == 'open'],
                 waiting_since=review['latest_at'],
-                attention=self._agent_fields(task, review),
+                attention=(self._agent_fields(task, review) if comment_caller is None
+                           else self._agent_fields(task, review, comment_caller)),
                 recommended_by=[r['author'] for r in review['recommendations']],
                 contribution_author=(review['contribution'] or {}).get('author'),
                 claimable=claimable_task(task, review,
@@ -4714,6 +4920,51 @@ class EndpointBackend:
             raise uncertain('The canonical lanes read returned an unexpected shape')
         return payload
 
+    def waiting_read(self, project_id, principal, args, actor, scope):
+        """One page of open waits, silent lanes, or daily metrics through the endpoint's ``waiting`` action."""
+        authority = (authority_request(principal, project_id, CAP_READ, now=self.service._expiry_now())
+                     if principal is not None else None)
+        reply = self._endpoint('waiting', project_id, actor, list(args),
+                               authority=authority,
+                               require_authority=principal is not None, extra={'lanes_scope': scope})
+        payload = self._checked(reply, reading=True)
+        if not isinstance(payload, dict):
+            raise uncertain('The canonical waiting read returned an unexpected shape')
+        return payload
+
+    def waiting_snooze(self, project_id, principal, body, actor, actor_display=None):
+        """Record one wait snooze under the endpoint's exclusive project lock (``wait-snooze`` action)."""
+        authority = authority_request(principal, project_id, CAP_COORDINATE, now=self.service._expiry_now())
+        reply = self._endpoint('wait-snooze', project_id, actor, [],
+                               authority=authority, require_authority=True,
+                               extra={'payload': dict(body), 'actor_display': actor_display or actor})
+        snooze_status = (reply.get('snooze_status') or reply.get('records_status')) if isinstance(reply, dict) else None
+        if isinstance(reply, dict) and reply.get('returncode') == 2 and snooze_status == 503:
+            detail = {}
+            if reply.get('comment_id') is not None:
+                detail['comment_id'] = reply['comment_id']
+            if isinstance(body, dict) and isinstance(body.get('request_id'), str):
+                detail['request_id'] = body['request_id']
+            msg = (reply.get('stderr') or '').strip() or None
+            raise UncertainOutcome(msg, detail=detail or None)
+        if isinstance(reply, dict) and reply.get('returncode') == 2 and snooze_status in (403, 404, 409, 422):
+            status = int(snooze_status)
+            code = {403: 'forbidden', 404: 'not_found', 409: 'conflict', 422: 'invalid'}.get(status, 'invalid')
+            raise HttpError(status, code, (reply.get('stderr') or 'Snooze refused').strip())
+        payload = self._checked(reply, reading=False)
+        if not isinstance(payload, dict):
+            raise uncertain('The canonical wait-snooze write returned an unexpected shape')
+        return {
+            'task': (payload.get('payload') or {}).get('task'),
+            'episode_id': (payload.get('payload') or {}).get('episode_id'),
+            'comment_id': payload.get('comment_id'),
+            'snooze': payload.get('snooze'),
+            'snooze_count': payload.get('snooze_count'),
+            'waited_on_party': payload.get('waited_on_party'),
+            'suppresses_owner_notice': payload.get('suppresses_owner_notice'),
+            'reconciled': bool(payload.get('reconciled')),
+        }
+
     def wake_project_dir(self, project_id):
         """The project directory the empty-wake host log lives under (kittrial-5bb.397).
 
@@ -5026,6 +5277,16 @@ class EndpointBackend:
         from admin import invites_enabled
         warnings = []
         value = self._read_deployment_setting(lambda root: invites_enabled(root, warnings=warnings))
+        for line in warnings[:1]:
+            print('configuration: ' + ascii(line[:300]), file=sys.stderr, flush=True)
+        return value is True
+
+    def get_agent_credential_extend_all(self):
+        """kittrial-5bb.630: ``agent_credential_extend_all`` from this installation's deployment.private.json, read on
+        every paged agents list (absent or not true: off; unreadable: the usual 503)."""
+        from admin import agent_credential_extend_all
+        warnings = []
+        value = self._read_deployment_setting(lambda root: agent_credential_extend_all(root, warnings=warnings))
         for line in warnings[:1]:
             print('configuration: ' + ascii(line[:300]), file=sys.stderr, flush=True)
         return value is True
@@ -7532,7 +7793,7 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     def _mutate_unlocked(self, ctx, route_name, project_id, fn, *, capability, allow_self_user=None,
                 status=200, idempotent=True, replay_status=None, serialize=True,
-                canonical=False, reason=None, refused_reason=None,
+                canonical=False, reconcile_on_unknown=False, reason=None, refused_reason=None,
                 audit_success=True, state_saved=None, audit_metadata=None, replay_check=None):
         """Run one authorized, idempotent mutation.
 
@@ -7571,7 +7832,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         if key is not None:
             kind, value, response = self.service.idempotency_reserve(
                 ctx.principal, project_id, idem_route, key, ctx.body_hash,
-                canonical=canonical and serialize is False)
+                canonical=(canonical and serialize is False) or reconcile_on_unknown)
             if kind == 'replay':
                 if replay_check is not None:
                     ctx.authorize()
@@ -7593,7 +7854,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             else:
                 ctx.authorize()
                 public, stored = fn()
-        except UncertainOutcome:
+        except UncertainOutcome as error:
             self.service.idempotency_unknown(digest)
             event = self.service.audit(ctx.request_id, ctx.principal, route_name, 'unknown',
                                        project_id=project_id, reason=reason or 'uncertain')
@@ -7603,8 +7864,14 @@ class ApiHandler(BaseHTTPRequestHandler):
             # (kittrial-5bb.383). Other routes carry no such metadata.
             if audit_metadata:
                 event.update(audit_metadata)
+            err_detail = getattr(error, 'detail', None)
+            if isinstance(err_detail, dict) and err_detail.get('comment_id') is not None:
+                event['comment_id'] = err_detail['comment_id']
             self.service.store.save()
-            raise uncertain(self.UNCERTAIN if ctx.idempotency_key is not None else self.UNCERTAIN_NO_KEY)
+            msg = getattr(error, 'message', None) or (
+                self.UNCERTAIN if ctx.idempotency_key is not None else self.UNCERTAIN_NO_KEY
+            )
+            raise HttpError(503, 'uncertain', msg, detail=err_detail)
         except HttpError as error:
             self.service.idempotency_release(digest)
             # ``refused_reason`` lets a route whose target is not a registered project (a
@@ -8530,7 +8797,8 @@ class ApiHandler(BaseHTTPRequestHandler):
     def _contains_same_person_approval(self, summary, recommending=False):
         return self._basis_sentence_in(summary, recommending) is not None
 
-    def _agent_approval_refusal(self, principal, names, assignee, author, project, setting=None):
+    def _agent_approval_refusal(self, principal, names, assignee, author, project, setting=None, *,
+                                credential_ids=None):
         """``(refusal or None, setting)`` for an agent approver the party rule refused (kittrial-5bb.438).
 
         Only asked once :meth:`_own_party_refusal` has refused an AGENT, which holds an effective
@@ -8551,7 +8819,9 @@ class ApiHandler(BaseHTTPRequestHandler):
         if setting is not None and setting.get('mode') != 'by-agent':
             return self._own_party_refusal(names, assignee, author, project, True), setting
         agent_id = principal.agent_id if isinstance(principal.agent_id, str) else ''
-        setting, decision = self.service.by_agent_approval(project, agent_id, author, assignee, names)
+        setting, decision = self.service.by_agent_approval(project, agent_id, author, assignee, names,
+                                                           credential_ids=credential_ids,
+                                                           worker_credential_ids=self._page_worker_credential_ids)
         if decision.allowed:
             return None, dict(setting, basis=decision.basis)
         if decision.refusal in ('strict', 'no-grant'):
@@ -8593,7 +8863,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         if 'approval_basis' in payload:
             raise invalid('approval_basis is set by the server')
 
-    def _approval_permission(self, principal, pid, author, assignee, setting=None, can_approve=None):
+    def _approval_permission(self, principal, pid, author, assignee, setting=None, can_approve=None, *,
+                             credential_ids=None):
         """Whether ``principal`` may approve a delivery now, and why (kittrial-5bb.518). Informational: it grants nothing.
 
         The answer is the approve route's own, because it asks the functions the route asks and decides
@@ -8613,7 +8884,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         if by_agent or self.service.approval_by_another_party:
             refusal = self._own_party_refusal(names, assignee, author, pid, by_agent)
             if refusal and by_agent:
-                refusal, setting = self._agent_approval_refusal(principal, names, assignee, author, pid, setting)
+                refusal, setting = self._agent_approval_refusal(principal, names, assignee, author, pid, setting,
+                                                               credential_ids=credential_ids)
         agent_id = principal.agent_id if isinstance(principal.agent_id, str) else ''
         # The case is a LABEL, read with the service functions the route reads, in the route's order. It decides
         # nothing: may_approve and the refusal above come from the route's functions alone.
@@ -8625,7 +8897,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                 cases.append('own-person')
             elif self.service.other_agent_of_same_person(agent_id, target):
                 cases.append('another-agent')
-            elif self.service.worker_credential_of_same_person(agent_id, target, pid):
+            elif self.service.worker_credential_of_same_person(
+                    agent_id, target, pid, worker_credential_ids=self._page_worker_credential_ids):
                 # Refused under by-person and damaged, where it is a name of the party like any other.
                 cases.append('worker-credential' if setting['mode'] == 'by-agent' else 'own-worker-credential')
             elif agent_id and target.split('/', 1)[0].casefold() == agent_id.casefold():
@@ -8672,7 +8945,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         own, shared_name, held, what_next = self.OWN_PARTY_AGENT if agent else (
             self.OWN_PARTY, self.OWN_PARTY_SHARED, self.OWN_PARTY_ASSIGNEE, self.OWN_PARTY_NEXT)
         if not self._independent_all(names, [author], project, agent):
-            shared = len(self.service.actor_parties(author, project, agent)) > 1 if isinstance(author, str) else False
+            shared = len(self._actor_parties(author, project, agent)) > 1 if isinstance(author, str) else False
             return (shared_name % author if shared else own) + what_next
         if not self._independent_all(names, [assignee], project, agent):
             return held + what_next
@@ -8682,6 +8955,9 @@ class ApiHandler(BaseHTTPRequestHandler):
         """Whether EVERY one of ``names`` is of another party than all of ``parties``."""
         names = [name for name in names if isinstance(name, str) and name]
         return len(self._independent(names, parties, project, full)) == len(names)
+
+    def _actor_parties(self, actor, project, full):
+        return self.service.actor_parties(actor, project, full, worker_credential_ids=self._page_worker_credential_ids)
 
     def _independent(self, actors, parties, project=None, full=False):
         """The ``actors`` who are a different PERSON from every one of ``parties``.
@@ -8696,9 +8972,9 @@ class ApiHandler(BaseHTTPRequestHandler):
         taken = set()
         for party in parties:
             if isinstance(party, str) and party:
-                taken |= self.service.actor_parties(party, project, full)
+                taken |= self._actor_parties(party, project, full)
         return [actor for actor in actors
-                if isinstance(actor, str) and not (self.service.actor_parties(actor, project, full) & taken)]
+                if isinstance(actor, str) and not (self._actor_parties(actor, project, full) & taken)]
 
     @staticmethod
     def _read_parties(assignee, author):
@@ -10973,7 +11249,62 @@ class ApiHandler(BaseHTTPRequestHandler):
             gate_val = gate_read(ctx.params['pid'])
             if gate_val is not None:
                 result['standards_gate'] = gate_val
+        result['overdue_escalations'] = self._project_overdue_summary(ctx, ctx.params['pid'])
         return 200, result
+
+    def _project_overdue_summary(self, ctx, project_id):
+        """Open-task overdue & silent wait counts for GET /v1/projects/{pid} (kittrial-5bb.598 Slice 2).
+
+        Never computes historical metrics; falls back cleanly to zeroes when a stub backend
+        does not expose ``waiting_read`` or the project directory is unavailable.
+        """
+        empty = {
+            'total': 0, 'overdue_count': 0, 'unreached_count': 0,
+            'project_visible_count': 0, 'silent_count': 0, 'snoozed_count': 0,
+            'unreadable_count': 0,
+            'unavailable': False,
+        }
+        if not hasattr(self.backend, 'waiting_read'):
+            return empty
+        try:
+            scope, _basis, _role = self._lanes_scope(ctx.principal, project_id)
+            read = self.backend.waiting_read(
+                project_id, ctx.principal, ['--all', '--limit', '1'],
+                self._lanes_actor(ctx.principal), scope,
+            )
+        except HttpError as error:
+            return {**empty, 'unavailable': True, 'error': error.code}
+        if not isinstance(read, dict):
+            return {**empty, 'unavailable': True, 'error': 'unexpected_shape'}
+        incomplete = bool(read.get('snooze_journal_incomplete'))
+        damaged_count = int(
+            read.get('snooze_journal_damaged_count')
+            or len(read.get('snooze_journal_damaged') or ())
+        )
+        unreadable_count = int(
+            read.get('unreadable_count')
+            or len(read.get('unreadable') or ())
+        )
+        warnings = list(read.get('snooze_journal_warnings') or ())
+        partial = bool(incomplete or damaged_count > 0 or warnings or unreadable_count > 0)
+        out = {
+            'total': int(read.get('total') or 0),
+            'overdue_count': int(read.get('overdue_count') or 0),
+            'unreached_count': int(read.get('unreached_count') or 0),
+            'project_visible_count': int(read.get('project_visible_count') or 0),
+            'silent_count': int(read.get('silent_count') or 0),
+            'snoozed_count': int(read.get('snoozed_count') or 0),
+            'unreadable_count': unreadable_count,
+            'unavailable': False,
+            'partial': partial,
+        }
+        if incomplete:
+            out['snooze_journal_incomplete'] = True
+        if damaged_count:
+            out['snooze_journal_damaged_count'] = damaged_count
+        if warnings:
+            out['snooze_journal_warnings'] = warnings
+        return out
 
     def _may_set_agent_approval(self, ctx):
         if ctx.principal is None or ctx.principal.via == 'credential':
@@ -12319,17 +12650,21 @@ class ApiHandler(BaseHTTPRequestHandler):
         return self._mutate(ctx, 'agents.create', None, create, status=201,
                             capability=CAP_AGENTS, replay_status=200, replay_check=replay_check)
 
-    def _agent_items(self, principal, agents=None, moment=None, *, page_reads=None):
+    def _agent_items(self, principal, agents=None, moment=None, *, page_reads=None, page_credential_ids=None):
         moment = self.service._expiry_now() if moment is None else moment
         items = []
         for agent in self.service.list_agents(principal, moment=moment) if agents is None else agents:
             # One read per project for all the agents listed, not one per agent.
-            attention = self._agent_attention(principal, agent, many=True, moment=moment, page_reads=page_reads)
+            credential_ids = None if page_credential_ids is None else page_credential_ids[agent['id']]
+            attention = self._agent_attention(principal, agent, many=True, moment=moment,
+                                              page_reads=page_reads, credential_ids=credential_ids)
             items.append(dict(agent, attention=self._agent_attention_view(agent, attention),
                               resume_prompt=self._agent_resume_prompt(agent, attention)))
         return items
 
     AGENT_PAGE_PHASES = ('claiming', 'work', 'own')
+    # Set only while rendering a paged roster, including its review-queue reads.
+    _page_worker_credential_ids = None
 
     def _agent_page_project_reads(self, principal, agents, moment, refresh=None):
         """Read each page project once, then re-authorize the completed batch.
@@ -12440,19 +12775,28 @@ class ApiHandler(BaseHTTPRequestHandler):
                     return None
                 grouped.pop('credential_ids', None)
                 return page()
-            agents, total, multiple_owners = page()
-            # r7 (codexrev 6): the page is taken again under the store lock right after the final authority check,
-            # and every card, the total and the cursor come from that one.
-            page_reads = self._agent_page_project_reads(ctx.principal, agents, moment, refresh=refresh)
-            final = getattr(self, '_agents_page_final', None)
-            if final is not None:
-                agents, total, multiple_owners = final
-            items = self._agent_items(ctx.principal, agents, moment=moment, page_reads=page_reads)
+            agents, total, multiple_owners, credential_ids, worker_ids = page()
+            self._page_worker_credential_ids = worker_ids
+            try:
+                # r7 (codexrev 6): the page is taken again under the store lock right after the final authority check,
+                # and every card, the total and the cursor come from that one.
+                page_reads = self._agent_page_project_reads(ctx.principal, agents, moment, refresh=refresh)
+                final = getattr(self, '_agents_page_final', None)
+                if final is not None:
+                    agents, total, multiple_owners, credential_ids, worker_ids = final
+                    self._page_worker_credential_ids = worker_ids
+                items = self._agent_items(ctx.principal, agents, moment=moment, page_reads=page_reads,
+                                          page_credential_ids=credential_ids)
+            finally:
+                self._page_worker_credential_ids = None
             self._agents_page_timing = self._agent_page_timing(len(items), page_reads)
             # kittrial-5bb.592 r5 (PM e): complete is false when any project on this page took the work path instead
             # of the direct read (no usable index yet, a guard that moved, or a failed read); the web page shows it.
             fallback = getattr(self, '_agents_page_fallback', None) or []
-            return 200, {'items': items, 'total': total, 'multiple_owners': multiple_owners,
+            # kittrial-5bb.630 (C4): whether the page may offer "Extend all expiring"; unreadable is the usual 503.
+            read = getattr(self.backend, 'get_agent_credential_extend_all', None)
+            extend_all = read is not None and read() is True
+            return 200, {'items': items, 'total': total, 'multiple_owners': multiple_owners, 'extend_all_expiring': extend_all,
                          'complete': not fallback,
                          'next_cursor': make_cursor(ctx.principal, None, ctx.query, state['o'] + limit,
                                                     key=self.service.cursor_key())
@@ -12730,10 +13074,22 @@ class ApiHandler(BaseHTTPRequestHandler):
     @route('POST', r'/v1/agents/(?P<aid>' + ID + r')/credentials/'
                   r'(?P<cid>' + ID + r')/revoke')
     def agents_credential_revoke(self, ctx):
+        # kittrial-5bb.630 r2 (codexrev M4): the one field this route takes is the optional ``keep``, the newer key a
+        # superseded-key revoke keeps; the service verifies it under the lock. Anything else is refused, not dropped.
+        payload = dict(ctx.payload or {})
+        refuse_unknown_fields(payload, {'keep'}, 'A credential revoke')
+        # codexrev M1 (r2 review): a SUPPLIED keep must be a credential id, null and empty included; only an ABSENT
+        # keep is a manual revoke.
+        keep = None
+        if 'keep' in payload:
+            keep = payload['keep']
+            if not isinstance(keep, str) or not keep:
+                raise invalid('keep must be a credential id')
+
         def revoke():
             result = self.service.revoke_agent_credential(
                 ctx.principal, ctx.params['aid'], ctx.params['cid'],
-                request_id=ctx.request_id)
+                request_id=ctx.request_id, keep=keep)
             return result, result
         return self._mutate_agent_credential(ctx, 'agents.credentials.revoke', revoke, status=204)
 
@@ -12950,7 +13306,7 @@ class ApiHandler(BaseHTTPRequestHandler):
     #: At most this many reviewer actions are listed per read; the counts stay exact.
     AGENT_REVIEW_LIMIT = 20
 
-    def _agent_review_actions(self, principal, agent, project_id, rows, counts, moment=None):
+    def _agent_review_actions(self, principal, agent, project_id, rows, counts, moment=None, *, credential_ids=None):
         """The review work one agent is shown in one project: the actions to list.
 
         Two kinds, both at the priority of claimable work and listed before it
@@ -12973,8 +13329,9 @@ class ApiHandler(BaseHTTPRequestHandler):
         """
         agent_id = agent.get('id')
         actor = agent.get('actor') or agent_id
-        may_review, owner_approves = self.service.agent_review_standing(agent_id, project_id, moment=moment)
-        approves = self.service.agent_approves(agent_id, project_id, moment=moment)
+        may_review, owner_approves = self.service.agent_review_standing(agent_id, project_id, moment=moment,
+                                                                       credential_ids=credential_ids)
+        approves = self.service.agent_approves(agent_id, project_id, moment=moment, credential_ids=credential_ids)
         if not may_review and not approves:
             return []
         # kittrial-5bb.438: under the project's default agent-approval setting a granted agent may approve the
@@ -12992,7 +13349,9 @@ class ApiHandler(BaseHTTPRequestHandler):
             # One decision for the list, the hint and the approve route (kittrial-5bb.540): its ``basis`` is the
             # one the approval record would carry, the author's when the author is of this agent's party.
             decision = (self.service.by_agent_approval(project_id, agent_id, row.get('contribution_author'),
-                                                       row.get('assignee'), [actor])[1] if by_agent else None)
+                                                       row.get('assignee'), [actor], credential_ids=credential_ids,
+                                                       worker_credential_ids=self._page_worker_credential_ids)[1]
+                        if by_agent else None)
             same_person = bool(decision and decision.allowed)
             if not same_person and not self._independent([actor], parties, project_id):
                 continue
@@ -13022,7 +13381,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                           + 'You hold the coordinator grant in this project: review it, then approve it or request '
                             'changes.')
                 permission = self._approval_permission(asker, project_id, row.get('contribution_author'),
-                                                       row.get('assignee'), setting, True)
+                                                       row.get('assignee'), setting, True,
+                                                       credential_ids=credential_ids)
                 reason += ' %s (agent_approval: %s; case: %s)' % (permission['reason'], permission['setting']['mode'],
                                                                   permission['case'])
             elif recommended_by and owner_approves:
@@ -13276,7 +13636,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                 'guidance_version': item.get('guidance_version'),
                 'links': {'project': '/v1/projects/%s' % project_id}}
 
-    def _agent_attention(self, principal, agent, many=False, role=None, moment=None, *, page_reads=None):
+    def _agent_attention(self, principal, agent, many=False, role=None, moment=None, *, page_reads=None,
+                         credential_ids=None):
         """Owner/agent-visible attention, computed at read time from bounded reads.
 
         Each granted project passes the task route's live-authority check
@@ -13517,7 +13878,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             # deliveries awaiting review while keeping CAP_REVIEWS for its own deliveries.
             if effective_role != 'worker':
                 review_actions += self._agent_review_actions(
-                    principal, agent, project_id, read['tasks'], counts, moment=moment)
+                    principal, agent, project_id, read['tasks'], counts, moment=moment, credential_ids=credential_ids)
         # Counts cover the read pages; incomplete-source counts are lower bounds.
         # Only the collected suggestions are capped,
         # so a long claimable list can never hide the agent's own feedback.
@@ -13785,7 +14146,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         refuse_unknown_fields(payload,fields,'Task assignment')
         from task_assignment import validate_request
         try:
-            validate_request(dict(payload,schema_version=1,operation_id='http-validation',task=ctx.params['tid']))
+            validate_request(dict(payload,schema_version=1,operation_id='http-validation',task=ctx.params['tid']),
+                             resolve_assignee=True)
         except ValueError as error:
             raise invalid(str(error)) from None
         payload['task_id']=ctx.params['tid']
@@ -17329,6 +17691,221 @@ class ApiHandler(BaseHTTPRequestHandler):
                          for row in body.get('items') or []]
         return 200, body
 
+    @staticmethod
+    def _waiting_int_query(raw, name, low, high, default):
+        if raw is None:
+            return default
+        if not re.fullmatch(r'[0-9]+', raw):
+            raise HttpError(400, 'invalid_request',
+                            '%s must be a whole number, %d to %d' % (name, low, high))
+        value = int(raw)
+        if not low <= value <= high:
+            raise HttpError(400, 'invalid_request',
+                            '%s must be between %d and %d' % (name, low, high))
+        return value
+
+    def _waiting_display_names(self, payload, project_id):
+        """Attach server-resolved display names to waiting/metrics payloads (display only, zero task text)."""
+        from lane_state import ROLES
+        import waits as waits_mod
+        if not isinstance(payload, dict):
+            return
+        wanted = []
+        for bucket_key in ('items', 'silent'):
+            for row in payload.get(bucket_key) or []:
+                if not isinstance(row, dict):
+                    continue
+                if isinstance(row.get('actor'), str):
+                    wanted.append(row['actor'])
+                wo = row.get('waiting_on')
+                if isinstance(wo, str) and wo and wo not in ROLES:
+                    wanted.append(wo)
+                sn = row.get('snooze')
+                if isinstance(sn, dict) and isinstance(sn.get('actor'), str):
+                    wanted.append(sn['actor'])
+        for row in payload.get('by_target') or []:
+            if isinstance(row, dict):
+                wo = row.get('waiting_on')
+                if isinstance(wo, str) and wo and wo not in ROLES:
+                    wanted.append(wo)
+        for row in payload.get('by_actor') or []:
+            if isinstance(row, dict) and isinstance(row.get('actor'), str):
+                wanted.append(row['actor'])
+        role_members = {}
+        if payload.get('by_target'):
+            with self.service.store.lock:
+                state_snap = self.service.state
+                for role_name in ROLES:
+                    if role_name == 'coordinator':
+                        mids = sorted(waits_mod._http_project_role_members(state_snap, project_id, ('owner', 'coordinator')))
+                    elif role_name == 'reviewer':
+                        mids = sorted(waits_mod._http_project_role_members(state_snap, project_id, ('owner', 'coordinator', 'reviewer')))
+                    else:
+                        mids = sorted(waits_mod._http_project_role_members(state_snap, project_id, ('owner',)))
+                    role_members[role_name] = mids
+                    wanted.extend(mids)
+        try:
+            names = self._actor_names(wanted, project_id) if wanted else {}
+        except Exception:
+            names = {}
+        for bucket_key in ('items', 'silent'):
+            for row in payload.get(bucket_key) or []:
+                if not isinstance(row, dict):
+                    continue
+                actor = row.get('actor')
+                row['display_name'] = (names.get(actor, row.get('lane') or actor)
+                                       if isinstance(actor, str) else row.get('lane'))
+                wo = row.get('waiting_on')
+                if isinstance(wo, str) and wo:
+                    row['waiting_on_name'] = wo if wo in ROLES else names.get(wo, wo)
+                sn = row.get('snooze')
+                if isinstance(sn, dict) and isinstance(sn.get('actor'), str):
+                    sn['actor_display'] = names.get(sn['actor'], sn.get('actor_display') or sn['actor'])
+        for row in payload.get('by_target') or []:
+            if not isinstance(row, dict):
+                continue
+            wo = row.get('waiting_on')
+            if isinstance(wo, str) and wo:
+                row['waiting_on_name'] = wo if wo in ROLES else names.get(wo, wo)
+                if wo in ROLES and (row.get('open_now') or {}).get('open_count', 0) > 0:
+                    row['resolved_members'] = [
+                        {'id': mid, 'name': names.get(mid, mid)}
+                        for mid in role_members.get(wo, ())
+                    ]
+        for row in payload.get('by_actor') or []:
+            if isinstance(row, dict) and isinstance(row.get('actor'), str):
+                row['actor_name'] = names.get(row['actor'], row.get('actor_name') or row['actor'])
+
+    @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/waiting')
+    def project_waiting(self, ctx):
+        """Open waits and silent lanes for this project (kittrial-5bb.598 Slice 2, §2.2).
+
+        Readable by any project member (``CAP_READ``); non-members are refused by ``_project``
+        before anything is read. Never computes historical metrics on this default route (SHOULD-9).
+        """
+        from waits import DEFAULT_SILENT_HOURS, SILENT_HOURS_MIN, SILENT_HOURS_MAX
+        self._project(ctx, CAP_READ)
+        refuse_ambiguous_query(urlsplit(self.path).query, ('filter', 'role', 'silent_hours', 'silent_cursor'))
+        limit, state = self._page(ctx, ctx.query)
+        silent_state = read_cursor(
+            ctx.principal, ctx.params['pid'], ctx.query, ctx.query.get('silent_cursor'),
+            key=self.service.cursor_key(),
+        )
+        flt = ctx.query.get('filter') or 'all'
+        if flt not in ('all', 'on-me'):
+            raise HttpError(400, 'invalid_request', "filter must be 'all' or 'on-me'")
+        role = ctx.query.get('role')
+        if role is not None:
+            if not role.strip():
+                raise HttpError(400, 'invalid_request', 'role must be non-empty')
+            if flt == 'on-me':
+                raise HttpError(400, 'invalid_request', "Use either filter=on-me or role, not both")
+            role = role.strip()
+        silent_hours = self._waiting_int_query(
+            ctx.query.get('silent_hours'), 'silent_hours',
+            SILENT_HOURS_MIN, SILENT_HOURS_MAX, DEFAULT_SILENT_HOURS,
+        )
+        scope, basis, scope_role = self._lanes_scope(ctx.principal, ctx.params['pid'])
+        cli_args = (['--on-me'] if flt == 'on-me' else (['--role', role] if role else ['--all'])) + [
+            '--silent-hours', str(silent_hours), '--limit', str(limit),
+            '--offset', str(state['o']), '--silent-offset', str(silent_state['o']),
+        ]
+        read = self.backend.waiting_read(
+            ctx.params['pid'], ctx.principal, cli_args,
+            self._lanes_actor(ctx.principal), scope,
+        )
+        body = dict(read)
+        body['scope_basis'] = basis
+        body['scope_role'] = scope_role
+        self._waiting_display_names(body, ctx.params['pid'])
+        continuation = body.get('next_offset')
+        body['next_cursor'] = (
+            make_cursor(ctx.principal, ctx.params['pid'], ctx.query, continuation,
+                        key=self.service.cursor_key())
+            if type(continuation) is int and continuation > state['o'] else None
+        )
+        silent_continuation = body.get('silent_next_offset')
+        body['silent_next_cursor'] = (
+            make_cursor(ctx.principal, ctx.params['pid'], ctx.query, silent_continuation,
+                        key=self.service.cursor_key())
+            if type(silent_continuation) is int and silent_continuation > silent_state['o'] else None
+        )
+        try:
+            self.service.check_authority(ctx.principal, ctx.params['pid'], CAP_COORDINATE)
+            body['can_snooze'] = True
+        except HttpError:
+            body['can_snooze'] = False
+        return 200, body
+
+    @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/waiting/snooze')
+    def project_waiting_snooze(self, ctx):
+        """Record one transparent, end-timed, episode-keyed wait snooze (kittrial-5bb.598 Slice 2, §2.3).
+
+        Requires live ``CAP_COORDINATE`` in this project. Refuses missing/past/>7d ``until`` (422),
+        empty/multiline ``reason`` (422), unknown wait/episode (404), and a 3rd renewal (409 unless
+        issued by a non-waited-on human project owner). Waited-on-party snooze sets
+        ``suppresses_owner_notice=False``.
+        """
+        pid = ctx.params['pid']
+        self._project(ctx, CAP_COORDINATE)
+        payload = dict(ctx.payload or {})
+        raw_task = payload.get('task') if isinstance(payload.get('task'), str) else ''
+        task_label = raw_task[:80] if (raw_task and SAFE_ID.fullmatch(raw_task)) else '?'
+        actor = self._lanes_actor(ctx.principal)
+        actor_display = ctx.principal.display_name or actor
+        if payload.get('request_id') is None and ctx.idempotency_key:
+            seed = '%s|%s|%s|%s' % (pid, ctx.principal.user_id, actor, ctx.idempotency_key)
+            payload['request_id'] = 'http-' + hashlib.sha256(seed.encode('utf-8')).hexdigest()[:32]
+
+        def write():
+            result = self.backend.waiting_snooze(
+                pid, ctx.principal, payload, actor, actor_display=actor_display,
+            )
+            return result, result
+
+        return self._mutate(
+            ctx, 'waiting.snooze', pid, write, capability=CAP_COORDINATE,
+            status=201, serialize=not isinstance(self.backend, EndpointBackend),
+            canonical=isinstance(self.backend, EndpointBackend),
+            reconcile_on_unknown=True,
+            reason='task %s' % task_label,
+        )
+
+    @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/waiting/metrics')
+    def project_waiting_metrics(self, ctx):
+        """Read-time daily wait metrics for this project (kittrial-5bb.598 Slice 2, §6, SHOULD-6/7/9).
+
+        Authorized by ``CAP_READ``: returns counts, durations, and display names only — zero task text.
+        """
+        from waits import DEFAULT_METRICS_DAYS, METRICS_DAYS_MIN, METRICS_DAYS_MAX
+        self._project(ctx, CAP_READ)
+        refuse_ambiguous_query(urlsplit(self.path).query, ('days',))
+        days = self._waiting_int_query(
+            ctx.query.get('days'), 'days',
+            METRICS_DAYS_MIN, METRICS_DAYS_MAX, DEFAULT_METRICS_DAYS,
+        )
+        read = self.backend.waiting_read(
+            ctx.params['pid'], ctx.principal, ['--metrics', '--days', str(days)],
+            self._lanes_actor(ctx.principal), 'all',
+        )
+        # Project an explicit HTTP metrics schema (kittrial-5bb.598 r12 MUST-1):
+        # keep aggregate counts, bounded metric groups, and unreadable_count; drop per-task
+        # unreadable records (task id, title, holder, reason stay in scoped waiting list & CLI).
+        body = {
+            'schema_version': read.get('schema_version', 1),
+            'scope': read.get('scope', 'all'),
+            'days': read.get('days', days),
+            'computed_at': read.get('computed_at'),
+            'by_target': [dict(row) for row in (read.get('by_target') or ()) if isinstance(row, dict)],
+            'by_actor': [dict(row) for row in (read.get('by_actor') or ()) if isinstance(row, dict)],
+            'by_target_omitted': int(read.get('by_target_omitted') or 0),
+            'by_actor_omitted': int(read.get('by_actor_omitted') or 0),
+            'truncated': bool(read.get('truncated')),
+            'unreadable_count': int(read.get('unreadable_count') or len(read.get('unreadable') or ())),
+        }
+        self._waiting_display_names(body, ctx.params['pid'])
+        return 200, body
+
     #: The one body a nudge request takes (kittrial-5bb.413). ``operation_id`` is the retry key of
     #: the design when the caller sends no ``Idempotency-Key`` header.
     NUDGE_FIELDS = ('lane', 'message', 'reason', 'note', 'acknowledge_declared_wait', 'operation_id')
@@ -17642,6 +18219,9 @@ class ApiHandler(BaseHTTPRequestHandler):
                     if not p.get('archived') and principal.user_id in (p.get('members') or [])]
         truncated = len(projects) > ME_WORK_MAX_PROJECTS
         assigned, to_review, unavailable, classified = [], [], [], []
+        waiting_items, waiting_silent, waiting_unavailable, waiting_warnings = [], [], [], []
+        waiting_totals = {'total': 0, 'overdue_count': 0, 'unreached_count': 0,
+                          'snoozed_count': 0, 'silent_lanes_count': 0, 'unreadable_count': 0}
         generated_at = now_iso(self.service._now())
         now = agent_prompts.parse_time(generated_at)
         blocked = self._agent_blocked_tasks()
@@ -17654,9 +18234,57 @@ class ApiHandler(BaseHTTPRequestHandler):
                 read = self._review_queue(project['id'], shared=True)
             except HttpError as error:
                 unavailable.append({'project': project['id'], 'reason': error.code})
+                waiting_unavailable.append({'project': project['id'], 'reason': error.code})
                 continue
             truncated = truncated or not read.get('complete')
             reads.append((project, capabilities, read))
+            if hasattr(self.backend, 'waiting_read'):
+                def _load_waiting(pid=project['id']):
+                    wait_scope, _basis, _role = self._lanes_scope(principal, pid)
+                    try:
+                        wread = self.backend.waiting_read(
+                            pid, principal, ['--on-me', '--limit', str(MAX_PAGE)],
+                            actor, wait_scope,
+                        )
+                    except HttpError as err:
+                        return {'_unavailable': err.code}
+                    if not isinstance(wread, dict):
+                        return {'_unavailable': 'unexpected_shape'}
+                    wbody = dict(wread)
+                    self._waiting_display_names(wbody, pid)
+                    return wbody
+                # Per-request memo only (shared=False): waiting-on-me depends on live role,
+                # coordinator grant, and lane ownership, so cross-request caching would serve
+                # stale scope after promotion or demotion.
+                wbody = self._cached_read('waiting-on-me', project['id'], _load_waiting, shared=False)
+                if isinstance(wbody, dict) and '_unavailable' in wbody:
+                    waiting_unavailable.append({'project': project['id'], 'reason': wbody['_unavailable']})
+                elif isinstance(wbody, dict):
+                    waiting_totals['total'] += int(wbody.get('total') or 0)
+                    waiting_totals['overdue_count'] += int(wbody.get('overdue_count') or 0)
+                    waiting_totals['unreached_count'] += int(wbody.get('unreached_count') or 0)
+                    waiting_totals['snoozed_count'] += int(wbody.get('snoozed_count') or 0)
+                    waiting_totals['silent_lanes_count'] += int(wbody.get('silent_count') or 0)
+                    waiting_totals['unreadable_count'] += int(
+                        wbody.get('unreadable_count') or len(wbody.get('unreadable') or ())
+                    )
+                    if wbody.get('snooze_journal_incomplete'):
+                        waiting_totals['journal_incomplete'] = True
+                    dmg_cnt = int(
+                        wbody.get('snooze_journal_damaged_count')
+                        or len(wbody.get('snooze_journal_damaged') or ())
+                    )
+                    if dmg_cnt:
+                        waiting_totals['journal_damaged_count'] = waiting_totals.get('journal_damaged_count', 0) + dmg_cnt
+                    for wmsg in wbody.get('snooze_journal_warnings') or []:
+                        if isinstance(wmsg, str) and wmsg and len(waiting_warnings) < 20:
+                            waiting_warnings.append('%s: %s' % (project['id'], wmsg))
+                    for wrow in wbody.get('items') or []:
+                        if isinstance(wrow, dict):
+                            waiting_items.append(dict(wrow, project=project['id'], project_name=project['name']))
+                    for srow in wbody.get('silent') or []:
+                        if isinstance(srow, dict):
+                            waiting_silent.append(dict(srow, project=project['id'], project_name=project['name']))
         details = self._me_work_details(reads, actor)
         settings = {}                      # each project's agent-approval setting, read at most once a request
         for project, capabilities, read in reads:
@@ -17708,8 +18336,23 @@ class ApiHandler(BaseHTTPRequestHandler):
                                 principal, project['id'], item.get('contribution_author'), item.get('assignee'),
                                 settings[project['id']], True)
                         to_review.append(row)
-        if len(assigned) > MAX_PAGE or len(to_review) > MAX_PAGE:
+        waiting_projects_truncated = len(projects) > ME_WORK_MAX_PROJECTS
+        waiting_items_page = waiting_items[:MAX_PAGE]
+        waiting_silent_page = waiting_silent[:MAX_PAGE]
+        waiting_truncated = bool(
+            len(waiting_items) > MAX_PAGE
+            or len(waiting_silent) > MAX_PAGE
+            or waiting_totals['total'] > len(waiting_items_page)
+            or waiting_totals['silent_lanes_count'] > len(waiting_silent_page)
+            or waiting_projects_truncated
+        )
+        if len(assigned) > MAX_PAGE or len(to_review) > MAX_PAGE or waiting_truncated:
             truncated = True
+        if waiting_projects_truncated:
+            waiting_warnings.append(
+                'More than %d projects exist; waiting counts cover only the first %d projects.'
+                % (ME_WORK_MAX_PROJECTS, ME_WORK_MAX_PROJECTS)
+            )
         try:
             agents = self._agent_items(principal)
         except HttpError:
@@ -17726,10 +18369,39 @@ class ApiHandler(BaseHTTPRequestHandler):
             self._agent_prompt_projects(agent, principal, classified, settings),
             generated_at, server)
             for agent in agents if agent.get('owner') == principal.user_id]
+        waiting_items.sort(key=lambda w: (w.get('started_at') or '', w.get('project') or '', w.get('task') or '', w.get('episode_id') or ''))
+        waiting_silent.sort(key=lambda s: (s.get('started_at') or '', s.get('project') or '', s.get('task') or '', s.get('episode_id') or ''))
+        waiting_partial = bool(
+            waiting_unavailable
+            or waiting_totals.get('journal_incomplete')
+            or waiting_totals.get('journal_damaged_count')
+            or waiting_totals.get('unreadable_count')
+            or waiting_warnings
+        )
+        waiting_on_you = {
+            'total': waiting_totals['total'],
+            'overdue_count': waiting_totals['overdue_count'],
+            'unreached_count': waiting_totals['unreached_count'],
+            'snoozed_count': waiting_totals['snoozed_count'],
+            'silent_lanes_count': waiting_totals['silent_lanes_count'],
+            'unreadable_count': waiting_totals['unreadable_count'],
+            'items': waiting_items[:MAX_PAGE],
+            'silent': waiting_silent[:MAX_PAGE],
+            'unavailable': waiting_unavailable,
+            'partial': waiting_partial,
+            'truncated': waiting_truncated,
+        }
+        if waiting_totals.get('journal_incomplete'):
+            waiting_on_you['snooze_journal_incomplete'] = True
+        if waiting_totals.get('journal_damaged_count'):
+            waiting_on_you['snooze_journal_damaged_count'] = waiting_totals['journal_damaged_count']
+        if waiting_warnings:
+            waiting_on_you['snooze_journal_warnings'] = waiting_warnings
         return 200, {'assigned': self._task_views(assigned[:MAX_PAGE]),
                      'to_review': self._task_views(to_review[:MAX_PAGE]),
                      'to_review_note': (self.ME_WORK_PARTY_NOTE
                                         if self.service.approval_by_another_party else None),
+                     'waiting_on_you': waiting_on_you,
                      'agents': agents, 'agent_prompts': prompts,
                      'truncated': truncated, 'unavailable': unavailable,
                      'generated_at': generated_at}

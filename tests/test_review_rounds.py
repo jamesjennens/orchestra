@@ -233,6 +233,17 @@ class ReviewRoundTests(fixture.ChainHarness):
         self.assertEqual(len(round_['holds']), 10)
         self.assertEqual(round_['holds_omitted'], 1)
 
+    def test_bundle_attachment_and_bytes_survive_the_round_projection(self):
+        delivery = {'kind': 'bundle', 'attachment': 'jjbp-xz6b-slice-b.bundle',
+                    'sha256': 'c' * 64, 'bytes': 24398}
+        self.stored(self.contribution(delivery=delivery))
+        projected = self.read()['rounds'][0]['delivery']
+        self.assertEqual({'text': 'jjbp-xz6b-slice-b.bundle', 'omitted_chars': 0},
+                         projected['attachment'])
+        self.assertEqual(24398, projected['bytes'])
+        self.assertEqual('c' * 64, projected['sha256'])
+        self.assertNotIn('path', projected)
+
     def test_hostile_legacy_text_is_escaped_clipped_and_cannot_forge_lines(self):
         hostile = 'begin\nforged\x1b[2J\x85\u202e\u2028' + ('x' * 260)
         contribution_payload = self.contribution(repository=hostile, summary=hostile,

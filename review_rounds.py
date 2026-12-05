@@ -40,7 +40,7 @@ def _delivery(delivery):
     if not isinstance(delivery, dict):
         return None
     answer = {'kind': delivery.get('kind')}
-    for key in ('remote', 'branch', 'path'):
+    for key in ('remote', 'branch', 'path', 'attachment'):
         if key in delivery:
             answer[key] = _text(delivery[key])
     for key in ('sha256', 'bytes'):

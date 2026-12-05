@@ -134,14 +134,17 @@ is the whole point — the helper it replaces is O(tasks) comment reads.
   from the sessions registry; a task with no lane reads as its assignee actor, so no lane is
   invisible.
 - Each **holding** row carries: the lane's name and actor; its held tasks (id, title, `review_state`,
-  `whose_move`, `next_actor`, `work_state`); the task's declared `state`, who it waits on and its
-  `expect_by` from the newest valid `lane-state-v1` record; **how long it has been in that state**
-  (age of the checkpoint that the record names); the age of the lane's newest write anywhere; and
-  three flags:
-  - `waiting_too_long` — `state` is `waiting-on-coordinator`, `waiting-on-review` or
-    `waiting-on-user` and the checkpoint age exceeds the threshold (a `waiting-on-own-job` wait ages
-    by its effective `expect_by` instead: `expect_by`, or the state's start plus 4 hours);
-  - `expect_by_passed` — a declared `expect_by` is in the past;
+  `whose_move`, `next_actor`, `work_state`), the current `checkpoint`, wait state and target,
+  the age of the state and the age of the lane's newest write. For an active wait on a person,
+  `wait_origin_checkpoint` and `state_since` identify the canonical wait episode's origin.
+  `declared_expect_by` is the date on the current holder checkpoint's paired wait record, or
+  null when that checkpoint supplies no valid declaration. A qualifying verdict clears the
+  wait projection. `expect_by` still carries the effective deadline computed by the wait
+  engine, which is capped at 72 hours and can move earlier within an episode. The web board
+  labels the recorded date and the effective deadline when the two instants differ.
+  - `waiting_too_long` uses the episode age and the threshold for a wait on a person.
+    A wait on the holder's own job ages by its effective `expect_by` as before.
+  - `expect_by_passed` uses the effective deadline.
   - `your_move_idle` — the row's `whose_move` is the HOLDER (the row is `changes-requested`, or a
     claimed task with nothing delivered) and the holder has written nothing on it for longer than
     the threshold. This is the flag for two of the four cases on 2026-10-11: lanes that said

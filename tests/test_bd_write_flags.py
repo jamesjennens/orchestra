@@ -54,6 +54,21 @@ BD = _bd_binary()
 
 
 class TableTests(unittest.TestCase):
+    def test_assignment_value_slots_follow_long_short_and_combined_forms(self):
+        value = 'lane=evening'
+        for flags in (['--assignee', value], ['--assignee=' + value],
+                      ['-a', value], ['-a=' + value], ['-a' + value],
+                      ['-qa', value], ['-qa=' + value], ['-qa' + value]):
+            with self.subTest(flags=flags):
+                argv = ['update', 'pp-1', '--description', '--assignee', *flags]
+                spans = [(name, argv[position][offset:])
+                         for name, position, offset in rc.bd_flag_value_slots(argv)
+                         if name in ('--assignee', '-a')]
+                self.assertEqual(1, len(spans))
+                self.assertEqual(value, spans[0][1])
+                self.assertIn(spans[0], rc.bd_flag_values(argv))
+        supplied = ['update', 'pp-1', '--', '--assignee', value]
+        self.assertEqual([], rc.bd_flag_value_slots(supplied))
     def test_every_entry_has_a_known_kind(self):
         for command, flags in rc.WRITE_FLAGS.items():
             for flag, kind in flags.items():

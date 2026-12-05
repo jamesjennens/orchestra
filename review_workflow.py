@@ -397,16 +397,19 @@ def check_write_fields(payload, by_service=False):
 
 
 def new_write_field(payload):
-    """The operation or FIELD a validated payload writes that is new in kittrial-5bb.94.
+    """The operation or FIELD a validated payload writes that an older kit cannot read.
 
-    Returns ``None`` for a legacy shape. A new operation names the operation; a
-    request-changes carrying the additive ``summary`` or an item ``severity`` names
-    that FIELD, so the switch-off refusal points at the field (item 7) instead of
-    only saying ``operation/field request-changes``. Both are named when both are set.
+    Returns ``None`` for a legacy shape. A new operation names the operation; additive
+    fields name their operation and field, so the switch-off refusal identifies the
+    incompatible shape rather than only the route.
     """
     op = payload.get('operation')
     if op in NEW_WRITE_OPERATIONS:
         return 'operation ' + str(op)
+    if op == 'contribute':
+        delivery = payload.get('delivery')
+        if isinstance(delivery, dict) and delivery.get('kind') == 'bundle' and 'attachment' in delivery:
+            return 'contribute delivery attachment'
     if op == 'request-changes':
         named = []
         if 'summary' in payload:
@@ -423,9 +426,9 @@ def new_write_requested(payload):
     """Whether a validated payload writes a new-shaped record (item 3).
 
     ``withdraw``, ``resolve-item``, ``request-review`` and ``decline-review`` are
-    new operation values; a request-changes ``summary`` and an item ``severity``
-    are additive fields. A legacy ``{id, text}`` request-changes item is an OLD
-    shape and is not gated.
+    new operation values; a request-changes ``summary``, an item ``severity`` and a
+    bundle task-file ``attachment`` are additive fields. A legacy ``{id, text}``
+    request-changes item or path bundle is an OLD shape and is not gated.
     """
     return new_write_field(payload) is not None
 
@@ -433,9 +436,14 @@ def new_write_requested(payload):
 def new_write_refusal(payload):
     """The refusal text for a new-shaped write on an installation with the switch off."""
     operation = payload.get('operation')
-    boundary = ('kittrial-5bb.10 (verifier attestations and integration holds)'
-                if operation in ('attest', 'hold', 'release-hold') else 'kittrial-5bb.94')
-    return ('Review workflow ' + (new_write_field(payload) or str(operation)) +
+    field = new_write_field(payload)
+    if field == 'contribute delivery attachment':
+        boundary = 'kittrial-5bb.610 (bundle task-file attachments)'
+    elif operation in ('attest', 'hold', 'release-hold'):
+        boundary = 'kittrial-5bb.10 (verifier attestations and integration holds)'
+    else:
+        boundary = 'kittrial-5bb.94'
+    return ('Review workflow ' + (field or str(operation)) +
             ' writes a new record shape that a kit built before ' + boundary + ' cannot read. '
             'This installation has review_workflow_writes off (the default); the readers here '
             'understand the new operations and fields already, so this is a write switch, not a '
@@ -629,9 +637,67 @@ def operator_owners(project):
     return load
 
 
+def _field_problem(label, value, required, allowed):
+    if not isinstance(value, dict):
+        return label
+    missing = sorted(required - set(value))
+    unknown = sorted(set(value) - allowed)
+    clauses = []
+    if missing:
+        clauses.append('missing required field(s): ' + ', '.join(missing))
+    if unknown:
+        clauses.append('unknown field(s): ' + ', '.join(unknown))
+    return label + ': ' + '; '.join(clauses) if clauses else None
+
+
 def fields(value, expected):
-    if not isinstance(value, dict) or set(value) != expected:
-        raise ValueError('Invalid review workflow fields')
+    problem = _field_problem('Invalid review workflow fields', value, expected, expected)
+    if problem is not None:
+        raise ValueError(problem)
+
+
+def verify_bundle_attachment(payload, journal, task):
+    delivery = payload.get('delivery') if isinstance(payload, dict) else None
+    if not isinstance(delivery, dict) or delivery.get('kind') != 'bundle' or 'attachment' not in delivery:
+        return
+    if journal is None:
+        raise ValueError('Bundle attachment cannot be verified without the task-file journal')
+    import task_files
+    matches = [entry for entry in task_files.live(journal, task)
+               if entry.get('task') == task and not entry.get('purged')
+               and entry.get('name') == delivery['attachment']
+               and str(entry.get('sha256') or '').lower() == delivery['sha256'].lower()
+               and ('bytes' not in delivery or entry.get('bytes') == delivery['bytes'])]
+    if len(matches) != 1:
+        raise ValueError('Bundle attachment is not a live task file of this task with the declared SHA256 and bytes')
+    entry = matches[0]
+    expected = delivery.get('bytes', entry['bytes'])
+    size_error = 'Bundle attachment bytes do not match the stored task file'
+    try:
+        handle = task_files.open_blob(journal, entry['sha256'])
+    except (OSError, ValueError):
+        raise ValueError(size_error) from None
+    digest = hashlib.sha256()
+    total = 0
+    try:
+        if os.fstat(handle.fileno()).st_size != expected:
+            raise ValueError(size_error)
+        remaining = expected + 1
+        while remaining:
+            chunk = handle.read(min(task_files.STEP, remaining))
+            if not chunk:
+                break
+            digest.update(chunk)
+            total += len(chunk)
+            remaining -= len(chunk)
+    except OSError:
+        raise ValueError(size_error) from None
+    finally:
+        handle.close()
+    if total != expected:
+        raise ValueError(size_error)
+    if digest.hexdigest().lower() != delivery['sha256'].lower():
+        raise ValueError('Bundle attachment SHA256 does not match the stored task file')
 
 
 def item_fields(item):
@@ -656,8 +722,9 @@ def validate(p, task):
     allowed = required | OPTIONAL.get(p['operation'], frozenset())
     if p['operation'] == 'approve':
         allowed = allowed | {ASSIGNEE_SNAPSHOT}
-    if not required <= set(p) <= allowed:
-        raise ValueError('Invalid review workflow fields')
+    problem = _field_problem('Invalid review workflow fields', p, required, allowed)
+    if problem is not None:
+        raise ValueError(problem)
     if type(p['schema_version']) is not int or p['schema_version'] != 1 or p['task'] != task:
         raise ValueError('Invalid review workflow version/task')
     identity(task); identity(p['operation_id'])
@@ -683,8 +750,24 @@ def validate(p, task):
             fields(d, {'kind', 'remote', 'branch'})
             limited(d['remote'], 'remote'); limited(d['branch'], 'branch')
         elif d.get('kind') == 'bundle':
-            fields(d, {'kind', 'path', 'sha256'})
-            limited(d['path'], 'bundle path')
+            problem = _field_problem('Invalid bundle delivery fields', d, {'kind', 'sha256'},
+                                     {'kind', 'path', 'attachment', 'sha256', 'bytes'})
+            if problem is not None:
+                raise ValueError(problem)
+            if 'bytes' in d and ('path' in d or 'attachment' not in d):
+                raise ValueError('Invalid bundle delivery fields: bytes is allowed only with attachment')
+            if ('path' in d) == ('attachment' in d):
+                raise ValueError('Invalid bundle delivery fields: give exactly one of path or attachment')
+            if 'path' in d:
+                limited(d['path'], 'bundle path')
+            else:
+                import task_files
+                try:
+                    task_files.clean_name(d['attachment'])
+                except ValueError:
+                    raise ValueError('Invalid bundle attachment: expected a plain task-file name') from None
+                if 'bytes' in d and (type(d['bytes']) is not int or d['bytes'] < 0):
+                    raise ValueError('Invalid bundle bytes: expected a non-negative integer')
             if not isinstance(d['sha256'], str) or not re.fullmatch(r'[a-fA-F0-9]{64}', d['sha256']):
                 raise ValueError('Require bundle SHA256')
         else:
@@ -3377,6 +3460,8 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, revie
     if payload['operation'] == 'contribute' and payload.get('follows') is not None:
         require_integrated_follow_on(payload, state, ordered, rows, task, issue.get('assignee'),
                                      operators, journal, owners)
+    if payload['operation'] == 'contribute':
+        verify_bundle_attachment(payload, journal, task)
     result = json.loads(run(['comments', 'add', task, PREFIX + canonical_bytes(payload).decode(), '--json']))
     answer = dict(comment_id=str(result['id']), reconciled=False, **receipt(preview, rows, task))
     if party_problem:

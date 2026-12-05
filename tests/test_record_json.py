@@ -365,6 +365,7 @@ class NoUnguardedParseTests(unittest.TestCase):
             # honours states, which is text nobody has validated.
             'decision_attest.py': 4,
             'review_recommendations.py': 2, 'review_workflow.py': 5,
+            'wait_snooze.py': 3,
             'waits.py': 3,  # kittrial-5bb.598 Slice 1: review comment payload, .escalation-config.json, .wait-escalations ledger
             'work.py': 1, 'worker_gate.py': 1})
 

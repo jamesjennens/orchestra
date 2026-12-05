@@ -853,6 +853,34 @@ def invites_enabled(root, doc=None, warnings=None):
     return False
 
 
+def agent_credential_extend_all(root, doc=None, warnings=None):
+    """The installation switch ``agent_credential_extend_all`` from `deployment.private.json` (kittrial-5bb.630).
+
+    When true, the Agents page offers "Extend all expiring" (one extend request per credential, through the existing
+    owner-or-superuser route). Absent or false means OFF; a value that is neither true nor false is read as OFF with a
+    warning naming it, as ``invites_enabled`` reads its own. Read on every paged agents list, so a change needs no
+    restart. Its admin display and change audit come with kittrial-5bb.629.
+    """
+    if doc is None:
+        marker = Path(root) / 'deployment.private.json'
+        if not marker.is_file():
+            return False
+        doc = deployment_document(marker)
+    if not isinstance(doc, dict):
+        return False
+    value = doc.get('agent_credential_extend_all')
+    if value is None or value is False:
+        return False
+    if value is True:
+        return True
+    _warn_deployment_setting(
+        warnings,
+        'deployment agent_credential_extend_all is %s (%s), not the JSON value true or false; reading it as off'
+        % (audit_field(json.dumps(value)), type(value).__name__),
+    )
+    return False
+
+
 def serving_repos(root, doc=None, warnings=None):
     """Configured per-project local bare/serving git repositories from ``deployment.private.json``."""
     if doc is None:
@@ -6582,14 +6610,15 @@ def backup_copy(root,destination,require_clean=False,all_or_nothing=False):
 HTTP_STATE_JSON='http-state.json'
 HTTP_STATE_RECORDS='http-state.json.records.sqlite3'
 
-def resolve_http_state_path(root, named=None):
+def resolve_http_state_path(root, named=None, *, strict=False):
     """(path, where-from) of the runtime's live HTTP state file, or (None, None).
 
     In order: an explicit --http-state PATH; an optional ``http_state`` path in
     deployment.private.json (the office config is operator-private and has no fixed
     home, so the deployment records the same path for the backup); the office default
     ``<root>/http-state.json`` when that file exists. A runtime with none of these has
-    no web state to back up (kittrial-5bb.331).
+    no web state to back up (kittrial-5bb.331). Authorization callers use
+    strict mode so a damaged configuration is distinct from an absent one.
     """
     if named is not None:
         if not isinstance(named,str) or not named.strip():
@@ -6597,10 +6626,18 @@ def resolve_http_state_path(root, named=None):
         return Path(named),'flag'
     try:
         value=config(root).get('http_state')
+    except FileNotFoundError:
+        if strict and (root/'deployment.private.json').is_symlink():
+            raise
+        value=None
     except (ValueError,OSError):
+        if strict:
+            raise
         value=None
     if isinstance(value,str) and value.strip():
         return Path(value),'deployment'
+    if strict and value is not None:
+        raise ConfigurationUnreadable('The deployment http_state must be a nonempty path')
     default=root/HTTP_STATE_JSON
     if default.is_file():
         return default,'default'

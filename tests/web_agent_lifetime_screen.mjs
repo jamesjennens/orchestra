@@ -42,7 +42,9 @@ async function confirm(control,answer) {
   const text=dialog.textContent;await button(dialog,answer).dispatch('click');await task;await settle();return text;
 }
 const page=await agents.list(own);await settle();
-const block=()=>page.all((e)=>e.attributes['data-agent']===aid)[0];
+// kittrial-5bb.630 J2: the agent's card is in its side panel; the lookup opens this agent's panel first (synchronous).
+const block=()=>{const b=page.all((e)=>e.attributes['data-open-row']===aid)[0];if(b&&b.attributes['aria-expanded']!=='true')b.dispatch('click');return page.all((e)=>e.tagName==='DIV'&&e.attributes['data-agent']===aid)[0];};
+block();await settle();
 const control=()=>block().all((e)=>e.attributes['data-extend']===cid)[0];
 const out={ownerSelector:page.all((e)=>e.attributes.id==='a-owner').length,warning:page.textContent.includes('within seven days'),expiry:page.textContent.includes('Expires ')};
 out.visibleExpiryDates=page.all((e)=>e.attributes['data-expiry']===cid).flatMap((row)=>row.all((e)=>e.tagName==='TIME').map((e)=>e.textContent));
@@ -66,7 +68,12 @@ await createForm.dispatch('submit');await settle();
 out.creationTargets=sent.filter((x)=>x.path==='/v1/agents').map((x)=>x.body.owner);
 for(const dialog of document.body.all((e)=>e.tagName==='DIALOG')){dialog.close();dialog.remove();}
 const ownerAfter=await agents.list(own);await settle();
-out.creatorDisclosure=ownerAfter.textContent.includes('Created by ')&&ownerAfter.textContent.includes('saw the first secret');
+// kittrial-5bb.630 J2: the note is in the new agent's side panel (its row is marked, not opened by itself).
+const madeRow=ownerAfter.all((e)=>e.attributes['data-open-row']!==undefined&&e.textContent==='Created by superuser page')[0];
+out.creatorMarked=Boolean(madeRow)&&ownerAfter.all((e)=>e.tagName==='TR'&&e.attributes['data-needs-attention']===madeRow.attributes['data-open-row']).length===1;
+if(madeRow){await madeRow.dispatch('click');await settle();}
+const madePanel=madeRow?ownerAfter.all((e)=>e.attributes['data-agent-panel']===madeRow.attributes['data-open-row'])[0]:null;
+out.creatorDisclosure=Boolean(madePanel)&&out.creatorMarked&&madePanel.textContent.includes('Created by ')&&madePanel.textContent.includes('saw the first secret');
 const settings=await project.projectAgents(root,{pid});await settle();
 const panel=settings.all((e)=>e.attributes['data-panel']==='project-agents')[0];
 out.projectExpiry=panel.textContent.includes('Expires ');

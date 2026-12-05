@@ -27,7 +27,7 @@ async function settle() {
     quiet = pending ? 0 : quiet + 1;
   }
 }
-const ids = () => page.all((element) => element.attributes['data-agent']).map((element) => element.attributes['data-agent']);
+const ids = () => page.all((element) => element.tagName === 'TR' && element.attributes['data-agent']).map((element) => element.attributes['data-agent']);
 async function click(label) {
   const control = page.all((element) => element.tagName === 'BUTTON' && element.textContent === label)[0];
   if (!control) throw new Error('Missing page control: ' + label);
@@ -35,17 +35,12 @@ async function click(label) {
   await settle();
 }
 await settle();
+// kittrial-5bb.630: no Previous/Next any more; the page follows next_cursor to the end by itself.
 const first = ids();
-await click('Next agents');
-const second = ids();
-await click('Previous agents');
-const back = ids();
-await click('Next agents');
 const filter = page.all((element) => element.attributes['data-filter'] === 'unconfirmed-scopes')[0];
 filter.checked = true;
 await filter.dispatch('change');
 await settle();
 const filteredFirst = ids();
-await click('Next agents');
-const filteredSecond = ids();
-console.log(JSON.stringify({ first, second, back, filteredFirst, filteredSecond, reads, requestedLimits }));
+const buttons = page.all((element) => element.tagName === 'BUTTON').map((element) => element.textContent);
+console.log(JSON.stringify({ first, filteredFirst, buttons, reads, requestedLimits }));
