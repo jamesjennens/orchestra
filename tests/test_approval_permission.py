@@ -362,7 +362,7 @@ class ApprovalReadCounts(unittest.TestCase):
             capabilities_for=unittest.mock.Mock(return_value={http_service.CAP_READ, http_service.CAP_APPROVE}),
             check_authority=lambda *_: None,
             actor_names=lambda actors: {},
-            actor_parties=lambda actor, *_: {self.person.actor if actor == self.agent.actor else actor},
+            actor_parties=lambda actor, *_, **__: {self.person.actor if actor == self.agent.actor else actor},
             list_projects=lambda principal: [self.project],
             list_agents=lambda principal, moment: [],
             approval_by_another_party=True,
