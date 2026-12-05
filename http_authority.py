@@ -911,6 +911,27 @@ def coordinator_grant_capabilities(state, credential, project_id, held):
     return frozenset(cap for cap in GRANT_CAPABILITIES if cap in held)
 
 
+def coordinator_grant_holders(state, project_id, now, raw_now=None):
+    """The agents whose coordinator grant in ``project_id`` is in effect at ``now``.
+
+    Who holds a grant is read from the project's record (``coordinator_grants[project][agent]``)
+    and each one is judged by :func:`agent_grant_effective` on the caller's clocks: enabled and
+    in the project, its account a coordinator or an owner, a live credential, the issuer still
+    entitled. The scores fold uses this set to decide whose void of an assessment stands
+    (kittrial-5bb.650.4 Slice 1 r5, review item 1), in the web service and again at the endpoint,
+    so a revoked grant, a lowered account or a lapsed credential ends the standing at the next
+    read, as a person's membership does. Anything unreadable is no grant.
+    """
+    grants = state.get('coordinator_grants') if isinstance(state, dict) else None
+    grants = grants.get(project_id) if isinstance(grants, dict) else None
+    holders = set()
+    for agent_id in (grants if isinstance(grants, dict) else {}):
+        if isinstance(agent_id, str) and agent_id and \
+                agent_grant_effective(state, agent_id, project_id, now, raw_now):
+            holders.add(agent_id)
+    return holders
+
+
 def account_in_project(state, user_id, project_id):
     """Whether this account is NOW an enabled superuser or a member of the project (kittrial-5bb.415 r2).
 
@@ -2774,14 +2795,27 @@ def http_shaped_names(names):
     return [name for name in names or [] if isinstance(name, str) and http_actor_id(name) is not None]
 
 
+class AnyOf(frozenset):
+    """One of the named capabilities: what the table holds for an operation the web service may
+    send under any one of them (a score write goes under whichever of its three standings the
+    caller holds, kittrial-5bb.650.4 Slice 1 r5). Unlike a tuple, which names capabilities ALL
+    required (kittrial-5bb.378). Read as the set of alternatives."""
+
+    def __str__(self):
+        return 'any of ' + ', '.join(sorted(self))
+
+    __repr__ = __str__
+
+
 def required_capabilities(capability):
     """The capabilities a binding names, ALL of which must hold, or an empty tuple.
 
     Most actions need one capability and the table holds its string. A route that needs
     two at once - a release deploy needs ``coordinate`` plus the release authority
     (kittrial-5bb.378 review s1, design section 4) - names a tuple in the table, and every
-    one of them is re-checked here. A malformed value is no capability, never a partial
-    pass: the check fails closed.
+    one of them is re-checked here. An :class:`AnyOf` comes back as the set of its
+    alternatives (one of which must hold; :func:`verified_web_authority` reads it so). A
+    malformed value is no capability, never a partial pass: the check fails closed.
     """
     if isinstance(capability, str):
         return (capability,)
@@ -2795,18 +2829,20 @@ def required_capabilities(capability):
 def verified_web_authority(request, authority_config, capability, project):
     """Whether the configured service grants every named capability in this exact project.
 
-    ``capability`` is one capability, or a tuple of them all required (see
-    :func:`required_capabilities`). A descriptor is never authority by itself. Mutations
-    call this inside the guarded effect, under the live authority lock; a PURE read - one
-    with no descriptor, no operation identity and no identity check - no longer takes that
-    lock, because it never reads the authority store (kittrial-5bb.281). Any request
-    that validates authority, reserves an operation identity or runs an identity
-    check still holds it. This helper does not infer a capability from an actor name
-    or an SSH payload.
+    ``capability`` is one capability, a tuple of them all required, or an :class:`AnyOf` of
+    alternatives (see :func:`required_capabilities`). A descriptor is never authority by
+    itself. Mutations call this inside the guarded effect, under the live authority lock; a
+    PURE read - one with no descriptor, no operation identity and no identity check - no
+    longer takes that lock, because it never reads the authority store (kittrial-5bb.281).
+    Any request that validates authority, reserves an operation identity or runs an identity
+    check still holds it. This helper does not infer a capability from an actor name or an
+    SSH payload.
 
     The descriptor names the one capability the route requested (for a release deploy,
     the release authority); every additional capability is decided from the SAME live
-    principal, so a release-granted agent without coordination is refused here too.
+    principal, so a release-granted agent without coordination is refused here too. For
+    alternatives, the descriptor names the one the route asked for, and that one alone is
+    decided.
     """
     needed = required_capabilities(capability)
     descriptor = request.get('authority')
@@ -2817,6 +2853,9 @@ def verified_web_authority(request, authority_config, capability, project):
         return False
     descriptor = {k: v for k, v in descriptor.items() if k not in ('store', 'lock')}
     state = read_state(authority_config.store)
+    if isinstance(capability, AnyOf):
+        decide(state, descriptor)
+        return True
     for name in needed:
         decide(state, dict(descriptor, capability=name))
     return True
@@ -2976,9 +3015,13 @@ def descriptor_actor_denial(request, authority_config, reserved):
 #: (``project_creation.SERVICE_ACTIONS``).
 BLOCK_CAPABILITIES = {
     'work': {'lanes': CAP_READ, 'summary': CAP_READ},
-    # Agent scores are a read of the project's rows (kittrial-5bb.650.4 Slice 1): the service
-    # sends its read descriptor, so without this entry every web scores read was refused here.
-    'scores': CAP_READ,
+    # Agent scores (kittrial-5bb.650.4 Slice 1): a read of the project's rows under the read
+    # descriptor. The two write forms (``scores assess|void TASK``) go under whichever of its
+    # three standings the route finds the caller to hold (``_project_score_write_capability``),
+    # so the table names them as alternatives: with the read alone here (r1-r4) the endpoint
+    # refused every score write the service sent.
+    'scores': {'assess': AnyOf((CAP_REVIEWS, CAP_COORDINATE, CAP_APPROVE)),
+               'void': AnyOf((CAP_REVIEWS, CAP_COORDINATE, CAP_APPROVE)), None: CAP_READ},
     # The HTTP coordinator read uses exactly this canonical wait form. Other
     # wait forms have no web authority entry and cannot inherit its wider view.
     'wait': {'--coordinator': CAP_COORDINATE},
@@ -3056,8 +3099,8 @@ BLOCK_CAPABILITIES = {
 def required_capability(request):
     """The capability (or all capabilities) the action of ``request`` needs, or None.
 
-    A tuple return means every named capability is required; see
-    :func:`required_capabilities`. None means "not in the table": an action the table
+    A tuple return means every named capability is required and an :class:`AnyOf` one of
+    them; see :func:`required_capabilities`. None means "not in the table": an action the table
     does not know, a read, or a request so malformed that the action's own validation
     refuses it before it writes. The review record is found and parsed exactly as
     ``work.execute`` does it, so the operation judged here is the operation carried out.
@@ -3081,7 +3124,8 @@ def required_capability(request):
             return None
         return needed.get(args[0])
     elif action != 'review':
-        return needed.get(args[0])
+        # Every other operation of the action, where the table holds one for it (``None``).
+        return needed.get(args[0], needed.get(None))
     else:
         args = [token for token in args if token != '--json']
         attachments = request.get('attachments', {})
@@ -3141,8 +3185,10 @@ def block_mismatch_denial(request, authority_config):
         return _envelope(126, stderr='The web authority table names no usable capability for this action or '
                                      'operation; nothing was changed\n', authority_status=403)
     if authority.get('capability') not in wanted:
+        # Alternatives are named as alternatives; a tuple (all required) is joined as before.
+        named = str(needed) if isinstance(needed, AnyOf) else ' + '.join(wanted)
         return _envelope(126, stderr='The live-authority descriptor does not name the capability this request needs '
-                                     '(%s); nothing was changed\n' % ' + '.join(wanted), authority_status=403)
+                                     '(%s); nothing was changed\n' % named, authority_status=403)
     return None
 
 

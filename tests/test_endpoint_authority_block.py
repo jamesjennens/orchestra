@@ -519,8 +519,9 @@ class BlockMatchesRequestTests(EndpointHarness):
             with self.subTest(read_block=claimed):
                 refused = self.web(self.payload_request('scores', ['--days', '30']), session_block(OWNER, claimed))
                 self.assertEqual(self.WRONG_CAPABILITY % 'read' + '; nothing was changed\n', refused['stderr'])
-        # A `scores` request of no form the table knows is not in it.
-        for args in ([], ['--days'], 'days', [None]):
+        # A `scores` request the table cannot judge is in no entry: no subcommand list, a bare
+        # token in its place, a non-string token.
+        for args in ([], 'days', [None]):
             with self.subTest(args=args):
                 self.assertIsNone(http_authority.required_capability({'project': PROJECT, 'action': 'scores',
                                                                       'args': args}))

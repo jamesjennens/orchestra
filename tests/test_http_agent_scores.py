@@ -1250,13 +1250,24 @@ class ReviewR5Pins(ScoresFixture):
         self.assertEqual([self.ASSESSED], self._totals(self.a2_actor, self.alex))
         self._set_member(self.alex, self.alpha, self.blair_id, 'coordinator')
         self.assertEqual([self.VOIDED], self._totals(self.a2_actor, self.alex))
-        # A disabled agent holds nothing, grant or not.
+        # A disabled agent holds nothing, grant or not. Disabling also revoked its credential, and
+        # re-enabling leaves it revoked (http_auth.enable_agent): the old secret is then refused
+        # as any revoked credential is, and the read keeps the assessment. A new secret, once the
+        # agent is enabled again, carries the grant it still holds.
         patched = self.request('PATCH', '/v1/agents/%s' % self.a2_id, {'enabled': False}, token=self.alex)
         self.assertEqual(200, patched.status, patched.data)
         self.assertEqual([self.ASSESSED], self._totals(self.a1_actor, self.alex))
+        refused = self._void(self.a2_secret, self.a1_actor, target, 'void-r5-live-4')
+        self.assertEqual(401, refused.status, refused.data)
         patched = self.request('PATCH', '/v1/agents/%s' % self.a2_id, {'enabled': True}, token=self.alex)
         self.assertEqual(200, patched.status, patched.data)
-        self.assertEqual([self.VOIDED], self._totals(self.a1_actor, self.alex))
+        self.assertEqual([self.ASSESSED], self._totals(self.a1_actor, self.alex))
+        issued = self.request('POST', '/v1/agents/%s/credentials' % self.a2_id, {}, token=self.alex)
+        self.assertEqual(201, issued.status, issued.data)
+        a2_again = issued.data['credential']['secret']
+        self.assertEqual([self.VOIDED] * 2, self._totals(self.a1_actor, self.alex, a2_again))
+        done = self._void(a2_again, self.a1_actor, target, 'void-r5-live-5')
+        self.assertEqual(201, done.status, done.data)
 
     def test_the_per_agent_route_accepts_nothing_once_the_deadline_has_passed_under_its_final_lock(self):
         # Review item 2 (r4): r4 added the look to the per-agent route and shipped no pin for it,

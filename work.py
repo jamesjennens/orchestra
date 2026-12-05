@@ -1502,11 +1502,13 @@ def _scores_coordinators(operators, authority_state, project_name, actor=None, v
             for uid, user in users.items():
                 if isinstance(user, dict) and user.get('superuser') and isinstance(uid, str):
                     coords.add(uid)
-        grants = (authority_state.get('coordinators') or {}).get(project_name) or {}
-        if isinstance(grants, dict):
-            for aid in grants:
-                if isinstance(aid, str) and aid:
-                    coords.add(aid)
+        # The grant lives with the project (``coordinator_grants``) and is judged live, as the
+        # service judges it (Slice 1 r5, review item 1): a revoked grant, a lowered account or a
+        # lapsed credential ends the standing at the next read, as a membership does. The
+        # endpoint has the host clock alone; it is what its own ``decide`` falls back to.
+        import time
+        from http_authority import coordinator_grant_holders
+        coords |= coordinator_grant_holders(authority_state, project_name, time.time(), time.time())
     return coords
 
 

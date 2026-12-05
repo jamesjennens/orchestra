@@ -33,6 +33,7 @@ KIT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(KIT))
 sys.path.insert(0, str(KIT / 'tests'))
 
+import agent_scores
 import http_authority
 import review_workflow as rw
 from requirements import canonical_bytes
@@ -85,19 +86,44 @@ class ScoresTracker(Tracker):
         return super().run(command, env, **options)
 
 
+class WriteTracker(ScoresTracker):
+    """The scores stub with a ``comments add`` that lands on the task it names (Slice 1 r4 review, r5).
+
+    ``Tracker.run`` appends every comment to its one base task; these rows are not that one, so
+    an assessment written there would be visible neither to the void of it nor to any fold.
+    """
+
+    def __init__(self, lanes=LANES):
+        super().__init__(lanes)
+        self.written = 0
+
+    def run(self, command, env=None, **options):
+        rest = list(command[command.index('--sandbox') + 1:])
+        actor = None
+        if rest[:1] == ['--actor']:
+            actor, rest = rest[1], rest[2:]
+        if rest[:2] != ['comments', 'add']:
+            return super().run(command, env, **options)
+        self.calls.append((actor, rest))
+        self.written += 1
+        cid = 'comment-%d' % self.written
+        row = next(row for row in self.rows if row['id'] == rest[2])
+        row['comments'].append(dict(id=cid, author=actor, created_at='2026-09-17T00:00:00Z', text=rest[3]))
+        return _Completed(json.dumps(dict(id=cid)))
+
+
 class ScoresEndpointHarness(EndpointHarness):
     """The endpoint harness with the stub tracker of the scores tests in place of bd."""
 
+    TRACKER = ScoresTracker
+
     def setUp(self):
         super().setUp()
-        self.tracker = ScoresTracker()
+        self.tracker = self.TRACKER()
         for target in (endpoint.native, endpoint.subprocess):
             patcher = mock.patch.object(target, 'run', self.tracker.run)
             patcher.start()
             self.addCleanup(patcher.stop)
-
-
-class ScoresEndpointAuthorityTests(ScoresEndpointHarness):
 
     def scores(self, actor, block, **fields):
         """A scores read as the web service sends it: the answer envelope of the endpoint."""
@@ -107,6 +133,9 @@ class ScoresEndpointAuthorityTests(ScoresEndpointHarness):
         if block is None:
             return endpoint.execute(self.root, request, key_principal=key_principal)
         return self.web(request, block)
+
+
+class ScoresEndpointAuthorityTests(ScoresEndpointHarness):
 
     def lanes_of(self, answer):
         self.assertEqual(0, answer.get('returncode'), answer)
@@ -206,6 +235,8 @@ class ScoreWriteAuthorityTests(ScoresEndpointHarness):
     there either.
     """
 
+    TRACKER = WriteTracker
+
     #: The author's lane (task 0) with its one assessment standing, and with it voided.
     ASSESSED, VOIDED = (2, 0, 0), (0, 1, 1)
 
@@ -255,8 +286,11 @@ class ScoreWriteAuthorityTests(ScoresEndpointHarness):
         self.save()
         self.assertEqual(self.ASSESSED, self.totals())
         written_comments = [actor for actor, command in self.tracker.calls if command[:2] == ['comments', 'add']]
-        refused = self.write('void', dict(void, operation_id='void-2'), agent_block(http_authority.CAP_REVIEWS), AGENT)
-        self.assertNotEqual(0, refused['returncode'], refused)
+        # The action refuses it, as the endpoint's process reports it (``ScorePermissionError: ...``
+        # on stderr, which the service answers as a 403): raised here, where it runs in process.
+        with self.assertRaises(agent_scores.ScorePermissionError) as refused:
+            self.write('void', dict(void, operation_id='void-2'), agent_block(http_authority.CAP_REVIEWS), AGENT)
+        self.assertIn('only the assessor or a coordinator', str(refused.exception))
         self.assertEqual(written_comments,
                          [actor for actor, command in self.tracker.calls if command[:2] == ['comments', 'add']])
         self.grant()

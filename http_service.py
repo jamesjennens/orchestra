@@ -3143,6 +3143,28 @@ class InProcessBackend:
         except ValueError as err:
             raise invalid(str(err)) from None
 
+    def _score_coordinators(self, project_id):
+        """Who may void any assessment in ``project_id`` on this backend: the project's owners
+        and coordinators by role, superusers, and the agents whose coordinator grant is in
+        effect now (Slice 1 r5, review item 1). The grant lives in ``coordinator_grants`` and
+        is judged live on both service clocks, as :func:`http_authority.agent_grant_effective`
+        judges a by-agent approval, so a revoked grant, a lowered account or a lapsed
+        credential ends the standing at the next read. The write path and every read draw the
+        same set."""
+        import http_authority
+        with self.service.store.lock:
+            state = self.service.state
+            coordinators = set()
+            memberships = (state.get('memberships') or {}).get(project_id) or {}
+            for uid, role in memberships.items():
+                if role in ('owner', 'coordinator'):
+                    coordinators.add(uid)
+            for uid, user in (state.get('users') or {}).items():
+                if isinstance(user, dict) and user.get('superuser'):
+                    coordinators.add(uid)
+            return coordinators | http_authority.coordinator_grant_holders(
+                state, project_id, self.service._expiry_now(), self.service._raw_now())
+
     def _score_assessment_add(self, principal, project_id, payload):
         import agent_scores
         task = self._task(project_id, payload.get('task_id'))
@@ -3151,16 +3173,11 @@ class InProcessBackend:
         body.setdefault('schema_version', 1)
         body['task'] = task['id']
         if body.get('operation') == agent_scores.VOID_OPERATION:
-            coordinators = set()
-            memberships = (self.service.state.get('memberships') or {}).get(project_id) or {}
-            for uid, role in memberships.items():
-                if role in ('owner', 'coordinator'):
-                    coordinators.add(uid)
-            for uid, user in (self.service.state.get('users') or {}).items():
-                if isinstance(user, dict) and user.get('superuser'):
-                    coordinators.add(uid)
-            for aid in ((self.service.state.get('coordinators') or {}).get(project_id) or {}):
-                coordinators.add(aid)
+            coordinators = self._score_coordinators(project_id)
+            # The caller's own coordination (r1) stays an admission of the write. Every caller it
+            # admits is in the set above as well (an owner, a coordinator, a superuser, or the
+            # holder of an effective grant), which is what the fold honours: a void this backend
+            # accepts is one its reads fold (Slice 1 r5, review item 1).
             try:
                 self.service.check_authority(principal, project_id, CAP_COORDINATE)
                 coordinators.add(actor)
@@ -3211,16 +3228,7 @@ class InProcessBackend:
                         'reason': n.get('reason'), 'created_at': n.get('created_at'),
                         'project_id': n.get('project_id', project_id),
                     })
-            coordinators = set()
-            memberships = (self.service.state.get('memberships') or {}).get(project_id) or {}
-            for uid, role in memberships.items():
-                if role in ('owner', 'coordinator'):
-                    coordinators.add(uid)
-            for uid, user in (self.service.state.get('users') or {}).items():
-                if isinstance(user, dict) and user.get('superuser'):
-                    coordinators.add(uid)
-            for aid in ((self.service.state.get('coordinators') or {}).get(project_id) or {}):
-                coordinators.add(aid)
+            coordinators = self._score_coordinators(project_id)
         if agent_scores.budget_spent(deadline):
             raise agent_scores.ScoresBudgetExceeded(
                 'The scores read ran out of its work budget materializing the project')
