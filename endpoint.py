@@ -1057,14 +1057,15 @@ def scores_own_actors(request, path, actor, authority_config, key_principal, lan
 
     Request data never widens the fold (kittrial-5bb.650.4 Slice 1 review, item 1). On the
     bound-key route the set is derived HERE from the project's session registry: every actor
-    bound to the key's principal, plus the actor itself (a damaged registry folds the actor
-    alone). On the web route the service sends the set it computed (the caller's registered
-    agents); it is taken only under a live ``read`` descriptor for this exact project, and
-    without one the caller's own lane alone is folded.
+    bound to the key's principal, plus the actor itself (should the registry not read as an
+    actor -> principal map, the actor alone; a registry damaged outright refuses the key
+    earlier, in :func:`key_principal_refusal`). That derivation comes first and does not
+    depend on the request carrying an own list at all: the ordinary client sends none (Slice
+    1 r2 review, item 1), and the read folds the whole principal either way. On the web route
+    the service sends the set it computed (the caller's registered agents); it is taken only
+    under a live ``read`` descriptor for this exact project, and without one the caller's own
+    lane alone is folded.
     """
-    listed = request.get('own_actors') if isinstance(request, dict) else None
-    if not isinstance(listed, list):
-        return None
     if key_principal is not None:
         try:
             registry = lanes_owners() if callable(lanes_owners) else dict(lanes_owners or {})
@@ -1074,6 +1075,9 @@ def scores_own_actors(request, path, actor, authority_config, key_principal, lan
                 if isinstance(name, str) and name and principal == key_principal}
         mine.add(actor)
         return sorted(mine)
+    listed = request.get('own_actors') if isinstance(request, dict) else None
+    if not isinstance(listed, list):
+        return None
     if authority_config is None:
         return None
     try:

@@ -3178,14 +3178,24 @@ class InProcessBackend:
                 independent_check=self._score_independent_check(principal, project_id, actor)))
 
     def scores_read(self, project_id, principal, args, actor, scope='own', own_actors=None,
-                    full=False, budget_seconds=None):
+                    full=False, budget_seconds=None, deadline=None):
         """Project scores over this backend's own rows (kittrial-5bb.650.4).
 
-        ``full`` answers the whole (filtered) report for the caller to merge before paging;
-        ``budget_seconds`` bounds the fold and a read that runs out raises ``ScoresBudgetExceeded``.
+        ``full`` answers the whole (filtered) report for the caller to merge before paging.
+        ``deadline`` is the ONE absolute moment (``time.monotonic()``) the read must be done by,
+        taken by the route before its first read; ``budget_seconds`` (the whole budget of this one
+        read) is turned into such a moment here. Either way the clock starts before the rows are
+        materialized and is asked before the fold, so a materialization that outlives the budget
+        is refused and never hands the fold a fresh one (Slice 1 r2 review, item 4); a read that
+        runs out raises ``ScoresBudgetExceeded``.
         """
         from datetime import datetime, timezone
         import agent_scores
+        if deadline is None and budget_seconds is not None:
+            deadline = time.monotonic() + max(0.0, float(budget_seconds))
+        if agent_scores.budget_spent(deadline):
+            raise agent_scores.ScoresBudgetExceeded(
+                'The scores read ran out of its work budget before the project was read')
         parsed = agent_scores.parse_read_args(list(args))
         rows = self._score_rows(project_id)
         raw_nudges = []
@@ -3211,9 +3221,10 @@ class InProcessBackend:
                     coordinators.add(uid)
             for aid in ((self.service.state.get('coordinators') or {}).get(project_id) or {}):
                 coordinators.add(aid)
+        if agent_scores.budget_spent(deadline):
+            raise agent_scores.ScoresBudgetExceeded(
+                'The scores read ran out of its work budget materializing the project')
         now = datetime.fromtimestamp(self.service._now(), tz=timezone.utc)
-        deadline = (None if budget_seconds is None
-                    else time.monotonic() + max(0.0, float(budget_seconds)))
         report = agent_scores.compute_scores(
             rows, now=now, days=parsed['days'], scope=scope, actor=actor, own_actors=own_actors,
             authority_state=self.service.state, nudges=raw_nudges, project=project_id,
@@ -4977,14 +4988,27 @@ class EndpointBackend:
         return payload
 
     def scores_read(self, project_id, principal, args, actor, scope, own_actors=None,
-                    full=False, budget_seconds=None):
+                    full=False, budget_seconds=None, deadline=None):
         """Per-project scores through the endpoint's ``scores`` action (kittrial-5bb.650.4).
 
-        ``full`` asks for the whole (filtered) report, which the caller merges before paging;
-        ``budget_seconds`` is what is left of the caller's work budget for this project's fold.
+        ``full`` asks for the whole (filtered) report, which the caller merges before paging.
         The endpoint decides the own set itself under the verified read descriptor; the set the
         service computed travels beside it for the host's own check.
+
+        ``deadline`` is the ONE absolute moment (``time.monotonic()``) the read must be done by,
+        taken by the route before its first read; ``budget_seconds`` (the whole budget of this
+        one read) is turned into such a moment here. What is left of it travels into the call
+        as the fold's budget AND as the time the call itself is given: it is stopped at the
+        deadline, since an answer that is back after it would be refused like one that never
+        came (``ScoresBudgetExceeded``), as is a call that ran out of time at it.
         """
+        import agent_scores
+        if deadline is None and budget_seconds is not None:
+            deadline = time.monotonic() + max(0.0, float(budget_seconds))
+        remaining = None if deadline is None else deadline - time.monotonic()
+        if remaining is not None and remaining <= 0:
+            raise agent_scores.ScoresBudgetExceeded(
+                'The scores read ran out of its work budget before the project was sent')
         authority = (authority_request(principal, project_id, CAP_READ, now=self.service._expiry_now())
                      if principal is not None else None)
         extra = {'lanes_scope': scope}
@@ -4992,12 +5016,25 @@ class EndpointBackend:
             extra['own_actors'] = sorted(own_actors)
         if full:
             extra['full'] = True
-        if budget_seconds is not None:
-            extra['budget_seconds'] = float(budget_seconds)
-        reply = self._endpoint('scores', project_id, actor, list(args),
-                               authority=authority,
-                               require_authority=principal is not None, extra=extra)
+        if remaining is not None:
+            extra['budget_seconds'] = remaining
+        try:
+            reply = self._endpoint('scores', project_id, actor, list(args),
+                                   authority=authority,
+                                   require_authority=principal is not None, extra=extra,
+                                   timeout=None if remaining is None else remaining)
+        except HttpError as err:
+            if (deadline is not None and err.code == 'uncertain'
+                    and err.status == 503 and agent_scores.budget_spent(deadline)):
+                # The call was stopped at the deadline: nothing was written (a read), so the
+                # outcome is not unknown, the budget is gone.
+                raise agent_scores.ScoresBudgetExceeded(
+                    'The scores read ran out of its work budget waiting for the project to answer') from None
+            raise
         payload = self._checked(reply, reading=True)
+        if agent_scores.budget_spent(deadline):
+            raise agent_scores.ScoresBudgetExceeded(
+                'The scores read ran out of its work budget before the project answered')
         if isinstance(payload, dict) and payload.get('budget_exceeded') is True:
             raise HttpError(503, 'budget_exceeded',
                             'The canonical scores read ran out of its work budget; the project was not read')
@@ -17419,28 +17456,41 @@ class ApiHandler(BaseHTTPRequestHandler):
         Follows the exact ``_lanes_scope`` contract: operators, project owners/coordinators,
         superusers, and effective coordinator agents see ``scope='all'``; everyone else sees
         ``scope='own'`` with ``by_model`` strictly scoped to their own lane(s).
+
+        The WHOLE report is read under the scope in force before the read. The answer's scope
+        is the one in force AFTER it (Slice 1 review, item 2), never wider than the one read:
+        the read may have taken a while, and a project the caller lost meanwhile is the same
+        uniform 404 as before the read; an operator basis is asked of the host again (Slice 1
+        r2 review, item 2); a ``own`` answer is the whole report narrowed to the lanes the
+        caller owns now. The client's lane and model filters and its page are then applied
+        ONCE, to that final report (Slice 1 r2 review, item 3).
         """
         self._project(ctx, CAP_READ)
         import agent_scores
         pid = ctx.params['pid']
         days, lane, model, limit, offset = self._scores_query(
             ctx, ('days', 'lane', 'model', 'limit', 'offset'), limit_max=100)
-        scope, basis, role = self._lanes_scope(ctx.principal, pid)
-        own_actors = self.service.agent_own_actors(ctx.principal, pid) if scope == 'own' else None
-        args = self._scores_args(days, limit, offset, lane=lane, model=model)
+        read_scope, read_basis, _role = self._lanes_scope(ctx.principal, pid)
+        own_actors = self.service.agent_own_actors(ctx.principal, pid) if read_scope == 'own' else None
         read = self.backend.scores_read(
-            pid, ctx.principal, args, self._lanes_actor(ctx.principal), scope, own_actors=own_actors)
-        # The answer's scope is the one in force AFTER the read (kittrial-5bb.650.4 Slice 1
-        # review, item 2): the read may have taken a while, and a project the caller lost
-        # meanwhile is the same uniform 404 as before the read.
+            pid, ctx.principal, self._scores_args(days, 100, 0), self._lanes_actor(ctx.principal),
+            read_scope, own_actors=own_actors, full=True)
+        # An operator basis is the host's, kept by the backend for a while: ask the host again
+        # now, outside the lock (the read may reach a process), for the basis in force.
+        operator_now = self._lanes_scope(ctx.principal, pid, fresh=True) if read_basis == 'operator' else None
         with self.service.store.lock:
             moment_after = self.service._expiry_now()
             self.service._refresh_authority(ctx.principal, moment=moment_after)
             self.service._check_authority_locked(ctx.principal, pid, CAP_READ, moment=moment_after)
-            scope, basis, role = self._lanes_scope(ctx.principal, pid)
+            scope, basis, role = operator_now or self._lanes_scope(ctx.principal, pid)
+            if read_scope == 'own' and scope == 'all':
+                # The rows were read under 'own': the answer cannot be wider than the read. The
+                # caller's next read, under the scope in force now, is 'all'.
+                scope, basis, role = 'own', 'own', None
             if scope == 'own':
                 read = agent_scores.rescope_report_own(read, self._own_actors_locked(ctx.principal, pid))
-        body = dict(read, project=pid, scope_basis=basis, scope_role=role)
+        body = dict(agent_scores.filter_scores(read, lane=lane, model=model, limit=limit, offset=offset),
+                    project=pid, scope_basis=basis, scope_role=role)
         return 200, body
 
     #: Wall-clock budget for cross-project scores aggregation before returning partial results.
@@ -17480,13 +17530,15 @@ class ApiHandler(BaseHTTPRequestHandler):
         """Cross-project scores for the authenticated caller (kittrial-5bb.650.4).
 
         Whole reports are read from the live ``CAP_READ`` projects (the first
-        ``ME_WORK_MAX_PROJECTS`` in listing order), each with its share of
-        :data:`CROSS_SCORES_BUDGET_SECONDS`, and merged before anything is paged, so the
-        totals are counts of the whole answer. The response's project list, truncation
-        flag, own lane sets and ``unavailable`` rows are rebuilt from the authority in
-        force AFTER the last read under ``store.lock``: a project revoked or downgraded
-        mid-read is dropped or narrowed to ``own`` before returning, and a project that
-        is readable now but was not read is named ``not_read``.
+        ``ME_WORK_MAX_PROJECTS`` in listing order) and merged before anything is paged, so the
+        totals are counts of the whole answer. ONE deadline, :data:`CROSS_SCORES_BUDGET_SECONDS`
+        from before the first read, bounds the whole roll-up (Slice 1 r2 review, item 4): every
+        read gets what is left of it, none is started or accepted after it (``budget_exceeded``).
+        The response's project list, truncation flag, own lane sets and ``unavailable`` rows are
+        rebuilt from the authority in force AFTER the last read under ``store.lock``: a project
+        revoked or downgraded mid-read is dropped or narrowed to ``own`` before returning, an
+        operator basis is asked of the host again (Slice 1 r2 review, item 2), and a project
+        that is readable now but was not read is named ``not_read``.
         """
         import agent_scores
         days, lane, model, limit, offset = self._scores_query(
@@ -17498,13 +17550,11 @@ class ApiHandler(BaseHTTPRequestHandler):
                 principal, self.service._expiry_now(), agent_id=agent_id)[:ME_WORK_MAX_PROJECTS]
         actor = self._lanes_actor(principal)
         read_args = self._scores_args(days, 100, 0)
-        budget = self.CROSS_SCORES_BUDGET_SECONDS
-        started = time.monotonic()
+        deadline = time.monotonic() + self.CROSS_SCORES_BUDGET_SECONDS
         failures, skipped, raw_reads = {}, {}, []
         for pid in selected:
-            # The budget is checked before EVERY read: a read that failed still took its time.
-            remaining = budget - (time.monotonic() - started)
-            if remaining <= 0:
+            # The deadline is checked before EVERY read: a read that failed still took its time.
+            if agent_scores.budget_spent(deadline):
                 skipped[pid] = 'budget_exceeded'
                 continue
             scope, basis, _ = self._lanes_scope(principal, pid)
@@ -17512,11 +17562,15 @@ class ApiHandler(BaseHTTPRequestHandler):
             try:
                 report = self.backend.scores_read(
                     pid, principal, read_args, actor, scope, own_actors=own_actors,
-                    full=True, budget_seconds=remaining)
+                    full=True, deadline=deadline)
             except (HttpError, agent_scores.ScoresBudgetExceeded) as err:
                 failures[pid] = err.code if isinstance(err, HttpError) else 'budget_exceeded'
                 continue
             raw_reads.append((pid, scope, basis, report))
+        # An operator basis is the host's, kept by the backend for a while: ask the host again
+        # now, outside the lock (the read may reach a process), for the basis in force.
+        operators_now = {pid: self._lanes_scope(principal, pid, fresh=True)[0] == 'all'
+                         for pid, _scope, read_basis, _report in raw_reads if read_basis == 'operator'}
         # Post-read re-authorization under store.lock (Plan §5.2; kills M4): the answer's
         # project list, scopes and lane sets are the ones in force now, not at read time.
         reads = dict((pid, (read_scope, read_basis, report)) for pid, read_scope, read_basis, report in raw_reads)
@@ -17532,8 +17586,10 @@ class ApiHandler(BaseHTTPRequestHandler):
                 read_scope, read_basis, report = read
                 eff_scope = read_scope
                 if read_scope == 'all':
-                    still_all = read_basis == 'operator'
-                    if not still_all:
+                    if read_basis == 'operator':
+                        still_all = operators_now[pid]
+                    else:
+                        still_all = False
                         try:
                             self.service._check_authority_locked(principal, pid, CAP_COORDINATE, moment=moment_after)
                             still_all = True
@@ -17556,9 +17612,9 @@ class ApiHandler(BaseHTTPRequestHandler):
     def agent_scores_get(self, ctx):
         """Per-agent scores across the agent's projects readable by the owner/superuser (kittrial-5bb.650.4).
 
-        Whole reports are read with their share of :data:`CROSS_SCORES_BUDGET_SECONDS` and
-        merged before paging; the coverage, the agent's actor and model are the ones in
-        force after the last read.
+        Whole reports are read under ONE deadline (:data:`CROSS_SCORES_BUDGET_SECONDS` from
+        before the first read; none is started or accepted after it) and merged before paging;
+        the coverage, the agent's actor and model are the ones in force after the last read.
         """
         import agent_scores
         principal = ctx.principal
@@ -17574,18 +17630,16 @@ class ApiHandler(BaseHTTPRequestHandler):
         with self.service.store.lock:
             selected = self._live_scores_candidates_locked(principal, moment, agent_id=aid)[:ME_WORK_MAX_PROJECTS]
         read_args = self._scores_args(days, 100, 0, lane=agent_actor)
-        budget = self.CROSS_SCORES_BUDGET_SECONDS
-        started = time.monotonic()
+        deadline = time.monotonic() + self.CROSS_SCORES_BUDGET_SECONDS
         failures, skipped, raw_reads = {}, {}, []
         for pid in selected:
-            remaining = budget - (time.monotonic() - started)
-            if remaining <= 0:
+            if agent_scores.budget_spent(deadline):
                 skipped[pid] = 'budget_exceeded'
                 continue
             try:
                 report = self.backend.scores_read(
                     pid, principal, read_args, agent_actor, 'own', own_actors={agent_actor},
-                    full=True, budget_seconds=remaining)
+                    full=True, deadline=deadline)
             except (HttpError, agent_scores.ScoresBudgetExceeded) as err:
                 failures[pid] = err.code if isinstance(err, HttpError) else 'budget_exceeded'
                 continue
@@ -17920,7 +17974,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         """
         return principal.actor or principal.user_id
 
-    def _lanes_scope(self, principal, project_id):
+    def _lanes_scope(self, principal, project_id, fresh=False):
         """The lanes panel's own isolation of the read: ``(scope, basis, role)``.
 
         This service calls the endpoint WITHOUT a bound key, so the endpoint's own
@@ -17949,6 +18003,13 @@ class ApiHandler(BaseHTTPRequestHandler):
         revoked grant or an expired credential narrows the very next read. Any refusal of
         that check is ``'own'``: this falls back to the narrower view, never the wider.
         ``role`` is the decided role for ``project-role`` and ``None`` otherwise.
+
+        The first is the host's answer, which the backend keeps for a while
+        (:data:`EndpointBackend.HOST_NAMES_SECONDS`). ``fresh`` asks the host again now,
+        bypassing that: a route that read under operator authority calls this with
+        ``fresh=True`` after its read, because the basis it read under may have been
+        withdrawn meanwhile (Slice 1 r2 review, item 2); a host that cannot answer then
+        is not an operator list, so the read narrows.
         """
         from review_workflow import listed_operator_actor
         actor = self._lanes_actor(principal)
@@ -17956,7 +18017,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         document = {}
         if read is not None:
             try:
-                document = read(project_id) or {}
+                document = (read(project_id, fresh=True) if fresh else read(project_id)) or {}
             except HttpError:
                 document = {}
         operators = [name for name in (document.get('operators') or []) if isinstance(name, str)]

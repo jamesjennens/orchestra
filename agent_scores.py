@@ -127,6 +127,18 @@ class ScoresBudgetExceeded(ValueError):
     """
 
 
+def budget_spent(deadline):
+    """Whether a read due at ``deadline`` (a ``time.monotonic()`` moment, or ``None``) has run out.
+
+    The budget is gone AT the deadline, not only after it: a clock that answers the same
+    moment twice (Windows ticks every ~15 ms) must not let a spent budget through. Every
+    check of a read's ONE deadline asks this (before the fold, after it, before a cache hit
+    is served and before the cache is written); the deadline itself is computed once, before
+    anything is materialized (Slice 1 r2 review, item 4).
+    """
+    return deadline is not None and time.monotonic() >= deadline
+
+
 def model_key(raw):
     """A model (or harness) label as one comparable key: printable characters, single spaces, lowercase.
 
@@ -1259,12 +1271,16 @@ def compute_scores(rows, now=None, days=30, scope='all', actor=None, own_actors=
     names the actors allowed to void an assessment besides its assessor. Under ``scope='own'`` the own
     set is ``own_actors`` (plus ``actor``); no other lane's name or model appears anywhere in the result.
     ``deadline`` is a ``time.monotonic()`` moment the fold must be done by: checked before every
-    task, it raises ``ScoresBudgetExceeded`` instead of answering a report that is silently short.
+    task AND once before the first and after the last, it raises ``ScoresBudgetExceeded`` instead
+    of answering a report that is silently short or that ran past its budget (an empty project
+    past its deadline is refused like any other).
     """
     if days is not None and (isinstance(days, bool) or not isinstance(days, int) or not 1 <= days <= DAYS_MAX):
         raise ValueError('Invalid scores read: days must be an integer 1..%d or all' % DAYS_MAX)
     if scope not in ('all', 'own'):
         raise ValueError("Invalid scores read: scope must be 'all' or 'own'")
+    if budget_spent(deadline):
+        raise ScoresBudgetExceeded('The scores read ran out of its work budget before the fold was started')
     if isinstance(now, datetime):
         now = now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now
     else:
@@ -1279,7 +1295,7 @@ def compute_scores(rows, now=None, days=30, scope='all', actor=None, own_actors=
                  {_key(name) for name in (coordinators or ()) if isinstance(name, str)},
                  authority_state, _model_records(rows), _clears(rows))
     for row in rows:
-        if deadline is not None and time.monotonic() > deadline:
+        if budget_spent(deadline):
             raise ScoresBudgetExceeded('The scores read ran out of its work budget before every task was folded')
         if row.get('malformed') or row.get('issue_type') not in (None, 'task') or not isinstance(row.get('id'), str):
             continue
@@ -1293,6 +1309,9 @@ def compute_scores(rows, now=None, days=30, scope='all', actor=None, own_actors=
         _score_honest(fold, walked)
         if str(row.get('status')) != 'closed':
             _score_stalls(fold, row, walked)
+    if budget_spent(deadline):
+        # The last task ran past the deadline: the fold is complete but was not done in time.
+        raise ScoresBudgetExceeded('The scores read ran out of its work budget before the fold was done')
     _score_nudges(fold)
     lanes = sorted((dict(_lane_row(acc), actor=acc.actor) for acc in fold.lanes.values()), key=lambda r: r['actor'])
     pairs = sorted((_pair_row(acc) for acc in fold.pairs.values()), key=lambda r: (r['actor'], r['model']))
@@ -1443,16 +1462,11 @@ def _stored_scores(raw, key, days, context, now):
     return result if isinstance(result, dict) and isinstance(result.get('coverage'), dict) else None
 
 
-def _cached_scores(cache, key, days, context='', now=None):
-    """The stored result (path form, for platforms without directory descriptors), or ``None``."""
-    return _stored_scores(read_cache._read_no_follow(cache / CACHE_FILE), key, days, context, now)
-
-
 def _fresh_scores(run, now, days, *, scope='all', actor=None, own_actors=None,
                   authority_state=None, nudges=None, project=None, coordinators=None, rows_loader=None,
                   deadline=None):
     rows = rows_loader() if callable(rows_loader) else record_json.loads_rows(run(['export', '--all']))
-    if deadline is not None and time.monotonic() > deadline:
+    if budget_spent(deadline):
         # The rows alone used up the budget: the fold is not started, and nothing partial is answered.
         raise ScoresBudgetExceeded('The scores read ran out of its work budget materializing the project')
     result = compute_scores(rows, now=now, days=days, scope=scope, actor=actor, own_actors=own_actors,
@@ -1474,15 +1488,22 @@ def cached_project_scores(root, project, run, now=None, days=30, *, scope='all',
     (``SCORES_CACHE_TIME_BUCKET_SECONDS``) hold: the tracker, the registry or time alone moving is
     a miss. The directory is PINNED (``read_cache.pin_cache_directory``): the read and the write
     go through the descriptor of the directory that was checked, never through the name again,
-    so a symlink or another directory swapped in after the check is neither read nor written;
-    on a platform without directory descriptors the path functions apply (no-follow open, one
-    rename over the name). A corrupt or torn file is a miss and is rewritten, so the cache
-    self-heals. ``coverage.cache_hit`` says which path answered. ``budget_seconds`` bounds the
-    fold (``compute_scores``); a read that runs out raises ``ScoresBudgetExceeded`` and caches
-    nothing.
+    so a symlink or another directory swapped in after the check is neither read nor written.
+    Where the platform has no directory descriptors the cache is DISABLED (Slice 1 r2 review,
+    SHOULD): every read is computed fresh and nothing is written, because a read or a replace by
+    pathname after a separate check is exactly what pinning exists to prevent. A corrupt or
+    torn file is a miss and is rewritten, so the cache self-heals. ``coverage.cache_hit`` says
+    whether the cache answered.
+
+    ``budget_seconds`` is the caller's whole work budget for this read. ONE deadline is taken
+    from it before anything is materialized and asked of every step (``budget_spent``): a read
+    that has run out is refused before the fold, after it, before a cache hit is served and
+    before the cache is written, raising ``ScoresBudgetExceeded`` and caching nothing.
     """
     project = Path(project)
     deadline = None if budget_seconds is None else time.monotonic() + max(0.0, float(budget_seconds))
+    if budget_spent(deadline):
+        raise ScoresBudgetExceeded('The scores read ran out of its work budget before the project was read')
     if scope != 'all':
         return _fresh_scores(run, now, days, scope=scope, actor=actor, own_actors=own_actors,
                              authority_state=authority_state, nudges=nudges, project=project.name,
@@ -1496,31 +1517,26 @@ def cached_project_scores(root, project, run, now=None, days=30, *, scope='all',
     now_at = _now_of(now)
     dir_fd, verdict = read_cache.pin_cache_directory(project)
     try:
-        if verdict == 'pinned':
-            stored = _stored_scores(read_cache.read_at(dir_fd, CACHE_FILE), key, days, context, now_at)
-        elif verdict == 'unsupported':
-            cache = read_cache._cache_directory(project)
-            stored = _cached_scores(cache, key, days, context=context, now=now_at) if cache is not None else None
-        else:
-            stored = None
+        stored = (_stored_scores(read_cache.read_at(dir_fd, CACHE_FILE), key, days, context, now_at)
+                  if verdict == 'pinned' else None)
         if stored is not None:
+            if budget_spent(deadline):
+                raise ScoresBudgetExceeded('The scores read ran out of its work budget reading the cache')
             stored['coverage']['cache_hit'] = True
             return stored
         result = _fresh_scores(run, now, days, scope='all', authority_state=authority_state,
                                nudges=nudges, project=project.name, coordinators=coordinators,
                                rows_loader=rows_loader, deadline=deadline)
+        if budget_spent(deadline):
+            # Every task was folded, but not in time: the answer is neither returned nor cached.
+            raise ScoresBudgetExceeded('The scores read ran out of its work budget before the fold was done')
         try:
-            if verdict == 'absent':
+            payload = _cache_bytes(result, key, days, context=context)
+            if verdict == 'absent' and not budget_spent(deadline):
                 (project / read_cache.CACHE_DIR).mkdir(mode=0o700, exist_ok=True)
                 dir_fd, verdict = read_cache.pin_cache_directory(project)
-            payload = _cache_bytes(result, key, days, context=context)
-            if verdict == 'pinned':
+            if verdict == 'pinned' and not budget_spent(deadline):
                 read_cache.write_one_file_at(dir_fd, payload, name=CACHE_FILE)
-            elif verdict == 'unsupported':
-                (project / read_cache.CACHE_DIR).mkdir(mode=0o700, exist_ok=True)
-                cache = read_cache._cache_directory(project)
-                if cache is not None:
-                    read_cache._write_one_file(cache, payload, name=CACHE_FILE)
         except OSError:
             pass
         return result
@@ -1800,7 +1816,14 @@ def _merge_harnesses(rows):
 
 
 def rescope_report_own(report, own_actors):
-    """Strictly narrow an already-read report to ``own_actors`` (used when a mid-read downgrade occurs)."""
+    """Strictly narrow an already-read report to ``own_actors`` (used when a mid-read downgrade occurs).
+
+    The rows are narrowed and ``by_model`` is rebuilt from the rows that are left; the result
+    is WHOLE (``pagination`` counts the rows it holds, nothing is cut). Paging is the caller's,
+    once, after this: the caller reads whole reports, narrows the whole candidate and applies
+    the client's filters and page exactly once (Slice 1 r2 review, item 3: applying the page
+    before and again after this narrowed a second page to nothing and counted one lane).
+    """
     own = {_key(name) for name in (own_actors or ()) if isinstance(name, str) and name}
     lanes = [r for r in (report.get('by_lane') or []) if _key(r.get('actor')) in own]
     pairs = [r for r in (report.get('by_lane_model') or []) if _key(r.get('actor')) in own]
@@ -1822,14 +1845,7 @@ def rescope_report_own(report, own_actors):
     out['by_lane'] = lanes
     out['by_lane_model'] = pairs
     out['by_model'] = models
-    page = report.get('pagination')
-    if isinstance(page, dict):
-        # The narrowed rows get the page the caller asked for (a whole report stays whole):
-        # no total counts a lane that is no longer the caller's.
-        whole = page.get('limit') is None
-        out = filter_scores(out, limit=LIMIT_DEFAULT if whole else page.get('limit'),
-                            offset=page.get('offset') or 0, full=whole)
-    return out
+    return filter_scores(out, full=True)
 
 
 def merge_project_scores(entries, *, now=None, days=30, lane=None, model=None, limit=LIMIT_DEFAULT, offset=0):
