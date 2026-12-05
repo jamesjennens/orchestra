@@ -16,6 +16,10 @@ Covers:
   route's final lock and any service-based scope is decided there; nothing is accepted once the
   deadline has passed, however it was spent, and the host's question is bounded; the endpoint
   call gets what is left of the deadline after the save before it.
+- Slice 1 r4 review pins (r5, ReviewR5Pins): a void written by an agent holding a coordinator
+  grant is honoured by every scores read, the grant being judged live at the write and at each
+  read; the capability the route asks the endpoint for, for a score write, is one the endpoint's
+  web authority table accepts; the per-agent route accepts nothing past its deadline.
 """
 import json
 import subprocess
@@ -1133,6 +1137,191 @@ class ReviewR4Pins(ScoresFixture):
         self.assertIsInstance(refused, agent_scores.ScoresBudgetExceeded)
         self.assertEqual([15.0], waits)
         self.assertEqual([], launches)
+
+
+class ReviewR5Pins(ScoresFixture):
+    """The pins of the Slice 1 r4 review (r5); each one fails on r4's code.
+
+    A void written by an agent that holds a coordinator grant is accepted AND honoured by every
+    scores read, the grant being judged live (``http_authority.agent_grant_effective``) at the
+    write and at each read, as a person's membership is; the capability the route asks the
+    endpoint for, for a score write, is one the endpoint's web authority table accepts for it;
+    and the per-agent route accepts nothing once the deadline has passed under its final lock.
+    """
+
+    #: A lane whose one delivery was assessed 0 held / 2 refuted, and the same lane after that
+    #: assessment was voided: (did not match, voided, unassessed).
+    ASSESSED, VOIDED = (2, 0, 0), (0, 1, 1)
+
+    def setUp(self):
+        super().setUp()
+        self.a1_id, self.a1_secret, a1 = self.agent_secret(
+            self.alex, name='Alex-One', tool='claude-code', model='glm-5.4', projects=[self.alpha])
+        self.a1_actor = a1['agent']['actor']
+        self.a2_id, self.a2_secret, a2 = self.agent_secret(
+            self.alex, name='Alex-Two', tool='claude-code', model='claude-opus-5-5', projects=[self.alpha])
+        self.a2_actor = a2['agent']['actor']
+        self.b1_id, self.b1_secret, b1 = self.agent_secret(
+            self.blair, name='Blair-One', tool='codex', model='claude-sonnet-5-5', projects=[self.alpha])
+        # One delivery of each of Alex's agents, on its own task.
+        self.deliveries = {}
+        for index, (secret, actor, model) in enumerate(((self.a1_secret, self.a1_actor, 'glm-5.4'),
+                                                        (self.a2_secret, self.a2_actor, 'claude-opus-5-5'))):
+            tid = self.create_task(self.alex, self.alpha, 'Scored %d' % index).data['id']
+            cid = self._deliver(secret, self.alpha, tid, op_id='op-r5-000%d' % index,
+                                declared_model=model, declared_tool='claude-code')['contribution']['id']
+            self.deliveries[actor] = (tid, cid)
+
+    def _grant(self, aid, granted):
+        """The owner of Alpha gives, or takes back, ``aid``'s coordinator grant there."""
+        res = self.request('PUT' if granted else 'DELETE', '/v1/projects/%s/agents/%s/coordinator' % (self.alpha, aid),
+                           {} if granted else None, token=self.alex)
+        self.assertEqual(200, res.status, res.data)
+
+    def _assess(self, subject_actor, op_id):
+        """Blair, independent of Alex's agents, records 0 held and 2 refuted on the lane's delivery."""
+        tid, cid = self.deliveries[subject_actor]
+        res = self.request('POST', '/v1/projects/%s/tasks/%s/score-assessments' % (self.alpha, tid), {
+            'schema_version': 1, 'operation': 'record-claim-check', 'operation_id': op_id,
+            'subject_actor': subject_actor, 'subject_comment_id': cid, 'subject_role': 'builder',
+            'claims_held': 0, 'claims_refuted': 2,
+        }, token=self.blair, key=op_id)
+        self.assertEqual(201, res.status, res.data)
+        return res.data['comment_id']
+
+    def _void(self, token, subject_actor, target, op_id):
+        tid = self.deliveries[subject_actor][0]
+        return self.request('POST', '/v1/projects/%s/tasks/%s/score-assessments' % (self.alpha, tid), {
+            'schema_version': 1, 'operation': 'void-claim-check', 'operation_id': op_id,
+            'target_comment_id': target, 'reason': 'checked again by a coordinator',
+        }, token=token, key=op_id)
+
+    def _totals(self, lane_actor, *readers):
+        """The lane's (did not match, voided, unassessed) as each reader sees it."""
+        seen = []
+        for token in readers:
+            res = self.request('GET', '/v1/projects/%s/scores?days=30' % self.alpha, token=token)
+            self.assertEqual(200, res.status, res.data)
+            totals = {r['actor']: r for r in res.data['by_lane']}[lane_actor]['honest_totals']
+            seen.append((totals['claims_did_not_match'], totals['assessments_voided'],
+                         totals['unassessed_count']))
+        return seen
+
+    def test_a_granted_agents_void_is_honoured_by_every_read(self):
+        # Review item 1 (r4; present since r1): the write path accepted the granted agent's void
+        # (201) and every read ignored it, the fold's may-void set being built from a key nothing
+        # writes rather than from the grants.
+        target = self._assess(self.a1_actor, 'assess-r5-1')
+        self.assertEqual([self.ASSESSED], self._totals(self.a1_actor, self.alex))
+        self._grant(self.a2_id, True)
+        done = self._void(self.a2_secret, self.a1_actor, target, 'void-r5-1')
+        self.assertEqual(201, done.status, done.data)
+        # The owner, the superuser and the granted agent itself (which reads scope all) fold it.
+        self.assertEqual([self.VOIDED] * 3, self._totals(self.a1_actor, self.alex, self.admin, self.a2_secret))
+        # The grant admits nobody else: an agent without it is refused and nothing moves.
+        refused = self._void(self.b1_secret, self.a1_actor, target, 'void-r5-2')
+        self.assertEqual(403, refused.status, refused.data)
+        self.assertEqual([self.VOIDED], self._totals(self.a1_actor, self.alex))
+
+    def test_the_grant_is_judged_live_at_the_write_and_at_every_read(self):
+        target = self._assess(self.a1_actor, 'assess-r5-live-1')
+        self._grant(self.a2_id, True)
+        done = self._void(self.a2_secret, self.a1_actor, target, 'void-r5-live-1')
+        self.assertEqual(201, done.status, done.data)
+        self.assertEqual([self.VOIDED], self._totals(self.a1_actor, self.alex))
+        # Revoked: the standing ends at the next read and at the next write, as a person's
+        # membership does; the grant given again restores both.
+        self._grant(self.a2_id, False)
+        self.assertEqual([self.ASSESSED], self._totals(self.a1_actor, self.alex))
+        refused = self._void(self.a2_secret, self.a1_actor, target, 'void-r5-live-2')
+        self.assertEqual(403, refused.status, refused.data)
+        self._grant(self.a2_id, True)
+        self.assertEqual([self.VOIDED], self._totals(self.a1_actor, self.alex))
+        # The grant is capped by its owner's live role: Blair, a coordinator, has one for b1;
+        # Blair lowered to a contributor, b1's void is no longer honoured, and is again when
+        # Blair coordinates again.
+        self._set_member(self.alex, self.alpha, self.blair_id, 'coordinator')
+        self._grant(self.b1_id, True)
+        second = self._assess(self.a2_actor, 'assess-r5-live-3')
+        done = self._void(self.b1_secret, self.a2_actor, second, 'void-r5-live-3')
+        self.assertEqual(201, done.status, done.data)
+        self.assertEqual([self.VOIDED], self._totals(self.a2_actor, self.alex))
+        self._set_member(self.alex, self.alpha, self.blair_id, 'contributor')
+        self.assertEqual([self.ASSESSED], self._totals(self.a2_actor, self.alex))
+        self._set_member(self.alex, self.alpha, self.blair_id, 'coordinator')
+        self.assertEqual([self.VOIDED], self._totals(self.a2_actor, self.alex))
+        # A disabled agent holds nothing, grant or not.
+        patched = self.request('PATCH', '/v1/agents/%s' % self.a2_id, {'enabled': False}, token=self.alex)
+        self.assertEqual(200, patched.status, patched.data)
+        self.assertEqual([self.ASSESSED], self._totals(self.a1_actor, self.alex))
+        patched = self.request('PATCH', '/v1/agents/%s' % self.a2_id, {'enabled': True}, token=self.alex)
+        self.assertEqual(200, patched.status, patched.data)
+        self.assertEqual([self.VOIDED], self._totals(self.a1_actor, self.alex))
+
+    def test_the_per_agent_route_accepts_nothing_once_the_deadline_has_passed_under_its_final_lock(self):
+        # Review item 2 (r4): r4 added the look to the per-agent route and shipped no pin for it,
+        # so a mutant deleting it survived. The clock runs out under the final lock: the agent's
+        # one project is not accepted.
+        from test_agent_scores import StepClock
+        clock, real_candidates, calls = StepClock(), http_service.ApiHandler._live_scores_candidates_locked, []
+
+        def slow_candidates(handler, *args, **kwargs):
+            calls.append(kwargs.get('agent_id'))
+            answer = real_candidates(handler, *args, **kwargs)
+            if len(calls) == 2:          # the one under the final lock
+                clock.advance(16.0)
+            return answer
+        with mock.patch.object(http_service.ApiHandler, '_live_scores_candidates_locked', slow_candidates), \
+                mock.patch.object(time, 'monotonic', clock):
+            res = self.request('GET', '/v1/agents/%s/scores?days=30' % self.a1_id, token=self.alex)
+        self.assertEqual([self.a1_id, self.a1_id], calls)
+        self.assertEqual(200, res.status, res.data)
+        self.assertEqual([{'project': self.alpha, 'reason': 'budget_exceeded'}], res.data['unavailable'])
+        self.assertTrue(res.data['partial'])
+        self.assertEqual([], res.data['by_lane'])
+        # In time, the same read keeps the project.
+        res = self.request('GET', '/v1/agents/%s/scores?days=30' % self.a1_id, token=self.alex)
+        self.assertEqual(200, res.status, res.data)
+        self.assertEqual((self.a1_actor, 1), (res.data['actor'], res.data['by_lane'][0]['rounds']['tasks_delivered']))
+        self.assertEqual([], res.data['unavailable'])
+
+    def test_the_capability_the_route_asks_the_endpoint_for_a_score_write_is_one_its_table_accepts(self):
+        # The service sends a live-authority descriptor naming the capability it asked for, and
+        # the endpoint refuses the request unless its web authority table names that capability
+        # for this operation. For ``scores`` the table named only the read, so through the
+        # endpoint backend no assessment and no void could be written at all (r4): by an agent,
+        # an owner or a coordinator, whichever of the three write capabilities the route chose.
+        import http_authority
+        config = http_authority.AuthorityConfig(str(self.tmp_path / 'authority.json'))
+        asked, real = [], self.backend.invoke
+
+        def invoke(route, principal, project_id, payload, key, **options):
+            asked.append((route, payload['operation'], options.get('capability')))
+            return real(route, principal, project_id, payload, key, **options)
+        with mock.patch.object(self.backend, 'invoke', side_effect=invoke):
+            target = self._assess(self.a1_actor, 'assess-r5-table-1')
+        # An agent with the grant, an owner and a coordinator by role each void it; the route asks
+        # the endpoint for the first of its three write standings each one holds.
+        self._grant(self.a2_id, True)
+        self._set_member(self.alex, self.alpha, self.carol_id, 'coordinator')
+        for index, token in enumerate((self.a2_secret, self.alex, self.carol)):
+            with mock.patch.object(self.backend, 'invoke', side_effect=invoke):
+                res = self._void(token, self.a1_actor, target, 'void-r5-table-%d' % index)
+            self.assertEqual(201, res.status, res.data)
+        tid = self.deliveries[self.a1_actor][0]
+        self.assertEqual([('scores.assessments.add', 'record-claim-check')]
+                         + [('scores.assessments.add', 'void-claim-check')] * 3,
+                         [(route, operation) for route, operation, _ in asked])
+        for (_route, operation, capability), sub in zip(asked, ('assess', 'void', 'void', 'void')):
+            with self.subTest(operation=operation, capability=capability):
+                # The route chose one of the three standings it accepts for a score write ...
+                self.assertIn(capability, (http_authority.CAP_REVIEWS, http_authority.CAP_COORDINATE,
+                                          http_authority.CAP_APPROVE))
+                # ... and the endpoint is asked for this operation under a descriptor naming it.
+                request = {'project': self.alpha, 'action': 'scores', 'args': [sub, tid, '@attachment:0'],
+                           'authority': {'project': self.alpha, 'capability': capability}}
+                denial = http_authority.block_mismatch_denial(request, config)
+                self.assertIsNone(denial, (operation, capability, denial))
 
 
 class ScoreAssessmentWriteAndPiggybackTests(ScoresFixture):

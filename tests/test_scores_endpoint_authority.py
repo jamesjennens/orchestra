@@ -14,7 +14,11 @@ In process, with a stub tracker in place of bd, on the harness of tests/test_end
   present);
 * the service reads WHOLE reports (``full``) and merges them before paging, and gives each project
   read its remaining work budget (``budget_seconds``); a read that runs out stops before the fold
-  and says so instead of answering late.
+  and says so instead of answering late;
+* a score WRITE as the web service sends it (Slice 1 r4 review, r5): the endpoint's web authority
+  table takes any one of the three write standings the route chooses between for the two write
+  forms, and a void by an agent holding a coordinator grant is written and honoured, the grant
+  being judged live there too.
 
 ``endpoint.py`` imports fcntl, so the module is skipped where that import fails (Windows).
 """
@@ -29,10 +33,12 @@ KIT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(KIT))
 sys.path.insert(0, str(KIT / 'tests'))
 
+import http_authority
 import review_workflow as rw
 from requirements import canonical_bytes
 from test_endpoint_authority_block import (
-    AGENT, AUTHOR, CONTRIBUTOR, COORDINATOR, EndpointHarness, OWNER, PROJECT, Tracker, _Completed, session_block,
+    AGENT, AUTHOR, CONTRIBUTOR, COORDINATOR, EndpointHarness, OWNER, PROJECT, Tracker, _Completed, agent_block,
+    session_block,
 )
 from test_key_principals import MINE, OTHER, write_registry
 
@@ -79,7 +85,9 @@ class ScoresTracker(Tracker):
         return super().run(command, env, **options)
 
 
-class ScoresEndpointAuthorityTests(EndpointHarness):
+class ScoresEndpointHarness(EndpointHarness):
+    """The endpoint harness with the stub tracker of the scores tests in place of bd."""
+
     def setUp(self):
         super().setUp()
         self.tracker = ScoresTracker()
@@ -87,6 +95,9 @@ class ScoresEndpointAuthorityTests(EndpointHarness):
             patcher = mock.patch.object(target, 'run', self.tracker.run)
             patcher.start()
             self.addCleanup(patcher.stop)
+
+
+class ScoresEndpointAuthorityTests(ScoresEndpointHarness):
 
     def scores(self, actor, block, **fields):
         """A scores read as the web service sends it: the answer envelope of the endpoint."""
@@ -179,6 +190,107 @@ class ScoresEndpointAuthorityTests(EndpointHarness):
         stopped = json.loads(answer['stdout'])
         self.assertIs(stopped.get('budget_exceeded'), True)
         self.assertEqual(PROJECT, stopped.get('project'))
+
+
+SCORE_WRITE_STANDINGS = 'any of coordinate, reviews.approve, reviews.write'
+
+
+@POSIX
+class ScoreWriteAuthorityTests(ScoresEndpointHarness):
+    """A score write through the endpoint, as the web service sends it (Slice 1 r4 review, r5).
+
+    On r4 the web authority table named for ``scores`` the read alone, so the endpoint refused
+    every score write the service sent (its descriptor names one of the three write standings
+    the route chooses between), by whomsoever it was; and the endpoint's own may-void set held
+    no holder of a coordinator grant, so a granted agent's void could not have been honoured
+    there either.
+    """
+
+    #: The author's lane (task 0) with its one assessment standing, and with it voided.
+    ASSESSED, VOIDED = (2, 0, 0), (0, 1, 1)
+
+    def setUp(self):
+        super().setUp()
+        self.grant()
+
+    def write(self, operation, body, block, actor):
+        """``scores assess|void`` as the web service sends it: the answer envelope."""
+        request = dict(project=PROJECT, actor=actor, action='scores',
+                       args=[operation, body['task'], '@attachment:0'],
+                       attachments={'0': {'flag': '--file', 'text': json.dumps(body)}},
+                       operation_id='request-' + body['operation_id'])
+        return self.web(request, block)
+
+    def assess(self, operation='assess-1'):
+        """A coordinator records 0 held and 2 refuted on the author's delivery: the comment's id."""
+        body = dict(schema_version=1, operation='record-claim-check', operation_id=operation, task='task-0',
+                    subject_actor=AUTHOR, subject_comment_id='task-0-delivery', subject_role='builder',
+                    claims_held=0, claims_refuted=2)
+        written = self.write('assess', body, session_block(COORDINATOR, http_authority.CAP_REVIEWS), COORDINATOR)
+        self.assertEqual(0, written['returncode'], written)
+        return json.loads(written['stdout'])['comment_id']
+
+    def void_body(self, target, operation='void-1'):
+        return dict(schema_version=1, operation='void-claim-check', operation_id=operation, task='task-0',
+                    target_comment_id=target, reason='checked again by a coordinator')
+
+    def totals(self):
+        """The author's lane as the owner reads the whole project: (did not match, voided, unassessed)."""
+        answer = self.scores(OWNER, session_block(OWNER, 'read'), lanes_scope='all')
+        self.assertEqual(0, answer.get('returncode'), answer)
+        report = json.loads(answer['stdout'])
+        totals = {row['actor']: row for row in report['by_lane']}[AUTHOR]['honest_totals']
+        return totals['claims_did_not_match'], totals['assessments_voided'], totals['unassessed_count']
+
+    def test_a_granted_agents_void_is_written_and_honoured_and_the_grant_is_judged_live(self):
+        void = self.void_body(self.assess())
+        self.assertEqual(self.ASSESSED, self.totals())
+        # The service asks for the first write standing the agent holds (reviews.write here).
+        written = self.write('void', void, agent_block(http_authority.CAP_REVIEWS), AGENT)
+        self.assertEqual(0, written['returncode'], written)
+        self.assertEqual(self.VOIDED, self.totals())
+        # The grant taken back: the void is no longer honoured, and the action itself refuses a
+        # new one (the descriptor still names a standing the credential holds).
+        self.state['coordinator_grants'] = {}
+        self.save()
+        self.assertEqual(self.ASSESSED, self.totals())
+        written_comments = [actor for actor, command in self.tracker.calls if command[:2] == ['comments', 'add']]
+        refused = self.write('void', dict(void, operation_id='void-2'), agent_block(http_authority.CAP_REVIEWS), AGENT)
+        self.assertNotEqual(0, refused['returncode'], refused)
+        self.assertEqual(written_comments,
+                         [actor for actor, command in self.tracker.calls if command[:2] == ['comments', 'add']])
+        self.grant()
+        self.assertEqual(self.VOIDED, self.totals())
+        # The grant is capped by its owner's live role: the owner of the agent lowered to a
+        # contributor, it confers nothing.
+        self.state['memberships'][PROJECT][COORDINATOR] = 'contributor'
+        self.save()
+        self.assertEqual(self.ASSESSED, self.totals())
+        self.state['memberships'][PROJECT][COORDINATOR] = 'coordinator'
+        self.save()
+        self.assertEqual(self.VOIDED, self.totals())
+
+    def test_the_write_forms_take_any_one_of_the_three_standings_and_never_the_read(self):
+        void = self.void_body(self.assess())
+        for index, standing in enumerate((http_authority.CAP_REVIEWS, http_authority.CAP_COORDINATE,
+                                          http_authority.CAP_APPROVE)):
+            with self.subTest(standing=standing):
+                written = self.write('void', dict(void, operation_id='void-%d' % index),
+                                     session_block(OWNER, standing), OWNER)
+                self.assertEqual(0, written['returncode'], written)
+        self.assertEqual(self.VOIDED, self.totals())
+        refused = self.write('void', dict(void, operation_id='void-read'), session_block(OWNER, 'read'), OWNER)
+        self.assertEqual((126, 403), (refused.get('returncode'), refused.get('authority_status')), refused)
+        self.assertIn('needs (%s)' % SCORE_WRITE_STANDINGS, refused['stderr'])
+        # An assessment likewise: a coordinator by role writes one under its reviews.write, and
+        # a read descriptor writes nothing.
+        refused = self.write('assess', dict(schema_version=1, operation='record-claim-check',
+                                            operation_id='assess-read', task='task-0', subject_actor=AUTHOR,
+                                            subject_comment_id='task-0-delivery', subject_role='builder',
+                                            claims_held=0, claims_refuted=2),
+                             session_block(COORDINATOR, 'read'), COORDINATOR)
+        self.assertEqual((126, 403), (refused.get('returncode'), refused.get('authority_status')), refused)
+        self.assertIn('needs (%s)' % SCORE_WRITE_STANDINGS, refused['stderr'])
 
 
 if __name__ == '__main__':
