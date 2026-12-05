@@ -1510,12 +1510,13 @@ def _enrich_coordinator_lanes_wake(lanes_payload, authority_state, wake_status_r
     import wake_status
     store = wake_status.WakeStatusStore(wake_status_root)
     ctx = wake_context if isinstance(wake_context, dict) else {}
+    has_service_writes = isinstance(wake_context, dict) and isinstance(wake_context.get('last_write_at'), dict)
     wall_now = time.time()
     expiry_now = ctx.get('now') if http_authority._finite_clock(ctx.get('now')) else wall_now
     raw_now = ctx.get('raw_now') if http_authority._finite_clock(ctx.get('raw_now')) else wall_now
     credential_ttl = (ctx.get('credential_ttl')
                       if http_authority._finite_clock(ctx.get('credential_ttl')) else (30 * 86400))
-    raw_writes = ctx.get('last_write_at') if isinstance(ctx.get('last_write_at'), dict) else {}
+    raw_writes = ctx.get('last_write_at') if has_service_writes else {}
     writes = {k: v for k, v in raw_writes.items() if isinstance(k, str) and isinstance(v, str)}
     creds_all = (authority_state.get('credentials') or {}).values() if isinstance(authority_state.get('credentials'), dict) else ()
     changed = False
@@ -1558,7 +1559,12 @@ def _enrich_coordinator_lanes_wake(lanes_payload, authority_state, wake_status_r
             'last_seen_at': rec.get('last_seen_at'),
             'credentials': creds,
         }
-        has_act = any(isinstance(e, dict) and e.get('whose_move') in ('holder', 'you') for e in (row.get('held') or []))
+        # Rule 6 (server-detected copilot-no-response) depends on the HTTP service's in-memory
+        # last_write_at map; without wake_context (CLI wait), skip rule 6 while keeping rules 1-5
+        # (disabled, key deadlines, explicit Bridge reasons, watch-off, auto-wake-disabled, heartbeat).
+        has_act = has_service_writes and any(
+            isinstance(e, dict) and e.get('whose_move') in ('holder', 'you') for e in (row.get('held') or [])
+        )
         ev = wake_status.evaluate(
             snap, sidecar, now=raw_now, has_actionable_work=has_act,
             last_write_at=writes.get(actor),

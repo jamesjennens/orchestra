@@ -2732,6 +2732,55 @@ class WakePathR13HttpTests(ServerHarness):
             )
             self.assertIs(True, out_w3['items'][0].get('agent_not_awake'))
             self.assertEqual('no-working-credential', out_w3['items'][0].get('wake_reason'))
+            # R16 (Opus R15-S1): without wake_context (CLI wait), skip rule 6 (copilot-no-response)
+            # while keeping rules 1-5 (keys, explicit Bridge reasons, heartbeat-missing)
+            now_wall = time.time()
+            wake_wall_iso = datetime.fromtimestamp(now_wall - 20 * 60, tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+            seen_wall_iso = datetime.fromtimestamp(now_wall, tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+            store.write('ag-1', {
+                'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+                'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 6,
+                'poll_seconds': 30, 'status': 'awake', 'reason': None,
+                'last_wake_at': wake_wall_iso, 'last_wake_fp': 'deadbeef01234567', 'last_tool_at': None,
+            }, now=now_wall)
+            auth_cli_live = {
+                'agents': {'ag-1': {'id': 'ag-1', 'enabled': True, 'last_seen_at': seen_wall_iso}},
+                'credentials': {'c1': {
+                    'id': 'c-cli-live', 'agent_id': 'ag-1', 'revoked': False,
+                    'expires_at': now_wall + 3600, 'agent_raw_expires_at': now_wall + 3600,
+                }},
+            }
+            out_cli_p2 = work._enrich_coordinator_lanes_wake(board, auth_cli_live, root, wake_context=None)
+            self.assertFalse(out_cli_p2['items'][0].get('agent_not_awake'))
+            # Rules 1-5 still fire without wake_context: W3 expired raw key (using real time.time())
+            auth_cli_dead = {
+                'agents': {'ag-1': {'id': 'ag-1', 'enabled': True, 'last_seen_at': seen_wall_iso}},
+                'credentials': {'c1': {
+                    'id': 'c-cli-dead', 'agent_id': 'ag-1', 'revoked': False,
+                    'expires_at': now_wall + 3600, 'agent_raw_expires_at': now_wall - 60,
+                }},
+            }
+            out_cli_key = work._enrich_coordinator_lanes_wake(board, auth_cli_dead, root, wake_context=None)
+            self.assertIs(True, out_cli_key['items'][0].get('agent_not_awake'))
+            self.assertEqual('no-working-credential', out_cli_key['items'][0].get('wake_reason'))
+            # Heartbeat-missing (Rule 5) still fires without wake_context
+            stale_iso = datetime.fromtimestamp(now_wall - 30 * 60, tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+            store.write('ag-1', {
+                'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+                'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 6,
+                'poll_seconds': 30, 'status': 'awake', 'reason': None,
+                'last_wake_at': stale_iso, 'last_wake_fp': 'deadbeef01234567', 'last_tool_at': None,
+            }, now=now_wall - 30 * 60)
+            auth_cli_stale = {
+                'agents': {'ag-1': {'id': 'ag-1', 'enabled': True, 'last_seen_at': stale_iso}},
+                'credentials': {'c1': {
+                    'id': 'c-cli-live', 'agent_id': 'ag-1', 'revoked': False,
+                    'expires_at': now_wall + 3600, 'agent_raw_expires_at': now_wall + 3600,
+                }},
+            }
+            out_cli_hb = work._enrich_coordinator_lanes_wake(board, auth_cli_stale, root, wake_context=None)
+            self.assertIs(True, out_cli_hb['items'][0].get('agent_not_awake'))
+            self.assertEqual('heartbeat-missing', out_cli_hb['items'][0].get('wake_reason'))
 
 
 import test_coordinator_grant_real as _native_grant
@@ -2849,6 +2898,46 @@ class WakePathR15NativeCoordinatorWaitTests(_native_grant.RealStackTests):
         na = [r for r in (data['triggers'].get('agent-not-awake') or []) if r.get('actor') == w_actor]
         self.assertEqual(1, len(na), data['triggers'])
         self.assertEqual('no-working-credential', na[0].get('reason'))
+
+    def test_r16_cli_wait_without_wake_context_equals_http_on_p2_and_keeps_explicit_reasons(self):
+        """Opus R15-S1: CLI coordinator wait (without wake_context) equals HTTP coordinator wait
+        on P2 (a curl/HTTP writer after its wake) instead of falsely firing rule 6, while still
+        reporting explicit Bridge reasons (e.g. watch-off) and keeping ONE endpoint read per wait."""
+        from http_auth import authority_request
+        from http_authority import CAP_COORDINATE
+
+        w_tok, _cid, w_aid, w_actor, task, _wake_iso = self._make_bridge_worker('KestrelR16')
+        c = self.request('POST', f'{self.tasks}/{task}/comments', {'text': 'CLI/curl progress update'}, token=w_tok)
+        self.assertEqual(201, c.status, c.data)
+        self.assertIn(w_aid, self.service.__dict__.get('_agent_last_write_at') or {})
+
+        http_data = self._coord_wait_one_read()
+        cli_data = self.backend._checked(self.backend._endpoint(
+            'wait', 'pp', self.agent_actor, ['--coordinator', '--idle-minutes', '15'],
+            authority=authority_request(self.service.authenticate(self.agent), 'pp', CAP_COORDINATE,
+                                        now=self.service._expiry_now())), reading=True)
+        self.assertEqual([], [r for r in (http_data['triggers'].get('agent-not-awake') or []) if r.get('actor') == w_actor])
+        self.assertEqual(http_data['triggers'], cli_data['triggers'])
+        self.assertEqual(http_data['fingerprint'], cli_data['fingerprint'])
+
+        # Explicit Bridge reason (Rule 2/3) STILL fires on CLI wait without wake_context
+        r_off = self.request('POST', '/v1/agents/me/wake-status', {
+            'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+            'watching': False, 'on_work': 'submit', 'max_wakes_per_hour': 6,
+            'poll_seconds': 30, 'status': 'not-awake', 'reason': 'watch-off',
+            'last_wake_at': None, 'last_wake_fp': None, 'last_tool_at': None,
+        }, token=w_tok)
+        self.assertEqual(200, r_off.status, r_off.data)
+        http_off = self._coord_wait_one_read()
+        cli_off = self.backend._checked(self.backend._endpoint(
+            'wait', 'pp', self.agent_actor, ['--coordinator', '--idle-minutes', '15'],
+            authority=authority_request(self.service.authenticate(self.agent), 'pp', CAP_COORDINATE,
+                                        now=self.service._expiry_now())), reading=True)
+        cli_na = [r for r in (cli_off['triggers'].get('agent-not-awake') or []) if r.get('actor') == w_actor]
+        self.assertEqual(1, len(cli_na), cli_off['triggers'])
+        self.assertEqual('watch-off', cli_na[0].get('reason'))
+        self.assertEqual(http_off['triggers'], cli_off['triggers'])
+        self.assertEqual(http_off['fingerprint'], cli_off['fingerprint'])
 
 
 if __name__ == '__main__':
