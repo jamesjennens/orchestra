@@ -367,7 +367,7 @@ class WakeCarrierTests(CarrierCase):
 
     def test_a_silent_recipients_full_quota_does_not_block_another_carriers_lease(self):
         import wake_delivery
-        inbox, _, carl = self.enrolled()
+        inbox, silent_carrier, carl = self.enrolled()
         _, carrier, dave = self.enrolled('dave')
         with mock.patch.object(wake_delivery, 'MAX_REQUESTS', 1):
             # The owner has read attention. Carl's carrier has never read its feed.
@@ -376,10 +376,26 @@ class WakeCarrierTests(CarrierCase):
             self.assertEqual(200, attention.status, attention.data)
             [silent] = list(self.service.state['wake_requests'].values())
             self.assertEqual((carl, 'pending'), (silent['recipient'], silent['state']))
+            deferred = self.claimed('carl')
             active = self.accept_wake(inbox, carrier, dave)
             rows = self.service.state['wake_requests']
             self.assertEqual('accepted', rows[active['id']]['state'])
             self.assertEqual('pending', rows[silent['id']]['state'])
+            self.assertNotIn(deferred, {row['task'] for row in rows.values()})
+
+            attention = self.request('GET', '/v1/projects/%s/attention' % self.project, token=self.tokens['carl'])
+            self.assertEqual(200, attention.status, attention.data)
+            self.assertEqual('Wake receipt quota exhausted', attention.data['wake_error'])
+            capped = self.request('GET', inbox, token=silent_carrier)
+            self.assertEqual(200, capped.status, capped.data)
+            self.assertFalse(capped.data['complete'])
+            self.assertEqual([silent['id']], [item['id'] for item in capped.data['items']])
+            first = self.accept_wake(inbox, silent_carrier, carl)
+            self.assertEqual(silent['id'], first['id'])
+            current = self.request('GET', inbox, token=silent_carrier)
+            self.assertEqual(200, current.status, current.data)
+            self.assertTrue(current.data['complete'])
+            self.assertEqual([deferred], [item['task'] for item in current.data['items']])
 
     def test_offered_and_backoff_pending_feeds_keep_the_active_cadence(self):
         import wake_delivery
@@ -445,8 +461,8 @@ class WakeCarrierTests(CarrierCase):
                 mock.patch.object(self.service, '_now', return_value=row['accepted_at']):
             attention = self.request('GET', '/v1/projects/%s/attention' % self.project, token=self.tokens['carl'])
         self.assertEqual(200, attention.status, attention.data)
-        [issue] = [item for item in attention.data['wake_issues'] if item['id'] == accepted['id']]
-        self.assertEqual('first-write-missing', issue['issue'])
+        issues = [item['issue'] for item in attention.data['wake_issues'] if item['id'] == accepted['id']]
+        self.assertEqual(['first-write-missing'], issues)
 
     def test_first_write_uses_the_expiry_clock(self):
         inbox, secret, recipient = self.enrolled()
