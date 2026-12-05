@@ -58,6 +58,14 @@ class ResolveTests(unittest.TestCase):
         self.assertFalse(picked['resolved'])
         self.assertEqual('w1', picked['actor'])
 
+    def test_reserved_http_ids_are_never_display_name_aliases(self):
+        for value in ('usr_0123456789abcdef', 'agent_0123456789abcdef',
+                      'agent_0123456789abcdef/label'):
+            with self.subTest(value=value):
+                entries = roster() + [{'actor': OTHER, 'name': value, 'kind': 'session'}]
+                with self.assertRaises(assignee_names.NameRefusal):
+                    assignee_names.resolve(value, entries)
+
     def test_unique_display_name_resolves_and_says_so(self):
         picked = assignee_names.resolve('jj-vscode-1', roster())
         self.assertTrue(picked['resolved'])

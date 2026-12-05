@@ -226,6 +226,20 @@ class NativeLifecycleTests(fixture.RealBdLabelAliasTests):
                 self.no_write(['update', fact['id'], *flags],
                               regex=sentence)
 
+    def test_event_assignee_refusal_precedes_an_unreadable_roster(self):
+        target = self.target()
+        result = self.bd('set-state', target, 'deployed=failed', '--json')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        event = next(row for row in self.export_rows() if row.get('issue_type') == 'event' and
+                     row.get('title') == 'State change: deployed → failed' and
+                     any(d.get('depends_on_id') == target for d in row.get('dependencies', [])))
+        with mock.patch.object(endpoint, '_assignment_rosters', return_value=([], None)) as roster:
+            for assignee in ('unknown-worker', 'agent_0123456789abcdef'):
+                with self.subTest(assignee=assignee):
+                    self.no_write(['update', event['id'], '--assignee=' + assignee],
+                                  regex='editing a lifecycle event')
+            roster.assert_not_called()
+
     def test_status_defer_persistent_and_creation_references_preserve_fact_visibility(self):
         import lifecycle
         import raw_lifecycle

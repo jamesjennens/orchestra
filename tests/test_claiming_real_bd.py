@@ -283,10 +283,14 @@ class ClaimingRealBdTests(held.Members, fixes.Harness, rb.RealBdLabelAliasTests)
 
     def test_an_operator_may_still_hand_work_out_under_assigned(self):
         # B1: the host operator allowlist keeps its hand-out power.
+        deployment = self.root / 'deployment.private.json'
+        original = deployment.read_bytes()
+        self.addCleanup(deployment.write_bytes, original)
+        configured = dict(json.loads(original), http_state=str(self.store.path))
+        deployment.write_text(json.dumps(configured), encoding='utf-8')
         task = self.new('operator hand-out')
         self.assertEqual(200, self.set_claiming('alex', 'assigned').status)
-        # An actor that has already acted here: the operator's value is resolved, not
-        # rewritten, exactly as the assignment-time resolver requires (.333).
+        # The host operator checks the exact web account against the service's live roster.
         answer = self.host(['update', task, '--assignee', self.ids['alex'], '--json'],
                            actor='session-operator')
         self.assertEqual(0, answer['returncode'], answer)

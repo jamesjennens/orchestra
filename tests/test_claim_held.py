@@ -18,6 +18,7 @@ import os
 import sys
 import threading
 import unittest
+import uuid
 from pathlib import Path
 from unittest import mock
 
@@ -267,7 +268,7 @@ class RealStackTests(Members, fixes.Harness, rb.RealBdLabelAliasTests):
 
     def test_the_other_claim_paths(self):
         """The host client's claim is bd's own and was never the hole; a plain update on the host route
-        still reassigns, which is the coordinator's explicit action and is not changed here."""
+        still reassigns to a registered actor as an explicit coordinator action."""
         held = self.new('held')
         self.assertEqual(200, self.claim('casey', held).status)
         closed = self.new('closed')
@@ -275,9 +276,20 @@ class RealStackTests(Members, fixes.Harness, rb.RealBdLabelAliasTests):
 
         def host(actor, args):
             return rb.endpoint.execute(self.root, {'project': 'pp', 'actor': actor, 'action': 'bd', 'args': args, 'attachments': {}})
-        taken = host('session-worker', ['update', held, '--claim', '--json'])
+        registry = self.root / 'projects' / 'pp' / '.sessions.json'
+        if registry.is_file():
+            self.addCleanup(registry.write_bytes, registry.read_bytes())
+        else:
+            self.addCleanup(registry.unlink, missing_ok=True)
+        registered = rb.endpoint.execute(self.root, {
+            'project': 'pp', 'actor': 'claim-fixture', 'action': 'session',
+            'args': ['register', '--name', 'Registered claim worker', '--request-id', str(uuid.uuid4())],
+        })
+        self.assertEqual(0, registered['returncode'], registered)
+        worker = json.loads(registered['stdout'])['session']['actor']
+        taken = host(worker, ['update', held, '--claim', '--json'])
         self.assertEqual((2, CLAIMED), (taken['returncode'], taken.get('refused')), taken)
-        reopened = host('session-worker', ['update', closed, '--claim', '--json'])
+        reopened = host(worker, ['update', closed, '--claim', '--json'])
         self.assertEqual((2, NOT_CLAIMABLE), (reopened['returncode'], reopened.get('refused')), reopened)
         self.assertEqual((('in_progress', self.ids['casey']), ('closed', None)), (self.bd_row(held), self.bd_row(closed)))
         # A worker credential and an agent claim through the same route and are refused the same way.
@@ -289,10 +301,10 @@ class RealStackTests(Members, fixes.Harness, rb.RealBdLabelAliasTests):
         self.assertEqual(('in_progress', 'worker-a'), self.bd_row(free))
         named = self.claim('drew', free)
         self.assertEqual((409, 'Task is already claimed by worker-a'), (named.status, message(named)))
-        # The explicit reassignment on the host route, as it was.
-        moved = host('session-coordinator', ['update', held, '--status', 'in_progress', '--assignee', 'session-worker', '--json'])
+        # The explicit host reassignment names an actor known to the native roster.
+        moved = host('session-coordinator', ['update', held, '--status', 'in_progress', '--assignee', worker, '--json'])
         self.assertEqual(0, moved['returncode'], moved)
-        self.assertEqual(('in_progress', 'session-worker'), self.bd_row(held))
+        self.assertEqual(('in_progress', worker), self.bd_row(held))
 
 
 class StubCase(Members, fixes.EndpointCase):

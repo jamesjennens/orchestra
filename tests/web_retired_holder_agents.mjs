@@ -64,9 +64,15 @@ async function settle() {
   }
 }
 
-const agentBlock = (page, name) =>
-  page.all((e) => e.tagName === 'DIV' && e.attributes['data-agent'])
+// kittrial-5bb.630 J2: an agent's card is in its side panel, one agent at a time; opening it (the row's name button) is
+// synchronous, so the lookup opens the named agent's panel first.
+const agentBlock = (page, name) => {
+  const b = page.all((e) => e.tagName === 'BUTTON' && e.attributes['data-open-row'] !== undefined && e.textContent === name)[0];
+  if (b && b.attributes['aria-expanded'] !== 'true') b.dispatch('click');
+  return page.all((e) => e.tagName === 'DIV' && e.attributes['data-agent'])
     .find((e) => e.all((x) => x.tagName === 'H3')[0].textContent === name);
+};
+async function openRows() { await settle(); }
 
 const actionBtn = (root, action) =>
   root ? root.all((e) => e.tagName === 'BUTTON' && e.attributes['data-action'] === action)[0] : null;
@@ -99,6 +105,7 @@ const out = {};
   };
   const otherPage = await agentsView.list(fakeOtherCtx);
   await settle();
+  await openRows(otherPage);
   const foreignBlock = agentBlock(otherPage, 'ForeignAgent');
   out.nonOwnerHasDisable = Boolean(actionBtn(foreignBlock, 'disable-agent'));
   out.nonOwnerHasRelease = Boolean(actionBtn(foreignBlock, 'release-claims'));
@@ -108,6 +115,7 @@ const out = {};
 const page = await agentsView.list(ownerCtx);
 document.body.append(page);
 await settle();
+await openRows(page);
 
 const declineBlock1 = agentBlock(page, 'DeclineAgent');
 out.ownerHasDisableInitially = Boolean(actionBtn(declineBlock1, 'disable-agent'));

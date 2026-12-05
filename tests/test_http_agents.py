@@ -2279,7 +2279,12 @@ class AgentsPageTests(RenewalScopeTests):
         self.assertEqual(0, done.returncode, done.stderr[-3000:])
         seen = json.loads(done.stdout.strip().splitlines()[-1])
         first = seen['first']
-        self.assertEqual([{'limit': 20, 'cursor': None, 'unconfirmed': 'false'}], seen['pagedOwnerRequests'])
+        # .596: one agents request per page. kittrial-5bb.636: at the route's maximum page, 100 (it was 20).
+        # kittrial-5bb.630: no Previous/Next; the page follows next_cursor until it ends (the stub has two pages).
+        self.assertEqual([{'limit': 100, 'cursor': None, 'unconfirmed': 'false'},
+                          {'limit': 100, 'cursor': 'later', 'unconfirmed': 'false'}], seen['pagedOwnerRequests'])
+        self.assertEqual(['agent_synthetic', 'agent_synthetic_2'], seen['pagedOwnerRows'])
+        self.assertEqual('2 agents', seen['pagedOwnerCount'])
         self.assertEqual(0, seen['pagedOwnerMineFilter'])
         # kittrial-5bb.511: machine and notes are the owner's; empty fields show nothing; Notes is
         # a single-line input with the required hint; the folder form sends only changes, clears
@@ -2395,16 +2400,21 @@ class AgentsPageTests(RenewalScopeTests):
         self.assertEqual((seen['afterWiden']['scopes'], seen['afterWiden']['differ']), ('read tasks', '1'))
         self.assertIn('1 working credential allows something else than that.', seen['afterWiden']['line'])
         # 6. A superuser: what the agent does not have cannot be ticked, and is not sent when it is.
-        # kittrial-5bb.561 r2: Mine is the default (read from the DOM, not hard-coded): under
-        # Mine the other owner's row is hidden; All shows every row. The scope checks run
-        # on the All view, so they see the rows.
+        # kittrial-5bb.561 r2: under Mine the other owner's row is hidden; All shows every row (read from the DOM,
+        # not hard-coded). kittrial-5bb.636: All is the default, and shows what All shows after the click; Mine is
+        # one click away. The scope checks run on the All view, so they see the rows.
+        self.assertEqual(seen['allPressedByDefault'], 'true')
+        self.assertEqual(seen['adminShownByDefault'], seen['adminShownUnderAll'])
+        self.assertTrue(seen['adminShownByDefault'])
         self.assertEqual(seen['mineFilterShownToSuperuser'], 1)
         self.assertEqual(seen['pressedMineOnly'], 'true')
         self.assertEqual(seen['pressedAllOnly'], 'true')
         self.assertTrue(seen['kestrelHiddenUnderMine'])
         self.assertTrue(seen['wrenHiddenUnderMine'])
         self.assertEqual(seen['mineShownUnderMine'], [])
-        self.assertIn('on this page of', seen['mineCountLine'])
+        # kittrial-5bb.630: the count line is "S of N agents shown" with the hiding reason, not "on this page of".
+        self.assertIn('0 of 4 agents shown', seen['mineCountLine'])
+        self.assertIn('hidden by the Owner filter (Mine)', seen['mineCountLine'])
         self.assertEqual(seen['mineDefaultChoice'], 'Mine')
         self.assertTrue(seen['adminAfterAllShowsWren'])
         self.assertTrue(any(name.startswith('agent_') for name in seen['adminShownUnderAll']))

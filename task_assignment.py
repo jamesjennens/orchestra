@@ -42,7 +42,7 @@ def _reason(value, *, stored=False):
         raise ValueError('Assignment reason must be valid UTF-8 text') from exc
 
 
-def validate_request(payload, task=None, *, stored=False):
+def validate_request(payload, task=None, *, stored=False, resolve_assignee=False):
     if not isinstance(payload, dict) or set(payload) != REQUEST_FIELDS:
         raise ValueError('Assignment requires its exact closed field set')
     if type(payload['schema_version']) is not int or payload['schema_version'] != 1:
@@ -53,7 +53,13 @@ def validate_request(payload, task=None, *, stored=False):
         raise ValueError('Assignment task differs from the addressed task')
     _actor(payload['operation_id'], 'operation_id')
     _actor(payload['expected_assignee'], 'expected_assignee', nullable=True)
-    _actor(payload['assignee'], 'assignee', nullable=True)
+    assignee = payload['assignee']
+    if resolve_assignee and assignee is not None:
+        if (not isinstance(assignee, str) or not assignee.strip()
+                or len(assignee) > 120 or not assignee.isprintable()):
+            raise ValueError('Assignee must be an actor id or a display name of at most 120 printable characters')
+    else:
+        _actor(assignee, 'assignee', nullable=True)
     _reason(payload['reason'], stored=stored)
     for key in ('allow_pending_review', 'allow_held_slot'):
         if type(payload[key]) is not bool:

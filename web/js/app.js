@@ -22,6 +22,7 @@ import * as designs from './views/designs.js';
 import * as trace from './views/trace.js';
 import * as invites from './views/invites.js';
 import * as standards from './views/standards.js';
+import * as waitingView from './views/waiting.js';
 
 // Route name -> view. Patterns live in routes.js (shared ID pattern, testable).
 const VIEWS = {
@@ -29,12 +30,22 @@ const VIEWS = {
   project: project.overview, reviews: project.reviews, standards: standards.page, releases: releases.page, feedback: project.feedback, people: project.people, projectAgents: project.projectAgents, settings: project.settings, setup: setup.page, handover: handover.page, notes: notes.page, program: program.page, how: how.page,
   newTask: task.create, task: task.detail,
   lanes: project.lanesPage,
+  waiting: waitingView.waitingPage,
   requirements: reqs.brd, requirement: reqs.requirement, decisions: reqs.decisions, decision: reqs.decision, record: reqs.record,
   records: records.page, referenceRecord: records.referencePage, capabilityRecord: records.capabilityPage,
   designPage: designs.page, tracePage: trace.page,
   rooms: rooms.list, room: rooms.detail,
   users: admin.users, account: admin.account,
 };
+
+// The signed-in person in the rail. Every field falls back or is left out (kittrial-5bb.630 J5): an account with no
+// display name shows its username; one with neither says "Signed in", with no '?' avatar and no bare '@'.
+function whoBox(me) {
+  const name = (me && (me.display_name || me.username)) || null;
+  const role = me && me.superuser ? 'Superuser' : me && me.username ? me.username : null;
+  return h('div', { class: 'who' }, name ? h('span', { class: 'avatar', 'aria-hidden': 'true' }, initials(name)) : null,
+    h('div', { style: null }, h('div', { class: 'who-name' }, name || 'Signed in'), role ? h('div', { class: 'small muted' }, role) : null));
+}
 
 export async function start(root, options = {}) {
   const transport = options.transport || fetchTransport;
@@ -188,6 +199,7 @@ export async function start(root, options = {}) {
       ctx.features.records && ['decisions', 'Decisions'],
       ['rooms', 'Rooms'],
       ['lanes', 'Lanes'],
+      ['waiting', 'Waiting'],
       // kittrial-5bb.453: only on a project with an accepted program.area side (the server's cached flag).
       program.showsProgram(proj) && ['program', 'Program'],
       ['feedback', 'Orchestra feedback'],
@@ -254,8 +266,7 @@ export async function start(root, options = {}) {
           h('span', { class: 'rail-label' }, 'Administration'),
           link('/admin/users', 'People & access')) : null,
         h('div', { class: 'rail-foot' },
-          h('div', { class: 'who' }, h('span', { class: 'avatar', 'aria-hidden': 'true' }, initials(ctx.me.display_name)),
-            h('div', { style: null }, h('div', { class: 'who-name' }, ctx.me.display_name), h('div', { class: 'small muted' }, ctx.me.superuser ? 'Superuser' : (ctx.me.username || '')))),
+          whoBox(ctx.me),
           h('div', { class: 'actions' },
             h('a', { class: 'btn', href: ctx.href('/account') }, 'Account'),
             h('button', { type: 'button', onclick: ctx.signOut }, 'Sign out')))),

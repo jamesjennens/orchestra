@@ -38,7 +38,7 @@ from coordination import is_merge_slot, merge_slot_sentence
 from render import render
 from lifecycle import apply_native
 from version import report
-from reserved_comments import (attachment_value_refusal, bd_flag_values, carries_record_label,
+from reserved_comments import (attachment_value_refusal, bd_flag_value_slots, bd_flag_values, carries_record_label,
                                check_raw_request, comment_target, expand_bd_attachments,
                                first_reserved_label, is_record_anchor, label_guard_request,
                                operator_only_in_args, raw_file_flag_in_args,
@@ -842,24 +842,19 @@ def reserved_actors(root,path,rows=False,own=()):
     return names
 
 def assignee_identities(root,path,authority_config=None,web_state=True):
-    """The identities an assignee display name may be resolved against (kittrial-5bb.333).
+    """Read the identities available for display labels and operator reports.
 
     ``{'entries': [{'actor', 'name', 'kind'}, ...], 'complete': bool}``. The project's
     session registry is always read. When ``web_state`` is true and the live authority
     document is readable -- the service store the HTTP service already passes, else the
     installation's default ``http-state.json`` -- the accounts, agents and worker
-    credentials of this project are added. This list is consulted ONLY when a new
-    assignment is written, never to interpret a stored row.
+    credentials of this project are added. A failed web read leaves native session labels.
     """
-    entries=[]
     try:
         from sessions import read_registry
         registry=read_registry(path)
     except (ValueError,OSError):
         registry=None
-    for record in ((registry or {}).get('records') or {}).values():
-        if isinstance(record,dict):
-            entries.append({'actor':record.get('actor'),'name':record.get('name'),'kind':'session'})
     state=None
     if web_state:
         store=authority_config.store if authority_config is not None else (root/'http-state.json')
@@ -868,9 +863,15 @@ def assignee_identities(root,path,authority_config=None,web_state=True):
             state=http_authority.read_state(store)
         except Exception:                # absent, unreadable or unsupported: sessions only
             state=None
-    complete=isinstance(state,dict)
-    if complete:
-        project=path.name
+    return {'entries': _assignee_identity_entries(path.name, registry, state),
+            'complete': isinstance(state, dict)}
+
+def _assignee_identity_entries(project, registry, state, *, include_ineligible=False):
+    """Collect project identities for exact ids and display-name collision checks."""
+    entries = [{'actor': record.get('actor'), 'name': record.get('name'), 'kind': 'session'}
+               for record in ((registry or {}).get('records') or {}).values()
+               if isinstance(record, dict)]
+    if isinstance(state, dict):
         members=(state.get('memberships') or {}).get(project) or {}
         for user_id,user in (state.get('users') or {}).items():
             if isinstance(user,dict) and (user_id in members or user.get('superuser')):
@@ -880,17 +881,19 @@ def assignee_identities(root,path,authority_config=None,web_state=True):
         for agent_id,agent in (state.get('agents') or {}).items():
             if not isinstance(agent,dict):
                 continue
-            if agent.get('enabled',True) and (agent.get('owner') in members
-                                              or project in (agent.get('projects') or [])):
+            in_project = project in (agent.get('projects') or [])
+            if not in_project and (include_ineligible or agent.get('owner') not in members):
+                continue
+            if include_ineligible or agent.get('enabled', True):
                 entries.append({'actor':agent_id,'name':agent.get('name'),'kind':'agent'})
         for credential in (state.get('credentials') or {}).values():
             if not isinstance(credential,dict) or credential.get('agent_id'):
                 continue
-            if credential.get('project_id')!=project or credential.get('revoked'):
+            if credential.get('project_id') != project or (credential.get('revoked') and not include_ineligible):
                 continue
             entries.append({'actor':credential.get('actor') or credential.get('user_id'),
                             'name':credential.get('name'),'kind':'worker'})
-    return {'entries':entries,'complete':complete}
+    return entries
 
 def assignee_display_names(root,path,authority_config=None):
     """``{actor id: display name}`` for LABELS only (kittrial-5bb.333).
@@ -921,7 +924,48 @@ def _assignee_export_rows(root,path):
         raise ValueError('the project rows could not be read completely')
     return rows
 
-def assignee_name_index(root,path,authority_config=None,rows=None,web_state=True):
+_WEB_ASSIGNMENT_ROSTER_UNAVAILABLE = ('The assignee cannot be checked because the web roster could not be read. '
+                                      'Use a known native actor id or retry when the roster is available. '
+                                      'Nothing was assigned.')
+
+def _assignment_rosters(root, path, authority_config, *, now=None):
+    """Return collision candidates and the eligible targets from one project snapshot."""
+    from admin import resolve_http_state_path
+    from http_authority import AuthorityDenied, CAP_TASKS, read_state
+    from sessions import read_registry
+    from task_assignment import AssignmentError, eligible_roster, standing_allowed
+
+    try:
+        registry = read_registry(path)
+    except (ValueError, OSError):
+        raise AssignmentError(503, 'The project session roster cannot be read. Nothing was assigned.') from None
+    native_route = authority_config is None
+    try:
+        if native_route:
+            store, _ = resolve_http_state_path(root, strict=True)
+            if store is None:
+                return _assignee_identity_entries(path.name, registry, None), None
+            authority_config = AuthorityConfig(str(store))
+        state = read_state(authority_config.store)
+    except (AuthorityDenied, OSError, ValueError, RecursionError):
+        raise AssignmentError(503, _WEB_ASSIGNMENT_ROSTER_UNAVAILABLE) from None
+
+    project = path.name
+    projects = state.get('projects')
+    if native_route and isinstance(projects, dict) and project not in projects:
+        return _assignee_identity_entries(project, registry, None), None
+
+    def worker_allowed(target, credential_id, credential):
+        target_request = {'project': project, 'actor': target, 'authority': {
+            'via': 'credential', 'user_id': credential.get('user_id'),
+            'credential_id': credential_id, 'project': project, 'capability': CAP_TASKS}}
+        return standing_allowed(descriptor_actor_denial(
+            target_request, authority_config, lambda rows=False, own=(): reserved_actors(root, path, rows, own)))
+
+    eligible = eligible_roster(state, project, registry, now=now, worker_actor_allowed=worker_allowed)
+    return _assignee_identity_entries(project, registry, state, include_ineligible=True), eligible
+
+def assignee_name_index(root, path, entries):
     """The one assignment-time resolver index.
 
     Every actor that has ever acted in the project -- anything stored as an assignee, an
@@ -931,97 +975,66 @@ def assignee_name_index(root,path,authority_config=None,rows=None,web_state=True
     consults it.
     """
     import assignee_names
-    found=assignee_identities(root,path,authority_config,web_state)
-    if rows is None:
-        rows=_assignee_export_rows(root,path)
     from sessions import used_actors
-    actors={entry.get('actor') for entry in found['entries'] if entry.get('actor')}
-    for row in rows:
+    actors=set()
+    for row in _assignee_export_rows(root, path):
         actors.update(used_actors(row))
-    index=assignee_names.index(found['entries'],actors)
-    index['complete']=found['complete']
-    return index
+    return assignee_names.index(entries, actors)
 
 def _listed_operator(actor,root,path):
     """Whether ``actor`` is a listed operator of this installation (the host assignment case)."""
     from review_workflow import listed_operator_actor, operator_owners
     try:
-        return bool(listed_operator_actor(actor,configured_operators(root),operator_owners(path)))
+        operators = configured_operators(root)
+    except (ValueError,OSError):
+        return False
+    try:
+        return bool(listed_operator_actor(actor,operators,operator_owners(path)))
     except (ValueError,OSError):
         return False
 
-def _resolved_bd_assignee(root,path,actor,authority_config,args):
-    """Resolve one raw ``create``/``update --assignee NAME`` at assignment time, or refuse.
+def _resolved_bd_assignee(root,path,authority_config,args):
+    """Resolve an explicit native create or update assignee before the write.
 
-    Returns ``(argv, note)``. Only the long ``--assignee VALUE`` and ``--assignee=VALUE``
-    spellings are recognised; the short ``-a`` is left to bd. An exact actor id is stored
-    unchanged (that is what stops P5, a listed operator's ``--assignee w1`` being
-    redirected to a session that later registers the name ``w1``); a display name that
-    exactly one identity of this project carries is stored as that identity's actor id.
-
-    Strictness follows the review of kittrial-5bb.333: the web route and a LISTED
-    OPERATOR refuse a value that is neither a known actor nor exactly one identity's
-    display name, before the native write. Any other host caller keeps the pre-.333
-    pass-through: the value is written exactly as given and no roster is read first, so
-    a plain host reassignment costs no extra native call. A value that is a known actor
-    is never rewritten, whoever writes it.
+    Every caller uses the same roster and complete tracker export for exact
+    IDs in history. One export serves all assignee values in a write. An exact
+    eligible ID is stored unchanged, and a unique name must resolve to an
+    eligible actor. Writes with an omitted assignee or only explicit clears
+    skip the roster and export.
     """
-    if not args or args[0] not in ('create','update'):
+    if not args or args[0] not in ('create', 'update'):
         return args,None
-    if not any(token=='--assignee' or token.startswith('--assignee=') for token in args):
+    slots = [(position, offset) for flag, position, offset in bd_flag_value_slots(args)
+             if flag in _ASSIGNEE_FLAGS and args[position][offset:]]
+    if not slots:
         return args,None
     import assignee_names
-    strict=authority_config is not None or _listed_operator(actor,root,path)
-    if not strict:
-        # Other host callers keep the pre-.333 pass-through: the assignment is written
-        # exactly as given, and no roster is read before a plain host reassignment (the
-        # kit-wide endpoint guard counts one native call per mutation; .333 r3).
-        return args,None
+    from http_authority import http_actor_id
+    from task_assignment import AssignmentError
+    entries, roster = _assignment_rosters(root, path, authority_config)
     try:
-        index=assignee_name_index(root,path,authority_config)
+        index=assignee_name_index(root, path, entries)
     except ValueError as error:
-        if not strict:
-            # The old host behaviour is the safe answer when the rows cannot be read: do
-            # not guess a rewrite, and do not block a write that never needed the read.
-            return args,None
         raise ValueError('The assignee cannot be checked against the actors that have acted '
                          'in this project: %s. Nothing was written; write one exact actor id, '
                          'or retry when the project can be read.' % error) from None
     rewritten=list(args)
     notes=[]
-    position=1
-    while position<len(rewritten):
-        token=rewritten[position]
-        if token=='--':
-            break
-        value=None
-        slot=None
-        if token=='--assignee':
-            if position+1>=len(rewritten):
-                break
-            value=rewritten[position+1]
-            slot=position+1
-        elif token.startswith('--assignee='):
-            value=token.partition('=')[2]
-            slot=position
-        if value not in (None,''):
-            picked=None
-            if value in index.get('by_actor',{}):
-                pass                                   # a known actor: never rewritten
-            else:
-                try:
-                    picked=assignee_names.resolve(value,index)
-                except assignee_names.NameRefusal:
-                    # An ambiguous name is refused for anyone: two identities carrying it
-                    # can never be told apart. A miss is refused only where the review
-                    # asked for the strict rule.
-                    if strict or len((index.get('by_name') or {}).get(value) or [])>1:
-                        raise
-                    picked=None
-                if picked is not None and picked['resolved']:
-                    rewritten[slot]=('--assignee='+picked['actor']) if slot==position else picked['actor']
-                    notes.append(picked['sentence'])
-        position+=2 if token=='--assignee' else 1
+    identities = {entry['actor'] for entry in entries}
+    eligible = {entry['actor'] for entry in roster or ()}
+    for position, offset in slots:
+        value = args[position][offset:]
+        known_value = value in index['by_actor'] or value in index['by_name']
+        if roster is None and (http_actor_id(value) is not None or not known_value):
+            raise AssignmentError(503, _WEB_ASSIGNMENT_ROSTER_UNAVAILABLE)
+        picked = assignee_names.resolve(value, index)
+        target = picked['actor']
+        listed_identity = target in identities or http_actor_id(target) is not None
+        if roster is not None and listed_identity and target not in eligible:
+            raise assignee_names.NameRefusal('The target is not currently eligible in this project; nothing was assigned.')
+        if picked['resolved']:
+            rewritten[position] = args[position][:offset] + target
+            notes.append(picked['sentence'])
     return rewritten,(' '.join(notes) if notes else None)
 
 #: The actions that exist only for the web service: they name no existing project.
@@ -1032,7 +1045,7 @@ def _resolved_bd_assignee(root,path,actor,authority_config,args):
 #: may name it.
 SERVICE_ONLY_ACTIONS=('create-project','project-creations','creation-standing','web-merge-slot','web-lifecycle','web-release','web-guidance',
                       'web-standards','assignee-followon','host-coordination','host-projects','assignment-roster','task-assign','task-release',
-                      'task-file','room-decision','delegation','decision-attest','web-switches')
+                      'task-file','room-decision','delegation','decision-attest','web-switches','wait-snooze')
 
 def key_project_refusal(request,key_projects):
     """Refuse, for a key bound to projects, a request that is not for one of them.
@@ -1052,12 +1065,49 @@ def key_project_refusal(request,key_projects):
     if not isinstance(project,str) or project not in key_projects:
         raise ValueError('Unknown/uninitialized project')
 
-def lanes_scope_for(actor,operators,key_principal,owners=None):
+def _ssh_snooze_identity(actor,operators,key_principal,owners=None):
+    """Verify SSH waiting-snooze authority and return ``(verified_actor, verified_principal)``.
+
+    Requires a principal-bound SSH key (``--key-principal``): unbound and project-only keys
+    are refused (403) so a self-declared ``--actor`` can never claim operator standing or
+    evade anti-self-suppression. Verifies that ``actor`` is bound to ``key_principal`` in the
+    project's session ownership map (matching ``key_principal_refusal``) and checks operator
+    standing on that verified actor through ``review_workflow.listed_operator_actor``.
+    """
+    import wait_snooze
+    from review_workflow import listed_operator_actor, owner_map
+    if not isinstance(key_principal, str) or not key_principal:
+        raise wait_snooze.SnoozeRefusal(
+            403, 'A principal-bound SSH key (--key-principal) is required to snooze a wait over SSH. Nothing was written.'
+        )
+    if not isinstance(actor, str) or not actor:
+        raise wait_snooze.SnoozeRefusal(
+            403, 'A verified registered actor is required to snooze a wait over SSH. Nothing was written.'
+        )
+    try:
+        mapping = owner_map(owners)
+    except (ValueError, OSError):
+        raise wait_snooze.SnoozeRefusal(
+            403, 'The project session registry cannot be read to verify SSH snooze identity. Nothing was written.'
+        ) from None
+    if not isinstance(mapping, dict) or mapping.get(actor) != key_principal:
+        raise wait_snooze.SnoozeRefusal(
+            403, 'This SSH key is not bound to actor %s in this project. Nothing was written.' % actor
+        )
+    if not listed_operator_actor(actor, operators, mapping):
+        raise wait_snooze.SnoozeRefusal(
+            403, 'Listed operator authority required to snooze a wait over SSH. Nothing was written.'
+        )
+    return actor, key_principal
+
+
+def lanes_scope_for(actor,operators,key_principal,owners=None,key_projects=None):
     """The lanes read's route isolation (kittrial-5bb.263): ``'all'`` or ``'own'``.
 
-    The host route (no bound key: ``key_principal`` is None) and a key bound to an operator
-    may see every lane; any other bound key is a contributor route and sees only its own
-    lane's row. What counts as an operator is the kit's ONE definition,
+    The host route (no bound key: ``key_principal`` is None and ``key_projects`` is None)
+    and a key bound to an operator may see every lane; a project-only key (``key_projects``
+    set without ``key_principal``) and any other bound key are contributor routes and see
+    only their own lane's row. What counts as an operator is the kit's ONE definition,
     ``review_workflow.listed_operator_actor``: an actor on the installation's operator
     allowlist, or an actor bound to a listed operator's principal (kittrial-5bb.263
     review ``operator-definition-and-web-scope``). ``owners`` is that actor -> principal
@@ -1069,7 +1119,7 @@ def lanes_scope_for(actor,operators,key_principal,owners=None):
     the next.
     """
     if key_principal is None:
-        return 'all'
+        return 'own' if key_projects is not None else 'all'
     from review_workflow import listed_operator_actor
     try:
         allowed=listed_operator_actor(actor,operators,owners)
@@ -1285,8 +1335,8 @@ READ_ONLY_ACTIONS={
     # kittrial-5bb.285: the blocking wait's per-poll read. It is one work read (one export)
     # and nothing is written, so it takes the project lock SHARED like the work read itself.
     'wait':_read_only_always,
-    # kittrial-5bb.598 Slice 1: server-computed open waits, silent lanes, and daily metrics (read-only).
-    'waiting':_read_only_always,
+    # kittrial-5bb.598 Slice 1/2: waiting reads take SHARED lock; waiting snooze takes EXCLUSIVE lock.
+    'waiting':lambda args,operation:not (isinstance(args,list) and bool(args) and args[0]=='snooze'),
     'bd':lambda args,operation:not is_mutating_invocation(args),
     # The integration check (kittrial-5bb.374) is a read with no identity: it must never
     # take the project lock exclusively or write.
@@ -1595,7 +1645,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
     # Host notes repeat registry ownership at the private service before any read/effect.
     # Slot requests bind the block before project, tracker, or authority reads.
     # The shared table is the sole endpoint action/operation capability mapping.
-    if request.get('action') in ('coordinate','web-merge-slot','web-lifecycle','web-release','web-guidance','web-standards','standards','assignee-followon','task-assign','assignment-roster','task-release','task-file','room-decision','delegation','decision-attest'):
+    if request.get('action') in ('coordinate','web-merge-slot','web-lifecycle','web-release','web-guidance','web-standards','standards','assignee-followon','task-assign','assignment-roster','task-release','task-file','room-decision','delegation','decision-attest','wait-snooze'):
         denied=block_mismatch_denial(request,authority_config)
         if denied is not None:return denied
     # Two actions exist only for the web service and name no existing project
@@ -1667,7 +1717,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         if frame is None or authority_config is not None:
             raise ValueError('%s is a framed request: use the client\'s files command over SSH'%action)
         return framed_files(root,path,actor,request,frame)
-    if action in ('handoff','review','work','wait','waiting'):
+    if action in ('handoff','review','work','wait','waiting') and not (action=='waiting' and isinstance(request.get('args'),list) and request.get('args')[:1]==['snooze']):
         from work import execute as work_execute
         args=request.get('args',[])
         if not isinstance(args,list) or any(not isinstance(x,str) or '\0' in x for x in args):raise ValueError('Expected argument list')
@@ -1726,7 +1776,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                 import sessions
                 return sessions.owners(path)
             lanes_owners=load_lanes_owners
-        lanes_scope=lanes_scope_for(actor,operators,key_principal,lanes_owners)
+        lanes_scope=lanes_scope_for(actor,operators,key_principal,lanes_owners,key_projects=key_projects)
         # A caller may ASK for the contributor view of the lanes board (kittrial-5bb.263
         # section 4): the web service calls this endpoint without a bound key, so its own
         # route asks for `own` explicitly when its viewer is neither an owner nor a
@@ -2837,9 +2887,8 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                                authority_config=authority_config,
                                require_authority=require_authority,runner=runner)
     if action in ('assignment-roster','task-assign','task-release'):
-        from http_authority import CAP_COORDINATE, CAP_TASKS, read_state, server_time
-        from task_assignment import AssignmentError, eligible_roster, standing_allowed, validate_request, apply as assignment_apply
-        from sessions import read_registry
+        from http_authority import CAP_COORDINATE, CAP_TASKS, http_actor_id, server_time
+        from task_assignment import AssignmentError, validate_request, apply as assignment_apply
         args=request.get('args', [])
         try:
             payload=None
@@ -2883,7 +2932,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                 if not isinstance(args,list) or len(args)!=1 or not isinstance(args[0],str):
                     raise AssignmentError(422,'Assignment takes one closed JSON request.')
                 payload=record_json.loads(args[0])
-                validate_request(payload)
+                validate_request(payload, resolve_assignee=True)
                 if not request.get('operation_id') or payload['operation_id']!=request['operation_id']:
                     raise AssignmentError(422,'Assignment requires the same stable operation identity in its envelope and body.')
             def assignment_authority():
@@ -2903,17 +2952,8 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                         raise AssignmentError(503 if denied.get('fault') else denied.get('authority_status',403),
                                               'Current assignment caller standing cannot be verified.')
             def roster():
-                state=read_state(authority_config.store)
-                try:registry=read_registry(path)
-                except ValueError:raise AssignmentError(503,'The project session roster cannot be read.') from None
-                def worker_allowed(target,credential_id,credential):
-                    target_request={'project':name,'actor':target,'authority':{
-                        'via':'credential','user_id':credential.get('user_id'),
-                        'credential_id':credential_id,'project':name,'capability':'tasks.write'}}
-                    return standing_allowed(descriptor_actor_denial(target_request,authority_config,
-                                           lambda rows=False,own=():reserved_actors(root,path,rows,own)))
-                return eligible_roster(state,name,registry,now=(request.get('authority') or {}).get('now'),
-                                       worker_actor_allowed=worker_allowed)
+                return _assignment_rosters(root, path, authority_config,
+                                           now=(request.get('authority') or {}).get('now'))
             warnings=[]
             def assignment_run(argv):
                 stdout,said=native.split(native.run(native.argv(root,path,actor,argv),environment(root)))
@@ -2921,7 +2961,8 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                 return stdout
             runner=NativeRunner(assignment_run,project=path)
             def effect():
-                actors={item['actor'] for item in roster()}
+                entries, eligible = roster()
+                actors={item['actor'] for item in eligible}
                 # kittrial-5bb.333: the ONLY place a requested assignee is resolved is here,
                 # when the assignment is written. A value that is already an actor that has
                 # acted in the project is stored unchanged; a display name carried by exactly
@@ -2932,7 +2973,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                     import assignee_names
                     try:
                         picked=assignee_names.resolve(
-                            fields['assignee'],assignee_name_index(root,path,authority_config))
+                            fields['assignee'],assignee_name_index(root, path, entries))
                     except assignee_names.NameRefusal as error:
                         raise AssignmentError(409,str(error)) from None
                     except ValueError as error:
@@ -2940,6 +2981,9 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                                               'actors that have acted in this project: %s. '
                                               'Nothing was assigned.' % error) from None
                     if picked['resolved']:
+                        identity = http_actor_id(actor)
+                        if identity and identity.startswith('agent_') and picked['actor'] == identity:
+                            raise AssignmentError(422, 'Use your exact agent id for self-assignment.')
                         fields['assignee']=picked['actor'];resolution=picked['sentence']
                 result=assignment_apply(fields,actor,runner,path,eligible=lambda target:target in actors,
                                         operators=configured_operators(root),at=server_time(),
@@ -2956,7 +3000,9 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                     # was shared but waited forever.
                     from http_authority import file_lock
                     with file_lock(authority_config.lock, shared=True):
-                        assignment_authority();actors=roster();offset=page['offset'];limit=page['limit']
+                        assignment_authority()
+                        _, actors = roster()
+                        offset=page['offset'];limit=page['limit']
                         result={'schema_version':1,'items':actors[offset:offset+limit],'total':len(actors),
                                 'more':offset+limit<len(actors),'offset':offset,
                                 'note':'Existing project identities only. Assignment grants no access; target eligibility is checked again at the effect.'}
@@ -3457,6 +3503,119 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                                      require_authority=True,runner=runner,identity_check=attest_authority)
             except decision_attest.AttestRefusal as error:
                 return refused(error)
+    if action=='wait-snooze' or (action=='waiting' and isinstance(request.get('args'),list) and request.get('args')[:1]==['snooze']):
+        # Transparent, episode-keyed wait snooze written under the exclusive project lock
+        # (kittrial-5bb.598 Slice 2): writes Kind: wait-snooze-v1 + <project>/.wait-snoozes/.
+        # Serves both HTTP service (`wait-snooze`) and SSH CLI (`waiting snooze TASK ...`)
+        # through ONE canonical `wait_snooze.apply` path.
+        from datetime import datetime, timezone
+        import wait_snooze
+        import waits as waits_mod
+        from http_authority import CAP_COORDINATE, read_state
+        from read_cache import cached_export_rows
+        from reserved_comments import RECORD_ANCHOR_LABELS
+        from lifecycle import host_snapshot
+        from sessions import read_registry
+        is_cli_snooze = (action == 'waiting')
+        run_warnings=[]
+        def snooze_run(argv):
+            stdout,warnings=native.split(native.run(native.argv(root,path,actor,argv),environment(root)))
+            if warnings:run_warnings.append(warnings)
+            return stdout
+        runner=NativeRunner(snooze_run, project=path)
+        def refused(error):
+            out={'returncode':2,'stdout':'','stderr':str(error)+'\n','snooze_status':error.status}
+            if getattr(error,'comment_id',None) is not None:
+                out['comment_id']=error.comment_id
+            return out
+        if is_cli_snooze:
+            try:
+                body=wait_snooze.parse_cli_snooze_args(request.get('args',[]))
+            except wait_snooze.SnoozeRefusal as error:
+                return refused(error)
+        else:
+            body=request.get('payload')
+            if not isinstance(body,dict):
+                return refused(wait_snooze.SnoozeRefusal(422,'Snooze request must be a JSON object. Nothing was written.'))
+        authority=request.get('authority') if isinstance(request.get('authority'),dict) else {}
+        verified_actor = [actor]
+        verified_principal = [None]
+        def snooze_authority():
+            if authority_config is not None or not is_cli_snooze:
+                if not verified_web_authority(request,authority_config,CAP_COORDINATE,name):
+                    raise wait_snooze.SnoozeRefusal(403,'Verified coordinate authority required in this project. Nothing was written.')
+            else:
+                import sessions
+                ops=configured_operators(root)
+                eff_a, eff_p = _ssh_snooze_identity(
+                    actor, ops, key_principal, lambda: sessions.owners(path),
+                )
+                verified_actor[0] = eff_a
+                verified_principal[0] = eff_p
+        def snooze_effect():
+            try:
+                now=datetime.now(timezone.utc)
+                rows=cached_export_rows(root, path, runner)
+                rows=record_json.classify(rows, runner, sorted(RECORD_ANCHOR_LABELS)+['gt:slot'], ['event','gate'])
+                rows=host_snapshot(rows, run=runner, project=path)
+                state=read_state(authority_config.store) if authority_config is not None else None
+                operators=configured_operators(root)
+                reg=read_registry(path)
+                computed=waits_mod.compute_waits(
+                    rows, now=now, project=name, registry=reg, operators=operators,
+                    authority_state=state, journal=path,
+                )
+                req_body=dict(body)
+                target_task=req_body.get('task')
+                target_ep=req_body.get('episode_id')
+                candidates=[w for w in computed['waits']+computed['silent'] if w.get('task')==target_task]
+                if is_cli_snooze and not target_ep:
+                    if len(candidates)==1:
+                        found=candidates[0]
+                        req_body['episode_id']=found['episode_id']
+                    elif len(candidates)>1:
+                        raise wait_snooze.SnoozeRefusal(422,'Multiple open waits exist on %s; pass --episode ID. Nothing was written.'%target_task)
+                    else:
+                        found=None
+                        req_body['episode_id']='missing-episode-id'
+                else:
+                    found=next((w for w in candidates if w.get('episode_id')==target_ep), None)
+                user_id=authority.get('user_id') if isinstance(authority,dict) else None
+                is_human_owner=False
+                if isinstance(authority,dict) and authority.get('via')=='session' and not authority.get('credential_id') and isinstance(state,dict):
+                    members=(state.get('memberships') or {}).get(name) or {}
+                    user_rec=(state.get('users') or {}).get(user_id) or {}
+                    if members.get(user_id)=='owner' or user_rec.get('superuser'):
+                        is_human_owner=True
+                eff_actor = verified_actor[0]
+                eff_display = eff_actor if is_cli_snooze else (request.get('actor_display') or eff_actor)
+                task_comments = next(
+                    (r.get('comments') for r in rows if isinstance(r, dict) and str(r.get('id')) == target_task),
+                    None,
+                )
+                def write_comment(tid, text):
+                    out=runner(['comments','add',tid,text,'--json'])
+                    return wait_snooze.parse_comment_add_id(out)
+                result=wait_snooze.apply(
+                    req_body, actor=eff_actor, actor_display=eff_display,
+                    caller_user_id=user_id, caller_principal=verified_principal[0],
+                    wait_record=found, now=now, journal=path,
+                    resolver=computed['resolver'], authority_state=state, project=name,
+                    is_human_project_owner=is_human_owner, write_comment=write_comment,
+                    task_comments=task_comments,
+                )
+            except wait_snooze.SnoozeRefusal as error:
+                return refused(error)
+            return {'returncode':0,'stdout':json.dumps(result,ensure_ascii=False)+'\n','stderr':warning_text(run_warnings)}
+        with held_coordination_lock(path):
+            try:
+                res=guarded_write(root,request,journal_path(path),snooze_effect,authority_config=authority_config,
+                                  require_authority=not is_cli_snooze,runner=runner,identity_check=snooze_authority)
+            except wait_snooze.SnoozeRefusal as error:
+                return refused(error)
+            if isinstance(res,dict) and res.get('returncode')==2 and 'snooze_status' not in res and isinstance(res.get('records_status'),int):
+                res=dict(res,snooze_status=res['records_status'])
+            return res
     if action=='assignee-followon':
         # The web route's recorded hand-back (kittrial-5bb.343). It runs through the same
         # live-authority boundary every canonical web write uses, and then calls the SAME
@@ -3591,11 +3750,11 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                 from coordination import apply_native as coordinate
                 def create_assignment(args):
                     import assignee_names
+                    _guard_claiming_on_assignment(root,path,actor,authority_config,request,args)
                     try:
-                        resolved,note=_resolved_bd_assignee(root,path,actor,authority_config,args)
+                        resolved,note=_resolved_bd_assignee(root,path,authority_config,args)
                     except assignee_names.NameRefusal as error:
                         raise ValueError('Invalid child assignee: '+str(error)) from None
-                    _guard_claiming_on_assignment(root,path,actor,authority_config,request,resolved)
                     if note:run_warnings.append(note)
                     return resolved
                 result=coordinate(payload,actor,runner,path,operators=coordinate_operators,
@@ -3713,21 +3872,20 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
     with tempfile.TemporaryDirectory(prefix='request-',dir=root) as tmp:
         final=_expand_bd_argv(args,attachments,tmp)
         with held_coordination_lock(path,shared=coordination_lock_shared(request,'bd',args)):
-            # kittrial-5bb.333: a NEW assignment's display name is resolved to the actor id
-            # before bd sees it, and only here. A value that is already an actor that has
-            # acted in this project is left exactly as it is (P5: an operator's
-            # `--assignee w1` must keep w1, not a session that later registers the name w1).
-            final,assignment_note=_resolved_bd_assignee(root,path,actor,authority_config,final)
-            # kittrial-5bb.352 review item B1: under 'assigned' only a coordinator hands
-            # work out, so an assignee spelling on create/update is refused unless the
-            # caller is a listed operator or holds live coordinate authority here. This
-            # is checked BEFORE the guards below (which may read the rows) and uses the
-            # resolved argv, so every spelling the resolver knows is covered.
+            # Refuse assignment on an assigned-mode project before reading the
+            # destination roster. Both checks see the same parsed flag spellings.
             _guard_claiming_on_assignment(root,path,actor,authority_config,request,final)
             # First the rows the write names (an existing id given to create, a write that names
             # none, the merge slot); then the guards that read what those rows carry.
             from review_workflow import listed_operator_actor, operator_owners
-            lifecycle_operators=configured_operators(root)
+            try:
+                lifecycle_operators=configured_operators(root)
+            except (ConfigurationUnreadable,OSError) as error:
+                if configuration_fault(root,error):
+                    # This file is required by the row checks and the assignment roster.
+                    # Preserve the assignment diagnostic if its configuration cannot be read.
+                    _resolved_bd_assignee(root,path,authority_config,final)
+                raise
             lifecycle_guard=args[0] in ('create','update','dep','close','reopen') and not listed_operator_actor(
                 actor, lifecycle_operators)
             def bound_raw_exemption():
@@ -3769,6 +3927,8 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
             denied=_guard_attested_decision(root,path,name,args,actor,authority_config,rows=anchor_rows or None)
             if denied is not None:return denied
             _guard_reserved_labels(root,path,args,actor,attachments=attachments)
+            # Resolve assignments only for writes that passed the row and namespace checks.
+            final,assignment_note=_resolved_bd_assignee(root,path,authority_config,final)
             def bd_dispatch(argv):
                 p=subprocess.run([str(root/'bin/bd'),'--directory',str(path),'--sandbox','--actor',actor,*argv],env=native.bd_env(environment(root)),capture_output=True,text=True,encoding='utf-8',timeout=120)
                 # When bd itself says no, before it writes, that is a refusal and not an outcome
