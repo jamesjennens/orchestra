@@ -125,15 +125,30 @@ class QueueTests(unittest.TestCase):
         self.assertNotEqual(offer['id'], self.request_id)
         self.assertEqual('withdrawn', self.queue.rows[self.request_id]['state'])
 
-    def test_a_full_project_does_not_consume_another_projects_request_quota(self):
+    def test_request_quota_is_independent_per_recipient_and_project(self):
         with mock.patch.object(wake, 'MAX_REQUESTS', 1):
+            blocked = dict(MOVE, source='second-move-for-same-actor')
             another = dict(MOVE, recipient='other-actor', source='other-move')
-            with self.assertRaisesRegex(ValueError, 'quota'):
-                self.queue.observe(PROJECT, {'other-actor'}, [another])
+            offers = self.queue.observe(PROJECT, {RECIPIENT, 'other-actor'}, [MOVE, blocked, another])
+            self.assertEqual({RECIPIENT, 'other-actor'}, {offer['recipient'] for offer in offers})
+            self.assertNotIn(blocked['source'], {row['source'] for row in self.queue.rows.values()})
             move = dict(MOVE, project='second', task='second-1')
             [offer] = self.queue.observe('second', {RECIPIENT}, [move])
         self.assertEqual('second', offer['project'])
         self.assertIn(self.request_id, self.queue.rows)
+
+    def test_heartbeat_writes_once_per_idle_interval(self):
+        key = wake.identity(PROJECT, RECIPIENT, 'heartbeat', None, 'carrier')
+        self.queue.heartbeat(PROJECT, RECIPIENT)
+        self.assertEqual(NOW, self.queue.heartbeats[key])
+        early = wake.Queue(self.state, NOW + wake.IDLE_POLL_SECONDS - 1)
+        early.heartbeat(PROJECT, RECIPIENT)
+        self.assertFalse(early.changed)
+        self.assertEqual(NOW, early.heartbeats[key])
+        due = wake.Queue(self.state, NOW + wake.IDLE_POLL_SECONDS)
+        due.heartbeat(PROJECT, RECIPIENT)
+        self.assertTrue(due.changed)
+        self.assertEqual(NOW + wake.IDLE_POLL_SECONDS, due.heartbeats[key])
 
     def test_old_receipts_are_pruned_across_projects_without_reoffering_a_terminal_move(self):
         lease = self.queue.claim(self.request_id, LANE)
