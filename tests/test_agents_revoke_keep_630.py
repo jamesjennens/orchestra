@@ -154,11 +154,16 @@ class RevokeKeep(agents.AgentHarness):
 
         def probe(service, *args, **kwargs):
             box = {}
-            other = threading.Thread(target=lambda: box.setdefault('took', service.store.lock.acquire(timeout=0.5)))
+
+            def try_lock():
+                # The other thread releases what it took itself (an RLock is released only by its owner).
+                took = service.store.lock.acquire(timeout=0.5)
+                if took:
+                    service.store.lock.release()
+                box['took'] = took
+            other = threading.Thread(target=try_lock)
             other.start()
             other.join(5)
-            if box.get('took'):
-                service.store.lock.release()
             probes.append(box.get('took'))
             return real(service, *args, **kwargs)
         from unittest import mock
