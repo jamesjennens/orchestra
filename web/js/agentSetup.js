@@ -504,25 +504,27 @@ export function externallyWokenBatchedCalls(payload, file) {
   const flags = curlFlags(server, AGENT_CURL_MAX_TIME);
   const safeProjects = (Array.isArray(payload.projects) ? payload.projects : [])
     .filter((p) => typeof p === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(p));
-  const projects = safeProjects.length ? safeProjects : ['PROJECT'];
-  const psGuidance = projects.map((p) => `Write-Output ${psQuote('=== GUIDANCE ' + p + ' ===')}; & curl.exe -fsS ${flags} -K $k ${psQuote(server + '/v1/projects/' + p + '/guidance')}; if ($LASTEXITCODE -ne 0) { return }`).join('; ');
-  const shGuidance = projects.map((p) => `printf '%s\\n' ${shQuote('=== GUIDANCE ' + p + ' ===')} && curl -fsS ${flags} -K "$k" ${shQuote(server + '/v1/projects/' + p + '/guidance')}`).join(' && ');
-  const psCoordWait = coordinating(payload)
-    ? `; Write-Output "\`n=== COORDINATOR WAIT ==="; & curl.exe -fsS ${flags} -K $k ${psQuote(server + '/v1/agents/me/wait?form=coordinator&comments=others')}; if ($LASTEXITCODE -ne 0) { return }`
-    : '';
-  const shCoordWait = coordinating(payload)
-    ? ` && printf '\\n=== COORDINATOR WAIT ===\\n' && curl -fsS ${flags} -K "$k" ${shQuote(server + '/v1/agents/me/wait?form=coordinator&comments=others')}`
-    : '';
-  const psIntake = `& { $k = "${file.powershell}"; ${psGuidance}${psCoordWait}; Write-Output "\`n=== NEXT ==="; & curl.exe -fsS ${flags} -K $k ${psQuote(server + '/v1/agents/me/next')} }`;
-  const shIntake = `( k=${file.posix}; ${shGuidance}${shCoordWait} && printf '\\n=== NEXT ===\\n' && curl -fsS ${flags} -K "$k" ${shQuote(server + '/v1/agents/me/next')} )`;
+  const psParts = safeProjects.map((p) => `Write-Output ${psQuote('=== GUIDANCE ' + p + ' ===')}; & curl.exe -fsS ${flags} -K $k ${psQuote(server + '/v1/projects/' + p + '/guidance')}; if ($LASTEXITCODE -ne 0) { return }`);
+  const shParts = safeProjects.map((p) => `printf '%s\\n' ${shQuote('=== GUIDANCE ' + p + ' ===')} && curl -fsS ${flags} -K "$k" ${shQuote(server + '/v1/projects/' + p + '/guidance')}`);
+  if (coordinating(payload)) {
+    psParts.push(`Write-Output "\`n=== COORDINATOR WAIT ==="; & curl.exe -fsS ${flags} -K $k ${psQuote(server + '/v1/agents/me/wait?form=coordinator&comments=others')}; if ($LASTEXITCODE -ne 0) { return }`);
+    shParts.push(`printf '\\n=== COORDINATOR WAIT ===\\n' && curl -fsS ${flags} -K "$k" ${shQuote(server + '/v1/agents/me/wait?form=coordinator&comments=others')}`);
+  }
+  psParts.push(`Write-Output "\`n=== NEXT ==="; & curl.exe -fsS ${flags} -K $k ${psQuote(server + '/v1/agents/me/next')}`);
+  shParts.push(`printf '\\n=== NEXT ===\\n' && curl -fsS ${flags} -K "$k" ${shQuote(server + '/v1/agents/me/next')}`);
+  const psIntake = `& { $k = "${file.powershell}"; ${psParts.join('; ')} }`;
+  const shIntake = `( k=${file.posix}; ${shParts.join(' && ')} )`;
   const psTask = `& { $k = "${file.powershell}"; Write-Output '=== BRIEF ==='; & curl.exe -fsS ${flags} -K $k ${psQuote(server + '/v1/projects/PROJECT/tasks/TASK/brief')}; if ($LASTEXITCODE -ne 0) { return }; Write-Output "\`n=== HISTORY ==="; & curl.exe -fsS ${flags} -K $k ${psQuote(server + '/v1/projects/PROJECT/tasks/TASK/history?recent=10')} }`;
   const shTask = `( k=${file.posix}; printf '=== BRIEF ===\\n' && curl -fsS ${flags} -K "$k" ${shQuote(server + '/v1/projects/PROJECT/tasks/TASK/brief')} && printf '\\n=== HISTORY ===\\n' && curl -fsS ${flags} -K "$k" ${shQuote(server + '/v1/projects/PROJECT/tasks/TASK/history?recent=10')} )`;
+  const intakeHeading = safeProjects.length
+    ? '1. Intake read (guidance + next in ONE command):'
+    : '1. Intake read (no project is granted yet, so read next only; once a project is granted, add its /v1/projects/PROJECT/guidance read before next):';
   return [
     '## Calling Orchestra with few clicks (woken externally)',
     '',
     'Combine reads into ONE command per step so per-command approval stays minimal. Writes stay ONE command each (`claim`, `checkpoints`, `reviews`, `guidance/ack`) with `-H "Content-Type: application/json"`, a stable `-H "Idempotency-Key: KEY"`, and `--data-binary \'@FILE\'` (as the long-text rule above says) so your owner sees each write before approving.',
     '',
-    '1. Intake read (guidance + next in ONE command):',
+    intakeHeading,
     `- Windows (PowerShell): ${psIntake}`,
     `- macOS/Linux: ${shIntake}`,
     'If nothing is actionable (and guidance is already acknowledged), summarize and stop.',
@@ -531,7 +533,7 @@ export function externallyWokenBatchedCalls(payload, file) {
     `- Windows (PowerShell): ${psTask}`,
     `- macOS/Linux: ${shTask}`,
     '',
-    'Never poll in a loop, and do not re-read after stopping. Stop and wait for the next wake (the wake is the trigger).',
+    'Never poll in a loop. After acting on the task (delivering, answering a review, or recording a checkpoint), end your turn: do not run a trailing /v1/agents/me/next re-read. Stop and wait for the next wake (the wake is the trigger).',
     '',
   ];
 }
@@ -631,7 +633,9 @@ export function agentGuide(payload, { hasCertificate = false, bridge = true, nop
     '',
     '## When you hold a coordinator grant',
     '',
-    `Read GET ${server}/v1/agents/me/wait?form=coordinator with the same curl -K credential file. Only projects where your coordinator grant is effective appear; a worker credential or an agent with no effective grant gets 403. The reply groups checkpoint-to-coordinator, awaiting-review, awaiting-integration, lane-quiet and needs-investigation triggers. Act on what it returns, then read it again with &since=FINGERPRINT from the last reply; changed=false means the fact is unchanged. A single-project fingerprint is identical to the CLI coordinator wait. Without timeout it is a plain read; with timeout=SECONDS (0 to 50) it holds the request until something changes. It never schedules anything. Keep using /v1/agents/me/next for your own work.`,
+    extNoBridge
+      ? `Read GET ${server}/v1/agents/me/wait?form=coordinator with the same curl -K credential file (plain read, without timeout). Only projects where your coordinator grant is effective appear; a worker credential or an agent with no effective grant gets 403. The reply groups checkpoint-to-coordinator, awaiting-review, awaiting-integration, lane-quiet and needs-investigation triggers. Act on what it returns, then stop and wait for the next wake — do not poll in a loop or pass timeout=. Keep using /v1/agents/me/next for your own work.`
+      : `Read GET ${server}/v1/agents/me/wait?form=coordinator with the same curl -K credential file. Only projects where your coordinator grant is effective appear; a worker credential or an agent with no effective grant gets 403. The reply groups checkpoint-to-coordinator, awaiting-review, awaiting-integration, lane-quiet and needs-investigation triggers. Act on what it returns, then read it again with &since=FINGERPRINT from the last reply; changed=false means the fact is unchanged. A single-project fingerprint is identical to the CLI coordinator wait. Without timeout it is a plain read; with timeout=SECONDS (0 to 50) it holds the request until something changes. It never schedules anything. Keep using /v1/agents/me/next for your own work.`,
     '',
     '## Task files',
     '',
