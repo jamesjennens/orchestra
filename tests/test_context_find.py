@@ -373,6 +373,58 @@ class SearchTests(unittest.TestCase):
         answer = search(data, args=['--task', '.12'])
         self.assertEqual(['sample-5bb.12'], [item['task'] for item in answer['items']])
 
+    def test_disallowed_decision_rows_do_not_change_task_projection(self):
+        cases = (
+            ('duplicate', row(), row(issue_type='decision'), []),
+            ('ambiguous-short-id', row('sample-5bb.7'),
+             row('pp-secret.7', issue_type='decision'), ['--task', '.7']),
+            ('malformed-id', row(), row('bad id!', issue_type='decision'), []),
+        )
+        for name, visible, hidden, narrowing in cases:
+            with self.subTest(name=name):
+                options = dict(args=['--kind', 'task', *narrowing], kinds=['task'])
+                before = search([visible], **options)
+                self.assertEqual(1, before['total'], before)
+                self.assert_same_projection(before, search([visible, hidden], **options))
+
+    def test_lone_surrogate_task_source_is_skipped_as_malformed(self):
+        damaged = row('sample-surrogate', text='orthogonal \ud800')
+        answer = search([damaged], args=['--kind', 'task'])
+        self.assertEqual([], answer['items'])
+        self.assertEqual('partial', answer['stale'])
+        self.assertEqual(1, answer['coverage']['skipped_malformed'])
+        self.assertIsNone(answer['cursor'])
+
+    def test_lone_surrogate_requirement_fallback_is_skipped_as_malformed(self):
+        source = row('req-1', labels=['requirement'])
+        record = {'revision': 1, 'sha256': '0' * 64, 'key': 'R01',
+                  'title': 'Orthogonal requirement', 'description': 'Damaged \ud800',
+                  'acceptance_state': 'draft'}
+
+        def requirement_reader(rows, check):
+            return {'items': [{'id': 'req-1', 'current': record, 'accepted': None}]}
+
+        answer = search([source], args=['--kind', 'requirement'],
+                        requirement_reader=requirement_reader)
+        self.assertEqual([], answer['items'])
+        self.assertEqual('partial', answer['stale'])
+        self.assertEqual(1, answer['coverage']['skipped_malformed'])
+        self.assertIsNone(answer['cursor'])
+
+    def test_damaged_excluded_rows_do_not_change_task_only_projection(self):
+        from coordination import MERGE_SLOT_SUFFIX
+        visible = row()
+        shapes = ((PROJECT + MERGE_SLOT_SUFFIX, 'task'),
+                  ('sample-event', 'event'), ('sample-gate', 'gate'))
+        options = dict(args=['--kind', 'task'], kinds=['task'])
+        before = search([visible], **options)
+        for task, issue_type in shapes:
+            for damaged_comments in ('not-a-list', [None]):
+                with self.subTest(task=task, damaged_comments=damaged_comments):
+                    damaged = row(task, issue_type=issue_type)
+                    damaged['comments'] = damaged_comments
+                    self.assert_same_projection(before, search([visible, damaged], **options))
+
     def test_phrase_limit_is_200_characters(self):
         find.parse_args(['a' * 200], ACTOR)
         with self.assertRaisesRegex(ValueError, 'at most 200'):
