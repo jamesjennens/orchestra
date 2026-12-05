@@ -15,7 +15,7 @@ import task_assignment
 class NativeAssignmentTests(RulesHelpers,unittest.TestCase):
     web=slot_fixture.NativeWebSlotTests.web
 
-    def test_successful_claim_release_and_assignment_record_the_accepted_wakes_first_write(self):
+    def test_successful_task_mutations_record_the_accepted_wakes_first_write(self):
         from wake_delivery import Queue
 
         harness, owner = self.web()
@@ -23,6 +23,7 @@ class NativeAssignmentTests(RulesHelpers,unittest.TestCase):
         assignee, _ = self.member(harness, owner, 'first-wake-write')
         for action, old, body in (
             ('claim', None, {}),
+            ('update', actor, {'title': 'Updated after the wake'}),
             ('release', actor, {'reason': 'Return the task'}),
             ('assign', actor, self.assignment_body(actor, assignee)),
         ):
@@ -41,11 +42,16 @@ class NativeAssignmentTests(RulesHelpers,unittest.TestCase):
                     lease = queue.claim(key, 'fixture-carrier')
                     self.assertTrue(queue.begin(key, 'fixture-carrier', lease))
                     self.assertTrue(queue.result(key, 'fixture-carrier', lease, 'accepted'))
-                reply = harness.request('POST', '/v1/projects/pp/tasks/%s/%s' % (task, action), body,
-                                        token=owner, key='wake-first-task-' + action)
+                path = '/v1/projects/pp/tasks/' + task
+                if action == 'update':
+                    reply = harness.request('PATCH', path, body, token=owner, key='wake-first-task-update')
+                else:
+                    reply = harness.request('POST', path + '/' + action, body, token=owner,
+                                            key='wake-first-task-' + action)
                 self.assertEqual(200, reply.status, reply.data)
                 receipt = harness.service.state['wake_requests'][key]
-                self.assertGreaterEqual(receipt.get('first_write_at', 0), accepted_at)
+                self.assertGreaterEqual(receipt.get('first_write_at', 0), accepted_at,
+                                        type(reply.data).__name__ + ' response')
 
     def test_actual_assignment_notice_stale_cas_roles_and_replay_after_later_assignment(self):
         harness,owner=self.web()
