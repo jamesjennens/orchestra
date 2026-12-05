@@ -2314,6 +2314,11 @@ def main():
     if not args or args[:1]==['help']:
         print(contributor_help_text())
         return 0
+    if args[:2]==['coordinator','owner-facts'] and help_requested(args[2:]):
+        sys.stdout.write('usage: coordinator owner-facts list [--subject-id ID] [--status current|history]\n'
+                         '       [--type fact|decision] [--q TEXT] [--limit N] [--cursor CURSOR] [--json]\n'
+                         'Requires a confined project key with owner-facts enrollment.\n')
+        return 0
     if args[:2]==['coordinator','notes'] and help_requested(args[2:]):
         sys.stdout.write('usage: coordinator notes send|inbox|sent|reply|noted|wait [options]\n\n'
                          'send/reply: --to PROJECT --file LOCAL-FILE --request-id ID\n'
