@@ -189,12 +189,9 @@ class RevokeKeep(agents.AgentHarness):
                 and e.get('action') == 'agents.credentials.revoke']
 
     def test_a_keep_named_twice_is_refused(self):
-        # codexrev SHOULD, Neon NOTE-1: with keep named twice the last one won. It is refused (422) like any other
-        # invalid keep: nothing revoked, no revoked event, the same route records a null keep leaves.
-        before = len(self.all_rejected())
-        null = self.revoke(self.old, {'keep': None}, 'k-660-null')
-        self.assertIn(null.status, (400, 422), null.data)
-        per_refusal = len(self.all_rejected()) - before
+        # codexrev SHOULD, Neon NOTE-1: with keep named twice the last one won. It is refused (422): nothing revoked,
+        # no revoked event, and exactly one rejected route record (r2, codexrev 1; r1 compared with a null keep, which
+        # writes none, and so could not see that the duplicate wrote none either).
         for n, text in enumerate(('{"keep": "%s", "keep": "%s"}' % (self.old, self.new),
                                   '{"keep": "%s", "keep": "%s"}' % (self.new, self.new))):
             with self.subTest(text=text):
@@ -204,7 +201,7 @@ class RevokeKeep(agents.AgentHarness):
                 self.assertIn(b'keep', body)
                 self.assertFalse(self.revoked(self.old))
                 self.assertEqual([], self.audits(self.old))
-                self.assertEqual(per_refusal, len(self.all_rejected()) - before)
+                self.assertEqual(1, len(self.all_rejected()) - before)
         self.assertIn(self.revoke(self.old, {'keep': self.new}, 'k-660-once').status, (200, 204))
 
     def test_the_deployment_doc_says_what_an_already_revoked_target_does(self):
