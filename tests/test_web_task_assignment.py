@@ -20,6 +20,38 @@ import task_assignment
 class NativeAssignmentTests(RulesHelpers,unittest.TestCase):
     web=slot_fixture.NativeWebSlotTests.web
 
+    def test_successful_claim_release_and_assignment_record_the_accepted_wakes_first_write(self):
+        from wake_delivery import Queue
+
+        harness, owner = self.web()
+        actor = harness.admin_user['id']
+        assignee, _ = self.member(harness, owner, 'first-wake-write')
+        for action, old, body in (
+            ('claim', None, {}),
+            ('release', actor, {'reason': 'Return the task'}),
+            ('assign', actor, self.assignment_body(actor, assignee)),
+        ):
+            with self.subTest(action=action):
+                task = self.task(title='Record wake activity from ' + action, assignee=old)
+                if action == 'release':
+                    started = self.r.bd('update', task, '--status', 'in_progress', '--json')
+                    self.assertEqual(0, started.returncode, started.stderr)
+                with harness.service.store.lock:
+                    accepted_at = harness.service._now()
+                    queue = Queue(harness.service.state, accepted_at)
+                    move = {'project': 'pp', 'recipient': actor, 'task': task,
+                            'source': task, 'reason': 'assignment', 'due_at': None}
+                    [offer] = queue.observe('pp', {actor}, [move])
+                    key = offer['id']
+                    lease = queue.claim(key, 'fixture-carrier')
+                    self.assertTrue(queue.begin(key, 'fixture-carrier', lease))
+                    self.assertTrue(queue.result(key, 'fixture-carrier', lease, 'accepted'))
+                reply = harness.request('POST', '/v1/projects/pp/tasks/%s/%s' % (task, action), body,
+                                        token=owner, key='wake-first-task-' + action)
+                self.assertEqual(200, reply.status, reply.data)
+                receipt = harness.service.state['wake_requests'][key]
+                self.assertGreaterEqual(receipt.get('first_write_at', 0), accepted_at)
+
     def test_actual_assignment_notice_stale_cas_roles_and_replay_after_later_assignment(self):
         harness,owner=self.web()
         uid=harness.create_account(owner,'assignment-next','assignment-password-1')
