@@ -38,9 +38,15 @@ DATABASE_NAME = re.compile(r'[a-z][a-z0-9_]{1,63}', re.ASCII)
 #: A tracker issue id: '<prefix>-<suffix>', the suffix one or more hyphen-separated segments (bd's own merge slot is
 #: 'pp-merge-slot'), with optional '.<n>' children (event rows are '<task>.<n>'). ASCII letters, digits, '_', '-' and
 #: '.' only, so a quote, a backslash, ';', a newline or NUL never matches.
-ISSUE_ID = re.compile(r'[a-z][a-z0-9_]*-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*(?:\.[0-9]+)*', re.ASCII)
+#: The kit's documented bound on a task id (lane_state.TASK_ID: 1 + 160 characters), applied in the pattern itself
+#: (r8, codexrev 5), so a valid-shaped id of 162 characters never reaches the SQL.
+ISSUE_ID_MAX = 161
+ISSUE_ID = re.compile(r'(?=.{1,%d}\Z)[a-z][a-z0-9_]*-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*(?:\.[0-9]+)*' % ISSUE_ID_MAX,
+                      re.ASCII)
 #: The index time as the database prints it, to the second. ASCII only: without re.ASCII, \d matches e.g. U+0663.
 SECOND = re.compile(r'\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01]) ([01]\d|2[0-3]):[0-5]\d:[0-5]\d', re.ASCII)
+#: The batch clock as dolt prints UTC_TIMESTAMP(6): a SECOND, then an optional fraction of up to six digits.
+CLOCK = re.compile(SECOND.pattern + r'(?:\.[0-9]{1,6})?', re.ASCII)
 #: The only server the direct client connects to (dolt_argv), and so the only registered host a project may name to be
 #: read directly (r7, codexrev 1); the kit registers its projects on it (admin: bd init --server-host 127.0.0.1).
 LOCAL_SERVER_HOST = '127.0.0.1'
@@ -157,14 +163,16 @@ def _project_queries(pid, db, entry):
 
 
 def _guard_query(pid, db):
-    """R2/R3: COUNT and BIT_XOR(CRC32) of the CLOSED rows' comments and labels. Each comment counts by its id AND its
-    content (author, text, created_at), so an in-place edit of an old comment changes the guard (r7, codexrev 4). Each table is joined to the closed
+    """R2/R3: COUNT and BIT_XOR(CRC32) of the CLOSED rows' comments and labels. Each comment counts by the issue it is
+    on, its id AND its content (author, text, created_at): an in-place edit of an old comment (r7, codexrev 4) or a
+    comment moved between two closed issues (r8, codexrev 3) changes the guard. Each table is joined to the closed
     issues ONCE (four IN-subqueries cost 0.48 s on the 9,732-row real-shape project; this form 0.10 s, same values)."""
     pid, db = _name(pid), _name(db)
     d = '`%s`' % db
     return ("SELECT '{p}/guard' AS q, JSON_ARRAYAGG(JSON_OBJECT('cn', g.`cn`, 'cx', g.`cx`, 'ln', g.`ln`, 'lx', g.`lx`)) AS j FROM "
             "(SELECT c.`cn`, c.`cx`, l.`ln`, l.`lx` FROM "
-            "(SELECT COUNT(*) AS `cn`, COALESCE(BIT_XOR(CRC32(CONCAT(c.`id`, CHAR(0), COALESCE(c.`author`, ''), CHAR(0), "
+            "(SELECT COUNT(*) AS `cn`, COALESCE(BIT_XOR(CRC32(CONCAT(c.`issue_id`, CHAR(0), c.`id`, CHAR(0), "
+            "COALESCE(c.`author`, ''), CHAR(0), "
             "COALESCE(c.`text`, ''), CHAR(0), COALESCE(c.`created_at`, '')))), 0) AS `cx` FROM {d}.`comments` c "
             "JOIN {d}.`issues` i ON i.`id` = c.`issue_id` WHERE i.`status` = 'closed') c, "
             "(SELECT COUNT(*) AS `ln`, COALESCE(BIT_XOR(CRC32(CONCAT(l.`issue_id`, CHAR(0), l.`label`))), 0) AS `lx` "
@@ -259,6 +267,42 @@ def _clean(record, columns, datetimes=DATETIME_COLUMNS):
     return out
 
 
+#: The fields every issue row must carry, and their types (r8, codexrev 4): a row with only an id was read as a task.
+REQUIRED_ROW_FIELDS = (('title', str), ('status', str), ('priority', int), ('issue_type', str), ('created_at', str))
+
+
+def _check_row(issue):
+    """The whole of one returned row, before it can make a page complete or replace an index (r7/r8, codexrev 3-4):
+    a usable id, the required fields with their types, and each aggregate an array (or null, as an empty aggregate
+    may come back) of the right kind."""
+    if not isinstance(issue, dict) or not isinstance(issue.get('id'), str) or not ISSUE_ID.fullmatch(issue['id']):
+        raise ValueError('A row without a usable issue id')
+    for field, kind in REQUIRED_ROW_FIELDS:
+        value = issue.get(field)
+        if not isinstance(value, kind) or isinstance(value, bool):
+            raise ValueError('A row without its %s' % field)
+    for field, element in (('_labels', str), ('_deps', dict), ('_comments', dict)):
+        value = issue.get(field)
+        if value is None:
+            continue
+        if not isinstance(value, list) or any(not isinstance(item, element) for item in value):
+            raise ValueError('A malformed %s aggregate' % field)
+    dependents = issue.get('_dependents')
+    if dependents is not None and (not isinstance(dependents, int) or isinstance(dependents, bool)):
+        raise ValueError('A malformed dependent count')
+
+
+def batch_clock(answer):
+    """The batch's own clock, a database UTC time (r8, codexrev 4): a missing or malformed clock fails the read."""
+    rows = answer.get('_/clock') if isinstance(answer, dict) else None
+    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+        raise ValueError('No batch clock')
+    value = rows[0].get('t')
+    if not isinstance(value, str) or not CLOCK.fullmatch(value):
+        raise ValueError('A malformed batch clock')
+    return value
+
+
 def export_rows(answer, pid):
     """The project's rows in `bd export`'s shape, from its nested answer ('<p>/rows'). An empty inner aggregate may
     come back as [] (dolt) or null (MySQL); both are none."""
@@ -268,8 +312,7 @@ def export_rows(answer, pid):
         # r6, Neon MUST-2 (PM e): never a silently empty project, and never an index rewritten from one.
         raise ValueError('The answer has no rows for this project')
     for issue in rows:
-        if not isinstance(issue, dict) or not isinstance(issue.get('id'), str) or not ISSUE_ID.fullmatch(issue['id']):
-            raise ValueError('A row without a usable issue id')   # r7, codexrev 3: never read as no work
+        _check_row(issue)
         row = {'_type': 'issue'}
         cleaned = _clean(issue, ISSUE_COLUMNS)
         if 'metadata' in cleaned:
@@ -455,7 +498,7 @@ def run_batch(root, sql, timeout=READ_TIMEOUT_SECONDS):
 
 # -- the closed_open_items index (design A', ruling R1-R5) -----------------------------------------------------------
 INDEX_NAME = '.agent-page-index.json'
-INDEX_SCHEMA = 2   # r7: the comment guard now covers content; an r6 index (schema 1) reads as none
+INDEX_SCHEMA = 3   # r8: the comment guard covers the comment's issue too; an r7 index (schema 2) reads as none
 GUARD_FIELDS = ('cn', 'cx', 'ln', 'lx')
 #: The .standards walk stops here: a register this large is read the slow way.
 STANDARDS_MAX_ENTRIES = 20000

@@ -1399,6 +1399,10 @@ class Store:
                 return False
 
     def save(self, wait=60.0, *, activity_only=False, force_activity=False):
+        # kittrial-5bb.592 r8 (codexrev 1): every save ATTEMPT of authority state moves the revision, saved or not: a
+        # narrowing that stays in memory after a failed save is still a change a page built before it must not show.
+        if not activity_only:
+            self.revision += 1
         # One unique temporary per write, then an atomic replace. A fixed
         # ``<name>.tmp`` would let a second writer (or a stale process) clobber an
         # in-flight snapshot before it is renamed, so the name carries the pid and a

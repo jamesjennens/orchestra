@@ -6183,8 +6183,8 @@ class EndpointBackend:
             return results
         try:
             answer = direct.run_batch(Path(self.root), direct.build_batch(chosen, index, guard_only=others))
-            clock = answer['_/clock'][0]['t']
-        except (direct.DirectReadFailed, KeyError, IndexError, TypeError):
+            clock = direct.batch_clock(answer)
+        except (direct.DirectReadFailed, KeyError, IndexError, TypeError, ValueError):
             return results
 
         def prepare(pid):
@@ -6241,8 +6241,8 @@ class EndpointBackend:
         try:
             answer = direct.run_batch(Path(self.root), direct.build_guard_batch(
                 [(pid, entry[1]) for pid, entry in candidates.items()]))
-            clock = answer['_/clock'][0]['t']
-        except (direct.DirectReadFailed, KeyError, IndexError, TypeError):
+            clock = direct.batch_clock(answer)
+        except (direct.DirectReadFailed, KeyError, IndexError, TypeError, ValueError):
             return {}
         return {pid: (path, database, fingerprint, clock, answer.get('%s/guard' % pid))
                 for pid, (path, database, fingerprint) in candidates.items()
@@ -12428,8 +12428,13 @@ class ApiHandler(BaseHTTPRequestHandler):
 
             def refresh():
                 # Under the store lock after the final check: the page is taken again only when the authority state
-                # changed since it was built; otherwise the first take stands (one scan and one visibility read, .596).
-                return page() if self.service.store.revision != grouped.get('revision') else None
+                # changed since it was built (Store.revision moves on every save attempt, saved or not); otherwise the
+                # first take stands (one scan and one visibility read, .596). A retake groups the credentials afresh
+                # (r8, codexrev 2): one issued meanwhile is on the card.
+                if self.service.store.revision == grouped.get('revision'):
+                    return None
+                grouped.pop('credential_ids', None)
+                return page()
             agents, total, multiple_owners = page()
             # r7 (codexrev 6): the page is taken again under the store lock right after the final authority check,
             # and every card, the total and the cursor come from that one.
