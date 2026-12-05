@@ -2582,6 +2582,72 @@ class WakePathR13HttpTests(ServerHarness):
         self.assertEqual(2, per_key.get(wider_cid), f'Expected 1 decision per request, got {per_key}')
         self.assertGreaterEqual(len(scoped_calls), 2)
 
+    def test_r14_coordinator_wait_single_read_no_extra_lanes_call_and_canonical_wake_enrichment(self):
+        """kittrial-5bb.637 r14: coordinator wait makes ONE backend read (zero extra _all_project_lanes calls)
+        and work._enrich_coordinator_lanes_wake folds NOT AWAKE into the canonical wait projection."""
+        import tempfile
+        import time
+        from pathlib import Path
+        from unittest.mock import patch
+        import waiting
+        import wake_status
+        import work
+
+        admin, pid, (_w_aid, w_actor, w_tok), _, (c_aid, _c_actor, c_tok), _ = self._setup_project_and_agents()
+        self.assertEqual(200, self.request('PUT', f'/v1/projects/{pid}/agents/{c_aid}/coordinator', {}, token=admin).status)
+        tid = f'{pid}-r14-held'
+        self.backend.state['tasks'][tid] = {
+            'id': tid, 'project_id': pid, 'title': 'Held task',
+            'status': 'in_progress', 'assignee': w_actor, 'review_state': 'none',
+        }
+        r_ws = self.request('POST', '/v1/agents/me/wake-status', {
+            'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+            'watching': False, 'on_work': 'submit', 'max_wakes_per_hour': 6,
+            'poll_seconds': 30, 'status': 'not-awake', 'reason': 'watch-off',
+            'last_wake_at': None, 'last_wake_fp': None, 'last_tool_at': None,
+        }, token=w_tok)
+        self.assertEqual(200, r_ws.status, r_ws.data)
+
+        # 1. HTTP coordinator wait must NOT call _all_project_lanes (zero second backend read)
+        with patch.object(self.backend, 'lanes_read', wraps=self.backend.lanes_read) as lanes_spy:
+            res = self.request('GET', '/v1/agents/me/wait?form=coordinator', token=c_tok)
+        self.assertEqual(200, res.status, res.data)
+        self.assertEqual(1, lanes_spy.call_count, 'Coordinator wait must read lanes only inside its single coordinator_wait call')
+        na = res.data['triggers'].get('agent-not-awake') or []
+        self.assertEqual([w_actor], [r['actor'] for r in na])
+        self.assertEqual('watch-off', na[0]['reason'])
+
+        # 2. Canonical work._enrich_coordinator_lanes_wake folds NOT AWAKE into coordinator_view inside the single read
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = wake_status.WakeStatusStore(root)
+            now = time.time()
+            store.write('ag-bridge', {
+                'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+                'watching': False, 'on_work': 'submit', 'max_wakes_per_hour': 6,
+                'poll_seconds': 30, 'status': 'not-awake', 'reason': 'window-closed',
+                'last_wake_at': None, 'last_wake_fp': None, 'last_tool_at': None,
+            }, now=now)
+            auth_state = {
+                'agents': {
+                    'ag-bridge': {'id': 'ag-bridge', 'enabled': True, 'last_seen_at': None},
+                    'ag-cli': {'id': 'ag-cli', 'enabled': True, 'last_seen_at': None},
+                },
+                'credentials': {
+                    'c1': {'id': 'c1', 'agent_id': 'ag-bridge', 'revoked': False, 'expires_at': now + 3600},
+                },
+            }
+            board = {'items': [
+                {'lane': 'bridge-lane', 'actor': 'ag-bridge', 'held': [{'task': 'p-1', 'whose_move': 'holder'}]},
+                {'lane': 'cli-lane', 'actor': 'ag-cli', 'held': [{'task': 'p-2', 'whose_move': 'holder'}]},
+            ]}
+            enriched = work._enrich_coordinator_lanes_wake(board, auth_state, root)
+            view = waiting.coordinator_view([], enriched)
+            na_rows = view['triggers']['agent-not-awake']
+            self.assertEqual(1, len(na_rows))
+            self.assertEqual('ag-bridge', na_rows[0]['actor'])
+            self.assertEqual('window-closed', na_rows[0]['reason'])
+
 
 if __name__ == '__main__':
     unittest.main()

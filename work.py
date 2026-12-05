@@ -1491,10 +1491,84 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
             limit=a.capability_limit,offset=a.capability_offset)
     return result
 
+def _enrich_coordinator_lanes_wake(lanes_payload, authority_state, wake_status_root):
+    """Fold NOT AWAKE held-task web agents into ``lanes_payload`` inside the ONE canonical wait read (kittrial-5bb.637 r14)."""
+    if not isinstance(lanes_payload, dict) or not isinstance(authority_state, dict) or wake_status_root is None:
+        return lanes_payload
+    items = lanes_payload.get('items') or []
+    agents = authority_state.get('agents') or {}
+    if not items or not isinstance(agents, dict):
+        return lanes_payload
+    held_web = [row.get('actor') for row in items
+                if isinstance(row, dict) and row.get('held')
+                and isinstance(row.get('actor'), str) and isinstance(agents.get(row.get('actor')), dict)]
+    if not held_web:
+        return lanes_payload
+    import math
+    import time
+    import http_authority
+    import wake_status
+    store = wake_status.WakeStatusStore(wake_status_root)
+    now = time.time()
+    creds_all = (authority_state.get('credentials') or {}).values() if isinstance(authority_state.get('credentials'), dict) else ()
+    changed = False
+    enriched = []
+    for row in items:
+        if not isinstance(row, dict) or not row.get('held'):
+            enriched.append(row)
+            continue
+        actor = row.get('actor')
+        rec = agents.get(actor) if isinstance(actor, str) else None
+        if not isinstance(rec, dict):
+            enriched.append(row)
+            continue
+        sidecar = store.read(actor)
+        if not isinstance(sidecar, dict) or sidecar.get('client_kind') != 'vscode-bridge':
+            enriched.append(row)
+            continue
+        creds = []
+        for raw in creds_all:
+            if not isinstance(raw, dict) or raw.get('agent_id') != rec.get('id'):
+                continue
+            expires = raw.get('expires_at')
+            cap = http_authority.credential_expiry_cap(raw)
+            eff_exp = expires
+            if cap is not None and type(expires) is not bool and isinstance(expires, (int, float)) and math.isfinite(expires):
+                eff_exp = min(float(expires), cap)
+            working = (not raw.get('revoked')
+                       and not http_authority.credential_stored_expired(raw, now)
+                       and not http_authority.credential_age_expired(raw, now))
+            c_item = {'id': raw.get('id'), 'working': working, 'revoked': bool(raw.get('revoked')), 'expires_at': eff_exp}
+            if raw.get('revoked_at') is not None:
+                c_item['revoked_at'] = raw.get('revoked_at')
+            creds.append(c_item)
+        snap = {
+            'id': rec['id'],
+            'enabled': bool(rec.get('enabled')),
+            'disabled_at': rec.get('disabled_at'),
+            'last_credential_ended_at': rec.get('last_credential_ended_at'),
+            'last_credential_end_unknown': bool(rec.get('last_credential_end_unknown')),
+            'last_seen_at': rec.get('last_seen_at'),
+            'credentials': creds,
+        }
+        has_act = any(isinstance(e, dict) and e.get('whose_move') in ('holder', 'you') for e in (row.get('held') or []))
+        ev = wake_status.evaluate(snap, sidecar, now=now, has_actionable_work=has_act)
+        if ev.get('wake_state') == 'not-awake':
+            updated = dict(row)
+            updated['agent_not_awake'] = True
+            updated['wake_reason'] = ev.get('wake_reason')
+            updated['not_awake_since'] = ev.get('not_awake_since')
+            enriched.append(updated)
+            changed = True
+        else:
+            enriched.append(row)
+    return dict(lanes_payload, items=enriched) if changed else lanes_payload
+
+
 def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None,review_writes=None,
             independent_approval=False,coordinator_writes=False,owners=None,verified_web_authority=False,
             lanes_scope='all',provenance_writes=True,identity_names=None,comment_authority=None,
-            authority_state=None,git_observation=None,standards_context=None):
+            authority_state=None,git_observation=None,standards_context=None,wake_status_root=None):
     """``independent_approval``, ``coordinator_writes`` and ``owners`` are the slices
     6 and 7 settings and the project's actor -> principal map (kittrial-5bb.197),
     supplied by the endpoint; all default OFF/absent, so nothing changes for an
@@ -1557,6 +1631,7 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                                          operators=operators,journal=path,scope=lanes_scope,comment_authority=comment_authority,
                                          project=path.name,authority_state=authority_state,
                                          comment_caller=comment_caller)
+                lanes_payload=_enrich_coordinator_lanes_wake(lanes_payload,authority_state,wake_status_root)
                 queue_payload=queue(rows,actor,['--limit',str(WORK_LIMIT_MAX)],path/'.handoff-requests',
                                     operators=operators,journal=path,reference_attention=False,
                                     verifiers=verifiers,independent_approval=independent_approval,

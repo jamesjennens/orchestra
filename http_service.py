@@ -3031,6 +3031,7 @@ class InProcessBackend:
     def coordinator_wait(self, project_id, principal, idle_minutes, comments=False):
         """The disposable model's queue and board at one locked state."""
         import waiting
+        import wake_status
         from lanes import LANES_LIMIT_MAX
         from work import move_decision
         with self.service.store.lock:
@@ -3052,23 +3053,90 @@ class InProcessBackend:
             board = self.lanes_read(project_id, principal, ['--idle-minutes', str(idle_minutes),
                                     '--limit', str(LANES_LIMIT_MAX)], actor, **board_kwargs)
             filtered = self.service.filter_coordinator_wait_lanes(project_id, board)
-            view = waiting.coordinator_view(rows, filtered, pointers)
-            nudge_by_actor = {
-                (row.get('actor') or row.get('lane')): row['nudge']
-                for row in (filtered.get('items') if isinstance(filtered, dict) else None) or []
-                if isinstance(row, dict) and isinstance(row.get('nudge'), dict)
-            }
-            if nudge_by_actor:
-                for row in view.get('triggers', {}).get('lane-quiet') or []:
+            snaps = {}
+            moment = self.service._expiry_now()
+            agents = self.service.state.get('agents') or {}
+            for lane in (filtered.get('items') if isinstance(filtered, dict) else None) or []:
+                if not isinstance(lane, dict) or not lane.get('held'):
+                    continue
+                l_actor = lane.get('actor')
+                if not isinstance(l_actor, str) or l_actor in snaps:
+                    continue
+                rec = agents.get(l_actor)
+                if isinstance(rec, dict):
+                    creds = []
+                    for raw in self.service._agent_credentials(rec):
+                        if not isinstance(raw, dict):
+                            continue
+                        c_item = {
+                            'id': raw.get('id'),
+                            'working': bool(self.service._credential_live(raw, moment)),
+                            'revoked': bool(raw.get('revoked')),
+                            'expires_at': self.service.credential_effective_expiry(raw),
+                        }
+                        if raw.get('revoked_at') is not None:
+                            c_item['revoked_at'] = raw.get('revoked_at')
+                        creds.append(c_item)
+                    snaps[l_actor] = {
+                        'id': rec['id'],
+                        'enabled': bool(rec.get('enabled')),
+                        'disabled_at': rec.get('disabled_at'),
+                        'last_credential_ended_at': rec.get('last_credential_ended_at'),
+                        'last_credential_end_unknown': bool(rec.get('last_credential_end_unknown')),
+                        'last_seen_at': rec.get('last_seen_at'),
+                        'credentials': creds,
+                    }
+        # Outside self.service.store.lock: fold wake-status sidecars into held-task lanes (kittrial-5bb.637).
+        if snaps and isinstance(filtered, dict):
+            store = self.service.__dict__.get('_wake_status_store')
+            if store is None:
+                store = wake_status.WakeStatusStore(self.service.store.path.parent)
+                self.service.__dict__['_wake_status_store'] = store
+            writes = self.service.__dict__.get('_agent_last_write_at') or {}
+            now = self.service._now()
+            enriched_items = []
+            for lane in filtered.get('items') or []:
+                if not isinstance(lane, dict) or not lane.get('held'):
+                    enriched_items.append(lane)
+                    continue
+                l_actor = lane.get('actor')
+                snap = snaps.get(l_actor)
+                if snap is None:
+                    enriched_items.append(lane)
+                    continue
+                sidecar = store.read(l_actor)
+                has_act = any(isinstance(e, dict) and e.get('whose_move') in ('holder', 'you')
+                              for e in (lane.get('held') or []))
+                ev = wake_status.evaluate(
+                    snap, sidecar, now=now, has_actionable_work=has_act,
+                    last_write_at=writes.get(l_actor),
+                )
+                if ev.get('wake_state') == 'not-awake':
+                    updated = dict(lane)
+                    updated['agent_not_awake'] = True
+                    updated['wake_reason'] = ev.get('wake_reason')
+                    updated['not_awake_since'] = ev.get('not_awake_since')
+                    enriched_items.append(updated)
+                else:
+                    enriched_items.append(lane)
+            filtered = dict(filtered, items=enriched_items)
+        view = waiting.coordinator_view(rows, filtered, pointers)
+        nudge_by_actor = {
+            (row.get('actor') or row.get('lane')): row['nudge']
+            for row in (filtered.get('items') if isinstance(filtered, dict) else None) or []
+            if isinstance(row, dict) and isinstance(row.get('nudge'), dict)
+        }
+        if nudge_by_actor:
+            for row in view.get('triggers', {}).get('lane-quiet') or []:
+                key = row.get('actor') or row.get('lane')
+                if key in nudge_by_actor:
+                    row['nudge'] = dict(nudge_by_actor[key])
+            for row in view.get('items') or []:
+                if row.get('trigger') == 'lane-quiet':
                     key = row.get('actor') or row.get('lane')
                     if key in nudge_by_actor:
                         row['nudge'] = dict(nudge_by_actor[key])
-                for row in view.get('items') or []:
-                    if row.get('trigger') == 'lane-quiet':
-                        key = row.get('actor') or row.get('lane')
-                        if key in nudge_by_actor:
-                            row['nudge'] = dict(nudge_by_actor[key])
-            return view
+        return view
 
     def review_queue(self, project_id, comment_caller=None):
         """Every task with current work, highest-attention review states first.
@@ -12186,33 +12254,9 @@ class ApiHandler(BaseHTTPRequestHandler):
         view['projects'] = projects
         view['agent'] = agent.get('id')
         view['generated_at'] = now_iso(self.service._now())
-        # kittrial-5bb.637: fold NOT AWAKE held-task lanes into agent-not-awake trigger (outside store.lock).
-        # Empty group stays out of fingerprint so quiet coordinator waits keep exact baseline fingerprints.
-        not_awake_rows = []
-        if hasattr(self.backend, 'lanes_read'):
-            for project_id in projects:
-                try:
-                    board = self._all_project_lanes(project_id)
-                except Exception:
-                    continue
-                enriched = self._attach_lanes_wake(board.get('items') or [], project_id)
-                for lane in enriched:
-                    if isinstance(lane, dict) and lane.get('agent_not_awake') is True:
-                        row = waiting._not_awake_row(lane)
-                        if len(reads) > 1:
-                            row = dict(row, project=project_id)
-                        not_awake_rows.append(row)
-        if not_awake_rows:
-            sorted_na = waiting._sorted_rows(not_awake_rows)
-            triggers = dict(view.get('triggers') or {})
-            triggers['agent-not-awake'] = sorted_na
-            view['triggers'] = triggers
-            view['items'] = [it for it in (view.get('items') or []) if it.get('trigger') != 'agent-not-awake'] + [
-                dict(r, trigger='agent-not-awake') for r in sorted_na
-            ]
-            view['fingerprint'] = waiting.digest(
-                [view['fingerprint'], ['agent-not-awake', [waiting._not_awake_fingerprinted(r) for r in sorted_na]]]
-            )
+        # kittrial-5bb.637 r14: agent-not-awake is already folded inside the ONE canonical
+        # coordinator_wait read (ModelBackend and CanonicalBackend/endpoint.py), so _coordinator_pass
+        # makes zero extra lanes_read / _endpoint calls per coordinator wait.
         self._fold_notes(view, self._notes_waking(ctx.principal), since)
         if since is not None:
             view['changed'] = since != view['fingerprint']
