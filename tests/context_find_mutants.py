@@ -183,6 +183,13 @@ MUTANTS = {
         FIND, 'if not isinstance(comments, (list, tuple)):\n        return True',
         'if not isinstance(comments, (list, tuple)):\n        return False',
         SEARCH + 'test_non_list_comments_on_unselected_decisions_are_partial'),
+    'disallowed-decision-before-identity': (
+        FIND, "if decision and not allowed.intersection(('decision', 'comment', 'checkpoint', 'review')):\n                continue", '',
+        SEARCH + 'test_disallowed_decision_rows_do_not_change_task_projection'),
+    'M6-protected-kind-damage-guard': (
+        FIND, 'if protected:\n                        budget.check()',
+        'if True:\n                        budget.check()',
+        SEARCH + 'test_damaged_excluded_rows_do_not_change_task_only_projection'),
 }
 
 

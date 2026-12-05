@@ -691,6 +691,8 @@ def search(rows, project, actor, options, scope, *, operators=(), project_path=N
             unknown_kind = protected_kind is None and (original.get('malformed') or not valid_labels)
             if record_kind is not None and record_kind not in allowed:
                 continue
+            if decision and not allowed.intersection(('decision', 'comment', 'checkpoint', 'review')):
+                continue
             if record_kind is None and not allowed.intersection(
                     ('task', 'comment', 'checkpoint', 'review', 'decision')) and not (unknown_kind and protected):
                 continue
@@ -831,7 +833,11 @@ def search(rows, project, actor, options, scope, *, operators=(), project_path=N
                         continue
                     seen_revisions.add(record.get('revision'))
                     source = revision_sources.get((record.get('revision'), record.get('sha256'))) or {}
-                    native_body = source.get('text') or _bytes(record).decode('utf-8').rstrip('\n')
+                    try:
+                        native_body = source.get('text') or _bytes(record).decode('utf-8').rstrip('\n')
+                    except UnicodeError:
+                        coverage['skipped_malformed'] += 1
+                        continue
                     add('requirement', item['id'], record.get('title'),
                         '\n'.join(str(record.get(k) or '') for k in ('key', 'title', 'description')),
                         native_body, comment=str(source['id']) if source.get('id') is not None else None,
@@ -934,9 +940,14 @@ def search(rows, project, actor, options, scope, *, operators=(), project_path=N
                     coverage['skipped_malformed'] += 1
             if not decision:
                 source = {key: row.get(key) for key in ('title', 'description', 'acceptance_criteria')}
+                try:
+                    native_body = _bytes(source).decode('utf-8').rstrip('\n')
+                except UnicodeError:
+                    coverage['skipped_malformed'] += 1
+                    continue
                 add('task', task, row.get('title'),
                     '\n'.join(str(row.get(k) or '') for k in ('description', 'acceptance_criteria')),
-                    _bytes(source).decode('utf-8').rstrip('\n'), author=row.get('created_by'),
+                    native_body, author=row.get('created_by'),
                     created=row.get('created_at'), updated=row.get('updated_at'), state=row.get('status'),
                     exact=(task,), hash_basis='canonical-native-task-text-fields')
             if 'comment' in selected:
