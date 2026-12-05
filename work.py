@@ -1329,6 +1329,19 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
                       # requests, and whether this row is in their queue because they
                       # were NAMED rather than because they own the task.
                       'review_request':review_request,'review_requests':review_requests,
+                      # Additive (kittrial-5bb.637): bounded full list of open pending review
+                      # requests on this task (unfiltered by caller, omitted when empty to preserve
+                      # backward-compatible v1 item shape) and connected assignment notices so HTTP
+                      # /v1/agents/me/next & /wait can route named review requests to workers, scope
+                      # reviewer queues (.606), and wake reassigned workers to stop.
+                      **({'pending_review_requests':[{'request':r.get('request'),'reviewer':r.get('reviewer'),
+                                                      'contribution':r.get('contribution'),'summary':r.get('summary'),
+                                                      'author':r.get('author'),'timestamp':r.get('timestamp')}
+                                                     for r in (review.get('pending_review_requests') or [])[:20]]}
+                         if (review.get('pending_review_requests') or []) else {}),
+                      **({'all_assignment_notices':all_notices['items']}
+                         if (all_notices := (assignment_notices(row,journal.name,None,limit=5)
+                                             if journal is not None else {'items':[]}))['items'] else {}),
                       # Additive (kittrial-5bb.115): a reviewer recommends approving the current
                       # contribution and nobody has decided yet; and who recommends it.
                       'recommended':bool(review.get('recommended')),
@@ -1482,10 +1495,104 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
             limit=a.capability_limit,offset=a.capability_offset)
     return result
 
+def _enrich_coordinator_lanes_wake(lanes_payload, authority_state, wake_status_root, wake_context=None):
+    """Fold NOT AWAKE held-task web agents into ``lanes_payload`` inside the ONE canonical wait read (kittrial-5bb.637 r14/r15)."""
+    if not isinstance(lanes_payload, dict) or not isinstance(authority_state, dict) or wake_status_root is None:
+        return lanes_payload
+    items = lanes_payload.get('items') or []
+    agents = authority_state.get('agents') or {}
+    if not items or not isinstance(agents, dict):
+        return lanes_payload
+    held_web = [row.get('actor') for row in items
+                if isinstance(row, dict) and row.get('held')
+                and isinstance(row.get('actor'), str) and isinstance(agents.get(row.get('actor')), dict)]
+    if not held_web:
+        return lanes_payload
+    import math
+    import time
+    import http_authority
+    import wake_status
+    store = wake_status.WakeStatusStore(wake_status_root)
+    ctx = wake_context if isinstance(wake_context, dict) else {}
+    has_service_writes = isinstance(wake_context, dict) and isinstance(wake_context.get('last_write_at'), dict)
+    wall_now = time.time()
+    expiry_now = ctx.get('now') if http_authority._finite_clock(ctx.get('now')) else wall_now
+    raw_now = ctx.get('raw_now') if http_authority._finite_clock(ctx.get('raw_now')) else wall_now
+    credential_ttl = (ctx.get('credential_ttl')
+                      if http_authority._finite_clock(ctx.get('credential_ttl')) else (30 * 86400))
+    raw_writes = ctx.get('last_write_at') if has_service_writes else {}
+    writes = {k: v for k, v in raw_writes.items() if isinstance(k, str) and isinstance(v, str)}
+    creds_all = (authority_state.get('credentials') or {}).values() if isinstance(authority_state.get('credentials'), dict) else ()
+    changed = False
+    enriched = []
+    for row in items:
+        if not isinstance(row, dict) or not row.get('held'):
+            enriched.append(row)
+            continue
+        actor = row.get('actor')
+        rec = agents.get(actor) if isinstance(actor, str) else None
+        if not isinstance(rec, dict):
+            enriched.append(row)
+            continue
+        sidecar = store.read(actor)
+        if not isinstance(sidecar, dict) or sidecar.get('client_kind') != 'vscode-bridge':
+            enriched.append(row)
+            continue
+        creds = []
+        for raw in creds_all:
+            if not isinstance(raw, dict) or raw.get('agent_id') != rec.get('id'):
+                continue
+            expires = raw.get('expires_at')
+            cap = http_authority.credential_expiry_cap(raw)
+            eff_exp = expires
+            if cap is not None and type(expires) is not bool and isinstance(expires, (int, float)) and math.isfinite(expires):
+                eff_exp = min(float(expires), cap)
+            working = http_authority.credential_live(
+                raw, expiry_now, raw_now, credential_ttl=credential_ttl,
+            )
+            c_item = {'id': raw.get('id'), 'working': working, 'revoked': bool(raw.get('revoked')), 'expires_at': eff_exp}
+            if raw.get('revoked_at') is not None:
+                c_item['revoked_at'] = raw.get('revoked_at')
+            creds.append(c_item)
+        snap = {
+            'id': rec['id'],
+            'enabled': bool(rec.get('enabled')),
+            'disabled_at': rec.get('disabled_at'),
+            'last_credential_ended_at': rec.get('last_credential_ended_at'),
+            'last_credential_end_unknown': bool(rec.get('last_credential_end_unknown')),
+            'last_seen_at': rec.get('last_seen_at'),
+            'credentials': creds,
+        }
+        # Rule 6 (server-detected copilot-no-response) depends on the HTTP service's in-memory
+        # last_write_at map; without wake_context (CLI wait), skip rule 6 while keeping rules 1-5
+        # (disabled, key deadlines, explicit Bridge reasons, watch-off, auto-wake-disabled, heartbeat).
+        # Designed residual (kittrial-5bb.637 Opus r16 N-1): because standalone CLI wait cannot see
+        # the service's in-memory writes, a genuinely silent agent after a wake is detected by the
+        # HTTP coordinator wait (with wake_context), not by standalone CLI wait.
+        has_act = has_service_writes and any(
+            isinstance(e, dict) and e.get('whose_move') in ('holder', 'you') for e in (row.get('held') or [])
+        )
+        ev = wake_status.evaluate(
+            snap, sidecar, now=raw_now, has_actionable_work=has_act,
+            last_write_at=writes.get(actor),
+        )
+        if ev.get('wake_state') == 'not-awake':
+            updated = dict(row)
+            updated['agent_not_awake'] = True
+            updated['wake_reason'] = ev.get('wake_reason')
+            updated['not_awake_since'] = ev.get('not_awake_since')
+            enriched.append(updated)
+            changed = True
+        else:
+            enriched.append(row)
+    return dict(lanes_payload, items=enriched) if changed else lanes_payload
+
+
 def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None,review_writes=None,
             independent_approval=False,coordinator_writes=False,owners=None,verified_web_authority=False,
             lanes_scope='all',provenance_writes=True,identity_names=None,comment_authority=None,
-            authority_state=None,git_observation=None,standards_context=None):
+            authority_state=None,git_observation=None,standards_context=None,wake_status_root=None,
+            wake_context=None):
     """``independent_approval``, ``coordinator_writes`` and ``owners`` are the slices
     6 and 7 settings and the project's actor -> principal map (kittrial-5bb.197),
     supplied by the endpoint; all default OFF/absent, so nothing changes for an
@@ -1548,6 +1655,7 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                                          operators=operators,journal=path,scope=lanes_scope,comment_authority=comment_authority,
                                          project=path.name,authority_state=authority_state,
                                          comment_caller=comment_caller)
+                lanes_payload=_enrich_coordinator_lanes_wake(lanes_payload,authority_state,wake_status_root,wake_context=wake_context)
                 queue_payload=queue(rows,actor,['--limit',str(WORK_LIMIT_MAX)],path/'.handoff-requests',
                                     operators=operators,journal=path,reference_attention=False,
                                     verifiers=verifiers,independent_approval=independent_approval,

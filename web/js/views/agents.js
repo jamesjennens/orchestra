@@ -10,6 +10,7 @@ import { historyPanel } from '../agentHistory.js';
 import { loadAllAgents, supersededKeys, newestWorkingKeys, revokeOrder, extendTargets, runBatch, sortAgents, soonestExpiry, isoOf, revokeSelection } from '../agentsBulk.js';
 
 export const ATTENTION = {
+  'not-awake': ['Not awake', 'crit'],
   feedback: ['Has feedback to act on', 'warn'],
   // kittrial-5bb.237 (G2): the server distinguishes a FAILED work read (`error`)
   // from an INCOMPLETE one (`unknown`); neither is idle, so an agent whose work
@@ -24,7 +25,7 @@ export const ATTENTION = {
 
 // The server reports attention as { state, summary, counts }; the prototype's mock
 // uses a flat word. One card shape serves both.
-const SERVER_ATTENTION = { 'changes-requested': 'feedback', error: 'error', unknown: 'unknown', 'not-computed': 'unknown', blocked: 'blocked', 'waiting-review': 'waiting', 'waiting-integration': 'waiting', working: 'working', idle: 'idle' };
+const SERVER_ATTENTION = { 'not-awake': 'not-awake', 'changes-requested': 'feedback', error: 'error', unknown: 'unknown', 'not-computed': 'unknown', blocked: 'blocked', 'waiting-review': 'waiting', 'waiting-integration': 'waiting', working: 'working', idle: 'idle' };
 export function attentionOf(agent) {
   if (typeof agent.attention === 'string') return agent.attention;
   return SERVER_ATTENTION[agent.attention && agent.attention.state] || 'idle';
@@ -353,6 +354,11 @@ export function agentCard(ctx, raw, { compact = false, lean = false } = {}) {
       h('div', null, h('h3', null, agent.display_name), h('div', { class: 'small muted' }, agent.tool || 'Agent', agent.last_seen_at ? [' · last active ', time(agent.last_seen_at)] : ' · not connected yet'),
         h('div', { class: 'small muted', 'data-agent-owner': ownerId(raw) || '', 'data-agent-id': raw.id || agent.id || '' }, ownerLine(raw))),
       attentionChip(agent.attention)),
+    raw && raw.wake && raw.wake.wake_state === 'not-awake'
+      ? h('div', { class: 'banner crit', role: 'status' },
+          'Not awake: ', raw.wake.wake_reason || 'unknown',
+          raw.wake.not_awake_since ? [' (since ', time(raw.wake.not_awake_since), ')'] : '')
+      : null,
     next,
     rest.length ? h('ul', { class: 'agent-items' }, rest.map((i) => h('li', null,
       h('a', { href: ctx.href(`/p/${i.project_id}/t/${i.task_id}`) }, i.title), h('span', { class: 'small muted' }, ' — ', i.text)))) :
