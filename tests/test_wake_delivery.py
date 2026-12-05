@@ -1,6 +1,7 @@
 """Durable recipient wakes and prompt-safe local adapters."""
 import copy
 import unittest
+from unittest import mock
 
 import wake_delivery as wake
 
@@ -75,6 +76,51 @@ class QueueTests(unittest.TestCase):
         [miss] = wake.Queue(self.state, NOW + wake.FIRST_WRITE_WINDOW + 1).attention(PROJECT, {RECIPIENT})
         self.assertEqual('first-write-missing', miss['issue'])
 
+    def test_expired_sending_lease_persists_unknown_outcome_and_refuses_late_success(self):
+        lease = self.queue.claim(self.request_id, LANE)
+        self.assertTrue(self.queue.begin(self.request_id, LANE, lease))
+        later = wake.Queue(self.state, NOW + wake.LEASE_SECONDS)
+        self.assertEqual([], later.observe(PROJECT, {RECIPIENT}, [MOVE]))
+        [issue] = later.attention(PROJECT, {RECIPIENT})
+        self.assertEqual(('failed', 'delivery-outcome-unknown'), (issue['state'], issue['issue']))
+        self.assertFalse(later.result(self.request_id, LANE, lease, 'accepted'))
+        self.assertEqual([issue], later.attention(PROJECT, {RECIPIENT}))
+        self.assertEqual([], later.receipts(PROJECT, {RECIPIENT}))
+
+    def test_busy_offer_waits_fifteen_then_thirty_seconds_before_reclaim(self):
+        now = NOW
+        for delay in (15, 30):
+            with self.subTest(delay=delay):
+                queue = wake.Queue(self.state, now)
+                lease = queue.claim(self.request_id, LANE)
+                self.assertIsNotNone(lease)
+                self.assertTrue(queue.begin(self.request_id, LANE, lease))
+                self.assertTrue(queue.result(self.request_id, LANE, lease, 'busy'))
+                too_soon = wake.Queue(self.state, now + delay - 1)
+                self.assertEqual([], too_soon.observe(PROJECT, {RECIPIENT}, [MOVE]))
+                self.assertIsNone(too_soon.claim(self.request_id, LANE))
+                now += delay
+                [offer] = wake.Queue(self.state, now).observe(PROJECT, {RECIPIENT}, [MOVE])
+                self.assertEqual(self.request_id, offer['id'])
+
+    def test_third_busy_attempt_is_terminal(self):
+        for offset in (0, 15, 45):
+            queue = wake.Queue(self.state, NOW + offset)
+            lease = queue.claim(self.request_id, LANE)
+            self.assertIsNotNone(lease)
+            self.assertTrue(queue.begin(self.request_id, LANE, lease))
+            self.assertTrue(queue.result(self.request_id, LANE, lease, 'busy'))
+        [issue] = queue.attention(PROJECT, {RECIPIENT})
+        self.assertEqual(('failed', 'busy'), (issue['state'], issue['issue']))
+        self.assertIsNone(wake.Queue(self.state, NOW + 200).claim(self.request_id, LANE))
+
+    def test_withdrawn_receipts_do_not_use_the_active_request_quota(self):
+        next_move = dict(MOVE, source='record-2')
+        with mock.patch.object(wake, 'MAX_REQUESTS', 1):
+            [offer] = self.queue.observe(PROJECT, {RECIPIENT}, [next_move])
+        self.assertNotEqual(offer['id'], self.request_id)
+        self.assertEqual('withdrawn', self.queue.rows[self.request_id]['state'])
+
     def test_overdue_boundary_is_distinct_and_repeated_reads_keep_both_ids(self):
         move = dict(MOVE, due_at='2023-11-14T22:13:21Z')
         [active] = self.queue.observe(PROJECT, {RECIPIENT}, [move])
@@ -86,6 +132,20 @@ class QueueTests(unittest.TestCase):
 
 
 class AdapterTests(unittest.TestCase):
+    def test_foreground_paces_an_idle_feed_to_the_kit_wait_interval(self):
+        from tools.wake_carrier import foreground
+        from waiting import DEFAULT_INTERVAL
+
+        def request(method, path, body=None):
+            self.assertEqual('GET', method)
+            return {'cursor': 'idle', 'items': [], 'poll_after': DEFAULT_INTERVAL}
+
+        carrier = wake.Carrier(request, PROJECT, {})
+        sleep = mock.Mock(side_effect=InterruptedError)
+        with self.assertRaises(InterruptedError):
+            foreground(carrier, sleep=sleep)
+        sleep.assert_called_once_with(DEFAULT_INTERVAL)
+
     def test_exact_desktop_ids_route_even_when_display_names_overlap(self):
         seen = []
         adapter = wake.Desktop({'agent_a': 'local_first', 'agent_b': 'local_second'},
