@@ -1599,6 +1599,40 @@ class ReviewR6Pins(ReviewR5Pins):
         self.assertEqual(written + 1, tracker.written)
         self.assertEqual(self.VOIDED, self._lane_totals(self.PP, actor, self.alex)[0])
 
+    def test_a_worker_credential_without_an_actor_still_reads_its_issuers_lane(self):
+        # r6's fold takes the own set as the caller computed it (the per-agent route must not
+        # have the caller added), so every caller's set has to carry the actor it reads as. The
+        # project routes compute it as agent_own_actors; a worker credential issued without an
+        # actor is read as its issuer's account (the principal's actor defaults to the account),
+        # and that is the lane it gets: neither form of the owner's worker loses it.
+        tid = self.create_task(self.alex, self.alpha, 'Scored by Alex').data['id']
+        self._deliver(self.alex, self.alpha, tid, op_id='op-r6-own-0001')
+        plain, labelled = self._worker(), self._worker(actor='%s/worker1' % self.alex_id)
+        for name, token in (('plain', plain['secret']), ('labelled', labelled['secret'])):
+            with self.subTest(credential=name):
+                res = self.request('GET', '/v1/projects/%s/scores?days=30' % self.alpha, token=token)
+                self.assertEqual(200, res.status, res.data)
+                self.assertEqual('own', res.data['scope'])
+                self.assertEqual([(self.alex_id, 1)], [
+                    (row['actor'], row['rounds']['tasks_delivered']) for row in res.data['by_lane']])
+
+    def test_a_worker_credential_without_an_actor_reads_its_issuers_lane_through_the_endpoint(self):
+        # The same on the endpoint backend: the set the route sends is the issuer's lane and
+        # the fold answers that lane.
+        aid, actor, tid, target = self._pp()
+        own = self.create_task(self.alex, self.PP, 'Delivered by Alex').data['id']
+        self._deliver(self.alex, self.PP, own, op_id='op-r6-own-pp-0001')
+        requests, tracker = self._endpoint_stack(self.backend._score_rows(self.PP))
+        res = self.request('GET', '/v1/projects/%s/scores?days=30' % self.PP, token=self.pp_plain['secret'])
+        sent = [request for request in requests if request.get('action') == 'scores']
+        self.assertEqual(1, len(sent))
+        self.assertEqual(200, res.status, res.data)
+        self.assertEqual('own', res.data['scope'])
+        self.assertEqual((self.PP, self.alex_id, [self.alex_id]),
+                         (sent[0]['project'], sent[0]['actor'], sent[0]['own_actors']))
+        self.assertEqual([(self.alex_id, 1)], [
+            (row['actor'], row['rounds']['tasks_delivered']) for row in res.data['by_lane']])
+
 
 class ScoreAssessmentWriteAndPiggybackTests(ScoresFixture):
     def setUp(self):
