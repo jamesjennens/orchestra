@@ -134,7 +134,7 @@ class SendTests(NoteCase):
         path = '/v1/projects/north/tasks/' + task
         claimed = self.request('POST', path + '/claim', {}, token=holder)
         self.assertEqual(200, claimed.status, claimed.data)
-        sent = self.request('POST', path + '/reviews', dict(CONTRIBUTION, operation='contribute'),
+        sent = self.request('POST', path + '/reviews', dict(CONTRIBUTION, operation='contribute', previous=None),
                             token=holder)
         self.assertEqual(201, sent.status, sent.data)
         contribution = sent.data['contribution']['id']
