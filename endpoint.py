@@ -1764,6 +1764,9 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                         read_context['authority_state'] = None
                     if action == 'wait' and '--coordinator' in args:
                         read_context['wake_status_root'] = Path(store).parent
+                        if (authority_config is not None and isinstance(request, dict)
+                                and isinstance(request.get('wake_context'), dict)):
+                            read_context['wake_context'] = request['wake_context']
             if action=='review' and authority_config is not None:
                 try:
                     import http_authority

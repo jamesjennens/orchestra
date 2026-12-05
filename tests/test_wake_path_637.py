@@ -2648,6 +2648,208 @@ class WakePathR13HttpTests(ServerHarness):
             self.assertEqual('ag-bridge', na_rows[0]['actor'])
             self.assertEqual('window-closed', na_rows[0]['reason'])
 
+    def test_r15_credential_live_and_wake_context_unit(self):
+        """kittrial-5bb.637 r15 (non-bd CI pin): http_authority.credential_live matches
+        http_auth._credential_live on raw deadline (W3), monotone floor (P2i), 366-day cap,
+        and fail-closed clocks; work._enrich_coordinator_lanes_wake honors wake_context
+        (last_write_at, now, raw_now) for P2/P2b/P2i/W3."""
+        import tempfile
+        from pathlib import Path
+        import http_authority
+        import wake_status
+        import work
+
+        base = 1_800_000_000.0
+        # W3: stored expires_at +1h, agent_raw_expires_at -60s -> dead on raw clock
+        raw_dead = {
+            'id': 'c-w3', 'agent_id': 'ag-1', 'revoked': False,
+            'expires_at': base + 3600, 'agent_raw_expires_at': base - 60,
+        }
+        self.assertFalse(http_authority.credential_live(raw_dead, base, base))
+        # Alive before raw deadline
+        raw_alive = dict(raw_dead, agent_raw_expires_at=base + 60)
+        self.assertTrue(http_authority.credential_live(raw_alive, base, base))
+        # Fail closed if raw_now missing/non-finite when agent_raw_expires_at present
+        self.assertFalse(http_authority.credential_live(raw_alive, base, None))
+        self.assertFalse(http_authority.credential_live(raw_alive, base, float('nan')))
+        self.assertFalse(http_authority.credential_live(raw_alive, True, base))
+        # P2i: monotone floor (now = base + 7200) past stored expires_at (+3600) while raw_now = base
+        self.assertFalse(http_authority.credential_live(raw_alive, base + 7200, base))
+        # 366-day cap enforced on monotone clock
+        capped = {
+            'id': 'c-cap', 'agent_id': 'ag-1', 'revoked': False,
+            'agent_written_raw': base, 'expires_at': base + 400 * 86400,
+            'agent_raw_expires_at': base + 400 * 86400,
+        }
+        self.assertFalse(http_authority.credential_live(capped, base + 367 * 86400, base))
+
+        # work._enrich_coordinator_lanes_wake with wake_context (P2 / P2b / P2i / W3)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = wake_status.WakeStatusStore(root)
+            wake_iso = datetime.fromtimestamp(base - 20 * 60, tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+            write_after_iso = datetime.fromtimestamp(base - 5 * 60, tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+            write_before_iso = datetime.fromtimestamp(base - 30 * 60, tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+            store.write('ag-1', {
+                'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+                'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 6,
+                'poll_seconds': 30, 'status': 'awake', 'reason': None,
+                'last_wake_at': wake_iso, 'last_wake_fp': 'deadbeef01234567', 'last_tool_at': None,
+            }, now=base)
+            board = {'items': [{'lane': 'ag-1', 'actor': 'ag-1', 'held': [{'task': 'p-1', 'whose_move': 'holder'}]}]}
+            auth_alive = {
+                'agents': {'ag-1': {'id': 'ag-1', 'enabled': True, 'last_seen_at': wake_iso}},
+                'credentials': {'c1': raw_alive},
+            }
+            # P2: last_write_at after last_wake_at -> awake (no agent_not_awake)
+            out_p2 = work._enrich_coordinator_lanes_wake(
+                board, auth_alive, root,
+                wake_context={'now': base, 'raw_now': base, 'last_write_at': {'ag-1': write_after_iso}},
+            )
+            self.assertFalse(out_p2['items'][0].get('agent_not_awake'))
+            # P2b: last_write_at before last_wake_at -> copilot-no-response
+            out_p2b = work._enrich_coordinator_lanes_wake(
+                board, auth_alive, root,
+                wake_context={'now': base, 'raw_now': base, 'last_write_at': {'ag-1': write_before_iso}},
+            )
+            self.assertIs(True, out_p2b['items'][0].get('agent_not_awake'))
+            self.assertEqual('copilot-no-response', out_p2b['items'][0].get('wake_reason'))
+            # P2i: monotone floor ahead of expires_at -> no-working-credential
+            out_p2i = work._enrich_coordinator_lanes_wake(
+                board, auth_alive, root,
+                wake_context={'now': base + 7200, 'raw_now': base, 'last_write_at': {'ag-1': write_after_iso}},
+            )
+            self.assertIs(True, out_p2i['items'][0].get('agent_not_awake'))
+            self.assertEqual('no-working-credential', out_p2i['items'][0].get('wake_reason'))
+            # W3: raw deadline passed while stored expires_at is +1h -> no-working-credential
+            auth_w3 = {
+                'agents': {'ag-1': {'id': 'ag-1', 'enabled': True, 'last_seen_at': wake_iso}},
+                'credentials': {'c1': raw_dead},
+            }
+            out_w3 = work._enrich_coordinator_lanes_wake(
+                board, auth_w3, root,
+                wake_context={'now': base, 'raw_now': base, 'last_write_at': {'ag-1': write_after_iso}},
+            )
+            self.assertIs(True, out_w3['items'][0].get('agent_not_awake'))
+            self.assertEqual('no-working-credential', out_w3['items'][0].get('wake_reason'))
+
+
+import test_coordinator_grant_real as _native_grant
+
+
+def _only_local_tests(cls):
+    for base in cls.__mro__[1:]:
+        for name in base.__dict__:
+            if name.startswith('test_') and name not in cls.__dict__:
+                setattr(cls, name, None)
+    return cls
+
+
+@_only_local_tests
+class WakePathR15NativeCoordinatorWaitTests(_native_grant.RealStackTests):
+    """kittrial-5bb.637 r15 shipped native real-bd pins (Opus P2, P2b, P2i, W3) on EndpointBackend."""
+
+    def _make_bridge_worker(self, name='Kestrel', *, wake_ago_sec=20 * 60):
+        self.assertEqual(200, self.grant().status)
+        made = self.request('POST', '/v1/agents', {
+            'name': name, 'working_directory': '/home/x/' + name.lower(), 'projects': ['pp'],
+        }, token=self.tokens['alex'])
+        self.assertEqual(201, made.status, made.data)
+        w_tok = made.data['credential']['secret']
+        w_cid = made.data['credential']['id']
+        w_aid = made.data['agent']['id']
+        w_actor = made.data['agent']['actor']
+        task = self.new('r15 native wake task ' + name)
+        self.tokens[name] = w_tok
+        self.assertEqual(200, self.claim(name, task).status)
+        wake_iso = datetime.fromtimestamp(self.service._now() - wake_ago_sec, tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+        r_ws = self.request('POST', '/v1/agents/me/wake-status', {
+            'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+            'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 6,
+            'poll_seconds': 30, 'status': 'awake', 'reason': None,
+            'last_wake_at': wake_iso, 'last_wake_fp': 'deadbeef01234567', 'last_tool_at': None,
+        }, token=w_tok)
+        self.assertEqual(200, r_ws.status, r_ws.data)
+        return w_tok, w_cid, w_aid, w_actor, task, wake_iso
+
+    def _coord_wait_one_read(self):
+        from unittest import mock
+        with mock.patch.object(self.backend, '_endpoint', wraps=self.backend._endpoint) as read:
+            res = self.request('GET', '/v1/agents/me/wait?form=coordinator', token=self.agent)
+        self.assertEqual(200, res.status, res.data)
+        self.assertEqual(1, read.call_count, 'Coordinator wait must make ONE endpoint read')
+        return res.data
+
+    def test_r15_p2_http_write_suppresses_copilot_no_response_on_production_backend(self):
+        """Opus P2 / W1-native: Bridge worker claims & comments over HTTP (in-memory last_write_at,
+        no Bridge last_tool_at) -> coordinator wait lists NO agent-not-awake (matches agents page)."""
+        w_tok, _cid, w_aid, w_actor, task, _wake_iso = self._make_bridge_worker('KestrelP2')
+        c = self.request('POST', f'{self.tasks}/{task}/comments', {'text': 'CLI/curl progress update'}, token=w_tok)
+        self.assertEqual(201, c.status, c.data)
+        self.assertIn(w_aid, self.service.__dict__.get('_agent_last_write_at') or {})
+        data = self._coord_wait_one_read()
+        na = [r for r in (data['triggers'].get('agent-not-awake') or []) if r.get('actor') == w_actor]
+        self.assertEqual([], na, f'HTTP writer must not be falsely listed agent-not-awake: {na}')
+        # Parity with agents page
+        ag = self.request('GET', f'/v1/agents/{w_aid}', token=self.tokens['alex'])
+        self.assertEqual(200, ag.status, ag.data)
+        self.assertEqual('awake', (ag.data.get('wake') or {}).get('wake_state'))
+
+    def test_r15_p2b_no_write_after_wake_lists_copilot_no_response(self):
+        """Opus P2b: Bridge worker woke 20m ago with last_write_at older than last_wake_at (and no
+        Bridge last_tool_at) -> coordinator wait lists agent-not-awake copilot-no-response."""
+        _tok, _cid, w_aid, w_actor, _task, _wake_iso = self._make_bridge_worker('KestrelP2b')
+        old_write = datetime.fromtimestamp(self.service._now() - 40 * 60, tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+        self.service.__dict__.setdefault('_agent_last_write_at', {})[w_aid] = old_write
+        data = self._coord_wait_one_read()
+        na = [r for r in (data['triggers'].get('agent-not-awake') or []) if r.get('actor') == w_actor]
+        self.assertEqual(1, len(na), data['triggers'])
+        self.assertEqual('copilot-no-response', na[0].get('reason'))
+
+    def test_r15_p2i_monotone_floor_expired_credential_listed_no_working_credential(self):
+        """Opus P2i: monotone expiry floor ahead of stored expires_at (raw clock still before it) ->
+        service refuses key with 401 and coordinator wait lists agent-not-awake no-working-credential."""
+        w_tok, w_cid, w_aid, w_actor, _task, _wake_iso = self._make_bridge_worker('KestrelP2i', wake_ago_sec=60)
+        raw_now = self.service._raw_now()
+        with self.service.store.lock:
+            cred = self.service.state['credentials'][w_cid]
+            cred['expires_at'] = raw_now + 3600
+            cred['agent_raw_expires_at'] = raw_now + 3600
+            self.service.store.save()
+        orig_expiry_now = self.service._expiry_now
+        self.service._expiry_now = lambda: raw_now + 7200
+        try:
+            # Service rejects the key with 401 on the monotone floor
+            self.assertEqual(401, self.request('GET', '/v1/agents/me', token=w_tok).status)
+            data = self._coord_wait_one_read()
+            na = [r for r in (data['triggers'].get('agent-not-awake') or []) if r.get('actor') == w_actor]
+            self.assertEqual(1, len(na), data['triggers'])
+            self.assertEqual('no-working-credential', na[0].get('reason'))
+        finally:
+            self.service._expiry_now = orig_expiry_now
+
+    def test_r15_w3_raw_deadline_expired_credential_listed_no_working_credential(self):
+        """Opus W3: agent_raw_expires_at passed 60s ago while stored expires_at is +1h ahead ->
+        service refuses key with 401, agents page says not-awake/no-working-credential, and
+        coordinator wait lists agent-not-awake no-working-credential."""
+        w_tok, w_cid, w_aid, w_actor, _task, _wake_iso = self._make_bridge_worker('KestrelW3', wake_ago_sec=60)
+        raw_now = self.service._raw_now()
+        with self.service.store.lock:
+            cred = self.service.state['credentials'][w_cid]
+            cred['expires_at'] = raw_now + 3600
+            cred['agent_raw_expires_at'] = raw_now - 60
+            self.service.store.save()
+        # Service rejects key with 401 and agents page reports not-awake / no-working-credential
+        self.assertEqual(401, self.request('GET', '/v1/agents/me', token=w_tok).status)
+        ag = self.request('GET', f'/v1/agents/{w_aid}', token=self.tokens['alex'])
+        self.assertEqual(200, ag.status, ag.data)
+        self.assertEqual('not-awake', (ag.data.get('wake') or {}).get('wake_state'))
+        self.assertEqual('no-working-credential', (ag.data.get('wake') or {}).get('wake_reason'))
+        data = self._coord_wait_one_read()
+        na = [r for r in (data['triggers'].get('agent-not-awake') or []) if r.get('actor') == w_actor]
+        self.assertEqual(1, len(na), data['triggers'])
+        self.assertEqual('no-working-credential', na[0].get('reason'))
+
 
 if __name__ == '__main__':
     unittest.main()

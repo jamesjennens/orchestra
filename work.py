@@ -1491,8 +1491,8 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
             limit=a.capability_limit,offset=a.capability_offset)
     return result
 
-def _enrich_coordinator_lanes_wake(lanes_payload, authority_state, wake_status_root):
-    """Fold NOT AWAKE held-task web agents into ``lanes_payload`` inside the ONE canonical wait read (kittrial-5bb.637 r14)."""
+def _enrich_coordinator_lanes_wake(lanes_payload, authority_state, wake_status_root, wake_context=None):
+    """Fold NOT AWAKE held-task web agents into ``lanes_payload`` inside the ONE canonical wait read (kittrial-5bb.637 r14/r15)."""
     if not isinstance(lanes_payload, dict) or not isinstance(authority_state, dict) or wake_status_root is None:
         return lanes_payload
     items = lanes_payload.get('items') or []
@@ -1509,7 +1509,14 @@ def _enrich_coordinator_lanes_wake(lanes_payload, authority_state, wake_status_r
     import http_authority
     import wake_status
     store = wake_status.WakeStatusStore(wake_status_root)
-    now = time.time()
+    ctx = wake_context if isinstance(wake_context, dict) else {}
+    wall_now = time.time()
+    expiry_now = ctx.get('now') if http_authority._finite_clock(ctx.get('now')) else wall_now
+    raw_now = ctx.get('raw_now') if http_authority._finite_clock(ctx.get('raw_now')) else wall_now
+    credential_ttl = (ctx.get('credential_ttl')
+                      if http_authority._finite_clock(ctx.get('credential_ttl')) else (30 * 86400))
+    raw_writes = ctx.get('last_write_at') if isinstance(ctx.get('last_write_at'), dict) else {}
+    writes = {k: v for k, v in raw_writes.items() if isinstance(k, str) and isinstance(v, str)}
     creds_all = (authority_state.get('credentials') or {}).values() if isinstance(authority_state.get('credentials'), dict) else ()
     changed = False
     enriched = []
@@ -1535,9 +1542,9 @@ def _enrich_coordinator_lanes_wake(lanes_payload, authority_state, wake_status_r
             eff_exp = expires
             if cap is not None and type(expires) is not bool and isinstance(expires, (int, float)) and math.isfinite(expires):
                 eff_exp = min(float(expires), cap)
-            working = (not raw.get('revoked')
-                       and not http_authority.credential_stored_expired(raw, now)
-                       and not http_authority.credential_age_expired(raw, now))
+            working = http_authority.credential_live(
+                raw, expiry_now, raw_now, credential_ttl=credential_ttl,
+            )
             c_item = {'id': raw.get('id'), 'working': working, 'revoked': bool(raw.get('revoked')), 'expires_at': eff_exp}
             if raw.get('revoked_at') is not None:
                 c_item['revoked_at'] = raw.get('revoked_at')
@@ -1552,7 +1559,10 @@ def _enrich_coordinator_lanes_wake(lanes_payload, authority_state, wake_status_r
             'credentials': creds,
         }
         has_act = any(isinstance(e, dict) and e.get('whose_move') in ('holder', 'you') for e in (row.get('held') or []))
-        ev = wake_status.evaluate(snap, sidecar, now=now, has_actionable_work=has_act)
+        ev = wake_status.evaluate(
+            snap, sidecar, now=raw_now, has_actionable_work=has_act,
+            last_write_at=writes.get(actor),
+        )
         if ev.get('wake_state') == 'not-awake':
             updated = dict(row)
             updated['agent_not_awake'] = True
@@ -1568,7 +1578,8 @@ def _enrich_coordinator_lanes_wake(lanes_payload, authority_state, wake_status_r
 def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None,review_writes=None,
             independent_approval=False,coordinator_writes=False,owners=None,verified_web_authority=False,
             lanes_scope='all',provenance_writes=True,identity_names=None,comment_authority=None,
-            authority_state=None,git_observation=None,standards_context=None,wake_status_root=None):
+            authority_state=None,git_observation=None,standards_context=None,wake_status_root=None,
+            wake_context=None):
     """``independent_approval``, ``coordinator_writes`` and ``owners`` are the slices
     6 and 7 settings and the project's actor -> principal map (kittrial-5bb.197),
     supplied by the endpoint; all default OFF/absent, so nothing changes for an
@@ -1631,7 +1642,7 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                                          operators=operators,journal=path,scope=lanes_scope,comment_authority=comment_authority,
                                          project=path.name,authority_state=authority_state,
                                          comment_caller=comment_caller)
-                lanes_payload=_enrich_coordinator_lanes_wake(lanes_payload,authority_state,wake_status_root)
+                lanes_payload=_enrich_coordinator_lanes_wake(lanes_payload,authority_state,wake_status_root,wake_context=wake_context)
                 queue_payload=queue(rows,actor,['--limit',str(WORK_LIMIT_MAX)],path/'.handoff-requests',
                                     operators=operators,journal=path,reference_attention=False,
                                     verifiers=verifiers,independent_approval=independent_approval,

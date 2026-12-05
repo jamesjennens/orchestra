@@ -3055,6 +3055,7 @@ class InProcessBackend:
             filtered = self.service.filter_coordinator_wait_lanes(project_id, board)
             snaps = {}
             moment = self.service._expiry_now()
+            raw_moment = self.service._raw_now() if hasattr(self.service, '_raw_now') else self.service._now()
             agents = self.service.state.get('agents') or {}
             for lane in (filtered.get('items') if isinstance(filtered, dict) else None) or []:
                 if not isinstance(lane, dict) or not lane.get('held'):
@@ -3070,7 +3071,7 @@ class InProcessBackend:
                             continue
                         c_item = {
                             'id': raw.get('id'),
-                            'working': bool(self.service._credential_live(raw, moment)),
+                            'working': bool(self.service._credential_live(raw, moment, raw_moment=raw_moment)),
                             'revoked': bool(raw.get('revoked')),
                             'expires_at': self.service.credential_effective_expiry(raw),
                         }
@@ -4859,12 +4860,26 @@ class EndpointBackend:
 
     def coordinator_wait(self, project_id, principal, idle_minutes, comments=False):
         """One canonical wait read: queue and lanes share the endpoint's export."""
+        now = self.service._expiry_now()
+        raw_now = self.service._raw_now() if hasattr(self.service, '_raw_now') else self.service._now()
+        with self.service.store.lock:
+            writes = {k: v for k, v in (self.service.__dict__.get('_agent_last_write_at') or {}).items()
+                      if isinstance(k, str) and isinstance(v, str)}
+        credential_ttl = getattr(self.service, 'credential_ttl', 30 * 86400)
         reply = self._endpoint('wait', project_id, self.service.bind_actor(principal, None),
                                ['--coordinator', '--idle-minutes', str(idle_minutes)]
                                + (['--comments-others'] if comments else []),
                                authority=authority_request(principal, project_id, CAP_COORDINATE,
-                                                           now=self.service._expiry_now()),
-                               extra={'lanes_scope': 'all'})
+                                                           now=now),
+                               extra={
+                                   'lanes_scope': 'all',
+                                   'wake_context': {
+                                       'now': now,
+                                       'raw_now': raw_now,
+                                       'last_write_at': writes,
+                                       'credential_ttl': credential_ttl,
+                                   },
+                               })
         payload = self._checked(reply, reading=True)
         if not isinstance(payload, dict) or payload.get('form') != 'coordinator':
             raise uncertain('The canonical coordinator wait returned an unexpected shape')

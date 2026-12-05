@@ -633,6 +633,37 @@ def _finite_clock(value):
     return type(value) is not bool and isinstance(value, (int, float)) and math.isfinite(value)
 
 
+def credential_live(credential, now, raw_now=None, *, credential_ttl=30 * 86400):
+    """Whether ``credential`` still works as the HTTP service judges it (kittrial-5bb.637 r15).
+
+    ``now`` is the monotone decision clock (``_expiry_now``); ``raw_now`` is the raw host
+    clock (``_raw_now``). Mirrors :meth:`http_auth.AuthService._credential_live` and
+    :func:`agent_grant_effective`: revoked, past the 366-day read cap, unreadable/non-finite
+    clocks or deadlines, past stored ``expires_at`` on the monotone clock, past
+    ``agent_raw_expires_at`` on the raw clock, or past legacy ``issued_raw + credential_ttl``
+    on the raw clock all fail closed (``False``).
+    """
+    if not isinstance(credential, dict) or credential.get('revoked') or not _finite_clock(now):
+        return False
+    if credential_age_expired(credential, now):
+        return False
+    if credential.get('agent_id') and 'agent_raw_expires_at' in credential:
+        expires = credential.get('expires_at')
+        raw_expires = credential['agent_raw_expires_at']
+        if not _finite_clock(expires) or not _finite_clock(raw_expires) or not _finite_clock(raw_now):
+            return False
+        return float(now) < float(expires) and float(raw_now) < float(raw_expires)
+    if not _finite_clock(credential.get('expires_at')) or credential_stored_expired(credential, now):
+        return False
+    issued_raw = credential.get('issued_raw')
+    if issued_raw is not None:
+        if not _finite_clock(issued_raw) or not _finite_clock(raw_now) or not _finite_clock(credential_ttl):
+            return False
+        if float(raw_now) - float(issued_raw) >= float(credential_ttl):
+            return False
+    return True
+
+
 def agent_grant_effective(state, agent_id, project_id, now, raw_now=None):
     """Whether a live credential of the agent may approve in the project at ``now``: it holds the
     coordinator grant there and its account is a coordinator or an owner (kittrial-5bb.209).
