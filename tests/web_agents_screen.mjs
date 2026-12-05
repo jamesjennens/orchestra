@@ -65,7 +65,13 @@ async function pressAndConfirm(control, type, answer) {
   await settle();
   return said;
 }
-const block = (page, name) => page.all((e) => e.tagName === 'DIV' && e.attributes['data-agent']).find((e) => e.all((x) => x.tagName === 'H3')[0].textContent === name) || null;
+// kittrial-5bb.630 J2: an agent's card is in its side panel, one agent at a time. Opening it is synchronous (the row's
+// name button), so a lookup opens the panel of the agent it names first, then finds the card there.
+const openPanelOf = (page, name) => {
+  const b = page.all((e) => e.tagName === 'BUTTON' && e.attributes['data-open-row'] !== undefined && e.textContent === name)[0];
+  if (b && b.attributes['aria-expanded'] !== 'true') b.dispatch('click');
+};
+const block = (page, name) => { openPanelOf(page, name); return page.all((e) => e.tagName === 'DIV' && e.attributes['data-agent']).find((e) => e.all((x) => x.tagName === 'H3')[0].textContent === name) || null; };
 function seen(page, name) {
   const root = block(page, name);
   if (!root) return null;
@@ -92,8 +98,11 @@ const ownerLabel = (page, name) => {
   return line ? line.textContent : null;
 };
 const boxes = (page, name) => { const root = block(page, name); return root ? Object.fromEntries(root.all((e) => e.tagName === 'INPUT' && e.attributes.name === 'scope').map((i) => [i.value, i])) : {}; };
-const shownNames = (page) => page.all((e) => e.tagName === 'H3').map((e) => e.textContent);
-async function open(ctx) { const page = await view.list(ctx); await settle(); return page; }
+// J2: the names shown are the table's rows (the cards' headings are only in the open panel).
+const shownNames = (page) => page.all((e) => e.tagName === 'BUTTON' && e.attributes['data-open-row'] !== undefined).map((e) => e.textContent);
+// kittrial-5bb.630 J2: nothing to open up front; each card lookup opens its agent's panel (openPanelOf).
+async function openRows() { await settle(); }
+async function open(ctx) { const page = await view.list(ctx); await settle(); await openRows(page); return page; }
 
 // A caller with more than one page gets the filter answer in that page.
 // No speculative full-roster request and no reload.
@@ -102,14 +111,18 @@ async function open(ctx) { const page = await view.list(ctx); await settle(); re
   const paged = [];
   const ctx = { ...who.alex, api: { ...who.alex.api, agents: async (query) => {
     paged.push(query || null);
+    // kittrial-5bb.630: the page follows next_cursor to the end, so the stub ends after its second page.
+    const second = Boolean(query && query.cursor);
     return {
-      items: [{ id: 'agent_synthetic', owner: me.id, name: 'First page', projects: [],
+      items: [{ id: second ? 'agent_synthetic_2' : 'agent_synthetic', owner: me.id, name: second ? 'Second page' : 'First page', projects: [],
         enabled: true, scopes: ['read'], credentials: [] }],
-      total: 25, next_cursor: 'later', multiple_owners: false,
+      total: 2, next_cursor: second ? null : 'later', multiple_owners: false,
     };
   } } };
   const page = await open(ctx);
   out.pagedOwnerRequests = paged;
+  out.pagedOwnerRows = page.all((e) => e.tagName === 'TR' && e.attributes['data-agent'] !== undefined).map((e) => e.attributes['data-agent']);
+  out.pagedOwnerCount = (page.all((e) => e.attributes['data-agent-pages'] === 'top')[0] || {}).textContent || null;
   out.pagedOwnerMineFilter = page.all((element) => element.attributes['data-mine-filter'] !== undefined).length;
 }
 
@@ -166,16 +179,21 @@ async function open(ctx) { const page = await view.list(ctx); await settle(); re
   out.afterWiden = seen(lone, 'Kestrel');
 }
 // 6. A superuser who is not its account: what it does not have cannot be ticked; taking away can.
-// kittrial-5bb.561 r2: the superuser lands on Mine (default); Mine hides another owner's
-// rows, All shows every row. Both are read from the DOM — never hard-coded.
+// kittrial-5bb.561 r2: Mine hides another owner's rows, All shows every row. Both are read from the DOM — never
+// hard-coded. kittrial-5bb.636: the superuser lands on All (the default) and Mine is one click away; the Mine
+// observations below are taken after that click.
 {
   const page = await open(who.admin);
+  out.allPressedByDefault = (page.all((e) => e.attributes['data-mine-choice'] === 'All')[0] || { attributes: {} }).attributes['aria-pressed'] || null;
+  out.adminShownByDefault = page.all((e) => e.tagName === 'TR' && e.attributes['data-agent'] !== undefined).map((e) => e.attributes['data-agent']).sort();
+  const mineChoice = page.all((e) => e.attributes['data-mine-choice'] === 'Mine')[0];
+  if (mineChoice) { await mineChoice.dispatch('click'); await settle(); }
   const pressedMine = (page.all((e) => e.attributes['data-mine-choice'] === 'Mine')[0] || {}).attributes || {};
   out.mineFilterShownToSuperuser = page.all((e) => e.attributes['data-mine-filter'] !== undefined).length;
   out.pressedMineOnly = pressedMine['aria-pressed'];
   out.mineDefaultChoice = (page.all((e) => e.attributes['data-mine-choice'] === 'Mine')[0] || {}).textContent
     || (page.all((e) => e.attributes['data-mine-choice'] === 'All')[0] || {}).textContent || null;
-  out.adminShownUnderMine = page.all((e) => e.attributes['data-agent'] !== undefined).map((e) => e.attributes['data-agent']).sort();
+  out.adminShownUnderMine = page.all((e) => e.tagName === 'TR' && e.attributes['data-agent'] !== undefined).map((e) => e.attributes['data-agent']).sort();
   out.mineShownUnderMine = [...out.adminShownUnderMine];
   out.mineCountLine = (page.all((e) => e.attributes['data-agent-pages'] !== undefined)[0] || {}).textContent || null;
   out.admin = seen(page, 'Kestrel');
@@ -186,7 +204,8 @@ async function open(ctx) { const page = await view.list(ctx); await settle(); re
     await settle();
   };
   await adminSetupStart();
-  out.adminShownUnderAll = page.all((e) => e.attributes['data-agent'] !== undefined).map((e) => e.attributes['data-agent']).sort();
+  await openRows(page); // kittrial-5bb.630: rows that the All view added
+  out.adminShownUnderAll = page.all((e) => e.tagName === 'TR' && e.attributes['data-agent'] !== undefined).map((e) => e.attributes['data-agent']).sort();
   out.pressedAllOnly = page.all((e) => e.attributes['data-mine-choice'] === 'All')[0].attributes['aria-pressed'];
   out.adminAfterAllShowsWren = seen(page, 'Wren') !== null;
   out.adminAfterAll = seen(page, 'Kestrel');
@@ -219,7 +238,7 @@ async function open(ctx) { const page = await view.list(ctx); await settle(); re
   filter.checked = true;
   await filter.dispatch('change');
   await settle();
-  out.adminUnconfirmed = page.all((e) => e.tagName === 'H3').map((e) => e.textContent).sort();
+  out.adminUnconfirmed = shownNames(page).sort();
   out.adminUnconfirmedNote = (page.all((e) => e.attributes['data-audit-note'] !== undefined)[0] || {}).textContent || null;
   out.adminUnconfirmedAfterAll = out.adminUnconfirmed;
 }

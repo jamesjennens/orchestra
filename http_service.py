@@ -685,6 +685,7 @@ class InProcessBackend:
     #: The installation switch for invite links (kittrial-5bb.578): OFF. This service-local backend has
     #: no deployment configuration, so a test or a local trial sets it; nothing else does.
     invites_enabled = False
+    agent_credential_extend_all = False   # kittrial-5bb.630: tests turn it on
 
     def __init__(self, service, actor_namespace=None, *, delivery_roots=(), delivery_serve_max_bytes=None,
                  serving_repos=None, serving_target_ref=None):
@@ -742,6 +743,9 @@ class InProcessBackend:
 
     def get_invites_enabled(self):
         return self.invites_enabled is True
+
+    def get_agent_credential_extend_all(self):
+        return self.agent_credential_extend_all is True
 
     def get_delivery_serve_max_bytes(self):
         return int(self.delivery_serve_max_bytes)
@@ -5080,6 +5084,16 @@ class EndpointBackend:
         from admin import invites_enabled
         warnings = []
         value = self._read_deployment_setting(lambda root: invites_enabled(root, warnings=warnings))
+        for line in warnings[:1]:
+            print('configuration: ' + ascii(line[:300]), file=sys.stderr, flush=True)
+        return value is True
+
+    def get_agent_credential_extend_all(self):
+        """kittrial-5bb.630: ``agent_credential_extend_all`` from this installation's deployment.private.json, read on
+        every paged agents list (absent or not true: off; unreadable: the usual 503)."""
+        from admin import agent_credential_extend_all
+        warnings = []
+        value = self._read_deployment_setting(lambda root: agent_credential_extend_all(root, warnings=warnings))
         for line in warnings[:1]:
             print('configuration: ' + ascii(line[:300]), file=sys.stderr, flush=True)
         return value is True
@@ -12252,7 +12266,10 @@ class ApiHandler(BaseHTTPRequestHandler):
             page_reads = self._agent_page_project_reads(ctx.principal, agents, moment)
             items = self._agent_items(ctx.principal, agents, moment=moment, page_reads=page_reads)
             self._agents_page_timing = self._agent_page_timing(len(items), page_reads)
-            return 200, {'items': items, 'total': total, 'multiple_owners': multiple_owners,
+            # kittrial-5bb.630 (C4): whether the page may offer "Extend all expiring"; unreadable is the usual 503.
+            read = getattr(self.backend, 'get_agent_credential_extend_all', None)
+            extend_all = read is not None and read() is True
+            return 200, {'items': items, 'total': total, 'multiple_owners': multiple_owners, 'extend_all_expiring': extend_all,
                          'next_cursor': make_cursor(ctx.principal, None, ctx.query, state['o'] + limit,
                                                     key=self.service.cursor_key())
                          if state['o'] + limit < total else None,
@@ -12529,10 +12546,22 @@ class ApiHandler(BaseHTTPRequestHandler):
     @route('POST', r'/v1/agents/(?P<aid>' + ID + r')/credentials/'
                   r'(?P<cid>' + ID + r')/revoke')
     def agents_credential_revoke(self, ctx):
+        # kittrial-5bb.630 r2 (codexrev M4): the one field this route takes is the optional ``keep``, the newer key a
+        # superseded-key revoke keeps; the service verifies it under the lock. Anything else is refused, not dropped.
+        payload = dict(ctx.payload or {})
+        refuse_unknown_fields(payload, {'keep'}, 'A credential revoke')
+        # codexrev M1 (r2 review): a SUPPLIED keep must be a credential id, null and empty included; only an ABSENT
+        # keep is a manual revoke.
+        keep = None
+        if 'keep' in payload:
+            keep = payload['keep']
+            if not isinstance(keep, str) or not keep:
+                raise invalid('keep must be a credential id')
+
         def revoke():
             result = self.service.revoke_agent_credential(
                 ctx.principal, ctx.params['aid'], ctx.params['cid'],
-                request_id=ctx.request_id)
+                request_id=ctx.request_id, keep=keep)
             return result, result
         return self._mutate_agent_credential(ctx, 'agents.credentials.revoke', revoke, status=204)
 

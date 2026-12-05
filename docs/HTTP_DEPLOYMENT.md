@@ -2909,6 +2909,18 @@ process list either. A lost secret is replaced, never re-shown: `POST
 /v1/agents/{id}/credentials` issues a new one (the old credential works until revoked
 with `POST /v1/agents/{id}/credentials/{credential}/revoke`).
 
+That revoke takes one optional body field, `keep` (kittrial-5bb.630 r2, r3). There are two kinds of revoke.
+**A manual revoke** sends no `keep`. The Agents table uses one for a **dead** key (expired or otherwise not working),
+since revoking it cannot take away a working key. **A guarded revoke** sends `{"keep": "<newer credential id>"}`. The
+table uses it for an **older working** key, and names the newest working key of the same scope set, which must stay.
+The service checks `keep` under the store lock, before anything changes, and also before the no-op answer for a key
+that is already revoked. The kept key must be the same agent's, not the key being revoked, not revoked, working now,
+of the same scope set, and newer. Otherwise the answer is `409`. The target stays live; no
+`agents.credentials.revoked` event is committed; and the refused request is recorded once, as a route audit record
+(action `agents.credentials.revoke`, outcome `rejected`, reason `conflict`). So a key that stopped working while the confirmation was open never takes the last working key with it.
+A supplied `keep` must be a credential id: `null`, an empty string or any other type is refused (`422`). Only an
+**absent** `keep` is a manual revoke. Any other body field is refused.
+
 #### The service's own certificate route, and the set-up dialog (kittrial-5bb.203)
 
 A service started with `--cert`/`--key` serves its own public leaf certificate at
@@ -4481,6 +4493,16 @@ rolls them back; a failure after saving retains the extension and the in-progres
 reservation, so reconcile the current credential instead of inventing a fresh key.
 The existing service-local HTTP receipt window applies (24 hours); an exact retry
 within it never performs another extension. This is not an indefinite retry contract.
+
+**Extend all expiring (kittrial-5bb.630).** The Agents page can extend every working key the
+server marks `expires_soon` among the agents it shows, one extend request per key through the route
+above (so the same authority, receipts and audit apply to each). It offers this only when the
+installation says so: `"agent_credential_extend_all": true` in `deployment.private.json`. Absent,
+false or any other value means off (a value that is not the JSON true or false is warned about on
+stderr); an unreadable file answers the agents list with the usual 503. The paged
+`GET /v1/agents` carries the answer as `extend_all_expiring`, read on every request, so a change
+needs no restart. "Extend selected" is always offered: it is the per-key extend, repeated. The
+setting's admin display and its change audit come with kittrial-5bb.629.
 
 The Agents page and the owner's project settings show expiry, the final seven-day
 warning and Extend existing credential. This action keeps the existing secret.
