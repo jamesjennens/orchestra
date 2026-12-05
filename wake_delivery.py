@@ -4,9 +4,13 @@ import json
 import re
 import secrets
 
+from waiting import DEFAULT_INTERVAL
+
 
 LEASE_SECONDS = 45
-CARRIER_WINDOW = 120
+ACTIVE_POLL_SECONDS = 15
+IDLE_POLL_SECONDS = DEFAULT_INTERVAL
+CARRIER_WINDOW = 2 * IDLE_POLL_SECONDS
 FIRST_WRITE_WINDOW = 900
 MAX_ATTEMPTS = 3
 MAX_REQUESTS = 1000
@@ -60,6 +64,15 @@ class Queue:
             row.update(changes)
             self.changed = True
 
+    def withdraw_unbound(self, bound):
+        """Retire receipts whose enrollment has lost its live project binding."""
+        for key, row in list(self.rows.items()):
+            if (row['project'], row['recipient']) not in bound:
+                self.update(row, state='withdrawn', withdrawn_at=row.get('withdrawn_at', self.now))
+                if self.now - row['withdrawn_at'] > 86400:
+                    del self.rows[key]
+                    self.changed = True
+
     def observe(self, project, recipients, moves, allowed=None, *, complete=True):
         """Reconcile one authorized project snapshot. A partial read cannot withdraw an unseen offer."""
         from lane_state import due_moment
@@ -85,13 +98,15 @@ class Queue:
                 self.changed = True
         self.active = frozenset(incoming)
         result = []
+        active_count = sum(row['state'] != 'withdrawn' for row in self.rows.values())
         for key, move in incoming.items():
             row = self.rows.get(key)
             if row is None:
-                if len(self.rows) >= MAX_REQUESTS:
+                if active_count >= MAX_REQUESTS:
                     raise ValueError('Wake receipt quota exhausted')
                 row = dict(move, id=key, state='pending', created_at=self.now, attempts=0, eligible_at=self.now)
                 self.rows[key] = row
+                active_count += 1
                 self.changed = True
             elif row['state'] != 'withdrawn':
                 self.update(row, due_at=move.get('due_at'))
@@ -151,7 +166,7 @@ class Queue:
 
     def heartbeat(self, project, recipient):
         key = identity(project, recipient, 'heartbeat', None, 'carrier')
-        if self.now - self.heartbeats.get(key, 0) >= 30:
+        if key not in self.heartbeats or self.now - self.heartbeats[key] >= IDLE_POLL_SECONDS:
             self.heartbeats[key] = self.now
             self.changed = True
 
@@ -282,3 +297,5 @@ class Carrier:
             self.request('POST', step + '/outcome', receipt)
             del self.unreported[key]
         self.cursor = feed['cursor']
+        delay = feed.get('poll_after')
+        return delay if type(delay) is int and 1 <= delay <= IDLE_POLL_SECONDS else 30

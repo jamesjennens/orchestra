@@ -21,21 +21,18 @@ from tools.nudge.supervisor import Refused, open_config
 from wake_delivery import Carrier, Desktop, ParkedLane
 
 
-def foreground(carrier, *, clock=time.monotonic, sleep=time.sleep):
-    """A continuous foreground feed with 20-minute renewal and bounded reconnects."""
+def foreground(carrier, *, sleep=time.sleep):
+    """Keep the foreground carrier running at the feed's bounded cadence."""
     while True:
-        deadline = clock() + 1200
-        while clock() < deadline:
-            try:
-                carrier.pass_once()
-            except HttpApiError as error:
-                if error.status in (401, 403, 404):
-                    raise
-            except OSError:
-                pass
-            remaining = deadline - clock()
-            if remaining > 0:
-                sleep(min(30, remaining))
+        delay = 30
+        try:
+            delay = carrier.pass_once()
+        except HttpApiError as error:
+            if error.status in (401, 403, 404):
+                raise
+        except OSError:
+            pass
+        sleep(delay)
 
 
 def main(argv=None):

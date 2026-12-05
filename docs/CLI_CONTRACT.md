@@ -607,7 +607,9 @@ the active deferral.
 
 For a lane in a foreground `client.py wait`, the wait returns to the same
 turn. Parked lanes and Desktop chats can opt into project
-`wake-requests` through a carrier credential. See
+`wake-requests` through a carrier credential. The feed's `poll_after` gives
+the next delay in seconds. An empty, complete idle reply can be reused on an
+early retry with the same `since` cursor. Lease steps always read current work. See
 [the wake carrier runbook](../tools/wake/README.md).
 
 Malformed/conflicting checkpoint history gives null counts. These fields do not
