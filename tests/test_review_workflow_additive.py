@@ -224,6 +224,37 @@ class StagedRolloutTests(Base):
         # Nothing was written: the chain is still contribute + request-changes.
         self.assertEqual(self.review_count(), 2)
 
+    def test_each_verdict_move_field_requires_the_write_switch(self):
+        from datetime import datetime, timezone
+        contribution = self.send(self.contribution())['comment_id']
+        baseline = list(self.issue['comments'])
+        due = datetime.now(timezone.utc).isoformat(timespec='seconds')
+        for operation, fields, next_actor in (
+            ('request-changes', {'items': [{'id': 'fix', 'text': 'Fix.'}]}, 'worker'),
+            ('approve', {'summary': 'Reviewed.'}, 'reviewer'),
+        ):
+            for field, value in (('next_actor_id', next_actor), ('due_at', due)):
+                with self.subTest(operation=operation, field=field):
+                    self.issue['comments'] = baseline.copy()
+                    payload = self.payload(operation, contribution=contribution,
+                                           **fields, **{field: value})
+                    with self.assertRaisesRegex(ValueError, 'review_workflow_writes off'):
+                        self.send(payload, 'reviewer', operators=['reviewer'], review_writes=False)
+                    self.assertEqual(1, self.review_count())
+
+    def test_a_verdict_written_while_enabled_is_readable_and_reconciles_while_off(self):
+        from datetime import datetime, timezone
+        contribution = self.send(self.contribution())['comment_id']
+        due = datetime.now(timezone.utc).isoformat(timespec='seconds')
+        payload = self.payload('request-changes', contribution=contribution, next_actor_id='worker',
+                               due_at=due, items=[{'id': 'fix', 'text': 'Fix.'}])
+        sent = self.send(payload, 'reviewer', review_writes=True)
+        retry = self.send(payload, 'reviewer', review_writes=False)
+        self.assertEqual(sent['comment_id'], retry['comment_id'])
+        self.assertTrue(retry['reconciled'])
+        self.assertEqual(due, w.project(self.issue)['pending_requests'][0]['due_at'])
+        self.assertEqual(2, self.review_count())
+
     def test_a_legacy_request_changes_item_is_still_written_with_the_switch_off(self):
         contribution = self.send(self.contribution())['comment_id']
         self.send(self.payload('request-changes', contribution=contribution,
@@ -1132,7 +1163,9 @@ class EndpointReviewSwitchTests(unittest.TestCase):
         def fake_work(path, actor, action, args, attachments, runner, operators=None,
                       verifiers=None, review_writes=None, independent_approval=False,
                       coordinator_writes=False, owners=None, verified_web_authority=False,
-                      lanes_scope='all', provenance_writes=True, identity_names=None):
+                      lanes_scope='all', provenance_writes=True, identity_names=None,
+                      comment_authority=None):
+            seen['comment_authority'] = comment_authority
             seen['review_writes'] = review_writes
             seen['provenance_writes'] = provenance_writes
             seen['independent_approval'] = independent_approval
@@ -1154,6 +1187,7 @@ class EndpointReviewSwitchTests(unittest.TestCase):
         # for labels. This probe project has no session registry and no authority store,
         # so the map is empty; the stub must still receive it (it is a new keyword).
         self.assertEqual(seen['identity_names'], {})
+        self.assertTrue(callable(seen['comment_authority']))
         seen, _ = self._run(True)
         self.assertTrue(seen['review_writes'])
 
@@ -1185,6 +1219,30 @@ class EndpointReviewSwitchTests(unittest.TestCase):
         # the endpoint supplies a reader, and a project with no registry has no principals.
         self.assertTrue(callable(seen['owners']))
         self.assertEqual(seen['owners'](), {})
+
+    def test_only_the_trusted_service_supplies_the_work_attention_clock(self):
+        from datetime import datetime
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import endpoint
+
+        marker = self.root / 'deployment.private.json'
+        marker.write_text(json.dumps({'password': 'not-used', 'operators': ['coord']}), encoding='utf-8')
+        stamp = '2026-11-23T12:00:00Z'
+        request = {'project': 'example', 'actor': 'worker', 'action': 'work', 'args': ['--attention'],
+                   'attention_now': stamp}
+
+        def effect(root, request, journal, execute, **kwargs):
+            return execute()
+
+        with (patch.object(endpoint, 'guarded_write', side_effect=effect),
+              patch.object(work, 'execute', return_value={'items': []}) as execute):
+            endpoint.execute(self.root, request)
+            self.assertNotIn('attention_now', execute.call_args.kwargs)
+            endpoint.execute(self.root, request, authority_config=SimpleNamespace(store=self.root / 'state.json'),
+                             require_authority=True)
+            self.assertEqual(execute.call_args.kwargs.get('attention_now'),
+                             datetime.fromisoformat(stamp.replace('Z', '+00:00')))
 
     def test_a_malformed_switch_is_off_and_warns_on_the_endpoint(self):
         seen, answer = self._run('yes')

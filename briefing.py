@@ -2238,7 +2238,7 @@ def utc_now():
     from datetime import datetime as _dt, timezone as _tz
     return _dt.now(_tz.utc)
 
-def save_checkpoint(rows,project,task,p,actor,run,provenance_writes=False,now=None):
+def save_checkpoint(rows,project,task,p,actor,run,provenance_writes=False,now=None,*,defer_writes=False):
     # The declared wait state travels BESIDE the checkpoint in the same payload file
     # (kittrial-5bb.263; docs/LANE_BOARD_DESIGN.md section 1). `lane_state` is popped out
     # here, before the checkpoint is validated, so the checkpoint object keeps its closed
@@ -2309,8 +2309,11 @@ def save_checkpoint(rows,project,task,p,actor,run,provenance_writes=False,now=No
                 # identical write publishes nothing.
                 from lane_state import ensure as ensure_lane_state
                 answer['lane_state']=ensure_lane_state(run,issue.get('comments'),actor,task,lane,str(c['id']),
-                                                       now=moment_now)
+                                                       now=moment_now,defer_writes=defer_writes)
             return answer
+    if lane is not None:
+        from lane_state import check_defer_write
+        check_defer_write(lane, defer_writes)
     # Direction dispositions must reference the digests actually incorporated for a
     # NEW write (a stored receipt was already validated when it was written).
     if not provenance_writes and any(k in p for k in ('incorporated_digests','provenance','directions')):
@@ -2390,7 +2393,7 @@ def save_checkpoint(rows,project,task,p,actor,run,provenance_writes=False,now=No
         # same act, through the same internal run path.
         from lane_state import ensure as ensure_lane_state
         answer['lane_state']=ensure_lane_state(run,issue.get('comments'),actor,task,lane,answer['comment_id'],
-                                               now=moment_now)
+                                               now=moment_now,defer_writes=defer_writes)
     return answer
 
 def verify_checkpoint(rows,project,task):
@@ -3387,8 +3390,13 @@ def execute(root,path,project,actor,action,args,attachments,run,operators=None,v
         item=attachments.get(args[1].partition(':')[2],{})
         if item.get('flag') not in ('--file','-f') or not isinstance(item.get('text'),str):raise ValueError('Checkpoint needs a JSON file attachment')
         rows=exported_rows(run)
-        return json.dumps(save_checkpoint(rows,project,args[0],record_json.loads(item['text']),actor,run,
-                                          provenance_writes=checkpoint_writes_enabled(root)))+'\n'
+        from lane_state import defer_writes_enabled
+        payload = record_json.loads(item['text'])
+        lane = payload.get('lane_state') if isinstance(payload, dict) else None
+        defer_writes = isinstance(lane, dict) and 'defer_reason' in lane and defer_writes_enabled(root)
+        return json.dumps(save_checkpoint(rows,project,args[0],payload,actor,run,
+                                          provenance_writes=checkpoint_writes_enabled(root),
+                                          defer_writes=defer_writes))+'\n'
     a=parse_args(action,args)
     cache=path/'.history-snapshots'
     if cache.is_symlink():raise ValueError('History cache must not be a symlink')

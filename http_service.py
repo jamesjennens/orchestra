@@ -691,6 +691,9 @@ class InProcessBackend:
     #: no deployment configuration, so a test or a local trial sets it; nothing else does.
     invites_enabled = False
     agent_credential_extend_all = False   # kittrial-5bb.630: tests turn it on
+    # Disposable local installations use the same opt-in write semantics.
+    review_workflow_writes = False
+    lane_state_defer_writes = False
 
     def __init__(self, service, actor_namespace=None, *, delivery_roots=(), delivery_serve_max_bytes=None,
                  serving_repos=None, serving_target_ref=None):
@@ -1579,6 +1582,7 @@ class InProcessBackend:
                            for item in checkpoints if isinstance(item.get('lane_state'), dict)]
                 lane_state.validate(declared, task['id'], now=moment,
                                     began=lane_state.own_job_write_began(history, record['actor'], moment))
+                lane_state.check_defer_write(declared, self.lane_state_defer_writes)
             except ValueError as error:
                 raise invalid(str(error)) from None
             if (isinstance(declared, dict) and 'not_before' in declared
@@ -1765,6 +1769,10 @@ class InProcessBackend:
         if not current:
             raise conflict('There is no contribution to review')
         actor = payload.get('actor') or principal.actor
+        move_fields = {}
+        if operation in ('request-changes', 'approve'):
+            from review_workflow import new_write_refusal, verdict_move_fields as read_move_fields
+            move_fields = read_move_fields(payload)
         if operation == 'approve':
             # kittrial-5bb.516: an approve summary is checked as the canonical write checks it
             # (review_workflow.validate's ``limited`` and execute's ``check_plain_text``), with the endpoint
@@ -1782,16 +1790,22 @@ class InProcessBackend:
         summary = (payload.get('summary') or '')[:1200]
         operation_id = payload.get('operation_id')
         named = payload.get('contribution')
-        if operation == 'approve' and isinstance(operation_id, str) and operation_id and reg_status != 'none':
+        if operation == 'approve' and isinstance(operation_id, str) and operation_id:
             for stored in contributions:
                 if stored.get('kind') != 'approve' or stored.get('operation_id') != operation_id:
+                    continue
+                stored_move = read_move_fields(stored)
+                if reg_status == 'none' and not (move_fields or stored_move):
                     continue
                 if (
                     stored.get('actor') == actor
                     and (named is None or stored.get('contribution_id') == named)
                     and stored.get('summary') == summary
+                    and stored_move == move_fields
                 ):
                     ans = {'review': stored, 'task_version': task['version']}
+                    if reg_status == 'none':
+                        return ans
                     std_w = self._standards_store(project_id, writable=True)
                     so = review_standards.read_signoff_for_contribution(
                         std_w,
@@ -1817,6 +1831,8 @@ class InProcessBackend:
                             ]
                     return ans
                 raise invalid('Operation ID already used with different payload or actor')
+        if operation == 'approve' and move_fields and not self.review_workflow_writes:
+            raise invalid(new_write_refusal(payload))
         # A review names the revision it judges (canonical ``contribution``); a stale
         # reviewer who read an older revision is refused instead of judging new work.
         if named is not None and named != current[-1]['id']:
@@ -1833,9 +1849,14 @@ class InProcessBackend:
                         continue
                     if stored.get('kind') == 'request-changes' and stored.get('actor') == actor \
                             and stored.get('contribution_id') == current[-1]['id'] \
-                            and stored.get('summary') == summary and stored.get('items') == items:
+                            and stored.get('summary') == summary and stored.get('items') == items \
+                            and read_move_fields(stored) == move_fields:
                         return {'review': stored, 'task_version': task['version']}
                     raise invalid('Operation ID already used with different payload or actor')
+            if move_fields and not self.review_workflow_writes:
+                raise invalid(new_write_refusal(payload))
+            if move_fields.get('next_actor_id') is not None and move_fields['next_actor_id'] != task.get('assignee'):
+                raise invalid('next_actor_id must be the current task assignee')
             blocking = [i for i in items if i.get('severity') != 'note'] if items else (
                 [{'id': 'item-1', 'text': summary}] if summary else [])
             if len(self._requests(contributions, True)) + len(blocking) > 20:
@@ -1982,7 +2003,7 @@ class InProcessBackend:
                   'summary': summary,
                   'items': items,
                   'actor': actor,
-                  'created_at': now_iso(self.service._now())}
+                  'created_at': now_iso(self.service._now()), **move_fields}
         if operation == 'approve' and payload.get(SERVER_APPROVAL_BASIS) is not None:
             # kittrial-5bb.515: the server's own statement, from the route (never a caller's key); the canonical
             # vocabulary.
@@ -1999,7 +2020,7 @@ class InProcessBackend:
             record['needs_respond'] = True
             if isinstance(operation_id, str) and operation_id:
                 record['operation_id'] = operation_id
-        if operation == 'approve' and isinstance(eff_op_id, str) and eff_op_id and reg_status != 'none':
+        if operation == 'approve' and isinstance(eff_op_id, str) and eff_op_id and (reg_status != 'none' or move_fields):
             record['operation_id'] = eff_op_id
         if operation == 'respond':
             record['resolutions'] = resolutions
@@ -2389,14 +2410,9 @@ class InProcessBackend:
                 scope, lane_actor = program_view.lanes_scope_for_area(lanes_as, area, state, 'program',
                                                                       lanes_as is not None)
                 area_rows = native.get(area) if area in native else self._project_rows(area)
-                from lanes import read as lanes_read
-                lane_page = lanes_read(
-                    [dict(task, issue_type=task.get('issue_type') or 'task', labels=task.get('labels') or [],
-                          dependencies=task.get('dependencies') or [], comments=task.get('comments') or [])
-                     for task in area_rows],
-                    lane_actor, {'schema_version': 1, 'records': {}},
-                    ['--idle-minutes', str(idle_minutes), '--limit', str(program_view.LANE_ROWS_MAX)],
-                    journal=None, scope=scope)
+                lane_page = self.lanes_read(
+                    area, None, ['--idle-minutes', str(idle_minutes), '--limit', str(program_view.LANE_ROWS_MAX)],
+                    lane_actor, scope=scope, project_rows=area_rows)
                 areas.append(program_view.area_row(
                     area, state, program_view.area_details([], lane_page['flags'], lane_page)))
         requirements = {'items': [], 'total': 0, 'next_offset': None, 'scope': program_view.REQUIREMENTS_SCOPE}
@@ -2991,7 +3007,7 @@ class InProcessBackend:
                 'omitted': max(0, len(remaining) - NEWER_MAX),
                 'note': 'Event history has no per-entry digests. Reading clears nothing; reconcile with task history.'}
 
-    def lanes_read(self, project_id, principal, args, actor, scope='own', comment_caller=None):
+    def lanes_read(self, project_id, principal, args, actor, scope='own', comment_caller=None, *, project_rows=None):
         """One page of the lanes board over this backend's own rows (kittrial-5bb.263).
 
         The board's aging and its three flags live in ``lanes.py`` only, so this backend
@@ -3003,10 +3019,11 @@ class InProcessBackend:
         from datetime import datetime, timezone
         from lanes import read as lanes_read
         from sessions import read_registry
+        if project_rows is None:
+            project_rows = self._project_rows(project_id)
         rows = [dict(task, issue_type=task.get('issue_type') or 'task',
                      labels=task.get('labels') or [], dependencies=task.get('dependencies') or [],
-                     comments=task.get('comments') or [])
-                for task in self._project_rows(project_id)]
+                     comments=task.get('comments') or []) for task in project_rows]
         registry = getattr(self, 'session_registry', None)
         if not isinstance(registry, dict):
             registry = {'schema_version': 1, 'records': {}}
@@ -3251,6 +3268,99 @@ class InProcessBackend:
                                           claiming=self.claiming_state(project_id)['claiming'])))
         items.sort(key=queue_order)
         return {'items': items, 'complete': True, 'warnings': []}
+
+    def _attention_checkpoints(self, row):
+        """Adapt disposable checkpoints to the shared paired lane-state reader."""
+        from briefing import checkpoint_state
+        from lane_state import PREFIX
+        from requirements import canonical_bytes
+
+        saved = self.state.get('checkpoints', {}).get(row['id']) or []
+        if not saved:
+            return row, checkpoint_state(row)
+        comments = list(row.get('comments') or [])
+        for checkpoint in saved:
+            anchor = {'id': checkpoint['id'], 'author': checkpoint['actor'],
+                      'created_at': checkpoint['created_at'], 'text': ''}
+            comments.append(anchor)
+            lane = checkpoint.get('lane_state')
+            if isinstance(lane, dict):
+                comments.append(dict(anchor, id=anchor['id'] + ':lane',
+                                     text=PREFIX + canonical_bytes(lane).decode()))
+        return dict(row, comments=comments), {'current': (saved[-1], anchor), 'history': []}
+
+    @staticmethod
+    def _attention_invitations(records, contribution):
+        from review_workflow import author_key, settle_review_invitations
+
+        invitations = {}
+        for record in records:
+            if record.get('contribution_id') != contribution:
+                continue
+            kind = record['kind']
+            if kind == 'request-review' and record.get('reviewer'):
+                invitations[record['id']] = dict(request=record['id'], reviewer=record['reviewer'],
+                                                 contribution=contribution, timestamp=record['created_at'])
+            elif kind == 'decline-review':
+                invited = invitations.get(record.get('request'))
+                if invited and author_key(invited['reviewer']) == author_key(record.get('actor')):
+                    del invitations[record['request']]
+            else:
+                settle_review_invitations(invitations, kind, contribution, record.get('actor'))
+        return list(invitations.values())
+
+    def deadline_snapshot(self, project_id, now, principal=None):
+        from review_state import next_actor
+        from review_workflow import verdict_move_fields
+        from waits import _AuthorityResolver, _http_project_role_members, _task_episodes_and_waits
+        from work import coordinator_plan_wait, deadline_attention, deadline_order, named_move
+        with self.service.store.lock:
+            authority = _AuthorityResolver(project_id, authority_state=self.service.state)
+            coord = _http_project_role_members(self.service.state, project_id, ('owner', 'coordinator'))
+            single = next(iter(coord)) if len(coord) == 1 else None
+
+            def coordinator_allowed(who):
+                return authority.matches(who, 'coordinator')
+
+            found = []
+            for row in self._project_rows(project_id):
+                if row.get('status') == 'closed':
+                    continue
+                view = self._review_view(row)
+                state = view['state']
+                records = self.state.get('contributions', {}).get(row['id'], [])
+                by_id = {record['id']: record for record in records}
+                active = [by_id[request['request']] for request in view['requests']
+                          if request['status'] == 'open' and request.get('severity') != 'note']
+                contributions = [record for record in records if record['kind'] == 'contribution']
+                review = {'review_state': state, 'pending_requests': [
+                    dict(request=record['id'], **verdict_move_fields(record)) for record in active
+                ]}
+                if contributions:
+                    current = contributions[-1]
+                    review['contribution'] = dict(comment_id=current['id'], timestamp=current['created_at'])
+                    if state not in ('approved', 'withdrawn', 'superseded'):
+                        review['pending_review_requests'] = self._attention_invitations(records, current['id'])
+                approved = [record for record in records if record['kind'] == 'approve']
+                if state == 'approved' and approved:
+                    approval = approved[-1]
+                    review['approval_move'] = dict(source=approval['id'], timestamp=approval['created_at'],
+                                                   **verdict_move_fields(approval))
+                role = next_actor(state, row.get('assignee'), False, pending_items=len(active))
+                try:
+                    row, checkpoint_data = self._attention_checkpoints(row)
+                except (ValueError, TypeError, KeyError):
+                    checkpoint_data = {'current': None, 'invalid': True, 'history': []}
+                waits, _ = _task_episodes_and_waits(row, project_id, now, authority, review=review,
+                                                    checkpoint_data=checkpoint_data)
+                plan = coordinator_plan_wait(waits, coordinator_allowed) if state == 'none' else None
+                if plan is not None:
+                    role = 'coordinator'
+                named = named_move(row, review, role, plan, single, coordinator_allowed)
+                item = deadline_attention(row, review, role, named, waits, authority, now, checkpoint_data)
+                if item:
+                    found.append(item)
+            return {'items': sorted(found, key=deadline_order)[:1000], 'complete': len(found) <= 1000}
 
 
 #: Review-state filter vocabulary, including open tasks awaiting integration.
@@ -4449,8 +4559,8 @@ class EndpointBackend:
     #: of additive field (kittrial-5bb.94 items 3 and 5).
     REVIEW_OPTIONAL_FIELDS = {
         'contribute': ('follows', 'declared_tool', 'declared_model'),
-        'request-changes': ('summary', 'checks', 'declared_tool', 'declared_model'),
-        'approve': ('checks', 'adopt_recommendation', 'declared_tool', 'declared_model'),
+        'request-changes': ('summary', 'checks', 'declared_tool', 'declared_model', 'next_actor_id', 'due_at'),
+        'approve': ('checks', 'adopt_recommendation', 'declared_tool', 'declared_model', 'next_actor_id', 'due_at'),
         'recommend': ('checks', 'declared_tool', 'declared_model'),
         'request-review': ('summary',),
         'withdraw': ('disposition',),
@@ -6339,7 +6449,7 @@ class EndpointBackend:
                 for warning in row_warnings:
                     if warning not in warnings:
                         warnings.append(warning)
-                items.append(queue_item(project_id, task, row.get('review_state'),
+                projected = queue_item(project_id, task, row.get('review_state'),
                                         contribution, row.get('pending_review_items') or 0,
                                         integration=row.get('integration'),
                                         integration_warnings=row_warnings,
@@ -6354,7 +6464,11 @@ class EndpointBackend:
                                         if isinstance(row.get('followon'), dict) else None,
                                         requirement_record=row.get('requirement_record') is True,
                                         requirement_state=row.get('requirement_state')
-                                        if isinstance(row.get('requirement_state'), str) else None))
+                                        if isinstance(row.get('requirement_state'), str) else None)
+                for field in ('next_actor_id', 'due_at', 'move_source', 'move_needs_triage', 'plan_answer_pending'):
+                    if field in row:
+                        projected[field] = row[field]
+                items.append(projected)
             offset = page.get('next_offset')
             if offset is None:
                 complete = True
@@ -6372,6 +6486,17 @@ class EndpointBackend:
 
     def agent_snapshot(self,project_id):
         return self.review_queue(project_id,stop_if_over_bound=True)
+
+    def deadline_snapshot(self, project_id, now, principal=None):
+        result = self._run('work', project_id, self.service.bind_actor(principal, None),
+                           ['--attention', '--limit', '1', '--json'],
+                           authority=authority_request(principal, project_id, CAP_READ,
+                                                       now=self.service._expiry_now()),
+                           require_authority=True, extra={'attention_now': now.isoformat()})
+        block = result.get('deadline_attention') if isinstance(result, dict) else None
+        if not isinstance(block, dict) or not isinstance(block.get('items'), list):
+            raise uncertain('Canonical deadline attention is unavailable')
+        return block
 
 
 #: What a row that cannot be read is called, in the words of the endpoint's readers
@@ -11957,7 +12082,10 @@ class ApiHandler(BaseHTTPRequestHandler):
                     pending_items=pending, redelivered=bool(task.get('redelivered')),
                     assignee=task.get('assignee'), closed=task.get('status') == 'closed',
                     claimable=task.get('claimable') if isinstance(task.get('claimable'), bool) else None,
-                    comment_pending=attention_field(task, 'assignee_comment_pending') is True)
+                    comment_pending=attention_field(task, 'assignee_comment_pending') is True,
+                    plan_wait=task.get('plan_answer_pending') is True,
+                    coordinate=(task.get('next_actor_id') == actor and
+                                self._program_coordinates(ctx.principal, project_id)))
                 if not holds and move != 'you':
                     continue
                 row = dict(task, task=task.get('id'), project=project_id,
@@ -12216,6 +12344,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                              'noted': '/v1/projects/%s/notes/%s/noted' % (project, note['id'])}}
         if note.get('kind') == 'member':
             pointer['kind'] = 'member'
+        if 'due_at' in note:
+            pointer['due_at'] = note['due_at']
         return pointer
 
     def _note_action(self, note):
@@ -12233,6 +12363,97 @@ class ApiHandler(BaseHTTPRequestHandler):
         return {'priority': 0, 'kind': 'coordinator-note', 'project': pointer['project'], 'task': None,
                 'title': title, 'status': None, 'review_state': None, 'assignee': None, 'reason': reason,
                 'coordinator_note': pointer, 'links': dict(pointer['links'])}
+
+    @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/attention')
+    def deadline_attention(self, ctx):
+        """Bounded overdue attention for the caller or a coordinator of the linked program."""
+        from datetime import datetime, timezone
+        from lane_state import due_moment
+        from program_view import area_keys, link_state, program_side
+        from work import attention_for, deadline_order
+        pid = ctx.params['pid']
+        self._project(ctx, CAP_READ)
+        query = ctx.query
+        if set(query) - {'scope', 'limit', 'cursor'} or query.get('scope', 'mine') not in ('mine', 'program'):
+            raise invalid('attention takes scope=mine or scope=program, limit, and cursor')
+        limit, cursor = self._page(ctx, query)
+        program = query.get('scope') == 'program'
+        snapshot = getattr(self.backend, 'deadline_snapshot', None)
+        if snapshot is None:
+            raise not_found('Project attention is unavailable')
+        if program:
+            self._note_coordinator(ctx)
+        projects = [pid]
+        complete = True
+        link_rows = {}
+        if program:
+            try:
+                links = area_keys(self.backend.reference_links(pid).get('items'))
+            except HttpError:
+                complete = False
+            else:
+                for area, own in links:
+                    memberships, users = self.service.program_link_people({pid, area})
+                    if (program_side(pid, area, own, memberships, users) != 'in' or
+                            not self._agent_may_read(ctx.principal, area)):
+                        continue
+                    try:
+                        peer = next((item for item in self.backend.reference_links(area).get('items') or []
+                                     if item.get('key') == program_links.MEMBER_OF), None)
+                    except HttpError:
+                        continue
+                    if link_state(pid, area, own, peer, memberships, users) == 'linked':
+                        if len(projects) >= 51:
+                            complete = False
+                            break
+                        link_rows[area] = (own, peer)
+                        projects.append(area)
+        now = datetime.fromtimestamp(self.service._now(), tz=timezone.utc)
+        by_project = {}
+        project_complete = {}
+        for project in projects:
+            try:
+                view = snapshot(project, now, ctx.principal)
+            except HttpError:
+                view = {'items': [], 'complete': False}
+            if not self._agent_may_read(ctx.principal, project):
+                continue
+            project_complete[project] = view.get('complete') is True
+            by_project[project] = view['items']
+        found = []
+        with self.service.store.lock:
+            if program:
+                self._note_coordinator(ctx)
+            notes = {}
+            for note in self.service._notes():
+                if note['settled'] is None and note.get('due_at'):
+                    notes.setdefault(note['to']['project'], []).append(note)
+            for project, items in by_project.items():
+                if not self._agent_may_read(ctx.principal, project):
+                    continue
+                if project in link_rows:
+                    own, peer = link_rows[project]
+                    memberships, users = self.service.program_link_people({pid, project})
+                    if link_state(pid, project, own, peer, memberships, users) != 'linked':
+                        continue
+                complete = complete and project_complete[project]
+                member_role = self.service._project_role(project, ctx.principal.user_id)
+                coord = member_role in ('owner', 'coordinator') and self._program_coordinates(ctx.principal, project)
+                actor = self._lanes_actor(ctx.principal)
+                found.extend(dict(item, project=project) for item in items
+                             if program or attention_for(item, actor, coord))
+                # Area consent covers task rows. Inbox authority also applies to the PM.
+                member = self.service._is_person_session(ctx.principal) and member_role in self.service.MEMBER_NOTE_ROLES
+                for note in notes.get(project, ()):
+                    target = note['to']
+                    destination = (coord if target.get('role') == 'coordinator'
+                                   else member and target.get('user_id') == ctx.principal.user_id)
+                    due = note['due_at']
+                    if destination and now >= due_moment(due):
+                        found.append({'note': note['id'], 'due_at': due, 'project': project,
+                                      'reasons': ['note-overdue']})
+        found.sort(key=deadline_order)
+        return 200, self._paged(ctx, found, limit, cursor, complete=complete)
 
     def _fold_notes(self, view, notes, since):
         """Add the notes that wake this agent to a wait's answer. With none, the answer is exactly what it was, so
@@ -12263,7 +12484,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         if role not in ('owner', 'coordinator'):
             raise forbidden(self.NOTE_COORDINATORS_ONLY)
 
-    NOTE_FIELDS = ('to_project', 'text', 'reply_to', 'to')
+    NOTE_FIELDS = ('to_project', 'text', 'reply_to', 'to', 'due_at')
     NOTE_MEMBER_ONLY = ('Writing to the coordinators of a project needs the contributor role or above in it, in a '
                         "person's own session; a viewer may only read, and an agent cannot start a member note")
     NOTE_UNLINKED = ('Notes go only to a project linked with this one in a program: a program and its areas, or two '
@@ -12282,6 +12503,12 @@ class ApiHandler(BaseHTTPRequestHandler):
         pid = ctx.params['pid']
         payload = ctx.payload if isinstance(ctx.payload, dict) else {}
         refuse_unknown_fields(ctx.payload, self.NOTE_FIELDS, 'A coordinator note')
+        if 'due_at' in payload:
+            from lane_state import due_moment
+            try:
+                due_moment(payload['due_at'])
+            except ValueError as error:
+                raise invalid(str(error)) from None
         if ctx.idempotency_key is None:
             raise invalid('Send an Idempotency-Key with a note, and reuse it to retry the same note')
         if 'to' in payload:
@@ -12301,7 +12528,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         def write():
             self.service.note_admit(pid, to)
             view, dropped = self.service.write_note(ctx.principal, pid, to, payload.get('text'), reply_to, linked,
-                                                    self.NOTE_UNLINKED)
+                                                    self.NOTE_UNLINKED, due_at=payload.get('due_at'))
             audit.update(note=view['id'], to_project=to, reply_to=reply_to, dropped=dropped)
             return view, view
         return self._mutate(ctx, 'notes.write', pid, write, status=201, capability=CAP_COORDINATE,
@@ -12338,7 +12565,9 @@ class ApiHandler(BaseHTTPRequestHandler):
         audit = {}
 
         def write():
-            note, dropped = self.service.write_member_note(ctx.principal, pid, payload.get('text'), reply_to, to)
+            note, dropped = self.service.write_member_note(
+                ctx.principal, pid, payload.get('text'), reply_to, to, due_at=payload.get('due_at'),
+            )
             audit.update(note=note['id'], reply_to=reply_to, thread=note['thread'], dropped=dropped)
             # The writer of a member note reads it as a member reads it (no ids); a coordinator, as .447 shows one.
             view = self.service.member_view(note, ctx.principal.user_id) if to == 'coordinators' else note
@@ -16701,6 +16930,14 @@ class ApiHandler(BaseHTTPRequestHandler):
             if unknown:
                 raise invalid('Unsupported review payload field(s) for %s: %s'
                               % (operation, unsupported_fields_text(unknown)))
+        from review_workflow import MOVE_FIELDS, verdict_move_fields
+        if any(key in payload for key in MOVE_FIELDS):
+            if operation not in ('approve', 'request-changes'):
+                raise invalid('next_actor_id and due_at belong to approve or request-changes')
+            try:
+                verdict_move_fields(payload)
+            except ValueError as error:
+                raise invalid(str(error)) from None
 
         if operation == 'contribute':
             # kittrial-5bb.540 r2 (gate-fields): the contribution summary is drawn directly above the server's
@@ -16719,6 +16956,10 @@ class ApiHandler(BaseHTTPRequestHandler):
             delivered = (current.get('review') or {}).get('contribution') or {} if current else {}
             pid = ctx.params['pid']
             setting = None
+            if operation == 'approve' and 'next_actor_id' in payload:
+                from briefing import comment_author_allowed
+                if not comment_author_allowed(payload['next_actor_id'], authority=self.service.state, project=pid):
+                    raise invalid('next_actor_id must be an active coordinator for this project')
             if judged:
                 # Nobody approves work of their own party: the account that approves, against the
                 # account behind the contribution's author and behind the task's assignee. A

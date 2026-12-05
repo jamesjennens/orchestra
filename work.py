@@ -1,6 +1,7 @@
 """Review/contribution transport and bounded current work queues."""
 import argparse
 import json
+from datetime import datetime, timezone
 import record_json
 from claim_limit import actor_holds
 from lifecycle import events_by_dimension, integration_evidence, project_facts
@@ -354,7 +355,7 @@ def _caller_move(state, task, owned, named_reviewer=False, pending_items=0, rede
 def move_decision(state, task, owned, named_reviewer=False, pending_items=0, redelivered=False,
                   assignee=None, closed=False, claimable=None, way_back=None, followon=None,
                   checkpoint_available=True, comment_pending=False, open_items=None, respond_route=None,
-                  open_items_total=None):
+                  open_items_total=None, plan_wait=None, coordinate=False):
     """THE one whose-move decision (kittrial-5bb.6 review item 2): `(move, next, next_actor)`.
 
     One function gives all three answers, so no reader can be told one mover by
@@ -383,6 +384,10 @@ def move_decision(state, task, owned, named_reviewer=False, pending_items=0, red
         return ('unknown', 'This task is closed; its review and lifecycle records remain in history.',
                 next_actor(state, assignee, closed, pending_items=pending_items, claimable=claimable))
     applied=isinstance(followon,dict) and followon.get('applies')
+    if plan_wait and not applied and not closed and state in (None, 'none'):
+        way = way_back or ('history ' + task + ' --recent 10')
+        return ('you' if coordinate else 'coordinator',
+                'The coordinator owes a plan answer. Read ' + way + '.', 'coordinator')
     if (comment_pending and not applied and not closed and assignee
             and not (named_reviewer and not owned)
             and state not in ('none', 'changes-requested', 'error')):
@@ -416,6 +421,149 @@ def review_move(state, task, owned, named_reviewer=False, pending_items=0, redel
                                   assignee=assignee, open_items=open_items, respond_route=respond_route,
                                   open_items_total=open_items_total)
     return move, text
+
+
+def named_move(row, review, role, plan_wait, coordinator, coordinator_allowed):
+    """Provide a named destination only when it matches the effective role."""
+    verdict = None
+    recipient = None
+    due_at = None
+    source = None
+    if role == 'assignee':
+        recipient = row.get('assignee')
+        pending = review.get('pending_requests') or []
+        if pending:
+            verdict = pending[-1]
+            source = verdict.get('request')
+    elif role == 'coordinator':
+        recipient = coordinator
+        if plan_wait:
+            target = plan_wait['waiting_on']
+            if target != 'coordinator':
+                recipient = target
+            due_at = plan_wait['expect_by']
+            source = plan_wait['episode_id']
+        else:
+            verdict = review.get('approval_move') if review.get('review_state') in (
+                'awaiting-integration', 'approved', 'held',
+            ) else None
+            if verdict:
+                source = verdict['source']
+                named = verdict.get('next_actor_id')
+                if named and coordinator_allowed(named):
+                    recipient = named
+    elif role == 'reviewer':
+        invitations = review.get('pending_review_requests') or []
+        if len(invitations) == 1:
+            recipient = invitations[0].get('reviewer')
+            source = invitations[0].get('request') or invitations[0].get('comment_id')
+        elif not invitations:
+            recipient = coordinator
+            if recipient:
+                response = review.get('last_response') or {}
+                delivery = review.get('contribution') or {}
+                response_id = response.get('comment_id')
+                delivery_id = delivery.get('comment_id')
+                source = (response_id if delivery_id and response.get('contribution') == delivery_id
+                          else delivery_id)
+    result = {}
+    if verdict is not None:
+        if verdict.get('next_actor_id') == recipient and recipient:
+            due_at = verdict.get('due_at')
+        if not due_at:
+            result['move_needs_triage'] = True
+    if recipient:
+        result['next_actor_id'] = recipient
+    if due_at:
+        result['due_at'] = due_at
+    if source:
+        result['move_source'] = source
+    return result
+
+
+def coordinator_plan_wait(open_waits, coordinator_allowed):
+    return next((entry for entry in open_waits
+                 if entry.get('page_eligible')
+                 and entry.get('source') in ('lane-state-v1', 'checkpoint-open-items', 'checkpoint-next-action')
+                 and entry['state'] == 'waiting-on-coordinator'
+                 and (not entry['role_has_no_members'] if entry['waiting_on'] == 'coordinator'
+                      else coordinator_allowed(entry['waiting_on']))), None)
+
+
+def deadline_attention(row, review, role, named, waits, resolver, now, checkpoint_data=None):
+    """Group deadline reasons on this task and preserve any active deferral."""
+    from briefing import same_activity_actor
+    from lane_state import due_moment, newest, parse_moment
+    from waits import _parse_moment
+    reasons = []
+    due = []
+    if named.get('move_needs_triage'):
+        reasons.append('verdict-metadata-missing')
+    if named.get('due_at'):
+        stamp = due_moment(named['due_at'])
+        if now >= stamp:
+            reasons.append('move-overdue')
+            due.append((stamp, named['due_at']))
+    for wait in waits:
+        if not wait.get('page_eligible') or not wait['overdue']:
+            continue
+        if 'wait-overdue' not in reasons:
+            reasons.append('wait-overdue')
+        if wait['expect_by']:
+            due.append((_parse_moment(wait['expect_by']), wait['expect_by']))
+        if wait['source'] != 'delivery-awaiting-review' or not review.get('contribution'):
+            continue
+        contribution = review['contribution']
+        reviewers = tuple(req['reviewer'] for req in review.get('pending_review_requests') or [])
+        started = _parse_moment(contribution.get('timestamp'))
+        marker = 'Review started: ' + contribution['comment_id']
+        acknowledged = any(
+            isinstance(comment, dict)
+            and isinstance(comment.get('text'), str) and comment['text'].strip() == marker
+            and started is not None and _parse_moment(comment.get('created_at')) is not None
+            and _parse_moment(comment['created_at']) >= started
+            and not same_activity_actor(comment.get('author'), row.get('assignee'))
+            and resolver.matches(comment.get('author'), 'reviewer', pending_reviewers=reviewers)
+            for comment in row.get('comments') or []
+        )
+        if not acknowledged:
+            reasons.append('review-start-overdue')
+    if not reasons:
+        return None
+    result = {'task': row['id'], 'role': role, 'recipient': named.get('next_actor_id'),
+              'source': named.get('move_source'), 'due_at': min(due)[1] if due else None, 'reasons': reasons}
+    if role == 'assignee' and isinstance(checkpoint_data, dict) and checkpoint_data.get('current'):
+        comment, payload, checkpoint = newest(row.get('comments') or [], row['id']) or (None, {}, None)
+        latest = checkpoint_data['current'][1]
+        if (comment and checkpoint['id'] == latest['id']
+                and same_activity_actor(comment.get('author'), result['recipient'])
+                and same_activity_actor(checkpoint.get('author'), result['recipient'])
+                and payload.get('defer_reason') and payload.get('not_before')):
+            try:
+                until = parse_moment(payload['not_before'], 'not_before')
+            except ValueError:
+                return result
+            if now < until:
+                result['deferral'] = {'until': payload['not_before'], 'reason': payload['defer_reason']}
+    return result
+
+
+def attention_for(item, actor, coordinator=False):
+    recipient = item.get('recipient')
+    reasons = set(item['reasons'])
+    if 'verdict-metadata-missing' in reasons and coordinator:
+        return True
+    if 'review-start-overdue' in reasons and coordinator:
+        return True
+    if recipient:
+        return actor_holds(recipient, actor)
+    return coordinator and item['role'] in ('coordinator', 'reviewer')
+
+
+def deadline_order(item):
+    from waits import _parse_moment
+    stamp = _parse_moment(item.get('due_at'))
+    return stamp or datetime.max.replace(tzinfo=timezone.utc), item.get('project', ''), item.get('task') or item['note']
 
 
 def is_redelivery(contribution_id, open_requests):
@@ -770,6 +918,7 @@ def help_options(action):
             {'flag': '--proposal-offset N', 'description': 'proposal queue offset >= %d (default 0)' % WORK_OFFSET_MIN},
             {'flag': '--capability-limit N', 'description': 'capability attention items per page %d..%d (default 20)' % (WORK_LIMIT_MIN, WORK_LIMIT_MAX)},
             {'flag': '--capability-offset N', 'description': 'capability attention offset >= %d (default 0)' % WORK_OFFSET_MIN},
+            {'flag': '--attention', 'description': 'include the caller’s current overdue and verdict-triage items'},
             *common,
         ]
     if action == 'review':
@@ -901,7 +1050,8 @@ def workflow(issue,scopes=None,operators=None,reverts=None,journal=None,invalid_
 
 def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes=None, journal=None,
           reference_attention=False, verifiers=None,independent_approval=False,owners=None,provenance_writes=True,
-          identity_names=None,comment_authority=None,comment_caller=None):
+          identity_names=None,comment_authority=None,comment_caller=None,authority_state=None,now=None,
+          attention_service=False, project_id=None):
     """One page of the work queue.
 
     ``reverts`` and ``scopes`` are PER TASK: each is a mapping of task id to that
@@ -927,6 +1077,7 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
     parser.add_argument('--ref-limit',type=int,default=20);parser.add_argument('--ref-offset',type=int,default=0)
     parser.add_argument('--proposal-limit',type=int,default=20);parser.add_argument('--proposal-offset',type=int,default=0)
     parser.add_argument('--capability-limit',type=int,default=20);parser.add_argument('--capability-offset',type=int,default=0)
+    parser.add_argument('--attention',action='store_true')
     parser.add_argument('--json',action='store_true')  # output is always JSON; accepted for consistency
     a=parser.parse_args(args)
     # The per-project claiming setting (kittrial-5bb.352). Read FRESH from the project
@@ -986,6 +1137,17 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
     checkpoint_states={}
     attention_snapshots={}
     attention_selections={}
+    from waits import _AuthorityResolver, _http_project_role_members, _task_episodes_and_waits, load_frozen_ledger
+    project = project_id or (journal.name if journal is not None else '')
+    authority = _AuthorityResolver(project, operators, owners, authority_state)
+    coordinators = set(authority.operators) | _http_project_role_members(
+        authority_state, project, ('coordinator', 'owner'),
+    )
+    coordinator = next(iter(coordinators)) if len(coordinators) == 1 else None
+    coordinator_allowed = comment_authority or (lambda who: authority.matches(who, 'coordinator'))
+    now = now if now is not None else datetime.now(timezone.utc)
+    wait_ledger = None
+    deadlines = []
     from review_state import is_integration_warning, reverts_by_task
     if reverts is None:
         revert_map,revert_problems=reverts_by_task(rows,operators,journal)
@@ -1109,13 +1271,18 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
         work_state=review.get('work_state',state)
         from task_assignment import notices as assignment_notices
         notices=assignment_notices(row,journal.name if journal is not None else '',actor)
+        coordinator_candidate = False
         if owner is not None and not actor_holds(row.get('assignee'), owner):
 
             # A first-class review request (kittrial-5bb.94 item 4) puts the task in
             # the NAMED reviewer's queue even though they are not its assignee.
             named=[request for request in (review.get('pending_review_requests') or [])
                    if author_key(request.get('reviewer'))==author_key(owner)]
-            if not named and not (a.mine and notices['total']):continue
+            if not named and not (a.mine and notices['total']):
+                if a.mine and (state == 'none' or a.attention) and coordinator_allowed(owner):
+                    coordinator_candidate = True
+                else:
+                    continue
         # The named review requests OF THE SUBJECT: on `--mine` the caller's own, and on
         # `--owner ACTOR` ACTOR's (the queue that read answers for; kittrial-5bb.288), so a
         # row that is in the queue only because they were named says so and their move is
@@ -1250,13 +1417,46 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
                                                    selection_cache=attention_selections,
                                                    authority=comment_authority or (lambda author: comment_author_allowed(author,operators,owners)),
                                                    comment_caller=comment_caller) if state != 'error' else False
+        plan_wait = None
+        open_waits = []
+        if row.get('status') != 'closed' and (a.attention or
+                (state == 'none' and checkpoint_data and checkpoint_data.get('history'))):
+            if wait_ledger is None:
+                wait_ledger = load_frozen_ledger(journal)
+            try:
+                open_waits, _ = _task_episodes_and_waits(
+                    row, project, now, authority, review=review, ledger=wait_ledger,
+                    checkpoint_data=checkpoint_data, snapshot=full,
+                )
+            except (ValueError, TypeError, KeyError):
+                open_waits = []
+            if state == 'none':
+                plan_wait = coordinator_plan_wait(open_waits, coordinator_allowed)
         move,move_text,role=move_decision(state,row['id'],bool(subject) and actor_holds(row.get('assignee'), subject),
                                           named_reviewer=review_request,pending_items=pending_items,
                                           redelivered=redelivered,assignee=row.get('assignee'),
                                           closed=row.get('status')=='closed',claimable=row_claimable,
                                           followon=task_followon.get('block') if task_followon else None,
                                           checkpoint_available=provenance_writes, comment_pending=comment_pending,
-                                          open_items=review_items_open)
+                                          open_items=review_items_open, plan_wait=plan_wait,
+                                          coordinate=bool(plan_wait and coordinator_allowed(subject)))
+        named = named_move(row, review, role, plan_wait, coordinator, coordinator_allowed)
+        if plan_wait is not None and role == 'coordinator':
+            named['plan_answer_pending'] = True
+        own_coordinator_move = (a.mine and a.attention and role == 'coordinator'
+                                and coordinator_allowed(owner) and actor_holds(named.get('next_actor_id'), owner))
+        if coordinator_candidate and not (plan_wait or own_coordinator_move
+                                          or (a.attention and named.get('move_needs_triage'))):
+            continue
+        if own_coordinator_move and not plan_wait:
+            move = 'you'
+            move_text = 'This is your coordinator move. Read review ' + row['id'] + '.'
+        if not a.attention and set(named) == {'next_actor_id'}:
+            named = {}
+        if a.attention:
+            entry = deadline_attention(row, review, role, named, open_waits, authority, now, checkpoint_data)
+            if entry and (attention_service or attention_for(entry, actor, coordinator_allowed(actor))):
+                deadlines.append(entry)
         # A standing hold (or a failed attestation) is shown BESIDE the state the row
         # already reads (kittrial-5bb.10 item 7): a revision still awaiting review stays in
         # the reviewers' queue, and an author with open requested changes is told the
@@ -1290,7 +1490,7 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
                       # projection: the next-action ROLE (never the assignee field), the
                       # filterable work state, the reconciliation signal with its mismatching
                       # facts, and whether a claim could actually take this row.
-                      'next_actor':role,'work_state':work_state,
+                      'next_actor':role,'work_state':work_state,**named,
                       'reconciliation_needed':bool(review.get('reconciliation_needed')),
                       'reconciliation_reasons':review.get('reconciliation_reasons') or [],
                       'claimable':row_claimable,
@@ -1380,7 +1580,8 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
         # that blocker or dependency ENTRY itself (its raw text, escaped once) and says no
         # person was inferred. The move stays the subject's: `whose_move` is not rewritten
         # and the row stays in `your_move`.
-        if item['checkpoint_wait'].get('active') and not item.get('assignee_comment_pending'):
+        if (item['checkpoint_wait'].get('active') and item['next_actor'] == 'assignee'
+                and not item.get('assignee_comment_pending')):
             wait_text=waiting_move(checkpoint_wait_move_text(checkpoint_states.get(item['task'])))
             if wait_text:
                 item['next']=wait_text
@@ -1396,6 +1597,13 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
         coverage+=' %d unparseable issue row(s).'%unparseable_count
     result={'owner':owner,'total':len(items),'items':items[a.offset:a.offset+a.limit],'next_offset':a.offset+a.limit if a.offset+a.limit<len(items) else None,
             'coverage':coverage}
+    if a.attention:
+        deadlines.sort(key=deadline_order)
+        bound = 1000 if attention_service else a.offset + a.limit
+        start = 0 if attention_service else a.offset
+        result['deadline_attention'] = {'items': deadlines[start:bound], 'total': len(deadlines),
+                                        'complete': not attention_service or len(deadlines) <= bound,
+                                        'next_offset': bound if not attention_service and bound < len(deadlines) else None}
     # Additive (kittrial-5bb.352): the project's claiming setting this page was built
     # with, and the sentence an empty listing carries under `assigned` so a reader (and
     # the Bridge's empty-list message) can say why nothing is offered.
@@ -1485,7 +1693,8 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
 def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None,review_writes=None,
             independent_approval=False,coordinator_writes=False,owners=None,verified_web_authority=False,
             lanes_scope='all',provenance_writes=True,identity_names=None,comment_authority=None,
-            authority_state=None,git_observation=None,standards_context=None):
+            authority_state=None,git_observation=None,standards_context=None,attention_service=False,
+            attention_now=None):
     """``independent_approval``, ``coordinator_writes`` and ``owners`` are the slices
     6 and 7 settings and the project's actor -> principal map (kittrial-5bb.197),
     supplied by the endpoint; all default OFF/absent, so nothing changes for an
@@ -1553,7 +1762,7 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                                     verifiers=verifiers,independent_approval=independent_approval,
                                     owners=owners,provenance_writes=provenance_writes,
                                     identity_names=identity_names,comment_authority=comment_authority,
-                                    comment_caller=comment_caller)
+                                    comment_caller=comment_caller,authority_state=authority_state)
                 pointers=None
                 if parsed.comments_others:
                     from waiting import comment_pointers
@@ -1563,7 +1772,8 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                                 operators=operators,journal=path,reference_attention=False,
                                 verifiers=verifiers,independent_approval=independent_approval,
                                 owners=owners,provenance_writes=provenance_writes,
-                                identity_names=identity_names,comment_authority=comment_authority)
+                                identity_names=identity_names,comment_authority=comment_authority,
+                                authority_state=authority_state)
             # The guidance acknowledgement is the caller's move too (kittrial-5bb.325): the
             # shared block carries the one item, and it joins the rows this projection
             # filters, so a worker waiting on `wait` WAKES for a new guidance version and
@@ -1595,7 +1805,8 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
         return queue(rows,actor,args,path/'.handoff-requests', operators=operators, journal=path,
                      reference_attention=True, verifiers=verifiers,
                      independent_approval=independent_approval,owners=owners,
-                     provenance_writes=provenance_writes,identity_names=identity_names,comment_authority=comment_authority)
+                     provenance_writes=provenance_writes,identity_names=identity_names,comment_authority=comment_authority,
+                     authority_state=authority_state,attention_service=attention_service,now=attention_now)
     if len(args) not in (1,2):raise ValueError('Use review TASK [--rounds | --file payload.json] or handoff TASK --file payload.json')
     task=args[0]
     if action=='review' and (len(args)==1 or args[1:]==['--rounds']):
@@ -1645,7 +1856,8 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
         result=review(rows,task,actor,cleaned_payload,run, operators=operators, journal=path,
                       review_writes=review_writes, independent_approval=independent_approval,
                       coordinator_writes=coordinator_writes, owners=owners, verified_web_authority=verified_web_authority,
-                      verifiers=verifiers, identity_names=identity_names)
+                      verifiers=verifiers, identity_names=identity_names,
+                      move_coordinator=comment_authority)
         if cleaned_payload.get('operation')=='request-changes':
             # Retry repairs a label update interrupted after the durable review comment.
             run(['update',task,'--remove-label','review-ready','--json'])
@@ -1730,7 +1942,8 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
         result=review(rows,task,actor,cleaned_payload,run, operators=operators, journal=path,
                       review_writes=review_writes, independent_approval=independent_approval,
                       coordinator_writes=coordinator_writes, owners=owners, verified_web_authority=verified_web_authority,
-                      verifiers=verifiers, identity_names=identity_names)
+                      verifiers=verifiers, identity_names=identity_names,
+                      move_coordinator=comment_authority)
         if reg_status=='active' and result.get('comment_id'):
             review_standards.record_contribution_pin(
                 std_store,result['comment_id'],cleaned_payload['commit'],
@@ -1783,7 +1996,8 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
         result=review(rows,task,actor,cleaned_payload,run, operators=operators, journal=path,
                       review_writes=review_writes, independent_approval=independent_approval,
                       coordinator_writes=coordinator_writes, owners=owners, verified_web_authority=verified_web_authority,
-                      verifiers=verifiers, identity_names=identity_names)
+                      verifiers=verifiers, identity_names=identity_names,
+                      move_coordinator=comment_authority)
         run(['update',task,'--remove-label','review-ready','--json'])
         return result
 
@@ -1843,7 +2057,8 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
             result=review(rows,task,actor,cleaned_payload,run, operators=operators, journal=path,
                           review_writes=review_writes, independent_approval=independent_approval,
                           coordinator_writes=coordinator_writes, owners=owners, verified_web_authority=verified_web_authority,
-                          verifiers=verifiers, identity_names=identity_names)
+                          verifiers=verifiers, identity_names=identity_names,
+                          move_coordinator=comment_authority)
         except BaseException:
             if staged_signoff is not None:
                 review_standards._safe_unlink(
@@ -1875,7 +2090,8 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
     result=review(rows,task,actor,cleaned_payload,run, operators=operators, journal=path,
                   review_writes=review_writes, independent_approval=independent_approval,
                   coordinator_writes=coordinator_writes, owners=owners, verified_web_authority=verified_web_authority,
-                  verifiers=verifiers, identity_names=identity_names)
+                  verifiers=verifiers, identity_names=identity_names,
+                  move_coordinator=comment_authority)
     if op=='request-changes':
         # Retry repairs a label update interrupted after the durable review comment.
         run(['update',task,'--remove-label','review-ready','--json'])

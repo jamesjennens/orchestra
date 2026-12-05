@@ -97,9 +97,10 @@ REQUIRED_FIELDS = ('schema_version', 'task', 'state')
 #: publishes, which is the only way the record can be guaranteed to name the task's
 #: newest checkpoint at write time. ``waiting_on`` and ``expect_by`` are optional by
 #: rule. ``reason`` and ``about_task`` belong to ``needs-investigation`` only, ``job`` to
-#: ``waiting-on-own-job`` only, ``local_fact`` allows any state. The written record's field set is exactly
-#: these eleven (``job`` and ``local_fact`` are absent from older records; schema_version stays 1).
-OPTIONAL_FIELDS = ('checkpoint', 'waiting_on', 'expect_by', 'not_before', 'reason', 'about_task', 'job', 'local_fact')
+#: ``waiting-on-own-job`` only, ``local_fact`` allows any state, and ``defer_reason`` needs ``not_before``.
+#: Older records omit fields they did not use. The schema version stays 1.
+OPTIONAL_FIELDS = ('checkpoint', 'waiting_on', 'expect_by', 'not_before', 'reason', 'about_task', 'job', 'local_fact',
+                   'defer_reason')
 FIELDS = REQUIRED_FIELDS + OPTIONAL_FIELDS
 
 #: A ``not_before`` may be set at most this far ahead (kittrial-5bb.509): a wake time is
@@ -135,6 +136,18 @@ def parse_moment(value, label='expect_by'):
         return moment.astimezone(timezone.utc)
     except OverflowError:
         raise ValueError('%s is out of representable UTC range: %r' % (label, value)) from None
+
+
+def due_moment(value, label='due_at'):
+    """Validate a bounded deadline independently of any caller's clock."""
+    if not isinstance(value, str) or len(value) > 40 or not re.fullmatch(
+        r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})', value, re.ASCII
+    ):
+        raise ValueError('%s must be an ISO-8601 timestamp with an offset' % label)
+    try:
+        return parse_moment(value, label)
+    except (ValueError, OverflowError):
+        raise ValueError('%s must be an ISO-8601 timestamp with an offset' % label) from None
 
 
 def _waiting_on_problems(value):
@@ -341,6 +354,11 @@ def problems(payload, task, checkpoint=None, now=None, began=None):
                              % (name, state, FAULT_STATE))
     if 'local_fact' in payload:
         found.extend(local_fact_problems(payload['local_fact']))
+    if 'defer_reason' in payload:
+        if 'not_before' not in payload:
+            found.append('Invalid lane state: defer_reason needs not_before')
+        else:
+            found.extend(problem.replace('reason', 'defer_reason') for problem in _reason_problems(payload['defer_reason']))
     if 'expect_by' in payload:
         try:
             expected = parse_moment(payload['expect_by'])
@@ -521,6 +539,24 @@ def _usable(comments, task):
     return usable, comments
 
 
+DEFER_WRITE_OFF = (
+    'lane_state_defer_writes is off (the installation default). Omit defer_reason to keep the '
+    'lane state readable by older kits. Enable it only after the rollback target reads the field.'
+)
+
+
+def defer_writes_enabled(root):
+    """Read the operator's opt-in for writing deferral reasons. Readers always accept them."""
+    from admin import deployment_document
+    marker = root / 'deployment.private.json'
+    return marker.is_file() and deployment_document(marker).get('lane_state_defer_writes') is True
+
+
+def check_defer_write(payload, defer_writes):
+    if 'defer_reason' in payload and not defer_writes:
+        raise ValueError(DEFER_WRITE_OFF)
+
+
 def record(payload, task, checkpoint, now=None):
     """The validated record dict that is written, with ``checkpoint`` set to the id."""
     written = dict(payload)
@@ -534,7 +570,7 @@ def body(payload, task, checkpoint, now=None):
     return PREFIX + canonical_bytes(record(payload, task, checkpoint, now=now)).decode()
 
 
-def ensure(run, comments, actor, task, payload, checkpoint, now=None):
+def ensure(run, comments, actor, task, payload, checkpoint, now=None, *, defer_writes=False):
     """The lane-state record for this checkpoint, written now if it is not already there.
 
     A retry of a checkpoint request that was already recorded (``save_checkpoint``'s
@@ -557,5 +593,6 @@ def ensure(run, comments, actor, task, payload, checkpoint, now=None):
         raise ValueError('The checkpoint was already published with a different lane state; a lane-state '
                          'record is written only with its own checkpoint and is never revised on a retry. '
                          'Write the change with a NEW checkpoint instead')
+    check_defer_write(wanted, defer_writes)
     result = json.loads(run(['comments', 'add', task, body(payload, task, checkpoint), '--json']))
     return {'comment_id': str(result['id']), 'reconciled': False}
