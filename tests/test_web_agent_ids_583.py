@@ -6,16 +6,21 @@ path+Copy before Save, and add neutral connect-to troubleshooting text.
 """
 import json
 import re
+import secrets
 import shutil
 import sys
 import unittest
+from itertools import count
 from pathlib import Path
+from unittest import mock
 
 KIT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(KIT))
 sys.path.insert(0, str(KIT / 'tests'))
 import test_coordinator_grant
 from test_http_web import run_node_module
+import http_auth
+import invites
 
 
 class AgentIds583Tests(unittest.TestCase):
@@ -23,6 +28,22 @@ class AgentIds583Tests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        # Give these fixture IDs distinct four-character prefixes. Their short
+        # prefixes stay clear of names and usernames, including nora583.
+        prefixes = count(0xf100)
+
+        def fixture_token_hex(size):
+            if size == 8:
+                return f'{next(prefixes):04x}' + '0' * 12
+            return secrets.token_hex(size)
+
+        fixture_secrets = mock.Mock(wraps=secrets)
+        fixture_secrets.token_hex.side_effect = fixture_token_hex
+        for module in (http_auth, invites):
+            patcher = mock.patch.object(module, 'secrets', fixture_secrets)
+            patcher.start()
+            cls.addClassCleanup(patcher.stop)
+
         class _SharedEnv(test_coordinator_grant.Grants):
             def runTest(self):
                 pass
@@ -194,6 +215,7 @@ class AgentIds583Tests(unittest.TestCase):
         self.assertEqual([self.redeemed_agent_id], ivs['noPrefix'])
         self.assertEqual([self.redeemed_agent_id], ivs['hex4'])
         self.assertNotIn(self.redeemed_agent_id, ivs['hex2'])
+        self.assertEqual([self.redeemed_agent_id], ivs['byUsernameFragment'])
         # Audit panel
         aus = seen['audit']['search']
         self.assertIsNotNone(aus)

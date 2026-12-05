@@ -86,7 +86,9 @@ def resolve(requested, known):
         name = known['by_actor'].get(requested) or requested
         return {'requested': requested, 'actor': requested, 'name': name,
                 'resolved': False, 'sentence': None}
-    actors = known.get('by_name', {}).get(requested) or []
+    from http_authority import http_actor_id
+    # A reserved HTTP ID without an exact match must never select a different actor.
+    actors = [] if http_actor_id(requested) is not None else (known.get('by_name', {}).get(requested) or [])
     if len(actors) == 1:
         actor = actors[0]
         return {'requested': requested, 'actor': actor, 'name': requested, 'resolved': True,

@@ -1,7 +1,12 @@
 """Actual HTTP/EndpointBackend/pinned native assignment path on disposable state."""
 import json
+import os
+import shlex
+import stat
+import subprocess
 import sys
 import unittest
+import uuid
 from pathlib import Path
 KIT=Path(__file__).resolve().parents[1]
 sys.path[:0]=[str(KIT),str(KIT/'tests')]
@@ -728,5 +733,302 @@ class NativeAssignmentTests(RulesHelpers,unittest.TestCase):
         self.assertIn(first.data['agent']['id'], message)
         self.assertIn(second.data['agent']['id'], message)
         self.assertEqual(before, self.rows())
+
+    def endpoint_assignment_request(self, actor, action, args, *, ssh=False, launch_error=False):
+        endpoint = KIT / 'endpoint.py'
+        env = dict(os.environ)
+        if ssh:
+            cmd = [sys.executable, str(KIT / 'ssh_forced_command.py'), '--root', str(self.root),
+                   '--endpoint', str(endpoint), '--project', 'pp', '--principal', 'lane:assignment-fixture']
+            env['SSH_ORIGINAL_COMMAND'] = shlex.quote(str(endpoint))
+        else:
+            cmd = [sys.executable, str(endpoint), '--root', str(self.root)]
+        request = dict(project='pp', actor=actor, action=action, args=args)
+        reply = subprocess.run(cmd, input=json.dumps(request), encoding='utf-8', capture_output=True,
+                               env=env, timeout=90)
+        if launch_error:
+            self.assertEqual(2, reply.returncode, reply.stderr)
+            self.assertEqual('', reply.stdout)
+            return reply.stderr
+        self.assertEqual(0, reply.returncode, reply.stderr)
+        return json.loads(reply.stdout)
+
+    def fresh_assignment_session(self, name):
+        reply = self.endpoint_assignment_request('register', 'session', [
+            'register', '--name', name, '--request-id', str(uuid.uuid4()),
+        ], ssh=True)
+        self.assertEqual(0, reply['returncode'], reply)
+        return json.loads(reply['stdout'])['session']['actor']
+
+    def use_assignment_store(self, store, ssh_actor):
+        marker = self.root / 'deployment.private.json'
+        self.addCleanup(marker.write_bytes, marker.read_bytes())
+        self.deployment(operators=['ops', ssh_actor], http_state=str(store))
+
+    def create_assignment_agent(self, harness, owner, name, project='pp'):
+        created = harness.request('POST', '/v1/agents', {
+            'name': name, 'projects': [project], 'working_directory': '/home/x/' + name,
+        }, token=owner)
+        self.assertEqual(201, created.status, created.data)
+        return created.data
+
+    def try_assignment(self, route, harness, owner, ssh_actor, task, value):
+        if route == 'web':
+            answer = harness.request('POST', '/v1/projects/pp/tasks/' + task + '/assign',
+                                     self.assignment_body(None, value), token=owner,
+                                     key='assignment-' + uuid.uuid4().hex)
+            return answer.status == 200, answer.data.get('error', {}).get('message', '')
+        actor = ssh_actor if route == 'ssh' else 'ops'
+        answer = self.endpoint_assignment_request(
+            actor, 'bd', ['update', task, '--assignee', value, '--json'], ssh=route == 'ssh')
+        return answer['returncode'] == 0, answer['stderr']
+
+    def test_fresh_checked_in_agent_can_be_assigned_by_id_and_name_from_all_routes(self):
+        from http_authority import read_state
+        from sessions import used_actors
+        harness, owner = self.web()
+        ssh_actor = self.fresh_assignment_session('Assignment coordinator')
+        self.use_assignment_store(harness.store.path, ssh_actor)
+        self.assertTrue(harness.store.path.is_file())
+        self.assertFalse((self.root / 'http-state.json').exists())
+        state_mode = stat.S_IMODE(harness.store.path.stat().st_mode) if os.name != 'nt' else None
+        for route in ('host', 'ssh', 'web'):
+            for form in ('id', 'name'):
+                with self.subTest(route=route, form=form):
+                    name = 'first-checkin-' + route + '-' + form
+                    created = self.create_assignment_agent(harness, owner, name)
+                    aid = created['agent']['id']
+                    checked = harness.request('GET', '/v1/agents/me', token=created['credential']['secret'])
+                    self.assertEqual(200, checked.status, checked.data)
+                    self.assertTrue(checked.data['agent']['last_seen_at'])
+                    self.assertTrue(read_state(harness.store.path)['agents'][aid]['last_seen_at'])
+                    task = self.task('first assignment through ' + route)
+                    self.assertNotIn(aid, used_actors(self.rows()))
+                    ok, message = self.try_assignment(route, harness, owner, ssh_actor, task,
+                                                      aid if form == 'id' else name)
+                    self.assertTrue(ok, message)
+                    self.assertEqual(aid, next(row for row in self.rows() if row['id'] == task)['assignee'])
+        if state_mode is not None:
+            self.assertEqual(state_mode, stat.S_IMODE(harness.store.path.stat().st_mode))
+
+    def test_fresh_registered_session_can_be_assigned_by_id_and_name_from_all_routes(self):
+        from sessions import used_actors
+        harness, owner = self.web()
+        ssh_actor = self.fresh_assignment_session('Assignment coordinator')
+        self.use_assignment_store(harness.store.path, ssh_actor)
+        for route in ('host', 'ssh', 'web'):
+            for form in ('id', 'name'):
+                with self.subTest(route=route, form=form):
+                    name = 'First session ' + route + ' ' + form
+                    session = self.fresh_assignment_session(name)
+                    task = self.task(name)
+                    self.assertNotIn(session, used_actors(self.rows()))
+                    ok, message = self.try_assignment(route, harness, owner, ssh_actor, task,
+                                                      session if form == 'id' else name)
+                    self.assertTrue(ok, message)
+                    self.assertEqual(session, next(row for row in self.rows() if row['id'] == task)['assignee'])
+
+    def test_web_agent_self_assignment_uses_the_exact_actor_id(self):
+        harness, owner = self.web()
+        _, coordinator_token = self.member(harness, owner, 'alias-coordinator', 'coordinator')
+        name = 'Assignment coordinator agent'
+        created = self.create_assignment_agent(harness, coordinator_token, name)
+        agent = created['agent']['id']
+        secret = created['credential']['secret']
+        granted = harness.request('PUT', '/v1/projects/pp/agents/' + agent + '/coordinator', {}, token=owner)
+        self.assertEqual(200, granted.status, granted.data)
+        target = self.task('Agent self-assignment')
+        url = '/v1/projects/pp/tasks/' + target + '/assign'
+        before = self.rows()
+        by_name = harness.request('POST', url, self.assignment_body(None, name),
+                                  token=secret, key='self-assignment-by-name')
+        self.assertEqual(422, by_name.status, by_name.data)
+        self.assertIn('Use your exact agent id', by_name.data['error']['message'])
+        self.assertEqual(before, self.rows())
+
+        by_id = harness.request('POST', url, self.assignment_body(None, agent),
+                                token=secret, key='self-assignment-by-exact-id')
+        self.assertEqual(200, by_id.status, by_id.data)
+        self.assertEqual(agent, next(row for row in self.rows() if row['id'] == target)['assignee'])
+
+    def test_host_and_ssh_report_that_the_configured_web_roster_is_unreadable(self):
+        ssh_actor = self.fresh_assignment_session('Assignment coordinator')
+        missing = self.root / 'missing-assignment-state.json'
+        self.assertFalse(missing.exists())
+        self.use_assignment_store(missing, ssh_actor)
+        target = self.task('Waiting for the roster')
+        before = self.rows()
+        for route in ('host', 'ssh'):
+            with self.subTest(route=route):
+                ok, message = self.try_assignment(route, None, None, ssh_actor, target, 'First worker')
+                self.assertFalse(ok, message)
+                self.assertIn('web roster could not be read', message)
+                self.assertNotIn(str(missing), message)
+                self.assertEqual(before, self.rows())
+
+    @unittest.skipUnless(os.name == 'posix' and os.geteuid() != 0, 'requires POSIX non-root file permissions')
+    def test_host_and_bound_ssh_refuse_a_roster_file_their_os_user_cannot_read(self):
+        harness, owner = self.web()
+        ssh_actor = self.fresh_assignment_session('Assignment coordinator')
+        store = harness.store.path
+        marker = self.root / 'deployment.private.json'
+        self.use_assignment_store(store, ssh_actor)
+        name = 'assignment-permission-agent'
+        agent = self.create_assignment_agent(harness, owner, name)
+        store_mode = stat.S_IMODE(store.stat().st_mode)
+        target = self.task('Waiting for permission')
+        before = self.rows()
+        for file in (store, marker):
+            with self.subTest(file=file.name):
+                mode = stat.S_IMODE(file.stat().st_mode)
+                file.chmod(0)
+                try:
+                    with self.assertRaises(PermissionError):
+                        file.read_bytes()
+                    for route in ('host', 'ssh'):
+                        with self.subTest(route=route):
+                            if file == marker and route == 'ssh':
+                                message = self.endpoint_assignment_request(ssh_actor, 'bd',
+                                    ['update', target, '--assignee', name, '--json'], ssh=True, launch_error=True)
+                                self.assertIn('cannot read the installation setting', message)
+                            else:
+                                ok, message = self.try_assignment(route, harness, owner, ssh_actor, target, name)
+                                self.assertFalse(ok, message)
+                                self.assertIn('web roster could not be read', message)
+                            self.assertNotIn(str(file), message)
+                finally:
+                    file.chmod(mode)
+                self.assertEqual(before, self.rows())
+        self.assertEqual(store_mode, stat.S_IMODE(store.stat().st_mode))
+        ok, message = self.try_assignment('ssh', harness, owner, ssh_actor, target, agent['agent']['id'])
+        self.assertTrue(ok, message)
+
+    def test_ineligible_project_account_keeps_a_shared_display_name_ambiguous(self):
+        harness, owner = self.web()
+        ssh_actor = self.fresh_assignment_session('Assignment coordinator')
+        self.use_assignment_store(harness.store.path, ssh_actor)
+        name = 'First Assignment Shared'
+        account = harness.request('POST', '/v1/accounts', {
+            'username': 'shared-assignment-viewer', 'display_name': name,
+        }, token=owner)
+        self.assertEqual(201, account.status, account.data)
+        viewer = account.data['id']
+        added = harness.request('PUT', '/v1/projects/pp/members/' + viewer, {'role': 'viewer'}, token=owner)
+        self.assertEqual(200, added.status, added.data)
+        created = self.create_assignment_agent(harness, owner, name)
+        agent = created['agent']['id']
+        target = self.task('Unaffected by ambiguous assignment')
+        before = self.rows()
+        for route in ('host', 'ssh', 'web'):
+            with self.subTest(route=route):
+                ok, message = self.try_assignment(route, harness, owner, ssh_actor, target, name)
+                self.assertFalse(ok, message)
+                self.assertIn('More than one actor in this project', message)
+                self.assertIn(viewer, message)
+                self.assertIn(agent, message)
+                self.assertEqual(before, self.rows())
+
+    def test_http_id_shape_requires_an_exact_id_on_host_ssh_and_web(self):
+        harness, owner = self.web()
+        ssh_actor = self.fresh_assignment_session('Exact assignment coordinator')
+        self.use_assignment_store(harness.store.path, ssh_actor)
+        for identity in ('usr_0123456789abcdef', 'agent_0123456789abcdef'):
+            with self.subTest(identity=identity):
+                made = self.create_assignment_agent(harness, owner, identity)
+                self.assertNotEqual(made['agent']['id'], identity)
+                target = self.task('Exact ID lookup')
+                before = self.rows()
+                for route in ('host', 'ssh', 'web'):
+                    with self.subTest(route=route):
+                        ok, message = self.try_assignment(route, harness, owner, ssh_actor, target, identity)
+                        self.assertFalse(ok, message)
+                        self.assertIn('cannot be stored', message)
+                        self.assertEqual(before, self.rows())
+
+    def test_disabled_agent_keeps_a_project_display_name_ambiguous(self):
+        harness, owner = self.web()
+        ssh_actor = self.fresh_assignment_session('Collision assignment coordinator')
+        self.use_assignment_store(harness.store.path, ssh_actor)
+        name = 'Shared disabled agent'
+        _, second_owner = self.member(harness, owner, 'disabled-assignment-owner')
+        enabled = self.create_assignment_agent(harness, owner, name)['agent']['id']
+        disabled = self.create_assignment_agent(harness, second_owner, name)['agent']['id']
+        reply = harness.request('POST', '/v1/agents/' + disabled + '/disable', token=second_owner)
+        self.assertEqual(200, reply.status, reply.data)
+        target = self.task('Ambiguous display name')
+        before = self.rows()
+        for route in ('host', 'ssh', 'web'):
+            with self.subTest(route=route):
+                ok, message = self.try_assignment(route, harness, owner, ssh_actor, target, name)
+                self.assertFalse(ok, message)
+                self.assertIn('More than one actor in this project', message)
+                self.assertIn(enabled, message)
+                self.assertIn(disabled, message)
+                self.assertEqual(before, self.rows())
+
+    def test_native_assignment_resolves_long_short_and_combined_flag_values(self):
+        harness, owner = self.web()
+        ssh_actor = self.fresh_assignment_session('Assignment coordinator')
+        self.use_assignment_store(harness.store.path, ssh_actor)
+        name = 'assignment-flag-worker'
+        agent = self.create_assignment_agent(harness, owner, name)['agent']['id']
+        for form in (['--assignee', name], ['--assignee=' + name], ['-a', name],
+                     ['-a=' + name], ['-a' + name], ['-qa', name],
+                     ['-qa=' + name], ['-qa' + name]):
+            with self.subTest(form=form):
+                task = self.task('Native assignment flag form')
+                reply = self.endpoint_assignment_request(
+                    ssh_actor, 'bd', ['update', task, *form, '--json'], ssh=True)
+                self.assertEqual(0, reply['returncode'], reply)
+                self.assertEqual(agent, next(row for row in self.rows() if row['id'] == task)['assignee'])
+
+    def test_host_non_operator_and_ssh_check_the_last_of_two_assignee_flags(self):
+        harness, owner = self.web()
+        ssh_actor = self.fresh_assignment_session('Repeated assignment coordinator')
+        self.use_assignment_store(harness.store.path, ssh_actor)
+        eligible = self.create_assignment_agent(harness, owner, 'eligible-repeated-assignment')['agent']['id']
+        disabled = self.create_assignment_agent(harness, owner, 'disabled-repeated-assignment')['agent']['id']
+        disabled_reply = harness.request('POST', '/v1/agents/' + disabled + '/disable', token=owner)
+        self.assertEqual(200, disabled_reply.status, disabled_reply.data)
+        task = self.task('Repeated flags leave the holder unchanged', assignee='w1')
+        before = self.rows()
+
+        # Native bd keeps the last repeated option if the request reaches it.
+        for route, actor in (('host', 'w2'), ('ssh', ssh_actor)):
+            for last in (['-a', disabled], ['--assignee=' + disabled]):
+                with self.subTest(route=route, flag=last[0].split('=', 1)[0]):
+                    reply = self.endpoint_assignment_request(
+                        actor, 'bd', ['update', task, '--assignee', eligible, *last, '--json'],
+                        ssh=route == 'ssh')
+                    self.assertEqual(2, reply['returncode'], reply)
+                    self.assertEqual('', reply['stdout'])
+                    self.assertEqual(before, self.rows())
+                    self.assertIn('not currently eligible', reply['stderr'])
+
+    def test_inactive_and_out_of_project_identities_are_refused_on_all_routes(self):
+        harness, owner = self.web()
+        ssh_actor = self.fresh_assignment_session('Assignment coordinator')
+        self.use_assignment_store(harness.store.path, ssh_actor)
+        disabled = self.create_assignment_agent(harness, owner, 'disabled-assignment-agent')['agent']['id']
+        disabled_reply = harness.request('POST', '/v1/agents/' + disabled + '/disable', token=owner)
+        self.assertEqual(200, disabled_reply.status, disabled_reply.data)
+        revoked = self.create_assignment_agent(harness, owner, 'revoked-assignment-agent')
+        revoked_actor = revoked['agent']['id']
+        revoked_reply = harness.request('POST', '/v1/agents/%s/credentials/%s/revoke' %
+                                        (revoked_actor, revoked['credential']['id']), token=owner)
+        self.assertEqual(204, revoked_reply.status, revoked_reply.data)
+        fixture.admin.add_project(self.root, 'qq')
+        registered = harness.request('POST', '/v1/projects', {'project_id': 'qq', 'name': 'Other'}, token=owner)
+        self.assertEqual(201, registered.status, registered.data)
+        foreign = self.create_assignment_agent(harness, owner, 'foreign-assignment-agent', 'qq')['agent']['id']
+        target = self.task('Unchanged assignment')
+        before = self.rows()
+        for route in ('host', 'ssh', 'web'):
+            for value in (disabled, revoked_actor, foreign, 'agent_0000000000000000'):
+                with self.subTest(route=route, value=value):
+                    ok, message = self.try_assignment(route, harness, owner, ssh_actor, target, value)
+                    self.assertFalse(ok, message)
+                    self.assertRegex(message, 'cannot be stored|not currently eligible')
+                    self.assertEqual(before, self.rows())
 
 if __name__=='__main__':unittest.main()

@@ -470,6 +470,9 @@ class BriefRouteCase(TeamHarness):
         self.assertEqual('assignee', brief['task']['next_action']['who'])
 
         revised = self.contribute(self.carl, commit='d' * 40,
+                                  previous=brief['review']['latest_id'],
+                                  repository='https://example.org/team/repository.git',
+                                  supersedes=contribution['id'],
                                   delivery={'kind': 'remote', 'remote': 'origin',
                                             'branch': 'contrib/paginate'},
                                   bundle_sha256=None)
@@ -3196,9 +3199,11 @@ class CanonicalReadCostCase(EndpointCase):
         self.assertNotIn('wait time unknown', line)
         # A repeat read within the short cache walks no queue and reads no brief again.
         # Agent attention reuses that queue, without an additional native task list.
+        # Waiting-on-you intentionally runs per-request (shared=False, kittrial-5bb.598
+        # Slice 2 item 5) so live role/grant changes reflect immediately without stale cache.
         self.backend.calls = []
         self.request('GET', '/v1/me/work', token=alex)
-        self.assertEqual([], self.backend.calls)
+        self.assertEqual([], [c for c in self.backend.calls if c not in ('host-coordination', 'waiting')])
 
     def test_detail_reads_are_bounded(self):
         alex, project = self.setup_project()

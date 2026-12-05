@@ -152,10 +152,22 @@ delete out.projectAgents.rows;
 const myAgentsPage = await agentsView.list(ownerCtx);
 await settle();
 const myFilter = myAgentsPage.all((e) => e.tagName === 'INPUT' && e.attributes['data-filter'] === 'agents')[0];
-const myAgentRows = () => myAgentsPage.all((e) => e.tagName === 'DIV' && e.attributes['data-agent']).map((d) => d.attributes['data-agent']);
+// kittrial-5bb.630: agents are table rows (`TR[data-agent]`), not cards. The id and owner chips are in the card, which
+// is in the agent's side panel (J2: one agent at a time): open each row's panel in turn and collect from each, with
+// the table's own text and chips.
+const myAgentRows = () => myAgentsPage.all((e) => e.tagName === 'TR' && e.attributes['data-agent']).map((d) => d.attributes['data-agent']);
+const panelTexts = [];
+const panelChips = [];
+for (const b of myAgentsPage.all((e) => e.tagName === 'BUTTON' && e.attributes['data-open-row'] !== undefined)) {
+  const id = b.attributes['data-open-row'];
+  if (b.attributes['aria-expanded'] !== 'true') { await b.dispatch('click'); await settle(); }
+  const panel = myAgentsPage.all((e) => e.attributes['data-agent-panel'] === id)[0];
+  if (panel) { panelTexts.push(panel.textContent); panelChips.push(...collectIdChips(panel)); }
+}
+const tableOnly = myAgentsPage.all((e) => e.tagName === 'TABLE')[0];
 out.myAgents = {
-  text: myAgentsPage.textContent,
-  chips: collectIdChips(myAgentsPage),
+  text: myAgentsPage.textContent + ' ' + panelTexts.join(' '),
+  chips: (tableOnly ? collectIdChips(tableOnly) : []).concat(panelChips),
   scriptTags: myAgentsPage.all((e) => e.tagName === 'SCRIPT').length,
   search: {
     fullId: await runFilter(myFilter, agentAId, myAgentRows),
@@ -287,6 +299,7 @@ out.invites = {
     noPrefix: await runFilter(invFilter, bareInv, invRows),
     hex4: await runFilter(invFilter, bareInv.slice(0, 4), invRows),
     hex2: await runFilter(invFilter, bareInv.slice(0, 2), invRows),
+    byUsernameFragment: await runFilter(invFilter, '58', invRows), // Matches nora583 by username.
     cleared: await runFilter(invFilter, '', invRows),
   } : null,
 };

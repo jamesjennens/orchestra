@@ -4,7 +4,7 @@
 
 `GET /v1/agents/me/wait?form=coordinator` exposes the existing CLI
 `wait --coordinator` projection to an agent with a current project coordinator
-grant (`comments=others` adds the plain comments, as `wait --coordinator --comments` does). A worker credential, an ordinary agent without that grant, or an agent
+grant (`comments=others` adds other actors' comment pointers, as `wait --coordinator --comments` does). A worker credential, an ordinary agent without that grant, or an agent
 whose last effective grant was revoked gets `403`. Authority is checked on each
 call, including the owner's current role. Only projects where the grant is
 effective are read; membership or an agent project assignment alone grants no
@@ -52,15 +52,31 @@ and one per credential; beyond either the route answers at once with today's rea
 wait occupies one of the service's 200 connection slots and one request thread, so 20 waiters
 leave 180 slots for everything else.
 
-`comments=others` adds the newest 20 comments by anybody but the caller to the answer and
-folds them into the fingerprint: `comments` lists pointers (`task`, `comment`, `author`, `at`;
-never the text) for every task of the project, unassigned and closed ones included, and for the
-projects the caller coordinates only. "Own" is the caller's actor and its sub-labels; another
-actor of the same person wakes it. Reference, proposal and lane-state record comments are not
-comments anybody wrote to the coordinator. The pointers are read from the same export rows as
-the rest of the wait, never from the paged history. Without the parameter the fingerprint is
-byte-identical to the CLI's. Unsettled notes (kittrial-5bb.447) fold into the fingerprint as
-before, so a note wakes a blocked wait. To read a pointed-at comment use
+`comments=others` adds the newest 20 comment pointers (`task`, `comment`, `author`, `at`)
+per coordinated project, including unassigned and closed tasks. All matching pointers enter the
+fingerprint, including older pointers outside the displayed 20. The caller's actor and its
+parent or sub-labels are treated as the same author. A different actor of the same person can
+wake the caller. Pointers include task comments that carry review recommendations and
+checkpoints. Catalog records, lane-state records, and comments on event issues are omitted
+from the pointer list. The read uses the same export as the rest of the wait.
+
+In this opt-in view, `newer_activity_by_others` on review and integration rows counts other
+actors' task comments and native state events, excluding comments attached to events. It uses
+the assignee's latest checkpoint by a different actor from the caller, or the latest checkpoint
+by another actor if there is no such assignee checkpoint. With no eligible checkpoint it
+counts the whole task's matching activity. Unreadable activity has unknown coverage.
+Plain comments by an authorized director can redirect the assignee, including comments on
+the task's native events. An assignee's checkpoint acknowledges earlier directions, including
+when the assignee is the caller.
+
+A caller's comment or checkpoint leaves the opt-in fingerprint unchanged when the trigger
+facts stay the same. A review decision, a verdict that ends a declared lane wait, a change in
+the blocker count, or a lane wait becoming due can still wake the caller. Settling a note,
+including when the caller marks it noted, changes the unsettled notes and wakes the wait.
+The default wait keeps its existing fingerprint. On one project the HTTP and CLI task views
+share the same fingerprint, with HTTP also folding in any unsettled notes.
+
+To read a pointed-at comment use
 `GET /v1/projects/PROJECT/tasks/TASK/history?recent=10` (newest first): the default order of
 `/history` is oldest first, a long comment is several entries and a page holds at most 75
 entries, so reading only its first page misses new comments on a busy task.
@@ -2893,6 +2909,18 @@ process list either. A lost secret is replaced, never re-shown: `POST
 /v1/agents/{id}/credentials` issues a new one (the old credential works until revoked
 with `POST /v1/agents/{id}/credentials/{credential}/revoke`).
 
+That revoke takes one optional body field, `keep` (kittrial-5bb.630 r2, r3). There are two kinds of revoke.
+**A manual revoke** sends no `keep`. The Agents table uses one for a **dead** key (expired or otherwise not working),
+since revoking it cannot take away a working key. **A guarded revoke** sends `{"keep": "<newer credential id>"}`. The
+table uses it for an **older working** key, and names the newest working key of the same scope set, which must stay.
+The service checks `keep` under the store lock, before anything changes, and also before the no-op answer for a key
+that is already revoked. The kept key must be the same agent's, not the key being revoked, not revoked, working now,
+of the same scope set, and newer. Otherwise the answer is `409`. The target stays live; no
+`agents.credentials.revoked` event is committed; and the refused request is recorded once, as a route audit record
+(action `agents.credentials.revoke`, outcome `rejected`, reason `conflict`). So a key that stopped working while the confirmation was open never takes the last working key with it.
+A supplied `keep` must be a credential id: `null`, an empty string or any other type is refused (`422`). Only an
+**absent** `keep` is a manual revoke. Any other body field is refused.
+
 #### The service's own certificate route, and the set-up dialog (kittrial-5bb.203)
 
 A service started with `--cert`/`--key` serves its own public leaf certificate at
@@ -4216,9 +4244,30 @@ that project with `limit` and an opaque `next_cursor`. It exposes actor, name an
 kind, without credentials or new access grants. Eligibility is checked again under
 the canonical project and live-authority locks when assignment takes effect.
 
+A host CLI or bound SSH assignment uses the installation's roster. Set
+`http_state` in `deployment.private.json` to the same absolute path the HTTP
+service uses. With no setting, the resolver looks for `http-state.json` in the
+runtime root. Keep the state file private to the service account with mode 0600.
+The endpoint reads as its OS account. A bound SSH endpoint that runs under
+another OS account receives the roster refusal for that private file.
+The wrapper refuses an unreadable deployment configuration at launch. On the
+running endpoint, an unreadable configured roster is reported in the assignment
+reply. With no configured or default state, known native identities remain
+assignable. HTTP IDs and unresolved targets require a readable live roster.
+The raw assignment path uses one complete tracker export for the history lookup
+when an assignee is explicitly named. Omitting the assignee or clearing it skips
+the roster and export.
+
 An assignment body carries exactly `expected_assignee`, `assignee`, `reason`,
 `allow_pending_review` and `allow_held_slot`. Unassigned means JSON `null`, not an
-empty or guessed identity. Both flags are explicit booleans. The reason is literal
+empty or guessed identity. The incoming `assignee` may also be a display name of
+at most 120 printable characters. An exact actor ID takes precedence. The reserved
+HTTP ID shape is only eligible for an exact ID lookup. A display
+name must be unique among project identities, including identities currently
+ineligible for assignment. Actors recorded in project history keep their exact
+IDs. The assignment and its notice use the resolved actor ID. An agent assigning
+itself through the HTTP route uses its exact ID, which invokes the claim capacity
+check. Both flags are explicit booleans. The reason is literal
 plain text, up to 1000 characters. The request requires an `Idempotency-Key`; reuse
 the same key and body after an uncertain result. The current assignee must match
 the expected one. Stale holders, disabled or removed identities, foreign project
@@ -4465,6 +4514,16 @@ rolls them back; a failure after saving retains the extension and the in-progres
 reservation, so reconcile the current credential instead of inventing a fresh key.
 The existing service-local HTTP receipt window applies (24 hours); an exact retry
 within it never performs another extension. This is not an indefinite retry contract.
+
+**Extend all expiring (kittrial-5bb.630).** The Agents page can extend every working key the
+server marks `expires_soon` among the agents it shows, one extend request per key through the route
+above (so the same authority, receipts and audit apply to each). It offers this only when the
+installation says so: `"agent_credential_extend_all": true` in `deployment.private.json`. Absent,
+false or any other value means off (a value that is not the JSON true or false is warned about on
+stderr); an unreadable file answers the agents list with the usual 503. The paged
+`GET /v1/agents` carries the answer as `extend_all_expiring`, read on every request, so a change
+needs no restart. "Extend selected" is always offered: it is the per-key extend, repeated. The
+setting's admin display and its change audit come with kittrial-5bb.629.
 
 The Agents page and the owner's project settings show expiry, the final seven-day
 warning and Extend existing credential. This action keeps the existing secret.
@@ -5285,3 +5344,19 @@ is required to accept a state-only retirement; no override is implemented. Schem
 are pointers/digests, never automatically fetched, and compatibility reads unverified.
 The deployment mutation lock precedes project locks; busy is 503, not an indefinite
 wait. The isolation harness includes catalog/detail and all interface route names.
+
+## Waiting snooze partial-write reconciliation (`503`)
+
+`POST /v1/projects/{pid}/waiting/snooze` (and SSH `waiting snooze`) writes a
+reserved `Kind: wait-snooze-v1` native audit comment and persists the matching
+host journal entry under `<project>/.wait-snoozes/`. If the native audit comment
+succeeds and persisting the host journal entry then fails, the route answers
+`503` (`uncertain`) naming the recorded comment ID. That recorded audit comment
+still counts toward the episode's renewal cap (`2` renewals per episode, unless
+overridden by a non-waited-on human project owner) even though plain journal-only
+waiting reads do not display the un-persisted snooze. **Retry with the same
+`Idempotency-Key` (or `request_id`) and body** to reconcile the host journal
+entry idempotently without writing a duplicate audit comment or spending another
+renewal; abandoning a `503` attempt without retrying leaves the recorded audit
+comment counted as a spent renewal. Passing `"request_id": null` in JSON is
+treated as omitted so the retry identity is still derived from `Idempotency-Key`.

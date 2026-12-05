@@ -5,7 +5,7 @@
 // tests/test_web_lanes.py asserts on it.
 //
 // argv: shim URL, api.js URL, project.js URL.
-const [shimUrl, apiUrl, projectUrl] = process.argv.slice(2);
+const [shimUrl, apiUrl, projectUrl, scenario] = process.argv.slice(2);
 await import(shimUrl);
 const { createApi } = await import(apiUrl);
 const view = await import(projectUrl);
@@ -117,6 +117,35 @@ async function settle() {
 
 const lanesCalls = () => calls.filter((c) => c.startsWith('GET /v1/projects/alpha/lanes'));
 const button = (node, label) => Array.from(node.querySelectorAll('button')).find((b) => b.textContent === label);
+
+if (scenario === 'deadlines') {
+  const effective = '2026-10-12T00:00:00+00:00';
+  const recorded = '2026-10-13T12:00:00Z';
+  const cases = [
+    ['late', recorded, ['expect_by_passed']],
+    ['open', recorded, []],
+    ['same', '2026-10-12T00:00:00Z', []],
+    ['unpaired', null, []],
+    ['recorded-only', recorded, []],
+  ];
+  const lane = { ...WAITING_LANE, held: cases.map(([task, declared, flags]) => ({
+    ...WAITING_LANE.held[0], task, expect_by: task === 'recorded-only' ? null : effective,
+    declared_expect_by: declared, flags,
+  })) };
+  scopeExtra = { items: [lane] };
+  const panel = view.lanesPanel(ctx, PROJECT);
+  document.body.append(panel);
+  await settle();
+  const times = {};
+  for (const task of panel.all((e) => e.tagName === 'LI')) {
+    times[task.attributes['data-task']] = task.all((e) => e.tagName === 'TIME').map((e) => {
+      const siblings = Array.from(e.parentNode.childNodes);
+      return [siblings[siblings.indexOf(e) - 1]?.textContent.trim().toLowerCase(), e.attributes.datetime];
+    });
+  }
+  console.log(JSON.stringify(times));
+  process.exit(0);
+}
 
 // 1. The board on its own page (kittrial-5bb.416): lanesPanel renders the rows, and
 // lanesPage composes it with a crumb and heading. The overview no longer embeds it.
