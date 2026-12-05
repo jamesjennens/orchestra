@@ -300,13 +300,19 @@ def read_at(dir_fd, name):
             os.close(fd)
 
 
-def write_one_file_at(dir_fd, payload, name=FILE_NAME):
+def write_one_file_at(dir_fd, payload, name=FILE_NAME, may_rename=None):
     """Write the whole cache as ONE privately-moded file of the pinned directory, one rename.
 
     As ``_write_one_file``, relative to ``dir_fd``: the temporary name is created in the
     pinned directory (never following a link) and renamed over ``name`` in that same
     directory, so nothing outside it is written. A write that fails leaves no temp file
     behind.
+
+    ``may_rename`` is asked once the temporary file is written and just before the rename:
+    a False answer removes the temporary file and renames nothing (the answer is False),
+    so a caller with a deadline decides at the last moment before the entry takes the name
+    whether the write is still within it (kittrial-5bb.650.4 Slice 1 r3 review). Returns
+    True after the rename.
     """
     import uuid
     temp = '.read-cache-' + uuid.uuid4().hex
@@ -318,6 +324,9 @@ def write_one_file_at(dir_fd, payload, name=FILE_NAME):
             view = view[os.write(fd, view):]
         os.close(fd)
         fd = None
+        if may_rename is not None and not may_rename():
+            os.unlink(temp, dir_fd=dir_fd)
+            return False
         os.replace(temp, str(name), src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
     except BaseException:
         if fd is not None:
@@ -330,6 +339,7 @@ def write_one_file_at(dir_fd, payload, name=FILE_NAME):
         except OSError:
             pass
         raise
+    return True
 
 
 #: How long a miss that finds another refresh already running waits for it to

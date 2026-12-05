@@ -826,9 +826,10 @@ class ReviewR3Pins(ScoresFixture):
         self.assertLessEqual(microseconds(deadline - time.monotonic()), microseconds(budget))
 
     def test_the_endpoint_read_gets_what_is_left_and_refuses_a_late_answer(self):
-        # The endpoint backend: what is left of the deadline travels into the call (the fold's
-        # budget, and the time the call is given), and an answer that comes back after the
-        # deadline is refused like one that never came.
+        # The endpoint backend: the deadline itself travels into the call (what is left of it
+        # is the fold's budget and the time the call is given, decided at the send by ``_ask``
+        # and not before the save: r4, the Slice 1 r3 review), and an answer that comes back
+        # after the deadline is refused like one that never came.
         from test_agent_scores import StepClock
         backend = http_service.EndpointBackend(sys.executable, '/nonexistent/endpoint', str(self.tmp_path),
                                                service=self.service)
@@ -837,7 +838,10 @@ class ReviewR3Pins(ScoresFixture):
         clock, calls = StepClock(), []
 
         def endpoint(action, project, actor, args, **kwargs):
-            calls.append((action, kwargs.get('timeout'), kwargs['extra'].get('budget_seconds')))
+            # No relative time is handed over; the absolute deadline is, and the fold's budget
+            # is asked of the send.
+            calls.append((action, kwargs.get('timeout'), kwargs.get('deadline') - clock(),
+                          kwargs['extra'].get('budget_seconds')()))
             clock.advance(16.0)
             return dict(reply)
         args = ['--days', '30', '--limit', '100', '--offset', '0']
@@ -846,12 +850,12 @@ class ReviewR3Pins(ScoresFixture):
             with self.assertRaises(agent_scores.ScoresBudgetExceeded):
                 backend.scores_read(self.alpha, None, args, self.a_actor, 'all', budget_seconds=15)
             # The call is given exactly what is left (no grace: a later answer would be refused).
-            self.assertEqual([('scores', 15.0, 15.0)], calls)
+            self.assertEqual([('scores', None, 15.0, 15.0)], calls)
             # Within the deadline the same answer is accepted...
             clock.now, calls[:] = 1000.0, []
 
             def quick(action, project, actor, args, **kwargs):
-                calls.append((kwargs.get('timeout'), kwargs['extra'].get('budget_seconds')))
+                calls.append((kwargs.get('deadline') - clock(), kwargs['extra'].get('budget_seconds')()))
                 clock.advance(5.0)
                 return dict(reply)
             with mock.patch.object(backend, '_endpoint', side_effect=quick):

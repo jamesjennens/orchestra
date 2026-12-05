@@ -1214,9 +1214,10 @@ class ReviewR3Pins(ProjectCase):
             with self.assertRaises(agent_scores.ScoresBudgetExceeded):
                 agent_scores.compute_scores(rows, now=NOW, days=30, deadline=1006.5)
         self.assertEqual(1007.0, late.now)
-        # The same fold with one more tick of budget answers.
+        # The same fold with one more tick of budget answers. (Since r4 the fold looks once more,
+        # after the report is built: every look of it is paid for here.)
         with mock.patch.object(time, 'monotonic', StepClock(step=1.0)):
-            whole = agent_scores.compute_scores(rows, now=NOW, days=30, deadline=1007.5)
+            whole = agent_scores.compute_scores(rows, now=NOW, days=30, deadline=1008.5)
         self.assertEqual(5, len(whole['by_lane']))
 
     def test_the_own_rescope_narrows_whole_rows_and_never_pages_again(self):
@@ -1263,10 +1264,12 @@ class ReviewR4Pins(ProjectCase):
         # rows built, so a report that was ready at second 16 was answered as done by 15.
         rows = self._lanes(5)
         for part in ('_score_nudges', '_lane_row'):
-            clock, real = StepClock(), getattr(agent_scores, part)
+            clock, real, spent = StepClock(), getattr(agent_scores, part), []
 
-            def slow(*args, _real=real, _clock=clock, **kwargs):
-                _clock.advance(16.0)
+            def slow(*args, _real=real, _clock=clock, _spent=spent, **kwargs):
+                if not _spent:            # its first call runs past the deadline
+                    _spent.append(True)
+                    _clock.advance(16.0)
                 return _real(*args, **kwargs)
             with mock.patch.object(time, 'monotonic', clock), mock.patch.object(agent_scores, part, slow):
                 with self.assertRaises(agent_scores.ScoresBudgetExceeded):

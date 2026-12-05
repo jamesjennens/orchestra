@@ -1271,9 +1271,9 @@ def compute_scores(rows, now=None, days=30, scope='all', actor=None, own_actors=
     names the actors allowed to void an assessment besides its assessor. Under ``scope='own'`` the own
     set is ``own_actors`` (plus ``actor``); no other lane's name or model appears anywhere in the result.
     ``deadline`` is a ``time.monotonic()`` moment the fold must be done by: checked before every
-    task AND once before the first and after the last, it raises ``ScoresBudgetExceeded`` instead
-    of answering a report that is silently short or that ran past its budget (an empty project
-    past its deadline is refused like any other).
+    task AND once before the first, after the last and once the report is built, it raises
+    ``ScoresBudgetExceeded`` instead of answering a report that is silently short or that ran
+    past its budget (an empty project past its deadline is refused like any other).
     """
     if days is not None and (isinstance(days, bool) or not isinstance(days, int) or not 1 <= days <= DAYS_MAX):
         raise ValueError('Invalid scores read: days must be an integer 1..%d or all' % DAYS_MAX)
@@ -1316,7 +1316,7 @@ def compute_scores(rows, now=None, days=30, scope='all', actor=None, own_actors=
     lanes = sorted((dict(_lane_row(acc), actor=acc.actor) for acc in fold.lanes.values()), key=lambda r: r['actor'])
     pairs = sorted((_pair_row(acc) for acc in fold.pairs.values()), key=lambda r: (r['actor'], r['model']))
     models = sorted((_model_row(acc) for acc in fold.models.values()), key=lambda r: r['model'])
-    return {
+    report = {
         'scope': scope,
         'window_days': days,
         'generated_at': now.strftime('%Y-%m-%dT%H:%M:%SZ'),
@@ -1328,6 +1328,11 @@ def compute_scores(rows, now=None, days=30, scope='all', actor=None, own_actors=
                      'window_start': (fold.window_start.strftime('%Y-%m-%dT%H:%M:%SZ')
                                       if fold.window_start is not None else None), 'cache_hit': False},
     }
+    if budget_spent(deadline):
+        # The nudges were scored and the rows built past the deadline: every task was folded in
+        # time, but the report was not ready by the deadline (Slice 1 r3 review, item 2).
+        raise ScoresBudgetExceeded('The scores read ran out of its work budget before the report was built')
+    return report
 
 
 def _lane_row(acc):
@@ -1497,8 +1502,9 @@ def cached_project_scores(root, project, run, now=None, days=30, *, scope='all',
 
     ``budget_seconds`` is the caller's whole work budget for this read. ONE deadline is taken
     from it before anything is materialized and asked of every step (``budget_spent``): a read
-    that has run out is refused before the fold, after it, before a cache hit is served and
-    before the cache is written, raising ``ScoresBudgetExceeded`` and caching nothing.
+    that has run out is refused before the fold, after it, once the report is built, before a
+    cache hit is served, after the answer was serialized and just before a cache entry is
+    renamed into place, raising ``ScoresBudgetExceeded`` and caching nothing.
     """
     project = Path(project)
     deadline = None if budget_seconds is None else time.monotonic() + max(0.0, float(budget_seconds))
@@ -1532,11 +1538,20 @@ def cached_project_scores(root, project, run, now=None, days=30, *, scope='all',
             raise ScoresBudgetExceeded('The scores read ran out of its work budget before the fold was done')
         try:
             payload = _cache_bytes(result, key, days, context=context)
+            if budget_spent(deadline):
+                # The fold was done in time, the answer was not: it was serialized for the cache
+                # past the deadline, so it is a late answer, refused like a late fold and cached
+                # nowhere (Slice 1 r3 review, item 2).
+                raise ScoresBudgetExceeded(
+                    'The scores read ran out of its work budget before the answer was finished')
             if verdict == 'absent' and not budget_spent(deadline):
                 (project / read_cache.CACHE_DIR).mkdir(mode=0o700, exist_ok=True)
                 dir_fd, verdict = read_cache.pin_cache_directory(project)
             if verdict == 'pinned' and not budget_spent(deadline):
-                read_cache.write_one_file_at(dir_fd, payload, name=CACHE_FILE)
+                # Asked again just before the rename: a write that finishes past the deadline
+                # takes the name of no entry. The answer stands: the fold was done in time.
+                read_cache.write_one_file_at(dir_fd, payload, name=CACHE_FILE,
+                                             may_rename=lambda: not budget_spent(deadline))
         except OSError:
             pass
         return result

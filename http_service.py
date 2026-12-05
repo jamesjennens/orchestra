@@ -3185,9 +3185,9 @@ class InProcessBackend:
         ``deadline`` is the ONE absolute moment (``time.monotonic()``) the read must be done by,
         taken by the route before its first read; ``budget_seconds`` (the whole budget of this one
         read) is turned into such a moment here. Either way the clock starts before the rows are
-        materialized and is asked before the fold, so a materialization that outlives the budget
-        is refused and never hands the fold a fresh one (Slice 1 r2 review, item 4); a read that
-        runs out raises ``ScoresBudgetExceeded``.
+        materialized and is asked before the fold and after the page was cut, so a materialization
+        that outlives the budget is refused and never hands the fold a fresh one (Slice 1 r2
+        review, item 4); a read that runs out raises ``ScoresBudgetExceeded``.
         """
         from datetime import datetime, timezone
         import agent_scores
@@ -3229,9 +3229,15 @@ class InProcessBackend:
             rows, now=now, days=parsed['days'], scope=scope, actor=actor, own_actors=own_actors,
             authority_state=self.service.state, nudges=raw_nudges, project=project_id,
             coordinators=coordinators, deadline=deadline)
-        return agent_scores.filter_scores(
+        page = agent_scores.filter_scores(
             report, lane=parsed['lane'], model=parsed['model'],
             limit=parsed['limit'], offset=parsed['offset'], full=full)
+        if agent_scores.budget_spent(deadline):
+            # The fold answered in time and the page was cut past the deadline (Slice 1 r3
+            # review, item 2): the read is not done by the deadline.
+            raise agent_scores.ScoresBudgetExceeded(
+                'The scores read ran out of its work budget before the report was answered')
+        return page
 
     def coordinator_wait(self, project_id, principal, idle_minutes, comments=False):
         """The disposable model's queue and board at one locked state."""
@@ -3839,17 +3845,20 @@ class EndpointBackend:
 
     def _endpoint(self, action, project, actor, args, attachments=None, operation_id=None,
                   authority=None, require_authority=False, route=None, check_usable=True, timeout=None,
-                  extra=None):
+                  extra=None, deadline=None):
         """One answer of the canonical endpoint; its mark of a configuration fault is raised here.
 
         Here and not where a route reads the answer, so that no route can hand the
         endpoint's line (the path of the file, the parser's or the system's words) to the
         person: some routes read a return code of 2 their own way (kittrial-5bb.156 review).
         ``extra`` adds one named field to the request the service sends (kittrial-5bb.188:
-        ``tracker`` asks the host to read the project's rows for this answer).
+        ``tracker`` asks the host to read the project's rows for this answer); a callable
+        value is asked at the moment of the send. ``timeout`` is the time the call is given;
+        ``deadline``, an absolute ``time.monotonic()`` moment, bounds the WHOLE send instead
+        (:meth:`_ask`).
         """
         reply = self._ask(action, project, actor, args, attachments, operation_id, authority,
-                          require_authority, route, check_usable, timeout, extra)
+                          require_authority, route, check_usable, timeout, extra, deadline)
         if isinstance(reply, dict) and reply.get('returncode') == 2 and reply.get('fault') == 'configuration':
             # The server's own configuration file cannot be read: the endpoint's line names the
             # file and the parser's words. Those are for the operator, in this service's log;
@@ -3862,8 +3871,24 @@ class EndpointBackend:
             raise refused
         return reply
 
+    @staticmethod
+    def _deadline_passed():
+        """503 for a request whose deadline passed before it was sent: nothing was done, and
+        the reason is the caller's own budget, not a busy server nor an unknown outcome."""
+        refused = HttpError(503, 'budget_exceeded',
+                            'The work budget ran out before the request was sent to the endpoint')
+        refused.nothing_done = True
+        return refused
+
     def _ask(self, action, project, actor, args, attachments, operation_id, authority,
-             require_authority, route, check_usable, timeout, extra=None):
+             require_authority, route, check_usable, timeout, extra=None, deadline=None):
+        """The send itself. ``deadline`` (an absolute ``time.monotonic()`` moment) bounds the
+        WHOLE send when the caller has one (the scores roll-up's ONE deadline,
+        kittrial-5bb.650.4): the authority save before it waits for no more than what is left,
+        the process is given what is left at the moment it is started (decided again there,
+        never before the save: Slice 1 r3 review, item 3), and a request whose deadline has
+        passed is not sent at all.
+        """
         if isinstance(project, str):
             # A record the backend will not serve is refused here, before any endpoint
             # process starts: a `proj_...` id (no canonical project can be behind it;
@@ -3874,20 +3899,31 @@ class EndpointBackend:
                 None if CANONICAL_PROJECT.fullmatch(project) else ('no-canonical', NO_CANONICAL))
             if verdict is not None:
                 raise conflict(verdict[1])
+        if deadline is not None and time.monotonic() >= deadline:
+            raise self._deadline_passed()
         store = self.service.store
         if authority and store.unsaved_since is not None:
             # The endpoint reads the session's idle deadline from the state file. A last-use
             # stamp that is only in memory (Store.save_soon) is written before the endpoint is
             # asked, so a live session is never refused as idle for it; when the lock still
-            # cannot be had the request is answered busy, and nothing was sent.
+            # cannot be had the request is answered busy, and nothing was sent. The wait for the
+            # lock is no longer than what is left of the deadline, when there is one.
             try:
-                store.save()
+                store.save(wait=60.0 if deadline is None else min(60.0, deadline - time.monotonic()))
             except TimeoutError as waited:
                 print('busy: the state could not be saved before %s was sent to the endpoint, so it was not sent: %s'
                       % (action, ascii(str(waited)[:400])), file=sys.stderr, flush=True)
                 not_sent = busy()
                 not_sent.nothing_done = True
                 raise not_sent from None
+        if deadline is not None:
+            # What is left of the deadline is decided HERE, after the save and at the moment of
+            # the send (Slice 1 r3 review, item 3): a relative time captured before the save sent
+            # the process with a 12 s save still ahead of its whole budget.
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise self._deadline_passed()
+            timeout = remaining
         if self.runner is not None:
             return self.runner(action=action, project=project, actor=actor, args=args,
                                attachments=attachments or {}, operation_id=operation_id,
@@ -3896,7 +3932,12 @@ class EndpointBackend:
         payload = {'project': project, 'actor': actor, 'action': action, 'args': args,
                    'attachments': attachments or {}}
         if extra:
-            payload.update({key: value for key, value in extra.items() if value is not None})
+            for key, value in extra.items():
+                # A callable is asked now, at the send: what is left of a deadline depends on
+                # the save that may have come before it.
+                value = value() if callable(value) else value
+                if value is not None:
+                    payload[key] = value
         # The operation identity and the authority descriptor travel with the
         # mutation: the endpoint reserves the identity and re-validates live
         # authority immediately before the canonical effect. The descriptor carries
@@ -3938,10 +3979,11 @@ class EndpointBackend:
             raise uncertain('Canonical endpoint returned an invalid response')
 
     def _run(self, action, project, actor, args, attachments=None, operation_id=None,
-             authority=None, require_authority=False, route=None, extra=None):
+             authority=None, require_authority=False, route=None, extra=None, timeout=None):
         reply = self._endpoint(action, project, actor, args, attachments,
                                operation_id=operation_id, authority=authority,
-                               require_authority=require_authority, route=route, extra=extra)
+                               require_authority=require_authority, route=route, extra=extra,
+                               timeout=timeout)
         if (action in ('assignment-roster','task-assign','task-release') and isinstance(reply, dict)
                 and reply.get('returncode') == 2 and reply.get('assignment_status') in (403, 404, 409, 422, 503)):
             status = reply['assignment_status']
@@ -4997,16 +5039,17 @@ class EndpointBackend:
 
         ``deadline`` is the ONE absolute moment (``time.monotonic()``) the read must be done by,
         taken by the route before its first read; ``budget_seconds`` (the whole budget of this
-        one read) is turned into such a moment here. What is left of it travels into the call
-        as the fold's budget AND as the time the call itself is given: it is stopped at the
-        deadline, since an answer that is back after it would be refused like one that never
-        came (``ScoresBudgetExceeded``), as is a call that ran out of time at it.
+        one read) is turned into such a moment here. The deadline itself travels into the call:
+        what is left of it is the fold's budget AND the time the call is given, both decided at
+        the moment the process is sent, after the authority save that may come before it (Slice
+        1 r3 review, item 3). The call is stopped at the deadline, since an answer that is back
+        after it would be refused like one that never came (``ScoresBudgetExceeded``), as is a
+        call that ran out of time at it, a save that outlived it and a request not sent in time.
         """
         import agent_scores
         if deadline is None and budget_seconds is not None:
             deadline = time.monotonic() + max(0.0, float(budget_seconds))
-        remaining = None if deadline is None else deadline - time.monotonic()
-        if remaining is not None and remaining <= 0:
+        if agent_scores.budget_spent(deadline):
             raise agent_scores.ScoresBudgetExceeded(
                 'The scores read ran out of its work budget before the project was sent')
         authority = (authority_request(principal, project_id, CAP_READ, now=self.service._expiry_now())
@@ -5016,18 +5059,21 @@ class EndpointBackend:
             extra['own_actors'] = sorted(own_actors)
         if full:
             extra['full'] = True
-        if remaining is not None:
-            extra['budget_seconds'] = remaining
+        if deadline is not None:
+            # Asked at the moment of the send (``_ask``): what is left of the deadline then,
+            # not what was left of it before the save.
+            extra['budget_seconds'] = lambda: deadline - time.monotonic()
         try:
             reply = self._endpoint('scores', project_id, actor, list(args),
                                    authority=authority,
                                    require_authority=principal is not None, extra=extra,
-                                   timeout=None if remaining is None else remaining)
+                                   deadline=deadline)
         except HttpError as err:
-            if (deadline is not None and err.code == 'uncertain'
-                    and err.status == 503 and agent_scores.budget_spent(deadline)):
-                # The call was stopped at the deadline: nothing was written (a read), so the
-                # outcome is not unknown, the budget is gone.
+            if deadline is not None and agent_scores.budget_spent(deadline) and (
+                    (err.code == 'uncertain' and err.status == 503) or getattr(err, 'nothing_done', False)):
+                # The call was stopped at the deadline, the save before it outlived it, or the
+                # request was not sent in time: nothing was written (a read), so the outcome is
+                # not unknown, and the reason is the budget, not a busy server.
                 raise agent_scores.ScoresBudgetExceeded(
                     'The scores read ran out of its work budget waiting for the project to answer') from None
             raise
@@ -6182,20 +6228,22 @@ class EndpointBackend:
     #: its id for this long.
     HOST_NAMES_SECONDS = 30
 
-    def host_coordination(self, project_id, fresh=False):
+    def host_coordination(self, project_id, fresh=False, timeout=None):
         """The installation's operators and the project's sessions (kittrial-5bb.198).
 
         One read-only ``host-coordination`` endpoint action, sent without an authority block:
         ``{'operators': [...], 'sessions': [{'actor', 'name', 'principal'}] or None,
         'sessions_note'}``. Kept for :data:`HOST_NAMES_SECONDS` per project unless ``fresh``.
         An endpoint that predates the action refuses it as an unknown action (``HttpError``).
+        ``timeout`` bounds the question itself (what is left of a caller's deadline).
         """
         cache = self.__dict__.setdefault('_host_coordination', {})
         now = time.monotonic()
         held = cache.get(project_id)
         if not fresh and held is not None and now - held[0] < self.HOST_NAMES_SECONDS:
             return held[1]
-        result = self._run('host-coordination', project_id, self.actor_namespace + '/read', [])
+        result = self._run('host-coordination', project_id, self.actor_namespace + '/read', [],
+                           timeout=timeout)
         if not isinstance(result, dict):
             raise HttpError(502, 'bad_gateway', 'The server answered the host-coordination read with no document')
         cache[project_id] = (now, result)
@@ -17463,7 +17511,9 @@ class ApiHandler(BaseHTTPRequestHandler):
         uniform 404 as before the read; an operator basis is asked of the host again (Slice 1
         r2 review, item 2); a ``own`` answer is the whole report narrowed to the lanes the
         caller owns now. The client's lane and model filters and its page are then applied
-        ONCE, to that final report (Slice 1 r2 review, item 3).
+        ONCE, to that final report (Slice 1 r2 review, item 3). Only the host's decision
+        comes from outside that lock: a fallback to a project role is decided under the lock
+        the answer is fixed in, at its moment (Slice 1 r3 review, item 1).
         """
         self._project(ctx, CAP_READ)
         import agent_scores
@@ -17476,13 +17526,17 @@ class ApiHandler(BaseHTTPRequestHandler):
             pid, ctx.principal, self._scores_args(days, 100, 0), self._lanes_actor(ctx.principal),
             read_scope, own_actors=own_actors, full=True)
         # An operator basis is the host's, kept by the backend for a while: ask the host again
-        # now, outside the lock (the read may reach a process), for the basis in force.
-        operator_now = self._lanes_scope(ctx.principal, pid, fresh=True) if read_basis == 'operator' else None
+        # now, outside the lock (the read may reach a process), for the basis in force. Only
+        # the host's decision is taken from there: it is carried into the lock below, where a
+        # service-based scope is decided at the lock's own moment, never before it.
+        operator_now = (self._lanes_scope(ctx.principal, pid, fresh=True, host_only=True)
+                        if read_basis == 'operator' else None)
         with self.service.store.lock:
             moment_after = self.service._expiry_now()
             self.service._refresh_authority(ctx.principal, moment=moment_after)
             self.service._check_authority_locked(ctx.principal, pid, CAP_READ, moment=moment_after)
-            scope, basis, role = operator_now or self._lanes_scope(ctx.principal, pid)
+            scope, basis, role = operator_now or self._service_lanes_scope(
+                ctx.principal, pid, moment=moment_after)
             if read_scope == 'own' and scope == 'all':
                 # The rows were read under 'own': the answer cannot be wider than the read. The
                 # caller's next read, under the scope in force now, is 'all'.
@@ -17538,7 +17592,11 @@ class ApiHandler(BaseHTTPRequestHandler):
         rebuilt from the authority in force AFTER the last read under ``store.lock``: a project
         revoked or downgraded mid-read is dropped or narrowed to ``own`` before returning, an
         operator basis is asked of the host again (Slice 1 r2 review, item 2), and a project
-        that is readable now but was not read is named ``not_read``.
+        that is readable now but was not read is named ``not_read``. The host's question is
+        bounded by the deadline too, and the clock is looked at under that final lock before
+        each project is accepted: a report whose final processing, host question or wait for
+        the lock outlived the budget is ``budget_exceeded``, never answered as complete
+        (Slice 1 r3 review, item 2).
         """
         import agent_scores
         days, lane, model, limit, offset = self._scores_query(
@@ -17568,9 +17626,15 @@ class ApiHandler(BaseHTTPRequestHandler):
                 continue
             raw_reads.append((pid, scope, basis, report))
         # An operator basis is the host's, kept by the backend for a while: ask the host again
-        # now, outside the lock (the read may reach a process), for the basis in force.
-        operators_now = {pid: self._lanes_scope(principal, pid, fresh=True)[0] == 'all'
-                         for pid, _scope, read_basis, _report in raw_reads if read_basis == 'operator'}
+        # now, outside the lock (the read may reach a process), for the basis in force. Each
+        # question gets only what is left of the deadline and none is asked once it has passed.
+        operators_now = {}
+        for pid, _scope, read_basis, _report in raw_reads:
+            if read_basis != 'operator':
+                continue
+            operators_now[pid] = (not agent_scores.budget_spent(deadline)
+                                  and self._lanes_scope(principal, pid, fresh=True, host_only=True,
+                                                        deadline=deadline) is not None)
         # Post-read re-authorization under store.lock (Plan §5.2; kills M4): the answer's
         # project list, scopes and lane sets are the ones in force now, not at read time.
         reads = dict((pid, (read_scope, read_basis, report)) for pid, read_scope, read_basis, report in raw_reads)
@@ -17583,13 +17647,19 @@ class ApiHandler(BaseHTTPRequestHandler):
                 if read is None:
                     unavailable.append({'project': pid, 'reason': failures.get(pid) or skipped.get(pid) or 'not_read'})
                     continue
+                if agent_scores.budget_spent(deadline):
+                    # Accepted only by the deadline, whatever took the time: the final processing
+                    # of the report, the host's question, or the wait for this lock.
+                    unavailable.append({'project': pid, 'reason': 'budget_exceeded'})
+                    continue
                 read_scope, read_basis, report = read
                 eff_scope = read_scope
                 if read_scope == 'all':
-                    if read_basis == 'operator':
-                        still_all = operators_now[pid]
-                    else:
-                        still_all = False
+                    # The host's decision, carried from the question into this lock, is the
+                    # operator basis; any other basis, and an operator the host no longer
+                    # lists, is the project role's to decide, here, at the lock's own moment.
+                    still_all = operators_now[pid] if read_basis == 'operator' else False
+                    if not still_all:
                         try:
                             self.service._check_authority_locked(principal, pid, CAP_COORDINATE, moment=moment_after)
                             still_all = True
@@ -17613,8 +17683,9 @@ class ApiHandler(BaseHTTPRequestHandler):
         """Per-agent scores across the agent's projects readable by the owner/superuser (kittrial-5bb.650.4).
 
         Whole reports are read under ONE deadline (:data:`CROSS_SCORES_BUDGET_SECONDS` from
-        before the first read; none is started or accepted after it) and merged before paging;
-        the coverage, the agent's actor and model are the ones in force after the last read.
+        before the first read; none is started or accepted after it, the clock being looked at
+        under the final lock before each project is kept) and merged before paging; the
+        coverage, the agent's actor and model are the ones in force after the last read.
         """
         import agent_scores
         principal = ctx.principal
@@ -17655,6 +17726,9 @@ class ApiHandler(BaseHTTPRequestHandler):
                 report = reads.get(pid)
                 if report is None:
                     unavailable.append({'project': pid, 'reason': failures.get(pid) or skipped.get(pid) or 'not_read'})
+                    continue
+                if agent_scores.budget_spent(deadline):
+                    unavailable.append({'project': pid, 'reason': 'budget_exceeded'})
                     continue
                 kept.append({'project': pid, 'scope': 'own', 'report': report})
         body = agent_scores.merge_project_scores(
@@ -17974,7 +18048,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         """
         return principal.actor or principal.user_id
 
-    def _lanes_scope(self, principal, project_id, fresh=False):
+    def _lanes_scope(self, principal, project_id, fresh=False, host_only=False, deadline=None):
         """The lanes panel's own isolation of the read: ``(scope, basis, role)``.
 
         This service calls the endpoint WITHOUT a bound key, so the endpoint's own
@@ -18009,7 +18083,16 @@ class ApiHandler(BaseHTTPRequestHandler):
         bypassing that: a route that read under operator authority calls this with
         ``fresh=True`` after its read, because the basis it read under may have been
         withdrawn meanwhile (Slice 1 r2 review, item 2); a host that cannot answer then
-        is not an operator list, so the read narrows.
+        is not an operator list, so the read narrows. With ``deadline`` (an absolute
+        ``time.monotonic()`` moment) that question is given only what is left of the deadline
+        and is not asked once it has passed (Slice 1 r3 review, item 2).
+
+        ``host_only`` answers the host's decision alone: ``('all', 'operator', None)`` when
+        the host lists the caller, ``None`` when it does not or cannot say, with no
+        service-based case asked. A route that fixes its answer's scope under ``store.lock``
+        carries the host's decision to that lock this way and asks
+        :meth:`_service_lanes_scope` there, so a role change between the question and the lock
+        cannot keep the earlier scope (Slice 1 r3 review, item 1).
         """
         from review_workflow import listed_operator_actor
         actor = self._lanes_actor(principal)
@@ -18017,7 +18100,12 @@ class ApiHandler(BaseHTTPRequestHandler):
         document = {}
         if read is not None:
             try:
-                document = (read(project_id, fresh=True) if fresh else read(project_id)) or {}
+                if fresh and deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining > 0:
+                        document = read(project_id, fresh=True, timeout=remaining) or {}
+                else:
+                    document = (read(project_id, fresh=True) if fresh else read(project_id)) or {}
             except HttpError:
                 document = {}
         operators = [name for name in (document.get('operators') or []) if isinstance(name, str)]
@@ -18030,8 +18118,22 @@ class ApiHandler(BaseHTTPRequestHandler):
             allowed = actor in set(operators)
         if allowed:
             return 'all', 'operator', None
+        if host_only:
+            return None
+        return self._service_lanes_scope(principal, project_id)
+
+    def _service_lanes_scope(self, principal, project_id, moment=None):
+        """The service-based cases of :meth:`_lanes_scope` (``project-role``, ``superuser``,
+        ``coordinator-grant``), or ``('own', 'own', None)``.
+
+        ONE live :meth:`Service.check_authority` decision. With ``moment`` it is taken at the
+        caller's own moment, under the ``store.lock`` the caller holds (the lock an answer's
+        scope is fixed in), never at a moment of its own: a demotion, a revoked grant or an
+        expired credential narrows the scope decided there (Slice 1 r3 review, item 1).
+        """
         try:
-            _project, role = self.service.check_authority(principal, project_id, CAP_COORDINATE)
+            _project, role = self.service.check_authority(principal, project_id, CAP_COORDINATE,
+                                                          moment=moment)
         except HttpError:
             return 'own', 'own', None
         if principal.via == 'credential':
