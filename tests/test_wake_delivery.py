@@ -245,10 +245,16 @@ class CarrierLockTests(unittest.TestCase):
 
     def test_creates_a_private_regular_lock_and_reuses_it_after_release(self):
         from tools.wake_carrier import Refused, carrier_lock
-        with carrier_lock(self.path):
-            self.assertEqual(0o600, stat.S_IMODE(self.path.stat().st_mode))
-            with self.assertRaises(Refused), carrier_lock(self.path):
-                self.fail('Two open descriptions acquired the same carrier lock')
+        with mock.patch('tools.wake_carrier.os.open', wraps=os.open) as opened:
+            with carrier_lock(self.path):
+                self.assertEqual(0o600, stat.S_IMODE(self.path.stat().st_mode))
+                path, flags, mode = opened.call_args.args
+                self.assertEqual(self.path, path)
+                required = os.O_NOFOLLOW | os.O_CREAT | os.O_RDWR
+                self.assertEqual(required, flags & required)
+                self.assertEqual(0o600, mode)
+                with self.assertRaises(Refused), carrier_lock(self.path):
+                    self.fail('Two open descriptions acquired the same carrier lock')
         with carrier_lock(self.path):
             self.assertTrue(self.path.is_file())
 
@@ -265,6 +271,13 @@ class CarrierLockTests(unittest.TestCase):
         os.mkfifo(self.path, 0o600)
         with self.assertRaises(Refused), carrier_lock(self.path):
             self.fail('A FIFO was locked')
+
+    def test_refuses_an_open_descriptor_reported_as_nonregular(self):
+        from tools.wake_carrier import Refused, carrier_lock
+        self.path.touch(mode=0o600)
+        with mock.patch('tools.wake_carrier.stat.S_ISREG', return_value=False):
+            with self.assertRaises(Refused), carrier_lock(self.path):
+                self.fail('A descriptor reported as nonregular was locked')
 
     def test_refuses_a_file_with_a_different_descriptor_owner(self):
         from tools.wake_carrier import Refused, carrier_lock

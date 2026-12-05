@@ -408,7 +408,7 @@ class WakeCarrierTests(CarrierCase):
     def test_feed_reports_expired_sending_and_refuses_a_late_acceptance(self):
         import wake_delivery
         inbox, secret, recipient = self.enrolled()
-        with mock.patch.object(self.service, '_now', return_value=self.service._now()) as clock:
+        with mock.patch.object(self.service, '_expiry_now', return_value=self.service._expiry_now()) as clock:
             offer, path, lease = self.wake_begin(inbox, secret, recipient)
             clock.return_value += wake_delivery.LEASE_SECONDS
             feed = self.request('GET', inbox, token=secret)
@@ -430,7 +430,7 @@ class WakeCarrierTests(CarrierCase):
             for task in self.backend.state['tasks'].values():
                 if task.get('assignee') == recipient:
                     task['assignee'] = None
-        with mock.patch.object(self.service, '_now', return_value=self.service._now()) as clock, \
+        with mock.patch.object(self.service, '_expiry_now', return_value=self.service._expiry_now()) as clock, \
                 mock.patch.object(self.backend, 'wake_snapshot', wraps=self.backend.wake_snapshot) as scan, \
                 mock.patch.object(http_service.ApiHandler, '_save_wake_queue', autospec=True) as write:
             first = self.request('GET', inbox, token=secret)

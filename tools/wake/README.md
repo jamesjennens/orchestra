@@ -62,7 +62,9 @@ The foreground tool `python3 tools/wake_carrier.py --config PRIVATE.json`
 consumes durable wake offers for one project. Run it on the recipient's
 machine while signed into the account that owns the carrier and its enrolled
 sessions. Reuse the same private config on restart. The process holds an
-exclusive local lock. An empty, complete feed without pending delivery sets
+exclusive local lock in a regular file owned by the account running the carrier.
+The launcher is POSIX-only. Its configuration ownership and permissions check
+requires POSIX support. An empty, complete feed without pending delivery sets
 the next read to the Kit wait interval (five minutes by default). The service
 can answer an early repeat of that idle cursor without a new move scan or wake
 heartbeat write. Pending deliveries and incomplete reads are checked after
@@ -89,6 +91,15 @@ set to `desktop` or `parked`. Use `kind=off` in that request to stop delivery
 and withdraw pending offers for that actor. The server rechecks ownership,
 live project membership and the current move during claim and before issuing
 the single-use delivery authorization.
+
+Enrollment and active request limits apply per project. Fresh carrier scans
+withdraw requests whose enrollment has lost its live binding and age out
+withdrawn and terminal receipts after 24 hours. A withdrawn request ID can
+remain suppressed during that window even if the recipient reenrolls or the
+task is assigned back. A compact marker keeps a pruned terminal request from
+being offered again while its move is still current in the same enrollment.
+Lease expiry, retry eligibility, and carrier heartbeat freshness use the
+service's monotone expiry clock.
 
 For Desktop, configure `desktop_bindings` as a mapping from each exact Kit
 actor to the enrolled chat's exact `local_` ID. Keep this mapping on the local
