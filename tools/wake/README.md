@@ -92,7 +92,10 @@ and withdraw pending offers for that actor. The server rechecks ownership,
 live project membership and the current move during claim and before issuing
 the single-use delivery authorization.
 
-Enrollment and active request limits apply per project. Fresh carrier scans
+The enrollment limit applies per project. Each recipient in a project has a
+separate active request limit. At that limit, new requests for that recipient
+wait for room, and their carrier feed reports incomplete. Existing offers
+and lease steps continue, as does delivery for other recipients. Fresh carrier scans
 withdraw requests whose enrollment has lost its live binding and age out
 withdrawn and terminal receipts after 24 hours. A withdrawn request ID can
 remain suppressed during that window even if the recipient reenrolls or the

@@ -12193,7 +12193,10 @@ class ApiHandler(BaseHTTPRequestHandler):
                                           complete=wake_view.get('complete') is True)
                             self._save_wake_queue(state, queue)
                         except ValueError:
-                            body['wake_error'] = 'Wake receipt quota exhausted'
+                            body['wake_error'] = 'Wake receipt store is unavailable'
+                        else:
+                            if queue.limited:
+                                body['wake_error'] = 'Wake receipt quota exhausted'
                     issues = queue.attention(pid, bindings)
                     body.update(wake_issues=issues[:50], wake_issues_more=len(issues) > 50,
                                 wake_receipts=queue.receipts(pid, bindings))
@@ -17594,7 +17597,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                 offers = queue.observe(project, set(bindings), candidates, allowed=live,
                                        complete=snapshot.get('complete') is True)
             except ValueError:
-                raise HttpError(503, 'unavailable', 'Wake receipt quota exhausted') from None
+                raise HttpError(503, 'unavailable', 'Wake receipt store is unavailable') from None
             if key:
                 row = queue.rows.get(key)
                 if row is None or row['recipient'] not in bindings or row['project'] != project:
@@ -17624,7 +17627,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             self._save_wake_queue(state, queue)
             offers = [dict(offer, kind=bindings[offer['recipient']]['kind']) for offer in offers]
             cursor = waiting.digest([(offer['id'], offer['kind']) for offer in offers])
-            complete = snapshot.get('complete') is True and len(offers) <= 50
+            complete = snapshot.get('complete') is True and not queue.limited and len(offers) <= 50
             pending = any(key in queue.rows and queue.rows[key]['state'] in wake_delivery.ACTIVE_STATES
                           for key in queue.active)
             idle = complete and not offers and not pending
