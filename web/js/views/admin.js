@@ -2,6 +2,61 @@ import { h, time, confirmDialog, secretDialog, initials } from '../dom.js';
 import { pageHead, empty, field, setFieldError, formValues, act, errorState, focusFirstEmpty,
          passwordHint, passwordAdvice, passwordTooShort, PASSWORD_MISMATCH } from '../ui.js';
 
+function agentCredentialPolicyPanel(ctx) {
+  if (typeof ctx.api.agentCredentialPolicy !== 'function') return null;
+  const body = h('div', { class: 'panel-body stack' });
+  const panel = h('section', { class: 'panel', hidden: true, 'aria-labelledby': 'agent-policy-heading' },
+    h('div', { class: 'panel-head' }, h('h2', { class: 'small', id: 'agent-policy-heading' }, 'Agent credential policy')), body);
+  const dayFields = [
+    ['agent_credential_days', 'Lifetime in days', 1],
+    ['agent_credential_warning_days', 'Warning days before expiry', 0],
+    ['agent_credential_urgent_days', 'Urgent days before expiry', 0],
+  ];
+  const boolFields = [
+    ['agent_credential_extend_all', 'Allow Extend all'],
+    ['revoke_agent_credentials_on_account_change', 'Revoke agent credentials by default on account changes'],
+  ];
+
+  function draw(policy) {
+    const profile = field({ id: 'agent-policy-profile', label: 'Profile', type: 'select', value: policy.profile,
+      options: [['office', 'Office'], ['home', 'Home']], hint: 'Changing the profile applies its defaults.' });
+    const custom = h('fieldset', { class: 'stack' }, h('legend', null, 'Effective settings'),
+      h('div', { class: 'form-row' }, dayFields.map(([name, label, min]) => h('label', { class: 'field' }, label,
+        h('input', { name, type: 'number', min, max: 366, step: 1, required: true, value: String(policy[name]) })))),
+      boolFields.map(([name, label]) => h('label', { class: 'toolbar' }, h('input', { name, type: 'checkbox', checked: policy[name] }), label)));
+    const button = h('button', { type: 'submit', class: 'primary' }, 'Save agent credential policy');
+    const form = h('form', { class: 'form' }, profile, custom,
+      field({ id: 'agent-policy-reason', label: 'Reason', required: true, maxlength: 200 }), button);
+    const source = { stored: 'Saved policy', profile: 'Profile defaults', 'legacy-launch': 'Legacy launch lifetime and profile defaults' };
+    const selector = form.querySelector('#agent-policy-profile');
+    selector.addEventListener('change', () => { custom.disabled = selector.value !== policy.profile; });
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const values = formValues(form);
+      const changes = { profile: values['agent-policy-profile'], reason: values['agent-policy-reason'] };
+      if (changes.profile === policy.profile) {
+        for (const [name] of dayFields) changes[name] = Number(values[name]);
+        for (const [name] of boolFields) changes[name] = values[name] === 'on';
+      }
+      const answer = await act(button, () => ctx.api.updateAgentCredentialPolicy(changes), { success: 'Policy saved' }).catch(() => null);
+      if (answer) draw(answer.policy);
+    });
+    panel.hidden = false;
+    body.replaceChildren(h('p', { class: 'small muted' }, source[policy.source], '. Zero turns off a warning band.'), form);
+  }
+
+  async function load() {
+    try { draw((await ctx.api.agentCredentialPolicy()).policy); }
+    catch (error) {
+      if (error.status === 404) return;
+      panel.hidden = false;
+      body.replaceChildren(errorState(error, load));
+    }
+  }
+  load();
+  return panel;
+}
+
 export async function users(ctx) {
   if (!ctx.me.superuser) {
     return h('div', { class: 'stack' }, pageHead({ title: 'People & access' }), h('div', { class: 'banner crit', role: 'alert' }, 'Only a superuser can manage accounts.'));
@@ -111,7 +166,8 @@ export async function users(ctx) {
     h('div', { class: 'toolbar' }, filter),
     host,
     h('section', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', { class: 'small' }, 'New account')), h('div', { class: 'panel-body' }, form)),
-    h('section', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', { class: 'small' }, 'Who may create projects')), grants));
+    h('section', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', { class: 'small' }, 'Who may create projects')), grants),
+    agentCredentialPolicyPanel(ctx));
 }
 
 export async function account(ctx) {

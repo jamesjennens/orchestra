@@ -37,6 +37,7 @@ KIT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(KIT))
 sys.path.insert(0, str(KIT / 'tests'))
 import admin
+import http_auth
 import test_bd_label_aliases as rb
 from test_merge_slot_real_bd import without_inherited_tests
 
@@ -959,6 +960,318 @@ print(admin.restore_http_state(Path(sys.argv[2]), credentials='keep'))
         self.assertNotEqual(records_before, records_live.read_bytes())     # the live one was replaced
         self.assertIn('The live records file %s WAS there and is replaced' % records_live, out)
         self.assertIn(str(kept[0]), out)
+
+@unittest.skipUnless(sys.platform.startswith('linux'), 'the offline operator command needs the Linux service check')
+class BulkAgentCredentialExtensionTests(unittest.TestCase):
+    DAY = 86400
+    OPERATOR = 'ops'
+    REASON = 'Home onboarding window'
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.path = self.root / 'private-service-state.json'
+        (self.root / 'deployment.private.json').write_text(
+            json.dumps({'http_state': str(self.path), 'operators': [self.OPERATOR]}), encoding='utf-8')
+        self.tick = [float(int(time.time()))]
+        self.store = http_auth.Store(self.path, clock=lambda: self.tick[0])
+        http_auth.Service.bootstrap_superuser(self.store, ADMIN_NAME, ADMIN_PASSWORD)
+        self.service = http_auth.Service(self.store)
+        token = self.service.login(ADMIN_NAME, ADMIN_PASSWORD)['session_token']
+        self.owner = self.service.authenticate(token)
+        self.service.update_agent_credential_policy(self.owner, {'profile': 'office'}, self.REASON)
+
+    def activate_home(self):
+        self.service.update_agent_credential_policy(self.owner, {'profile': 'home'}, self.REASON)
+
+    def pair(self, name):
+        answer = self.service.create_agent(self.owner, name=name, scopes=['read'])
+        return answer['agent']['id'], answer['credential']['id']
+
+    def another(self, agent):
+        self.tick[0] += 1
+        answer = self.service.issue_agent_credential(self.owner, agent)
+        self.store.save()
+        return answer['credential']['id']
+
+    def command(self, *words, actor=None, running=False):
+        real_store = http_auth.Store
+
+        def open_with_fixture_clock(path, **options):
+            return real_store(path, clock=lambda: self.tick[0], **options)
+
+        with mock.patch.object(http_auth, 'Store', side_effect=open_with_fixture_clock), \
+             mock.patch.object(admin, 'http_service_processes', return_value=[42] if running else []):
+            return run_cli(self.root, 'agent-credentials-extend-all', '--actor',
+                           actor or self.OPERATOR, '--reason', self.REASON, *words)
+
+    def result(self, *words):
+        code, out, error = self.command(*words)
+        self.assertEqual(0, code, error)
+        return json.loads(out)
+
+    def stored(self):
+        return json.loads(self.path.read_text(encoding='utf-8'))
+
+    def test_agent_credential_bulk_dry_run_lists_current_proposed_and_superseded(self):
+        self.activate_home()
+        agent, old = self.pair('Two live keys')
+        newest = self.another(agent)
+        before = self.path.read_bytes()
+        preview = self.result('--dry-run')
+        self.assertEqual(before, self.path.read_bytes())
+        self.assertEqual([newest], [row['credential_id'] for row in preview['eligible']])
+        row = preview['eligible'][0]
+        self.assertEqual('Two live keys', row['agent_name'])
+        self.assertEqual(http_auth.now_iso(self.stored()['credentials'][newest]['expires_at']), row['current_expiry'])
+        self.assertEqual(http_auth.now_iso(self.tick[0] + 365 * self.DAY), row['proposed_expiry'])
+        self.assertIn((old, 'superseded'), [(row['credential_id'], row['reason']) for row in preview['refused']])
+
+    def test_agent_credential_bulk_refuses_ambiguous_and_unrepresentable_issue_times(self):
+        agent, older = self.pair('Tied issue')
+        first, second = self.another(agent), self.another(agent)
+        keys = self.service.state['credentials']
+        keys[first]['agent_issued_raw'] = keys[second]['agent_issued_raw']
+        _, damaged = self.pair('Unreadable issue')
+        keys[damaged]['agent_issued_raw'] = 1e20
+        self.store.save()
+        preview = self.result('--dry-run')
+        self.assertEqual([], preview['eligible'])
+        self.assertEqual({older, first, second, damaged}, {
+            row['credential_id'] for row in preview['refused'] if row['reason'] == 'cannot-order'})
+
+    def test_newer_unorderable_live_key_blocks_every_key_for_its_agent(self):
+        keys = self.service.state['credentials']
+        blocked = set()
+        for label, value in (('missing', None), ('non-finite', float('nan')), ('out of range', 1e20)):
+            agent, old = self.pair('Unorderable ' + label)
+            newest = self.another(agent)
+            keys[newest].pop('issued_raw', None)
+            if value is None:
+                del keys[newest]['agent_issued_raw']
+            else:
+                keys[newest]['agent_issued_raw'] = value
+            blocked.update((old, newest))
+        healthy_agent, healthy = self.pair('Unblocked key')
+        expired = self.another(healthy_agent)
+        del keys[expired]['agent_issued_raw']
+        keys[expired].pop('issued_raw', None)
+        keys[expired]['expires_at'] = self.tick[0]
+        self.store.save()
+        preview = self.result('--dry-run')
+        self.assertEqual([healthy], [row['credential_id'] for row in preview['eligible']])
+        self.assertEqual({**dict.fromkeys(blocked, 'cannot-order'), expired: 'expired'},
+                         {row['credential_id']: row['reason'] for row in preview['refused']})
+        before = self.stored()
+        applied = self.result('--apply', preview['preview'])
+        self.assertEqual([healthy], [row['credential_id'] for row in applied['extended']])
+        after = self.stored()
+        for credential in blocked:
+            self.assertEqual(before['credentials'][credential]['expires_at'],
+                             after['credentials'][credential]['expires_at'])
+
+    def test_preview_shows_superseded_key_use_without_changing_selection(self):
+        agent, old = self.pair('Active older key')
+        middle = self.another(agent)
+        newest = self.another(agent)
+        self.tick[0] += 1
+        keys = self.service.state['credentials']
+        keys[old]['last_used'] = self.tick[0]
+        self.store.save()
+        preview = self.result('--dry-run')
+        self.assertEqual([newest], [row['credential_id'] for row in preview['eligible']])
+        self.assertIn('last_used', preview['eligible'][0])
+        self.assertIsNone(preview['eligible'][0]['last_used'])
+        refused = {row['credential_id']: row for row in preview['refused']}
+        self.assertEqual(http_auth.now_iso(self.tick[0]), refused[old]['last_used'])
+        self.assertEqual('superseded', refused[old]['reason'])
+        self.assertTrue(refused[old]['used_more_recently_than_selected'])
+        self.assertFalse(refused[middle]['used_more_recently_than_selected'])
+        self.assertIsNone(refused[middle]['last_used'])
+        keys[newest]['last_used'] = self.tick[0] + 1
+        self.store.save()
+        preview = self.result('--dry-run')
+        self.assertEqual(http_auth.now_iso(self.tick[0] + 1), preview['eligible'][0]['last_used'])
+        refused = {row['credential_id']: row for row in preview['refused']}
+        self.assertFalse(refused[old]['used_more_recently_than_selected'])
+
+    def test_office_preview_uses_the_saved_lifetime_and_binds_it_to_apply(self):
+        _, key = self.pair('Office key')
+        self.tick[0] += 1
+        default = self.result('--dry-run')
+        self.assertEqual([key], [row['credential_id'] for row in default['eligible']])
+        self.assertEqual(http_auth.now_iso(self.tick[0] + 30 * self.DAY),
+                         default['eligible'][0]['proposed_expiry'])
+        self.service.update_agent_credential_policy(self.owner, {'agent_credential_days': 32}, self.REASON)
+        preview = self.result('--dry-run')
+        self.assertEqual([key], [row['credential_id'] for row in preview['eligible']])
+        self.assertEqual(http_auth.now_iso(self.tick[0] + 32 * self.DAY),
+                         preview['eligible'][0]['proposed_expiry'])
+        self.service.update_agent_credential_policy(self.owner, {'agent_credential_days': 34}, self.REASON)
+        current = self.path.read_bytes()
+        code, _, error = self.command('--apply', preview['preview'])
+        self.assertNotEqual(0, code)
+        self.assertIn('credential targets changed', error)
+        self.assertEqual(current, self.path.read_bytes())
+
+    def test_bulk_requires_a_saved_policy_even_when_home_is_active_at_launch(self):
+        self.activate_home()
+        self.pair('Home launch-only key')
+        old_preview = self.result('--dry-run')['preview']
+        del self.service.state['agent_credential_policy']
+        self.service.agent_credential_profile = 'home'
+        self.store.save()
+        serving_policy = self.service.agent_credential_policy()
+        self.assertEqual((365, 'profile'), (serving_policy['agent_credential_days'], serving_policy['source']))
+        before = self.path.read_bytes()
+        for options in (('--dry-run',), ('--apply', old_preview)):
+            with self.subTest(operation=options[0]):
+                code, output, error = self.command(*options)
+                self.assertNotEqual(0, code)
+                self.assertEqual('', output)
+                self.assertIn('Save the agent credential policy', error)
+                self.assertEqual(before, self.path.read_bytes())
+
+    def test_bulk_reports_saved_days_and_source_in_each_answer(self):
+        self.activate_home()
+        self.pair('Home saved lifetime key')
+        preview = self.result('--dry-run')
+        applied = self.result('--apply', preview['preview'])
+        self.store.state = self.stored()
+        self.service.update_agent_credential_policy(self.owner, {'agent_credential_days': 366}, self.REASON)
+        before = self.path.read_bytes()
+        replay = self.result('--apply', preview['preview'])
+        self.assertTrue(replay['replayed'])
+        self.assertEqual(before, self.path.read_bytes())
+        for phase, answer in (('preview', preview), ('apply', applied), ('replay', replay)):
+            with self.subTest(phase=phase):
+                self.assertEqual((365, 'stored'), (answer.get('lifetime_days'), answer.get('lifetime_source')))
+
+    def test_legacy_bulk_receipt_marks_unrecorded_lifetime_without_reapplying(self):
+        self.pair('Legacy receipt key')
+        preview = self.result('--dry-run')
+        first = self.result('--apply', preview['preview'])
+        self.store.state = self.stored()
+        for event in self.store.state['audit']:
+            if event.get('action') == 'agents.credentials.bulk-extended':
+                event.pop('lifetime_days', None)
+                event.pop('lifetime_source', None)
+        self.store.save()
+        before = self.path.read_bytes()
+        replay = self.result('--apply', preview['preview'])
+        self.assertTrue(replay['replayed'])
+        self.assertEqual(first['extended'], replay['extended'])
+        self.assertIsNone(replay.get('lifetime_days'))
+        self.assertEqual('unrecorded', replay.get('lifetime_source'))
+        self.assertEqual(before, self.path.read_bytes())
+
+    def test_agent_credential_bulk_write_uses_both_clocks_and_audits_each_target(self):
+        self.activate_home()
+        _, one = self.pair('First bulk target')
+        _, two = self.pair('Second bulk target')
+        raw = self.tick[0]
+        floor = raw + 2 * self.DAY
+        self.store.records.monotonic_now(floor)
+        before = self.stored()['credentials']
+        preview = self.result('--dry-run')
+        applied = self.result('--apply', preview['preview'])
+        self.assertEqual({one, two}, {row['credential_id'] for row in applied['extended']})
+        state = self.stored()
+        for credential in (one, two):
+            with self.subTest(credential=credential):
+                key = state['credentials'][credential]
+                self.assertEqual(floor + 365 * self.DAY, key['expires_at'])
+                self.assertEqual(raw + 365 * self.DAY, key['agent_raw_expires_at'])
+                self.assertEqual(raw, key['agent_written_raw'])
+                self.assertEqual(before[credential]['agent_issued_raw'], key['agent_issued_raw'])
+                self.assertEqual(before[credential]['token_hash'], key['token_hash'])
+        events = [event for event in state['audit'] if event['action'] == 'agents.credentials.bulk-extended']
+        self.assertEqual({one, two}, {event['target_credential_id'] for event in events})
+        self.assertTrue(all(event['actor'] == self.OPERATOR and event['reason'] == self.REASON for event in events))
+
+    def test_agent_credential_bulk_replay_keeps_deadlines_and_audit(self):
+        self.pair('Replay target')
+        token = self.result('--dry-run')['preview']
+        first = self.result('--apply', token)
+        after = self.path.read_bytes()
+        self.tick[0] += 30
+        repeated = self.result('--apply', token)
+        self.assertTrue(repeated['replayed'])
+        self.assertEqual(first['extended'], repeated['extended'])
+        self.assertEqual(after, self.path.read_bytes())
+
+    def test_agent_credential_bulk_apply_rechecks_an_outdated_preview(self):
+        agent, old = self.pair('Target changed since preview')
+        preview = self.result('--dry-run')
+        self.assertEqual([old], [row['credential_id'] for row in preview['eligible']])
+        new = self.another(agent)
+        before = self.path.read_bytes()
+        code, _, error = self.command('--apply', preview['preview'])
+        self.assertNotEqual(0, code)
+        self.assertIn('credential targets changed', error)
+        self.assertEqual(before, self.path.read_bytes())
+        self.assertEqual([new], [row['credential_id'] for row in self.result('--dry-run')['eligible']])
+
+    def test_agent_credential_bulk_refuses_a_batch_that_cannot_fit_the_audit_log(self):
+        self.pair('First of too many targets')
+        self.pair('Second of too many targets')
+        before = self.path.read_bytes()
+        with mock.patch.object(http_auth, 'AUDIT_LIMIT', 1):
+            code, _, error = self.command('--dry-run')
+        self.assertNotEqual(0, code)
+        self.assertIn('retained audit limit', error)
+        self.assertEqual(before, self.path.read_bytes())
+
+    def test_agent_credential_bulk_refuses_ineligible_and_running_service(self):
+        disabled, disabled_key = self.pair('Disabled target')
+        _, revoked = self.pair('Revoked target')
+        self.service.state['agents'][disabled]['enabled'] = False
+        self.service.state['credentials'][revoked]['revoked'] = True
+        self.store.save()
+        before = self.path.read_bytes()
+        planned = self.result('--dry-run')
+        self.assertEqual([], planned['eligible'])
+        self.assertTrue({disabled_key, revoked} <= {item['credential_id'] for item in planned['refused']})
+        code, _, error = self.command('--dry-run', actor='unlisted')
+        self.assertNotEqual(0, code)
+        self.assertIn('operator', error)
+        code, _, error = self.command('--dry-run', running=True)
+        self.assertNotEqual(0, code)
+        self.assertIn('Stop the service', error)
+        self.assertEqual(before, self.path.read_bytes())
+
+    def test_a_legacy_key_extended_once_does_not_outrank_the_newer_raw_issue(self):
+        agent, old = self.pair('Legacy target')
+        legacy = self.service.state['credentials'][old]
+        legacy.pop('agent_issued_raw')
+        legacy.pop('issued_raw')
+        newer = self.another(agent)
+        self.tick[0] += 1
+        self.service.extend_agent_credential(self.owner, agent, old)
+        self.store.save()
+        self.assertNotIn('agent_issued_raw', self.stored()['credentials'][old])
+        preview = self.result('--dry-run')
+        self.assertEqual([], preview['eligible'])
+        self.assertEqual({old: 'cannot-order', newer: 'cannot-order'},
+                         {row['credential_id']: row['reason'] for row in preview['refused']})
+
+
+class BulkAgentCredentialReleaseInstructionsTests(unittest.TestCase):
+    def test_home_rollout_instructions_require_saved_policy_and_preview_source(self):
+        release = (KIT / 'RELEASE_NOTES.md').read_text(encoding='utf-8')
+        notes = [line for line in release.splitlines() if 'Home operator rollout (kittrial-5bb.629)' in line]
+        deployment = (KIT / 'docs' / 'HTTP_DEPLOYMENT.md').read_text(encoding='utf-8')
+        instructions = deployment.split('### Stopped-service operator extension', 1)[1].split('\n### ', 1)[0]
+        for location, text in (('release note', '\n'.join(notes)), ('runbook', instructions)):
+            with self.subTest(location=location):
+                self.assertIn('Save the Home policy', text)
+                self.assertIn('--dry-run', text)
+                self.assertIn('lifetime_days', text)
+                self.assertIn('365', text)
+                self.assertIn('lifetime_source', text)
+                self.assertIn('stored', text)
+
 
 # ------------------------------------------------------------------------------------------------ F6
 @unittest.skipUnless(os.name == 'posix', 'SIGTERM semantics are POSIX')

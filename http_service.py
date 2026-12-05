@@ -71,7 +71,8 @@ import rooms
 from coordination import MERGE_SLOT_SUFFIX, is_merge_slot, merge_slot_sentence
 from reserved_comments import (ANCHOR_READ_IDS_MAX, carries_record_label, hide_records,
                                is_record_anchor)
-from http_auth import (Principal, AGENT_ROLES, AGENT_SECRET_ENV, agent_secret_file, CAP_ACCOUNTS_ADMIN, CAP_AGENT_SELF, CAP_AGENTS,
+from http_auth import (Principal, AGENT_CREDENTIAL_POLICY_FIELDS, AGENT_CREDENTIAL_PROFILES,
+                       AGENT_ROLES, AGENT_SECRET_ENV, agent_secret_file, CAP_ACCOUNTS_ADMIN, CAP_AGENT_SELF, CAP_AGENTS,
                        CAP_NUDGE_CARRY, NUDGES_SCOPE,
                        CAP_STANDARDS_VERIFY, VERIFY_SCOPE,
                        CAP_APPROVE,
@@ -9896,8 +9897,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         The same secret-free shape both ``GET /v1/sessions/current`` and
         ``GET /v1/agents/me`` answer (kittrial-5bb.294 item 1). A worker credential has
         no agent identity and no view, exactly as before; an agent credential reads its
-        own stored deadline, capped at 366 days from issuance on read (item 4). This
-        never looks at any other credential.
+        own stored deadline, capped at 366 days from the last legitimate write on read
+        (item 4). This never looks at any other credential.
         """
         credential_id = getattr(principal, 'credential_id', None)
         credential = self.service.state['credentials'].get(credential_id) if credential_id else None
@@ -10508,6 +10509,22 @@ class ApiHandler(BaseHTTPRequestHandler):
         if principal is None or principal.via == 'credential' or not principal.superuser:
             raise forbidden(message)
         return principal
+
+    @route('GET', r'/v1/admin/agent-credential-policy')
+    def agent_credential_policy(self, ctx):
+        return 200, {'policy': self.service.read_agent_credential_policy(ctx.principal)}
+
+    @route('PATCH', r'/v1/admin/agent-credential-policy')
+    def agent_credential_policy_update(self, ctx):
+        principal = self._superuser_session(ctx, 'A superuser session is required for the agent credential policy')
+        changes = dict(ctx.payload or {})
+        refuse_unknown_fields(changes, ('profile', 'reason') + AGENT_CREDENTIAL_POLICY_FIELDS,
+                              'An agent credential policy change')
+        reason = changes.pop('reason', None)
+        if not changes:
+            raise invalid('Supply a profile or an agent credential policy setting to change')
+        policy = self.service.update_agent_credential_policy(principal, changes, reason, ctx.request_id)
+        return 200, {'policy': policy}
 
     def _unusable(self, project_id):
         """`project_unusable` for this backend: only the endpoint backend has the rule."""
@@ -18147,6 +18164,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                                         if self.service.approval_by_another_party else None),
                      'waiting_on_you': waiting_on_you,
                      'agents': agents, 'agent_prompts': prompts,
+                     'agent_credential_warnings': self.service.agent_credential_warnings(agents),
                      'truncated': truncated, 'unavailable': unavailable,
                      'generated_at': generated_at}
 
@@ -19318,8 +19336,10 @@ def main(argv=None):
                         help='log-ins one client address may have in flight at once, of the %d in all '
                              '(default %d; 1 to %d)' % (Service.LOGINS_AT_ONCE, Service.LOGINS_PER_ADDRESS,
                                                         Service.LOGINS_AT_ONCE))
-    parser.add_argument('--agent-credential-days', type=int, default=30, metavar='DAYS',
-                        help='future agent credential lifetime: 1 to 366 whole days (default 30; office may choose 90)')
+    parser.add_argument('--agent-credential-profile', choices=AGENT_CREDENTIAL_PROFILES,
+                        help='select home (365 days) or office (30 days) before policy is saved')
+    parser.add_argument('--agent-credential-days', type=int, metavar='DAYS',
+                        help='override the profile lifetime before policy is saved (1 to 366 whole days)')
     parser.add_argument('--session-idle-minutes', type=int, default=None, metavar='MINUTES',
                         help='session idle limit: 5 to 1440 whole minutes (default 30). A session unused for '
                              'this long signs out')
@@ -19358,7 +19378,8 @@ def main(argv=None):
     if args.host_notes and (args.backend != 'endpoint' or not args.root):
         parser.error('--host-notes requires --backend endpoint and --root')
     try:
-        validate_agent_credential_days(args.agent_credential_days)
+        lifetime = {} if args.agent_credential_days is None else {
+            'agent_credential_days': validate_agent_credential_days(args.agent_credential_days)}
         # The installation's password minimum (kittrial-5bb.363) is refused the same way:
         # one sentence, a non-zero exit, before the state store is opened or a port is bound.
         password_min_length = validate_password_min_length(args.password_min_length)
@@ -19469,10 +19490,13 @@ def main(argv=None):
     trusted = list(args.trusted_proxy)
     if args.trust_proxy and 'localhost' not in trusted:
         trusted.append('localhost')
-    service = Service(store, public_url=args.public_url, approval_by_another_party=args.approval_by_another_party,
-                      agent_credential_days=args.agent_credential_days,
-                      password_min_length=password_min_length,
-                      session_idle=session_idle, session_absolute=session_absolute)
+    try:
+        service = Service(store, public_url=args.public_url, approval_by_another_party=args.approval_by_another_party,
+                          agent_credential_profile=args.agent_credential_profile or 'office',
+                          password_min_length=password_min_length,
+                          session_idle=session_idle, session_absolute=session_absolute, **lifetime)
+    except ValueError as error:
+        parser.error(str(error))
     service.LOGINS_PER_ADDRESS = args.logins_per_address
     backend = build_backend(service, args)
     for line in operator_allowlist_warnings(args.root if args.backend == 'endpoint' else None):
@@ -19528,6 +19552,13 @@ def main(argv=None):
     # started nothing, so it has changed no setting either.
     for line in settings_lines(service):
         print(line, file=sys.stderr, flush=True)
+    policy = service.agent_credential_policy()
+    if policy['source'] == 'stored':
+        for flag, value, field in (('--agent-credential-profile', args.agent_credential_profile, 'profile'),
+                                   ('--agent-credential-days', args.agent_credential_days, 'agent_credential_days')):
+            if value is not None and value != policy[field]:
+                print('The stored agent credential policy takes precedence over %s. '
+                      'Use the Admin page to change the saved policy.' % flag, file=sys.stderr, flush=True)
     if args.host not in LOOPBACK and not args.cert:
         print('WARNING: serving plain HTTP on %s:%d. Passwords and session cookies cross the network unencrypted. '
               'Use --cert and --key for HTTPS.' % (args.host, httpd.server_address[1]), file=sys.stderr, flush=True)

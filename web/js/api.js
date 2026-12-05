@@ -488,6 +488,8 @@ export function createApi(transport, binaryTransport = fetchBinaryTransport) {
 
     // accounts (superuser)
     accounts: () => call('GET', '/v1/accounts'),
+    agentCredentialPolicy: () => call('GET', '/v1/admin/agent-credential-policy'),
+    updateAgentCredentialPolicy: (values) => mutate('PATCH', '/v1/admin/agent-credential-policy', values),
     createAccount: (username, display_name) => mutate('POST', '/v1/accounts', { username, display_name }),
     issueReset: (uid) => mutate('POST', `/v1/accounts/${uid}/reset`, {}),
     disableAccount: (uid) => mutate('POST', `/v1/accounts/${uid}/disable`, {}),

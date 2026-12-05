@@ -7080,7 +7080,7 @@ def keep_live_http_state(live,records_live):
             if os.path.exists(temp):os.unlink(temp)
     return kept
 
-def office_service_lock(root):
+def office_service_lock(root, *, command='--restore-http-state'):
     """The office lock ``<root>/office-service.lock``, held exclusively and without waiting; the fd.
 
     The same file and the same flock the supervisor (``office_service.py run``) holds for its whole life
@@ -7090,6 +7090,8 @@ def office_service_lock(root):
     try:
         import fcntl
     except ImportError:
+        if command != '--restore-http-state':
+            raise ValueError(command + ' needs the POSIX runtime lock. Nothing was changed.') from None
         raise ValueError('--restore-http-state needs the runtime lock to know no web service is running, and '
                          'this host has no fcntl; run restore-new on the POSIX host that runs the service. '
                          'Nothing was changed.') from None
@@ -7098,6 +7100,9 @@ def office_service_lock(root):
         fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
     except OSError:
         os.close(fd)
+        if command != '--restore-http-state':
+            raise ValueError('Refusing %s: the runtime lock is held. Stop the service first. Nothing was changed.'
+                             % command) from None
         raise ValueError('Refusing --restore-http-state: a web service is running for this runtime (it holds %s). '
                          'Stop the service first, then run restore-new again: a running service keeps the state in '
                          'memory and writes it back over the restored file, so the restore would be silently undone. '
@@ -7107,10 +7112,14 @@ def office_service_lock(root):
 #: What ``http_service_processes`` looks for in a process's arguments: the script, or the module of ``-m``.
 HTTP_SERVICE_NAMES=('http_service.py','http_service')
 
-def refuse_running_http_service(root,live,tail='Nothing was changed.',again=', then run restore-new again'):
+def refuse_running_http_service(root, live, tail='Nothing was changed.', again=', then run restore-new again',
+                                *, command='--restore-http-state'):
     """Raise the refusal of ``--restore-http-state`` when an http_service process serves ``live``."""
     pids=http_service_processes(root,live)
     if pids:
+        if command != '--restore-http-state':
+            raise ValueError('Refusing %s: an HTTP service is running. Stop the service first%s. %s'
+                             % (command, again, tail))
         raise ValueError('Refusing --restore-http-state: an http_service.py process (pid %s) is serving this '
                          'runtime\'s HTTP state. Stop the service first%s: a running '
                          'service keeps the state in memory and writes it back over the restored file, so the '
@@ -7172,6 +7181,164 @@ def http_restore_hold(root,args):
         import fcntl
         try:fcntl.flock(fd,fcntl.LOCK_UN)
         finally:os.close(fd)
+
+
+def _agent_credential_bulk_plan(service, moment, raw, days):
+    """Group eligible keys by agent and select only an unambiguous raw issuance winner."""
+    from http_auth import AGENT_CREDENTIAL_DAYS_MAX, HttpError, now_iso
+
+    candidates = {}
+    blocked = set()
+    refused = []
+    for credential_id, key in sorted(service.state['credentials'].items()):
+        if not isinstance(key, dict) or not key.get('agent_id'):
+            continue
+        agent_id = key['agent_id']
+        last_used = key.get('last_used')
+        last_used_iso = None
+        if type(last_used) in (int, float) and last_used > 0:
+            try:
+                service._validate_agent_expiry_stamps(last_used)
+                last_used_iso = now_iso(last_used)
+            except HttpError:
+                pass
+        row = {'agent_id': agent_id if isinstance(agent_id, str) else None,
+               'credential_id': credential_id, 'last_used': last_used_iso}
+        if not isinstance(agent_id, str):
+            refused.append(dict(row, reason='ineligible'))
+            continue
+        agent = service.state['agents'].get(agent_id)
+        owner = service.state['users'].get(agent.get('owner')) if isinstance(agent, dict) else None
+        if (not isinstance(agent, dict) or agent.get('id') != agent_id or not agent.get('enabled')
+                or not isinstance(owner, dict) or owner.get('disabled') or key.get('id') != credential_id
+                or key.get('user_id') != agent.get('owner') or key.get('project_id') is not None):
+            refused.append(dict(row, reason='ineligible'))
+            continue
+        row['agent_name'] = agent['name']
+        if key.get('revoked'):
+            refused.append(dict(row, reason='revoked'))
+            continue
+        try:
+            live = service._credential_live(key, moment)
+        except (ValueError, TypeError, OverflowError):
+            refused.append(dict(row, reason='ineligible'))
+            continue
+        if not live:
+            refused.append(dict(row, reason='expired'))
+            continue
+        issued_raw = service._credential_age(key)[0]
+        try:
+            if type(issued_raw) not in (int, float) or issued_raw <= 0:
+                raise ValueError('Missing or invalid raw issuance time')
+            service._validate_agent_expiry_stamps(issued_raw)
+        except (ValueError, HttpError):
+            blocked.add(agent_id)
+            refused.append(dict(row, reason='cannot-order'))
+            continue
+        candidates.setdefault(agent_id, []).append((issued_raw, key, row))
+
+    eligible, updates, bindings = [], {}, []
+    for agent_id, keys in sorted(candidates.items()):
+        newest = max(issued for issued, _, _ in keys)
+        winners = [(key, row) for issued, key, row in keys if issued == newest]
+        if agent_id in blocked or len(winners) != 1:
+            refused.extend(dict(row, reason='cannot-order') for _, _, row in keys)
+            continue
+        key, row = winners[0]
+        selected_last_used = key['last_used'] if row['last_used'] is not None else 0
+        for issued, older_key, older_row in keys:
+            if issued != newest:
+                used_more_recently = (older_row['last_used'] is not None
+                                      and older_key['last_used'] > selected_last_used)
+                refused.append(dict(older_row, reason='superseded',
+                                    used_more_recently_than_selected=used_more_recently))
+        try:
+            update = service.agent_credential_extension(key, moment=moment, raw=raw, days=days)
+            max_lifetime = AGENT_CREDENTIAL_DAYS_MAX * 86400
+            if update['expires_at'] > moment + max_lifetime or update['agent_raw_expires_at'] > raw + max_lifetime:
+                raise ValueError('Expiry exceeds the agent lifetime cap')
+            view = dict(row, current_expiry=now_iso(key['expires_at']), proposed_expiry=now_iso(update['expires_at']))
+        except (ValueError, TypeError, HttpError, OverflowError, OSError):
+            refused.append(dict(row, reason='expiry-out-of-range'))
+            continue
+        eligible.append(view)
+        updates[key['id']] = update
+        bindings.append((agent_id, row['agent_name'], key['user_id'], key['id'], newest, key['expires_at'],
+                         key.get('agent_raw_expires_at'), key.get('agent_written_raw')))
+    return eligible, refused, updates, bindings
+
+
+def extend_all_agent_credentials(root, actor, reason, *, apply=None):
+    """Preview or apply one extension batch under the saved policy while the installation is stopped."""
+    from http_auth import AUDIT_LIMIT, Service, Store, request_hash
+    from recovery import identity
+
+    actor = identity(actor, 'Invalid operator identity')
+    if actor not in operators(root, strict=True):
+        raise ValueError('The actor must be on the deployment operator allowlist')
+    if not isinstance(reason, str) or not reason.strip() or len(reason) > 200 or not reason.isprintable():
+        raise ValueError('Give an extension reason of at most 200 printable characters')
+    if apply is not None and not re.fullmatch(r'[0-9a-f]{64}', apply):
+        raise ValueError('Supply the complete preview value from --dry-run')
+    live, _ = resolve_http_state_path(root)
+    if live is None or not live.is_file():
+        raise ValueError('The configured HTTP state file could not be read. Nothing was changed.')
+
+    if not Path('/proc/self/cmdline').is_file():
+        raise ValueError('This command needs the Linux process check to verify the service is stopped.')
+    command = 'agent-credentials-extend-all'
+    fd = office_service_lock(root, command=command)
+    try:
+        retry = ', then rerun ' + command
+        refuse_running_http_service(root, live, again=retry, command=command)
+        try:
+            store = Store(live, migrate=False)
+            service = Service(store)
+        except (ValueError, OSError) as error:
+            raise ValueError('The configured HTTP state could not be opened. Nothing was changed.') from error
+        with store.lock:
+            action = 'agents.credentials.bulk-extended'
+            if apply is not None:
+                replay = [event for event in store.state['audit'] if event.get('action') == action
+                          and event.get('request_id') == apply and event.get('actor') == actor
+                          and event.get('reason') == reason]
+                if replay:
+                    if len(replay) != replay[0].get('bulk_total'):
+                        raise ValueError('The earlier batch is recorded, but its audit tail is incomplete. Nothing was changed.')
+                    return {'preview': apply, 'replayed': True, 'extended': [event['bulk_result'] for event in replay],
+                            'lifetime_days': replay[0].get('lifetime_days'),
+                            'lifetime_source': replay[0].get('lifetime_source', 'unrecorded')}
+            policy = service.agent_credential_policy()
+            if policy['source'] != 'stored':
+                raise ValueError('Save the agent credential policy while the web service is running, then stop it '
+                                 'and run a new dry run. No credentials were changed.')
+            days = policy['agent_credential_days']
+            lifetime = {'lifetime_days': days, 'lifetime_source': policy['source']}
+            moment, raw = service._expiry_now(), service._raw_now()
+            eligible, refused, updates, bindings = _agent_credential_bulk_plan(service, moment, raw, days)
+            if len(eligible) > AUDIT_LIMIT:
+                raise ValueError('The batch exceeds the retained audit limit. Nothing was changed.')
+            # Bind the actor, reason and the exact targets and original deadlines. The UTC
+            # proposal is an estimate at preview time. Apply rechecks eligibility and dates
+            # the new expiry from the current clocks, with the same arithmetic as the web route.
+            preview = request_hash({'actor': actor, 'reason': reason, 'targets': bindings, 'lifetime': lifetime})
+            if apply is None:
+                return {'preview': preview, 'eligible': eligible, 'refused': refused, **lifetime}
+            if apply != preview:
+                raise ValueError('The credential targets changed. Run a new dry run. Nothing was changed.')
+            if eligible:
+                for row in eligible:
+                    cid = row['credential_id']
+                    store.state['credentials'][cid] = updates[cid]
+                    event = service.audit(preview, None, action, 'committed', actor=actor, reason=reason)
+                    event.update(agent_id=row['agent_id'], target_credential_id=cid,
+                                 expires_before=row['current_expiry'], expires_after=row['proposed_expiry'],
+                                 bulk_total=len(eligible), bulk_result=row, **lifetime)
+                refuse_running_http_service(root, live, again=retry, command=command)
+                store.save()
+            return {'preview': preview, 'replayed': False, 'extended': eligible, **lifetime}
+    finally:
+        os.close(fd)
 
 
 def _temporary_dolt_lock(root):
@@ -11682,6 +11849,13 @@ def _main():
                    help='also refuse when any project is recorded degraded; without it a degraded project is '
                         'copied and named')
     a=sub.add_parser('backup-repoint');a.add_argument('project')
+    a=sub.add_parser('agent-credentials-extend-all',allow_abbrev=False,
+                     help='preview or apply an agent credential extension under the saved policy while HTTP is stopped')
+    a.add_argument('--actor',required=True,help='an actor on the deployment operator allowlist')
+    a.add_argument('--reason',required=True,help='operator reason recorded with every applied extension')
+    mode=a.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--dry-run',action='store_true',help='list eligible and refused credentials without extending them')
+    mode.add_argument('--apply',metavar='PREVIEW',help='recheck and apply the targets from this dry run')
     a=sub.add_parser('restore-new',allow_abbrev=False,
                      help='restore a backup into a new project; --restore-operators/--restore-verifiers '
                           're-grant the authority the backup records, recorded in the authority-changes audit')
@@ -13030,6 +13204,8 @@ def _main():
                   'anchor+24h and reclaim waits, and suspicion clears by itself. --reset-high-water sets '
                   'high_water to now and clears suspicion (use it after correcting a wrong clock).',
                   file=__import__('sys').stderr)
+    elif args.command=='agent-credentials-extend-all':
+        print(json.dumps(extend_all_agent_credentials(root,args.actor,args.reason,apply=args.apply),sort_keys=True))
     elif args.command=='restore-new':
         validate_name(args.project);validate_name(args.destination)
         # kittrial-5bb.500 F1: --credentials is checked HERE, before the lock or anything is created.
