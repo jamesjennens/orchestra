@@ -7623,7 +7623,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         with self.service.store.lock:
             if self.service.state.get('wake_requests') and route_name in (
                 'tasks.comment', 'checkpoints.add', 'reviews.add', 'notes.noted', 'notes.write',
-                'notes.member.write', 'notes.member.reply',
+                'notes.member.write', 'notes.member.reply', 'tasks.update', 'tasks.claim',
+                'tasks.release', 'tasks.assign',
             ) and isinstance(public, dict) and not public.get('reconciled'):
                 import wake_delivery
                 task = ctx.params.get('tid')
@@ -17542,16 +17543,28 @@ class ApiHandler(BaseHTTPRequestHandler):
         import waiting
         import wake_delivery
         from datetime import datetime, timezone
+        from math import ceil
         self._carrier_gate(ctx)
         project = ctx.params['pid']
         key = ctx.params.get('wid')
+        idle_key = (project, ctx.principal.credential_id)
+        idle_feeds = self.service._idle_wake_feeds
         with self.service.store.lock:
             start = self._wake_bindings(ctx, project)
+            now = self.service._now()
             if key:
                 old = (self.service.state.get('wake_requests') or {}).get(key)
                 if old is None or old['project'] != project or old['recipient'] not in start:
                     raise not_found('Wake request not found')
-        now = self.service._now()
+            elif start and idle_key in idle_feeds:
+                # Only an empty, complete feed is reusable. The binding is checked
+                # above and every delivery step still reads the canonical move.
+                observed, cursor, cached_bindings = idle_feeds[idle_key]
+                elapsed = now - observed
+                if (cached_bindings == start and ctx.query.get('since') == cursor
+                        and 0 <= elapsed < wake_delivery.IDLE_POLL_SECONDS):
+                    return {'items': [], 'complete': True, 'cursor': cursor, 'changed': False,
+                            'poll_after': ceil(wake_delivery.IDLE_POLL_SECONDS - elapsed)}
         snapshot = (self.backend.wake_snapshot(project, datetime.fromtimestamp(now, timezone.utc)) if start
                     else {'items': [], 'complete': True})
         with self.service.store.lock:
@@ -17564,6 +17577,11 @@ class ApiHandler(BaseHTTPRequestHandler):
             if step is None:
                 for actor in live:
                     queue.heartbeat(project, actor)
+                if bindings:
+                    enrolled = (self.service.state.get('wake_enrollments') or {}).values()
+                    bound = {(entry['project'], entry['recipient']) for entry in enrolled
+                             if self.service.wake_recipient_live(entry)}
+                    queue.withdraw_unbound(bound)
             try:
                 offers = queue.observe(project, set(bindings), candidates, allowed=live,
                                        complete=snapshot.get('complete') is True)
@@ -17598,8 +17616,17 @@ class ApiHandler(BaseHTTPRequestHandler):
             self._save_wake_queue(state, queue)
             offers = [dict(offer, kind=bindings[offer['recipient']]['kind']) for offer in offers]
             cursor = waiting.digest([(offer['id'], offer['kind']) for offer in offers])
-            return {'items': offers[:50], 'complete': bool(snapshot.get('complete')) and len(offers) <= 50,
-                    'cursor': cursor, 'changed': cursor != ctx.query.get('since')}
+            complete = snapshot.get('complete') is True and len(offers) <= 50
+            pending = any(queue.rows[key]['state'] in ('pending', 'claimed', 'sending') for key in queue.active)
+            idle = complete and not offers and not pending
+            idle_feeds.pop(idle_key, None)
+            if idle and bindings:
+                if len(idle_feeds) >= wake_delivery.MAX_REQUESTS:
+                    idle_feeds.pop(next(iter(idle_feeds)))
+                idle_feeds[idle_key] = (queue.now, cursor, bindings)
+            return {'items': offers[:50], 'complete': complete, 'cursor': cursor,
+                    'changed': cursor != ctx.query.get('since'),
+                    'poll_after': wake_delivery.IDLE_POLL_SECONDS if idle else wake_delivery.ACTIVE_POLL_SECONDS}
 
     @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/wake-requests', carrier=True)
     def wake_requests(self, ctx):

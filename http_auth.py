@@ -1235,6 +1235,7 @@ class Service:
         #: on: with it off every review rule is exactly what it was.
         self.approval_by_another_party = approval_by_another_party is True
         self.desktop_wakes_enabled = desktop_wakes_enabled is True
+        self._idle_wake_feeds = {}
         self.session_idle = session_idle
         self.session_absolute = session_absolute
         #: The installation's password minimum (kittrial-5bb.363), default 5 (kittrial-5bb.547). Every

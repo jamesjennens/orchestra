@@ -62,8 +62,11 @@ The foreground tool `python3 tools/wake_carrier.py --config PRIVATE.json`
 consumes durable wake offers for one project. Run it on the recipient's
 machine while signed into the account that owns the carrier and its enrolled
 sessions. Reuse the same private config on restart. The process holds an
-exclusive local lock and polls at 30-second intervals with 1,200-second
-renewals.
+exclusive local lock. An empty, complete feed without pending delivery sets
+the next read to the Kit wait interval (five minutes by default). The service
+can answer an early repeat of that idle cursor without a new move scan or wake
+heartbeat write. Pending deliveries and incomplete reads are checked after
+15 seconds. A temporary connection failure is retried after 30 seconds.
 
 Desktop delivery is off by default. The HTTP service operator enables it
 with the startup flag `--enable-desktop-wakes` after the deployment canary.
@@ -71,6 +74,11 @@ While the setting is off, the service withholds Desktop offers and refuses
 delivery authorization even for an existing lease. Parked lanes have their
 own enrollment. Removing the flag disables Desktop delivery on the next
 service start.
+
+If the switch is disabled after a delivery was authorized, the adapter may
+already have received the authorization and the service may refuse its later
+outcome report. Before enabling delivery again, check the enrolled chat and
+its receipt. An expired sending lease has an unknown outcome and is terminal.
 
 Use a dedicated agent credential with the `nudges` scope and put its token in
 the private configuration file with `server`, `project` and `token`.
@@ -103,7 +111,8 @@ the prompt-state check. If the prompt changed, the runner returns false.
 A regular foreground Kit wait already returns in the same turn.
 
 An accepted delivery remains distinct from the first successful Kit write
-on the task or note. The recipient's authorized project attention displays
+on the task or note, including a task update, claim, release, or assignment
+by the recipient. The recipient's authorized project attention displays
 an expired delivery, a disconnected carrier, a missing first write, or an
 inactive target. The inactive entry retains one pending owner action keyed
 by request ID. The owner can reopen the enrolled chat and consult the project
