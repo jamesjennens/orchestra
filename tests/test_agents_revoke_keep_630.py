@@ -143,5 +143,73 @@ class RevokeKeep(agents.AgentHarness):
         self.assertEqual(409, box['answer'].status, box['answer'].data)
         self.assertFalse(self.revoked(self.old))
 
+    # -- kittrial-5bb.660: the .630 r3 review notes ------------------------------------------------------------------
+    def test_the_store_lock_is_held_at_the_keep_check_itself(self):
+        # codexrev SHOULD, Neon SHOULD-1: the shipped lock pin blocks the request at its FIRST lock and so misses a
+        # lock dropped around the keep check. This probe is at the check: while it runs, another thread must not be
+        # able to take the store lock.
+        import threading
+        real = type(self.service)._require_kept_credential
+        probes = []
+
+        def probe(service, *args, **kwargs):
+            box = {}
+            other = threading.Thread(target=lambda: box.setdefault('took', service.store.lock.acquire(timeout=0.5)))
+            other.start()
+            other.join(5)
+            if box.get('took'):
+                service.store.lock.release()
+            probes.append(box.get('took'))
+            return real(service, *args, **kwargs)
+        from unittest import mock
+        with mock.patch.object(type(self.service), '_require_kept_credential', autospec=True, side_effect=probe):
+            answer = self.revoke(self.old, {'keep': self.new}, 'k-660-lock')
+        self.assertIn(answer.status, (200, 204), answer.data)
+        self.assertEqual([False], probes, 'the store lock was free during the keep check')
+
+    def raw_revoke(self, credential, text, key):
+        import http.client
+        client = http.client.HTTPConnection('127.0.0.1', self.port, timeout=15)
+        try:
+            client.request('POST', '/v1/agents/%s/credentials/%s/revoke' % (self.agent, credential), body=text,
+                           headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + self.alice,
+                                    'Idempotency-Key': 'revoke-keep-' + key})
+            response = client.getresponse()
+            return response.status, response.read()
+        finally:
+            client.close()
+
+    def all_rejected(self):
+        return [e for e in self.service.state['audit'] if e.get('outcome') == 'rejected'
+                and e.get('action') == 'agents.credentials.revoke']
+
+    def test_a_keep_named_twice_is_refused(self):
+        # codexrev SHOULD, Neon NOTE-1: with keep named twice the last one won. It is refused (422) like any other
+        # invalid keep: nothing revoked, no revoked event, the same route records a null keep leaves.
+        before = len(self.all_rejected())
+        null = self.revoke(self.old, {'keep': None}, 'k-660-null')
+        self.assertIn(null.status, (400, 422), null.data)
+        per_refusal = len(self.all_rejected()) - before
+        for n, text in enumerate(('{"keep": "%s", "keep": "%s"}' % (self.old, self.new),
+                                  '{"keep": "%s", "keep": "%s"}' % (self.new, self.new))):
+            with self.subTest(text=text):
+                before = len(self.all_rejected())
+                status, body = self.raw_revoke(self.old, text, 'k-660-dup-%d' % n)
+                self.assertEqual(422, status, body)
+                self.assertIn(b'keep', body)
+                self.assertFalse(self.revoked(self.old))
+                self.assertEqual([], self.audits(self.old))
+                self.assertEqual(per_refusal, len(self.all_rejected()) - before)
+        self.assertIn(self.revoke(self.old, {'keep': self.new}, 'k-660-once').status, (200, 204))
+
+    def test_the_deployment_doc_says_what_an_already_revoked_target_does(self):
+        # codexrev SHOULD: the doc said "The target stays live" for every refusal, including an already-revoked one.
+        from pathlib import Path
+        text = ' '.join((Path(__file__).resolve().parents[1] / 'docs' / 'HTTP_DEPLOYMENT.md').read_text().split())
+        start = text.index('That revoke takes one optional body field, `keep`')
+        paragraph = text[start:start + 2200]
+        self.assertNotIn('The target stays live;', paragraph)
+        self.assertIn('already revoked stays revoked', paragraph)
+
 if __name__ == '__main__':
     unittest.main()
