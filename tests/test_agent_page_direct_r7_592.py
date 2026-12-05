@@ -22,6 +22,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import agent_page_direct as direct  # noqa: E402
 
 INDEX = {'t': '2026-12-04 10:00:00', 'closed_open': []}
+#: The fields every row carries (r8 checks them); a test varies only the id.
+FIELDS = {'title': 't', 'status': 'open', 'priority': 2, 'issue_type': 'task', 'created_at': '2026-12-04 10:00:00.000000'}
 
 
 def server_metadata(database, host='127.0.0.1', port='3307'):
@@ -31,23 +33,22 @@ def server_metadata(database, host='127.0.0.1', port='3307'):
 
 class RowsAndIndex(unittest.TestCase):
     def test_a_row_without_a_usable_issue_id_is_refused(self):
-        for row in ({'status': 'open'}, {'id': None, 'status': 'open'}, {'id': '', 'status': 'open'},
-                    {'id': 7, 'status': 'open'}, {'id': 'not an id', 'status': 'open'}):
+        for row in (dict(FIELDS), dict(FIELDS, id=None), dict(FIELDS, id=''), dict(FIELDS, id=7), dict(FIELDS, id='not an id')):
             with self.subTest(row=row), self.assertRaises(ValueError):
                 direct.export_rows({'alpha/rows': [row]}, 'alpha')
-        self.assertEqual(['alpha-1'], [r['id'] for r in direct.export_rows({'alpha/rows': [{'id': 'alpha-1'}]}, 'alpha')])
+        self.assertEqual(['alpha-1'], [r['id'] for r in direct.export_rows({'alpha/rows': [dict(FIELDS, id='alpha-1')]}, 'alpha')])
 
     def test_the_ids_bd_actually_writes_are_usable(self):
         # Real bd ids found by the real-bd pins: the merge slot every project has is 'pp-merge-slot' (a hyphenated
         # suffix); task ids are '<prefix>-<hash>' and children '<task>.<n>'. Each is a usable id, in a row and as kept.
         for value in ('pp-merge-slot', 'pp-bby', 'kittrial-5bb.592', 'pp-c2i.1.3', 'big-s09553', 'alpha_x-ab-cd.2'):
             with self.subTest(id=value):
-                self.assertEqual([value], [r['id'] for r in direct.export_rows({'alpha/rows': [{'id': value}]}, 'alpha')])
+                self.assertEqual([value], [r['id'] for r in direct.export_rows({'alpha/rows': [dict(FIELDS, id=value)]}, 'alpha')])
                 self.assertIn("'%s'" % value, direct.build_batch([('alpha', 'alpha')], {
                     'alpha': {'t': '2026-12-04 10:00:00', 'closed_open': [value]}}))
         for value in ('pp--x', 'pp-x-', '-pp-x', 'pp-', 'pp-x..1', 'pp-x.a', 'PP-x', 'pp x-1'):
             with self.subTest(refused=value), self.assertRaises(ValueError):
-                direct.export_rows({'alpha/rows': [{'id': value}]}, 'alpha')
+                direct.export_rows({'alpha/rows': [dict(FIELDS, id=value)]}, 'alpha')
 
     def test_closed_open_must_be_an_array(self):
         tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)

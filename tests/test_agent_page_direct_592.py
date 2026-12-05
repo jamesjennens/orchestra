@@ -134,10 +134,12 @@ class TheRows(unittest.TestCase):
     def test_the_integer_flags_bd_export_omits_at_zero_are_omitted(self):
         # The real-shape probe against `bd export --all`: these six were the only difference (0 here, absent there).
         flags = {'compaction_level': 0, 'ephemeral': 0, 'is_template': 0, 'no_history': 0, 'pinned': 0, 'timeout_ns': 0}
-        row = direct.export_rows({'alpha/rows': [dict(id='alpha-1', status='open', priority=0, **flags)]}, 'alpha')[0]
+        base = {'title': 't', 'issue_type': 'task', 'created_at': '2026-12-04 10:00:00.000000'}   # r8: required fields
+        row = direct.export_rows({'alpha/rows': [dict(base, id='alpha-1', status='open', priority=0, **flags)]}, 'alpha')[0]
         self.assertEqual([], [k for k in flags if k in row])
         self.assertEqual(0, row['priority'])                   # priority 0 is written by bd export: kept
-        kept = direct.export_rows({'alpha/rows': [dict(id='alpha-1', status='open', pinned=1, timeout_ns=5)]}, 'alpha')[0]
+        kept = direct.export_rows({'alpha/rows': [dict(base, id='alpha-1', status='open', priority=0, pinned=1,
+                                                       timeout_ns=5)]}, 'alpha')[0]
         self.assertEqual((1, 5), (kept['pinned'], kept['timeout_ns']))
 
     def test_each_project_is_two_statements_its_rows_and_its_guard(self):
@@ -165,7 +167,8 @@ class TheJsonColumns(unittest.TestCase):
         self.assertNotIn("'metadata', x.`metadata`", sql)
 
     def row(self, issue_meta, dep_meta):
-        return {'alpha/rows': [{'id': 'alpha-1', 'status': 'open', 'priority': 2, 'metadata': issue_meta,
+        return {'alpha/rows': [{'id': 'alpha-1', 'status': 'open', 'priority': 2, 'metadata': issue_meta, 'title': 't',
+                                'issue_type': 'task', 'created_at': '2026-12-04 10:00:00.000000',
                                 '_deps': [{'issue_id': 'alpha-1', 'depends_on_issue_id': 'alpha-2', 'type': 'blocks',
                                            'metadata': dep_meta, 'depends_on_status': 'open'}]}]}
 

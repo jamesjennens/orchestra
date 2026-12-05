@@ -348,10 +348,10 @@ class DirectPins(attention.EndpointAttentionTests):
         snapshot = self.snapshot()
         user = self.service.authenticate(self.people['alex'])
         store = self.service.store
-        real_save = type(store).save
 
         def disable_unsaved(project_ids, **kwargs):
-            with patch.object(type(store), 'save', autospec=True, side_effect=TimeoutError('persistence timed out')):
+            # The real Store.save runs and its write times out, as persistence does; the narrowing stays in memory.
+            with patch.object(type(store), '_write', autospec=True, side_effect=TimeoutError('persistence timed out')):
                 try:
                     self.service.disable_agent(user, self.agent_id)
                 except TimeoutError:
@@ -364,7 +364,6 @@ class DirectPins(attention.EndpointAttentionTests):
         self.assertFalse(self.service.state['agents'][self.agent_id]['enabled'])    # disabled in memory, unsaved
         card = [a for a in answer.data['items'] if a['id'] == self.agent_id][0]
         self.assertIs(False, card['enabled'])
-        del real_save
 
     def test_a_credential_issued_during_the_read_is_on_the_retaken_card(self):
         # authority-change-indicator (codexrev 2): the retake reused the first take's credential grouping, so a key
