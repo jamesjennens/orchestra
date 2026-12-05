@@ -6517,7 +6517,8 @@ class EndpointBackend:
 
     def wake_snapshot(self, project_id, now):
         result = self._run('work', project_id, self.actor_namespace + '/read',
-                           ['--wake-candidates', '--limit', '1', '--json'])
+                           ['--wake-candidates', '--limit', '1', '--json'],
+                           extra={'attention_now': now.isoformat()})
         block = result.get('wake_candidates') if isinstance(result, dict) else None
         if not isinstance(block, dict) or not isinstance(block.get('items'), list):
             raise uncertain('Canonical wake candidates are unavailable')
@@ -7903,7 +7904,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                     note = ctx.params.get('nid') or receipt_result.get('reply_to')
                     if task or note:
                         import wake_delivery
-                        wake_delivery.Queue(self.service.state, self.service._now()).activity(
+                        wake_delivery.Queue(self.service.state, self.service._expiry_now()).activity(
                             project_id, self._lanes_actor(ctx.principal), task, note,
                         )
             if audit_success:
@@ -12514,8 +12515,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                 bindings = self._owned_wake_bindings(ctx, pid)
                 if bindings:
                     state = {field: copy.deepcopy(self.service.state.get(field, {}))
-                             for field in ('wake_requests', 'wake_heartbeats')}
-                    queue = wake_delivery.Queue(state, self.service._now())
+                             for field in wake_delivery.STORE_FIELDS}
+                    queue = wake_delivery.Queue(state, self.service._expiry_now())
                     if isinstance(wake_view, dict):
                         candidates, live = self._live_wake_candidates(pid, bindings, wake_view['items'])
                         try:
@@ -18108,13 +18109,12 @@ class ApiHandler(BaseHTTPRequestHandler):
     def _save_wake_queue(self, state, queue):
         if not queue.changed:
             return
-        keys = ('wake_requests', 'wake_heartbeats')
-        previous = {key: self.service.state[key] for key in keys if key in self.service.state}
+        previous = {key: self.service.state[key] for key in state if key in self.service.state}
         self.service.state.update(state)
         try:
             self.service.store.save()
         except (OSError, TimeoutError):
-            for key in keys:
+            for key in state:
                 if key not in previous:
                     self.service.state.pop(key, None)
             self.service.state.update(previous)
@@ -18133,7 +18133,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         idle_feeds = self.service._idle_wake_feeds
         with self.service.store.lock:
             start = self._wake_bindings(ctx, project)
-            now = self.service._now()
+            now = self.service._expiry_now()
             if key:
                 old = (self.service.state.get('wake_requests') or {}).get(key)
                 if old is None or old['project'] != project or old['recipient'] not in start:
@@ -18153,16 +18153,18 @@ class ApiHandler(BaseHTTPRequestHandler):
             bindings = {actor: binding for actor, binding in self._wake_bindings(ctx, project).items()
                         if start.get(actor) == binding}
             candidates, live = self._live_wake_candidates(project, bindings, snapshot['items'])
-            state = {key: copy.deepcopy(self.service.state.get(key, {}))
-                     for key in ('wake_requests', 'wake_heartbeats')}
-            queue = wake_delivery.Queue(state, self.service._now())
+            state = {field: copy.deepcopy(self.service.state.get(field, {}))
+                     for field in wake_delivery.STORE_FIELDS}
+            queue = wake_delivery.Queue(state, self.service._expiry_now())
             if step is None:
                 for actor in live:
                     queue.heartbeat(project, actor)
                 if bindings:
-                    enrolled = (self.service.state.get('wake_enrollments') or {}).values()
-                    bound = {(entry['project'], entry['recipient']) for entry in enrolled
-                             if self.service.wake_recipient_live(entry)}
+                    enrolled = self.service.live_wake_enrollments()
+                    if enrolled != self.service.state.get('wake_enrollments'):
+                        state['wake_enrollments'] = enrolled
+                        queue.changed = True
+                    bound = {(entry['project'], entry['recipient']) for entry in enrolled.values()}
                     queue.withdraw_unbound(bound)
             try:
                 offers = queue.observe(project, set(bindings), candidates, allowed=live,
@@ -18199,11 +18201,12 @@ class ApiHandler(BaseHTTPRequestHandler):
             offers = [dict(offer, kind=bindings[offer['recipient']]['kind']) for offer in offers]
             cursor = waiting.digest([(offer['id'], offer['kind']) for offer in offers])
             complete = snapshot.get('complete') is True and len(offers) <= 50
-            pending = any(queue.rows[key]['state'] in ('pending', 'claimed', 'sending') for key in queue.active)
+            pending = any(key in queue.rows and queue.rows[key]['state'] in wake_delivery.ACTIVE_STATES
+                          for key in queue.active)
             idle = complete and not offers and not pending
             idle_feeds.pop(idle_key, None)
             if idle and bindings:
-                if len(idle_feeds) >= wake_delivery.MAX_REQUESTS:
+                if len(idle_feeds) >= wake_delivery.MAX_IDLE_FEEDS:
                     idle_feeds.pop(next(iter(idle_feeds)))
                 idle_feeds[idle_key] = (queue.now, cursor, bindings)
             return {'items': offers[:50], 'complete': complete, 'cursor': cursor,

@@ -14,6 +14,12 @@ CARRIER_WINDOW = 2 * IDLE_POLL_SECONDS
 FIRST_WRITE_WINDOW = 900
 MAX_ATTEMPTS = 3
 MAX_REQUESTS = 1000
+MAX_ENROLLMENTS = 1000
+MAX_IDLE_FEEDS = 1000
+RECEIPT_RETENTION_SECONDS = 24 * 60 * 60
+TERMINAL_STATES = frozenset({'accepted', 'failed', 'inactive'})
+ACTIVE_STATES = frozenset({'pending', 'claimed', 'sending'})
+STORE_FIELDS = ('wake_requests', 'wake_heartbeats', 'wake_retired_requests')
 RESUME_SIGNAL = 'Orchestra has a move for you. Read your Kit attention and act under your own identity.'
 DELIVERY_RESULTS = frozenset({'accepted', 'inactive', 'busy', 'unavailable', 'unsupported'})
 
@@ -54,7 +60,8 @@ class Queue:
     def __init__(self, state, now):
         self.rows = state.setdefault('wake_requests', {})
         self.heartbeats = state.setdefault('wake_heartbeats', {})
-        if not isinstance(self.rows, dict) or not isinstance(self.heartbeats, dict):
+        self.retired = state.setdefault('wake_retired_requests', {})
+        if any(not isinstance(block, dict) for block in (self.rows, self.heartbeats, self.retired)):
             raise ValueError('Wake receipt store is unavailable')
         self.now = now
         self.changed = False
@@ -65,13 +72,35 @@ class Queue:
             self.changed = True
 
     def withdraw_unbound(self, bound):
-        """Retire receipts whose enrollment has lost its live project binding."""
+        """Withdraw stale bindings and age out receipts across projects."""
+        cutoff = self.now - RECEIPT_RETENTION_SECONDS
         for key, row in list(self.rows.items()):
-            if (row['project'], row['recipient']) not in bound:
+            binding = (row['project'], row['recipient'])
+            self.expire(row)
+            phase = row['state']
+            if phase == 'withdrawn':
+                finished_at = row['withdrawn_at']
+            elif phase in TERMINAL_STATES:
+                finished_at = row.get('finished_at', row.get('accepted_at', row['created_at']))
+            else:
+                finished_at = None
+            if finished_at is not None and finished_at <= cutoff:
+                if phase in TERMINAL_STATES and binding in bound:
+                    # Keep just enough to suppress this same still-current move.
+                    self.retired[key] = {'project': binding[0], 'recipient': binding[1]}
+                del self.rows[key]
+                self.changed = True
+            elif binding not in bound:
                 self.update(row, state='withdrawn', withdrawn_at=row.get('withdrawn_at', self.now))
-                if self.now - row['withdrawn_at'] > 86400:
-                    del self.rows[key]
-                    self.changed = True
+        for key, marker in list(self.retired.items()):
+            if (marker['project'], marker['recipient']) not in bound:
+                del self.retired[key]
+                self.changed = True
+        live_heartbeats = {identity(project, recipient, 'heartbeat', None, 'carrier')
+                           for project, recipient in bound}
+        for key in self.heartbeats.keys() - live_heartbeats:
+            del self.heartbeats[key]
+            self.changed = True
 
     def observe(self, project, recipients, moves, allowed=None, *, complete=True):
         """Reconcile one authorized project snapshot. A partial read cannot withdraw an unseen offer."""
@@ -93,13 +122,21 @@ class Queue:
                 continue
             if row['recipient'] not in allowed or (complete and key not in incoming):
                 self.update(row, state='withdrawn', withdrawn_at=row.get('withdrawn_at', self.now))
-            if row['state'] == 'withdrawn' and key not in incoming and self.now - row['withdrawn_at'] > 86400:
+            if (row['state'] == 'withdrawn' and key not in incoming
+                    and self.now - row['withdrawn_at'] >= RECEIPT_RETENTION_SECONDS):
                 del self.rows[key]
+                self.changed = True
+        for key, marker in list(self.retired.items()):
+            if (marker['project'] == project and marker['recipient'] in recipients
+                    and complete and key not in incoming):
+                del self.retired[key]
                 self.changed = True
         self.active = frozenset(incoming)
         result = []
-        active_count = sum(row['state'] != 'withdrawn' for row in self.rows.values())
+        active_count = sum(row['project'] == project and row['state'] in ACTIVE_STATES for row in self.rows.values())
         for key, move in incoming.items():
+            if key in self.retired:
+                continue
             row = self.rows.get(key)
             if row is None:
                 if active_count >= MAX_REQUESTS:
@@ -120,7 +157,7 @@ class Queue:
             self.update(row, state='pending')
         if row['state'] == 'sending' and row['lease_until'] <= self.now:
             # The adapter may have acted before losing its reply. A repeat cannot be proven safe.
-            self.update(row, state='failed', issue='delivery-outcome-unknown')
+            self.update(row, state='failed', issue='delivery-outcome-unknown', finished_at=row['lease_until'])
 
     def claim(self, key, carrier):
         row = self.rows[key]
@@ -148,20 +185,25 @@ class Queue:
         if row.get('carrier') != carrier or row.get('lease') != lease:
             return False
         if row.get('reported_attempt') == row['attempts']:
-            return row['result'] == result and row['state'] != 'withdrawn'
+            reported_lease = row.get('reported_lease')
+            if reported_lease is None and row['state'] in TERMINAL_STATES:
+                # Closed records from earlier kits have never advanced to a new lease.
+                reported_lease = row['lease']
+            return (row['state'] not in ('withdrawn', 'claimed') and reported_lease == lease
+                    and row['result'] == result)
         self.expire(row)
         if row['state'] != 'sending':
             return False
-        self.update(row, result=result, reported_attempt=row['attempts'])
+        self.update(row, result=result, reported_attempt=row['attempts'], reported_lease=lease)
         if result == 'accepted':
             self.update(row, state='accepted', accepted_at=self.now)
         elif result == 'inactive':
-            self.update(row, state='inactive', issue='target-inactive',
+            self.update(row, state='inactive', issue='target-inactive', finished_at=self.now,
                         owner_action={'key': key, 'state': 'pending'})
         elif result in ('busy', 'unavailable') and row['attempts'] < MAX_ATTEMPTS:
             self.update(row, state='pending', eligible_at=self.now + 15 * 2 ** (row['attempts'] - 1))
         else:
-            self.update(row, state='failed', issue=result)
+            self.update(row, state='failed', issue=result, finished_at=self.now)
         return True
 
     def heartbeat(self, project, recipient):

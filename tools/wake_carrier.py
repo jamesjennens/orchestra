@@ -11,14 +11,40 @@ if sys.version_info < (3, 10):
 import argparse
 import importlib
 import json
+import os
+import stat
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from http_authority import file_lock
 from http_client import Client, HttpApiError
 from tools.nudge.supervisor import Refused, open_config
 from wake_delivery import Carrier, Desktop, ParkedLane
+
+
+@contextmanager
+def carrier_lock(path):
+    """Take the carrier's private POSIX lock on the opened file itself."""
+    if os.name != 'posix' or not hasattr(os, 'O_NOFOLLOW'):
+        raise Refused('The wake carrier requires a POSIX private lock')
+    import fcntl
+
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    except OSError:
+        raise Refused('The wake carrier lock could not be opened safely') from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            raise Refused('The wake carrier lock must be your regular file')
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise Refused('The wake carrier lock is unavailable') from None
+        yield
+    finally:
+        os.close(fd)
 
 
 def foreground(carrier, *, sleep=time.sleep):
@@ -51,7 +77,7 @@ def main(argv=None):
         adapters['parked'] = ParkedLane(config['parked_recipient'], module.idle_claim, module.resume_if_idle)
     client = Client(config['server'], timeout=25).use_credential(config['token'])
     carrier = Carrier(client.request, config['project'], adapters)
-    with file_lock(path.with_name(path.name + '.lock'), timeout=0):
+    with carrier_lock(path.with_name(path.name + '.lock')):
         foreground(carrier)
 
 

@@ -5165,6 +5165,11 @@ class Service:
             return _AuthorityResolver(pid, authority_state=self.state).matches(actor, role)
         return role not in ('assignee', 'member') or member != 'viewer'
 
+    def live_wake_enrollments(self):
+        """Current enrollment bindings, called under the authority store lock."""
+        return {key: entry for key, entry in (self.state.get('wake_enrollments') or {}).items()
+                if self.wake_recipient_live(entry)}
+
     def wake_enrollment(self, principal, project, payload):
         import wake_delivery
         self._refresh_authority(principal)
@@ -5175,22 +5180,24 @@ class Service:
                 or len(carrier) > 160 or kind not in ('desktop', 'parked', 'off')):
             raise invalid('Supply a recipient actor, carrier agent and kind desktop, parked or off')
         self.check_authority(principal, project, CAP_READ)
-        enrollments = self.state.setdefault('wake_enrollments', {})
         key = wake_delivery.identity(project, actor, 'enrollment', None, 'recipient')
         entry = {'project': project, 'recipient': actor, 'carrier': carrier, 'owner': principal.user_id, 'kind': kind}
-        old = enrollments.get(key)
+        old = (self.state.get('wake_enrollments') or {}).get(key)
         if not self.wake_recipient_live(entry) or (old is not None and old['owner'] != principal.user_id):
             raise not_found('Wake enrollment not found')
+        enrollments = self.live_wake_enrollments()
         if kind == 'off':
             if old is not None:
-                queue = wake_delivery.Queue(self.state, self._now())
+                queue = wake_delivery.Queue(self.state, self._expiry_now())
                 queue.observe(project, {actor}, [], allowed=set())
                 queue.heartbeats.pop(wake_delivery.identity(project, actor, 'heartbeat', None, 'carrier'), None)
-                del enrollments[key]
+                enrollments.pop(key, None)
         else:
-            if len(enrollments) >= 1000 and old is None:
+            project_size = sum(binding['project'] == project for binding in enrollments.values())
+            if key not in enrollments and project_size >= wake_delivery.MAX_ENROLLMENTS:
                 raise HttpError(503, 'unavailable', 'Wake enrollment quota exhausted')
             enrollments[key] = entry
+        self.state['wake_enrollments'] = enrollments
         return {'project': project, 'recipient': actor, 'kind': kind}
 
     def _carrier_sees(self, principal, agent, record):

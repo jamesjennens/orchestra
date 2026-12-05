@@ -1807,7 +1807,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                     read_context['authority_state'] = None
                 read_context['attention_service'] = authority_config is not None and (
                     require_authority or (action == 'work' and '--wake-candidates' in args))
-                if action == 'work' and authority_config is not None and require_authority and 'attention_now' in request:
+                if action == 'work' and read_context['attention_service'] and 'attention_now' in request:
                     from lane_state import due_moment
                     read_context['attention_now'] = due_moment(request['attention_now'], 'attention_now')
             if action == 'review':
