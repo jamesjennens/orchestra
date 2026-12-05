@@ -7625,14 +7625,20 @@ class ApiHandler(BaseHTTPRequestHandler):
                 'tasks.comment', 'checkpoints.add', 'reviews.add', 'notes.noted', 'notes.write',
                 'notes.member.write', 'notes.member.reply', 'tasks.update', 'tasks.claim',
                 'tasks.release', 'tasks.assign',
-            ) and isinstance(public, dict) and not public.get('reconciled'):
-                import wake_delivery
+            ):
+                receipt_result = public
+                # Native bd returns one row in a list from update and claim. Keep
+                # that response shape and inspect the single row for the receipt.
+                if route_name in ('tasks.update', 'tasks.claim') and isinstance(public, list) and len(public) == 1:
+                    receipt_result = public[0]
                 task = ctx.params.get('tid')
-                note = ctx.params.get('nid') or public.get('reply_to')
-                if task or note:
-                    wake_delivery.Queue(self.service.state, self.service._now()).activity(
-                        project_id, self._lanes_actor(ctx.principal), task, note,
-                    )
+                if isinstance(receipt_result, dict) and not receipt_result.get('reconciled'):
+                    note = ctx.params.get('nid') or receipt_result.get('reply_to')
+                    if task or note:
+                        import wake_delivery
+                        wake_delivery.Queue(self.service.state, self.service._now()).activity(
+                            project_id, self._lanes_actor(ctx.principal), task, note,
+                        )
             if audit_success:
                 event = self.service.audit(ctx.request_id, ctx.principal, route_name, 'committed',
                                            project_id=project_id, reason=reason)
