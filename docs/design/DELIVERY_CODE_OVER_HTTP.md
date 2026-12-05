@@ -24,7 +24,7 @@ are never anonymous by default, `http_service.py:4100`).
 | --- | --- | --- |
 | `GET /v1/projects/{p}/tasks/{t}` | `http_service.py:8131` (CAP_READ :8133) | The task row: title, description, labels. No code. |
 | `GET /v1/projects/{p}/tasks/{t}/brief` | `http_service.py:9412` (CAP_READ :9419) | Row, current checkpoint, review chain, facts. The contribution appears as its **record**: `commit`, `base_commit`, `delivery` text, `summary`. No code. |
-| `GET /v1/projects/{p}/tasks/{t}/history` | `http_service.py:9859` (CAP_READ :9881) | Exact pages of comments and review records, including the contribution body (`delivery: {kind, path, sha256}` for a bundle, `review/branch` for a remote) and `attest` records. Text only. |
+| `GET /v1/projects/{p}/tasks/{t}/history` | `http_service.py:9859` (CAP_READ :9881) | Exact pages of comments and review records, including the contribution body (`delivery: {kind, path, sha256}` or `{kind, attachment, sha256, bytes?}` for a bundle, `review/branch` for a remote) and `attest` records. Text only. |
 | `GET /v1/projects/{p}/queue` | `http_service.py:9939` (CAP_READ :9947) | The Reviews page: contributions in flight, projected from the same records. |
 | `GET /v1/projects/{p}/lanes` | `http_service.py:9961` | The lane board, same records again. |
 | `GET /v1/docs`, `GET /v1/docs/{name}` | `http_service.py:5777`, `:5784` | The served docs, `docs/REVIEWS.md` and `docs/ARTIFACTS.md` included. |
@@ -32,10 +32,11 @@ are never anonymous by default, `http_service.py:4100`).
 
 The contribution record itself is defined in `review_workflow.py:88`
 (`repository`, `commit`, `base_commit`, `delivery`, `summary`, `supersedes`) with the
-delivery shape validated at `review_workflow.py:616-622`; a bundle delivery carries a
-`path` and a `sha256`, a remote delivery a `remote` and `branch`. The kit itself verifies
-none of it on the write path: "Remote access and bundle contents are not verified
-automatically" (`docs/REVIEWS.md`, the structured-delivery section).
+delivery shape validated by `review_workflow.validate`; a bundle delivery carries either
+`path` and `sha256`, or `attachment`, `sha256` and optional `bytes`, while a remote delivery
+carries `remote` and `branch`. Remote access and Git contents are not verified automatically;
+a task-file attachment's stored size and digest are verified before a new write
+(`docs/REVIEWS.md`, the structured-delivery section).
 
 There is no byte-serving route at all. The artifact route is explicitly deferred:
 attachment content is refused with a clean 501 (`validate_attachments`,

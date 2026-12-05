@@ -17,6 +17,7 @@ import os
 import subprocess
 import sys
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -28,6 +29,7 @@ import lanes
 import test_bd_label_aliases as rb
 import test_web_merge_slot as slot_fixture
 from test_coordinator_rules_endpoint import RulesHelpers
+import waits
 import work
 
 RELEASED = os.environ.get('ORCHESTRA_LANES_RELEASED_KIT')
@@ -148,6 +150,34 @@ class RealBdLaneStateTests(unittest.TestCase):
         own = lanes.read(self.export_rows(), 'someone-else', {}, ['--json'], operators=['op'],
                          journal=None, scope='own')
         self.assertEqual(own['total'], 0)
+
+    def test_reposted_wait_shows_current_checkpoint_and_declared_deadline(self):
+        task = self.create('Two declarations for one wait')
+        start = datetime.now(timezone.utc).replace(microsecond=0)
+        original_due = (start + timedelta(hours=1)).isoformat()
+        reposted_due = (start + timedelta(hours=8)).isoformat()
+        first = b.save_checkpoint(self.export_rows(), 'pp', task,
+                                  self.payload(task, expect_by=original_due), 'op', self.writer())
+        second = b.save_checkpoint(self.export_rows(), 'pp', task,
+                                   self.payload(task, expect_by=reposted_due), 'op', self.writer())
+        rows = self.export_rows()
+        now = start + timedelta(hours=2)
+        current = b.brief(rows, 'pp', task)['checkpoint']['comment_id']
+        wait, = waits.task_wait_summary(b.task_row(rows, task), task, 'op', now,
+                                       operators=['op'], project='pp')
+        _, entry = self.held(lanes.read(rows, 'op', {}, [], now=now,
+                                        operators=['op'], project='pp'), task)
+
+        self.assertEqual(current, second['comment_id'])
+        self.assertEqual(entry['checkpoint'], current)
+        self.assertEqual(entry['wait_origin_checkpoint'], first['comment_id'])
+        self.assertEqual(entry['declared_expect_by'], reposted_due)
+        self.assertEqual(wait['latest_checkpoint'], current)
+        self.assertEqual(entry['state_since'], wait['started_at'])
+        self.assertEqual(entry['expect_by'], original_due.replace('+00:00', 'Z'))
+        self.assertEqual(entry['expect_by'], wait['expect_by'])
+        self.assertTrue(wait['expect_by_extension_ignored'])
+        self.assertIn('expect_by_passed', entry['flags'])
 
     def test_a_crash_between_the_two_writes_is_completed_by_the_retry(self):
         task = self.create('Crash task')

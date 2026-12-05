@@ -1224,6 +1224,9 @@ class Service:
                  approval_by_another_party=False, agent_credential_days=_AGENT_LIFETIME_DEFAULT,
                  password_min_length=DEFAULT_PASSWORD_MIN):
         self.store = store
+        # Built by the paged roster, then kept current for pages doing native reads
+        # outside the store lock. Only candidate IDs are shared, never decisions.
+        self._page_worker_credential_ids = None
         #: Per-agent locks spanning the claim gate's held-set read and the claim write
         #: (kittrial-5bb.276 revision; per-agent in kittrial-5bb.300). Keyed by the
         #: agent id so concurrent claims by one agent serialize while unrelated agents'
@@ -1769,32 +1772,55 @@ class Service:
         return {'id': user_id, 'reset_value': token,
                 'expires_at': now_iso(moment + self.reset_ttl), 'single_use': True}
 
-    def redeem_reset(self, user_id, reset_value, new_password):
+    def redeem_reset(self, identifier, reset_value, new_password, source='local',
+                     shared_source=False, exact_id=False):
         _validate_password(new_password, self.password_min_length)
+        supplied = identifier if isinstance(identifier, str) else ''
+        normalized = supplied.lower()
         digest = token_hash(reset_value)
         with self.store.lock:
+            moment = self._expiry_now()
+            named_user_id = self.state['usernames'].get(normalized)
+            named_user = self.state['users'].get(named_user_id) if named_user_id else None
+            direct_user = self.state['users'].get(supplied)
+            throttle_names = []
+            for candidate in (direct_user, None if exact_id else named_user):
+                if isinstance(candidate, dict) and candidate['username'] not in throttle_names:
+                    throttle_names.append(candidate['username'])
+            if not throttle_names:
+                throttle_names.append(normalized)
+            for throttle_name in throttle_names:
+                self._check_throttle(throttle_name, source, shared_source)
             record = self.state['reset_tokens'].get(digest)
-            if record is None or record['user_id'] != user_id or record['used'] or \
-                    self._expired(self._expiry_now(), expires_at=record['expires_at'],
-                                  issued_raw=record.get('issued_raw'),
-                                  lifetime=self.reset_ttl):
+            token_user_id = record.get('user_id') if isinstance(record, dict) else None
+            user = self.state['users'].get(token_user_id) if token_user_id else None
+            matches = isinstance(user, dict) and (
+                supplied == token_user_id or (not exact_id and named_user_id == token_user_id))
+            usable = isinstance(record, dict) and matches and not record['used'] and \
+                not self._expired(moment, expires_at=record['expires_at'],
+                                  issued_raw=record.get('issued_raw'), lifetime=self.reset_ttl) and \
+                isinstance(user, dict) and not user.get('disabled')
+            if not usable:
+                for throttle_name in throttle_names:
+                    self._record_failure(throttle_name, source, shared_source)
                 raise unauthenticated('Invalid or expired reset value')
-            user = self._user(user_id)
-            if user.get('disabled'):
-                # A disabled account takes no password from a reset, with the usual answer
-                # (kittrial-5bb.501 r2, review item b).
-                raise unauthenticated('Invalid or expired reset value')
-            with self._widening() as change:
-                # The new password is undone and the reset value stays usable if this cannot be
-                # saved; the sessions and credentials it ended stay ended (kittrial-5bb.487).
-                change.remember(record, 'used')
-                change.remember(user, 'password')
-                record['used'] = True
-                user['password'] = hash_password(new_password, minimum=self.password_min_length)
-                self._revoke_sessions_for(user_id)
-                self._revoke_credentials_for(user_id)
-                change.save(keeps_narrowing=True)
-        return {'id': user_id, 'password_set': True}
+            try:
+                with self._widening() as change:
+                    # The new password is undone and the reset value stays usable if this cannot be
+                    # saved; the sessions and credentials it ended stay ended (kittrial-5bb.487).
+                    change.remember(record, 'used')
+                    change.remember(user, 'password')
+                    record['used'] = True
+                    user['password'] = hash_password(new_password, minimum=self.password_min_length)
+                    self._revoke_sessions_for(token_user_id)
+                    self._revoke_credentials_for(token_user_id)
+                    self._record_success(user['username'], source, shared_source)
+                    change.save(keeps_narrowing=True)
+            except Exception as error:
+                if getattr(error, 'kept_narrowing', False):
+                    error.reset_user_id = token_user_id
+                raise
+        return {'id': token_user_id, 'password_set': True}
 
     def _assert_not_final_owner(self, user_id):
         """Refuse any change that would leave an active project with zero owners.
@@ -2804,6 +2830,8 @@ class Service:
                 self.state['credentials'][credential['id']] = credential
                 self.state['credential_tokens'][token_hash(secret)] = credential['id']
                 change.save()
+            if self._page_worker_credential_ids is not None:
+                self._index_worker_credential(self._page_worker_credential_ids, credential['id'], credential)
         answer = {'id': credential['id'], 'project': project_id, 'label': credential['label'],
                   'scopes': list(requested), 'actor': actor, 'secret': secret,
                   'expires_at': now_iso(credential['expires_at']), 'secret_available': True}
@@ -3042,7 +3070,7 @@ class Service:
         with self.store.lock:
             return http_actor_person(self.state, actor)
 
-    def actor_parties(self, actor, project_id=None, full=False):
+    def actor_parties(self, actor, project_id=None, full=False, *, worker_credential_ids=None):
         """The accounts a task actor's work belongs to: its PARTY, as a set.
 
         With the setting off this is ``{actor_person(actor)}`` and nothing else, so every rule
@@ -3068,7 +3096,7 @@ class Service:
         with self.store.lock:
             if not (self.approval_by_another_party or full):
                 return {http_actor_person(self.state, actor)}
-            return full_actor_parties(self.state, actor, project_id)
+            return full_actor_parties(self.state, actor, project_id, worker_credential_ids=worker_credential_ids)
 
     @staticmethod
     def _holds(namespace, name):
@@ -3125,7 +3153,7 @@ class Service:
     # agent on its next request. ``working_directory`` is a free-text hint for the
     # owner's own machine; the server stores it and never reads it, and only the owner
     # (or a superuser) ever receives it in a response.
-    def agent_approves(self, agent_id, project_id, moment=None):
+    def agent_approves(self, agent_id, project_id, moment=None, *, credential_ids=None):
         """Whether a live credential of the agent may approve in the project now: it holds the
         coordinator grant there and its account is a coordinator or an owner (kittrial-5bb.209).
 
@@ -3137,15 +3165,18 @@ class Service:
             # Candidate 1112a: .521's one request moment (``moment``), judged by .560's agent_grant_effective.
             return http_authority.agent_grant_effective(self.state, agent_id, project_id,
                                                         self._expiry_now() if moment is None else moment,
-                                                        self._raw_now())
+                                                        self._raw_now(), credential_ids=credential_ids)
 
-    def agent_review_standing(self, agent_id, project_id, moment=None):
+    def agent_review_standing(self, agent_id, project_id, moment=None, *, credential_ids=None):
         """``(may_review, owner_approves)`` for one agent in one project, from live state.
 
         ``may_review``: a live credential of the agent holds the reviews capability there
         (its scope, capped by its owner's current role). ``owner_approves``: the agent's
         owner can approve in that project. Used to decide which review work an agent is
         shown (kittrial-5bb.115); it grants nothing.
+
+        The page can supply candidate IDs from its roster scan. Their records are
+        resolved under the same lock as the live agent and owner.
         """
         from http_authority import credential_capabilities
         with self.store.lock:
@@ -3159,7 +3190,9 @@ class Service:
             role = self.state.get('memberships', {}).get(project_id, {}).get(owner['id'])
             approves = bool(owner.get('superuser')) or CAP_APPROVE in ROLE_CAPABILITIES.get(role, frozenset())
             moment = self._expiry_now() if moment is None else moment
-            for credential in self.state.get('credentials', {}).values():
+            credentials = (self.state.get('credentials', {}).values() if credential_ids is None
+                           else self._roster_credentials(agent, credential_ids))
+            for credential in credentials:
                 if not isinstance(credential, dict) or credential.get('agent_id') != agent_id or \
                         credential.get('revoked') or credential.get('expires_at', 0) <= moment:
                     continue
@@ -3409,14 +3442,26 @@ class Service:
         return [c for c in self.state['credentials'].values()
                 if c.get('agent_id') == agent['id']]
 
-    def _roster_credential_ids(self, agents):
+    @staticmethod
+    def _index_worker_credential(index, credential_id, credential):
+        actor, project = credential.get('actor'), credential.get('project_id')
+        if isinstance(actor, str) and actor and isinstance(project, str):
+            bucket = http_authority.worker_namespace_key(project, actor)
+            index.setdefault(bucket, []).append(credential_id)
+
+    def _roster_credential_ids(self, agents, *, worker_ids=None):
         """Group identities once for the visible roster while its lock is held."""
         grouped = {agent['id']: [] for agent in agents}
         if grouped:
-            for credential in self.state['credentials'].values():
-                ids = grouped.get(credential.get('agent_id'))
+            for credential_id, credential in self.state['credentials'].items():
+                if not isinstance(credential, dict):
+                    continue
+                agent_id = credential.get('agent_id')
+                ids = grouped.get(agent_id)
                 if ids is not None:
-                    ids.append(credential['id'])
+                    ids.append(credential_id)
+                elif worker_ids is not None and not agent_id:
+                    self._index_worker_credential(worker_ids, credential_id, credential)
         return {agent_id: tuple(ids) for agent_id, ids in grouped.items()}
 
     def _roster_credentials(self, agent, credential_ids):
@@ -4843,21 +4888,25 @@ class Service:
         with self.store.lock:
             return http_authority.other_agent_of_same_person(self.state, agent_id, name)
 
-    def worker_credential_of_same_person(self, agent_id, name, project_id):
+    def worker_credential_of_same_person(self, agent_id, name, project_id, *, worker_credential_ids=None):
         """Whether ``name`` was written under a WORKER CREDENTIAL of the account that owns ``agent_id``
         (kittrial-5bb.519): :func:`http_authority.worker_credential_of_same_person` under the store lock
         (kittrial-5bb.560)."""
         with self.store.lock:
-            return http_authority.worker_credential_of_same_person(self.state, agent_id, name, project_id)
+            return http_authority.worker_credential_of_same_person(
+                self.state, agent_id, name, project_id, worker_credential_ids=worker_credential_ids)
 
-    def by_agent_approval(self, project_id, agent_id, author, assignee, names=None):
+    def by_agent_approval(self, project_id, agent_id, author, assignee, names=None, *, credential_ids=None,
+                          worker_credential_ids=None):
         """``(setting, decision)``: the project's agent-approval setting and
         :func:`http_authority.by_agent_approval` for agent ``agent_id``, read under ONE hold of the
         store lock against the expiry clock (kittrial-5bb.560)."""
         with self.store.lock:
             return (http_authority.agent_approval_mode(self.state, project_id),
                     http_authority.by_agent_approval(self.state, project_id, agent_id, author, assignee,
-                                                     self._expiry_now(), names=names, raw_now=self._raw_now()))
+                                                     self._expiry_now(), names=names, raw_now=self._raw_now(),
+                                                     credential_ids=credential_ids,
+                                                     worker_credential_ids=worker_credential_ids))
 
     def _end_coordinator_grants(self, agent, project_ids, principal, request_id, reason):
         """Delete the agent's coordinator AND release grants in each of ``project_ids``.
@@ -5811,20 +5860,29 @@ class Service:
                 for agent in agents]
 
     def agent_page(self, principal, offset, limit, *, unconfirmed=False, moment=None):
-        """Select a bounded owner-visible page before building credential/card views."""
+        """Select a bounded page and return its credential IDs and worker namespace index."""
         with self.store.lock:
             moment = self._expiry_now() if moment is None else moment
             self._refresh_authority(principal, moment=moment)
             agents = [a for a in self.state['agents'].values()
                       if principal.superuser or a['owner'] == principal.user_id]
             multiple_owners = len({a['owner'] for a in agents}) > 1
-            credential_ids = self._roster_credential_ids(agents)
+            worker_ids = {}
+            credential_ids = self._roster_credential_ids(agents, worker_ids=worker_ids)
+            if self._page_worker_credential_ids is None:
+                self._page_worker_credential_ids = worker_ids
+            elif agents:
+                # Refresh in place so concurrent pages retain the same live index.
+                self._page_worker_credential_ids.clear()
+                self._page_worker_credential_ids.update(worker_ids)
             if unconfirmed:
                 agents = [a for a in agents if self.agent_scopes(
                     a, moment=moment, credentials=self._roster_credentials(a, credential_ids[a['id']]))[1] != 'set']
             agents.sort(key=lambda a: a['id'])
-            items = self._roster_views(agents[offset:offset + limit], principal, credential_ids, moment)
-            return items, len(agents), multiple_owners
+            page = agents[offset:offset + limit]
+            items = self._roster_views(page, principal, credential_ids, moment)
+            page_ids = {agent['id']: credential_ids[agent['id']] for agent in page}
+            return items, len(agents), multiple_owners, page_ids, self._page_worker_credential_ids
 
     def get_agent(self, principal, agent_id, moment=None):
         with self.store.lock:
@@ -6162,8 +6220,14 @@ class Service:
                     'secret_available': False}
 
     def revoke_agent_credential(self, principal, agent_id, credential_id,
-                                request_id=None):
-        """Revoke in memory; the HTTP boundary saves without resurrecting access."""
+                                request_id=None, keep=None):
+        """Revoke in memory; the HTTP boundary saves without resurrecting access.
+
+        ``keep`` (kittrial-5bb.630 r2, codexrev M4): a superseded-key revoke names the newer key it keeps, and it is
+        verified here, under the store lock, before anything changes: this agent's, not this key, not revoked, working
+        now, of the same scope set, and newer. Otherwise 409 and nothing is revoked or audited. Without ``keep`` the
+        revoke is unchanged.
+        """
         if principal is None or principal.via == 'credential':
             raise forbidden('Session authority required to revoke an agent credential')
         with self.store.lock:
@@ -6173,6 +6237,10 @@ class Service:
             if not isinstance(credential, dict) or \
                     credential.get('agent_id') != agent['id']:
                 raise not_found('Credential not found')
+            # codexrev M2 (r2 review): a supplied keep is verified BEFORE the already-revoked no-op, so success on a
+            # guarded revoke always means the kept key held at that moment.
+            if keep is not None:
+                self._require_kept_credential(agent, credential, keep)
             if credential.get('revoked'):
                 # A retry after a failed save can persist the pending revocation,
                 # without claiming another revocation or appending a second event.
@@ -6183,6 +6251,17 @@ class Service:
             self._audit_agent_credential(principal, agent, credential, 'agents.credentials.revoked',
                                          before, request_id)
         return {'id': credential_id, 'agent': agent['id'], 'revoked': True}
+
+    def _require_kept_credential(self, agent, credential, keep):
+        """Refuse (409) unless ``keep`` names a newer working key of the same scopes on the same agent."""
+        kept = self.state['credentials'].get(keep) if isinstance(keep, str) else None
+        ok = (isinstance(kept, dict) and keep != credential.get('id') and kept.get('agent_id') == agent['id']
+              and not kept.get('revoked') and self._credential_live(kept, self._expiry_now())
+              and sorted(kept.get('scopes') or []) == sorted(credential.get('scopes') or [])
+              and isinstance(kept.get('created_at'), str) and isinstance(credential.get('created_at'), str)
+              and kept['created_at'] > credential['created_at'])
+        if not ok:
+            raise conflict('The key to keep is no longer a newer working key of the same scopes; nothing was revoked')
 
     # -- idempotency -----------------------------------------------------------
     def _idempotency_key(self, principal, project_id, route, key):

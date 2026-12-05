@@ -144,6 +144,17 @@ class ClientCase(unittest.TestCase):
         self.assertEqual('session', alex.whoami()['via'])
         alex.logout()
 
+    def test_redeem_reset_accepts_a_login_name_through_the_body_route(self):
+        admin = self.client()
+        admin.login(ADMIN, ADMIN_PASSWORD)
+        created = admin.create_account('alex')
+        issued = admin.issue_reset(created['id'])
+        result = self.client().redeem_reset('ALEX', issued['reset_value'], 'alex-password-1')
+        self.assertEqual({'id': created['id'], 'password_set': True}, result)
+        alex = self.client()
+        alex.login('alex', 'alex-password-1')
+        self.assertEqual(created['id'], alex.whoami()['user']['id'])
+
     def test_integration_check_and_ledger_are_read_only_client_reads(self):
         """kittrial-5bb.383: the check and its step ledger through the copied client and CLI."""
         self.make_user('alex', 'alex-password-1')

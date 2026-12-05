@@ -122,6 +122,7 @@ const elementWithId = (id) => { const el = document.createElement('input'); el.s
   fill(form, { current: 'old', next: 'abcde', confirm: 'abcde' });
   await form.dispatch('submit');
   out.accountFiveCharsCalls = calls.length - before;
+  out.accountFiveCharsMessage = form.querySelector('#account-status').textContent;
 }
 {
   const { form, before } = await accountPage(8);
@@ -147,6 +148,8 @@ async function redeemPage(minimum) {
 {
   const { form, before } = await redeemPage(1);
   out.redeemHintDefault = hintOf(form, 'new_password');
+  out.redeemAccountLabel = form.querySelector('label[for=account]').textContent;
+  out.redeemAccountHint = hintOf(form, 'account');
   fill(form, { account: 'usr_alex', code: 'code', new_password: '', confirm_password: '' });
   await form.dispatch('submit');
   out.redeemEmpty = errorOf(form, 'new_password');

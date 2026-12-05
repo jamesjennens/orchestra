@@ -228,6 +228,40 @@ class TaskFilesRealBdTests(held.Members, fixes.Harness, rb.RealBdLabelAliasTests
         self.assertEqual(size, task_files.blob_size(self.project, digest))
         self.assertTrue(self.backend.files_discard('pp', digest), 'with the lock free it is removed')
 
+    def test_bundle_attachment_contribution_reconciles_after_task_file_withdrawal(self):
+        task = self.claimed('casey')
+        data = b'real-bd bundle attachment bytes'
+        status, record = self.put('casey', task, data, name='revision.bundle', direction='from-worker')
+        self.assertEqual(201, status, record)
+        body = {'operation': 'contribute', 'schema_version': 1,
+                'operation_id': 'task-610-real-bd-contribution', 'previous': None,
+                'supersedes': None, 'repository': 'https://example.org/team/repository.git',
+                'commit': 'a' * 40, 'base_commit': 'b' * 40,
+                'delivery': {'kind': 'bundle', 'attachment': 'revision.bundle',
+                             'sha256': sha(data), 'bytes': len(data)},
+                'summary': 'Real-bd task-file bundle delivery'}
+        route = '%s/%s/reviews' % (self.tasks, task)
+        refused = self.request('POST', route, body, token=self.tokens['casey'],
+                               key='task-610-real-bd-off')
+        self.assertEqual(422, refused.status, refused.data)
+        self.assertIn('contribute delivery attachment', json.dumps(refused.data))
+        self.assertFalse(any('contribution-review-v1' in text for text in self.comments(task)))
+        config_path = self.root / 'deployment.private.json'
+        config = json.loads(config_path.read_text(encoding='utf-8')) if config_path.exists() else {}
+        config['review_workflow_writes'] = True
+        config_path.write_text(json.dumps(config), encoding='utf-8')
+        contributed = self.request('POST', route, body, token=self.tokens['casey'],
+                                   key='task-610-real-bd-first')
+        self.assertEqual(201, contributed.status, contributed.data)
+        withdrawn = self.request('POST', '%s/%s/files/%s/withdraw' % (self.tasks, task, sha(data)),
+                                 {'reason': 'delivery recorded'}, token=self.tokens['casey'])
+        self.assertEqual(200, withdrawn.status, withdrawn.data)
+        retry = self.request('POST', route, body, token=self.tokens['casey'],
+                             key='task-610-real-bd-retry')
+        self.assertEqual(201, retry.status, retry.data)
+        self.assertTrue(retry.data['reconciled'])
+        self.assertEqual(body['delivery'], self.backend.task_delivery_record('pp', task)['delivery'])
+
     def test_withdraw_by_the_author_writes_the_withdrawal_record(self):
         task = self.claimed('casey')
         data = b'my result'

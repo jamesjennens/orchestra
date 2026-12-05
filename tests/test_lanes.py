@@ -139,6 +139,94 @@ class RowTests(unittest.TestCase):
         self.assertEqual(entry['state_age_seconds'], 9000)
         self.assertIn('waiting_too_long', entry['flags'])
 
+    def test_latest_lane_declaration_requires_its_current_holder_checkpoint(self):
+        for newer_record in (None, 'foreign', 'invalid'):
+            with self.subTest(newer_record=newer_record):
+                row = task('t1', A)
+                add_checkpoint(row, 'cp1', '2026-09-15T09:30:00Z')
+                add_lane_state(row, 'ls1', 'cp1', '2026-09-15T09:31:00Z',
+                               state='waiting-on-coordinator', waiting_on='coordinator',
+                               expect_by='2026-09-15T10:30:00Z')
+                add_checkpoint(row, 'cp2', '2026-09-15T11:30:00Z', previous='cp1',
+                               next_action='wait for the coordinator')
+                if newer_record:
+                    due = '2026-09-15T23:00:00Z' if newer_record == 'foreign' else 'bad date'
+                    add_lane_state(row, 'ls2', 'cp2', '2026-09-15T11:31:00Z',
+                                   state='waiting-on-coordinator', waiting_on='coordinator', expect_by=due)
+                    if newer_record == 'foreign':
+                        row['comments'][-1]['author'] = B
+                _, entry = entry_of(board([row, task('t2', B)], scope='own',
+                                          project=PROJECT, operators=[C]), 't1')
+                self.assertEqual(entry['checkpoint'], 'cp2')
+                self.assertEqual(entry['wait_origin_checkpoint'], 'cp1')
+                self.assertIsNone(entry['declared_expect_by'])
+                self.assertEqual(entry['expect_by'], '2026-09-15T10:30:00Z')
+                self.assertIn('expect_by_passed', entry['flags'])
+                other = board([row, task('t2', B)], actor=B, scope='own',
+                              project=PROJECT, operators=[C])
+                self.assertEqual([held['task'] for lane in other['items'] for held in lane['held']], ['t2'])
+
+    def test_unpaired_checkpoint_can_clear_a_wait_and_remains_current(self):
+        row = task('t1', A)
+        add_checkpoint(row, 'cp1', '2026-09-15T09:30:00Z')
+        add_lane_state(row, 'ls1', 'cp1', '2026-09-15T09:31:00Z',
+                       state='waiting-on-coordinator', waiting_on='coordinator',
+                       expect_by='2026-09-15T10:30:00Z')
+        add_checkpoint(row, 'cp2', '2026-09-15T11:30:00Z', previous='cp1')
+
+        _, entry = entry_of(board([row], project=PROJECT, operators=[C]), 't1')
+        self.assertEqual(entry['checkpoint'], 'cp2')
+        self.assertIsNone(entry['wait_origin_checkpoint'])
+        self.assertIsNone(entry['declared_expect_by'])
+        self.assertIsNone(entry['state'])
+        self.assertIsNone(entry['expect_by'])
+        self.assertNotIn('expect_by_passed', entry['flags'])
+
+    def test_latest_holder_checkpoint_wins_over_a_later_record_for_the_origin(self):
+        row = task('t1', A)
+        add_checkpoint(row, 'cp1', '2026-09-15T08:30:00Z')
+        add_lane_state(row, 'ls1', 'cp1', '2026-09-15T08:31:00Z',
+                       state='waiting-on-coordinator', waiting_on='coordinator',
+                       expect_by='2026-09-15T10:30:00Z')
+        add_checkpoint(row, 'cp2', '2026-09-15T11:00:00Z', previous='cp1')
+        add_lane_state(row, 'ls2', 'cp2', '2026-09-15T11:01:00Z',
+                       state='waiting-on-coordinator', waiting_on='coordinator',
+                       expect_by='2026-09-15T23:00:00+00:00')
+        add_lane_state(row, 'ls3', 'cp1', '2026-09-15T11:02:00Z',
+                       state='waiting-on-coordinator', waiting_on='coordinator',
+                       expect_by='2026-09-15T10:30:00Z')
+        _, entry = entry_of(board([row], project=PROJECT, operators=[C]), 't1')
+        self.assertEqual(entry['checkpoint'], 'cp2')
+        self.assertEqual(entry['declared_expect_by'], '2026-09-15T23:00:00+00:00')
+        self.assertEqual(entry['state_since'], '2026-09-15T08:30:00Z')
+        self.assertEqual(entry['expect_by'], '2026-09-15T10:30:00Z')
+
+        row['comments'].append(comment('verdict', 'VERIFIED', C, '2026-09-15T11:30:00Z'))
+        _, answered = entry_of(board([row], project=PROJECT, operators=[C]), 't1')
+        self.assertIsNone(answered['state'])
+        self.assertIsNone(answered['declared_expect_by'])
+        self.assertIsNone(answered['wait_origin_checkpoint'])
+        self.assertNotIn('expect_by_passed', answered['flags'])
+        self.assertNotIn('waiting_too_long', answered['flags'])
+
+    def test_own_job_declaration_keeps_the_existing_episode_clock_and_cap(self):
+        row = task('t1', A)
+        add_checkpoint(row, 'cp1', '2026-09-15T09:00:00Z')
+        add_lane_state(row, 'ls1', 'cp1', '2026-09-15T09:01:00Z',
+                       state='waiting-on-own-job', job='test run')
+        add_checkpoint(row, 'cp2', '2026-09-15T11:00:00Z', previous='cp1')
+        declared = '2026-09-16T12:00:00Z'
+        add_lane_state(row, 'ls2', 'cp2', '2026-09-15T11:01:00Z',
+                       state='waiting-on-own-job', job='test run', expect_by=declared)
+        _, entry = entry_of(board([row], project=PROJECT, operators=[C]), 't1')
+        self.assertEqual(entry['checkpoint'], 'cp2')
+        self.assertEqual(entry['declared_expect_by'], declared)
+        self.assertEqual(entry['expect_by'], declared)
+        self.assertEqual(entry['expect_by_effective'], '2026-09-16T09:00:00Z')
+        self.assertEqual(entry['state_since'], '2026-09-15T09:00:00Z')
+        self.assertIsNone(entry['wait_origin_checkpoint'])
+        self.assertEqual(entry['flags'], [])
+
     def test_whose_move_and_next_actor_come_from_the_one_decision(self):
         # A row injected with a review projection, compared against the same function the
         # work queue uses: the board never re-derives the move.

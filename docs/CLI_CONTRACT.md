@@ -2199,6 +2199,12 @@ downgrading every blocking item (`resolve-item`):
   structured `error.detail: {"review_id": "<id>"}` on both HTTP backends. An exact `operation_id`
   retry of the original `contribute` still reconciles (`201`, `reconciled: true`).
 
+## Bundle delivery fields and diagnostics
+
+A `contribute` bundle delivery has exactly one source: the existing `path` form `{kind,path,sha256}`, or the task-file form `{kind,attachment,sha256}` with optional non-negative integer `bytes`. `attachment` is a 1-128-character plain name of one unique live file on the contribution's own task, not a host path. On a new write the endpoint verifies the task-file journal and the stored blob's size and digest before any native write; history reads validate shape only. `bytes` with `path`, both sources, neither source, or any other nested key (including `branch`) is refused. The top-level `repository` remains required, and a branchless path bundle remains valid. The attachment form is a new record shape gated by `review_workflow_writes`: switch off refuses `contribute delivery attachment` before any native write, and switch on accepts it after the checks above.
+
+An invalid top-level review field set reports `Invalid review workflow fields: missing required field(s): <sorted names>; unknown field(s): <sorted names>`, omitting an empty clause. Nested exact-set helpers use the same named form. Bundle source and type refusals start with `Invalid bundle delivery fields`, `Invalid bundle attachment`, or `Invalid bundle bytes` as applicable.
+
 ## IDs and cursor roles
 
 - **Native task ID**: `task`/`items[].task`/the positional argument to `show`, `brief`,
@@ -2278,8 +2284,9 @@ lists the read-only rounds view's display bounds separately in `rounds_limits`.
 | `review` | `attest` `sha256` / `bytes` | 64-hex digest / a non-negative integer (both optional; a `verified` bundle observation needs the declared digest and a positive byte count) |
 | `review` | `release-hold` `hold` | the record comment id of one OPEN hold |
 | `review` | open `request-review` requests per requester | 10 (project-wide) |
-| `review` | writing a new shape (`withdraw`, `request-review`, `resolve-item`, `decline-review`, `attest`, `hold`, `release-hold`, item `severity`, request-changes `summary`) | refused unless `deployment.private.json` sets `review_workflow_writes` true (`admin.py review-writes on`); readers always understand them |
+| `review` | writing a new shape (`withdraw`, `request-review`, `resolve-item`, `decline-review`, `attest`, `hold`, `release-hold`, item `severity`, request-changes `summary`, bundle task-file `attachment`) | refused unless `deployment.private.json` sets `review_workflow_writes` true (`admin.py review-writes on`); readers always understand them |
 | `review` | `repository`, delivery `remote`, bundle `path` | <= 1000 characters each |
+| `review` | bundle `attachment` | a 1-128-character plain task-file name |
 | `review` | delivery `branch` | <= 300 characters |
 | `review` | item `text`; resolution `reason`, `evidence` | <= 1000 characters each |
 | `review` | whole payload | <= 24 KB canonical bytes |

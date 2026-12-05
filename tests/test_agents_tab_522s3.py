@@ -75,13 +75,14 @@ class R1TheTabIsCalledAgents(unittest.TestCase):
     def test_the_agents_route_still_opens_the_list(self):
         out = observations(self)
         self.assertEqual('agents', out.get('routeName'))
-        self.assertEqual(['Heron', 'Egret', 'Lark'], out.get('defaultNames'))
+        # kittrial-5bb.630: names come back sorted by name (the table's default order is expiry then name); order is not what is pinned.
+        self.assertEqual(['Egret', 'Heron', 'Lark'], out.get('defaultNames'))
 
 
 class R2FiltersInTheQuery(unittest.TestCase):
     def test_each_filter_narrows_the_rows(self):
         f = observations(self).get('filters') or {}
-        self.assertEqual(['Heron', 'Egret'], (f.get('project=beta') or {}).get('names'))
+        self.assertEqual(['Egret', 'Heron'], (f.get('project=beta') or {}).get('names'))
         self.assertEqual(['Heron'], (f.get('online=online') or {}).get('names'))
         # Egret was seen an hour ago; Lark never: both are "not seen recently".
         self.assertEqual(['Egret', 'Lark'], (f.get('online=quiet') or {}).get('names'))
@@ -108,10 +109,10 @@ class R2FiltersInTheQuery(unittest.TestCase):
 
     def test_the_remembered_project_is_the_default_when_the_viewer_holds_it(self):
         out = observations(self)
-        self.assertEqual(['Heron', 'Egret'], out.get('rememberedNames'))
+        self.assertEqual(['Egret', 'Heron'], out.get('rememberedNames'))
         self.assertEqual('Showing: in Beta · change · show all', out.get('rememberedShowing'))
-        self.assertEqual(['Heron', 'Egret', 'Lark'], out.get('rememberedOverriddenNames'))
-        self.assertEqual(['Heron', 'Egret', 'Lark'], out.get('rememberedNotHeldNames'))
+        self.assertEqual(['Egret', 'Heron', 'Lark'], out.get('rememberedOverriddenNames'))
+        self.assertEqual(['Egret', 'Heron', 'Lark'], out.get('rememberedNotHeldNames'))
 
     def test_a_project_switch_carries_no_agents_filter(self):
         out = observations(self)
@@ -135,9 +136,11 @@ class R3TheShowingLine(unittest.TestCase):
     def test_show_all_is_one_write_and_clears_every_filter(self):
         out = observations(self)
         self.assertEqual(1, out.get('showAllWrites'))
-        self.assertEqual({'owner': 'all'}, (out.get('showAllWritten') or {}).get('params'))
+        # kittrial-5bb.636: Owner defaults to All, so show all writes the bare query (it wrote owner=all while Mine
+        # was the default).
+        self.assertEqual({}, (out.get('showAllWritten') or {}).get('params'))
         self.assertIsNone(out.get('showingAfterShowAll'))
-        self.assertEqual(['Heron', 'Egret', 'Lark'], out.get('namesAfterShowAll'))
+        self.assertEqual(['Egret', 'Heron', 'Lark'], out.get('namesAfterShowAll'))
 
 
 class R4OwnerRows(unittest.TestCase):

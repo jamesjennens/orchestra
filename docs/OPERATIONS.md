@@ -1327,7 +1327,7 @@ history](#malformed-structured-history) (`void-record`).
 | `operators list\|add\|remove [ACTOR] [--actor OPERATOR] [--reason TEXT] [--confirm-revoke] [--all-revoked]` | manage the deployment operator allowlist: who may run the operator-gated host commands. `add` refuses an HTTP account or agent id. `remove` needs `--confirm-revoke` and first names the voids, proposal dispositions and settings that change (capped at 5; `--all-revoked` names all). Every real change is recorded in `<runtime>/authority-changes.audit.json`, with `--actor`/`--reason` when they are given (see [the audited list changes](#the-operator-and-verifier-list-changes-are-audited)) | shell access to the coordination host; `deployment.private.json` is the only authority source |
 | `verifiers list\|add\|remove [ACTOR] [--actor OPERATOR] [--reason TEXT] [--confirm-revoke]` | manage the deployment `verifiers` list: actors, other than operators, whose `capability-verify` records readers count as verified. The list is empty by default and grants nothing else. `remove` needs `--confirm-revoke`; the refusal names the capabilities whose verification would change. Every real change is recorded like `operators` (see [the audited list changes](#the-operator-and-verifier-list-changes-are-audited)) | shell access to the coordination host; `deployment.private.json` is the only authority source |
 | `authority-changes` | read-only: the recorded changes of the operator and verifier lists - which list, the actor added or removed, the change, when, and the recorded `--actor`/`--reason` (`null` when the caller gave neither) | none: read-only |
-| `review-writes status\|on\|off --actor OPERATOR` | read or set the per-installation switch that allows **writing** the new review-workflow record shapes (`withdraw`, `request-review`, `resolve-item`, `decline-review`, `attest`, `hold`, `release-hold`, an item `severity`, a request-changes `summary`). Readers in this kit understand those shapes either way; with the switch off (the default) a write of one is refused before any native write. See [Review-workflow write switch](#review-workflow-write-switch) | the deployment operator allowlist, checked before any write; `deployment.private.json` is the only source (there is no environment fallback) |
+| `review-writes status\|on\|off --actor OPERATOR` | read or set the per-installation switch that allows **writing** the new review-workflow record shapes (`withdraw`, `request-review`, `resolve-item`, `decline-review`, `attest`, `hold`, `release-hold`, an item `severity`, a request-changes `summary`, a bundle task-file `attachment`). Readers in this kit understand those shapes either way; with the switch off (the default) a write of one is refused before any native write. See [Review-workflow write switch](#review-workflow-write-switch) | the deployment operator allowlist, checked before any write; `deployment.private.json` is the only source (there is no environment fallback) |
 | `attest-delivery PROJECT --actor VERIFIER --task TASK --bundle FILE --reason TEXT [--verdict verified\|failed\|unknown] [--contribution ID] [--commit SHA] [--base-commit SHA] [--method TEXT] [--operation-id ID]` | a listed verifier's **host** observation of a delivered bundle (kittrial-5bb.10 item 5): authorizes the caller first, then reads the LOCAL bundle file (never following a symlink, requiring a regular git bundle within a stated 2 GiB limit and the bundle signature before hashing, hashing in blocks and bounding `git` with a 60-second timeout), computes its byte count and SHA-256, lists the refs the bundle advertises with `git bundle list-heads`, takes the observed commit from those heads (or `--commit`), and writes the `attest` record from those values, naming the current contribution (or `--contribution`) and the declared base. It never contacts a remote, so it refuses a `remote` delivery. The review kit's `attest` operation itself reads no bundle, computes no hash and runs no git, so this is what makes the observation real. A `verified` record must match the declared delivery exactly; an unreachable remote is recorded as `unknown` on the host review transport. Writing needs the review-writes switch on. `attest`, `hold` and `release-hold` are **host-only**: the web route refuses them with a sentence | the deployment operator allowlist or the `verifiers` list, and never the contribution's author, the task's assignee or a party of either (the party map is read whatever the coordinator rules say; unreadable, names are compared and the answer says parties could not be compared); the review-writes switch for the write |
 | `checkpoint-provenance-writes status\|on\|off --actor OPERATOR` | read or set the per-installation switch that allows **writing** checkpoint provenance and direction dispositions (acknowledge, resolve, supersede). Readers in this kit understand them either way; with the switch off (the default) a checkpoint that asks for them is refused before any native write. See [Checkpoint provenance write switch](#checkpoint-provenance-write-switch) | the deployment operator allowlist, checked before any write; `deployment.private.json` is the only source |
 | `bound-keys-only status\|on\|off --actor OPERATOR [--file AUTHORIZED_KEYS]` | read or set the per-installation setting that **accepts bound keys only**: with it on, the forced command of an `authorized_keys` line refuses a line that names no project or no principal, and `setup-status` reports it. `status` and `on` report `would_be_refused` (the lines of this kit and this root the setting refuses, or would refuse while it is off) and `may_be_refused` with `may_be_refused_more` (the `command=` lines this preview does not decide, at most twenty named), read from `--file` or `~/.ssh/authorized_keys`; `on --without-preview` turns the setting on past the refusal an unreadable or partly-inspected keys file raises. Off is the default and the absent key, so an installation that configures nothing behaves as before. See [Accept bound keys only](#accept-bound-keys-only) | the deployment operator allowlist, checked before any write; `deployment.private.json` is the only source |
@@ -1959,9 +1959,10 @@ silently omits guidance. To roll back:
 ### Review-workflow write switch
 
 kittrial-5bb.94 adds review-workflow records (`withdraw`, `request-review`,
-`resolve-item`, `decline-review`, an item `severity`, a request-changes `summary`) and
-kittrial-5bb.10 adds `attest`, `hold` and `release-hold`
-that a kit built before those changes refuses: it meets an unknown `operation` value
+`resolve-item`, `decline-review`, an item `severity`, a request-changes `summary`),
+kittrial-5bb.10 adds `attest`, `hold` and `release-hold`, and kittrial-5bb.610 adds
+a bundle task-file `attachment` to a contribution. A kit built before those changes
+refuses these shapes: it meets an unknown `operation` value
 or an unexpected field inside a task's `Kind: contribution-review-v1` chain, fails
 closed on that task with `Malformed contribution-review history; operator
 reconciliation required`, and refuses every review write on it. The kit that ships
@@ -2044,6 +2045,22 @@ kit leaves every task that carries a new shape unreadable (the same fail-closed
 hazard as the `assignee_at_approval` snapshot): reconcile with
 `admin.py void-record` on each affected record, or stay forward. Turning the switch
 off again does not remove records already written; it only stops new ones.
+
+### Bundle task-file attachments: readers first (kittrial-5bb.610)
+
+A contribution whose delivery names a task-file `attachment` adds a field that kits
+before kittrial-5bb.610 cannot read in the `Kind: contribution-review-v1` chain. It is
+covered by the same `review_workflow_writes` switch as the shapes above: with the switch
+off, a new attachment contribution is refused by name before any native write, so an
+older reader can still read the task's existing review chain. With it on, the endpoint
+verifies the task-file journal and the blob's size and digest before writing the record.
+
+**Upgrade every reader first:** the web service and every lane kit that reads review
+history. Leave the switch off while a rollback below this release must remain possible.
+After any attachment record exists, rollback below this release breaks that task's whole
+review history; the old reader fails closed rather than presenting a partial chain. Stay
+on a kit that understands attachments or reconcile the affected records as described
+above. Turning the switch off does not remove an existing record.
 
 ### The approval basis field: release order and rollback (kittrial-5bb.515)
 
@@ -3475,6 +3492,9 @@ such a file by hand is equally safe: it is a temporary, never a record.
 
 Local checks: `python -m unittest discover -s tests -v`.
 
+The [native bd test inventory](REAL_BD_TESTS.md) lists the test targets skipped
+without the native tracker and gives the koopa operator's command to run them.
+
 Create two disposable projects and run the integration suite with an unused restore destination:
 
 ```sh
@@ -4011,4 +4031,7 @@ coverage rules continue to govern lifecycle changes.
 
 - **Shared fail-visible reporting across `work lanes` and `waiting` (kittrial-5bb.613):** When a single task holds a comment with an unparseable `created_at` or a missing comment `id`, neither `work lanes` nor `waiting` / `waiting --metrics` fails the whole project read. Both surfaces use the same flag (`waits-unreadable`) and sanitized reason (`<task> comment <cid>: created_at is not ISO-8601` or `<task>: waits could not be read`, one printable line <=240 chars, never emitting the raw malformed timestamp). On `waiting` and `waiting --metrics`, unreadable tasks appear in the additive top-level `unreadable` list (`unreadable_count`, each entry carrying `task`, `title`, `status`, `lane`, `actor`, `flags`, and `waits_unreadable_reason`) outside `items`, `total`, `silent`, and metrics buckets; `waiting` excludes closed tasks while `waiting --metrics` includes closed tasks in `unreadable` because daily metrics span closed episodes. `own` scope sees only its own tasks (not broken tasks held by another lane), `--on-me` surfaces them to coordinators, the lane's owner, and the holder, `--all`/`--metrics` show all in scope, and `--role coordinator` shows them while other roles return `[]`.
 
+## Native `bd` environment and `git >= 2.31` (`beads.role`)
+
+`native.bd_env` sets `beads.role=maintainer` via `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_*` / `GIT_CONFIG_VALUE_*` narrowly on `bd` subprocesses (leaving `admin.environment` untouched) to suppress the beads 1.2.2 `beads.role` stderr warning. Because `git` ignores `GIT_CONFIG_COUNT` prior to `git 2.31`, `native.bd_env` runs a cached `git --version` probe once per resolved `git` path per process (2 s timeout on Linux; on Windows a wrapper spawning a grandchild holding pipes can outlast the timeout; never run on early-return paths where `GIT_CONFIG_COUNT` is malformed/negative or `beads.role` is already set) and writes one warning line to process `sys.stderr` if the resolved `git` banner reports `< 2.31` (silently ignored if `sys.stderr` is `None` or closed). The warning is never placed into a structured reply's `stderr` field: operators see it directly on `admin.py` and in the HTTP service journal, whereas on the SSH endpoint `client.py` drops raw endpoint process stderr on success and shows its first 1,000 characters on failure. On hosts with `git < 2.31`, upgrade `git` to `>= 2.31` or set `git config --global beads.role maintainer` for the runtime's `HOME`. Missing `git`, timeouts, or unparseable version output cache `unknown` and stay silent so `bd` is never stalled or failed.
 

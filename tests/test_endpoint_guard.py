@@ -338,8 +338,13 @@ class NativeLabelResolutionTests(unittest.TestCase):
                                'created_at': '2026-10-02T00:00:00Z',
                                'text': 'Kind: requirement-acceptance-v1\n{"id": "pp-req.1"}'}]}]
         writes = []
+        exports = []
 
         def run(argv, **kwargs):
+            if 'export' in argv:
+                exports.append(list(argv))
+                return _Proc(0, '\n'.join(json.dumps(row) for row in
+                                          rows + [{'id': 'pp-other', 'assignee': 'lane-b'}]))
             if 'show' in argv:
                 tokens = [token for token in argv[argv.index('show') + 1:]
                           if not token.startswith('--')]
@@ -357,6 +362,7 @@ class NativeLabelResolutionTests(unittest.TestCase):
                                                       'action': 'bd', 'args': args})
                 self.assertEqual(answer['returncode'], 0, answer.get('stderr'))
         self.assertEqual(len(writes), 5)
+        self.assertEqual(len(exports), 1)
 
     def test_status_guard_reads_every_target_in_one_native_read(self):
         # kittrial-5bb.92 review item 1: keep the read-before-write to one read per
@@ -597,6 +603,90 @@ class EndpointSingleDispatchTests(_EndpointRootMixin, unittest.TestCase):
             result = self.execute('requirement', {'operation_id': 'r1'})
         self.assertEqual(len(calls), 1)
         self.assertEqual(self.out(result)['id'], 'r1')
+
+
+@unittest.skipIf(endpoint is None, 'endpoint imports fcntl (POSIX-only)')
+class EndpointAssignmentTargetTests(_EndpointRootMixin, unittest.TestCase):
+    def test_raw_update_without_a_target_or_with_a_clear_skips_roster_and_export(self):
+        row = {'id': 'pp-1', 'title': 'Fixture task', 'issue_type': 'task',
+               'status': 'open', 'assignee': 'fixture-worker', 'labels': [], 'comments': []}
+        with mock.patch.object(endpoint, '_assignment_rosters') as roster, \
+             mock.patch.object(endpoint, '_assignee_export_rows', return_value=[]) as export, \
+             mock.patch.object(endpoint.subprocess, 'run', _rows_run([row])):
+            for options in (['--description', 'Updated description'], ['--assignee', ''],
+                            ['--assignee='], ['-a', ''], ['-a='], ['-qa=']):
+                with self.subTest(options=options):
+                    reply = self.bd(['update', 'pp-1', *options])
+                    self.assertEqual(0, reply['returncode'], reply)
+            roster.assert_not_called()
+            export.assert_not_called()
+
+    def test_lifecycle_row_refusals_precede_an_unreadable_assignee_roster(self):
+        event = {'id': 'pp-event', 'title': 'State change: deployed → failed',
+                 'description': 'Set deployed to failed', 'issue_type': 'event',
+                 'status': 'open', 'labels': [], 'comments': []}
+        with mock.patch.object(endpoint, '_assignment_rosters', return_value=([], None)) as roster, \
+             mock.patch.object(endpoint, '_assignee_export_rows', return_value=[]) as export, \
+             mock.patch.object(endpoint.subprocess, 'run', _rows_run([event])):
+            for args, reason in (
+                    (['update', event['id'], '--assignee=unknown-worker'], 'editing a lifecycle event'),
+                    (['update', event['id'], '-a', 'agent_0123456789abcdef'], 'editing a lifecycle event'),
+                    (['create', 'fixture child', '--parent', event['id'], '-a=unknown-worker'],
+                     'linking a new row to a lifecycle event')):
+                with self.subTest(args=args), self.assertRaisesRegex(ValueError, reason):
+                    self.bd(args)
+            roster.assert_not_called()
+            export.assert_not_called()
+
+    def test_assignment_with_unreadable_deployment_keeps_the_roster_error(self):
+        marker = self.root / 'deployment.private.json'
+        fault = PermissionError(13, 'Permission denied', str(marker))
+        with mock.patch.object(endpoint, 'configured_operators', side_effect=fault), \
+             mock.patch('admin.resolve_http_state_path', side_effect=fault), \
+             mock.patch.object(endpoint.subprocess, 'run') as run:
+            with self.assertRaisesRegex(ValueError, 'the web roster could not be read') as refused:
+                self.bd(['update', 'pp-1', '--assignee=unknown-worker'])
+            self.assertNotIn(str(marker), str(refused.exception))
+            run.assert_not_called()
+
+    def test_disabled_agent_still_counts_as_a_display_name_collision(self):
+        import assignee_names
+
+        enabled = 'agent_1111111111111111'
+        disabled = 'agent_2222222222222222'
+        name = 'Shared agent name'
+        state = {'memberships': {'pp': {'owner-one': 'contributor', 'owner-two': 'contributor'}},
+                 'agents': {enabled: {'name': name, 'owner': 'owner-one', 'projects': ['pp'], 'enabled': True},
+                            disabled: {'name': name, 'owner': 'owner-two', 'projects': ['pp'], 'enabled': False}}}
+        entries = endpoint._assignee_identity_entries('pp', {}, state, include_ineligible=True)
+        index = assignee_names.index(entries)
+        with self.assertRaisesRegex(assignee_names.NameRefusal, 'More than one actor') as refused:
+            assignee_names.resolve(name, index)
+        self.assertIn(enabled, str(refused.exception))
+        self.assertIn(disabled, str(refused.exception))
+
+    def test_damaged_deployment_fails_closed_before_a_roster_fallback(self):
+        from task_assignment import AssignmentError
+
+        marker = self.root / 'deployment.private.json'
+        marker.write_text('invalid deployment document', encoding='utf-8')
+        with mock.patch('http_authority.read_state') as read:
+            with self.assertRaisesRegex(AssignmentError, 'the web roster could not be read') as refused:
+                endpoint._assignment_rosters(self.root, self.root / 'projects' / 'pp', None)
+        self.assertEqual(503, refused.exception.status)
+        self.assertNotIn(str(marker), str(refused.exception))
+        read.assert_not_called()
+
+    def test_known_http_id_in_history_requires_a_live_roster(self):
+        from task_assignment import AssignmentError
+
+        actor = 'agent_0123456789abcdef'
+        args = ['update', 'pp-1', '--assignee=' + actor]
+        with mock.patch.object(endpoint, '_assignment_rosters', return_value=([], None)), \
+             mock.patch.object(endpoint, '_assignee_export_rows', return_value=[{'assignee': actor}]):
+            with self.assertRaisesRegex(AssignmentError, 'the web roster could not be read') as refused:
+                endpoint._resolved_bd_assignee(self.root, self.root / 'projects' / 'pp', None, args)
+        self.assertEqual(503, refused.exception.status)
 
 
 @unittest.skipIf(endpoint is None, 'endpoint imports fcntl (POSIX-only)')

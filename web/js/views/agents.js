@@ -7,6 +7,7 @@ import * as setupText from '../agentSetup.js';
 import { expiryLine, extensionButton } from '../credentialLifetime.js';
 import { SESSION_IDLE_WARNING_EVENT } from '../api.js';
 import { historyPanel } from '../agentHistory.js';
+import { loadAllAgents, supersededKeys, newestWorkingKeys, revokeOrder, extendTargets, runBatch, sortAgents, soonestExpiry, isoOf, revokeSelection } from '../agentsBulk.js';
 
 export const ATTENTION = {
   feedback: ['Has feedback to act on', 'warn'],
@@ -95,6 +96,9 @@ export const ONLINE_MINUTES = 15;
 export const AGENT_FILTER_KEYS = ['project', 'owner', 'role', 'online', 'notin'];
 export const ownsProject = (project) => Boolean(project) && ['owner', 'superuser'].includes(project.role);
 const ALL = 'all';
+// The route's own maximum page (MAX_PAGE, http_service.py; a larger limit is refused 422): 14 agents, or 100, are on
+// one page (kittrial-5bb.636). The route's cap is not raised.
+export const AGENT_PAGE = 100;
 const projectIdsOf = (raw) => (raw.projects || []).map((p) => (typeof p === 'string' ? p : p && p.id)).filter(Boolean);
 // Online: last_seen_at within ONLINE_MINUTES of `now`. No last_seen_at, or one that cannot be read, is not online.
 export function isOnline(raw, now = Date.now()) {
@@ -112,7 +116,8 @@ export function roleIn(raw, pid, { inProject } = {}) {
   if (Array.isArray(raw.coordinates) && raw.coordinates.some((c) => c && c.project === pid)) return 'coordinator';
   return 'member';
 }
-// The filters, read from the page's query. A key that is absent takes its default: owner `mine`, project the
+// The filters, read from the page's query. A key that is absent takes its default: owner `all` (every agent the
+// server returned for the caller; kittrial-5bb.636 — Mine hid other owners' agents with no visible way to them), project the
 // remembered project when the viewer still holds it, the rest `all`. An explicit `project=all` overrides the
 // remembered one, so "show all" survives a reload.
 export function readAgentFilters(query, { remembered = null, held = [] } = {}) {
@@ -120,16 +125,25 @@ export function readAgentFilters(query, { remembered = null, held = [] } = {}) {
   const project = get('project') || (remembered && held.includes(remembered) ? remembered : ALL);
   const role = ['coordinator', 'member'].includes(get('role')) ? get('role') : ALL;
   const online = ['online', 'quiet'].includes(get('online')) ? get('online') : ALL;
-  return { project, owner: get('owner') || 'mine', role, online, notin: get('notin') === '1' };
+  const status = STATUSES.includes(get('status')) ? get('status') : ALL;
+  return { project, owner: get('owner') || ALL, role, online, notin: get('notin') === '1', kind: get('kind') || ALL, status };
 }
+// kittrial-5bb.630 J3: what an agent runs in, as its card says it (the tool, or 'Agent'); its status, the attention
+// state the card shows, or Disabled.
+export const kindOf = (a) => (a && typeof a.tool === 'string' && a.tool.trim()) || 'Agent';
+export const STATUSES = [...Object.keys(ATTENTION), 'disabled'];
+const statusMatches = (a, status) => (status === 'disabled' ? a.enabled === false : attentionOf(a) === status);
+const statusLabel = (status) => (status === 'disabled' ? 'Disabled' : ATTENTION[status][0]);
 // The query that says the filters again: only what a reload needs, so an unfiltered page has a bare /agents.
 export function agentFilterQuery(f, { remembered = null } = {}) {
   const q = {};
   if (f.project !== ALL || remembered) q.project = f.project;
-  if (f.owner !== 'mine') q.owner = f.owner;
+  if (f.owner !== ALL) q.owner = f.owner;
   if (f.project !== ALL && f.role !== ALL) q.role = f.role;
   if (f.online !== ALL) q.online = f.online;
   if (f.project !== ALL && f.notin) q.notin = '1';
+  if (f.kind && f.kind !== ALL) q.kind = f.kind;
+  if (f.status && f.status !== ALL) q.status = f.status;
   return q;
 }
 // Each filter on its own row set. `ownerShown` is false where the Owner choice is not offered (one owner, not a
@@ -147,6 +161,8 @@ export function filterAgents(items, f, { me, ownerShown = true, now = Date.now()
     }
     if (f.online === 'online' && !isOnline(a, now)) return false;
     if (f.online === 'quiet' && isOnline(a, now)) return false;
+    if (f.kind && f.kind !== ALL && kindOf(a) !== f.kind) return false;
+    if (f.status && f.status !== ALL && !statusMatches(a, f.status)) return false;
     return true;
   });
 }
@@ -157,7 +173,9 @@ export function projectOnlyRows(projectRows, loadedIds, f, { me, now = Date.now(
   return (projectRows || []).filter((a) => a && !loadedIds.has(a.id) && !(me && ownerId(a) === me.id)
     && (f.owner === ALL || f.owner === 'mine' || ownerId(a) === f.owner)
     && (f.role === ALL || roleIn(a, f.project, { inProject: true }) === f.role)
-    && (f.online === ALL || (f.online === 'online') === isOnline(a, now)));
+    && (f.online === ALL || (f.online === 'online') === isOnline(a, now))
+    && (!f.kind || f.kind === ALL || kindOf(a) === f.kind)
+    && (!f.status || f.status === ALL || statusMatches(a, f.status)));
 }
 // The words of the "Showing" line, one per filter that narrows the list; empty when nothing narrows it.
 export function showingParts(f, { me, ownerShown = true, projectName = (pid) => pid, ownerName = (uid) => uid } = {}) {
@@ -171,6 +189,8 @@ export function showingParts(f, { me, ownerShown = true, projectName = (pid) => 
   }
   if (f.online === 'online') parts.push(`seen in the last ${ONLINE_MINUTES} minutes`);
   if (f.online === 'quiet') parts.push('not seen recently');
+  if (f.kind && f.kind !== ALL) parts.push('running in ' + f.kind);
+  if (f.status && f.status !== ALL) parts.push('status: ' + statusLabel(f.status));
   return parts;
 }
 // R6 (the one-route rule): adding an agent to a project, from this page's "Add to <project>" or its projects form,
@@ -389,7 +409,8 @@ export async function list(ctx) {
   let unconfirmedOnly = false;
   let cursor = null;
   // kittrial-5bb.522 slice 3: the filters live in the page's query (ctx.setQuery, slice 1's mechanism), so a
-  // filtered list survives a reload and Back; the Owner choice extends the old Mine/All (default Mine).
+  // filtered list survives a reload and Back; the Owner choice extends the old Mine/All (default All since
+  // kittrial-5bb.636).
   const view = typeof ctx.currentView === 'function' ? ctx.currentView() : null;
   const remembered = typeof ctx.rememberedProject === 'function' ? ctx.rememberedProject() : null;
   const projectById = (pid) => (ctx.projects || []).find((p) => p.id === pid) || null;
@@ -443,6 +464,9 @@ export async function list(ctx) {
   }
   function filtersRow() {
     const pids = [...new Set(loaded.items.flatMap(projectIdsOf).concat(f.project !== ALL ? [f.project] : []))];
+    // J3: the choices are what the loaded agents have (and the one chosen, so a reload never loses it).
+    const kinds = [...new Set(loaded.items.map(kindOf).concat(f.kind !== ALL ? [f.kind] : []))].sort((x, y) => x.localeCompare(y));
+    const statuses = STATUSES.filter((s) => s === f.status || loaded.items.some((a) => statusMatches(a, s)));
     const name = (pid) => (projectById(pid) || {}).name || pid;
     const chosen = f.project !== ALL ? projectById(f.project) : null;
     const select = (key, label, options, value) => h('label', { class: 'filter-choice' }, h('span', { class: 'small muted' }, label),
@@ -452,6 +476,8 @@ export async function list(ctx) {
       select('project', 'Project', [[ALL, 'Every project'], ...pids.map((pid) => [pid, name(pid)])], f.project),
       f.project !== ALL ? select('role', 'Role here', [[ALL, 'Any'], ['coordinator', 'Coordinator grant'], ['member', 'Member without a grant']], f.role) : null,
       select('online', 'Online', [[ALL, 'Any'], ['online', `Seen in the last ${ONLINE_MINUTES} minutes`], ['quiet', 'Not seen recently']], f.online),
+      select('kind', 'Runs in', [[ALL, 'Any'], ...kinds.map((k) => [k, k])], f.kind),
+      select('status', 'Status', [[ALL, 'Any'], ...statuses.map((s) => [s, statusLabel(s)])], f.status),
       chosen && !chosen.archived ? h('label', { class: 'check' }, h('input', { type: 'checkbox', 'data-agent-filter': 'notin', checked: f.notin ? true : null,
         onchange: (event) => setFilters({ notin: event.target.checked }) }), `Include my agents not in ${chosen.name || f.project}`) : null);
     return filtersEl;
@@ -464,7 +490,7 @@ export async function list(ctx) {
         const first = filtersEl && filtersEl.querySelector('select');
         if (first && typeof first.focus === 'function') first.focus();
       } }, 'change'), ' · ',
-      h('button', { type: 'button', class: 'link', 'data-action': 'show-all', onclick: () => setFilters({ owner: ALL, project: ALL, role: ALL, online: ALL, notin: false }) }, 'show all'));
+      h('button', { type: 'button', class: 'link', 'data-action': 'show-all', onclick: () => setFilters({ owner: ALL, project: ALL, role: ALL, online: ALL, notin: false, kind: ALL, status: ALL }) }, 'show all'));
   }
   const inLine = (a) => {
     const role = roleIn(a, f.project);
@@ -517,10 +543,14 @@ export async function list(ctx) {
     const audit = Boolean(unconfirmedOnly && ctx.me && ctx.me.superuser);
     const base = filterAgents(loaded.items, f, { me: ctx.me, ownerShown: !audit && mineShown() });
     if (!searchText.trim()) return base;
-    return base.filter((a) => matchesEntityFilter(searchText, {
-      names: [a.display_name, a.name, a.owner_display_name, a.owner_name],
+    return base.filter((a) => searchMatch(a, searchText));
+  }
+  // kittrial-5bb.630 (C8): the search matches name, owner and machine, the machine only on rows that show it.
+  function searchMatch(a, text) {
+    return matchesEntityFilter(text, {
+      names: [a.display_name, a.name, a.owner_display_name, a.owner_name, ownedBy(ctx, a) ? presentText(a.machine) : null],
       ids: [a.id, ownerId(a)],
-    }));
+    });
   }
   function mineShown() {
     return Boolean(ctx.me && loaded.items.length && (ctx.me.superuser || loaded.multipleOwners));
@@ -556,41 +586,309 @@ export async function list(ctx) {
       previous.length = 0;
       load();
     } }), 'Show agents with inferred or unknown scopes') : null);
+  // kittrial-5bb.630: one table of every agent the caller may read (the whole list, by the same paged route).
+  // Sorting, search and the filters work on the loaded rows. An agent's details open in one side panel (J2): the
+  // table is not rebuilt and no row grows, so the list keeps its place; closing puts the scroll and the focus back.
+  // The panel is built on open and its history is read then (cached for the page's life). A row that needs
+  // attention is marked, and nothing opens by itself. Bulk actions go one key at a time through the existing extend
+  // and revoke routes.
+  let panelId = null;
+  let panelFor = null;
+  let panelScroll = 0;
+  let panelClose = null;
+  const panelHost = h('div', { 'data-agent-panel-host': '', hidden: true });
+  const rowParts = new Map();
+  const historyCache = new Map();
+  const selected = new Set();
+  let sort = { column: 'expires', direction: 'ascending' };
+  let bulkReport = null;
+  const SORT_COLUMNS = [['name', 'Name'], ['owner', 'Owner'], ['projects', 'Projects / role'], ['machine', 'Machine'],
+    ['seen', 'Last seen'], ['expires', 'Expires'], ['keys', 'Keys'], ['state', 'State']];
+  const keysManaged = (a) => manages(ctx, a);
+  const historyOf = (aid) => {
+    if (!historyCache.has(aid)) historyCache.set(aid, ctx.api.agentHistory(aid).catch((error) => { historyCache.delete(aid); throw error; }));
+    return historyCache.get(aid);
+  };
+  function hiddenReasons(shown) {
+    // Each active narrowing, with how many rows it alone hides, and its one-click clear.
+    const audit = Boolean(unconfirmedOnly && ctx.me && ctx.me.superuser);
+    const ownerShown = !audit && mineShown();
+    const count = (g, text) => {
+      const base = filterAgents(loaded.items, g, { me: ctx.me, ownerShown });
+      return (text.trim() ? base.filter((a) => searchMatch(a, text)) : base).length;
+    };
+    const out = [];
+    const reason = (label, without, clear) => { const n = count(without.f, without.text) - shown.length; if (n > 0) out.push({ label, n, clear }); };
+    if (ownerShown && f.owner !== ALL) reason(`the Owner filter (${f.owner === 'mine' ? 'Mine' : ownerNameOf(f.owner)})`, { f: { ...f, owner: ALL }, text: searchText }, () => setFilters({ owner: ALL }));
+    if (f.project !== ALL) reason(`the Project filter (${(projectById(f.project) || {}).name || f.project})`, { f: { ...f, project: ALL, role: ALL }, text: searchText }, () => setFilters({ project: ALL, role: ALL }));
+    if (f.project !== ALL && f.role !== ALL) reason('the Role filter', { f: { ...f, role: ALL }, text: searchText }, () => setFilters({ role: ALL }));
+    if (f.online !== ALL) reason('the Online filter', { f: { ...f, online: ALL }, text: searchText }, () => setFilters({ online: ALL }));
+    if (f.kind !== ALL) reason(`the Runs in filter (${f.kind})`, { f: { ...f, kind: ALL }, text: searchText }, () => setFilters({ kind: ALL }));
+    if (f.status !== ALL) reason(`the Status filter (${statusLabel(f.status)})`, { f: { ...f, status: ALL }, text: searchText }, () => setFilters({ status: ALL }));
+    if (searchText.trim()) reason('the search', { f, text: '' }, () => { searchText = ''; searchInput.value = ''; if (lastData) renderLoaded(lastData); });
+    return out;
+  }
+  function countLine(data, shown, where) {
+    const total = loaded.items.length;
+    const reasons = hiddenReasons(shown);
+    const parts = [h('span', { class: 'small', 'data-agent-count': where },
+      shown.length === total ? `${total} ${total === 1 ? 'agent' : 'agents'}` : `${shown.length} of ${total} agents shown`)];
+    for (const r of reasons) parts.push(h('span', { class: 'small muted', 'data-hidden-by': r.label }, ` · ${r.n} hidden by ${r.label} · `),
+      h('button', { type: 'button', class: 'link', 'data-action': 'clear-narrowing', onclick: r.clear }, 'Show all'));
+    if (data.clipped) parts.push(h('span', { class: 'small muted', 'data-list-clipped': '' }, ` · only the first ${loaded.items.length} agents were read`));
+    else if (data.short) parts.push(h('span', { class: 'small muted', 'data-list-short': '' }, ` · the server counted ${data.total}; reload to read the rest`));
+    return h('div', { class: 'copy-row', 'data-agent-pages': where }, ...parts);
+  }
+  function accountNote() {
+    if (!ctx.me || ctx.me.superuser) return null;
+    const me = ctx.me.display_name || ctx.me.username || 'this account';
+    return h('p', { class: 'small muted', 'data-account-note': '' }, `Only agents owned by ${me} are listed. Agents owned by another account appear when you sign in as that account; a site admin sees all agents.`);
+  }
+  function sortHeader(column, label) {
+    const active = sort.column === column;
+    return h('th', { scope: 'col', class: 'col-' + column, 'aria-sort': active ? sort.direction : 'none' },
+      h('button', { type: 'button', class: 'link', 'data-sort': column, onclick: () => {
+        sort = active ? { column, direction: sort.direction === 'ascending' ? 'descending' : 'ascending' } : { column, direction: 'ascending' };
+        if (lastData) renderLoaded(lastData);
+      } }, label));
+  }
+  function expiresCell(a) {
+    const soonest = soonestExpiry(a);
+    if (soonest === null) return h('td', { class: 'col-expires', 'data-label': 'Expires' }, '—');
+    const warn = credentialsOf(a).some((c) => c.expires_soon && works(c));
+    return h('td', { class: 'col-expires', 'data-label': 'Expires' }, time(new Date(soonest).toISOString()), warn ? [' ', h('span', { class: 'chip warn', 'data-expires-soon': a.id }, 'soon')] : null);
+  }
+  function keysCell(a) {
+    const working = credentialsOf(a).filter(works).length;
+    const old = supersededKeys(a).length;
+    return h('td', { class: 'col-keys', 'data-label': 'Keys' }, String(working), old ? h('span', { class: 'small muted', 'data-old-keys-count': a.id }, ` +${old} old`) : null);
+  }
+  function projectsCell(a) {
+    const names = projectIdsOf(a).map((pid) => (projectById(pid) || {}).name || pid);
+    const role = f.project !== ALL ? roleIn(a, f.project) : null;
+    return h('td', { class: 'col-projects', 'data-label': 'Projects' }, names.length ? names.join(', ') : '—', role ? h('div', { class: 'small muted' }, role === 'coordinator' ? 'coordinator here' : 'member here') : null);
+  }
+  const needsAttention = (a) => needsDetails(a) || pendingReleases.has(a.id);
+  const rowClass = (a) => [panelId === a.id ? 'open' : null, needsAttention(a) ? 'needs-attention' : null].filter(Boolean).join(' ') || null;
+  function agentRow(a) {
+    const open = panelId === a.id;
+    const tick = keysManaged(a) ? h('input', { type: 'checkbox', 'aria-label': 'Select ' + (a.display_name || a.name), 'data-select': a.id,
+      checked: selected.has(a.id) ? true : null, onchange: (event) => { if (event.target.checked) selected.add(a.id); else selected.delete(a.id); if (lastData) renderLoaded(lastData); } }) : null;
+    const button = h('button', { type: 'button', class: 'link', 'aria-expanded': String(open), 'aria-controls': 'agent-panel', 'data-open-row': a.id,
+      onclick: () => (panelId === a.id ? closePanel() : openPanel(a.id)) }, a.display_name || a.name);
+    const row = h('tr', { 'data-agent': a.id, class: rowClass(a), 'data-needs-attention': needsAttention(a) ? a.id : null },
+      h('td', { class: 'col-select' }, tick),
+      h('td', { class: 'col-name' }, button, needsAttention(a) ? h('span', { class: 'visually-hidden' }, ' (needs attention)') : null,
+        a.tool ? h('div', { class: 'small muted' }, a.tool) : null),
+      h('td', { class: 'col-owner', 'data-label': 'Owner', title: ownerId(a) || '' }, a.owner_display_name || a.owner_name || ownerId(a) || '—'),
+      projectsCell(a),
+      h('td', { class: 'col-machine', 'data-label': 'Machine' }, ownedBy(ctx, a) && presentText(a.machine) ? h('bdi', null, shownText(presentText(a.machine))) : '—'),
+      h('td', { class: 'col-seen', 'data-label': 'Last seen', title: a.last_seen_at || '' }, a.last_seen_at ? time(a.last_seen_at) : 'never'),
+      expiresCell(a), keysCell(a),
+      h('td', { class: 'col-state', 'data-label': 'State' }, attentionChip(attentionOf(a)), a.enabled === false ? [' ', h('span', { class: 'chip' }, 'Disabled')] : null));
+    rowParts.set(a.id, { row, button, agent: a });
+    return row;
+  }
+  function oldKeysBlock(a) {
+    const entries = supersededKeys(a);
+    if (!entries.length) return null;
+    // What the reader saw and ticked (codexrev M2): the batch is limited to it (revokeSelection).
+    const shown = new Map(entries.map((e) => [e.credential.id, { checked: e.ticked, explicit: false, inUse: e.inUse }]));
+    const line = (e) => h('li', { 'data-old-key': e.credential.id, 'data-old-kind': e.kind },
+      keysManaged(a) ? h('input', { type: 'checkbox', 'aria-label': 'Revoke ' + e.credential.id, 'data-old-key-tick': e.credential.id, checked: e.ticked ? true : null,
+        onchange: (event) => Object.assign(shown.get(e.credential.id), { checked: event.target.checked, explicit: true }) }) : null, ' ',
+      h('code', null, e.credential.id), ' · created ', e.credential.created_at ? time(e.credential.created_at) : 'unknown',
+      ' · last used ', isoOf(e.credential.last_used) ? time(isoOf(e.credential.last_used)) : 'never',
+      // time() returns a <time> element: it goes in as a child, never into a template string (Neon SHOULD-1).
+      ' · ', e.kind === 'a' ? 'no longer works' : ['expires ', e.credential.expires_at ? time(e.credential.expires_at) : 'unknown'],
+      e.inUse ? h('span', { class: 'chip warn', 'data-in-use': e.credential.id }, ' in use (last used ', time(isoOf(e.credential.last_used)), ')') : null);
+    return h('details', { class: 'deliver', 'data-old-keys': a.id }, h('summary', null, `${entries.length} old ${entries.length === 1 ? 'key' : 'keys'}`),
+      h('ul', { class: 'open-items' }, entries.map(line)),
+      keysManaged(a) ? h('button', { type: 'button', 'data-action': 'revoke-old-keys', onclick: (event) => revokeOld(a, shown, event.currentTarget) }, 'Revoke old keys') : null);
+  }
+  function panel(a) {
+    // Built only when it opens: the cost of the page does not grow with every agent's details. Every open is the
+    // reader's, so the history is read at once (and kept for the page's life).
+    const name = a.display_name || a.name;
+    const history = manages(ctx, a) ? historyPanel(() => historyOf(a.id), { open: true }) : null;
+    return h('aside', { class: 'agent-panel', id: 'agent-panel', role: 'region', 'aria-label': `Details of ${name}`, 'data-agent-panel': a.id,
+      onkeydown: (event) => { if (event.key === 'Escape') { if (typeof event.preventDefault === 'function') event.preventDefault(); closePanel(); } } },
+      h('div', { class: 'agent-panel-head' }, h('h2', { class: 'small' }, name),
+        panelClose = h('button', { type: 'button', class: 'ghost', 'data-action': 'close-panel', 'aria-label': `Close the details of ${name}`, onclick: () => closePanel() }, 'Close')),
+      h('div', { class: 'stack', 'data-agent': a.id }, agentCard(ctx, a, { lean: true }),
+        f.project !== ALL ? inLine(a) : null,
+        // Machine and Keys are always here; below 640 px they are only here (the table hides those columns).
+        h('p', { class: 'small muted', 'data-panel-machine-keys': a.id },
+          `Machine: ${ownedBy(ctx, a) && presentText(a.machine) ? shownText(presentText(a.machine)) : '—'} · Keys: ${credentialsOf(a).filter(works).length}`),
+        oldKeysBlock(a),
+        h('details', { class: 'agent-details', 'data-agent-details': a.id, open: true },
+          h('summary', null, 'Details and settings'),
+          h('div', { class: 'stack' }, ...agentCardMore(ctx, a), manages(ctx, a) ? editClaimLimit(a) : null, editFolder(a), manages(ctx, a) ? editProjects(a) : null, manages(ctx, a) ? editScopes(a) : null,
+            ownedBy(ctx, a) ? disableAndReleaseBlock(a) : null, history))));
+  }
+  // The panel is drawn again only when it shows another agent or a fresh read of this one, so a tick or a sort
+  // does not throw away what is being typed in it.
+  function renderPanel() {
+    const a = panelId === null ? null : loaded.items.find((x) => x.id === panelId) || null;
+    if (!a) {
+      panelId = null; panelFor = null; panelClose = null;
+      panelHost.hidden = true;
+      panelHost.replaceChildren();
+      return;
+    }
+    if (a === panelFor && panelHost.childElementCount) return;
+    panelFor = a;
+    panelHost.hidden = false;
+    panelHost.replaceChildren(panel(a));
+  }
+  function markRows() {
+    for (const [aid, parts] of rowParts) {
+      parts.button.setAttribute('aria-expanded', String(panelId === aid));
+      const cls = rowClass(parts.agent);
+      if (cls) parts.row.setAttribute('class', cls); else parts.row.removeAttribute('class');
+      parts.row.className = cls || '';
+    }
+  }
+  const scrollNow = () => { try { return (typeof window !== 'undefined' && Number(window.scrollY)) || 0; } catch { return 0; } };
+  function openPanel(aid) {
+    if (panelId === null) panelScroll = scrollNow();
+    panelId = aid;
+    renderPanel();
+    markRows();
+    if (panelClose && typeof panelClose.focus === 'function') panelClose.focus();
+  }
+  function closePanel() {
+    const aid = panelId;
+    panelId = null;
+    renderPanel();
+    markRows();
+    try { if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') window.scrollTo(0, panelScroll); } catch { /* no window */ }
+    const parts = aid ? rowParts.get(aid) : null;
+    if (parts && typeof parts.button.focus === 'function') parts.button.focus();
+  }
+  function bulkBar(shown) {
+    const chosen = shown.filter((a) => selected.has(a.id) && keysManaged(a));
+    const expiring = extendTargets(shown.filter(keysManaged), 'expiring');
+    const bar = h('div', { class: 'copy-row', 'data-bulk': '' },
+      h('button', { type: 'button', 'data-action': 'extend-selected', disabled: chosen.length ? null : true,
+        onclick: (event) => bulkExtend(extendTargets(chosen, 'selected'), event.currentTarget) }, `Extend selected (${chosen.length})`),
+      lastData && lastData.extendAllExpiring ? h('button', { type: 'button', 'data-action': 'extend-all-expiring', disabled: expiring.length ? null : true,
+        onclick: (event) => bulkExtend(expiring, event.currentTarget) }, `Extend all expiring (${expiring.length})`) : null);
+    return bar;
+  }
+  function reportPanel() {
+    if (!bulkReport) return null;
+    const r = bulkReport;
+    return h('section', { class: 'panel', 'data-bulk-result': r.kind, role: 'status' }, h('div', { class: 'panel-body stack' },
+      h('p', null, (() => {
+        const gone = r.results.filter((x) => x.gone).length;
+        return `${r.done - gone} ${r.kind === 'revoke' ? 'revoked' : 'extended'}` + (gone ? `, ${gone} already gone` : '')
+          + `, ${r.refused} refused` + (r.notSent ? `, ${r.notSent} not sent` : '');
+      })()),
+      r.stopped ? h('p', { class: 'small', 'data-bulk-stopped': '' }, `Stopped: ${r.stopped.message || 'not allowed'} (${r.stopped.status}). The rest were not sent.`) : null,
+      h('ul', { class: 'open-items' }, r.results.map((x) => h('li', { 'data-bulk-item': x.entry.credential.id, 'data-bulk-state': x.state },
+        `${x.entry.agent.display_name || x.entry.agent.name} · ${x.entry.credential.id}: `,
+        x.state === 'done' ? (r.kind === 'revoke' ? (x.gone ? 'already gone' : 'revoked') : `extended to ${x.answer && x.answer.credential && x.answer.credential.expires_at ? x.answer.credential.expires_at : 'the new expiry'}`)
+          : x.state === 'refused' ? x.message : 'not sent')))));
+  }
+  // codexrev S3: each owner once, by id; where two owners share a display name, each is shown with its id.
+  const ownersNamed = (agents) => {
+    const byId = new Map();
+    for (const a of agents) {
+      const id = ownerId(a) || '';
+      if (!byId.has(id)) byId.set(id, a.owner_display_name || a.owner_name || id || 'its owner');
+    }
+    const count = new Map();
+    for (const name of byId.values()) count.set(name, (count.get(name) || 0) + 1);
+    return [...byId].map(([id, name]) => (count.get(name) > 1 && id ? `${name} (${id})` : name));
+  };
+  async function bulkExtend(targets, button) {
+    if (!targets.length) return;
+    const owners = ownersNamed(targets.map((t) => t.agent));
+    const ok = await confirmDialog({ title: `Extend ${targets.length} ${targets.length === 1 ? 'key' : 'keys'}?`, confirmLabel: 'Extend',
+      body: h('div', { class: 'stack' },
+        ctx.me && ctx.me.superuser ? h('p', { 'data-confirm-owners': '' }, `Owners: ${owners.join(', ')}`) : null,
+        h('ul', { class: 'open-items' }, targets.map((t) => h('li', { 'data-confirm-key': t.credential.id },
+          `${t.agent.display_name || t.agent.name} · ${t.credential.id} · expires ${t.credential.expires_at || 'unknown'}`)))) });
+    if (!ok) return;
+    if (button) button.disabled = true;
+    const progress = h('span', { class: 'small muted', role: 'status', 'data-bulk-progress': 'extend' });
+    if (button && button.parentNode) button.parentNode.append(progress);
+    const report = await runBatch(targets, (t) => ctx.api.extendAgentCredential(t.agent.id, t.credential.id), { kind: 'extend',
+      onProgress: (n, of) => { progress.textContent = `Extending ${n} of ${of}…`; } });
+    bulkReport = { kind: 'extend', ...report };
+    // codexrev S2: the history of every agent the batch touched has new events; read it again on the next open.
+    for (const t of targets) historyCache.delete(t.agent.id);
+    selected.clear();
+    await load();
+  }
+  async function revokeOld(a, shown, button) {
+    // A fresh read of this agent first: the set is computed again from what the server says now.
+    let fresh;
+    try { fresh = await ctx.api.agent(a.id); } catch (error) { toast(describe(error)); return; }
+    const entries = revokeOrder(revokeSelection(supersededKeys(fresh), shown));
+    if (!entries.length) { toast('No old key is ticked.'); return; }
+    const newest = new Set(newestWorkingKeys(fresh));
+    if (entries.some((e) => newest.has(e.credential.id))) { toast('Refused: the set would include the newest working key.'); return; }
+    const ok = await confirmDialog({ title: `Revoke ${entries.length} old ${entries.length === 1 ? 'key' : 'keys'} of ${fresh.display_name || fresh.name}?`,
+      confirmLabel: 'Revoke', danger: true,
+      body: h('div', { class: 'stack' },
+        ctx.me && ctx.me.superuser ? h('p', { 'data-confirm-owners': '' }, `Owner: ${ownersNamed([fresh]).join(', ')}`) : null,
+        h('ul', { class: 'open-items' }, entries.map((e) => h('li', { 'data-confirm-key': e.credential.id },
+          `${e.credential.id} · ${e.kind === 'a' ? 'no longer works' : 'older working key'}${e.inUse ? ' · IN USE' : ''}`)))) });
+    if (!ok) return;
+    if (button) button.disabled = true;
+    const progress = h('span', { class: 'small muted', role: 'status', 'data-bulk-progress': 'revoke' });
+    if (button && button.parentNode) button.parentNode.append(progress);
+    const report = await runBatch(entries.map((e) => ({ agent: fresh, credential: e.credential, keep: e.keep || null })),
+      (t) => ctx.api.revokeAgentCredential(t.agent.id, t.credential.id, t.keep), { kind: 'revoke',
+        onProgress: (n, of) => { progress.textContent = `Revoking ${n} of ${of}…`; } });
+    bulkReport = { kind: 'revoke', ...report };
+    historyCache.delete(fresh.id);                       // codexrev S2
+    await load();
+  }
   function renderLoaded(data) {
     const showFilter = mineShown();
-    const shown = visibleItems();
+    const shown = sortAgents(visibleItems(), sort.column, sort.direction);
     const scopeNote = (ctx.me && ctx.me.superuser && unconfirmedOnly)
       ? h('p', { class: 'small muted', 'data-audit-note': 'true' }, 'Showing every loaded agent (audit view): the Mine filter is off while this box is ticked.') : null;
     const ownerShown = showFilter && !(ctx.me && ctx.me.superuser && unconfirmedOnly);
+    // A row that needs attention is marked (J2: nothing opens a panel by itself).
+    rowParts.clear();
+    const rows = shown.map(agentRow);
     // A null argument to replaceChildren is inserted as the text "null" by a browser: only real nodes go in.
     host.replaceChildren(...[showFilter ? mineFilter(loaded.items) : null, loaded.items.length ? filtersRow() : null, showingLine(ownerShown), scopeNote,
-      projectOnlyPanel(), notInPanel(), shown.length ? h('div', { class: 'agent-grid' }, shown.map((a) => h('div', { class: 'stack', 'data-agent': a.id }, agentCard(ctx, a, { lean: true }),
-      f.project !== ALL ? inLine(a) : null,
-      h('details', { class: 'agent-details', 'data-agent-details': a.id, open: needsDetails(a) || pendingReleases.has(a.id) ? true : null },
-        h('summary', null, 'Details and settings'),
-        h('div', { class: 'stack' }, ...agentCardMore(ctx, a), manages(ctx, a) ? editClaimLimit(a) : null, editFolder(a), manages(ctx, a) ? editProjects(a) : null, manages(ctx, a) ? editScopes(a) : null,
-          ownedBy(ctx, a) ? disableAndReleaseBlock(a) : null,
-          manages(ctx, a) ? historyPanel(() => ctx.api.agentHistory(a.id)) : null))))) :
+      accountNote(), projectOnlyPanel(), notInPanel(), countLine(data, shown, 'top'), reportPanel(), shown.length ? bulkBar(shown) : null,
+      shown.length ? h('div', { class: 'table-wrap agent-table-wrap' }, h('table', { class: 'agent-table' },
+        h('thead', null, h('tr', null, h('th', { scope: 'col', class: 'col-select' }, h('span', { class: 'visually-hidden' }, 'Select')),
+          ...SORT_COLUMNS.map(([c, label]) => sortHeader(c, label)))),
+        h('tbody', null, rows))) :
       h('div', { class: 'panel' }, searchText.trim()
         ? empty('No matching agents', 'No loaded agent matches this filter.')
-        : empty('No agents yet', 'Add an agent for each assistant you run — for example a GitHub Copilot chat working in its own folder.'))].filter(Boolean));
-    host.append(h('div', { class: 'copy-row', 'data-agent-pages': '' },
-      h('span', { class: 'small muted' }, showingParts(f, { me: ctx.me, ownerShown }).length ? `${shown.length} shown on this page of ${data.total} agents` : `${shown.length} shown of ${data.total} agents`),
-      previous.length ? h('button', { type: 'button', onclick: () => { cursor = previous.pop(); load(); } }, 'Previous agents') : null,
-      data.next_cursor ? h('button', { type: 'button', onclick: () => { previous.push(cursor); cursor = data.next_cursor; load(); } }, 'Next agents') : null));
+        : empty('No agents yet', 'Add an agent for each assistant you run — for example a GitHub Copilot chat working in its own folder.')),
+      countLine(data, shown, 'bottom'), panelHost].filter(Boolean));
+    renderPanel();
   }
+  // codexrev M3: each load has a number, and only the latest one's answer, error or busy state reaches the page. An
+  // earlier, slower read (the audit box turned on, then off) never replaces what a later read showed.
+  let loadSeq = 0;
   async function load() {
     let data;
+    const seq = ++loadSeq;
+    const latest = () => seq === loadSeq;
     // The agents' region is busy while it is read, every time (kittrial-5bb.525 e r2), and not after a failure.
     host.setAttribute('aria-busy', 'true');
-    try { data = await ctx.api.agents({ limit: 20, cursor, unconfirmed: unconfirmedOnly ? 'true' : 'false' }); } catch (error) { setPageKey(head, null); host.replaceChildren(errorState(error, load)); return; } finally { host.removeAttribute('aria-busy'); }
+    try { data = await loadAllAgents(ctx.api, { unconfirmed: unconfirmedOnly }); } catch (error) {
+      if (!latest()) return;
+      setPageKey(head, null); host.replaceChildren(errorState(error, load)); return;
+    } finally { if (latest()) host.removeAttribute('aria-busy'); }
+    if (!latest()) return;
     const items = data.items;
     lastData = data;
     loaded.items = items;
-    // The page response carries one decision for the caller's entire visible roster.
-    loaded.multipleOwners = typeof data.multiple_owners === 'boolean'
-      ? data.multiple_owners : ownersOf(items).length > 1;
-    for (const owner of ownersOf(items)) if (!loaded.owners.includes(owner)) loaded.owners.push(owner);
+    // The response carries one decision for the caller's entire visible roster (.596).
+    loaded.multipleOwners = typeof data.multipleOwners === 'boolean' ? data.multipleOwners : ownersOf(items).length > 1;
+    loaded.owners = ownersOf(items);
     setPageKey(head, typeof data.total === 'number' ? { num: data.total,
       label: unconfirmedOnly ? 'with inferred or unknown scopes' : data.total === 1 ? 'agent' : 'agents', source: 'agents.total' } : null);
     host.removeAttribute('aria-busy');

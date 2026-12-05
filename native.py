@@ -41,7 +41,10 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
+import sys
+import threading
 
 DETAIL_LINE_LIMIT = 160
 # Kept as the published name of the detail bound.
@@ -100,6 +103,106 @@ def argv(root, path, actor, command, scoped=True):
     return [*prefix, *command]
 
 
+_GIT_VERSION_RE = re.compile(r'^git version (\d+)\.(\d+)', re.M)
+_GIT_VERSION_TIMEOUT = 2.0
+_GIT_MIN_CONFIG_COUNT = (2, 31)
+_GIT_VERSION_LOCK = threading.Lock()
+_GIT_VERSION_CACHE = {}
+_GIT_VERSION_WARNED = set()
+_GIT_PROBE_POPEN = subprocess.Popen
+
+
+def _parse_git_version(text):
+    """Return numeric ``(major, minor)`` from a ``git version ...`` line, or ``'unknown'``."""
+    if not isinstance(text, str):
+        return 'unknown'
+    match = _GIT_VERSION_RE.search(text)
+    if not match:
+        return 'unknown'
+    return (int(match.group(1)), int(match.group(2)))
+
+
+def _run_git_probe(git_bin):
+    """Run ``[git_bin, '--version']`` through the import-time ``Popen`` seam.
+
+    Keeping the diagnostic git probe off ``subprocess.run`` and off the
+    monkey-patchable ``subprocess.Popen`` attribute ensures callers and tests
+    that fake ``subprocess.run`` or ``subprocess.Popen`` for ``bd`` never
+    intercept ``git --version``. On timeout, the probe kills the child, closes
+    its pipes, and waits with a short bound so an inherited pipe in a grandchild
+    process can never stall ``bd_env``.
+    """
+    proc = _GIT_PROBE_POPEN(
+        [git_bin, '--version'],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        stdout, _stderr = proc.communicate(timeout=_GIT_VERSION_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        for stream in (getattr(proc, 'stdout', None), getattr(proc, 'stderr', None)):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        try:
+            proc.wait(timeout=0.5)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        raise
+    finally:
+        for stream in (getattr(proc, 'stdout', None), getattr(proc, 'stderr', None)):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+    return proc.returncode, stdout.decode('utf-8', errors='replace')
+
+
+def _probe_git_version(git_bin):
+    """Probe ``git --version`` with a <=2 s timeout; never raise."""
+    if not git_bin:
+        return 'unknown'
+    try:
+        returncode, stdout = _run_git_probe(git_bin)
+    except (OSError, subprocess.SubprocessError):
+        return 'unknown'
+    if returncode != 0:
+        return 'unknown'
+    return _parse_git_version(stdout)
+
+
+def _warn_if_old_git(env):
+    """Log once per resolved ``git`` path per process to ``sys.stderr`` when ``git < 2.31``.
+
+    ``GIT_CONFIG_COUNT`` requires ``git >= 2.31``; older git silently ignores it.
+    Never fails or stalls ``bd``: missing git, timeout, OSError, unparseable
+    output, or an unusable/closed ``sys.stderr`` never raises.
+    """
+    git_bin = shutil.which('git', path=env.get('PATH'))
+    cache_key = git_bin or ''
+    with _GIT_VERSION_LOCK:
+        if cache_key not in _GIT_VERSION_CACHE:
+            _GIT_VERSION_CACHE[cache_key] = _probe_git_version(git_bin)
+        version = _GIT_VERSION_CACHE[cache_key]
+        if isinstance(version, tuple) and version < _GIT_MIN_CONFIG_COUNT and cache_key not in _GIT_VERSION_WARNED:
+            _GIT_VERSION_WARNED.add(cache_key)
+            try:
+                sys.stderr.write(
+                    'warning: git %d.%d is older than 2.31 and ignores GIT_CONFIG_COUNT; '
+                    'upgrade git or set beads.role=maintainer in the runtime git config\n' % version
+                )
+            except (OSError, ValueError, AttributeError, TypeError):
+                pass
+
+
 def bd_env(env):
     """Return a copy of ``env`` for a ``bd`` subprocess with ``beads.role`` set.
 
@@ -113,7 +216,8 @@ def bd_env(env):
     ``GIT_CONFIG_*`` entries in ``env`` and leaving an env-supplied
     ``beads.role`` untouched. If ``GIT_CONFIG_COUNT`` is non-empty and not a
     non-negative integer, ``env`` is returned untouched rather than overwriting
-    slot 0.
+    slot 0. When ``GIT_CONFIG_COUNT`` is populated, a cached once-per-resolved-git-path
+    probe warns on ``sys.stderr`` if the resolved ``git`` is older than 2.31.
     """
     copy = dict(env) if env is not None else dict(os.environ)
     raw_count = copy.get('GIT_CONFIG_COUNT', '')
@@ -132,6 +236,7 @@ def bd_env(env):
     copy['GIT_CONFIG_KEY_%d' % count] = 'beads.role'
     copy['GIT_CONFIG_VALUE_%d' % count] = 'maintainer'
     copy['GIT_CONFIG_COUNT'] = str(count + 1)
+    _warn_if_old_git(copy)
     return copy
 
 

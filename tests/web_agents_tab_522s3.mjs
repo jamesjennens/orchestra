@@ -65,7 +65,23 @@ out.errors = {};
 // Each section records its own failure, so one missing control fails only its own tests (failing first on base).
 async function section(name, fn) { try { await fn(); } catch (error) { out.errors[name] = String(error && error.stack || error).slice(0, 400); } }
 
-const names = (page) => page.all((e) => e.tagName === 'DIV' && e.attributes['data-agent'] !== undefined).map((d) => d.all((x) => x.tagName === 'H3')[0].textContent);
+// kittrial-5bb.630: agents are table rows; the name is the row's open button (`button[data-open-row]`), sorted by name.
+// The old card order (last seen) is not part of what these tests protect (which agents a filter shows), and the table's
+// default order is now soonest credential expiry then name, so the lists are compared sorted.
+const names = (page) => page.all((e) => e.tagName === 'BUTTON' && e.attributes['data-open-row'] !== undefined).map((b) => b.textContent).sort();
+// kittrial-5bb.630 J2: the old card content (in-project line, settings forms) lives in the agent's side panel, one
+// agent at a time; open each row's panel in turn (its name button) and read it there.
+async function openPanel(page, id) {
+  const b = page.all((e) => e.tagName === 'BUTTON' && e.attributes['data-open-row'] === id)[0];
+  if (b.attributes['aria-expanded'] !== 'true') { await b.dispatch('click'); await settle(); }
+  return page.all((e) => e.attributes['data-agent-panel'] === id)[0];
+}
+async function eachPanel(page, fn) {
+  for (const b of page.all((e) => e.tagName === 'BUTTON' && e.attributes['data-open-row'] !== undefined)) {
+    const id = b.attributes['data-open-row'];
+    await fn(await openPanel(page, id), id);
+  }
+}
 const title = (page) => (page.all((e) => e.tagName === 'H1')[0] || { textContent: null }).textContent;
 const showing = (page) => { const p = page.all((e) => e.attributes['data-showing'] !== undefined)[0]; return p ? p.textContent : null; };
 const control = (page, key) => page.all((e) => e.attributes['data-agent-filter'] === key)[0] || null;
@@ -140,7 +156,8 @@ await section('s2', async () => {
   // The in-project line on each card.
   {
     const { page } = await open({ query: 'project=alpha' });
-    out.inLines = page.all((e) => e.attributes['data-in-project'] !== undefined).map((e) => e.textContent);
+    out.inLines = [];
+    await eachPanel(page, (panel) => { out.inLines.push(...panel.all((e) => e.attributes['data-in-project'] !== undefined).map((e) => e.textContent)); });
   }
   // The remembered project is the default, when the viewer holds it; an explicit all overrides it.
   {
@@ -242,7 +259,7 @@ await section('s8', async () => {
 await section('s9', async () => {
   const { page } = await open();
   const n = calls.length;
-  const block = page.all((e) => e.tagName === 'DIV' && e.attributes['data-agent'] === 'agt_lark')[0];
+  const block = (await openPanel(page, 'agt_lark')).all((e) => e.tagName === 'DIV' && e.attributes['data-agent'] === 'agt_lark')[0];
   const form = block.all((e) => e.tagName === 'FORM' && e.all((x) => x.tagName === 'INPUT' && x.attributes.name === 'project').length)[0];
   const box = form.all((e) => e.tagName === 'INPUT' && e.value === 'alpha')[0];
   box.checked = true;

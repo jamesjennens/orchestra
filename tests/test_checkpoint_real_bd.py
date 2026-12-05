@@ -42,8 +42,23 @@ class RealBdCheckpointCompatibilityTests(unittest.TestCase):
     bd=rb.RealBdLabelAliasTests.bd
     export_rows=rb.RealBdLabelAliasTests.export_rows
 
+    #: The fixture machinery (its server, its scratch runtime, its signal handling)
+    #: is borrowed member by member, the same idiom test_credential_actor's
+    #: RealBdTrackerActorTests documents: the class is not a subclass, so the
+    #: fixture's setUpClass finds every helper it calls on it. It used to borrow
+    #: nothing but bd/export_rows and died with AttributeError at _watch_signals
+    #: before any test ran (kittrial-5bb.641 r2 review item borrowers-crash).
+    BORROWED = ('PASSWORD', 'READY_TRIES', 'READY_PAUSE', 'bd', '_free_port',
+                '_stop_server', '_signalled', '_watch_signals', '_await_server',
+                '_set_root_password')
+
     @classmethod
     def setUpClass(cls):
+        for name in cls.BORROWED:
+            attr = rb.RealBdLabelAliasTests.__dict__[name]
+            if isinstance(attr, classmethod):          # re-wrapped, so cls.<name>() binds the class again
+                attr = classmethod(attr.__func__)
+            setattr(cls, name, attr)
         rb.RealBdLabelAliasTests.setUpClass.__func__(cls)
 
     @classmethod

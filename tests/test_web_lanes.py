@@ -435,6 +435,32 @@ class LanesPageTests(unittest.TestCase):
     a lane the server could not name would fall back to its lane label.
     """
 
+    def test_late_lane_renders_recorded_and_effective_dates(self):
+        node = shutil.which('node')
+        if not node:
+            self.skipTest('node is not installed')
+        import test_http_web
+        done = test_http_web.run_node_module(
+            self, node, 'await import(process.argv[1])',
+            (KIT / 'tests' / 'web_lanes_page.mjs').as_uri(),
+            (KIT / 'tests' / 'web_dom_shim.mjs').as_uri(),
+            (KIT / 'web' / 'js' / 'api.js').as_uri(),
+            (KIT / 'web' / 'js' / 'views' / 'project.js').as_uri(), 'deadlines')
+        self.assertEqual(0, done.returncode, done.stderr[-3000:])
+        times = json.loads(done.stdout.strip().splitlines()[-1])
+        recorded = '2026-10-13T12:00:00Z'
+        effective = '2026-10-12T00:00:00+00:00'
+        for key in ('late', 'open'):
+            with self.subTest(key=key):
+                self.assertIn(['recorded deadline', recorded], times[key])
+                self.assertIn(['effective deadline', effective], times[key])
+        self.assertIn(['recorded deadline', recorded], times['recorded-only'])
+        self.assertFalse(any(label == 'effective deadline' for label, _ in times['recorded-only']))
+        for key in ('same', 'unpaired'):
+            with self.subTest(key=key):
+                self.assertIn(['· expected', effective], times[key])
+                self.assertFalse(any('deadline' in (label or '') for label, _ in times[key]))
+
     def test_the_panel_renders_the_read_and_re_reads_with_a_new_threshold(self):
         node = shutil.which('node')
         if not node:

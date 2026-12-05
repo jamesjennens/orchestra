@@ -87,8 +87,12 @@ delivery awaiting review, approved work awaiting integration, a checkpoint addre
 the coordinator, a lane quiet on its own move or past a declared wait, a lane with
 repeated empty wakes, and a lane whose set wake time came due without the lane acting -
 as `wait --coordinator`: run `wait --coordinator`; act on what it
-returns; run `wait --coordinator` again. Add `--comments` to also wake on a plain comment
-another actor wrote on a task (the coordinator form only; the printed next command keeps it).
+returns; run `wait --coordinator` again. Add `--comments` to also wake on task comments
+from other actors, including recommendations and checkpoints. The printed next command keeps
+the option. This view also counts other actors' task activity, including native state events,
+in its review and integration rows.
+Your own plain comment or an equivalent checkpoint leaves it quiet. A change in a review,
+blocker count or lane timer still wakes it.
 An agent with a web credential reads the same worker form,
 one read, at `GET /v1/agents/me/wait`, and blocks in the loop of whatever runs it.
 
@@ -203,6 +207,56 @@ nobody else.
 **Its recurring prompt.** The prompt that wakes a worker carries no state and no rules:
 where it works, its saved actor, and the order above. What it needs to go on is in the
 task's checkpoint, the review record and its own notes file.
+
+## Find every question waiting on you
+
+For whoever coordinates, each pass, per project (kittrial-5bb.640). A question posted
+on one task is not seen by reading another task: on 12-02 a program manager read one
+task while a worker's questions sat on another task it never opened, and went
+unanswered for hours. The sweep below lists every one of them across the whole
+project, whatever task it was posted on.
+
+**The command, once per pass, before picking the next task:** `waiting --on-me --json`
+(run with the project bound, like every client read). It lists what waits on the actor
+asking. A program manager who is not that actor reads the same project-wide set
+addressed to the coordinator role with `waiting --role coordinator --json`. Both are
+plain reads; neither writes.
+
+Each item's columns: `task` (the id - open it with `brief TASK`), `waiting_on` (the
+role or actor the question is addressed to; `waiting_on_name` spells a person),
+`started_at` (the **since**: when the question was posted - there is no separately
+named `since` key; `age_seconds` is the same moment as an age), `expect_by` (when an
+answer was promised; 4 h after the question unless the checkpoint declared one,
+capped at 72 h), `overdue` (past `expect_by`), `source` (`checkpoint` a holder
+checkpoint question, `lane-state-v1` a declared wait, `delivery-awaiting-review` a
+delivered contribution, `review-request` a named review ask,
+`delivery-awaiting-integration` approved work), `lane` (the holder's lane), and
+`latest_checkpoint` (the checkpoint to read). Questions the coordinator acknowledged
+with a plain "Received" stay listed until a verdict-led comment (VERIFIED, APPROVE,
+REQUEST CHANGES, REVISE, DECLINED, PARKED) clears them; a worker re-posting the same
+question does not reset `started_at`, so the age is from the first time it was asked.
+The read shows 50 items by default - a busy project already reaches that - so pass
+`--limit 200` or follow `next_offset` for another page. The `--role coordinator` form
+lists what the role is addressed with; it omits waits addressed to a named actor
+directly, and it does not carry the quiet lanes that `--on-me` adds.
+
+Limits of the sweep, pinned in `tests/test_waiting_lane_questions.py`. **A question
+asked only in a free-text comment, with no checkpoint, is not listed** - the list is
+built from checkpoints, lane states and review records, and nothing scans plain
+comments; ask lanes to carry questions in their checkpoint's `open_items`. **Role
+addressing over-includes for whoever holds several roles:** a listed
+operator-coordinator also sees questions addressed to the reviewer and user roles,
+and a membership coordinator also sees reviewer-addressed ones (the coordinator
+membership carries approval); only the user role stays out of a membership
+coordinator's `--on-me`. Over-inclusion, not a miss - the list is noisier than the
+addressing implies. **A closed task drops out** of the list even if its question was
+never answered, while a question on a task idle for weeks stays listed - there is no
+age-out - and so does one on a "files only" carrier task. **A damaged timestamp does
+not become a null-`since` row:** a checkpoint comment whose timestamp cannot be
+parsed fails the whole read, and a delivery record with one is dropped from the list
+entirely. When a row does list with `started_at` null it carries
+`timestamp_unparseable` true - flagged, not silent; treat any of these as data to
+repair, not as quiet.
 
 ## How to reach a worker
 
