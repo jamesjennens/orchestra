@@ -1106,6 +1106,9 @@ class Store:
         self._stat_fast_path = stat_fast_path()
         self._generation = None
         self._state_pin = None
+        #: Bumped each time this store writes or adopts a state image (_pin_generation): a cheap 'has the authority
+        #: state changed since' for one request (kittrial-5bb.592 r7, the agents page's final check).
+        self.revision = 0
         self._refreshing_generation = False
         self._fold_activity = None
         self._activity_write = None
@@ -1184,6 +1187,7 @@ class Store:
     def _pin_generation(self, generation, pin):
         old_pin = self._state_pin
         self._state_pin, self._generation = pin, generation
+        self.revision += 1
         if old_pin is not None:
             old_pin()
 
@@ -6576,15 +6580,29 @@ class Service:
                                 owner_grantable_projects=allowances[agent['owner']])
                 for agent in agents]
 
-    def agent_page(self, principal, offset, limit, *, unconfirmed=False, moment=None):
-        """Select a bounded owner-visible page before building credential/card views."""
+    def agent_page(self, principal, offset, limit, *, unconfirmed=False, moment=None, grouped=None):
+        """Select a bounded owner-visible page before building credential/card views.
+
+        ``grouped`` (kittrial-5bb.592 r7): a dict the caller keeps across two calls for one request. The first call
+        stores its credential grouping there; a second call (the page taken again after the final authority check)
+        reuses it, scanning the credential store only for an agent the first did not see, so a page load stays at
+        one scan (PM condition f, .596's pin)."""
         with self.store.lock:
             moment = self._expiry_now() if moment is None else moment
             self._refresh_authority(principal, moment=moment)
             agents = [a for a in self.state['agents'].values()
                       if principal.superuser or a['owner'] == principal.user_id]
             multiple_owners = len({a['owner'] for a in agents}) > 1
-            credential_ids = self._roster_credential_ids(agents)
+            if grouped is not None and isinstance(grouped.get('credential_ids'), dict):
+                credential_ids = dict(grouped['credential_ids'])
+                missing = [a for a in agents if a['id'] not in credential_ids]
+                if missing:
+                    credential_ids.update(self._roster_credential_ids(missing))
+            else:
+                credential_ids = self._roster_credential_ids(agents)
+            if grouped is not None:
+                grouped['credential_ids'] = credential_ids
+                grouped['revision'] = self.store.revision
             if unconfirmed:
                 agents = [a for a in agents if self.agent_scopes(
                     a, moment=moment, credentials=self._roster_credentials(a, credential_ids[a['id']]))[1] != 'set']

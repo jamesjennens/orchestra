@@ -12420,13 +12420,20 @@ class ApiHandler(BaseHTTPRequestHandler):
             unconfirmed = ctx.query.get('unconfirmed', 'false')
             if unconfirmed not in ('true', 'false'):
                 raise invalid('unconfirmed must be true or false')
+            grouped = {}                        # one credential scan for both takes of the page (PM f)
+
             def page():
                 return self.service.agent_page(ctx.principal, state['o'], limit, unconfirmed=unconfirmed == 'true',
-                                               moment=moment)
+                                               moment=moment, grouped=grouped)
+
+            def refresh():
+                # Under the store lock after the final check: the page is taken again only when the authority state
+                # changed since it was built; otherwise the first take stands (one scan and one visibility read, .596).
+                return page() if self.service.store.revision != grouped.get('revision') else None
             agents, total, multiple_owners = page()
             # r7 (codexrev 6): the page is taken again under the store lock right after the final authority check,
             # and every card, the total and the cursor come from that one.
-            page_reads = self._agent_page_project_reads(ctx.principal, agents, moment, refresh=page)
+            page_reads = self._agent_page_project_reads(ctx.principal, agents, moment, refresh=refresh)
             final = getattr(self, '_agents_page_final', None)
             if final is not None:
                 agents, total, multiple_owners = final
