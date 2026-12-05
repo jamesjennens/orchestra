@@ -3,6 +3,7 @@ import hashlib
 import json
 import re
 import secrets
+from collections import Counter
 
 from waiting import DEFAULT_INTERVAL
 
@@ -103,7 +104,7 @@ class Queue:
             self.changed = True
 
     def observe(self, project, recipients, moves, allowed=None, *, complete=True):
-        """Reconcile one authorized project snapshot. A partial read cannot withdraw an unseen offer."""
+        """Reconcile one project snapshot and defer new moves for recipients at their limit."""
         from lane_state import due_moment
         allowed = recipients if allowed is None else allowed
         incoming = {}
@@ -122,6 +123,8 @@ class Queue:
                 continue
             if row['recipient'] not in allowed or (complete and key not in incoming):
                 self.update(row, state='withdrawn', withdrawn_at=row.get('withdrawn_at', self.now))
+            elif key in incoming:
+                self.expire(row)
             if (row['state'] == 'withdrawn' and key not in incoming
                     and self.now - row['withdrawn_at'] >= RECEIPT_RETENTION_SECONDS):
                 del self.rows[key]
@@ -132,22 +135,25 @@ class Queue:
                 del self.retired[key]
                 self.changed = True
         self.active = frozenset(incoming)
+        self.limited = False
         result = []
-        active_count = sum(row['project'] == project and row['state'] in ACTIVE_STATES for row in self.rows.values())
+        active_counts = Counter(row['recipient'] for row in self.rows.values()
+                                if row['project'] == project and row['state'] in ACTIVE_STATES)
         for key, move in incoming.items():
             if key in self.retired:
                 continue
             row = self.rows.get(key)
             if row is None:
-                if active_count >= MAX_REQUESTS:
-                    raise ValueError('Wake receipt quota exhausted')
+                recipient = move['recipient']
+                if active_counts[recipient] >= MAX_REQUESTS:
+                    self.limited = True
+                    continue
                 row = dict(move, id=key, state='pending', created_at=self.now, attempts=0, eligible_at=self.now)
                 self.rows[key] = row
-                active_count += 1
+                active_counts[recipient] += 1
                 self.changed = True
             elif row['state'] != 'withdrawn':
                 self.update(row, due_at=move.get('due_at'))
-            self.expire(row)
             if row['state'] == 'pending' and row['eligible_at'] <= self.now:
                 result.append(self.public(row))
         return sorted(result, key=lambda item: (item['created_at'], item['id']))
