@@ -2881,6 +2881,9 @@ class LoginNameCopyCase(unittest.TestCase):
     def test_invite_views_show_bare_usernames(self):
         self.assert_bare_usernames('views/invites.js')
 
+    def test_work_view_shows_bare_usernames(self):
+        self.assert_bare_usernames('views/work.js')
+
 
 class PasswordPageCase(unittest.TestCase):
     """The two web password forms state the server's rule and refuse a mismatch (5bb.363)."""

@@ -950,10 +950,10 @@ class ScreenTests(Case):
         seen = self.run_page(node, 'create')
         # The superuser allows olive two projects.
         self.assertTrue(seen['before'])
-        self.assertEqual(seen['choices'], ['carl (@carl)', 'olive (@olive)', 'vera (@vera)'])
+        self.assertEqual(seen['choices'], ['carl (carl)', 'olive (olive)', 'vera (vera)'])
         self.assertEqual(seen['badLimit'], 'Enter a whole number from 1 to 100.')
         self.assertEqual(len(seen['holders']), 1, seen.get('debug'))
-        self.assertIn('olive (@olive): 0 of 2 in use', seen['holders'][0])
+        self.assertIn('olive (olive): 0 of 2 in use', seen['holders'][0])
         self.assertEqual(self.service.state['users'][self.ids['olive']]['project_grant']['limit'], 2)
         # Olive creates a project and lands on its setup page; carl is shown nothing.
         self.assertEqual(seen['session'], {'allowed': True, 'limit': 2, 'used': 0, 'reason': None, 'held': []})
