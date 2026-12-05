@@ -23,6 +23,10 @@ Safety (PM a-f, V1-V6):
 - **(V3, f) The password** goes only through DOLT_CLI_PASSWORD in the environment, as admin.sql does: never on argv,
   never in the SQL, never in an error or a log.
 - **(e) Any error is a fallback.** The project then takes the `work` path and the page says complete:false.
+- **Supported versions (r7).** The tables read and the row shape are pinned to bd 1.2.2 with dolt 2.2.0 by
+  tests/test_agent_page_direct_contract_592.py. Before either is upgraded that test is run; if it fails, the
+  deployment sets ``"agents_page_direct_read": false`` in deployment.private.json (``enabled``), and every project
+  takes the work path until the read is re-measured.
 """
 import json
 import os
@@ -395,6 +399,18 @@ def direct_candidates(root, project_ids):
             continue
         found[pid] = (path, database, context_fingerprint(root, path))
     return found
+
+
+def enabled(root):
+    """Whether the deployment allows the direct read: false only when deployment.private.json says
+    ``"agents_page_direct_read": false``, the supported fallback for an unsupported bd or dolt (see the module
+    docstring). A deployment file that cannot be read leaves the default, on: the read then fails closed elsewhere."""
+    import admin
+    from pathlib import Path
+    try:
+        return admin.config(Path(root)).get('agents_page_direct_read') is not False
+    except Exception:                       # noqa: BLE001 - no deployment file (a test root): the default
+        return True
 
 
 def dolt_argv(root):

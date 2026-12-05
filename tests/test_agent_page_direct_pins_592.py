@@ -325,6 +325,22 @@ class DirectPins(attention.EndpointAttentionTests):
         self.assertIs(True, answer.data['complete'], 'a project dropped by the final check makes nothing incomplete')
         self.assertEqual(len(answer.data['items']), answer.data['total'])
 
+    def test_the_deployment_can_turn_the_direct_read_off(self):
+        # r7 (codexrev SHOULD, schema drift): the supported fallback for a bd or dolt other than the contract's pinned
+        # versions is the switch agents_page_direct_read: false in deployment.private.json: no batch, the work path.
+        import agent_page_direct as direct
+        path, fingerprint = self._seed(self.project, {'cn': 0, 'cx': 0, 'ln': 0, 'lx': 0})
+        calls = []
+        with patch.object(admin, 'config', return_value={'agents_page_direct_read': False}), \
+                patch.object(direct, 'direct_candidates',
+                             return_value={self.project: (path, '%s_db' % self.project, fingerprint)}), \
+                patch.object(direct, 'run_batch', side_effect=lambda *a, **k: calls.append(a) or {}):
+            prepared = {}
+            self.assertEqual({self.project: None}, self.backend.agent_page_direct([self.project], prepared=prepared))
+            self.assertEqual({}, self.backend.agent_page_prepare([self.project]))
+        self.assertEqual([], calls)
+        self.assertEqual({}, prepared)
+
 
 for name in unittest.defaultTestLoader.getTestCaseNames(attention.EndpointAttentionTests):
     if name not in DirectPins.__dict__:

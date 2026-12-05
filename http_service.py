@@ -6168,8 +6168,8 @@ class EndpointBackend:
         """
         import agent_page_direct as direct
         results = {pid: None for pid in project_ids}
-        if not sys.platform.startswith('linux'):
-            return results                      # r6/r7: the direct read and its preparation are Linux-only
+        if not sys.platform.startswith('linux') or not direct.enabled(Path(self.root)):
+            return results                      # r6/r7: Linux-only, and the deployment may turn it off
         candidates = self._direct_candidates(project_ids)
         chosen, index, others = [], {}, []
         for pid, (path, database, fingerprint) in candidates.items():
@@ -6233,7 +6233,7 @@ class EndpointBackend:
         itself takes these from its one batch (agent_page_direct's ``prepared``); this stays for other callers. Linux
         only (r7, codexrev SHOULD)."""
         import agent_page_direct as direct
-        if not sys.platform.startswith('linux'):
+        if not sys.platform.startswith('linux') or not direct.enabled(Path(self.root)):
             return {}
         candidates = self._direct_candidates(project_ids)
         if not candidates:

@@ -3237,6 +3237,13 @@ revoked one that was wider then seeded the next renewal once nothing worked).
   distinct projects that passed the caller's live read checks. The header also shows
   its reader the number of agent cards and authorized projects for that page.
   Timing is available on paged 200 responses only.
+- The agents page reads its projects' queues directly from the tracker's Dolt server (kittrial-5bb.592): one
+  read-only `dolt sql` process per request, for the projects with a usable `.agent-page-index.json`, and the
+  `work` path for any other. A project read the `work` way makes the response `complete: false`, and the page shows
+  a notice. The direct read is Linux-only. Its tables and row shape are pinned to bd 1.2.2 with Dolt 2.2.0 by
+  `tests/test_agent_page_direct_contract_592.py`. Before upgrading either, run that test against the new version;
+  if it fails, set `"agents_page_direct_read": false` in `deployment.private.json` (every project then takes the
+  `work` path, slower but complete) until the read is re-measured.
 - The carried `agents.renewal-keeps-scopes` revision 3 proposal's `expected_sha256`
   identifies the accepted canonical revision 2 record
   (`382ef27503f577919935912952151d5b16576db13b44ec1827d183306fa63cd7`),
