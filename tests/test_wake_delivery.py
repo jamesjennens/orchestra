@@ -144,7 +144,7 @@ class QueueTests(unittest.TestCase):
         next_move = dict(MOVE, source='second-move-for-same-actor')
         with mock.patch.object(wake, 'MAX_REQUESTS', 1):
             [offer] = later.observe(PROJECT, {RECIPIENT}, [next_move, MOVE])
-        self.assertEqual(next_move['source'], offer['source'])
+        self.assertEqual(next_move['source'], later.rows[offer['id']]['source'])
         self.assertEqual('delivery-outcome-unknown', later.rows[self.request_id]['issue'])
 
     def test_heartbeat_writes_once_per_idle_interval(self):
