@@ -177,15 +177,26 @@ class Parity(rules.RulesHelpers, unittest.TestCase):
         self.close(approved)
         unrelated = self.task('Budget closed, never reviewed')
         self.close(unrelated)
-        time.sleep(2.1)                                        # T = the clock floored, minus 1 s: past every close
-        clock = direct.run_batch(self.root, direct.build_guard_batch([('pp', 'pp')]))['_/clock'][0]['t']
+        # r9 (codexrev, deterministic-pins): updated_at is stored to the whole second, ROUNDED (a write at 01:02:03.51
+        # is stored as 01:02:04), and T is the clock floored minus 1 s; a fixed sleep could leave T equal to an
+        # excluded row's stored time, and the query's >= then rightly includes it. Wait, with a deadline, until T is
+        # strictly later than both excluded rows' stored update times.
+        stored = {r['id']: r.get('updated_at') for r in self.rows() if r.get('id') in (approved, unrelated)}
+        latest = max(v.replace('T', ' ').rstrip('Z') for v in stored.values())
+        deadline = time.monotonic() + 15
+        while True:
+            clock = direct.run_batch(self.root, direct.build_guard_batch([('pp', 'pp')]))['_/clock'][0]['t']
+            if direct.index_time(clock) > latest:
+                break
+            self.assertLess(time.monotonic(), deadline, (clock, stored))
+            time.sleep(0.25)
         entry = {'t': direct.index_time(clock), 'closed_open': [kept]}
         answer = direct.run_batch(self.root, direct.build_batch([('pp', 'pp')], {'pp': entry}))
         selected = {r['id'] for r in answer['pp/rows'] if r.get('issue_type') != 'event'}
         exported = [r for r in self.rows() if r.get('_type', 'issue') == 'issue' and r.get('issue_type') != 'event']
         expected = {r['id'] for r in exported if r.get('status') != 'closed'} | {kept}
-        # One failure in seven runs on goomba under load (r8), not reproduced since: every difference is reported with
-        # each row's status and updated_at against T, so a recurrence explains itself.
+        # r8 saw one failure in seven runs; codexrev found the cause (the rounding race above). Each difference is still
+        # reported with its row's status and updated_at against T.
         by_id = {r['id']: r for r in exported}
         detail = {'T': entry['t'], 'clock': clock,
                   'differs': {i: (by_id.get(i, {}).get('status'), by_id.get(i, {}).get('updated_at'))
