@@ -1243,6 +1243,13 @@ class EndpointReviewSwitchTests(unittest.TestCase):
                              require_authority=True)
             self.assertEqual(execute.call_args.kwargs.get('attention_now'),
                              datetime.fromisoformat(stamp.replace('Z', '+00:00')))
+            wake_request = dict(request, args=['--wake-candidates'])
+            endpoint.execute(self.root, wake_request)
+            self.assertNotIn('attention_now', execute.call_args.kwargs)
+            endpoint.execute(self.root, wake_request,
+                             authority_config=SimpleNamespace(store=self.root / 'state.json'))
+            self.assertEqual(execute.call_args.kwargs.get('attention_now'),
+                             datetime.fromisoformat(stamp.replace('Z', '+00:00')))
 
     def test_a_malformed_switch_is_off_and_warns_on_the_endpoint(self):
         seen, answer = self._run('yes')
