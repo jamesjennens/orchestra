@@ -216,5 +216,74 @@ class RevokeKeep(agents.AgentHarness):
         self.assertNotIn('The target stays live;', paragraph)
         self.assertIn('already revoked stays revoked', paragraph)
 
+    # -- kittrial-5bb.660 r2 (codexrev on r1) ------------------------------------------------------------------------
+    def lock_free_now(self):
+        import threading
+        box = {}
+
+        def try_lock():
+            took = self.service.store.lock.acquire(timeout=0.5)
+            if took:
+                self.service.store.lock.release()
+            box['took'] = took
+        other = threading.Thread(target=try_lock)
+        other.start()
+        other.join(5)
+        return box.get('took')
+
+    def test_the_store_lock_is_held_at_the_kept_record_lookup_and_the_mutation(self):
+        # codexrev 2: the r1 probe observed the lock at the check's ENTRY, then the real predicate ran. Here it is
+        # observed inside the kept-record lookup itself, and again where the revocation is applied.
+        test = self
+        seen = {'lookup': [], 'mutation': []}
+
+        class Probing(dict):
+            def get(self, key, default=None):
+                if key == test.new:
+                    seen['lookup'].append(test.lock_free_now())
+                return super().get(key, default)
+        state = self.service.state
+        real_credentials = state['credentials']
+        real_prune = type(self.service)._prune_agent_credentials
+
+        def probe_prune(service, *args, **kwargs):
+            seen['mutation'].append(test.lock_free_now())
+            return real_prune(service, *args, **kwargs)
+        from unittest import mock
+        state['credentials'] = Probing(real_credentials)
+        try:
+            with mock.patch.object(type(self.service), '_prune_agent_credentials', autospec=True, side_effect=probe_prune):
+                answer = self.revoke(self.old, {'keep': self.new}, 'k-660r2-lock')
+        finally:
+            merged = dict(state['credentials'])
+            state['credentials'] = real_credentials
+            real_credentials.update(merged)
+        self.assertIn(answer.status, (200, 204), answer.data)
+        self.assertTrue(seen['lookup'], 'the kept record was never looked up')
+        self.assertEqual([False] * len(seen['lookup']), seen['lookup'], 'the store lock was free at the kept-record lookup')
+        self.assertEqual([False], seen['mutation'], 'the store lock was free where the revocation is applied')
+
+    def test_a_keep_named_twice_leaves_exactly_one_rejected_route_record(self):
+        # codexrev 1: the r1 refusal wrote NO rejected route record; the shipped test compared with a null keep, which
+        # writes none either. Exactly one, with the route's action and the reason; no revocation committed.
+        before = len(self.all_rejected())
+        status, body = self.raw_revoke(self.old, '{"keep": "%s", "keep": "%s"}' % (self.new, self.new), 'k-660r2-dup')
+        self.assertEqual(422, status, body)
+        records = self.all_rejected()[before:]
+        self.assertEqual(1, len(records), records)
+        self.assertEqual('agents.credentials.revoke', records[0].get('action'))
+        self.assertTrue(records[0].get('reason'), records[0])
+        self.assertFalse(self.revoked(self.old))
+        self.assertEqual([], self.audits(self.old))
+
+    def test_a_keep_named_twice_is_refused_before_a_receipt_replays(self):
+        # codexrev 1: the request hash is taken from the decoded body, where the repeat has collapsed; a duplicated
+        # keep must not replay the receipt of the same key's earlier single-keep success.
+        first = self.revoke(self.old, {'keep': self.new}, 'k-660r2-replay')
+        self.assertIn(first.status, (200, 204), first.data)
+        status, body = self.raw_revoke(self.old, '{"keep": "%s", "keep": "%s"}' % (self.new, self.new), 'k-660r2-replay')
+        self.assertEqual(422, status, body)
+
+
 if __name__ == '__main__':
     unittest.main()
