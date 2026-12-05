@@ -180,12 +180,37 @@ def _guard_query(pid, db):
             ).format(p=pid, d=d)
 
 
+#: The tables the export reads (r10, GLM MUST-1): an uncommitted change to any of them means the HEAD-keyed export cache
+#: the work path answers from is older than the guard this batch reads. bd commits its tracker writes; its own `config`
+#: table may stay uncommitted and is not exported.
+EXPORTED_TABLES = ('issues', 'comments', 'labels', 'dependencies')
+
+
+def _dirty_query(pid, db):
+    """r10: how many of the exported tables have uncommitted changes in this database's working set."""
+    pid, db = _name(pid), _name(db)
+    return ("SELECT '{p}/dirty' AS q, JSON_ARRAYAGG(JSON_OBJECT('n', s.`n`)) AS j FROM "
+            "(SELECT COUNT(*) AS `n` FROM `{d}`.`dolt_status` WHERE `table_name` IN ({t})) s;"
+            ).format(p=pid, d=db, t=', '.join("'%s'" % table for table in EXPORTED_TABLES))
+
+
+def working_set_clean(answer, pid):
+    """r10 (GLM MUST-1): True only when the batch read this project's exported tables as fully committed. A missing or
+    malformed answer is not clean: the work path's rows then must not rebuild the index."""
+    rows = answer.get('%s/dirty' % pid) if isinstance(answer, dict) else None
+    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+        return False
+    n = rows[0].get('n')
+    return isinstance(n, int) and not isinstance(n, bool) and n == 0
+
+
 def build_guard_batch(projects):
     """The clock and each project's guard, read BEFORE a slow-path (work) read rebuilds the index: a change between
     this moment and that read is re-judged next time (>= T), or fails the guard."""
     lines = ['START TRANSACTION READ ONLY;',
              "SELECT '_/clock' AS q, JSON_ARRAYAGG(JSON_OBJECT('t', UTC_TIMESTAMP(6))) AS j FROM DUAL;"]
     lines.extend(_guard_query(pid, db) for pid, db in projects)
+    lines.extend(_dirty_query(pid, db) for pid, db in projects)
     lines.append('COMMIT;')
     return '\n'.join(lines) + '\n'
 
@@ -215,6 +240,9 @@ def build_batch(projects, index, guard_only=()):
             entry = {'t': '1970-01-01 00:00:00', 'closed_open': []}      # pure tests; the reader never sends this
         lines.extend(_project_queries(pid, db, entry))
     lines.extend(_guard_query(pid, db) for pid, db in guard_only)
+    # r10 (GLM MUST-1): every project's working set, so a fallback is prepared for an index rebuild only when the
+    # export cache it answers from can hold what this guard read.
+    lines.extend(_dirty_query(pid, db) for pid, db in list(projects) + list(guard_only))
     lines.append('COMMIT;')
     return '\n'.join(lines) + '\n'
 
@@ -297,7 +325,7 @@ def _check_row(issue):
     for comment in issue['_comments'] or ():
         # r9 (codexrev 1): each comment carries its members; an empty object is not a comment.
         if any(not isinstance(comment.get(member), str) for member in ('id', 'issue_id', 'text', 'created_at')) or \
-                not isinstance(comment.get('author'), (str, type(None))):
+                'author' not in comment or not isinstance(comment['author'], (str, type(None))):
             raise ValueError('A comment without its members')
     dependents = issue['_dependents']
     if dependents is not None and (not isinstance(dependents, int) or isinstance(dependents, bool)):

@@ -6188,8 +6188,12 @@ class EndpointBackend:
             return results
 
         def prepare(pid):
+            # r10 (GLM MUST-1): the work path answers from the HEAD-keyed export cache; with uncommitted changes to the
+            # exported tables those rows are older than this guard, so the index is NOT rebuilt from them (it keeps
+            # its old guard, and the page keeps saying complete:false until a commit lets the export catch up).
             guard = answer.get('%s/guard' % pid)
-            if prepared is not None and isinstance(guard, list) and len(guard) == 1:
+            if prepared is not None and isinstance(guard, list) and len(guard) == 1 and \
+                    direct.working_set_clean(answer, pid):
                 path, database, fingerprint = candidates[pid]
                 prepared[pid] = (path, database, fingerprint, clock, guard)
         for pid, _database in others:
@@ -6246,7 +6250,8 @@ class EndpointBackend:
             return {}
         return {pid: (path, database, fingerprint, clock, answer.get('%s/guard' % pid))
                 for pid, (path, database, fingerprint) in candidates.items()
-                if isinstance(answer.get('%s/guard' % pid), list) and len(answer['%s/guard' % pid]) == 1}
+                if isinstance(answer.get('%s/guard' % pid), list) and len(answer['%s/guard' % pid]) == 1
+                and direct.working_set_clean(answer, pid)}      # r10 (GLM MUST-1), as agent_page_direct's prepare
 
     def agent_page_record(self, prepared, snapshot):
         """After the work path read a project: write its index from that read's kept closed rows."""
