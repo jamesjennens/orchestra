@@ -261,6 +261,31 @@ class FakeRun:
         raise AssertionError('unexpected argv: %r' % (argv,))
 
 
+class StepClock:
+    """A ``time.monotonic`` stand-in: every look moves the clock ``step`` seconds, ``advance`` moves it by hand.
+
+    The budget checks ask this clock (patched over ``time.monotonic`` for the duration of one
+    read), so a test decides exactly when a read ran out. Nothing depends on the real clock's
+    ticks: Windows answers two looks within one ~15 ms tick with the same moment.
+    """
+
+    def __init__(self, start=1000.0, step=0.0):
+        self.now, self.step, self.looks = float(start), float(step), 0
+
+    def __call__(self):
+        self.looks += 1
+        self.now += self.step
+        return self.now
+
+    def advance(self, seconds):
+        self.now += float(seconds)
+
+
+#: The scores cache is kept only where the cache directory can be pinned by a descriptor; a
+#: platform without directory descriptors computes every read fresh (r3, review SHOULD).
+NO_PINNED_CACHE = unittest.skipIf(not read_cache._dir_fds(), 'the scores cache needs directory descriptors')
+
+
 class ModelNormalisationTests(unittest.TestCase):
     def test_normalize_model_and_family_prefix(self):
         cases = [
@@ -700,6 +725,7 @@ class ScoresCacheTests(unittest.TestCase):
             ]))
         return out
 
+    @NO_PINNED_CACHE
     def test_cache_hit_and_invalidation_on_generation_change_kills_m5(self):
         rows1 = self._rows(1)
         run = FakeRun(rows1)
@@ -744,6 +770,7 @@ class ScoresCacheTests(unittest.TestCase):
         # Outside target must not have been overwritten or served.
         self.assertEqual(outside_bytes, outside.read_bytes())
 
+    @NO_PINNED_CACHE
     def test_corrupt_cache_self_heals(self):
         self.cache.mkdir(parents=True)
         (self.cache / agent_scores.CACHE_FILE).write_text('{corrupt-header\n{bad', encoding='utf-8')
@@ -755,6 +782,7 @@ class ScoresCacheTests(unittest.TestCase):
             warm = agent_scores.cached_project_scores(self.root, self.project, run, now=NOW, days=30)
             self.assertTrue(warm['coverage']['cache_hit'])
 
+    @NO_PINNED_CACHE
     def test_context_invalidation_and_own_scope_cache_bypass(self):
         run = FakeRun(self._rows(1))
         st1 = {'agents': {'a1': {'actor': 'lane-a', 'tool': 'claude-code', 'model': 'glm-5.4',
@@ -864,8 +892,8 @@ class Slice1MergeFilterAndCliTests(unittest.TestCase):
         self.assertEqual('t-1', ns2.task)
 
 
-class ReviewR2Pins(unittest.TestCase):
-    """The pins of the Slice 1 review (r2). Each one fails on r1's code."""
+class ProjectCase(unittest.TestCase):
+    """One project directory with a tracker, its cache directory, and rows for a fold."""
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -891,6 +919,10 @@ class ReviewR2Pins(unittest.TestCase):
 
     def _generation(self):
         return mock.patch.object(read_cache, 'project_generation', return_value='a' * 32)
+
+
+class ReviewR2Pins(ProjectCase):
+    """The pins of the Slice 1 review (r2). Each one fails on r1's code."""
 
     def test_whole_reports_are_merged_before_paging_kills_truncated_totals(self):
         # Item 3: a per-project page of 100 merged as if it were the whole report loses the 101st lane.
@@ -970,6 +1002,7 @@ class ReviewR2Pins(unittest.TestCase):
                                             authority_state={'agents': {'agent_glm': dict(left, model_history=[])}})
         self.assertEqual(1, never['by_lane_model'][0]['model_sources']['unspecified'])
 
+    @NO_PINNED_CACHE
     def test_the_cache_expires_by_time_alone_and_on_a_membership_change(self):
         # Item 5: in a one-day window a 23 h old delivery counts; two hours later it does not.
         delivery = NOW - timedelta(hours=23)
@@ -1018,13 +1051,16 @@ class ReviewR2Pins(unittest.TestCase):
             self.assertEqual(4, run.exports)
 
     def test_the_fold_stops_at_its_deadline_and_caches_nothing(self):
-        # Item 6: a read that runs out of its budget stops folding, and a stopped fold is never cached.
+        # Item 6: a read that runs out of its budget stops folding, and a stopped fold is never
+        # cached. The budget clock is injected (r3, review item 4): a spent budget is refused on
+        # the next look whatever the real clock's ticks are.
         rows = self._lanes(200)
         self.assertEqual(200, len(agent_scores.compute_scores(rows, now=NOW, days=30)['by_lane']))
-        with self.assertRaises(agent_scores.ScoresBudgetExceeded):
-            agent_scores.compute_scores(rows, now=NOW, days=30, deadline=time.monotonic() - 1)
+        with mock.patch.object(time, 'monotonic', StepClock()):
+            with self.assertRaises(agent_scores.ScoresBudgetExceeded):
+                agent_scores.compute_scores(rows, now=NOW, days=30, deadline=1000.0)
         run = FakeRun(rows)
-        with self._generation():
+        with self._generation(), mock.patch.object(time, 'monotonic', StepClock()):
             with self.assertRaises(agent_scores.ScoresBudgetExceeded):
                 agent_scores.cached_project_scores(self.root, self.project, run, now=NOW, days=30, budget_seconds=-1)
             self.assertEqual([], list(self.cache.iterdir()) if self.cache.exists() else [])
@@ -1032,7 +1068,7 @@ class ReviewR2Pins(unittest.TestCase):
                                                        budget_seconds=30)
             self.assertEqual(200, len(whole['by_lane']))
 
-    @unittest.skipIf(os.name != 'posix', 'POSIX directory descriptors')
+    @NO_PINNED_CACHE
     def test_a_cache_directory_swapped_after_its_check_is_never_used(self):
         # The name check and the atomic rename guard different operations: whatever is opened after
         # the check must be the directory that was checked, and every later step must use that
@@ -1087,6 +1123,134 @@ class ReviewR2Pins(unittest.TestCase):
                 os.unlink(str(self.cache))
             shutil.rmtree(str(self.cache), ignore_errors=True)
             shutil.rmtree(str(outside), ignore_errors=True)
+
+
+class ReviewR3Pins(ProjectCase):
+    """The pins of the Slice 1 r2 review (r3). Each one fails on r2's code."""
+
+    def test_one_deadline_covers_materialization_and_the_fold(self):
+        # Review item 4: ONE absolute deadline for a read, started before anything is materialized
+        # and checked before anything is accepted or cached. The clock is StepClock (one look per
+        # check), moved by hand where the work happens. Every part holds whether or not this
+        # platform keeps a score cache.
+        run = FakeRun(self._lanes(5))
+        with self._generation():
+            # (a) Materialization alone outlives the budget: the fold is not started, nothing is cached.
+            clock, loads = StepClock(), []
+
+            def slow_load():
+                loads.append(True)
+                clock.advance(16.0)
+                return run.rows
+            with mock.patch.object(time, 'monotonic', clock):
+                with self.assertRaises(agent_scores.ScoresBudgetExceeded):
+                    agent_scores.cached_project_scores(self.root, self.project, run, now=NOW, days=30,
+                                                       rows_loader=slow_load, budget_seconds=15)
+            self.assertEqual([True], loads)
+            self.assertFalse(self.cache.exists())
+            # (b) A fold whose last task ended past the deadline: the look before that task still
+            # passed, so the fold must be refused by the look after it (on r2 it was answered
+            # and cached). One second per look; the deadline (1001 + 7.5) falls between the
+            # fifth task's look (1008) and the fold's last look (1009).
+            late = StepClock(step=1.0)
+            with mock.patch.object(time, 'monotonic', late):
+                with self.assertRaises(agent_scores.ScoresBudgetExceeded):
+                    agent_scores.cached_project_scores(self.root, self.project, run, now=NOW, days=30,
+                                                       budget_seconds=7.5)
+            self.assertEqual((1009.0, 1), (late.now, run.exports))
+            self.assertFalse(self.cache.exists())
+            # (c) The fold finished in time but the budget ran out before the cache could be
+            # written: the answer stands (every task was folded in time), the cache is not written.
+            shutil.rmtree(str(self.cache), ignore_errors=True)
+            late_write, real_bytes = StepClock(), agent_scores._cache_bytes
+
+            def slow_bytes(*args, **kwargs):
+                late_write.advance(16.0)
+                return real_bytes(*args, **kwargs)
+            with mock.patch.object(time, 'monotonic', late_write), \
+                    mock.patch.object(agent_scores, '_cache_bytes', slow_bytes):
+                fresh = agent_scores.cached_project_scores(self.root, self.project, run, now=NOW, days=30,
+                                                           budget_seconds=15)
+            self.assertEqual(5, len(fresh['by_lane']))
+            self.assertFalse(fresh['coverage']['cache_hit'])
+            self.assertFalse(self.cache.exists())
+
+    @NO_PINNED_CACHE
+    def test_a_cache_hit_is_refused_once_its_read_outlived_the_budget(self):
+        # Review item 4 (the cache): a hit is not served once the read of it outlived the budget
+        # (on r2 the hit branch answered with no look at the clock). A read within its budget is
+        # answered and cached first.
+        run = FakeRun(self._lanes(5))
+        with self._generation():
+            warm = agent_scores.cached_project_scores(self.root, self.project, run, now=NOW, days=30)
+            self.assertFalse(warm['coverage']['cache_hit'])
+            self.assertEqual(1, run.exports)
+            hit = agent_scores.cached_project_scores(self.root, self.project, run, now=NOW, days=30)
+            self.assertTrue(hit['coverage']['cache_hit'])
+            self.assertEqual(1, run.exports)  # the hit exported nothing
+            slow_hit, real_read_at = StepClock(), read_cache.read_at
+
+            def slow_read_at(dir_fd, name):
+                slow_hit.advance(16.0)
+                return real_read_at(dir_fd, name)
+            with mock.patch.object(time, 'monotonic', slow_hit), \
+                    mock.patch.object(read_cache, 'read_at', slow_read_at):
+                with self.assertRaises(agent_scores.ScoresBudgetExceeded):
+                    agent_scores.cached_project_scores(self.root, self.project, run, now=NOW, days=30,
+                                                       budget_seconds=15)
+
+    def test_the_fold_checks_its_deadline_before_its_first_task_and_after_its_last(self):
+        # On r2 the fold looked at the clock only before each task: an empty project past its
+        # deadline was answered, and so was a fold whose last task ran past it.
+        late = StepClock(step=1.0)
+        with mock.patch.object(time, 'monotonic', late):
+            with self.assertRaises(agent_scores.ScoresBudgetExceeded):
+                agent_scores.compute_scores([], now=NOW, days=30, deadline=1000.5)
+        self.assertEqual(1001.0, late.now)
+        rows = self._lanes(5)
+        late = StepClock(step=1.0)
+        with mock.patch.object(time, 'monotonic', late):
+            with self.assertRaises(agent_scores.ScoresBudgetExceeded):
+                agent_scores.compute_scores(rows, now=NOW, days=30, deadline=1006.5)
+        self.assertEqual(1007.0, late.now)
+        # The same fold with one more tick of budget answers.
+        with mock.patch.object(time, 'monotonic', StepClock(step=1.0)):
+            whole = agent_scores.compute_scores(rows, now=NOW, days=30, deadline=1007.5)
+        self.assertEqual(5, len(whole['by_lane']))
+
+    def test_the_own_rescope_narrows_whole_rows_and_never_pages_again(self):
+        # Review item 3: the own rescope used to hand the narrowed rows to the pager with the
+        # page's own limit and offset again. It narrows and leaves the paging to the caller.
+        report = agent_scores.compute_scores(self._lanes(4), now=NOW, days=30)
+        page = agent_scores.filter_scores(report, limit=2, offset=2)
+        self.assertEqual(['lane-002', 'lane-003'], [r['actor'] for r in page['by_lane']])
+        narrowed = agent_scores.rescope_report_own(page, {'lane-002'})
+        self.assertEqual('own', narrowed['scope'])
+        self.assertEqual(['lane-002'], [r['actor'] for r in narrowed['by_lane']])
+        self.assertEqual(['lane-002'], [r['actor'] for r in narrowed['by_lane_model']])
+        self.assertNotIn('lane-003', json.dumps(narrowed))
+        self.assertEqual({'limit': None, 'offset': 0, 'total_lanes': 1, 'total_lane_models': 1,
+                          'total_models': 1, 'truncated': False}, narrowed['pagination'])
+        # A whole report comes out whole, with the totals of the rows that are left.
+        whole = agent_scores.rescope_report_own(agent_scores.filter_scores(report, full=True),
+                                                {'lane-000', 'lane-003'})
+        self.assertEqual(['lane-000', 'lane-003'], [r['actor'] for r in whole['by_lane']])
+        self.assertEqual({'limit': None, 'offset': 0, 'total_lanes': 2, 'total_lane_models': 2,
+                          'total_models': 1, 'truncated': False}, whole['pagination'])
+
+    def test_the_cache_is_disabled_where_the_directory_cannot_be_pinned(self):
+        # Review SHOULD: without directory descriptors a cache read or write would go through
+        # the name after a separate check, so the cache is not used there at all: every read is
+        # computed fresh and nothing is written.
+        run = FakeRun(self._lanes(3))
+        with self._generation(), mock.patch.object(read_cache, 'pin_cache_directory',
+                                                   return_value=(None, 'unsupported')):
+            first = agent_scores.cached_project_scores(self.root, self.project, run, now=NOW, days=30)
+            second = agent_scores.cached_project_scores(self.root, self.project, run, now=NOW, days=30)
+        self.assertEqual([False, False], [first['coverage']['cache_hit'], second['coverage']['cache_hit']])
+        self.assertEqual(['lane-000', 'lane-001', 'lane-002'], [r['actor'] for r in second['by_lane']])
+        self.assertEqual(2, run.exports)
+        self.assertFalse(self.cache.exists())
 
 
 if __name__ == '__main__':

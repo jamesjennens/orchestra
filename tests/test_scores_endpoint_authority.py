@@ -9,6 +9,9 @@ In process, with a stub tracker in place of bd, on the harness of tests/test_end
   folds the caller's own lane alone;
 * on the bound-key route the endpoint derives the own set itself from the project's session
   registry (every actor bound to the key's principal), and a caller-supplied list widens nothing;
+  the ordinary client sends no list at all, and that read folds the whole principal too (r3,
+  review item 1: on r2 the endpoint answered before consulting the registry unless a list was
+  present);
 * the service reads WHOLE reports (``full``) and merges them before paging, and gives each project
   read its remaining work budget (``budget_seconds``); a read that runs out stops before the fold
   and says so instead of answering late.
@@ -111,6 +114,29 @@ class ScoresEndpointAuthorityTests(EndpointHarness):
         # The request names the lane bound to ANOTHER principal: it is never folded.
         answer = self.scores(MINE_ACTOR, None, key_principal=MINE, lanes_scope='own', own_actors=[OTHER_ACTOR])
         self.assertEqual({MINE_ACTOR, SIBLING_ACTOR}, self.lanes_of(answer))
+
+    @POSIX
+    def test_the_ordinary_cli_read_folds_every_lane_bound_to_the_key_principal(self):
+        # The ordinary client sends no own list at all (client.py builds the request from the
+        # command line only). On r2 the endpoint answered before consulting the registry unless
+        # a list was present, so the ordinary read folded the active lane alone while a request
+        # carrying an empty list folded the whole principal (Slice 1 r2 review, item 1).
+        mine = dict(request_id=str(uuid.UUID(int=1)), actor=MINE_ACTOR, name='mine', created_at='2026-01-01T00:00:00+00:00')
+        sibling = dict(request_id=str(uuid.UUID(int=2)), actor=SIBLING_ACTOR, name='sibling',
+                       created_at='2026-01-01T00:00:00+00:00')
+        write_registry(self.root / 'projects' / PROJECT, [mine, sibling], owners={MINE_ACTOR: MINE, SIBLING_ACTOR: MINE})
+        ordinary = self.scores(MINE_ACTOR, None, key_principal=MINE, lanes_scope='own')
+        self.assertEqual({MINE_ACTOR, SIBLING_ACTOR}, self.lanes_of(ordinary))
+        empty_list = self.scores(MINE_ACTOR, None, key_principal=MINE, lanes_scope='own', own_actors=[])
+        self.assertEqual({MINE_ACTOR, SIBLING_ACTOR}, self.lanes_of(empty_list))
+        # The registry, not the request, is the source: a list naming another principal's lane
+        # folds nothing of it, list or no list. (A damaged registry is not read at all: a bound
+        # key is refused by its rule before any action runs, key_principal_refusal.)
+        other = dict(request_id=str(uuid.UUID(int=3)), actor=OTHER_ACTOR, name='other', created_at='2026-01-01T00:00:00+00:00')
+        write_registry(self.root / 'projects' / PROJECT, [mine, sibling, other],
+                       owners={MINE_ACTOR: MINE, SIBLING_ACTOR: MINE, OTHER_ACTOR: OTHER})
+        listed = self.scores(MINE_ACTOR, None, key_principal=MINE, lanes_scope='own', own_actors=[OTHER_ACTOR])
+        self.assertEqual({MINE_ACTOR, SIBLING_ACTOR}, self.lanes_of(listed))
 
     @POSIX
     def test_the_web_routes_own_set_is_taken_only_under_a_verified_read_descriptor(self):

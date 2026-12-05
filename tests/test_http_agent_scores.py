@@ -8,13 +8,18 @@ Covers:
   ME_WORK_MAX_PROJECTS cap, and GET /v1/agents/{aid}/scores owner-only 404;
 - POST /v1/projects/{pid}/tasks/{tid}/score-assessments party independence, by-agent vs by-person
   (kills M2), idempotency, void authority, and review piggyback (claims_held / claim_mismatch /
-  standards-independent review-model-v1).
+  standards-independent review-model-v1);
+- Slice 1 r2 review pins (r3, ReviewR3Pins): the client's page is cut once after the answer was
+  narrowed, an operator basis is read again after the read, and ONE deadline bounds a whole read
+  from before its first materialization to its acceptance (in process and through the endpoint).
 """
 import json
 import sys
 import time
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import quote
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -573,24 +578,288 @@ class WholeResponseRecheckTotalsAndBudgetTests(ScoresFixture):
         calls = []
 
         def slow_failure(project_id, *args, **kwargs):
-            calls.append((project_id, kwargs.get('budget_seconds')))
+            # The deadline the read was handed (r3: ONE absolute moment for the whole roll-up)
+            # and the clock at the moment it was sent.
+            calls.append((project_id, kwargs.get('deadline'), time.monotonic()))
             time.sleep(0.1)
             raise HttpError(503, 'unavailable', 'The canonical scores read is unavailable')
 
+        asked = time.monotonic()
         with mock.patch.object(http_service.ApiHandler, 'CROSS_SCORES_BUDGET_SECONDS', 0.05), \
                 mock.patch.object(self.backend, 'scores_read', side_effect=slow_failure):
             res = self.request('GET', '/v1/scores?days=30', token=self.blair)
         self.assertEqual(200, res.status, res.data)
         # Alpha's failed read used up the budget: Beta is not read, and the answer says so.
-        self.assertEqual([self.alpha], [pid for pid, _ in calls])
-        self.assertIsNotNone(calls[0][1])
-        self.assertGreater(calls[0][1], 0)
-        self.assertLessEqual(calls[0][1], 0.05)
+        self.assertEqual([self.alpha], [pid for pid, _, _ in calls])
+        deadline, sent = calls[0][1], calls[0][2]
+        self.assertIsNotNone(deadline)
+        # The route's one deadline was taken within this request with the whole budget ahead of
+        # the moment it was taken, and is never more than the budget ahead of the read it hands
+        # it to (what the authority checks before the send cost is the caller's, not a new budget).
+        self.assertGreaterEqual(deadline - asked, 0.05)
+        self.assertLessEqual(deadline - sent, 0.05)
         self.assertEqual([], res.data['projects'])
         self.assertEqual([{'project': self.alpha, 'reason': 'unavailable'},
                           {'project': self.beta, 'reason': 'budget_exceeded'}], res.data['unavailable'])
         self.assertTrue(res.data['partial'])
         self.assertEqual(0, res.data['coverage']['projects_included'])
+
+
+class ReviewR3Pins(ScoresFixture):
+    """The pins of the Slice 1 r2 review (r3); each one fails on r2's code: the client's page is
+    cut ONCE after the answer was narrowed, an operator basis is read again after the read, and
+    ONE deadline bounds a whole read from before its first materialization to its acceptance."""
+
+    def setUp(self):
+        super().setUp()
+        # Blair (a contributor of Alpha) owns two agents there; Alex's agent delivers too.
+        self.a_id, self.a_secret, self.a_created = self.agent_secret(
+            self.alex, name='Alex-Worker', tool='claude-code', model='glm-5.4', projects=[self.alpha])
+        self.a_actor = self.a_created['agent']['actor']
+        self.b1_id, self.b1_secret, self.b1_created = self.agent_secret(
+            self.blair, name='Blair-One', tool='codex', model='claude-opus-5-5', projects=[self.alpha],
+            working_directory='/home/blair/work/one')
+        self.b1_actor = self.b1_created['agent']['actor']
+        self.b2_id, self.b2_secret, self.b2_created = self.agent_secret(
+            self.blair, name='Blair-Two', tool='codex', model='claude-opus-5-5', projects=[self.alpha],
+            working_directory='/home/blair/work/two')
+        self.b2_actor = self.b2_created['agent']['actor']
+        for index, secret in enumerate((self.a_secret, self.b1_secret, self.b2_secret)):
+            tid = self.create_task(self.alex, self.alpha, 'Alpha %d' % index).data['id']
+            self._deliver(secret, self.alpha, tid, op_id='op-r3-%04d' % index,
+                          declared_model='glm-5.4' if index == 0 else 'claude-opus-5-5')
+        self.own = sorted([self.b1_actor, self.b2_actor])
+        self.every_lane = sorted(self.own + [self.a_actor])
+
+    def _listed_operator(self, who):
+        """The host's operator document for the backend: a cached read answers ``listed`` forever,
+        a fresh one answers ``current`` (changed by the test), or cannot answer once ``current``
+        says ``broken``. Returns ``current``."""
+        listed = {'schema_version': 1, 'operators': [who], 'sessions': [], 'sessions_note': None}
+        current = json.loads(json.dumps(listed))
+
+        def host_coordination(project_id, fresh=False):
+            if fresh and current.get('broken'):
+                raise HttpError(503, 'unavailable', 'the host cannot answer')
+            return dict(current if fresh else listed)
+        self.backend.host_coordination = host_coordination
+        return current
+
+    def _during_read(self, during):
+        """``scores_read`` runs ``during(project_id)`` after the real read of that project."""
+        real = self.backend.scores_read
+
+        def read(project_id, *args, **kwargs):
+            result = real(project_id, *args, **kwargs)
+            during(project_id)
+            return result
+        return mock.patch.object(self.backend, 'scores_read', side_effect=read)
+
+    def _assert_narrowed_to_carol(self, answer):
+        blob = json.dumps(answer.data)
+        for foreign in tuple(self.every_lane) + ('glm-5.4', 'claude-opus-5-5'):
+            self.assertNotIn(foreign, blob)
+        self.assertEqual([], answer.data.get('by_lane') or [])
+
+    def test_the_clients_page_is_cut_once_after_the_answer_was_narrowed(self):
+        # Review item 3: a contributor with two authorized lanes asks for the second page of one
+        # row. On r2 the backend had already paged the rows and the own rescope applied the same
+        # offset again to that page: an empty answer whose total said one lane.
+        second = self.request('GET', '/v1/projects/%s/scores?limit=1&offset=1' % self.alpha, token=self.blair)
+        self.assertEqual(200, second.status, second.data)
+        self.assertEqual(('own', 'own'), (second.data['scope'], second.data['scope_basis']))
+        self.assertEqual([self.own[1]], [r['actor'] for r in second.data['by_lane']])
+        self.assertEqual([self.own[1]], [r['actor'] for r in second.data['by_lane_model']])
+        self.assertEqual({'limit': 1, 'offset': 1, 'total_lanes': 2, 'total_lane_models': 2, 'total_models': 1,
+                          'truncated': False}, second.data['pagination'])
+        self.assertNotIn(self.a_actor, json.dumps(second.data))
+        self.assertNotIn('glm-5.4', json.dumps(second.data))
+        first = self.request('GET', '/v1/projects/%s/scores?limit=1&offset=0' % self.alpha, token=self.blair)
+        self.assertEqual([self.own[0]], [r['actor'] for r in first.data['by_lane']])
+        self.assertEqual((2, True), (first.data['pagination']['total_lanes'], first.data['pagination']['truncated']))
+        # The whole answer of the same caller: both own lanes under their one model.
+        whole = self.request('GET', '/v1/projects/%s/scores?limit=100&offset=0' % self.alpha, token=self.blair)
+        self.assertEqual(self.own, [r['actor'] for r in whole.data['by_lane']])
+        model_rows = whole.data['by_model']
+        self.assertEqual(['claude-opus-5-5'], [r['model'] for r in model_rows])
+        self.assertEqual(2, model_rows[0]['actor_count'])
+        found = self.request('GET', '/v1/projects/%s/scores?lane=%s' % (self.alpha, quote(self.own[1], safe='')),
+                             token=self.blair)
+        self.assertEqual(200, found.status, found.data)
+        self.assertEqual([self.own[1]], [r['actor'] for r in found.data['by_lane']])
+        self.assertEqual((1, 1, 1), (found.data['pagination']['total_lanes'], found.data['pagination']['total_lane_models'],
+                                     found.data['pagination']['total_models']))
+        # An owner's page is cut once from the whole answer of three lanes.
+        owner = self.request('GET', '/v1/projects/%s/scores?limit=1&offset=1' % self.alpha, token=self.alex)
+        self.assertEqual(('all', 'project-role'), (owner.data['scope'], owner.data['scope_basis']))
+        self.assertEqual([self.every_lane[1]], [r['actor'] for r in owner.data['by_lane']])
+        self.assertEqual((3, 3, 2), (owner.data['pagination']['total_lanes'], owner.data['pagination']['total_lane_models'],
+                                     owner.data['pagination']['total_models']))
+        # The cross-project roll-up pages the merged whole reports once (a pin of r2).
+        cross = self.request('GET', '/v1/scores?limit=1&offset=1', token=self.blair)
+        self.assertEqual([self.own[1]], [r['actor'] for r in cross.data['by_lane']])
+        self.assertEqual((2, 2), (cross.data['pagination']['total_lanes'], cross.data['pagination']['total_lane_models']))
+
+    def test_an_operator_basis_is_read_again_after_the_read(self):
+        # Review item 2: the operator list is the host's, and the backend keeps it for 30 s. On
+        # r2 a read that began under operator authority answered from that basis alone, so an
+        # operator delisted while the read ran still got every lane of the project.
+        current = self._listed_operator(self.carol_id)
+        first = self.request('GET', '/v1/projects/%s/scores' % self.alpha, token=self.carol)
+        self.assertEqual(('all', 'operator'), (first.data['scope'], first.data['scope_basis']), first.data)
+        self.assertEqual(self.every_lane, [r['actor'] for r in first.data['by_lane']])
+        cross = self.request('GET', '/v1/scores', token=self.carol)
+        self.assertEqual(('all', [(self.alpha, 'all')]),
+                         (cross.data['scope'], [(p['project'], p['scope']) for p in cross.data['projects']]), cross.data)
+        self.assertEqual(self.every_lane, [r['actor'] for r in cross.data['by_lane']])
+
+        def delist(project_id):
+            current['operators'] = []
+        with self._during_read(delist):
+            narrowed = self.request('GET', '/v1/projects/%s/scores' % self.alpha, token=self.carol)
+            cross = self.request('GET', '/v1/scores', token=self.carol)
+        # The scope in force now: Carol is a viewer who owns no agent.
+        self.assertEqual(('own', 'own'), (narrowed.data['scope'], narrowed.data['scope_basis']), narrowed.data)
+        self._assert_narrowed_to_carol(narrowed)
+        self.assertEqual([(self.alpha, 'own')], [(p['project'], p['scope']) for p in cross.data['projects']], cross.data)
+        self._assert_narrowed_to_carol(cross)
+        # A host that cannot answer the second read narrows too: the basis is not established.
+        current['operators'] = [self.carol_id]
+        current['broken'] = True
+        with self._during_read(lambda project_id: None):
+            narrowed = self.request('GET', '/v1/projects/%s/scores' % self.alpha, token=self.carol)
+            cross = self.request('GET', '/v1/scores', token=self.carol)
+        self.assertEqual(('own', 'own'), (narrowed.data['scope'], narrowed.data['scope_basis']), narrowed.data)
+        self._assert_narrowed_to_carol(narrowed)
+        self.assertEqual([(self.alpha, 'own')], [(p['project'], p['scope']) for p in cross.data['projects']], cross.data)
+        # Still listed on a fresh read: every lane again.
+        current['broken'] = False
+        again = self.request('GET', '/v1/projects/%s/scores' % self.alpha, token=self.carol)
+        self.assertEqual(('all', 'operator'), (again.data['scope'], again.data['scope_basis']), again.data)
+        self.assertEqual(self.every_lane, [r['actor'] for r in again.data['by_lane']])
+
+    def test_an_answer_is_never_wider_than_the_read_it_was_made_from(self):
+        # Blair (a contributor) is made an owner of Alpha while the read runs: the rows were read
+        # under 'own', so the answer is 'own' over the own rows; the next read is 'all'. (On r2
+        # the answer said 'all' over rows that held the own lanes alone.)
+        def promote(project_id):
+            with self.service.store.lock:
+                self.service.state['memberships'][self.alpha][self.blair_id] = 'owner'
+        with self._during_read(promote):
+            res = self.request('GET', '/v1/projects/%s/scores' % self.alpha, token=self.blair)
+        self.assertEqual(200, res.status, res.data)
+        self.assertEqual(('own', 'own'), (res.data['scope'], res.data['scope_basis']), res.data)
+        self.assertEqual(self.own, [r['actor'] for r in res.data['by_lane']])
+        self.assertNotIn(self.a_actor, json.dumps(res.data))
+        after = self.request('GET', '/v1/projects/%s/scores' % self.alpha, token=self.blair)
+        self.assertEqual(('all', 'project-role'), (after.data['scope'], after.data['scope_basis']), after.data)
+        self.assertEqual(self.every_lane, [r['actor'] for r in after.data['by_lane']])
+
+    def test_the_in_process_read_shares_one_deadline_with_the_route(self):
+        # Review item 4: ONE deadline for the whole read. On r2 the backend started its own
+        # clock after the rows were materialized, so a materialization that outlived the budget
+        # counted as complete and the fold got a fresh one.
+        from test_agent_scores import StepClock
+        clock = StepClock()
+        real_rows = self.backend._score_rows
+
+        def slow_rows(project_id):
+            clock.advance(16.0)
+            return real_rows(project_id)
+        args = ['--days', '30', '--limit', '100', '--offset', '0']
+        with mock.patch.object(self.backend, '_score_rows', side_effect=slow_rows), \
+                mock.patch.object(time, 'monotonic', clock):
+            with self.assertRaises(agent_scores.ScoresBudgetExceeded):
+                self.backend.scores_read(self.alpha, None, args, self.a_actor, 'all', budget_seconds=15)
+            clock.now = 1000.0
+            whole = self.backend.scores_read(self.alpha, None, args, self.a_actor, 'all', budget_seconds=30)
+            self.assertEqual(self.every_lane, [r['actor'] for r in whole['by_lane']])
+            # The route hands every project read the same absolute deadline, started before the
+            # first read: Alpha's 16 s materialization outlives the 15 s budget, so Alpha is not
+            # read and Beta is not even sent.
+            clock.now = 1000.0
+            res = self.request('GET', '/v1/scores?days=30', token=self.alex)
+        self.assertEqual(200, res.status, res.data)
+        self.assertEqual([], res.data['projects'])
+        self.assertEqual([{'project': self.alpha, 'reason': 'budget_exceeded'},
+                          {'project': self.beta, 'reason': 'budget_exceeded'}], res.data['unavailable'])
+        self.assertTrue(res.data['partial'])
+
+    def test_the_route_passes_one_deadline_to_every_read(self):
+        # On r2 each read got its own remaining seconds and none got the deadline itself.
+        calls = []
+        real = self.backend.scores_read
+
+        def read(project_id, *args, **kwargs):
+            calls.append((project_id, kwargs.get('deadline'), 'budget_seconds' in kwargs))
+            return real(project_id, *args, **kwargs)
+        with mock.patch.object(self.backend, 'scores_read', side_effect=read):
+            res = self.request('GET', '/v1/scores?days=30', token=self.alex)
+        self.assertEqual(200, res.status, res.data)
+        self.assertEqual([self.alpha, self.beta], [pid for pid, _, _ in calls])
+        deadlines = {deadline for _, deadline, _ in calls}
+        self.assertEqual(1, len(deadlines), calls)
+        deadline = deadlines.pop()
+        self.assertIsNotNone(deadline, calls)
+        self.assertFalse(any(relative for _, _, relative in calls), calls)
+        self.assertGreater(deadline, time.monotonic())
+        self.assertLessEqual(deadline - time.monotonic(), http_service.ApiHandler.CROSS_SCORES_BUDGET_SECONDS)
+
+    def test_the_endpoint_read_gets_what_is_left_and_refuses_a_late_answer(self):
+        # The endpoint backend: what is left of the deadline travels into the call (the fold's
+        # budget, and the time the call is given), and an answer that comes back after the
+        # deadline is refused like one that never came.
+        from test_agent_scores import StepClock
+        backend = http_service.EndpointBackend(sys.executable, '/nonexistent/endpoint', str(self.tmp_path),
+                                               service=self.service)
+        report = agent_scores.compute_scores([], now=datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc), days=30)
+        reply = {'returncode': 0, 'server_time': '2026-12-04T12:00:00Z', 'stdout': json.dumps(report), 'stderr': ''}
+        clock, calls = StepClock(), []
+
+        def endpoint(action, project, actor, args, **kwargs):
+            calls.append((action, kwargs.get('timeout'), kwargs['extra'].get('budget_seconds')))
+            clock.advance(16.0)
+            return dict(reply)
+        args = ['--days', '30', '--limit', '100', '--offset', '0']
+        with mock.patch.object(backend, '_endpoint', side_effect=endpoint), \
+                mock.patch.object(time, 'monotonic', clock):
+            with self.assertRaises(agent_scores.ScoresBudgetExceeded):
+                backend.scores_read(self.alpha, None, args, self.a_actor, 'all', budget_seconds=15)
+            # The call is given exactly what is left (no grace: a later answer would be refused).
+            self.assertEqual([('scores', 15.0, 15.0)], calls)
+            # Within the deadline the same answer is accepted...
+            clock.now, calls[:] = 1000.0, []
+
+            def quick(action, project, actor, args, **kwargs):
+                calls.append((kwargs.get('timeout'), kwargs['extra'].get('budget_seconds')))
+                clock.advance(5.0)
+                return dict(reply)
+            with mock.patch.object(backend, '_endpoint', side_effect=quick):
+                accepted = backend.scores_read(self.alpha, None, args, self.a_actor, 'all', budget_seconds=15)
+            self.assertEqual(([], 0), (accepted['by_lane'], accepted['coverage']['tasks']))
+            self.assertEqual([(15.0, 15.0)], calls)
+            # ... a spent budget is not sent at all...
+            calls[:] = []
+            with self.assertRaises(agent_scores.ScoresBudgetExceeded):
+                backend.scores_read(self.alpha, None, args, self.a_actor, 'all', deadline=1000.0)
+            self.assertEqual([], calls)
+            # ... and a call that ran out of time past the deadline is the budget's failure,
+            # not an outcome nobody knows.
+            def timed_out(action, project, actor, args, **kwargs):
+                clock.advance(40.0)
+                raise HttpError(503, 'uncertain', 'Canonical endpoint timed out; outcome may be unknown')
+            with mock.patch.object(backend, '_endpoint', side_effect=timed_out):
+                with self.assertRaises(agent_scores.ScoresBudgetExceeded):
+                    backend.scores_read(self.alpha, None, args, self.a_actor, 'all', budget_seconds=15)
+            # A refusal for another reason, in time, is answered as that reason.
+            clock.now = 1000.0
+
+            def refused(action, project, actor, args, **kwargs):
+                raise HttpError(503, 'unavailable', 'The canonical scores read is unavailable')
+            with mock.patch.object(backend, '_endpoint', side_effect=refused):
+                with self.assertRaises(HttpError) as caught:
+                    backend.scores_read(self.alpha, None, args, self.a_actor, 'all', budget_seconds=15)
+            self.assertEqual('unavailable', caught.exception.code)
 
 
 class ScoreAssessmentWriteAndPiggybackTests(ScoresFixture):
