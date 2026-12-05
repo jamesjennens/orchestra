@@ -768,6 +768,32 @@ class ReadCacheTests(unittest.TestCase):
                      if item.name.startswith('.read-cache-')]
         self.assertEqual(leftovers, [])
 
+    @unittest.skipIf(not read_cache._dir_fds(), 'the writer relative to a directory descriptor needs directory descriptors')
+    def test_the_writer_asks_before_the_rename_and_leaves_nothing_when_refused(self):
+        # kittrial-5bb.650.4 Slice 1 r3 review, item 2: the writer is handed ``may_rename``,
+        # asked once the temporary file is written and just before the rename. A False answer
+        # removes the temporary file and renames nothing (the answer says so), so a caller with
+        # a deadline decides at the last moment before the entry takes the name.
+        self.serve([row()], key='a' * 32)
+        before = sorted(item.name for item in self.cache.iterdir())
+        dir_fd, verdict = read_cache.pin_cache_directory(self.project)
+        self.addCleanup(os.close, dir_fd)
+        self.assertEqual('pinned', verdict)
+        asked = []
+
+        def late():
+            asked.append(sorted(item.name for item in self.cache.iterdir()))
+            return False
+        self.assertIs(False, read_cache.write_one_file_at(dir_fd, b'{}', name=read_cache.FILE_NAME,
+                                                          may_rename=late))
+        # The question came after the temporary file was written (it was there to be seen) ...
+        self.assertEqual(2, len(asked[0]))
+        self.assertIn(read_cache.FILE_NAME, asked[0])
+        # ... and nothing was renamed: the entry is the one from before, and no temporary is left.
+        self.assertEqual(before, sorted(item.name for item in self.cache.iterdir()))
+        self.assertIs(True, read_cache.write_one_file_at(dir_fd, b'{"fresh": true}', may_rename=lambda: True))
+        self.assertEqual(b'{"fresh": true}', self.cached_file().read_bytes())
+
     def test_the_generation_asks_hashof_head(self):
         # Review S4 mutant oldest-commit: the query must ask the working tree's
         # CURRENT commit (HASHOF('HEAD')), not a dated log's newest entry.

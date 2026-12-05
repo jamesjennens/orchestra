@@ -12,8 +12,13 @@ Covers:
 - Slice 1 r2 review pins (r3, ReviewR3Pins): the client's page is cut once after the answer was
   narrowed, an operator basis is read again after the read, and ONE deadline bounds a whole read
   from before its first materialization to its acceptance (in process and through the endpoint).
+- Slice 1 r3 review pins (r4, ReviewR4Pins): the host's operator decision is carried into the
+  route's final lock and any service-based scope is decided there; nothing is accepted once the
+  deadline has passed, however it was spent, and the host's question is bounded; the endpoint
+  call gets what is left of the deadline after the save before it.
 """
 import json
+import subprocess
 import sys
 import time
 import unittest
@@ -32,6 +37,12 @@ from http_auth import HttpError
 from test_http_agents import AgentHarness, BASE, BUNDLE, COMMIT
 
 COMMIT_2 = 'd' * 40
+
+
+def microseconds(seconds):
+    """A duration in whole microseconds: a budget compared against the real clock is compared to
+    the microsecond, so the rounding of a float sum (some 1e-12) decides nothing (r4)."""
+    return int(round(seconds * 1e6))
 
 
 class ScoresFixture(AgentHarness):
@@ -575,17 +586,23 @@ class WholeResponseRecheckTotalsAndBudgetTests(ScoresFixture):
         self.assertEqual(1, found.data['by_lane'][0]['rounds']['tasks_delivered'])
 
     def test_the_budget_is_checked_after_a_failed_read_and_passed_into_the_read(self):
-        calls = []
+        from test_agent_scores import StepClock
+        # 2^-4 s: exactly representable, so ``moment + budget - moment`` IS the budget on every
+        # platform. 0.05 is not: the sum rounds, and a clock that answers one moment twice
+        # (Windows ticks every ~15 ms) shows the rounding (CI run 47474149812, r4). The clock is
+        # StepClock, moved by hand: no wall clock and no rounding decide anything here.
+        budget, calls, clock = 0.0625, [], StepClock()
 
         def slow_failure(project_id, *args, **kwargs):
             # The deadline the read was handed (r3: ONE absolute moment for the whole roll-up)
             # and the clock at the moment it was sent.
-            calls.append((project_id, kwargs.get('deadline'), time.monotonic()))
-            time.sleep(0.1)
+            calls.append((project_id, kwargs.get('deadline'), clock()))
+            clock.advance(2 * budget)
             raise HttpError(503, 'unavailable', 'The canonical scores read is unavailable')
 
-        asked = time.monotonic()
-        with mock.patch.object(http_service.ApiHandler, 'CROSS_SCORES_BUDGET_SECONDS', 0.05), \
+        asked = clock()
+        with mock.patch.object(http_service.ApiHandler, 'CROSS_SCORES_BUDGET_SECONDS', budget), \
+                mock.patch.object(time, 'monotonic', clock), \
                 mock.patch.object(self.backend, 'scores_read', side_effect=slow_failure):
             res = self.request('GET', '/v1/scores?days=30', token=self.blair)
         self.assertEqual(200, res.status, res.data)
@@ -596,8 +613,8 @@ class WholeResponseRecheckTotalsAndBudgetTests(ScoresFixture):
         # The route's one deadline was taken within this request with the whole budget ahead of
         # the moment it was taken, and is never more than the budget ahead of the read it hands
         # it to (what the authority checks before the send cost is the caller's, not a new budget).
-        self.assertGreaterEqual(deadline - asked, 0.05)
-        self.assertLessEqual(deadline - sent, 0.05)
+        self.assertEqual(budget, deadline - asked)
+        self.assertEqual(budget, deadline - sent)
         self.assertEqual([], res.data['projects'])
         self.assertEqual([{'project': self.alpha, 'reason': 'unavailable'},
                           {'project': self.beta, 'reason': 'budget_exceeded'}], res.data['unavailable'])
@@ -638,7 +655,7 @@ class ReviewR3Pins(ScoresFixture):
         listed = {'schema_version': 1, 'operators': [who], 'sessions': [], 'sessions_note': None}
         current = json.loads(json.dumps(listed))
 
-        def host_coordination(project_id, fresh=False):
+        def host_coordination(project_id, fresh=False, timeout=None):
             if fresh and current.get('broken'):
                 raise HttpError(503, 'unavailable', 'the host cannot answer')
             return dict(current if fresh else listed)
@@ -802,8 +819,11 @@ class ReviewR3Pins(ScoresFixture):
         deadline = deadlines.pop()
         self.assertIsNotNone(deadline, calls)
         self.assertFalse(any(relative for _, _, relative in calls), calls)
+        budget = http_service.ApiHandler.CROSS_SCORES_BUDGET_SECONDS
         self.assertGreater(deadline, time.monotonic())
-        self.assertLessEqual(deadline - time.monotonic(), http_service.ApiHandler.CROSS_SCORES_BUDGET_SECONDS)
+        # To the microsecond: the route's look and this one may fall on the same coarse tick, and
+        # the float sum ``moment + budget`` rounds by ~1e-12 (r4, the CI float of run 47474149812).
+        self.assertLessEqual(microseconds(deadline - time.monotonic()), microseconds(budget))
 
     def test_the_endpoint_read_gets_what_is_left_and_refuses_a_late_answer(self):
         # The endpoint backend: what is left of the deadline travels into the call (the fold's
@@ -860,6 +880,255 @@ class ReviewR3Pins(ScoresFixture):
                 with self.assertRaises(HttpError) as caught:
                     backend.scores_read(self.alpha, None, args, self.a_actor, 'all', budget_seconds=15)
             self.assertEqual('unavailable', caught.exception.code)
+
+
+class ReviewR4Pins(ScoresFixture):
+    """The pins of the Slice 1 r3 review (r4); each one fails on r3's code: the host's operator
+    decision is carried into the route's final lock and any service-based entitlement is decided
+    there; nothing is accepted once the deadline has passed, however it was spent (the fold's
+    final processing, the host's question, the wait for the lock), and the host's question is
+    bounded; the endpoint call gets what is left of the deadline after the save before it."""
+
+    def setUp(self):
+        super().setUp()
+        # Blair (a contributor of Alpha) owns two agents there; Alex's agent delivers too. Carol
+        # (a viewer of Alpha) is ALSO made a coordinator of Alpha and listed by the host as an
+        # operator: the host's basis and a service role for one caller.
+        self.a_id, self.a_secret, self.a_created = self.agent_secret(
+            self.alex, name='Alex-Worker', tool='claude-code', model='glm-5.4', projects=[self.alpha])
+        self.a_actor = self.a_created['agent']['actor']
+        self.b1_id, self.b1_secret, self.b1_created = self.agent_secret(
+            self.blair, name='Blair-One', tool='codex', model='claude-opus-5-5', projects=[self.alpha],
+            working_directory='/home/blair/work/one')
+        self.b1_actor = self.b1_created['agent']['actor']
+        self.b2_id, self.b2_secret, self.b2_created = self.agent_secret(
+            self.blair, name='Blair-Two', tool='codex', model='claude-opus-5-5', projects=[self.alpha],
+            working_directory='/home/blair/work/two')
+        self.b2_actor = self.b2_created['agent']['actor']
+        for index, secret in enumerate((self.a_secret, self.b1_secret, self.b2_secret)):
+            tid = self.create_task(self.alex, self.alpha, 'Alpha %d' % index).data['id']
+            self._deliver(secret, self.alpha, tid, op_id='op-r4-%04d' % index,
+                          declared_model='glm-5.4' if index == 0 else 'claude-opus-5-5')
+        self._set_member(self.alex, self.alpha, self.carol_id, 'coordinator')
+        self.own = sorted([self.b1_actor, self.b2_actor])
+        self.every_lane = sorted(self.own + [self.a_actor])
+        self.host_asks = []
+
+    def _host_document(self, who):
+        """The host's operator document for the backend (``ReviewR3Pins._listed_operator``) that
+        also notes every question and the time it was given. Returns ``current``."""
+        listed = {'schema_version': 1, 'operators': [who], 'sessions': [], 'sessions_note': None}
+        current = json.loads(json.dumps(listed))
+
+        def host_coordination(project_id, fresh=False, timeout=None):
+            self.host_asks.append((project_id, fresh, timeout))
+            if fresh and current.get('broken'):
+                raise HttpError(503, 'unavailable', 'the host cannot answer')
+            return dict(current if fresh else listed)
+        self.backend.host_coordination = host_coordination
+        return current
+
+    def _demote_carol_after_the_fresh_question(self):
+        """A writer that makes Carol a mere viewer right after the route's fresh question of the
+        host (``_lanes_scope(..., fresh=True)``) and before the route's final lock."""
+        real, test = http_service.ApiHandler._lanes_scope, self
+
+        def lanes_scope(handler, principal, project_id, *args, **kwargs):
+            answer = real(handler, principal, project_id, *args, **kwargs)
+            if kwargs.get('fresh'):
+                with test.service.store.lock:
+                    test.service.state['memberships'][test.alpha][test.carol_id] = 'viewer'
+            return answer
+        return mock.patch.object(http_service.ApiHandler, '_lanes_scope', lanes_scope)
+
+    def _assert_narrowed_to_carol(self, answer):
+        blob = json.dumps(answer.data)
+        for foreign in tuple(self.every_lane) + ('glm-5.4', 'claude-opus-5-5'):
+            self.assertNotIn(foreign, blob)
+        self.assertEqual([], answer.data.get('by_lane') or [])
+
+    def _carol_coordinates_again(self):
+        self._set_member(self.alex, self.alpha, self.carol_id, 'coordinator')
+
+    def test_the_project_route_decides_a_service_based_scope_under_its_final_lock(self):
+        # Review item 1 (r3): after an operator read the route asks the host again, and when the
+        # host delists the caller or cannot answer, r3 took the fallback project role's answer
+        # BEFORE its final lock: a writer demoting the caller between that question and the lock
+        # kept every lane for a mere viewer (read access continues). The host's decision alone is
+        # carried into the lock; the role is decided there.
+        current = self._host_document(self.carol_id)
+        first = self.request('GET', '/v1/projects/%s/scores' % self.alpha, token=self.carol)
+        self.assertEqual(('all', 'operator'), (first.data['scope'], first.data['scope_basis']), first.data)
+        self.assertEqual(self.every_lane, [r['actor'] for r in first.data['by_lane']])
+        for host in ('empty', 'unavailable'):
+            self._carol_coordinates_again()
+            current.update(operators=[] if host == 'empty' else [self.carol_id], broken=host == 'unavailable')
+            with self._demote_carol_after_the_fresh_question():
+                res = self.request('GET', '/v1/projects/%s/scores' % self.alpha, token=self.carol)
+            self.assertEqual(200, res.status, res.data)
+            self.assertEqual(('own', 'own'), (res.data['scope'], res.data['scope_basis']), (host, res.data))
+            self._assert_narrowed_to_carol(res)
+            self.assertEqual('viewer', self.service.state['memberships'][self.alpha][self.carol_id])
+        # The control: delisted by the host and STILL a coordinator. The project role answers
+        # 'all', decided under the lock.
+        self._carol_coordinates_again()
+        current.update(operators=[], broken=False)
+        still = self.request('GET', '/v1/projects/%s/scores' % self.alpha, token=self.carol)
+        self.assertEqual(('all', 'project-role'), (still.data['scope'], still.data['scope_basis']), still.data)
+        self.assertEqual(self.every_lane, [r['actor'] for r in still.data['by_lane']])
+
+    def test_the_cross_project_route_decides_a_service_based_scope_under_its_final_lock(self):
+        # The same for the roll-up: r3 kept only ``scope == 'all'`` of the fresh question and
+        # read it as a fresh operator confirmation.
+        current = self._host_document(self.carol_id)
+        first = self.request('GET', '/v1/scores', token=self.carol)
+        self.assertEqual(('all', [(self.alpha, 'all')]),
+                         (first.data['scope'], [(p['project'], p['scope']) for p in first.data['projects']]),
+                         first.data)
+        for host in ('empty', 'unavailable'):
+            self._carol_coordinates_again()
+            current.update(operators=[] if host == 'empty' else [self.carol_id], broken=host == 'unavailable')
+            with self._demote_carol_after_the_fresh_question():
+                res = self.request('GET', '/v1/scores', token=self.carol)
+            self.assertEqual(200, res.status, res.data)
+            self.assertEqual([(self.alpha, 'own')], [(p['project'], p['scope']) for p in res.data['projects']],
+                             (host, res.data))
+            self._assert_narrowed_to_carol(res)
+            self.assertEqual([], res.data['unavailable'])
+            self.assertFalse(res.data['partial'])
+        self._carol_coordinates_again()
+        current.update(operators=[], broken=False)
+        still = self.request('GET', '/v1/scores', token=self.carol)
+        self.assertEqual([(self.alpha, 'all')], [(p['project'], p['scope']) for p in still.data['projects']],
+                         still.data)
+        self.assertEqual(self.every_lane, [r['actor'] for r in still.data['by_lane']])
+
+    def test_nothing_is_accepted_once_the_deadline_has_passed_however_it_was_spent(self):
+        # Review item 2 (r3): the roll-up accepted a report whose final processing ran past the
+        # deadline, answered after a 16 s host question as if nothing was unavailable, and never
+        # looked at the clock under its final lock (200, partial=false, nothing unavailable at
+        # second 16). A project not accepted by the deadline is ``budget_exceeded``: partial stays.
+        from test_agent_scores import StepClock
+        # (a) The fold's final processing (the nudges) outlives the budget: the project is not
+        # accepted, on the roll-up and on the agent's route.
+        for route, expected in (('/v1/scores?days=30', [self.alpha, self.beta]),
+                                ('/v1/agents/%s/scores?days=30' % self.a_id, [self.alpha])):
+            clock, real_nudges = StepClock(), agent_scores._score_nudges
+
+            def slow_nudges(fold):
+                clock.advance(16.0)
+                return real_nudges(fold)
+            with mock.patch.object(time, 'monotonic', clock), \
+                    mock.patch.object(agent_scores, '_score_nudges', slow_nudges):
+                res = self.request('GET', route, token=self.alex)
+            self.assertEqual(200, res.status, res.data)
+            self.assertEqual([], res.data['projects'], (route, res.data))
+            self.assertEqual([{'project': pid, 'reason': 'budget_exceeded'} for pid in expected],
+                             res.data['unavailable'], (route, res.data))
+            self.assertTrue(res.data['partial'], route)
+        # (b) A 16 s final host question: it is asked within what is left of the budget, and the
+        # project whose question outlived the budget is not accepted.
+        self._host_document(self.carol_id)
+        clock, real_host = StepClock(), self.backend.host_coordination
+
+        def slow_host(project_id, fresh=False, timeout=None):
+            answer = real_host(project_id, fresh=fresh, timeout=timeout)
+            if fresh:
+                clock.advance(16.0)
+            return answer
+        with mock.patch.object(self.backend, 'host_coordination', slow_host), \
+                mock.patch.object(time, 'monotonic', clock):
+            res = self.request('GET', '/v1/scores?days=30', token=self.carol)
+        self.assertEqual(200, res.status, res.data)
+        self.assertEqual((self.alpha, True, 15.0), self.host_asks[-1], self.host_asks)
+        self.assertEqual([], res.data['projects'])
+        self.assertEqual([{'project': self.alpha, 'reason': 'budget_exceeded'}], res.data['unavailable'])
+        self.assertTrue(res.data['partial'])
+        # (c) The clock runs out under the final lock itself (the wait for it, the live
+        # candidates): nothing kept after that point is accepted.
+        clock, real_candidates, calls = StepClock(), http_service.ApiHandler._live_scores_candidates_locked, []
+
+        def slow_candidates(handler, *args, **kwargs):
+            calls.append(True)
+            answer = real_candidates(handler, *args, **kwargs)
+            if len(calls) == 2:          # the one under the final lock
+                clock.advance(16.0)
+            return answer
+        with mock.patch.object(http_service.ApiHandler, '_live_scores_candidates_locked', slow_candidates), \
+                mock.patch.object(time, 'monotonic', clock):
+            res = self.request('GET', '/v1/scores?days=30', token=self.alex)
+        self.assertEqual([True, True], calls)
+        self.assertEqual(200, res.status, res.data)
+        self.assertEqual([], res.data['projects'])
+        self.assertEqual([{'project': self.alpha, 'reason': 'budget_exceeded'},
+                          {'project': self.beta, 'reason': 'budget_exceeded'}], res.data['unavailable'])
+        self.assertTrue(res.data['partial'])
+
+    def test_the_endpoint_call_is_given_what_is_left_after_the_save_before_it(self):
+        # Review item 3 (r3): the backend captured a RELATIVE timeout before the synchronous
+        # authority save, so a 12 s save still sent the process with 15 s (27 s in all). The
+        # absolute deadline travels into the call: the save waits for no more than what is left,
+        # what is left is computed again at the moment of the send, and a request whose deadline
+        # has passed is not sent at all.
+        from test_agent_scores import StepClock
+        backend = http_service.EndpointBackend(sys.executable, '/nonexistent/endpoint', str(self.tmp_path),
+                                               service=self.service)
+        report = agent_scores.compute_scores([], now=datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc), days=30)
+        reply = {'returncode': 0, 'server_time': '2026-12-04T12:00:00Z', 'stdout': json.dumps(report), 'stderr': ''}
+        # A canonical project the endpoint backend serves (the fixture's own are `proj_` records).
+        with self.service.store.lock:
+            self.service.state['projects']['canon'] = {
+                'id': 'canon', 'name': 'Canon', 'created_by': self.alex_id,
+                'created_at': '2026-12-04T12:00:00Z', 'archived': False, 'registered_by': True}
+        principal, args = self.service.authenticate(self.alex), ['--days', '30', '--limit', '100', '--offset', '0']
+
+        def read(save_seconds, save=None):
+            """One read whose authority save takes ``save_seconds``: (what came back, the
+            launches (time given, fold budget), the save waits)."""
+            clock, launches, waits = StepClock(), [], []
+            real_save = save or self.service.store.save
+
+            def slow_save(wait=60.0):
+                waits.append(wait)
+                clock.advance(save_seconds)
+                return real_save()
+
+            def launched(argv, **kwargs):
+                launches.append((kwargs.get('timeout'), json.loads(kwargs['input']).get('budget_seconds')))
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(reply), stderr='')
+            self.service.store.unsaved_since = 1.0
+            try:
+                with mock.patch.object(self.service.store, 'save', slow_save), \
+                        mock.patch.object(subprocess, 'run', launched), \
+                        mock.patch.object(time, 'monotonic', clock):
+                    try:
+                        outcome = backend.scores_read('canon', principal, args, self.a_actor, 'all',
+                                                      budget_seconds=15)
+                    except agent_scores.ScoresBudgetExceeded as err:
+                        outcome = err
+            finally:
+                self.service.store.unsaved_since = None
+            return outcome, launches, waits
+
+        # A 12 s save: the save waits for no more than the 15 s left, and the process is given
+        # the 3 s left at the moment it is sent, as its time and as the fold's budget.
+        accepted, launches, waits = read(12.0)
+        self.assertEqual([], accepted['by_lane'])
+        self.assertEqual([15.0], waits)
+        self.assertEqual([(3.0, 3.0)], launches)
+        # A 16 s save: the budget is gone, nothing is sent, and the read fails as the budget's.
+        refused, launches, waits = read(16.0)
+        self.assertIsInstance(refused, agent_scores.ScoresBudgetExceeded)
+        self.assertEqual([15.0], waits)
+        self.assertEqual([], launches)
+        # A save that cannot be had at all: the same refusal once the budget is gone, nothing sent.
+
+        def stuck():
+            raise TimeoutError('Timed out waiting for the lock')
+        refused, launches, waits = read(16.0, save=stuck)
+        self.assertIsInstance(refused, agent_scores.ScoresBudgetExceeded)
+        self.assertEqual([15.0], waits)
+        self.assertEqual([], launches)
 
 
 class ScoreAssessmentWriteAndPiggybackTests(ScoresFixture):

@@ -1159,8 +1159,9 @@ class ReviewR3Pins(ProjectCase):
                                                        budget_seconds=7.5)
             self.assertEqual((1009.0, 1), (late.now, run.exports))
             self.assertFalse(self.cache.exists())
-            # (c) The fold finished in time but the budget ran out before the cache could be
-            # written: the answer stands (every task was folded in time), the cache is not written.
+            # (c) The fold finished in time but the answer did not: its serialization for the
+            # cache ran past the budget (r4, review item 2: the budget is asked after the final
+            # processing, so the late answer is refused; on r3 it stood) and nothing is cached.
             shutil.rmtree(str(self.cache), ignore_errors=True)
             late_write, real_bytes = StepClock(), agent_scores._cache_bytes
 
@@ -1169,10 +1170,10 @@ class ReviewR3Pins(ProjectCase):
                 return real_bytes(*args, **kwargs)
             with mock.patch.object(time, 'monotonic', late_write), \
                     mock.patch.object(agent_scores, '_cache_bytes', slow_bytes):
-                fresh = agent_scores.cached_project_scores(self.root, self.project, run, now=NOW, days=30,
-                                                           budget_seconds=15)
-            self.assertEqual(5, len(fresh['by_lane']))
-            self.assertFalse(fresh['coverage']['cache_hit'])
+                with self.assertRaises(agent_scores.ScoresBudgetExceeded):
+                    agent_scores.cached_project_scores(self.root, self.project, run, now=NOW, days=30,
+                                                       budget_seconds=15)
+            self.assertEqual(1016.0, late_write.now)
             self.assertFalse(self.cache.exists())
 
     @NO_PINNED_CACHE
@@ -1251,6 +1252,61 @@ class ReviewR3Pins(ProjectCase):
         self.assertEqual(['lane-000', 'lane-001', 'lane-002'], [r['actor'] for r in second['by_lane']])
         self.assertEqual(2, run.exports)
         self.assertFalse(self.cache.exists())
+
+
+class ReviewR4Pins(ProjectCase):
+    """The pins of the Slice 1 r3 review (r4). Each one fails on r3's code: the budget is asked
+    once the report was built and just before a cache entry takes the name."""
+
+    def test_the_fold_refuses_a_report_built_past_its_deadline(self):
+        # Review item 2: on r3 the last look was taken before the nudges were scored and the
+        # rows built, so a report that was ready at second 16 was answered as done by 15.
+        rows = self._lanes(5)
+        for part in ('_score_nudges', '_lane_row'):
+            clock, real = StepClock(), getattr(agent_scores, part)
+
+            def slow(*args, _real=real, _clock=clock, **kwargs):
+                _clock.advance(16.0)
+                return _real(*args, **kwargs)
+            with mock.patch.object(time, 'monotonic', clock), mock.patch.object(agent_scores, part, slow):
+                with self.assertRaises(agent_scores.ScoresBudgetExceeded):
+                    agent_scores.compute_scores(rows, now=NOW, days=30, deadline=1015.0)
+            self.assertEqual(1016.0, clock.now, part)
+        # The same fold, its final processing done in time, answers.
+        with mock.patch.object(time, 'monotonic', StepClock()):
+            whole = agent_scores.compute_scores(rows, now=NOW, days=30, deadline=1015.0)
+        self.assertEqual(5, len(whole['by_lane']))
+
+    @NO_PINNED_CACHE
+    def test_a_cache_write_finishing_past_the_deadline_is_not_renamed_into_place(self):
+        # Review item 2: the writer checked the clock before the temporary file was written,
+        # never before the rename (on r3 a write that finished at second 16 was renamed into
+        # place, and the next read hit it). The answer stands (the fold was done in time); the
+        # cache does not.
+        run = FakeRun(self._lanes(5))
+        with self._generation():
+            late_write, real_write, seen = StepClock(), os.write, []
+
+            def slow_write(fd, data):
+                seen.append(True)
+                late_write.advance(16.0)
+                return real_write(fd, data)
+            with mock.patch.object(time, 'monotonic', late_write), mock.patch.object(os, 'write', slow_write):
+                fresh = agent_scores.cached_project_scores(self.root, self.project, run, now=NOW, days=30,
+                                                           budget_seconds=15)
+            self.assertEqual([True], seen)
+            self.assertEqual(5, len(fresh['by_lane']))
+            self.assertFalse(fresh['coverage']['cache_hit'])
+            # Nothing is left in the cache directory: neither the entry nor the temporary file ...
+            self.assertEqual([], sorted(p.name for p in self.cache.iterdir()))
+            # ... so the next read computes its answer again.
+            again = agent_scores.cached_project_scores(self.root, self.project, run, now=NOW, days=30)
+            self.assertFalse(again['coverage']['cache_hit'])
+            self.assertEqual((2, 5), (run.exports, len(again['by_lane'])))
+            # Within the deadline the same write takes the name.
+            hit = agent_scores.cached_project_scores(self.root, self.project, run, now=NOW, days=30)
+            self.assertTrue(hit['coverage']['cache_hit'])
+            self.assertEqual([agent_scores.CACHE_FILE], sorted(p.name for p in self.cache.iterdir()))
 
 
 if __name__ == '__main__':
