@@ -94,7 +94,7 @@ class Rebuild(unittest.TestCase):
     def test_the_guard_batch_holds_the_clock_and_each_projects_guard_only(self):
         sql = direct.build_guard_batch([('alpha', 'alpha'), ('beta', 'beta')])
         tags = [line.split("'")[1] for line in sql.split('\n') if line.startswith('SELECT')]
-        self.assertEqual(['_/clock', 'alpha/guard', 'beta/guard'], tags)
+        self.assertEqual(['_/clock', 'alpha/guard', 'beta/guard', 'alpha/dirty', 'beta/dirty'], tags)   # r10
         self.assertTrue(sql.startswith('START TRANSACTION READ ONLY;'))
         with self.assertRaises(ValueError):
             direct.build_guard_batch([('alpha', 'Al pha')])

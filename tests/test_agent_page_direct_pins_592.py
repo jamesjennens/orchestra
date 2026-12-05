@@ -252,6 +252,7 @@ class DirectPins(attention.EndpointAttentionTests):
         answer = {'_/clock': [{'t': '2026-12-04 17:00:00.000000'}],
                   '%s/guard' % self.project: [dict(guard)], '%s/rows' % self.project: [],
                   '%s/guard' % beta: [moved], '%s/rows' % beta: [], '%s/guard' % gamma: [dict(guard)]}
+        answer.update({'%s/dirty' % pid: [{'n': 0}] for pid in (self.project, beta, gamma)})     # r10: committed
         batches = []
         prepared = {}
         whole = {'items': [], 'complete': True, 'warnings': []}
@@ -277,6 +278,36 @@ class DirectPins(attention.EndpointAttentionTests):
             batches.clear()
             self.page()
         self.assertEqual(1, len(batches))
+        # r10 (GLM MUST-1): a project whose exported tables are uncommitted (or whose answer lacks the count) is not
+        # prepared: the work path's export cache cannot hold what its guard read, so its index keeps the old guard.
+        for dirty in ([{'n': 2}], None):
+            with self.subTest(dirty=dirty):
+                again = dict(answer)
+                if dirty is None:
+                    again.pop('%s/dirty' % beta)
+                else:
+                    again['%s/dirty' % beta] = dirty
+                prepared = {}
+                with patch.object(direct, 'direct_candidates', return_value=candidates), \
+                        patch.object(self.backend, '_direct_snapshot', return_value=(whole, [])), \
+                        patch.object(direct, 'run_batch', side_effect=lambda root, sql, **k: again):
+                    self.backend.agent_page_direct([self.project, beta, gamma], prepared=prepared)
+                self.assertEqual({gamma}, set(prepared))
+
+    def test_the_guard_only_preparation_skips_a_dirty_working_set(self):
+        # r10 (GLM MUST-1): agent_page_prepare (for callers other than the page) applies the same rule.
+        import agent_page_direct as direct
+        beta = self.create_project(self.admin, 'Beta')
+        paths = {self.project: self._seed(self.project, None), beta: self._seed(beta, None)}
+        candidates = {pid: (path, '%s_db' % pid, fp) for pid, (path, fp) in paths.items()}
+        guard = {'cn': 0, 'cx': 0, 'ln': 0, 'lx': 0}
+        answer = {'_/clock': [{'t': '2026-12-04 17:00:00.000000'}],
+                  '%s/guard' % self.project: [dict(guard)], '%s/guard' % beta: [dict(guard)],
+                  '%s/dirty' % self.project: [{'n': 0}], '%s/dirty' % beta: [{'n': 1}]}
+        with patch.object(direct, 'direct_candidates', return_value=candidates), \
+                patch.object(direct, 'run_batch', side_effect=lambda root, sql, **k: answer):
+            got = self.backend.agent_page_prepare([self.project, beta])
+        self.assertEqual({self.project}, set(got))
 
     def test_no_rebuild_preparation_off_linux(self):
         # codexrev SHOULD: the Linux-only decision covers the rebuild preparation too.

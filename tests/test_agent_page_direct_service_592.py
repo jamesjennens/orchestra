@@ -45,6 +45,7 @@ class DirectPage(held.Members, fixes.Harness, rb.RealBdLabelAliasTests):
         closed = self.new('closed work for the page')
         self.assertEqual(0, self.bd('close', closed).returncode)
         self.closed = closed
+        self.commit_exported()          # r10: no test inherits another's uncommitted tracker write
         self.counts = Counter()
         real_run, real_batch = self.backend._run, direct.run_batch
 
@@ -147,6 +148,7 @@ class DirectPage(held.Members, fixes.Harness, rb.RealBdLabelAliasTests):
         self.assertIs(True, self.page()[0]['complete'])
         self.sql("UPDATE `comments` SET `text` = 'Kind: contribution-review-v1\n{edited in place' "
                  "WHERE `issue_id` = '%s'" % self.closed)
+        self.commit()                   # r10: a committed change (the uncommitted case has its own test)
         edited, counts = self.page()
         self.assertIs(False, edited['complete'])
         self.assertGreaterEqual(counts.get('work', 0), 1)
@@ -163,6 +165,7 @@ class DirectPage(held.Members, fixes.Harness, rb.RealBdLabelAliasTests):
         self.page()
         self.assertIs(True, self.page()[0]['complete'])
         self.sql("UPDATE `comments` SET `issue_id` = '%s' WHERE `issue_id` = '%s'" % (other, self.closed))
+        self.commit()                   # r10: a committed change (the uncommitted case has its own test)
         moved, counts = self.page()
         self.assertIs(False, moved['complete'])
         self.assertGreaterEqual(counts.get('work', 0), 1)
@@ -195,10 +198,83 @@ class DirectPage(held.Members, fixes.Harness, rb.RealBdLabelAliasTests):
         self.sql("INSERT INTO `comments` (`id`, `issue_id`, `author`, `text`, `created_at`) VALUES "
                  "('r5-backdated', '%s', 'seed', 'Kind: contribution-review-v1\n{not a record', '2001-01-01 00:00:00')"
                  % self.closed)
+        self.commit()                   # r10: a committed change (the uncommitted case has its own test)
         changed, counts = self.page()
         self.assertIs(False, changed['complete'])
         self.assertGreaterEqual(counts.get('work', 0), 1)
         self.assertIs(True, self.page()[0]['complete'])
+
+
+    # -- kittrial-5bb.592 r10 (GLM 5.4 on r9, fallback-from-fresh-export) ------------------------------------------
+    def full_page(self):
+        """The full (work path) page: the index removed first, so nothing is read warm."""
+        (self.project / direct.INDEX_NAME).unlink(missing_ok=True)
+        data, counts = self.page()
+        self.assertGreaterEqual(counts.get('work', 0), 1, counts)
+        return data
+
+    def commit(self):
+        self.sql("CALL DOLT_COMMIT('-Am', 'r10: commit the working set')")
+
+    def commit_exported(self):
+        dirty = self.sql("SELECT `table_name` FROM `dolt_status`").split()
+        if any(table in dirty for table in direct.EXPORTED_TABLES):
+            self.commit()
+
+    def uncommitted_change_then_commit(self, change):
+        self.page()
+        self.assertIs(True, self.page()[0]['complete'])
+        change()                                        # bd sql: in the working set, NOT committed
+        tripped, counts = self.page()
+        self.assertIs(False, tripped['complete'])
+        self.assertGreaterEqual(counts.get('work', 0), 1, counts)
+        # The fallback read the HEAD-keyed export (the old rows); its index must not certify them against the live
+        # guard: the next page falls back again, visibly, instead of saying complete:true.
+        again, counts = self.page()
+        self.assertIs(False, again['complete'])
+        self.assertGreaterEqual(counts.get('work', 0), 1, counts)
+        self.commit()
+        self.page()                                     # the export catches up; the index is rebuilt from it
+        warm, counts = self.page()
+        self.assertIs(True, warm['complete'])
+        self.assertEqual(0, counts.get('work', 0), counts)
+        full = self.full_page()
+        self.assertEqual(self.attention(full), self.attention(warm))
+        return warm
+
+    def test_an_uncommitted_comment_move_is_not_certified_from_the_cached_export(self):
+        # GLM's repro: a malformed review record (which keeps a closed row, as 'error') moved by an uncommitted write
+        # from one closed task to another; both are this agent's. Content is pinned, not only complete.
+        agent = sorted(item['id'] for item in self.page()[0]['items'])[0]
+        other = self.new('the moved-to closed task')
+        for task in (self.closed, other):
+            self.assertEqual(0, self.bd('update', task, '--assignee', agent).returncode)
+        self.assertEqual(0, self.bd('close', other).returncode)
+        self.commit_exported()
+        noted = self.bd('comments', 'add', self.closed, 'Kind: contribution-review-v1\n{a record to move')
+        self.assertEqual(0, noted.returncode, noted.stderr)
+        warm = self.uncommitted_change_then_commit(lambda: self.sql(
+            "UPDATE `comments` SET `issue_id` = '%s' WHERE `issue_id` = '%s'" % (other, self.closed)))
+        self.assertIn(other, self.sql("SELECT `issue_id` FROM `comments` WHERE `text` LIKE '%a record to move%'"))
+        card = self.attention(warm)[agent]
+        self.assertEqual(('error', 1, 1), (card['state'], card['counts']['claimed'], card['counts']['review_errors']), card)
+
+    def test_an_uncommitted_backdated_comment_is_not_certified_from_the_cached_export(self):
+        self.uncommitted_change_then_commit(lambda: self.sql(
+            "INSERT INTO `comments` (`id`, `issue_id`, `author`, `text`, `created_at`) VALUES "
+            "('r10-backdated', '%s', 'seed', 'Kind: contribution-review-v1\n{not a record', '2001-01-01 00:00:00')"
+            % self.closed))
+
+    def test_a_clean_working_set_still_reads_direct(self):
+        # The working-set check must not cost the warm path: after a committed change the page is direct again.
+        self.page()
+        warm, counts = self.page()
+        self.assertIs(True, warm['complete'])
+        self.assertEqual(1, counts.get('dolt', 0), counts)
+        # bd commits its tracker writes; its own `config` table may stay uncommitted, and is not exported.
+        dirty = self.sql("SELECT `table_name` FROM `dolt_status`")
+        for table in direct.EXPORTED_TABLES:
+            self.assertNotIn(table, dirty.split())
 
 
 for name in unittest.defaultTestLoader.getTestCaseNames(rb.RealBdLabelAliasTests):

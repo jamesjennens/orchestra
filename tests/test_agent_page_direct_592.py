@@ -146,7 +146,7 @@ class TheRows(unittest.TestCase):
     def test_each_project_is_two_statements_its_rows_and_its_guard(self):
         sql = direct.build_batch([('alpha', 'alpha')], {'alpha': {'t': '2026-12-03 16:00:00', 'closed_open': []}})
         tags = [line.split("'")[1] for line in sql.split('\n') if line.startswith('SELECT')]
-        self.assertEqual(['_/clock', 'alpha/rows', 'alpha/guard'], tags)
+        self.assertEqual(['_/clock', 'alpha/rows', 'alpha/guard', 'alpha/dirty'], tags)   # r10: and its working set
 
     def test_the_index_time_is_the_database_utc_clock_floored_less_one_second(self):
         self.assertEqual('2026-12-03 16:21:31', direct.index_time('2026-12-03 16:21:32.147162'))
