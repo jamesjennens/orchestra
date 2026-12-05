@@ -230,9 +230,16 @@ class RevokeKeep(agents.AgentHarness):
 
     def test_the_store_lock_is_held_at_the_kept_record_lookup_and_the_mutation(self):
         # codexrev 2: the r1 probe observed the lock at the check's ENTRY, then the real predicate ran. Here it is
-        # observed inside the kept-record lookup itself, and again where the revocation is applied.
+        # observed inside the kept-record lookup itself, at the revocation WRITE on the target record (r3, codexrev on
+        # r2: the prune's entry alone passed with the lock dropped only around that assignment), and at the prune.
         test = self
-        seen = {'lookup': [], 'mutation': []}
+        seen = {'lookup': [], 'write': [], 'mutation': []}
+
+        class ProbingRecord(dict):
+            def __setitem__(self, key, value):
+                if key == 'revoked' and value is True:
+                    seen['write'].append(test.lock_free_now())
+                return super().__setitem__(key, value)
 
         class Probing(dict):
             def get(self, key, default=None):
@@ -248,16 +255,21 @@ class RevokeKeep(agents.AgentHarness):
             return real_prune(service, *args, **kwargs)
         from unittest import mock
         state['credentials'] = Probing(real_credentials)
+        state['credentials'][self.old] = ProbingRecord(real_credentials[self.old])
         try:
             with mock.patch.object(type(self.service), '_prune_agent_credentials', autospec=True, side_effect=probe_prune):
                 answer = self.revoke(self.old, {'keep': self.new}, 'k-660r2-lock')
         finally:
-            merged = dict(state['credentials'])
+            merged = {key: dict(value) if isinstance(value, dict) else value
+                      for key, value in state['credentials'].items()}
             state['credentials'] = real_credentials
             real_credentials.update(merged)
         self.assertIn(answer.status, (200, 204), answer.data)
         self.assertTrue(seen['lookup'], 'the kept record was never looked up')
         self.assertEqual([False] * len(seen['lookup']), seen['lookup'], 'the store lock was free at the kept-record lookup')
+        self.assertTrue(seen['write'], 'the target record was never marked revoked')
+        self.assertEqual([False] * len(seen['write']), seen['write'], 'the store lock was free at the revocation write')
+        self.assertTrue(self.revoked(self.old))
         self.assertEqual([False], seen['mutation'], 'the store lock was free where the revocation is applied')
 
     def test_a_keep_named_twice_leaves_exactly_one_rejected_route_record(self):
