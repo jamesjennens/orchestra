@@ -286,16 +286,24 @@ class FastRealEndpointBackend(http_service.EndpointBackend):
         self.trackers = trackers
 
     def _ask(self, action, project, actor, args, attachments, operation_id, authority,
-             require_authority, route, check_usable, timeout, extra=None):
+             require_authority, route, check_usable, timeout, extra=None, deadline=None):
+        """``EndpointBackend._ask``'s contract, in process, its ``deadline`` included (kittrial-5bb.650.4):
+        a request whose deadline has passed is not sent; the save before it and the authority wait get
+        only what is left of the deadline, decided at the send; a callable ``extra`` value is asked there."""
         if isinstance(project, str):
             verdict = http_service.project_unusable(self.service, project) if check_usable else (
                 None if http_service.CANONICAL_PROJECT.fullmatch(project) else ('no-canonical', http_service.NO_CANONICAL)
             )
             if verdict is not None:
                 raise http_service.conflict(verdict[1])
+        if deadline is not None and time.monotonic() >= deadline:
+            raise self._deadline_passed()
         store = self.service.store
         if authority and store.unsaved_since is not None:
-            store.save()
+            store.save(wait=60.0 if deadline is None else min(60.0, deadline - time.monotonic()))
+        left = None if deadline is None else deadline - time.monotonic()
+        if left is not None and left <= 0:
+            raise self._deadline_passed()
         payload = {
             'project': project,
             'actor': actor,
@@ -304,7 +312,10 @@ class FastRealEndpointBackend(http_service.EndpointBackend):
             'attachments': attachments or {},
         }
         if extra:
-            payload.update({k: v for k, v in extra.items() if v is not None})
+            for key, value in extra.items():
+                value = value() if callable(value) else value
+                if value is not None:
+                    payload[key] = value
         if operation_id:
             payload['operation_id'] = operation_id
         if authority:
@@ -316,7 +327,7 @@ class FastRealEndpointBackend(http_service.EndpointBackend):
             str(self.authority_store),
             str(self.authority_lock),
             self.actor_namespace,
-            self.timeout,
+            self.timeout if left is None else min(self.timeout, left),
         )
 
         real_sub_run = subprocess.run
