@@ -152,6 +152,22 @@ class DirectPage(held.Members, fixes.Harness, rb.RealBdLabelAliasTests):
         self.assertGreaterEqual(counts.get('work', 0), 1)
         self.assertIs(True, self.page()[0]['complete'])
 
+    def test_a_comment_moved_between_two_closed_issues_moves_the_guard(self):
+        # r8 (codexrev 3): the comment guard covered content but not the issue a comment is on; moving the same
+        # comment between two closed issues left it unchanged, and the warm page kept the first issue while a full
+        # read had the second. The guard covers issue_id now; the page falls back visibly and rebuilds.
+        other = self.new('another closed task')
+        self.assertEqual(0, self.bd('close', other).returncode)
+        noted = self.bd('comments', 'add', self.closed, 'Kind: contribution-review-v1\n{a record to move')
+        self.assertEqual(0, noted.returncode, noted.stderr)
+        self.page()
+        self.assertIs(True, self.page()[0]['complete'])
+        self.sql("UPDATE `comments` SET `issue_id` = '%s' WHERE `issue_id` = '%s'" % (other, self.closed))
+        moved, counts = self.page()
+        self.assertIs(False, moved['complete'])
+        self.assertGreaterEqual(counts.get('work', 0), 1)
+        self.assertIs(True, self.page()[0]['complete'])
+
     def sql(self, statement):
         done = self.bd('sql', statement)
         self.assertEqual(0, done.returncode, done.stderr)

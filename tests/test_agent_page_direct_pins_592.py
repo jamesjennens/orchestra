@@ -341,6 +341,68 @@ class DirectPins(attention.EndpointAttentionTests):
         self.assertEqual([], calls)
         self.assertEqual({}, prepared)
 
+    # -- r8 (codexrev's delta on r7, 01a24...-04:34Z) ---------------------------------------------------------------
+    def test_a_narrowing_kept_in_memory_without_a_save_retakes_the_page(self):
+        # authority-change-indicator (codexrev 1): an own agent disabled while persistence times out stays disabled
+        # in memory, unsaved; the page must not show the first take's card.
+        snapshot = self.snapshot()
+        user = self.service.authenticate(self.people['alex'])
+        store = self.service.store
+        real_save = type(store).save
+
+        def disable_unsaved(project_ids, **kwargs):
+            with patch.object(type(store), 'save', autospec=True, side_effect=TimeoutError('persistence timed out')):
+                try:
+                    self.service.disable_agent(user, self.agent_id)
+                except TimeoutError:
+                    pass
+            return {pid: snapshot for pid in project_ids}
+        self.assertTrue(self.service.state['agents'][self.agent_id]['enabled'])
+        with patch.object(self.backend, 'agent_page_direct', create=True, side_effect=disable_unsaved):
+            answer = self.page()
+        self.assertEqual(200, answer.status, answer.data)
+        self.assertFalse(self.service.state['agents'][self.agent_id]['enabled'])    # disabled in memory, unsaved
+        card = [a for a in answer.data['items'] if a['id'] == self.agent_id][0]
+        self.assertIs(False, card['enabled'])
+        del real_save
+
+    def test_a_credential_issued_during_the_read_is_on_the_retaken_card(self):
+        # authority-change-indicator (codexrev 2): the retake reused the first take's credential grouping, so a key
+        # issued meanwhile was missing from the card a fresh take showed.
+        snapshot = self.snapshot()
+
+        def issue_during_read(project_ids, **kwargs):
+            made = self.request('POST', '/v1/agents/%s/credentials' % self.agent_id, {'label': 'meanwhile',
+                                                                                     'scopes': ['read']},
+                                token=self.people['alex'])
+            self.assertEqual(201, made.status, made.data)
+            return {pid: snapshot for pid in project_ids}
+        with patch.object(self.backend, 'agent_page_direct', create=True, side_effect=issue_during_read):
+            answer = self.page()
+        self.assertEqual(200, answer.status, answer.data)
+        card = [a for a in answer.data['items'] if a['id'] == self.agent_id][0]
+        fresh = [a for a in self.page().data['items'] if a['id'] == self.agent_id][0]
+        self.assertEqual(sorted(c['id'] for c in fresh['credentials']), sorted(c['id'] for c in card['credentials']))
+
+    def test_a_malformed_batch_clock_falls_back_and_leaves_the_index(self):
+        # guard-and-shapes (codexrev 4): a malformed clock gave complete:true.
+        import agent_page_direct as direct
+        guard = {'cn': 2, 'cx': 7, 'ln': 0, 'lx': 0}
+        path, fingerprint = self._seed(self.project, guard)
+        before = (path / direct.INDEX_NAME).read_bytes()
+        whole = {'items': [], 'complete': True, 'warnings': []}
+        for clock in ([{'t': 'soon'}], [{}], [], None):
+            with self.subTest(clock=clock):
+                answer = {'%s/guard' % self.project: [dict(guard)], '%s/rows' % self.project: []}
+                if clock is not None:
+                    answer['_/clock'] = clock
+                with patch.object(direct, 'direct_candidates',
+                                  return_value={self.project: (path, '%s_db' % self.project, fingerprint)}), \
+                        patch.object(direct, 'run_batch', return_value=answer), \
+                        patch.object(self.backend, '_direct_snapshot', return_value=(whole, [])):
+                    self.assertEqual({self.project: None}, self.backend.agent_page_direct([self.project]))
+                self.assertEqual(before, (path / direct.INDEX_NAME).read_bytes())
+
 
 for name in unittest.defaultTestLoader.getTestCaseNames(attention.EndpointAttentionTests):
     if name not in DirectPins.__dict__:
