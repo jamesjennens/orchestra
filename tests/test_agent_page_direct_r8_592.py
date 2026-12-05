@@ -18,7 +18,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import agent_page_direct as direct  # noqa: E402
 
 ROW = {'id': 'alpha-1', 'title': 't', 'status': 'open', 'priority': 2, 'issue_type': 'task',
-       'created_at': '2026-12-04 10:00:00.000000', 'updated_at': '2026-12-04 10:00:00.000000'}
+       'created_at': '2026-12-04 10:00:00.000000', 'updated_at': '2026-12-04 10:00:00.000000',
+       '_labels': None, '_deps': None, '_comments': None, '_dependents': 0}   # r9: the projected keys are present
 
 
 def answer(**over):

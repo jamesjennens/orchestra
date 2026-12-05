@@ -267,6 +267,8 @@ def _clean(record, columns, datetimes=DATETIME_COLUMNS):
     return out
 
 
+#: The aggregates the rows statement projects for every issue (r9: each key must be present, its value may be null).
+PROJECTED_AGGREGATES = ('_labels', '_deps', '_comments', '_dependents')
 #: The fields every issue row must carry, and their types (r8, codexrev 4): a row with only an id was read as a task.
 REQUIRED_ROW_FIELDS = (('title', str), ('status', str), ('priority', int), ('issue_type', str), ('created_at', str))
 
@@ -281,13 +283,23 @@ def _check_row(issue):
         value = issue.get(field)
         if not isinstance(value, kind) or isinstance(value, bool):
             raise ValueError('A row without its %s' % field)
+    # r9 (codexrev 1): the query projects every aggregate, so each key must be PRESENT; an absent key is not an explicit
+    # SQL null (which, like [], is a legitimately empty aggregate).
+    for field in PROJECTED_AGGREGATES:
+        if field not in issue:
+            raise ValueError('A row without its %s' % field)
     for field, element in (('_labels', str), ('_deps', dict), ('_comments', dict)):
-        value = issue.get(field)
+        value = issue[field]
         if value is None:
             continue
         if not isinstance(value, list) or any(not isinstance(item, element) for item in value):
             raise ValueError('A malformed %s aggregate' % field)
-    dependents = issue.get('_dependents')
+    for comment in issue['_comments'] or ():
+        # r9 (codexrev 1): each comment carries its members; an empty object is not a comment.
+        if any(not isinstance(comment.get(member), str) for member in ('id', 'issue_id', 'text', 'created_at')) or \
+                not isinstance(comment.get('author'), (str, type(None))):
+            raise ValueError('A comment without its members')
+    dependents = issue['_dependents']
     if dependents is not None and (not isinstance(dependents, int) or isinstance(dependents, bool)):
         raise ValueError('A malformed dependent count')
 
@@ -300,6 +312,8 @@ def batch_clock(answer):
     value = rows[0].get('t')
     if not isinstance(value, str) or not CLOCK.fullmatch(value):
         raise ValueError('A malformed batch clock')
+    import datetime
+    datetime.datetime.strptime(value[:19], '%Y-%m-%d %H:%M:%S')   # r9 (codexrev 2): a real calendar date, or ValueError
     return value
 
 

@@ -23,7 +23,8 @@ import agent_page_direct as direct  # noqa: E402
 
 INDEX = {'t': '2026-12-04 10:00:00', 'closed_open': []}
 #: The fields every row carries (r8 checks them); a test varies only the id.
-FIELDS = {'title': 't', 'status': 'open', 'priority': 2, 'issue_type': 'task', 'created_at': '2026-12-04 10:00:00.000000'}
+FIELDS = {'title': 't', 'status': 'open', 'priority': 2, 'issue_type': 'task', 'created_at': '2026-12-04 10:00:00.000000',
+          '_labels': None, '_deps': None, '_comments': None, '_dependents': 0}
 
 
 def server_metadata(database, host='127.0.0.1', port='3307'):
