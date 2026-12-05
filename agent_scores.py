@@ -53,6 +53,7 @@ import read_cache
 import record_json
 import review_recommendations
 import review_workflow
+from http_authority import http_actor_id
 from lanes import moment
 from requirements import canonical_bytes
 # The record kinds this module reads and writes are reserved prefixes, so the reserved-comment guard
@@ -572,8 +573,8 @@ def execute_void(rows, task, actor, payload, run, coordinators=None):
                          % (what, payload['target_comment_id'], task))
     actor_key = review_workflow.author_key(actor)
     is_assessor = actor_key == review_workflow.author_key(target.get('author'))
-    is_coordinator = actor_key in {
-        review_workflow.author_key(name) for name in (coordinators or ()) if isinstance(name, str)
+    is_coordinator = _standing_key(actor) in {
+        _standing_key(name) for name in (coordinators or ()) if isinstance(name, str)
     }
     if not (is_assessor or is_coordinator):
         raise ScorePermissionError('%s refused: only the assessor or a coordinator voids an assessment; nothing was written.'
@@ -852,6 +853,24 @@ def _key(actor):
     return review_workflow.author_key(actor)
 
 
+def _standing_key(name):
+    """The key a name is compared under for the RIGHT to void anybody's assessment.
+
+    A party's key (:func:`_key`) drops what follows an account's id, which is right for lanes:
+    work under ``usr_.../worker1`` is the account's. It is wrong for the standing to void: that
+    name is a WORKER CREDENTIAL of the account's (kittrial-5bb.184), and a worker credential never
+    coordinates, so it must not be read as the account itself (Slice 1 r5 review). An account id
+    keeps its label here, and nothing else changes. The own-assessor test is a party's and stays
+    :func:`_key`: a person's record may retire that person's own assessment.
+    """
+    if isinstance(name, str):
+        folded = name.strip().casefold()
+        head = folded.partition('/')[0]
+        if head.startswith('usr_') and http_actor_id(head) is not None:
+            return folded
+    return review_workflow.author_key(name)
+
+
 def _severity(item):
     return item['severity'] if item.get('severity') in review_workflow.SEVERITIES else 'blocking'
 
@@ -1120,7 +1139,7 @@ def _effective(fold, assessments, voids, by_id, subject_key):
         if _key(entry['p'].get('subject_actor')) != subject_key:
             fold.malformed += 1
             continue
-        if any(_key(void['author']) == _key(entry['author']) or _key(void['author']) in fold.coordinators
+        if any(_key(void['author']) == _key(entry['author']) or _standing_key(void['author']) in fold.coordinators
                for void in voids.get(entry['cid']) or ()):
             voided += 1
             continue
@@ -1269,7 +1288,9 @@ def compute_scores(rows, now=None, days=30, scope='all', actor=None, own_actors=
     the agent registry view (``{'agents': {id: {...}}}``) the model attribution reads. ``nudges`` are
     stalled-prompt nudges, kept when their ``project_id`` is ``None`` or ``project``. ``coordinators``
     names the actors allowed to void an assessment besides its assessor. Under ``scope='own'`` the own
-    set is ``own_actors`` (plus ``actor``); no other lane's name or model appears anywhere in the result.
+    set is ``own_actors`` exactly when the caller computed one (a caller that reads another party's
+    lane, as the per-agent route does, is not one of them), else ``actor`` alone; no other lane's
+    name or model appears anywhere in the result.
     ``deadline`` is a ``time.monotonic()`` moment the fold must be done by: checked before every
     task AND once before the first, after the last and once the report is built, it raises
     ``ScoresBudgetExceeded`` instead of answering a report that is silently short or that ran
@@ -1288,11 +1309,11 @@ def compute_scores(rows, now=None, days=30, scope='all', actor=None, own_actors=
     now = now.astimezone(timezone.utc)
     own = None
     if scope == 'own':
-        names = [name for name in list(own_actors or ()) + [actor] if isinstance(name, str)]
-        own = {_key(name) for name in names}
+        names = list(own_actors) if own_actors is not None else [actor]
+        own = {_key(name) for name in names if isinstance(name, str)}
     rows = [row for row in rows if isinstance(row, dict)]
     fold = _Fold(now, days, own, project, [n for n in (nudges or ()) if isinstance(n, dict)],
-                 {_key(name) for name in (coordinators or ()) if isinstance(name, str)},
+                 {_standing_key(name) for name in (coordinators or ()) if isinstance(name, str)},
                  authority_state, _model_records(rows), _clears(rows))
     for row in rows:
         if budget_spent(deadline):
@@ -1403,7 +1424,7 @@ def _context_key(authority_state, nudges, coordinators, project_name):
         for n in (nudges or ())
         if isinstance(n, dict) and n.get('project_id') in (None, project_name)
     ]
-    coord_sig = sorted(_key(c) for c in (coordinators or ()) if isinstance(c, str))
+    coord_sig = sorted(_standing_key(c) for c in (coordinators or ()) if isinstance(c, str))
     try:
         blob = canonical_bytes({'state': state, 'nudges': nudge_sig, 'coordinators': coord_sig})
     except (TypeError, ValueError, RecursionError):

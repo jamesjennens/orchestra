@@ -3350,18 +3350,22 @@ class InProcessBackend:
         effect now (Slice 1 r5, review item 1). The grant lives in ``coordinator_grants`` and
         is judged live on both service clocks, as :func:`http_authority.agent_grant_effective`
         judges a by-agent approval, so a revoked grant, a lowered account or a lapsed
-        credential ends the standing at the next read. The write path and every read draw the
-        same set."""
+        credential ends the standing at the next read. A person's standing is judged live the
+        same way, by :func:`http_authority.still_coordinates`: a disabled owner, coordinator or
+        superuser is in no fold (Slice 1 r5 review, item 2). The write path and every read draw
+        the same rule."""
         import http_authority
         with self.service.store.lock:
             state = self.service.state
             coordinators = set()
             memberships = (state.get('memberships') or {}).get(project_id) or {}
             for uid, role in memberships.items():
-                if role in ('owner', 'coordinator'):
+                if role in ('owner', 'coordinator') and http_authority.still_coordinates(
+                        state, {'user_id': uid}, project_id):
                     coordinators.add(uid)
             for uid, user in (state.get('users') or {}).items():
-                if isinstance(user, dict) and user.get('superuser'):
+                if isinstance(user, dict) and user.get('superuser') and http_authority.still_coordinates(
+                        state, {'user_id': uid}, project_id):
                     coordinators.add(uid)
             return coordinators | http_authority.coordinator_grant_holders(
                 state, project_id, self.service._expiry_now(), self.service._raw_now())
@@ -3374,20 +3378,23 @@ class InProcessBackend:
         body.setdefault('schema_version', 1)
         body['task'] = task['id']
         if body.get('operation') == agent_scores.VOID_OPERATION:
-            coordinators = self._score_coordinators(project_id)
-            # The caller's own coordination (r1) stays an admission of the write. Every caller it
-            # admits is in the set above as well (an owner, a coordinator, a superuser, or the
-            # holder of an effective grant), which is what the fold honours: a void this backend
-            # accepts is one its reads fold (Slice 1 r5, review item 1).
+            # A void by a caller who is not the assessor is written only when the LIVE caller
+            # holds ``coordinate`` now (Slice 1 r5 review, item 1): the one admitted is the
+            # account of the session or the agent of the credential, never the actor the
+            # request names. So a worker credential of an owner's, whose actor reads as the
+            # owner's, voids nobody's assessment; and an owner sending a labelled actor of
+            # their own is refused the same way (the fold never reads ``usr_.../label`` as the
+            # account). What the fold honours at read is judged there, live, per record.
+            holder = None
             try:
                 self.service.check_authority(principal, project_id, CAP_COORDINATE)
-                coordinators.add(actor)
+                holder = principal.user_id if principal.via == 'session' else principal.agent_id
             except HttpError:
                 pass
             return self._run_score_comment_write(
                 principal, project_id, task, actor,
                 lambda rows, run: agent_scores.execute_void(rows, task['id'], actor, body, run,
-                                                            coordinators=coordinators))
+                                                            coordinators={holder} if holder else set()))
         body.setdefault('operation', agent_scores.ASSESSMENT_OPERATION)
         return self._run_score_comment_write(
             principal, project_id, task, actor,
@@ -18271,6 +18278,10 @@ class ApiHandler(BaseHTTPRequestHandler):
         before the first read; none is started or accepted after it, the clock being looked at
         under the final lock before each project is kept) and merged before paging; the
         coverage, the agent's actor and model are the ones in force after the last read.
+
+        The read is sent under the CALLER's own actor with the agent's actor as the whole own set
+        (Slice 1 r5 review, item 2): the endpoint checks the descriptor against the actor that
+        sends, and the fold folds the agent's lane alone, never the caller's human lane.
         """
         import agent_scores
         principal = ctx.principal
@@ -18283,6 +18294,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         days, _lane, model, limit, offset = self._scores_query(
             ctx, ('days', 'model', 'limit', 'offset'), limit_max=50)
         agent_actor = agent['actor']
+        caller_actor = self._lanes_actor(principal)
         with self.service.store.lock:
             selected = self._live_scores_candidates_locked(principal, moment, agent_id=aid)[:ME_WORK_MAX_PROJECTS]
         read_args = self._scores_args(days, 100, 0, lane=agent_actor)
@@ -18294,7 +18306,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                 continue
             try:
                 report = self.backend.scores_read(
-                    pid, principal, read_args, agent_actor, 'own', own_actors={agent_actor},
+                    pid, principal, read_args, caller_actor, 'own', own_actors={agent_actor},
                     full=True, deadline=deadline)
             except (HttpError, agent_scores.ScoresBudgetExceeded) as err:
                 failures[pid] = err.code if isinstance(err, HttpError) else 'budget_exceeded'

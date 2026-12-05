@@ -1013,6 +1013,67 @@ def still_coordinates(state, requested_by, project_id):
     return grant is not None and grant_issuer_holds(state, project_id, grant) and CAP_COORDINATE in held
 
 
+def coordinate_holder(state, request, project):
+    """The actor the LIVE caller of a score-assessment void may stand as, or ``None``
+    (kittrial-5bb.650.4 Slice 1 r5 review, item 1).
+
+    ``request`` is the request the web service sent the endpoint, carrying its ``authority``
+    descriptor, and ``project`` the project the write is for. The caller must hold ``coordinate``
+    there NOW, as :func:`decide` judges it on the descriptor's own clock: the session of an
+    owner, a coordinator or a superuser, or an agent credential whose coordinator grant is in
+    effect. What is answered is the account of the session or the agent of the credential
+    (:func:`descriptor_principal_actor`), never the actor the request names: a worker
+    credential of a person's never coordinates and is refused here, whatever name it sends.
+    A request without a descriptor for this project (the host route) has no holder; the host's
+    operators are the host's. Anything unreadable is no holder.
+    """
+    descriptor = request.get('authority') if isinstance(request, dict) else None
+    if not isinstance(descriptor, dict) or request.get('project') != project \
+            or descriptor.get('project') != project:
+        return None
+    try:
+        decide(state, dict(descriptor, capability=CAP_COORDINATE))
+    except AuthorityDenied:
+        return None
+    return descriptor_principal_actor(state, descriptor)
+
+
+def descriptor_principal_actor(state, descriptor):
+    """The account of a session descriptor, the agent of an agent credential's, else ``None``.
+
+    A worker credential of a person's is nobody's agent and gets nothing here: the standing to
+    void is never the account's for a name the account's worker credential sends (Slice 1 r5
+    review, item 1). The account is read from the descriptor, as :func:`decide` reads the role
+    and ``http_actor_denial`` reads the name the actor may carry.
+    """
+    if not isinstance(descriptor, dict):
+        return None
+    if descriptor.get('via') == 'session':
+        user = descriptor.get('user_id')
+        return user if isinstance(user, str) and user else None
+    credential = None
+    if isinstance(state, dict) and descriptor.get('credential_id'):
+        credential = (state.get('credentials') or {}).get(descriptor.get('credential_id'))
+    agent = credential.get('agent_id') if isinstance(credential, dict) else None
+    return agent if isinstance(agent, str) and agent else None
+
+
+def descriptor_clock(descriptor):
+    """``(now, raw_now)``: the clocks a descriptor carries, each a finite number or ``None``.
+
+    The service stamps its monotone expiry clock on every descriptor it sends and its raw host
+    clock on some. A fold at the endpoint judges a grant and a credential on the clock the
+    descriptor carries, as the service that sent it judges them (Slice 1 r5 review, item 2); a
+    value that is not a finite number is no clock.
+    """
+    if not isinstance(descriptor, dict):
+        return None, None
+
+    def finite(value):
+        return value if _finite_clock(value) else None
+    return finite(descriptor.get('now')), finite(descriptor.get('raw_now'))
+
+
 def release_grant(state, project_id, agent_id):
     """The release grant of one agent in one project, or None (kittrial-5bb.378).
 

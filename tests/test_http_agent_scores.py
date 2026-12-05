@@ -1554,7 +1554,7 @@ class ReviewR6Pins(ReviewR5Pins):
                 except Exception as error:
                     answer = {'returncode': 2, 'stdout': '', 'stderr': '%s: %s\n' % (type(error).__name__, error)}
                 return subprocess.CompletedProcess(argv, 0, json.dumps(answer), '')
-            return tracker.run(argv, options.get('env'), **options)         # bd: the stub tracker
+            return tracker.run(argv, **options)         # bd, in the service or in the endpoint: the stub tracker
         for patcher in (mock.patch.object(subprocess, 'run', run), mock.patch.object(endpoint_module.native, 'run', tracker.run)):
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -1571,16 +1571,18 @@ class ReviewR6Pins(ReviewR5Pins):
         aid, actor, tid, target = self._pp()
         requests, tracker = self._endpoint_stack(self.backend._score_rows(self.PP))
         res = self.request('GET', '/v1/agents/%s/scores?days=30' % aid, token=self.alex)
+        # What the route sent, taken before the lane read below sends its own request: the caller's
+        # own actor, the agent's lane, and the agent's lane alone in the own set (never the caller's).
+        sent = [request for request in requests if request.get('action') == 'scores']
+        self.assertEqual(1, len(sent))
+        sent = sent[0]
         self.assertEqual(200, res.status, res.data)
         self.assertEqual([], res.data['unavailable'], res.data)
         self.assertFalse(res.data['partial'])
         self.assertEqual([(actor, 1)], [(row['actor'], row['rounds']['tasks_delivered']) for row in res.data['by_lane']])
-        self.assertEqual(self.ASSESSED, self._lane_totals(self.PP, actor, self.alex)[0])
-        # What the route sent: the caller's own actor, the agent's lane, and the agent's lane alone
-        # in the own set (never the caller's).
-        sent = requests[-1]
         self.assertEqual((self.PP, self.alex_id, [actor]), (sent['project'], sent['actor'], sent['own_actors']))
         self.assertEqual(['--lane', actor], sent['args'][-2:])
+        self.assertEqual(self.ASSESSED, self._lane_totals(self.PP, actor, self.alex)[0])
         # MUST-1 on the endpoint backend: the owner's worker credentials void nobody's assessment
         # and nothing is written; the owner's own session does.
         written = tracker.written

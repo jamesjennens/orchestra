@@ -423,9 +423,23 @@ class ScoreWriteR6Pins(ScoreWriteAuthorityTests):
         self.plant_void('planted-r6-owner', OWNER, void)
         self.assertEqual(self.VOIDED, self.totals())
 
+    def assess_as(self, actor, block, operation):
+        """A party other than the fixture's coordinator records the assessment (0 held, 2 refuted):
+        the comment's id. So none of the three void authors below retires its own."""
+        body = dict(schema_version=1, operation='record-claim-check', operation_id=operation, task='task-0',
+                    subject_actor=AUTHOR, subject_comment_id='task-0-delivery', subject_role='builder',
+                    claims_held=0, claims_refuted=2)
+        written = self.write('assess', body, block, actor)
+        self.assertEqual(0, written['returncode'], written)
+        return json.loads(written['stdout'])['comment_id']
+
     def test_a_disabled_owner_coordinator_or_superuser_has_no_standing_to_void(self):
         # SHOULD (r5 review). The standing is judged live at each read, as the service judges it.
-        void = self.void_body(self.assess())
+        # The assessment is the contributor's: each of the three voids another party's assessment,
+        # by the coordinator standing alone (the assessor's own retirement of its own record is
+        # not a standing the project lends, and is not what the review names).
+        void = self.void_body(self.assess_as(CONTRIBUTOR, session_block(CONTRIBUTOR, http_authority.CAP_REVIEWS),
+                                             'assess-r6-standing'))
         self.plant_void('planted-r6-standing', OWNER, void)
         planted = self.tracker.rows[0]['comments'][-1]
         for author, reader in ((OWNER, COORDINATOR), (COORDINATOR, OWNER), (SUPER, OWNER)):

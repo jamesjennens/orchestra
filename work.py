@@ -1494,29 +1494,42 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
             limit=a.capability_limit,offset=a.capability_offset)
     return result
 
-def _scores_coordinators(operators, authority_state, project_name, actor=None, verified_web_authority=False):
-    """Actors authorized as project coordinators for score-assessment void checks."""
+def _scores_coordinators(operators, authority_state, project_name, authority_clock=None):
+    """Whose void of any assessment the fold honours in ``project_name`` (kittrial-5bb.650.4).
+
+    The host's operators; the project's owners and coordinators by role and its superusers, each
+    an account that still coordinates there (``http_authority.still_coordinates``: a disabled
+    one has no standing, Slice 1 r5 review, item 2); and the agents whose coordinator grant is
+    in effect. The grant and the credential behind it are judged on the clock the request's
+    descriptor carries (``authority_clock``, the service's ``(now, raw_now)``: the fold answers
+    as the service that sent the request judges, not on a clock of the endpoint's own), the
+    host clock alone where the request carries none, as the endpoint's own ``decide`` does.
+    The actor a request names is never in this set for being named: who may WRITE a void by
+    another party's standing is the live caller alone (``execute``, below).
+    """
+    import time
+    from http_authority import coordinator_grant_holders, still_coordinates
     coords = {name for name in (operators or ()) if isinstance(name, str) and name}
-    if verified_web_authority and isinstance(actor, str) and actor:
-        coords.add(actor)
     if isinstance(authority_state, dict):
         memberships = (authority_state.get('memberships') or {}).get(project_name) or {}
         if isinstance(memberships, dict):
             for uid, role in memberships.items():
-                if role in ('owner', 'coordinator') and isinstance(uid, str):
+                if role in ('owner', 'coordinator') and isinstance(uid, str) \
+                        and still_coordinates(authority_state, {'user_id': uid}, project_name):
                     coords.add(uid)
         users = authority_state.get('users') or {}
         if isinstance(users, dict):
             for uid, user in users.items():
-                if isinstance(user, dict) and user.get('superuser') and isinstance(uid, str):
+                if isinstance(user, dict) and user.get('superuser') and isinstance(uid, str) \
+                        and still_coordinates(authority_state, {'user_id': uid}, project_name):
                     coords.add(uid)
         # The grant lives with the project (``coordinator_grants``) and is judged live, as the
         # service judges it (Slice 1 r5, review item 1): a revoked grant, a lowered account or a
-        # lapsed credential ends the standing at the next read, as a membership does. The
-        # endpoint has the host clock alone; it is what its own ``decide`` falls back to.
-        import time
-        from http_authority import coordinator_grant_holders
-        coords |= coordinator_grant_holders(authority_state, project_name, time.time(), time.time())
+        # lapsed credential ends the standing at the next read, as a membership does.
+        now, raw_now = authority_clock if authority_clock is not None else (None, None)
+        now = time.time() if now is None else now
+        coords |= coordinator_grant_holders(authority_state, project_name, now,
+                                            raw_now if raw_now is not None else time.time())
     return coords
 
 
@@ -1524,7 +1537,7 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
             independent_approval=False,coordinator_writes=False,owners=None,verified_web_authority=False,
             lanes_scope='all',provenance_writes=True,identity_names=None,comment_authority=None,
             authority_state=None,git_observation=None,standards_context=None,own_actors=None,nudges=None,
-            full=False,budget_seconds=None):
+            full=False,budget_seconds=None,coordinate_holder=None,authority_clock=None):
     """``independent_approval``, ``coordinator_writes`` and ``owners`` are the slices
     6 and 7 settings and the project's actor -> principal map (kittrial-5bb.197),
     supplied by the endpoint; all default OFF/absent, so nothing changes for an
@@ -1536,7 +1549,12 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
     ``lanes_scope`` is the route's lanes isolation (kittrial-5bb.263): ``'all'`` on the
     host route and the bound-key coordinator route, ``'own'`` for a bound key whose actor
     is not a configured operator, so a lane sees only its own board row. It defaults to
-    ``'all'``, so every existing caller is unchanged."""
+    ``'all'``, so every existing caller is unchanged.
+
+    ``coordinate_holder`` (kittrial-5bb.650.4 Slice 1 r5 review, item 1) is the actor the LIVE
+    caller of a score-assessment void may stand as, decided by the endpoint from the request's
+    descriptor (``http_authority.coordinate_holder``), and ``authority_clock`` the clocks that
+    descriptor carries, ``(now, raw_now)``, for the fold's judgement of grants."""
     # Help is recognised anywhere as a standalone token and never touches the
     # native export, the coordination lock or an attachment.
     if help_requested(args):
@@ -1560,7 +1578,7 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                 classified=record_json.classify(raw,run,sorted(RECORD_ANCHOR_LABELS)+['gt:slot'],['event','gate'])
                 return host_snapshot(classified, run=run, project=path)
             coordinators=_scores_coordinators(operators,authority_state,path.name,
-                                              actor=actor,verified_web_authority=verified_web_authority)
+                                              authority_clock=authority_clock)
             try:
                 report=agent_scores.cached_project_scores(
                     path.parent.parent, path, run, days=parsed['days'], scope=lanes_scope,
@@ -1714,9 +1732,17 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                 return True
             return agent_scores.execute_assessment(
                 rows, task, actor, payload, run, independent_check=_independent_pair, owners=owners_map)
-        coordinators=_scores_coordinators(operators,authority_state,path.name,
-                                          actor=actor,verified_web_authority=verified_web_authority)
-        return agent_scores.execute_void(rows, task, actor, payload, run, coordinators=coordinators)
+        # A void by a caller who is not the assessor is written only when the LIVE caller holds
+        # ``coordinate`` (Slice 1 r5 review, item 1): the host's operators, and the actor the
+        # endpoint decided the request's descriptor may stand as (``coordinate_holder``: the
+        # account of a session, the agent of a granted agent's credential). Nobody else's
+        # standing is lent to the write, and the actor the request names is credited for
+        # nothing: an owner's worker credential, whose actor reads as the owner's, voids by
+        # nobody's standing. What the fold honours is decided per record at read.
+        write_set={name for name in (operators or ()) if isinstance(name,str) and name}
+        if coordinate_holder:
+            write_set.add(coordinate_holder)
+        return agent_scores.execute_void(rows, task, actor, payload, run, coordinators=write_set)
     from lifecycle import read_event_rows
     rows=read_event_rows(run)
     from lifecycle import host_snapshot

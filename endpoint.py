@@ -45,7 +45,7 @@ from reserved_comments import (attachment_value_refusal, bd_flag_value_slots, bd
                                is_merge_slot_id, shown_token, write_targets, MERGE_SLOT_LABEL, MERGE_SLOT_SUFFIX,
                                reserved_label_in_args, refuse_http_actor, status_change_targets, title_change_targets,
                                unresolved_bd_flags)
-from http_authority import AuthorityConfig, NativeRunner, CAP_APPROVE, CAP_COORDINATE, CAP_PROJECT_ADMIN, CAP_READ, CAP_RECORDS, verified_web_authority, block_mismatch_denial, required_capability, descriptor_actor_denial, http_actor_denial, is_mutating_invocation, journal_path, run_guarded, stamp_write
+from http_authority import AuthorityConfig, NativeRunner, CAP_APPROVE, CAP_COORDINATE, CAP_PROJECT_ADMIN, CAP_READ, CAP_RECORDS, verified_web_authority, block_mismatch_denial, required_capability, descriptor_actor_denial, http_actor_denial, is_mutating_invocation, journal_path, run_guarded, stamp_write, coordinate_holder, descriptor_clock
 
 #: One warning per line on stderr (kittrial-5bb.197 review request 01a12894, item 6):
 #: the configuration warnings and the native warnings are collected in one list, and
@@ -1866,6 +1866,16 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                         budget = request.get('budget_seconds')
                         read_context['budget_seconds'] = (float(budget) if isinstance(budget, (int, float))
                                                            and not isinstance(budget, bool) else None)
+                    # A void by a caller who is not the assessor stands on the LIVE caller (Slice
+                    # 1 r5 review, item 1): decided HERE on the state read above, from the
+                    # descriptor the service sent, as the account of its session or the agent of
+                    # its credential, never from the actor the request names; and the fold judges
+                    # grants on the clock that descriptor carries (item 2), as the service does.
+                    read_context['coordinate_holder'] = (
+                        coordinate_holder(read_context['authority_state'], request, name)
+                        if isinstance(read_context.get('authority_state'), dict) and isinstance(request, dict) else None)
+                    read_context['authority_clock'] = descriptor_clock(
+                        request.get('authority') if isinstance(request, dict) else None)
             if action in ('review','scores') and authority_config is not None:
                 try:
                     import http_authority
