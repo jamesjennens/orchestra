@@ -184,10 +184,16 @@ class Parity(rules.RulesHelpers, unittest.TestCase):
         selected = {r['id'] for r in answer['pp/rows'] if r.get('issue_type') != 'event'}
         exported = [r for r in self.rows() if r.get('_type', 'issue') == 'issue' and r.get('issue_type') != 'event']
         expected = {r['id'] for r in exported if r.get('status') != 'closed'} | {kept}
-        self.assertIn(opened, selected)
-        self.assertNotIn(approved, selected)
-        self.assertNotIn(unrelated, selected)
-        self.assertEqual(expected, selected)
+        # One failure in seven runs on goomba under load (r8), not reproduced since: every difference is reported with
+        # each row's status and updated_at against T, so a recurrence explains itself.
+        by_id = {r['id']: r for r in exported}
+        detail = {'T': entry['t'], 'clock': clock,
+                  'differs': {i: (by_id.get(i, {}).get('status'), by_id.get(i, {}).get('updated_at'))
+                              for i in sorted(expected ^ selected | ({approved, unrelated} & selected))}}
+        self.assertIn(opened, selected, detail)
+        self.assertNotIn(approved, selected, detail)
+        self.assertNotIn(unrelated, selected, detail)
+        self.assertEqual(expected, selected, detail)
 
 if __name__ == '__main__':
     unittest.main()
