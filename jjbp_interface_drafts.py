@@ -322,7 +322,9 @@ def web_draft_author(root, path, operators, state, payload, acceptor, user_id, r
     if http_actor_id(author) is not None:
         return None
     options = current_setting(root)
-    if options is None or options['program'] != Path(path).name or options['coordinator'] != author:
+    if options is None:
+        return None if author in operators else False
+    if options['program'] != Path(path).name or options['coordinator'] != author:
         return None
     if not options['enabled']:
         return False

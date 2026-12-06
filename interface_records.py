@@ -711,6 +711,8 @@ class ProgramContext:
             authors = KIND.draft_authors_for(row, target_rev, existing)
             def holds(author):
                 result = self.web_draft_proof(row, existing, author) if self.web_draft_proof is not None else None
+                if result is False:
+                    raise Refusal('Verified JJBP staging provenance and current staging authority are required to accept this draft')
                 return self.proposer_holds(author, record['owner_project']) if result is None else result
             if not authors or not all(holds(author) for author in authors):
                 raise Refusal('The stored draft proposer no longer coordinates its defining area')
