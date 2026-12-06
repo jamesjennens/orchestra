@@ -11393,7 +11393,8 @@ def _main():
     a.add_argument('--project',required=True);a.add_argument('--actor',required=True);a.add_argument('--file',required=True)
     a=sub.add_parser('fault-clear',help='clear a lane\'s needs-investigation flag (operator allowlist, host journal)')
     a.add_argument('--project',required=True);a.add_argument('--actor',required=True);a.add_argument('--file',required=True)
-    a=sub.add_parser('host-notes',help='local operator enrollment for private host coordinator notes')
+    a=sub.add_parser('host-notes',help='local operator enrollment for private host notes or owner facts reads')
+    a.add_argument('--scope',choices=('notes','owner-facts'),default='notes')
     a.add_argument('operation',choices=('enroll','revoke'));a.add_argument('project')
     a.add_argument('--principal',required=True);a.add_argument('--actor',required=True)
     a.add_argument('--approved-by');a.add_argument('--approval')
@@ -12137,7 +12138,7 @@ def _main():
     elif args.command=='host-notes':
         from host_notes import enroll
         print(json.dumps(enroll(root,args.project,args.principal,args.actor,approved_by=args.approved_by,
-                                approval=args.approval,revoke=args.operation=='revoke')))
+                                approval=args.approval,revoke=args.operation=='revoke',scope=args.scope)))
     elif args.command=='delegation-record':
         # The installation operator's host route for a delegation (kittrial-5bb.407); the
         # SAME delegations.apply the web route and `coordinator delegation-record` call, under

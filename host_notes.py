@@ -36,6 +36,7 @@ REQUESTS_FULL = ('Host note request history is full within the 24-hour retry win
 UNAVAILABLE = 'Host notes unavailable; retry with the same request id. An operator must check the service.'
 ENROLLMENT_UNAVAILABLE = ('Host-note enrollment is unreadable or invalid; '
                           'an operator must repair the enrollment metadata.')
+OWNER_FACTS_SCOPE = 'owner-facts'
 FORBIDDEN = 'Host coordinator notes are not available to this principal in this project'
 OPERATIONS = ('send', 'inbox', 'sent', 'reply', 'noted', 'wait')
 PROJECT = re.compile(r'[a-z][a-z0-9]{1,23}\Z')
@@ -68,14 +69,22 @@ def private_text(path, limit=FRAME_MAX):
         raise Refusal(503, UNAVAILABLE) from None
 
 
-def _read_enrollment(root):
+def enrollment_file(root, scope):
+    if scope == 'notes':
+        return location(root) / 'enrollment.json'
+    if scope == OWNER_FACTS_SCOPE:
+        return location(root) / 'owner-facts-enrollment.json'
+    raise ValueError('Choose notes or owner-facts enrollment')
+
+
+def _read_enrollment(root, scope):
     """Strict, fail-closed metadata; never holds a note or a receipt."""
     from sessions import valid_principal
     directory = location(root)
     if directory.is_symlink() or (directory.exists() and os.name == 'posix' and
             (directory.stat().st_mode & 0o077 or directory.stat().st_uid != os.geteuid())):
         raise Refusal(503, UNAVAILABLE)
-    path = directory / 'enrollment.json'
+    path = enrollment_file(root, scope)
     if not path.exists() and not path.is_symlink():
         return {'schema_version': 1, 'grants': {}, 'audit': []}
     try:
@@ -113,9 +122,9 @@ def _read_enrollment(root):
         raise Refusal(503, UNAVAILABLE) from None
 
 
-def read_enrollment(root):
+def read_enrollment(root, scope='notes'):
     try:
-        return _read_enrollment(root)
+        return _read_enrollment(root, scope)
     except (OSError, ValueError, TypeError):
         raise Refusal(503, ENROLLMENT_UNAVAILABLE) from None
 
@@ -130,13 +139,14 @@ def locked(root):
     return file_lock(directory / 'enrollment.lock', timeout=5)
 
 
-def enroll(root, project, principal, actor, *, approved_by=None, approval=None, revoke=False):
+def enroll(root, project, principal, actor, *, approved_by=None, approval=None, revoke=False, scope='notes'):
     """Local operator command only; approval attribution is recorded, not inferred from a name."""
     from admin import operators, atomic_private_write, project_dir
     from keyed_records import require_configured_operator
     from sessions import valid_principal
     from http_authority import server_time
     require_configured_operator(actor, operators(root, strict=True), 'enroll a host coordinator')
+    enrollment = enrollment_file(root, scope)
     path = project_dir(root, project)
     if not (path / '.beads/metadata.json').is_file():
         raise ValueError('Unknown/uninitialized project')
@@ -160,7 +170,7 @@ def enroll(root, project, principal, actor, *, approved_by=None, approval=None, 
         raise Refusal(503, UNAVAILABLE)
     with locked(root):
         require_configured_operator(actor, operators(root, strict=True), 'enroll a host coordinator')
-        document = read_enrollment(root)
+        document = read_enrollment(root, scope)
         if revoke:
             document['grants'].get(project, {}).pop(principal, None)
         else:
@@ -178,7 +188,7 @@ def enroll(root, project, principal, actor, *, approved_by=None, approval=None, 
         serialized = json.dumps(document)
         if len(encoded(document)) > ENROLLMENT_MAX or len(serialized.encode('utf-8')) > ENROLLMENT_MAX:
             raise Refusal(503, UNAVAILABLE)
-        atomic_private_write(directory / 'enrollment.json', serialized)
+        atomic_private_write(enrollment, serialized)
     return {'project': project, 'principal': principal, 'enrolled': not revoke}
 
 
@@ -189,7 +199,7 @@ def read_key(root):
     return bytes.fromhex(text)
 
 
-def authorize(root, request):
+def authorize(root, request, *, scope='notes'):
     """The service repeats the launcher's scope/actor and live enrollment checks."""
     from sessions import owners, valid_principal
     from admin import project_dir
@@ -202,7 +212,7 @@ def authorize(root, request):
             raise ValueError()
         valid_principal(principal, 'principal')
         refuse_http_actor(actor, False)
-        document = read_enrollment(root)
+        document = read_enrollment(root, scope)
         if principal not in document['grants'].get(project, {}):
             raise ValueError()
         path = project_dir(root, project)
@@ -393,13 +403,19 @@ class Manager:
         self.local = threading.local()
         self.stopped = threading.Event()
 
-    def preflight(self):
+    def preflight(self, *, notes_scope=True):
         from admin import read_regular_text
         try:
             # Cached note text is never a fallback for an unreadable/missing durable store.
             value = record_json.loads(read_regular_text(self.service.store.path, limit=32 * 1024 * 1024))
             if not isinstance(value, dict):
                 raise ValueError()
+            if not notes_scope:
+                from owner_ledger import INSTANCE_MARKER, PENDING_MARKER, REQUIRED_MARKER
+                keys = (INSTANCE_MARKER, PENDING_MARKER, REQUIRED_MARKER, 'projects')
+                if any(value.get(k) != self.service.state.get(k) for k in keys):
+                    raise ValueError()
+                return
             if any(value.get(k) != self.service.state.get(k) for k in ('coordinator_notes', 'host_note_requests')):
                 raise ValueError()
             notes = self.service.state.get('coordinator_notes')
@@ -464,6 +480,8 @@ class Manager:
                    for aid, agent in (state.get('agents') or {}).items() if isinstance(agent, dict))
 
     def execute(self, request):
+        if isinstance(request, dict) and request.get('scope') == OWNER_FACTS_SCOPE:
+            return self.owner_facts(request)
         if not isinstance(request, dict) or set(request) != {'project', 'principal', 'actor', 'projects', 'payload'}:
             raise Refusal(422, 'Invalid host notes request')
         payload = request['payload']
@@ -483,6 +501,21 @@ class Manager:
         if payload['operation'] == 'wait':
             return self.wait(request)
         return self.pass_once(request)
+
+    def owner_facts(self, request):
+        from http_auth import HttpError
+        from owner_facts import OwnerFacts
+        if set(request) != {'scope', 'project', 'principal', 'actor', 'projects', 'payload'}:
+            raise Refusal(422, 'Invalid host owner facts request')
+        with locked(self.root), self.service.store.lock:
+            authorize(self.root, request, scope=OWNER_FACTS_SCOPE)
+            self.preflight(notes_scope=False)
+            try:
+                result = OwnerFacts(self.service).host_read(request['project'], request['principal'], request['payload'])
+            except HttpError as error:
+                raise Refusal(error.status, error.message) from None
+            authorize(self.root, request, scope=OWNER_FACTS_SCOPE)
+            return result
 
     def pass_once(self, request):
         paired, retention_now = None, None
@@ -594,7 +627,8 @@ def start(root, service, pairing):
     if os.name != 'posix' or not hasattr(socket, 'AF_UNIX'):
         raise Refusal(503, 'Host notes listener is Linux-only')
     document = read_enrollment(root)
-    if not any(document['grants'].values()): return None
+    if not any(document['grants'].values()) and not any(read_enrollment(root, OWNER_FACTS_SCOPE)['grants'].values()):
+        return None
     read_key(root)
     import socketserver
     manager = Manager(root, service, pairing)

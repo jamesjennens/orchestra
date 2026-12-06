@@ -1813,6 +1813,24 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
             return {'returncode':0,'stdout':json.dumps(result,ensure_ascii=False)+'\n','stderr':''}
         except host_notes.Refusal as error:
             return {'returncode':2,'stdout':'','stderr':str(error)+'\n','host_notes_status':error.status}
+    if (request.get('action') == 'coordinator' and isinstance(request.get('args'), list)
+            and request['args'][:1] == ['owner-facts']):
+        import host_notes
+        from owner_facts import HOST_UNAVAILABLE, parse_host_read
+        try:
+            if authority_config is not None or key_principal is None or key_projects is None:
+                raise host_notes.Refusal(403, HOST_UNAVAILABLE)
+            if set(request) - {'project', 'actor', 'action', 'args', 'attachments'} or request.get('attachments', {}) != {}:
+                raise host_notes.Refusal(422, 'Host owner facts identity comes from the confined launcher')
+            forwarded = dict(project=request.get('project'), actor=request.get('actor'), principal=key_principal,
+                             projects=sorted(key_projects), scope=host_notes.OWNER_FACTS_SCOPE,
+                             payload=parse_host_read(request['args'][1:]))
+            host_notes.authorize(root, forwarded, scope=host_notes.OWNER_FACTS_SCOPE)
+            result = host_notes.call(root, forwarded)
+            return {'returncode': 0, 'stdout': json.dumps(result, ensure_ascii=False) + '\n', 'stderr': ''}
+        except host_notes.Refusal as error:
+            message = HOST_UNAVAILABLE if error.status == 403 else str(error)
+            return {'returncode': 2, 'stdout': '', 'stderr': message + '\n', 'owner_facts_status': error.status}
     # Host notes repeat registry ownership at the private service before any read/effect.
     # Slot requests bind the block before project, tracker, or authority reads.
     # The shared table is the sole endpoint action/operation capability mapping.
