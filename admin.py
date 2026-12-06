@@ -748,13 +748,14 @@ def external_lanes_command(root, project, action, actor, name=None, vendor=None,
         raise ValueError('Invalid external-lanes action')
     if action == 'list':
         return {'project': project, 'lanes': external_lanes.load(path)}
-    if actor not in operators(root, strict=True):
-        raise ValueError('external-lanes %s requires an actor on the deployment operator allowlist' % action)
     external_lanes.valid_name(name, 'name')
     if action == 'set':
         external_lanes.valid_token(vendor, 'vendor')
         external_lanes.valid_token(model_family, 'model family')
     with review_writes_lock(root):
+        # r2 (Neon OBSERVATION): the allowlist is read under the same lock as the change it authorizes.
+        if actor not in operators(root, strict=True):
+            raise ValueError('external-lanes %s requires an actor on the deployment operator allowlist' % action)
         document = external_lanes.read_document(path)
         before = document['lanes'].get(name)
         if action == 'remove' and before is None:

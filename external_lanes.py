@@ -16,6 +16,8 @@ Library only (no __main__).
 import json
 import re
 
+import record_json
+
 FILE = 'external-lanes.json'
 NAME = re.compile(r'[a-z][a-z0-9_-]{0,63}\Z', re.ASCII)
 TOKEN = re.compile(r'[a-z0-9][a-z0-9._-]{0,63}\Z', re.ASCII)
@@ -42,12 +44,22 @@ def valid_token(value, what):
     return value
 
 
+def _unique(pairs):
+    found = {}
+    for name, value in pairs:
+        if name in found:
+            raise ValueError('%s is given twice' % name)
+        found[name] = value
+    return found
+
+
 def parse(text):
     """The whole document, validated; raises LanesUnreadable."""
     try:
-        document = json.loads(text)
+        # r2 (Neon 1): record_json (bounded nesting), and a name given twice is refused: the last must not win.
+        document = record_json.loads(text, object_pairs_hook=_unique)
     except ValueError:
-        raise LanesUnreadable('%s is not JSON' % FILE) from None
+        raise LanesUnreadable('%s is not JSON, or names a key twice' % FILE) from None
     if not isinstance(document, dict) or set(document) != {'schema_version', 'lanes', 'audit'} \
             or document['schema_version'] != 1 or type(document['schema_version']) is not int \
             or not isinstance(document['lanes'], dict) or not isinstance(document['audit'], list):

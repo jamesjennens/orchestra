@@ -3236,7 +3236,18 @@ def _retry_matches(stored, incoming):
         ignored.add('previous')
     def scrubbed(p):
         return {k: v for k, v in p.items() if k not in ignored} if isinstance(p, dict) else p
-    return scrubbed(stored) == scrubbed(incoming)
+    stored_view, incoming_view = scrubbed(stored), scrubbed(incoming)
+    if isinstance(stored_view, dict) and isinstance(incoming_view, dict):
+        # kittrial-5bb.668 r2 (Neon 3): carried_for and reviewer_lane are STAMPED by the server; the caller sends only
+        # {"lane"}. A retry matches by lane; a different lane, or a caller who sends vendor or model family, does not.
+        for name in ('carried_for', 'reviewer_lane'):
+            kept, sent = stored_view.get(name), incoming_view.get(name)
+            if isinstance(sent, dict) and frozenset(sent) != LANE_SENT:
+                return False                # a caller never sends the stamped vendor or model family
+            if isinstance(kept, dict) and frozenset(kept) == LANE_STAMPED and isinstance(sent, dict) \
+                    and frozenset(sent) == LANE_SENT and sent.get('lane') == kept.get('lane'):
+                stored_view = dict(stored_view, **{name: dict(sent)})
+    return stored_view == incoming_view
 
 
 def open_review_requests_by(rows, actor, operators=None, journal=None):
@@ -3295,6 +3306,16 @@ def _listed(lanes, name, what):
         raise CoordinatorRuleRefusal('%s refused: %s' % (what, error))
 
 
+def task_lane(state):
+    """The builder lane a task is carried for: the lane of its first carried revision, current or prior; None for a
+    task never carried (kittrial-5bb.668 r2)."""
+    for contribution in list(state.get('prior_contributions') or []) + [state.get('contribution') or {}]:
+        carried = contribution.get('carried_for') if isinstance(contribution, dict) else None
+        if isinstance(carried, dict) and isinstance(carried.get('lane'), str):
+            return carried['lane']
+    return None
+
+
 def carried_rules(payload, actor, issue, state, operators, owners, external_builder, independent_approval, lanes,
                   known_names=None):
     """kittrial-5bb.668: the rules of a contribution carried for an external builder lane, and of its review.
@@ -3333,11 +3354,16 @@ def carried_rules(payload, actor, issue, state, operators, owners, external_buil
         if any(author_key(name) == lane_key for name in names if isinstance(name, str)):
             raise CoordinatorRuleRefusal('carried contribution refused: lane %s is a known actor here; a lane with an '
                                          'actor contributes itself' % stamped['lane'])
-        if carried is not None and (payload.get('follows') or payload.get('supersedes')) \
-                and carried.get('lane') != stamped['lane']:
-            raise CoordinatorRuleRefusal('carried contribution refused: it follows a contribution carried for lane %s, '
-                                         'not %s' % (carried.get('lane'), stamped['lane']))
+        lane = task_lane(state)
+        if lane is not None and lane != stamped['lane']:
+            raise CoordinatorRuleRefusal('carried contribution refused: this task is carried for lane %s, not %s; a '
+                                         'task stays carried for one lane' % (lane, stamped['lane']))
         return dict(payload, carried_for=stamped)
+    if op == 'contribute' and task_lane(state) is not None:
+        # r2 (Neon OBSERVATION, decided): a task carried for a lane stays carried for it, so its later revisions
+        # name the same lane; an uncarried revision would make the carrier the builder of record.
+        raise CoordinatorRuleRefusal('contribution refused: this task is carried for lane %s; a later revision names '
+                                     'the same lane (carried_for: {"lane": "%s"})' % (task_lane(state), task_lane(state)))
     if op in ('approve', 'request-changes'):
         if 'reviewer_lane' in payload:
             if frozenset(payload['reviewer_lane']) != LANE_SENT:
