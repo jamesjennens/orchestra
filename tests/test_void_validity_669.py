@@ -567,6 +567,11 @@ class VoidValidityOnTheService(http_scores.ReviewR7Pins):
         self.assertEqual([self.VOIDED] * 2, self._totals(self.a1_actor, self.alex, self.admin))
         # The key the void was made with is rotated for a newer one it keeps: nothing moves, the old
         # key writes nothing more, and the newer key's void is a new record under its own evidence.
+        # created_at has one-second resolution, and kittrial-5bb.630 judges `keep` by it: in a fast
+        # run both keys fall in one second and neither is the newer, so the older key's issue time is
+        # set a second back, as the 630 tests move their clock between two issues.
+        self.service.state['credentials'][self.a2_credential]['created_at'] = \
+            http_auth.now_iso(self.service._now() - 1)
         issued = self.request('POST', '/v1/agents/%s/credentials' % self.a2_id, {}, token=self.alex)
         self.assertEqual(201, issued.status, issued.data)
         newer = issued.data['credential']
