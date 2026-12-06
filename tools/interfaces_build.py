@@ -23,8 +23,10 @@ DECLARED_ROLES = {
     'consumes': ('key', 'min_revision'),
     'implements': ('key', 'revision'),
 }
-#: The register's entry states that carry no usable record (keyed_entries' views).
-UNUSABLE_STATES = ('malformed', 'unsupported', 'conflicted')
+#: The register view states whose record is usable (r2, Neon MUST-1: an allowlist). keyed_entries gives a view the
+#: record's acceptance state (keyed_entries.py:1723); 'draft-only', 'conflicted', 'malformed' and anything else are
+#: not usable, even with a record dict.
+USABLE_STATES = ('accepted', 'superseded')
 SCHEMA_PATH = re.compile(r'contracts/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\Z', re.ASCII)
 JSON_SCHEMA = 'application/schema+json'
 OPENAPI = ('application/vnd.oai.openapi+json', 'application/vnd.oai.openapi')
@@ -44,9 +46,13 @@ def sha(data):
 
 def _json(raw, what):
     try:
-        return json.loads(raw.decode('utf-8'), object_pairs_hook=_unique)
+        return json.loads(raw.decode('utf-8'), object_pairs_hook=_unique, parse_constant=_no_constant)
     except (UnicodeDecodeError, ValueError) as error:
         raise BuildRefusal('%s is not JSON (%s)' % (what, str(error)[:60]))
+
+
+def _no_constant(text):
+    raise ValueError('%s is not JSON here' % text)            # r2 (Neon NOTE): NaN and Infinity, as the parser
 
 
 def _unique(pairs):
@@ -119,7 +125,7 @@ def _record(views, key, role):
     if view is None:
         raise BuildRefusal('%s (%s) is not in the register snapshot' % (key, role))
     record = view.get('record')
-    if view.get('state') in UNUSABLE_STATES or not isinstance(record, dict):
+    if view.get('state') not in USABLE_STATES or not isinstance(record, dict):
         raise BuildRefusal('%s (%s) has no accepted record in the register' % (key, role))
     revision = record.get('revision')
     if type(revision) is not int or revision < 1:
@@ -145,6 +151,8 @@ def prove_additive(pinned_bytes, shipped_bytes, media_type):
 
     A JSON schema is compared in BOTH directions (interface_verification makes no one-direction claim); an OpenAPI
     document by its own comparison. Unknown is not additive."""
+    if not isinstance(media_type, str):
+        return 'the pin names no media type'                 # r2 (Neon MUST-2): was a TypeError traceback
     classifier = _classifier()
     if media_type == JSON_SCHEMA:
         directions = ('request', 'response')
@@ -222,7 +230,8 @@ def generate(declared_raw, snapshot_raw, commit, *, shipped, pinned, previous_ra
                 continue
             view = views.get(entry['key'])
             record = view.get('record') if isinstance(view, dict) else None
-            if not (isinstance(record, dict) and record.get('state') == 'retired'):
+            if not (isinstance(view, dict) and view.get('state') in USABLE_STATES and isinstance(record, dict)
+                    and record.get('state') == 'retired'):
                 raise BuildRefusal('%s: dropped from provides but not retired in the register' % entry['key'])
     raw = canonical(document)
     try:

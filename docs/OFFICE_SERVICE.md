@@ -34,6 +34,8 @@ python3 tools/office_release.py build --repo <SOURCE_CHECKOUT> \
   --python-archive <PINNED_PYTHON_TARBALL> --python-sha256 <PINNED_SHA256> \
   --python-executable <PATH_INSIDE_PYTHON_ARCHIVE> \
   --bd-archive <PINNED_BD_TARBALL> --dolt-archive <PINNED_DOLT_TARBALL> \
+  --register-snapshot <REGISTER_SNAPSHOT.json> \
+  --no-previous-candidate \
   --output <RELEASE_TARBALL>
 ```
 
@@ -77,7 +79,7 @@ is, and records it in the manifest (`pins`). Name the target's glibc and the
 build refuses a release that could not start there:
 
 ```sh
-python3 tools/office_release.py build ... --bd-archive <BD_STATIC_TARBALL>   --dolt-archive <PINNED_DOLT_TARBALL> --target-glibc 2.28 --output <RELEASE_TARBALL>
+python3 tools/office_release.py build ... --bd-archive <BD_STATIC_TARBALL>   --dolt-archive <PINNED_DOLT_TARBALL> --target-glibc 2.28 --register-snapshot <REGISTER_SNAPSHOT.json> --no-previous-candidate --output <RELEASE_TARBALL>
 ```
 
 - With `--target-glibc`, a bundled Python, bd or dolt that needs a newer glibc

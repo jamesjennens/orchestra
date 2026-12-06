@@ -209,7 +209,8 @@ def check(release, installed, first_release=False):
     file (release two or later)."""
     own = release['component']
     if first_release and own in installed:
-        raise ManifestError('--first-release: %s already has an installed file' % own)
+        # r2 (Neon SHOULD 2): a refusal finding, printed and exited (2) like the others, not an error (1).
+        return [(REFUSE, 'REFUSED --first-release: %s already has a record (release two)' % own)]
     others = [document for component, document in sorted(installed.items()) if component != own]
     after_keys, after_names = _providers(others + [release])
     before_keys, before_names = _providers(list(installed.values()))
@@ -294,14 +295,22 @@ def write_record(directory, raw):
         handle.flush()
         os.fsync(handle.fileno())
     os.chmod(temporary, 0o444)
+    _writable(target)                       # r2: Windows refuses to replace a read-only file (WinError 5)
     os.replace(temporary, target)
     return component
+
+
+def _writable(path):
+    """Make an existing record writable just before it is replaced or removed; the result stays read-only."""
+    if os.path.lexists(path) and not os.path.islink(path):
+        os.chmod(path, 0o644)
 
 
 def remove_record(directory, component):
     """No record for ``component``: the release now current carries no interfaces.json."""
     path = os.path.join(directory, component + '.json')
     if os.path.lexists(path):
+        _writable(path)                     # r2: as above, for a removal
         os.remove(path)
 
 
@@ -363,7 +372,7 @@ def phone(line):
         return [line]
     found = _FINDING.match(line)
     if found is None:
-        return _wrap([word + ' ' for word in line.split(' ')], WIDTH, '  ')
+        return [entry.rstrip() for entry in _wrap([word + ' ' for word in line.split(' ')], WIDTH, '  ')]
     prefix, key, text = found.groups()
     budget = WIDTH - len(prefix) - len(': ') - len(text) - 1
     short = _elide(key, max(budget, 0))
