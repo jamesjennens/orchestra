@@ -3388,10 +3388,20 @@ def carried_rules(payload, actor, issue, state, operators, owners, external_buil
         if 'reviewer_lane' not in payload:
             return payload
         reviewer = _listed(lanes, payload['reviewer_lane']['lane'], op)
+        if reviewer['lane'] == carried.get('lane'):
+            raise CoordinatorRuleRefusal('%s refused: lane %s built this contribution and cannot be its own reviewer'
+                                         % (op, reviewer['lane']))
         if op == 'approve':
             builder_vendor = carried.get('vendor')
             if not isinstance(builder_vendor, str) or not builder_vendor:
                 raise CoordinatorRuleRefusal('approve refused: the carried contribution has no listed vendor')
+            # r2 (combined RC, approve-current-listing): the builder lane is looked up again; a listing that no longer
+            # matches the stamp at contribute (relisted or removed since) refuses until an operator reconciles.
+            current = _listed(lanes, carried.get('lane'), op)
+            if (current['vendor'], current['model_family']) != (carried.get('vendor'), carried.get('model_family')):
+                raise CoordinatorRuleRefusal('approve refused: builder lane %s is now listed as %s, but this contribution '
+                                             'was carried as %s; an operator reconciles the lane list first'
+                                             % (carried.get('lane'), current['vendor'], builder_vendor))
             if reviewer['vendor'] == builder_vendor:
                 raise CoordinatorRuleRefusal('approve refused: reviewer lane %s and builder lane %s are both vendor %s; '
                                              'a carried contribution is approved only by a reviewer of another vendor '

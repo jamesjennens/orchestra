@@ -1741,9 +1741,21 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
             # name, enabled or not and member or not, as the web route reads them; read only when a carried
             # contribution asks. An authority document that is there (even as a dangling link) but cannot be read
             # refuses: it fails closed. None at all is a host with no web service: no accounts or agents to be.
-            store=authority_config.store if authority_config is not None else (root/'http-state.json')
+            # r2 (combined RC, cli-known-actors d): the store the deployment names, as _assignment_rosters resolves it
+            # (admin.resolve_http_state_path, strict). Nothing resolved and nothing at the default path is a host
+            # with no web service; anything AT the default path that did not resolve (a dangling link, a directory)
+            # fails closed, and so does a named store that is missing.
+            if authority_config is not None:
+                store=authority_config.store
+            else:
+                from admin import resolve_http_state_path
+                store,_=resolve_http_state_path(root,strict=True)
+                if store is None:
+                    if os.path.lexists(str(root/'http-state.json')):
+                        raise ValueError('the authority document at the default path could not be read')
+                    return set()
             if not os.path.lexists(str(store)):
-                return set()
+                raise ValueError('the authority document %s is not there'%Path(store).name)
             try:
                 import http_authority
                 state=http_authority.read_state(store)
