@@ -29,6 +29,18 @@ superseded by a later assessment of the same assessor; the newest effective one 
 ``claims_did_not_match`` counts the refuted claims of effective assessments by kind, failed
 attestations, and inline ``claim_mismatch`` tags on request-changes items.
 
+KNOWN DEVIATION, a void's validity (the model is decided, kittrial-5bb.669; not built here): "voided
+by ... a coordinator" is judged at EVERY read against the author's live standing (the account's role
+and state, an agent's coordinator grant and its credential; ``http_service._score_coordinators`` and
+``work._scores_coordinators`` build that set). So a grant taken back, an account lowered or disabled,
+or a key that lapses, expires or is rotated stops counting the voids it made at the next read, and a
+grant given again makes them count again: key lifetimes move scores. The decided model fixes a void's
+validity when it is made and stores the authority evidence with it; a later lapse, expiry or rotation
+never un-voids anything and a new key never restores voids; only a credential revoked as compromised
+lists the voids made with it for an explicit, recorded operator un-void. No new mechanism in a fix
+round: this paragraph is the record, and the slice's tests
+(``test_the_grant_is_judged_live_at_the_write_and_at_every_read``) pin the reading as it stands.
+
 Rounds: a supersedes revision chain on one contribution is ONE delivery (one round per non-withdrawn
 contribution); a ``follows`` delivery and a contribution written after a withdrawal each start a new
 delivery, so follow-on work and withdrawn drafts never inflate revision rounds.
