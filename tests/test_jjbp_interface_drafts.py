@@ -240,6 +240,77 @@ class JJBPInterfaceDrafts(unittest.TestCase):
         self.assertEqual(0o700, folder.stat().st_mode & 0o777)
         return evidence
 
+    def test_operator_disabling_staging_refuses_web_accept_and_preserves_reads(self):
+        from jjbp_interface_drafts import configure
+
+        staged = self.proposed()
+        ordinary = self.draft(key='iface.web-only.v1', operation_id='web-draft')
+        web_draft = self.success('propose', ordinary, route='web')
+        options = {key: value for key, value in self.config[CONFIG].items() if key != 'proof_secret'}
+        configure(self.root, OPERATOR, dict(options, enabled=False))
+
+        self.refused('accept', self.accept_body(staged), route='web', message='stored draft proposer')
+        read = self.success('get', self.draft()['key'], route='web')
+        self.assertEqual(staged['sha256'], read['proposed']['sha256'])
+        self.assertEqual(PRINCIPAL, read['proposal_origin']['principal'])
+        accepted = self.accept_body(web_draft, key=ordinary['key'], operation_id='regular-web-accept')
+        self.assertEqual(2, self.success('accept', accepted, route='web')['revision'])
+
+    def test_missing_staging_setting_refuses_web_accept_and_preserves_draft(self):
+        staged = self.proposed()
+        del self.config[CONFIG]
+        self.write_config()
+        self.refused('accept', self.accept_body(staged), route='web', message='stored draft proposer')
+        read = self.success('get', self.draft()['key'], route='web')
+        self.assertEqual(staged['sha256'], read['proposed']['sha256'])
+
+    def test_private_provenance_requires_the_expected_file_type(self):
+        from jjbp_interface_drafts import _private
+
+        self.proposed()
+        evidence = self.evidence_file()
+        with self.assertRaisesRegex(ValueError, 'private and host-owned'):
+            _private(evidence.parent)
+        with self.assertRaisesRegex(ValueError, 'private and host-owned'):
+            _private(evidence, directory=True)
+
+    def test_private_provenance_requires_service_ownership(self):
+        from jjbp_interface_drafts import _private
+
+        self.proposed()
+        evidence = self.evidence_file()
+        with patch.object(os, 'geteuid', return_value=evidence.stat().st_uid + 1):
+            with self.assertRaisesRegex(ValueError, 'private and host-owned'):
+                _private(evidence)
+
+    def test_web_accept_refuses_group_readable_provenance(self):
+        staged = self.proposed()
+        evidence = self.evidence_file()
+        evidence.chmod(0o640)
+        self.refused('accept', self.accept_body(staged), route='web', message='stored draft proposer')
+        evidence.chmod(0o600)
+        self.assertEqual(2, self.success('accept', self.accept_body(staged), route='web')['revision'])
+
+    def test_stage_revise_requires_the_prior_drafts_provenance(self):
+        staged = self.proposed()
+        self.evidence_file().unlink()
+        self.refused('revise', self.revised(staged), message='no verified JJBP staging provenance')
+
+    def test_proof_refuses_another_defining_area_with_matching_native_evidence(self):
+        import interface_records
+        from jjbp_interface_drafts import proof, writer
+
+        draft = interface_records.entry_record(self.draft(owner_project='elsewhere'), 1, 'draft')
+        native = self.natives[PROGRAM]
+        task = 'synthetic-interface'
+        row = native.seed(task)
+        options = self.config[CONFIG]
+        begin, complete = writer(self.project_path, options, 'fixture-foreign-evidence')
+        binding = begin(row, draft, ACTOR, False)
+        native.add_comment(task, interface_records.KIND.entry_comment(draft), ACTOR)
+        complete(binding, row, draft)
+        self.assertIsNone(proof(self.project_path, options, row, draft))
+
     def test_web_accept_refuses_missing_provenance(self):
         draft = self.proposed()
         self.evidence_file().unlink()
@@ -349,7 +420,7 @@ class JJBPInterfaceDrafts(unittest.TestCase):
         self.proposed()
 
     def test_staging_requires_the_exact_project_set_and_bound_principal(self):
-        for projects in (None, frozenset({PROGRAM}), frozenset({PROGRAM, AREA, 'other'})):
+        for projects in (None, {PROGRAM, AREA}, frozenset({PROGRAM}), frozenset({PROGRAM, AREA, 'other'})):
             with self.subTest(projects=projects):
                 self.refused('propose', self.draft(), projects=projects)
         self.refused('propose', self.draft(), principal=None)

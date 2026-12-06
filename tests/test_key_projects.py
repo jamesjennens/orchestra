@@ -582,10 +582,21 @@ class ListingTests(unittest.TestCase):
         loads = {id(node) for node in ast.walk(tree) if isinstance(node, ast.Name)
                  and isinstance(node.ctx, ast.Load) and node.id == 'execute'}
         self.assertEqual(loads, {id(call.func) for nodes in calls.values() for call in nodes})
-        adapter = functions['execute_jjbp_staging'].body
-        self.assertEqual(2, len(adapter))
-        self.assertIsInstance(adapter[1], ast.Return)
-        self.assertIs(adapter[1].value, calls['execute_jjbp_staging'][0])
+        adapter = functions['execute_jjbp_staging']
+        signature = ast.parse('def adapter(root, request, *, wrapper, key_projects, key_principal): pass').body[0]
+        self.assertEqual(ast.dump(signature.args), ast.dump(adapter.args))
+        self.assertEqual([], adapter.decorator_list)
+        self.assertIsNone(adapter.returns)
+        self.assertEqual(2, len(adapter.body))
+        docstring, forwarding = adapter.body
+        self.assertIsInstance(docstring, ast.Expr)
+        self.assertIsInstance(docstring.value, ast.Constant)
+        self.assertIsInstance(docstring.value.value, str)
+        self.assertIsInstance(forwarding, ast.Return)
+        self.assertIs(forwarding.value, calls['execute_jjbp_staging'][0])
+        expected = ast.parse('execute(root, request, key_projects=key_projects, key_principal=key_principal, '
+                             '_jjbp_wrapper=wrapper)', mode='eval').body
+        self.assertEqual(ast.dump(expected), ast.dump(forwarding.value))
 
     def test_a_line_for_another_runtime_and_unknown_things(self):
         other = self.one(self.line(root=self.base/'elsewhere', projects=['alpha']))
