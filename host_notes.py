@@ -469,7 +469,9 @@ class Manager:
                 raise ValueError()
             if not notes_scope:
                 from owner_ledger import INSTANCE_MARKER, PENDING_MARKER, REQUIRED_MARKER
-                keys = (INSTANCE_MARKER, PENDING_MARKER, REQUIRED_MARKER, 'projects')
+                from owner_todos import EXPECTED
+                keys = (INSTANCE_MARKER, PENDING_MARKER, REQUIRED_MARKER, EXPECTED,
+                        'projects', 'users', 'memberships')
                 if any(value.get(k) != self.service.state.get(k) for k in keys):
                     raise ValueError()
                 return
@@ -590,6 +592,7 @@ class Manager:
         project, principal, payload = request['project'], request['principal'], request['payload']
         with locked(self.root), self.service.store.lock:
             authorize(self.root, request, scope=OWNER_TODOS_SCOPE)
+            self.preflight(notes_scope=False)
             try:
                 result = OwnerTodos(self.service).host_effect(project, principal, payload)
             except HttpError as error:

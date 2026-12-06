@@ -1,5 +1,6 @@
 """Phase B to-dos and addressed replies in the installation's owner ledger."""
 from datetime import datetime, timezone
+import hmac
 import json
 import re
 import secrets
@@ -216,6 +217,8 @@ class OwnerTodos(OwnerFacts):
                 if ((action == 'answer' and not subject) or (action == 'promote' and not (subject or steward))
                         or (action == 'reassign' and not steward)):
                     raise forbidden('This person cannot take that owner to-do action')
+                if action == 'promote':
+                    self.eligible_subject(db, project, row['subject'])
                 old = ledger.replay(db, identity, digest)
                 if old is not None:
                     return 200, old
@@ -349,8 +352,14 @@ class OwnerTodos(OwnerFacts):
                                             WHERE project=? AND ((kind='subject'
                                               AND (identity=? OR todo_steward(identity)=1))
                                               OR (? AND kind=? AND identity=?))''', args).fetchone()[0]
+                # Cursor signatures authenticate the visible payload. Use a separate, scoped
+                # tag for the version so the installation-wide sequence stays private.
+                version_tag = hmac.digest(
+                    key.encode('utf-8'),
+                    canonical_json(['owner-todos-version-v1', scope, options, version]).encode('utf-8'),
+                    'sha256').hex()
                 cursor = read_cursor(principal, scope, options, filters.get('cursor'), key=key)['x']
-                if cursor is not None and (not isinstance(cursor, list) or len(cursor) != 4 or cursor[0] != version):
+                if cursor is not None and (not isinstance(cursor, list) or len(cursor) != 4 or cursor[0] != version_tag):
                     raise conflict('Owner to-dos changed; start the list again')
                 date_key = "coalesce(t.due_at,'~')"
                 clause = "(t.status='open')=" + ('1' if mode == 'open' else '0')
@@ -373,7 +382,7 @@ class OwnerTodos(OwnerFacts):
             if items and len(rows) > len(items):
                 last = rows[len(items) - 1]
                 more = make_cursor(principal, scope, options, 0,
-                                   [version, last['horizon'], last['due_at'] or '~', last['id']], key=key)
+                                   [version_tag, last['horizon'], last['due_at'] or '~', last['id']], key=key)
             return {'items': items, 'next_cursor': more}
 
     def reply_projects(self, principal, moment):

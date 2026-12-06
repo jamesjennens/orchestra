@@ -60,7 +60,9 @@ Now, Next office visit and No rush. The owner can save one line as an answer.
 An overdue item stays open until someone acts. Its default describes the
 suggested outcome. The answer moves to **Archive** and an addressed reply goes to
 the original raiser's inbox. A recipient can mark the reply seen. A designated
-steward can reassign a reply if its recipient loses access.
+steward can reassign a reply if its recipient loses access. The new recipient
+gets the answer in their inbox. Reassignment leaves access to the original
+question governed by the to-do's existing audience.
 
 Coordinators use their active source project to raise a to-do for an eligible
 owner. Send a JSON file with `subject_id`, `horizon`, `title`, `reason` and
@@ -79,10 +81,12 @@ python3 http_client.py owner-todo inbox
 Use `owner-todo get --project PROJECT --id ID` for the latest revision.
 For `answer`, supply `expected_revision` and `answer` in the request file.
 For `close`, `cancel` or `reopen`, supply `expected_revision` and a short
-`reason`. Reopening applies to archived items without an answer. For `promote`,
-supply `expected_revision`, `type` and the condensed `statement` plus any intended
-`links`. The promotion creates a private draft linked to the answer. Use the
-statement safety review and publication steps above to publish it.
+`reason`. The signed-in subject, the current named steward or the original
+raiser with current web coordination access can reopen an archived item
+without an answer. For `promote`, supply `expected_revision`, `type` and the
+condensed `statement` plus any intended `links`. The subject must still be
+eligible for an owner to-do. Promotion creates a private draft linked to the
+answer. Use the statement safety review and publication steps above to publish it.
 `reassign` takes `expected_revision`, `recipient_kind` (`account` or `agent`),
 `recipient_id` and `reason`. Every effect with a request file requires its own
 operation key. `owner-todo seen --project PROJECT --id REPLY_ID` acknowledges one
