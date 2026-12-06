@@ -379,7 +379,7 @@ class ApprovalReadCounts(unittest.TestCase):
         rows = [{'id': 'task-%03d' % n, 'title': 'row %d' % n, 'status': 'open',
                  'review_state': 'awaiting-review', 'assignee': 'contributor',
                  'contribution_author': 'contributor', 'priority': 2} for n in range(count)]
-        handler._review_queue = lambda *args, **kwargs: {'items': rows, 'complete': True}
+        handler._review_queue = unittest.mock.Mock(return_value={'items': rows, 'complete': True})
         ctx = http_service.RouteContext(
             principal, None, query or {}, {'pid': self.project['id']} if query else {},
             'approval-count', None, None, 'bearer', False, None,
@@ -389,6 +389,8 @@ class ApprovalReadCounts(unittest.TestCase):
         status, response = route(handler, ctx)
         self.assertEqual(200, status, response)
         self.service.agent_approval.assert_called_once_with(self.project['id'])
+        if route is API.me_work:
+            handler._review_queue.assert_called_once_with(self.project['id'], shared=True)
         return response, self.service.capabilities_for.call_count
 
     def test_a_queue_of_200_awaiting_rows_reads_the_setting_once(self):
@@ -407,10 +409,45 @@ class ApprovalReadCounts(unittest.TestCase):
         self.assertTrue(all(item['approval_permission']['may_approve'] for item in items))
 
     def test_my_work_with_200_awaiting_rows_reads_the_setting_as_often_as_with_2(self):
-        few, _ = self.read(API.me_work, self.person, 2)
-        many, _ = self.read(API.me_work, self.person, 200)
-        self.assertEqual((2, 100), (len(few['to_review']), len(many['to_review'])))
-        self.assertTrue(all(row['approval_permission']['may_approve'] for row in many['to_review']))
+        import owner_ledger
+        from test_owner_todos import OwnerTodoTests
+
+        def check(person, expected_attention=None):
+            capability_reads = []
+            for count, visible in ((2, 2), (200, 100)):
+                with self.subTest(count=count), unittest.mock.patch.object(
+                        owner_ledger, 'transaction', wraps=owner_ledger.transaction) as owner_reads:
+                    response, caps = self.read(API.me_work, person, count)
+                    capability_reads.append(caps)
+                    self.assertEqual(visible, len(response['to_review']))
+                    self.assertTrue(all(row['approval_permission']['may_approve'] for row in response['to_review']))
+                    if expected_attention is None:
+                        self.assertNotIn('owner_attention', response)
+                        owner_reads.assert_not_called()
+                    else:
+                        self.assertEqual(expected_attention, response['owner_attention'])
+                        owner_reads.assert_called_once_with(self.service.store)
+            if len(capability_reads) == 2:
+                self.assertEqual(*capability_reads)
+
+        with self.subTest(ledger='no store'):
+            check(self.person)
+
+        # Use the same review queue fixture with a real account and owner ledger.
+        fixture = OwnerTodoTests(methodName='runTest')
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        service = fixture.f.service
+        person = service.authenticate(fixture.f.owner)
+        with unittest.mock.patch.object(self, 'service', service), \
+                unittest.mock.patch.dict(self.project, id=fixture.f.source), \
+                unittest.mock.patch.object(service, 'agent_approval', wraps=service.agent_approval), \
+                unittest.mock.patch.object(service, 'capabilities_for', wraps=service.capabilities_for):
+            with self.subTest(ledger='to-dos absent'):
+                check(person)
+            fixture.add()
+            with self.subTest(ledger='one open to-do'):
+                check(person, {'open_todos': 1, 'unread_replies': 0})
 
 
 if __name__ == '__main__':

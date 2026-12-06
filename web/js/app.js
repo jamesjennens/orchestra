@@ -15,6 +15,7 @@ import * as setup from './views/setup.js';
 import * as handover from './views/handover.js';
 import * as notes from './views/notes.js';
 import * as ownerFacts from './views/owner_facts.js';
+import * as ownerTodos from './views/owner_todos.js';
 import * as program from './views/program.js';
 import * as how from './views/how.js';
 import * as rooms from './views/rooms.js';
@@ -36,7 +37,7 @@ const VIEWS = {
   records: records.page, referenceRecord: records.referencePage, capabilityRecord: records.capabilityPage,
   designPage: designs.page, tracePage: trace.page,
   rooms: rooms.list, room: rooms.detail,
-  ownerFacts: ownerFacts.page, projectOwnerFacts: ownerFacts.page,
+  ownerFacts: ownerFacts.page, projectOwnerFacts: ownerFacts.page, ownerTodos: ownerTodos.page,
   users: admin.users, account: admin.account,
 };
 
