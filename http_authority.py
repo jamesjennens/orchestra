@@ -1025,7 +1025,10 @@ def coordinate_holder(state, request, project):
     (:func:`descriptor_principal_actor`), never the actor the request names: a worker
     credential of a person's never coordinates and is refused here, whatever name it sends.
     A request without a descriptor for this project (the host route) has no holder; the host's
-    operators are the host's. Anything unreadable is no holder.
+    operators are the host's. Anything unreadable is no holder. A descriptor vouches for its
+    writer only where the endpoint was launched with the authority store, so the endpoint asks
+    this on the web route alone: on the host route a request's block is the caller's own writing
+    (Opus's r6 review, r8).
     """
     descriptor = request.get('authority') if isinstance(request, dict) else None
     if not isinstance(descriptor, dict) or request.get('project') != project \

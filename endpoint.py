@@ -1871,11 +1871,20 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                     # descriptor the service sent, as the account of its session or the agent of
                     # its credential, never from the actor the request names; and the fold judges
                     # grants on the clock that descriptor carries (item 2), as the service does.
+                    # The descriptor is the service's own only where this endpoint was launched
+                    # with the authority store (``authority_config``: a command-line flag no
+                    # request can set). On the host route the block is the caller's own writing,
+                    # checked by nobody, and is ignored as the kit ignores it elsewhere there
+                    # (Opus's r6 review, r8): it names no holder and carries no clock; the host's
+                    # operators are the host's and the fold runs on the host clock.
+                    trusted = authority_config is not None
                     read_context['coordinate_holder'] = (
                         coordinate_holder(read_context['authority_state'], request, name)
-                        if isinstance(read_context.get('authority_state'), dict) and isinstance(request, dict) else None)
-                    read_context['authority_clock'] = descriptor_clock(
-                        request.get('authority') if isinstance(request, dict) else None)
+                        if trusted and isinstance(read_context.get('authority_state'), dict)
+                        and isinstance(request, dict) else None)
+                    read_context['authority_clock'] = (
+                        descriptor_clock(request.get('authority') if isinstance(request, dict) else None)
+                        if trusted else (None, None))
             if action in ('review','scores') and authority_config is not None:
                 try:
                     import http_authority
