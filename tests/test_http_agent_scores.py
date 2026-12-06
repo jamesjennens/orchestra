@@ -1700,6 +1700,87 @@ class ReviewR7Pins(ReviewR6Pins):
         self.assertEqual(403, refused.status, refused.data)
 
 
+@without_inherited_tests
+class BriefWarmReadOnTheEndpointBackend(ReviewR7Pins):
+    """The brief's warm snapshot on the endpoint backend (Slice 2 on Slice 1 r8): the service
+    hands the brief exactly what the endpoint's own scores read left in the project's cache
+    file, judged as that read would judge it now (the tracker's generation, the authority
+    context the service holds, the time bucket), and nothing else."""
+
+    @POSIX
+    def test_the_brief_is_served_the_snapshot_the_endpoint_scores_read_left_and_nothing_else(self):
+        import agent_scores
+        import read_cache
+        import review_workflow
+        from requirements import canonical_bytes
+        aid, actor, tid, target = self._pp()
+        # The stub tracker holds the task as a canonical row: the agent's delivery is a review
+        # record the endpoint's own parsers read (the rows the in-process model synthesizes for
+        # the fold are not ones its brief would accept).
+        delivery = dict(schema_version=1, operation='contribute', operation_id='op-pp-s2-0001', task=tid,
+                        previous=None, supersedes=None, commit=COMMIT, base_commit=BASE,
+                        repository='ssh://git/example',
+                        delivery=dict(kind='bundle', path='server:/rev.bundle', sha256='c' * 64),
+                        summary='Delivered in PP')
+        tracker_rows = [dict(id=tid, title='Scored in PP', issue_type='task', status='in_progress',
+                             assignee=actor, labels=[], created_by=self.alex_id, created_at='2026-12-05T00:00:00Z',
+                             comments=[dict(id='pp-delivery', author=actor, created_at='2026-12-06T00:00:00Z',
+                                            text=review_workflow.PREFIX + canonical_bytes(delivery).decode())])]
+        requests, tracker = self._endpoint_stack(tracker_rows)
+        # The stub answers ``show`` (where the brief's task comes from) with its one base row:
+        # that row is the task under test, so the brief names the agent as its assignee.
+        tracker.row = dict(tracker_rows[0])
+        handler = self.httpd.RequestHandlerClass
+        cache_file = Path(handler.backend.root) / 'projects' / self.PP / read_cache.CACHE_DIR / agent_scores.CACHE_FILE
+        # The stub tracker's metadata names no server, so its generation is asked of this stand-in,
+        # moved by the test as the tracker would move it.
+        patcher = mock.patch.object(read_cache, 'project_generation', return_value='a' * 32)
+        generation = patcher.start()
+        self.addCleanup(patcher.stop)
+        # Cold: no cache directory yet, and the brief's read of the endpoint names no score (the
+        # service attaches the block itself, once).
+        cold = self.request('GET', '/v1/projects/%s/tasks/%s/brief' % (self.PP, tid), token=self.alex)
+        self.assertEqual(200, cold.status, cold.data)
+        self.assertEqual(actor, cold.data['task'].get('assignee'))
+        self.assertEqual('cold', cold.data['score_state'])
+        self.assertIsNone(cold.data['assignee_score'])
+        briefs = [request for request in requests if request.get('action') == 'brief']
+        self.assertEqual(1, len(briefs), [request.get('action') for request in requests])
+        self.assertIn('--no-scores', briefs[0]['args'])
+        self.assertFalse(cache_file.exists())
+        scores = self.request('GET', '/v1/projects/%s/scores?days=30' % self.PP, token=self.alex)
+        self.assertEqual(200, scores.status, scores.data)
+        self.assertTrue(cache_file.is_file(), sorted(str(p) for p in cache_file.parent.iterdir()))
+        # Warm: the snapshot that read left, under the context the service holds (the one the
+        # endpoint judged under), is the brief's; the brief folds nothing and reads no scores.
+        sent = len([request for request in requests if request.get('action') == 'scores'])
+        warm = self.request('GET', '/v1/projects/%s/tasks/%s/brief' % (self.PP, tid), token=self.alex)
+        self.assertEqual(200, warm.status, warm.data)
+        self.assertEqual('warm', warm.data['score_state'])
+        self.assertIsNotNone(warm.data['assignee_score'],
+                             (actor, warm.data['task'].get('assignee'),
+                              [row['actor'] for row in scores.data['by_lane']], scores.data['coverage']))
+        self.assertEqual('glm-5.4', warm.data['assignee_score']['model'])
+        self.assertEqual(sent, len([request for request in requests if request.get('action') == 'scores']))
+        # The tracker moved: the file is stale for it, as the scores route would find it.
+        generation.return_value = 'b' * 32
+        stale = self.request('GET', '/v1/projects/%s/tasks/%s/brief' % (self.PP, tid), token=self.alex)
+        self.assertEqual(200, stale.status, stale.data)
+        self.assertEqual('cold', stale.data['score_state'])
+        self.assertIsNone(stale.data['assignee_score'])
+        generation.return_value = 'a' * 32
+        # The registry moved: the context digest the service computes now differs from the one
+        # the snapshot was judged under, so the brief is cold until a fresh scores read.
+        self.agent_secret(self.alex, name='Later-PP', tool='claude-code', model='glm-5.4',
+                          projects=[self.PP])
+        self.assertEqual('cold', self.request('GET', '/v1/projects/%s/tasks/%s/brief' % (self.PP, tid),
+                                              token=self.alex).data['score_state'])
+        again = self.request('GET', '/v1/projects/%s/scores?days=30' % self.PP, token=self.alex)
+        self.assertEqual(200, again.status, again.data)
+        self.assertEqual('warm', self.request('GET', '/v1/projects/%s/tasks/%s/brief' % (self.PP, tid),
+                                              token=self.alex).data['score_state'])
+
+
 class ScoreAssessmentWriteAndPiggybackTests(ScoresFixture):
     def setUp(self):
         super().setUp()
@@ -1888,8 +1969,14 @@ class BriefAndRosterScoresTests(ScoresFixture):
 
     Two lanes in Alpha, each holding the task it delivered: alex's agent (glm-5.4) on t1 and
     blair's agent (claude-opus-5-5) on t2. The in-process backend stands in for the export
-    cache: a ``scope='all'`` scores read fills its warm snapshot, and ``_score_rows`` is what a
-    cold read would cost (the export), so the tests count both.
+    cache: a ``scope='all'`` scores read leaves its warm snapshot, and ``_score_rows`` is what a
+    cold read would cost (the export), so the tests count reads, exports and folds.
+
+    The endpoint backend keys its cache file on the tracker's generation, one small query; the
+    in-process backend has no tracker, so its generation IS the digest of the project's rows
+    (``agent_scores.memory_signature``): a warm brief there materializes the rows once to compare
+    that digest, and folds nothing and reads nothing. A caller who may see no lane, a cold
+    project and a snapshot that went stale with time alone materialize nothing.
     """
 
     def setUp(self):
@@ -1916,9 +2003,11 @@ class BriefAndRosterScoresTests(ScoresFixture):
         self.assertEqual(200, res.status, res.data)
 
     def watch_scores(self):
-        """Count every scores read and every row export the backend is asked for."""
-        asked = {'reads': 0, 'exports': 0}
+        """Count every scores read, every row export and every fold the backend is asked for."""
+        import agent_scores
+        asked = {'reads': 0, 'exports': 0, 'folds': 0}
         real_read, real_rows = self.backend.scores_read, self.backend._score_rows
+        real_fold = agent_scores.compute_scores
 
         def read(*args, **kwargs):
             asked['reads'] += 1
@@ -1927,7 +2016,14 @@ class BriefAndRosterScoresTests(ScoresFixture):
         def rows(*args, **kwargs):
             asked['exports'] += 1
             return real_rows(*args, **kwargs)
+
+        def fold(*args, **kwargs):
+            asked['folds'] += 1
+            return real_fold(*args, **kwargs)
         self.backend.scores_read, self.backend._score_rows = read, rows
+        patcher = mock.patch.object(agent_scores, 'compute_scores', side_effect=fold)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         return asked
 
     def roster(self, token, query=''):
@@ -1936,12 +2032,16 @@ class BriefAndRosterScoresTests(ScoresFixture):
     def brief(self, token, tid):
         return self.request('GET', '/v1/projects/%s/tasks/%s/brief' % (self.alpha, tid), token=token)
 
-    def warm(self):
-        """One owner's scores read: the snapshot the brief may then use."""
-        res = self.request('GET', '/v1/projects/%s/scores' % self.alpha, token=self.alex)
+    def warm(self, token=None):
+        """One whole-project scores read (the owner's by default): the snapshot the brief may then use."""
+        res = self.request('GET', '/v1/projects/%s/scores' % self.alpha, token=token or self.alex)
         self.assertEqual(200, res.status, res.data)
         self.assertEqual('all', res.data['scope'])
         return res.data
+
+    def _mutate(self, change):
+        with self.service.store.lock:
+            change()
 
     def test_roster_default_costs_nothing_and_include_scores_attaches_summaries(self):
         asked = self.watch_scores()
@@ -1954,13 +2054,13 @@ class BriefAndRosterScoresTests(ScoresFixture):
         self.assertIn(self.alex_id, actors)
         for item in plain.data['items']:
             self.assertEqual(('actor', 'kind', 'name'), tuple(sorted(item)), item)
-        self.assertEqual({'reads': 0, 'exports': 0}, asked)       # the default read is unchanged
+        self.assertEqual({'reads': 0, 'exports': 0, 'folds': 0}, asked)   # the default read is unchanged
 
         scored = self.roster(self.alex, '?include_scores=true')
         self.assertEqual(200, scored.status, scored.data)
         self.assertEqual(30, scored.data['scores_window_days'])
         self.assertEqual(actors, [item['actor'] for item in scored.data['items']])
-        self.assertEqual({'reads': 1, 'exports': 1}, asked)       # one read, one export at most
+        self.assertEqual({'reads': 1, 'exports': 1, 'folds': 1}, asked)   # one read, one export, one fold
         summaries = {item['actor']: item['score_summary'] for item in scored.data['items']}
         self.assertEqual(SUMMARY_KEYS, set(summaries[self.a_actor]))
         self.assertEqual('glm-5.4', summaries[self.a_actor]['model'])
@@ -2019,24 +2119,25 @@ class BriefAndRosterScoresTests(ScoresFixture):
 
     def test_brief_scores_only_when_warm_only_for_authorized_lanes_kills_m7(self):
         asked = self.watch_scores()
-        # Cold: no score, said as cold, and NOTHING is computed or exported for the brief.
+        nothing = {'reads': 0, 'exports': 0, 'folds': 0}
+        # Cold: no score, said as cold, and NOTHING is materialized, computed or read for the brief.
         cold = self.brief(self.alex, self.t1)
         self.assertEqual(200, cold.status, cold.data)
         self.assertEqual('cold', cold.data['score_state'])
         self.assertIsNone(cold.data['assignee_score'])
         self.assertNotIn('reviewer_score', cold.data)
-        self.assertEqual({'reads': 0, 'exports': 0}, asked)
+        self.assertEqual(nothing, asked)
         # A named reviewer changes nothing while cold.
         self.request_changes_from_blairs_agent('op-s2-rc-0001')
         cold = self.brief(self.alex, self.t1)
         self.assertEqual('cold', cold.data['score_state'])
         self.assertIsNone(cold.data['assignee_score'])
         self.assertNotIn('reviewer_score', cold.data)
-        self.assertEqual({'reads': 0, 'exports': 0}, asked)
+        self.assertEqual(nothing, asked)
 
         # Warm after one scores read: the owner (scope 'all') sees both lanes' compact scores.
         self.warm()
-        self.assertEqual({'reads': 1, 'exports': 1}, asked)
+        self.assertEqual({'reads': 1, 'exports': 1, 'folds': 1}, asked)
         warm = self.brief(self.alex, self.t1)
         self.assertEqual(200, warm.status, warm.data)
         self.assertEqual('warm', warm.data['score_state'])
@@ -2046,7 +2147,9 @@ class BriefAndRosterScoresTests(ScoresFixture):
         self.assertEqual('unassessed', warm.data['assignee_score']['honest_claims'])
         self.assertEqual(SUMMARY_KEYS, set(warm.data['reviewer_score']))
         self.assertEqual('claude-opus-5-5', warm.data['reviewer_score']['model'])
-        self.assertEqual({'reads': 1, 'exports': 1}, asked)       # the warm brief reads nothing new
+        # The warm brief reads nothing and folds nothing: it pays the generation check alone (the
+        # rows' digest is the in-process backend's generation).
+        self.assertEqual({'reads': 1, 'exports': 2, 'folds': 1}, asked)
 
         # scope 'own' (blair, a contributor): another lane's score is never in the brief; the
         # reviewer IS blair's own agent, so that one is.
@@ -2065,14 +2168,18 @@ class BriefAndRosterScoresTests(ScoresFixture):
         self.assertEqual('warm', worker.data['score_state'])
         self.assertEqual('glm-5.4', worker.data['assignee_score']['model'])
         self.assertNotIn('reviewer_score', worker.data)
-        # A viewer with no lane of their own reads a brief with no score at all.
+        # Each of those three briefs paid one generation check and nothing else.
+        self.assertEqual({'reads': 1, 'exports': 5, 'folds': 1}, asked)
+        # A viewer with no lane of their own reads a brief with no score at all, and the brief
+        # costs them nothing: no snapshot is read for a caller who may see no lane.
         viewer = self.brief(self.carol, self.t1)
         self.assertEqual(200, viewer.status, viewer.data)
         for key in ('assignee_score', 'reviewer_score', 'score_state'):
             self.assertNotIn(key, viewer.data)
-        self.assertEqual({'reads': 1, 'exports': 1}, asked)
+        self.assertEqual({'reads': 1, 'exports': 5, 'folds': 1}, asked)
 
         # A write the scores would see drops the warm snapshot: cold again, until a fresh read.
+        # The check that found it stale is the one generation check the brief paid; no read, no fold.
         self._deliver(self.a_secret, self.alpha, self.t1, commit=COMMIT_2, op_id='op-s2-a2-0001',
                       declared_model='glm-5.4', declared_tool='claude-code')
         before_stale = dict(asked)
@@ -2080,11 +2187,93 @@ class BriefAndRosterScoresTests(ScoresFixture):
         self.assertEqual('cold', stale.data['score_state'])
         self.assertIsNone(stale.data['assignee_score'])
         self.assertNotIn('reviewer_score', stale.data)
-        self.assertEqual(before_stale, asked)
+        self.assertEqual({'reads': before_stale['reads'], 'exports': before_stale['exports'] + 1,
+                          'folds': before_stale['folds']}, asked)
         self.warm()
         self.assertEqual(before_stale['reads'] + 1, asked['reads'])
-        self.assertEqual(before_stale['exports'] + 1, asked['exports'])
+        self.assertEqual(before_stale['exports'] + 2, asked['exports'])
+        self.assertEqual(before_stale['folds'] + 1, asked['folds'])
         self.assertEqual('warm', self.brief(self.alex, self.t1).data['score_state'])
+
+    def test_the_warm_snapshot_ends_with_time_alone_and_with_the_registry(self):
+        """The brief is served only what a scores read would answer now: a snapshot that went
+        stale with time alone, or one judged under another registry, is cold (the rule of the
+        cache file, on the backend that keeps its report in memory)."""
+        from datetime import datetime, timedelta, timezone
+        self.warm()
+        self.assertEqual('warm', self.brief(self.alex, self.t1).data['score_state'])
+        # The time bucket: the same rows, the same registry, computed a moment past the bucket.
+        signature, report = self.backend._warm_scores[(self.alpha, 30)]
+        too_old = (datetime.fromtimestamp(self.service._now(), tz=timezone.utc)
+                   - timedelta(seconds=agent_scores.SCORES_CACHE_TIME_BUCKET_SECONDS + 1)
+                   ).strftime('%Y-%m-%dT%H:%M:%SZ')
+        self.backend._warm_scores[(self.alpha, 30)] = (signature, dict(report, generated_at=too_old))
+        stale = self.brief(self.alex, self.t1)
+        self.assertEqual('cold', stale.data['score_state'])
+        self.assertIsNone(stale.data['assignee_score'])
+        self.warm()
+        # A registry write the fold reads: a new agent with a model of its own changes the
+        # context digest, so the snapshot is no longer what a scores read would answer.
+        self.agent_secret(self.alex, name='Later-Worker', tool='claude-code', model='glm-5.4',
+                          projects=[self.alpha])
+        self.assertEqual('cold', self.brief(self.alex, self.t1).data['score_state'])
+
+    def test_the_roster_and_the_brief_answer_the_scope_in_force_after_their_read(self):
+        """Slice 1 review, item 2, on the Slice 2 reads: the roster's summaries and the brief's
+        block are cut under the scope in force AFTER the read they were made from, never wider
+        than the one before it, and a caller who lost the project meanwhile reads the uniform 404."""
+        self.warm()
+        real_roster, real_warm = self.backend.scores_read, self.backend.warm_scores_read
+
+        def demote():
+            self._mutate(lambda: self.service.state['memberships'][self.alpha].__setitem__(self.alex_id, 'contributor'))
+
+        # The roster: read under 'all' as the owner, answered as a contributor, who holds no
+        # CAP_COORDINATE at all: the roster is refused, scored or not.
+        def roster_read(project_id, *args, **kwargs):
+            result = real_roster(project_id, *args, **kwargs)
+            if project_id == self.alpha:
+                demote()
+            return result
+        with mock.patch.object(self.backend, 'scores_read', side_effect=roster_read):
+            res = self.request('GET', '/v1/projects/%s/assignment-roster?include_scores=true' % self.alpha,
+                               token=self.alex)
+        self.assertEqual(403, res.status, res.data)
+
+        # The brief: the owner may see every lane before the warm read; a contributor after it may
+        # see their own lanes only, and blair's agent is not one of alex's. Nothing of the block
+        # answers: a narrowed caller who may see no lane reads no key at all.
+        def warm_read(project_id, *args, **kwargs):
+            result = real_warm(project_id, *args, **kwargs)
+            if project_id == self.alpha:
+                demote()
+            return result
+        with mock.patch.object(self.backend, 'warm_scores_read', side_effect=warm_read):
+            narrowed = self.brief(self.alex, self.t2)
+        self.assertEqual(200, narrowed.status, narrowed.data)
+        for key in ('assignee_score', 'reviewer_score', 'score_state'):
+            self.assertNotIn(key, narrowed.data)
+        # The registry write ended that snapshot (the digest of the context it was judged under
+        # moved): cold until a fresh read, which the superuser's scores read is.
+        cold = self.brief(self.alex, self.t1)
+        self.assertEqual('cold', cold.data['score_state'])
+        self.warm(self.admin)
+        # ... and their own agent's lane is still theirs once they are a contributor.
+        own = self.brief(self.alex, self.t1)
+        self.assertEqual(200, own.status, own.data)
+        self.assertEqual('warm', own.data['score_state'])
+        self.assertEqual('glm-5.4', own.data['assignee_score']['model'])
+
+        # A caller who lost the project meanwhile reads the same uniform 404 as before the read.
+        def warm_revoke(project_id, *args, **kwargs):
+            result = real_warm(project_id, *args, **kwargs)
+            if project_id == self.alpha:
+                self._mutate(lambda: self.service.state['memberships'][self.alpha].pop(self.alex_id, None))
+            return result
+        with mock.patch.object(self.backend, 'warm_scores_read', side_effect=warm_revoke):
+            gone = self.brief(self.alex, self.t1)
+        self.assertEqual(404, gone.status, gone.data)
+        self.assertEqual('Project not found', gone.data['error']['message'])
 
     def test_brief_score_block_stays_bounded(self):
         self.request_changes_from_blairs_agent('op-s2-rc-0002')

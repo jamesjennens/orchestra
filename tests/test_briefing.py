@@ -1593,10 +1593,13 @@ class BriefScoresTests(unittest.TestCase):
     dropped first whenever adding them would cross the 6000-byte compact brief bound.
     """
 
-    def _warm_report(self):
+    def _warm_report(self, now=None):
+        """A report of two lanes (alice as assignee, bob as reviewer), computed at ``now``: a fixed
+        moment by default; a real one for a snapshot that must still be inside the cache's time bucket."""
         import agent_scores
         from datetime import datetime, timezone
-        now = datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)
+        if now is None:
+            now = datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)
         t0 = '2026-12-03T10:00:00Z'
         c1 = w.PREFIX + json.dumps({
             'schema_version': 1, 'operation': 'contribute', 'operation_id': 'op-1',
@@ -1822,9 +1825,15 @@ class BriefScoresTests(unittest.TestCase):
             self.assertEqual(nothing, brief('somebody', ['nobody'], score_scope='everything'))
 
             # Warm: the transport's 'all' shows both lanes; 'own' shows a caller only their own lane.
+            # The snapshot is one a scores read would leave NOW (inside the cache's time bucket: a
+            # brief is served only what the scores route itself would still serve), for the
+            # tracker's current generation and under no authority context, which is what this
+            # brief, given no context, asks for.
+            from datetime import datetime, timezone
             cache = project_dir / read_cache.CACHE_DIR
             cache.mkdir(parents=True)
-            (cache / agent_scores.CACHE_FILE).write_bytes(agent_scores._cache_bytes(warm, 'a' * 32, 30))
+            fresh = self._warm_report(now=datetime.now(timezone.utc))
+            (cache / agent_scores.CACHE_FILE).write_bytes(agent_scores._cache_bytes(fresh, 'a' * 32, 30))
             with patch.object(read_cache, 'project_generation', return_value='a' * 32):
                 shown = lambda out: tuple(out[key] != 'absent' for key in ('assignee_score', 'reviewer_score'))
                 both = brief('somebody', ['nobody'], score_scope='all')
@@ -1834,6 +1843,98 @@ class BriefScoresTests(unittest.TestCase):
                 self.assertEqual(('warm', (False, True)),
                                  (lambda bob: (bob['score_state'], shown(bob)))(brief('bob/reviewer', ['nobody'], score_scope='own')))
                 self.assertEqual(nothing, brief('somebody', ['nobody'], score_scope='own'))
+
+    def test_no_scores_reads_no_snapshot_and_names_no_lane_even_when_warm(self):
+        """``brief TASK --no-scores``: the HTTP service reads its briefs with it and attaches the block
+        itself, once, under its own caller's live rule; so this brief reads no snapshot, asks for no
+        context and names no lane, warm or not."""
+        import agent_scores
+        import read_cache
+        data = self._task_with_open_request()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project_dir = root / 'projects' / PROJECT
+            (project_dir / '.beads').mkdir(parents=True)
+            (project_dir / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
+            run = lambda argv: '\n'.join(json.dumps(row) for row in data)
+            from datetime import datetime, timezone
+            cache = project_dir / read_cache.CACHE_DIR
+            cache.mkdir(parents=True)
+            # A snapshot a brief COULD serve: computed now, for this generation, under the authority
+            # context the brief below names.
+            state = {'agents': {}}
+            (cache / agent_scores.CACHE_FILE).write_bytes(agent_scores._cache_bytes(
+                self._warm_report(now=datetime.now(timezone.utc)), 'a' * 32, 30,
+                context=agent_scores._context_key(state, None, None, PROJECT)))
+            asked = []
+            state = {'agents': {}}
+            context = lambda: asked.append('context') or {'authority_state': state}
+            with patch.object(read_cache, 'project_generation', return_value='a' * 32), \
+                    patch.object(agent_scores, 'read_warm_project_scores',
+                                 side_effect=AssertionError('--no-scores reads no snapshot')):
+                for actor in ('coord-1', 'alice/session', 'bob/reviewer', 'carol'):
+                    with self.subTest(actor=actor):
+                        out = json.loads(b.execute(root, project_dir, PROJECT, actor, 'brief',
+                                                   [TASK, '--json', '--no-scores'], {}, run,
+                                                   operators=['coord-1'], score_context=context))
+                        for key in ('assignee_score', 'reviewer_score', 'score_state'):
+                            self.assertNotIn(key, out)
+            # The same brief without the flag reads the snapshot once: the flag is what turned it away.
+            with patch.object(read_cache, 'project_generation', return_value='a' * 32), \
+                    patch.object(agent_scores, 'read_warm_project_scores',
+                                 wraps=agent_scores.read_warm_project_scores) as read:
+                plain = json.loads(b.execute(root, project_dir, PROJECT, 'coord-1', 'brief', [TASK, '--json'], {},
+                                             run, operators=['coord-1'], score_context=context))
+            self.assertEqual('warm', plain['score_state'])
+            self.assertEqual(1, read.call_count)
+            self.assertEqual(['context'], asked)
+
+    def test_the_context_is_asked_once_only_for_a_caller_who_may_see_a_lane_and_binds_the_snapshot(self):
+        """``score_context`` gives the brief the fold's non-tracker inputs; the warm read is asked for
+        them, once, and only for a caller who may see some lane (a caller who may see neither costs no
+        read and no context). A snapshot judged under another context is cold, as the scores route
+        would find it."""
+        import agent_scores
+        data = self._task_with_open_request()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project_dir = root / 'projects' / PROJECT
+            (project_dir / '.beads').mkdir(parents=True)
+            (project_dir / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
+            run = lambda argv: '\n'.join(json.dumps(row) for row in data)
+            context = {'authority_state': {'agents': {'a1': {}}}, 'nudges': [], 'coordinators': ()}
+            for actor, scope, expected in (('carol', 'own', 0), ('coord-1', 'own', 0),
+                                           ('alice/session', 'own', 1), ('somebody', 'all', 1)):
+                with self.subTest(actor=actor, scope=scope):
+                    asked = []
+                    reads = []
+
+                    def give():
+                        asked.append(1)
+                        return dict(context)
+
+                    def read(root_, path_, **kwargs):
+                        reads.append(kwargs)
+                        return None
+                    with patch.object(agent_scores, 'read_warm_project_scores', side_effect=read):
+                        json.loads(b.execute(root, project_dir, PROJECT, actor, 'brief', [TASK, '--json'], {},
+                                             run, operators=['nobody'], score_scope=scope, score_context=give))
+                    self.assertEqual([1] * expected, asked)
+                    self.assertEqual(expected, len(reads))
+                    for kwargs in reads:
+                        self.assertEqual({'days': 30, **context}, kwargs)
+
+    def test_lane_scoreable_is_the_one_authorization_the_attach_uses(self):
+        self.assertTrue(b.lane_scoreable('alice/session', 'all'))
+        self.assertTrue(b.lane_scoreable('alice/session', 'own', {'alice'}))
+        self.assertTrue(b.lane_scoreable('Team/Bob', 'own', {'team'}))
+        self.assertFalse(b.lane_scoreable('alice/session', 'own', {'bob'}))
+        self.assertFalse(b.lane_scoreable('alice/session', 'none', {'alice'}))
+        self.assertFalse(b.lane_scoreable(None, 'all'))
+        self.assertFalse(b.lane_scoreable('  ', 'all'))
+        self.assertFalse(b.lane_scoreable('alice/session', 'own'))
+        self.assertFalse(b.lane_scoreable('alice/session', None, {'alice'}))
+
 
 
 if __name__ == '__main__':
