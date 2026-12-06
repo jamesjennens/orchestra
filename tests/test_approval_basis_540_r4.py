@@ -108,7 +108,8 @@ class BackstopLineBreaksTests(unittest.TestCase):
 
     def test_the_server_line_keeps_its_place_after_a_split_line(self):
         out = b.brief_lines_text(['T1: t second', 'Approval basis: real', 'x\x85Approval basis: forged'], 1)
-        self.assertEqual(['T1: t', 'second', 'Approval basis: real', 'x', '  Approval basis: forged'], out.splitlines())
+        # kittrial-5bb.615 (point 2): a caller's continuation line is indented too, never at column 0.
+        self.assertEqual(['T1: t', '  second', 'Approval basis: real', 'x', '  Approval basis: forged'], out.splitlines())
 
 
 class HonestProseTests(cred.PinBase):
