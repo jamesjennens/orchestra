@@ -395,6 +395,36 @@ class BinaryOpenTests(unittest.TestCase):
         self.assertIn('fstat', text[start:start + 600])
         self.assertNotIn('`os.stat`', text[start:start + 600])
 
+class ReconcileMarkerTests(unittest.TestCase):
+    """r4 (Neon hygiene): mark_suspended writes a dict marker, and the reconcile table carried 'suspended' only when
+    set to True, so a suspension in unsaved memory was dropped onto a newer image. It is carried now, and never
+    overwrites the marker the newer image already has."""
+
+    def states(self, theirs_marker=None):
+        def blank():
+            return {'credentials': {'c1': {'id': 'c1', 'scopes': ['rooms'], 'revoked': False}}, 'audit': []}
+        base, mine, theirs = blank(), blank(), blank()
+        mine['credentials']['c1']['suspended'] = {'at': '2026-12-06T00:00:00Z', 'reason': 'mine'}
+        if theirs_marker is not None:
+            theirs['credentials']['c1']['suspended'] = theirs_marker
+        return base, mine, theirs
+
+    def test_an_unsaved_suspension_is_carried(self):
+        base, mine, theirs = self.states()
+        carried, dropped = http_auth.reconcile_states(base, mine, theirs, appended=[])
+        self.assertEqual({'at': '2026-12-06T00:00:00Z', 'reason': 'mine'}, theirs['credentials']['c1']['suspended'])
+        self.assertFalse([d for d in dropped if 'suspended' in str(d)], dropped)
+
+    def test_the_newer_images_own_marker_stays(self):
+        theirs_marker = {'at': '2026-12-05T00:00:00Z', 'reason': 'theirs'}
+        base, mine, theirs = self.states(dict(theirs_marker))
+        http_auth.reconcile_states(base, mine, theirs, appended=[])
+        self.assertEqual(theirs_marker, theirs['credentials']['c1']['suspended'])
+
+    def test_the_table_names_the_marker_as_a_dict(self):
+        self.assertNotIn('suspended', http_auth.RECONCILE_TRUE_NARROWS)
+        self.assertIn('suspended', http_auth.RECONCILE_MARKER_NARROWS)
+
 class PendingPairTests(R2Case):
     """r4 (zcrev S1, probe D): a stop between the replace and the confirm leaves the record [old, new], and a load
     trusts either. With the old inode kept by a hard link, the pre-revoke file moved back was TRUSTED. A Store load
