@@ -141,6 +141,38 @@ class Contribute(unittest.TestCase):
         chain.write(CARRIER, contribute(opid='send-3', commit='d' * 40, previous=first, supersedes=first), **ON)
         self.assertEqual('zcbuild', chain.stored()['carried_for']['lane'])
 
+    def test_an_exact_retry_of_a_carried_contribute_is_recognised(self):
+        # r2 (Neon 3): the stored record is stamped, the retry sends {"lane"}: the retry must match, by lane.
+        chain = Chain()
+        chain.carried()
+        again = chain.write(CARRIER, contribute(), **ON)
+        self.assertTrue(again['reconciled'])
+        self.assertEqual(1, len(chain.issue()['comments']))
+        for body in (contribute(carried=('codexg',)),):
+            with self.subTest(lane='codexg'), self.assertRaises(ValueError):
+                chain.write(CARRIER, body, **ON)
+        forged = contribute()
+        forged['carried_for'] = {'lane': 'zcbuild', 'vendor': 'zai', 'model_family': 'glm'}
+        with self.assertRaises(ValueError):
+            chain.write(CARRIER, forged, **ON)
+
+    def test_the_lane_stays_for_the_task(self):
+        # r2 (Neon OBSERVATION, decided): a task carried for a lane stays carried for it. An uncarried follow-on is
+        # refused, and so is a carried one for another lane anywhere later in the chain.
+        chain = Chain()
+        first = chain.carried()
+        with self.assertRaises(ValueError):
+            chain.write(CARRIER, contribute(opid='send-2', carried=(), commit='d' * 40, previous=first,
+                                            supersedes=first), **ON)
+        # a chain where an uncarried revision sits between (written around the rule): the next carried one must still
+        # name the first lane
+        plain = contribute(opid='send-3', carried=(), commit='e' * 40, previous=first, supersedes=first)
+        chain.issue()['comments'].append(dict(id='plain', author=CARRIER, created_at='2026-09-18T00:00:00Z',
+                                              text=rw.PREFIX + canonical_bytes(plain).decode()))
+        with self.assertRaises(ValueError):
+            chain.write(CARRIER, contribute(opid='send-4', carried=('codexg',), commit='f' * 40, previous='plain',
+                                            supersedes='plain'), **ON)
+
     def test_an_uncarried_contribution_is_unaffected(self):
         chain = Chain()
         chain.write(CARRIER, contribute(carried=()))
@@ -187,6 +219,16 @@ class Approve(unittest.TestCase):
             chain.write('zcbuild', approve(cid), operators=(CARRIER, APPROVER, 'zcbuild'),
                         owners={CARRIER: 'coordp', APPROVER: 'pmp'}, **ON)
 
+    def test_an_exact_retry_of_a_carried_approve_is_recognised(self):
+        # r2 (Neon 3)
+        chain, cid = self.carried_chain()
+        chain.write(APPROVER, approve(cid), **ON)
+        again = chain.write(APPROVER, approve(cid), **ON)
+        self.assertTrue(again['reconciled'])
+        self.assertEqual(2, len(chain.issue()['comments']))
+        with self.assertRaises(ValueError):
+            chain.write(APPROVER, approve(cid, lane='codexg'), **ON)
+
     def test_a_reviewer_lane_on_an_uncarried_approve_is_refused(self):
         chain = Chain()
         chain.write(CARRIER, contribute(carried=()))
@@ -210,6 +252,18 @@ class TheLaterGates(unittest.TestCase):
 
     def test_an_approval_with_another_vendor_qualifies(self):
         self.assertEqual((True, None), self.forged({'lane': 'agyim', 'vendor': 'google', 'model_family': 'gemini'}))
+
+    def test_an_approval_from_the_builder_lanes_party_does_not(self):
+        # r2 (Neon RECOMMENDED, mutant M5b): the later gates' builder-party comparison.
+        chain = Chain()
+        cid = chain.carried()
+        body = approve(cid, lane=None)
+        body['reviewer_lane'] = {'lane': 'agyim', 'vendor': 'google', 'model_family': 'gemini'}
+        chain.issue()['comments'].append(dict(id='forged', author='zcbuild', created_at='2026-09-18T00:00:00Z',
+                                              text=rw.PREFIX + canonical_bytes(body).decode()))
+        allowed, reason = rw.independent_approval_state(chain.issue(), owners={CARRIER: 'coordp', APPROVER: 'pmp'})
+        self.assertFalse(allowed)
+        self.assertIn('builder lane', reason)
 
     def test_no_reviewer_lane_or_the_same_vendor_does_not(self):
         for reviewer in (None, {'lane': 'glmrev', 'vendor': 'zai', 'model_family': 'glm'}, {'lane': 'agyim'}):

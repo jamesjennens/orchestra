@@ -9,6 +9,7 @@
 - The HTTP service's own store does not record a carried contribution.
 """
 import json
+import os
 import secrets
 import shutil
 import sys
@@ -82,7 +83,7 @@ class Carried(rules.RulesHelpers, unittest.TestCase):
             self.carry(task)
         self.assertEqual(before, self.rows())
 
-    def web(self):
+    def web(self, agent=True):
         root = self.root
 
         class HttpHarness(fixes.Harness):
@@ -100,8 +101,9 @@ class Carried(rules.RulesHelpers, unittest.TestCase):
         member = harness.request('PUT', '/v1/projects/pp/members/' + olga, {'role': 'owner'}, token=admin)
         self.assertEqual(200, member.status, member.data)
         token = harness.login('olga', 'olga-password-1')[0]
-        agent = harness.request('POST', '/v1/agents', {'name': 'zcbuild', 'projects': ['pp']}, token=token)
-        self.assertEqual(201, agent.status, agent.data)
+        if agent:
+            made = harness.request('POST', '/v1/agents', {'name': 'zcbuild', 'projects': ['pp']}, token=token)
+            self.assertEqual(201, made.status, made.data)
         return harness, token
 
     def test_a_lane_that_is_an_agent_is_refused_on_the_cli_route(self):
@@ -116,6 +118,48 @@ class Carried(rules.RulesHelpers, unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'lane zcbuild is a known actor'):
             self.carry(task)
         self.assertEqual(before, self.rows())
+
+    def cli_state(self, harness):
+        state = self.root / 'http-state.json'
+        self.assertFalse(os.path.lexists(str(state)))
+        shutil.copyfile(str(harness.tmp / 'state.json'), str(state))     # what the forced command reads
+        self.addCleanup(lambda: state.unlink(missing_ok=True))
+
+    def refused_on_the_cli_route(self, pattern):
+        task = self.task('carried cli ' + secrets.token_hex(4), assignee=OPS)
+        before = self.rows()
+        with self.assertRaisesRegex(ValueError, pattern):
+            self.carry(task)
+        self.assertEqual(before, self.rows())
+
+    def test_an_account_whose_user_name_is_the_lane_is_refused_on_the_cli_route(self):
+        # r2 (Neon 2): an account with user name 'zcbuild' AND a display name, not a member of the project, was not a
+        # known name on the CLI route (assignee_identities gives one name per account, and members only).
+        self.deployment(external_builder_contributions=True, independent_approval=True)
+        harness, _ = self.web(agent=False)
+        admin = harness.admin_token()
+        made = harness.request('POST', '/v1/accounts', {'username': 'zcbuild', 'display_name': 'Zed Builder'}, token=admin)
+        self.assertEqual(201, made.status, made.data)
+        self.cli_state(harness)
+        self.refused_on_the_cli_route('lane zcbuild is a known actor')
+
+    def test_a_disabled_agent_named_as_the_lane_is_refused_on_the_cli_route(self):
+        self.deployment(external_builder_contributions=True, independent_approval=True)
+        harness, token = self.web()
+        agents = harness.request('GET', '/v1/agents', token=token).data['items']
+        agent = next(a['id'] for a in agents if a['name'] == 'zcbuild')
+        done = harness.request('POST', '/v1/agents/%s/disable' % agent, {}, token=token)
+        self.assertIn(done.status, (200, 204), done.data)
+        self.cli_state(harness)
+        self.refused_on_the_cli_route('lane zcbuild is a known actor')
+
+    def test_a_dangling_authority_link_fails_closed_on_the_cli_route(self):
+        self.deployment(external_builder_contributions=True, independent_approval=True)
+        state = self.root / 'http-state.json'
+        self.assertFalse(os.path.lexists(str(state)))
+        os.symlink(str(self.root / 'no-such-state.json'), str(state))
+        self.addCleanup(lambda: state.unlink(missing_ok=True))
+        self.refused_on_the_cli_route('accounts and agents could not be read')
 
     def test_a_lane_that_is_an_agent_is_refused_on_the_web_route(self):
         self.deployment(external_builder_contributions=True, independent_approval=True)

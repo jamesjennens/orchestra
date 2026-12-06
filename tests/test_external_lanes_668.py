@@ -41,6 +41,15 @@ class TheList(unittest.TestCase):
         self.assertIn('an operator must add it', str(caught.exception))
         self.assertIn('external-lanes', str(caught.exception))
 
+    def test_a_lane_named_twice_fails_closed(self):
+        # r2 (Neon 1): a bare json.loads let the LAST duplicate win, so a second 'zcbuild' could name another vendor.
+        (self.project / lanes.FILE).write_text(
+            '{"schema_version": 1, "audit": [], "lanes": {"zcbuild": {"vendor": "zai", "model_family": "glm"}, '
+            '"zcbuild": {"vendor": "google", "model_family": "gemini"}}}', encoding='utf-8')
+        with self.assertRaises(lanes.LanesUnreadable):
+            lanes.load(self.project)
+        self.assertIn('record_json', (ROOT / 'external_lanes.py').read_text(encoding='utf-8'))
+
     def test_a_malformed_list_fails_closed(self):
         for bad in ('{', '[]', json.dumps({'schema_version': 2, 'lanes': {}, 'audit': []}),
                     json.dumps({'schema_version': 1, 'lanes': [], 'audit': []}),
