@@ -3750,7 +3750,7 @@ original project's native rows and preserve the deployment's private
 configuration. Restoring as a new project does not transfer staging authority.
 
 To roll back, use the same operator command with `enabled: false` before
-changing the wrapper or kit. The 986aa976 kit reads existing
+changing the wrapper or kit. The 75ecc0a7 and 986aa976 kits read existing
 `interface-entry-v1` drafts and their native author. Preserve the original
 new-kit backup and the private deployment configuration for a later new-kit
 restore. The old coordination validator refuses a sidecar with an
