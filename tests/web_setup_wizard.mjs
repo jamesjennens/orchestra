@@ -807,14 +807,33 @@ out.firstScreenAsksWhatTheAgentRunsIn = /What does this agent run in\?/.test(sho
 out.threeRoutesNamedPlainly = ['yes', 'no', 'none'].every((v) => windowsChoice(d, 'setup-bridge', v))
   && /No Bridge: Claude Code, Codex, a command-line agent/.test(d.textContent);
 out.bridgeRoutePreselected = windowsChoice(d, 'setup-bridge', 'yes').checked === true;
+out.wokenExternallyHiddenOnBridge = attr(d, 'data-woken-externally-row', 'true')[0].hidden === true;
 await windowsChoice(d, 'setup-bridge', 'none').dispatch('change');
 out.noBridgePlanHasNoVsCodeScreen = !d.wizard.plan().includes('vscode') && d.wizard.plan().at(-1) === 'resume';
 out.noBridgeRouteStoredWithoutASecret = JSON.parse(store.get(WIZARD_STORAGE_KEY)).runs === 'none';
 out.noBridgeChoiceExplainsWatch = attr(d, 'data-no-bridge-watch', 'true')[0].hidden === false;
+const wokenRow = attr(d, 'data-woken-externally-row', 'true')[0];
+const wokenChoice = attr(d, 'data-woken-externally-choice', 'true')[0];
+out.wokenExternallyOffByDefaultOnNoBridge = wokenRow.hidden === false && wokenChoice.checked !== true;
 d.wizard.show('files');
 out.noBridgeSavedGuideHasWatch = d.textContent.includes('## Waiting for work (without Orchestra Bridge)')
   && d.textContent.includes('Never end the turn idle without a watch running');
 d.wizard.show('system');
+const wokenOn = attr(d, 'data-woken-externally-choice', 'true')[0];
+wokenOn.checked = true;
+await wokenOn.dispatch('change');
+out.wokenExternallyStoredWithoutSecret = JSON.parse(store.get(WIZARD_STORAGE_KEY)).wokenExternally === true
+  && !store.get(WIZARD_STORAGE_KEY).includes(SECRET)
+  && /omits the background watch loop/.test(attr(d, 'data-no-bridge-watch', 'true')[0].textContent);
+d.wizard.show('files');
+out.wokenExternallyOmitsWatchAndAddsBatchedReads = !d.textContent.includes('## Waiting for work (without Orchestra Bridge)')
+  && !d.textContent.includes('Never end the turn idle without a watch running')
+  && d.textContent.includes('Never poll in a loop')
+  && d.textContent.includes('if ($LASTEXITCODE -ne 0) { return }');
+d.wizard.show('system');
+const wokenOff = attr(d, 'data-woken-externally-choice', 'true')[0];
+wokenOff.checked = false;
+await wokenOff.dispatch('change');
 const proxyChoice = attr(d, 'data-noproxy-choice', 'true')[0];
 out.proxyChoiceIsOffByDefault = proxyChoice.checked !== true;
 proxyChoice.checked = true;
