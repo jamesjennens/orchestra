@@ -846,31 +846,38 @@ class Slice2WarmReadAndSummaryTests(unittest.TestCase):
         def generation(root, name):
             gen['asks'] += 1
             return gen['v']
+        late = NOW + timedelta(seconds=agent_scores.SCORES_CACHE_TIME_BUCKET_SECONDS + 1)
         with mock.patch.object(read_cache, 'project_generation', side_effect=generation):
             # Absent: nothing is asked of the tracker and nothing is exported.
-            self.assertIsNone(agent_scores.read_warm_project_scores(self.root, self.project))
+            self.assertIsNone(agent_scores.read_warm_project_scores(self.root, self.project, now=NOW))
             self.assertEqual((0, 0), (gen['asks'], run.exports))
-            # A cached scores read warms the file (one export); the warm read serves it and exports nothing.
+            # A cached scores read warms the file (one export, one generation query); the warm read
+            # serves it with one more generation query and exports nothing.
             agent_scores.cached_project_scores(self.root, self.project, run, now=NOW, days=30)
             self.assertEqual(1, run.exports)
-            warm = agent_scores.read_warm_project_scores(self.root, self.project, days=30)
+            warm = agent_scores.read_warm_project_scores(self.root, self.project, days=30, now=NOW)
             self.assertEqual((2, 1), (gen['asks'], run.exports))
             self.assertTrue(warm['coverage']['cache_hit'])
             self.assertEqual(['lane-a', 'rev-1'], [row['actor'] for row in warm['by_lane']])
-            # Another window is another snapshot: cold, and still no export.
-            self.assertIsNone(agent_scores.read_warm_project_scores(self.root, self.project, days=7))
-            self.assertEqual(1, run.exports)
+            # Another window is another snapshot: cold (one generation query), and still no export.
+            self.assertIsNone(agent_scores.read_warm_project_scores(self.root, self.project, days=7, now=NOW))
+            self.assertEqual((3, 1), (gen['asks'], run.exports))
+            # Time alone ends it (the rule a stored report is served by, Slice 1 r2): a snapshot
+            # computed outside the time bucket is cold, and the bucket is asked of the header line
+            # alone, so the tracker is not asked and nothing is read again.
+            self.assertIsNone(agent_scores.read_warm_project_scores(self.root, self.project, days=30, now=late))
+            self.assertEqual((3, 1), (gen['asks'], run.exports))
             # The tracker moved: the snapshot is stale, so it is not served, and the brief never
             # pays for a fresh one (kills M7's cold-export half).
             gen['v'] = 'b' * 32
-            self.assertIsNone(agent_scores.read_warm_project_scores(self.root, self.project, days=30))
-            self.assertEqual(1, run.exports)
+            self.assertIsNone(agent_scores.read_warm_project_scores(self.root, self.project, days=30, now=NOW))
+            self.assertEqual((4, 1), (gen['asks'], run.exports))
             # A corrupt file is cold too (and is not rewritten by the warm read).
             (self.cache / agent_scores.CACHE_FILE).write_text('{corrupt\n{bad', encoding='utf-8')
             gen['v'] = 'a' * 32
-            self.assertIsNone(agent_scores.read_warm_project_scores(self.root, self.project, days=30))
+            self.assertIsNone(agent_scores.read_warm_project_scores(self.root, self.project, days=30, now=NOW))
             self.assertEqual('{corrupt\n{bad', (self.cache / agent_scores.CACHE_FILE).read_text(encoding='utf-8'))
-            self.assertEqual(1, run.exports)
+            self.assertEqual((4, 1), (gen['asks'], run.exports))
         # A symlink planted at the cache file is refused (O_NOFOLLOW), never served.
         outside = self.root / 'outside-secret.json'
         poison = agent_scores.compute_scores([], now=NOW, days=30)
@@ -880,10 +887,10 @@ class Slice2WarmReadAndSummaryTests(unittest.TestCase):
         (self.cache / agent_scores.CACHE_FILE).unlink()
         os.symlink(str(outside), str(self.cache / agent_scores.CACHE_FILE))
         with mock.patch.object(read_cache, 'project_generation', return_value='a' * 32):
-            self.assertIsNone(agent_scores.read_warm_project_scores(self.root, self.project, days=30))
+            self.assertIsNone(agent_scores.read_warm_project_scores(self.root, self.project, days=30, now=NOW))
         self.assertEqual(1, run.exports)
 
-    def test_warm_read_binds_the_generation_and_by_default_the_context(self):
+    def test_warm_read_binds_the_generation_the_context_and_the_pinned_directory(self):
         run = FakeRun(self._rows(1))
         st1 = {'agents': {'a1': {'actor': 'lane-a', 'tool': 'claude-code', 'model': 'glm-5.4',
                                  'model_first_seen_at': '2026-12-01T00:00:00Z', 'model_history': []}}}
@@ -892,19 +899,33 @@ class Slice2WarmReadAndSummaryTests(unittest.TestCase):
         with mock.patch.object(read_cache, 'project_generation', return_value='a' * 32):
             agent_scores.cached_project_scores(self.root, self.project, run, now=NOW, days=30,
                                                authority_state=st1)
-            # The same inputs: warm. Other inputs: the context digest differs, so cold.
+            # The same inputs: warm. Other inputs: the context digest differs, so cold, exactly as
+            # the scores route would find that file.
             self.assertIsNotNone(agent_scores.read_warm_project_scores(self.root, self.project, days=30,
-                                                                      authority_state=st1))
+                                                                      authority_state=st1, now=NOW))
             self.assertIsNone(agent_scores.read_warm_project_scores(self.root, self.project, days=30,
-                                                                    authority_state=st2))
-            # The brief asks to ignore the context (its scope rule is applied per caller afterwards),
-            # but the generation still binds it.
-            warm = agent_scores.read_warm_project_scores(self.root, self.project, days=30,
-                                                         authority_state=st2, ignore_context=True)
-            self.assertEqual('glm-5.4', warm['by_model'][0]['model'])
+                                                                    authority_state=st2, now=NOW))
+            # There is no way to ask for the context to be ignored: a brief's per-caller scope rule
+            # narrows what it shows, it never loosens what the snapshot was judged under.
+            with self.assertRaises(TypeError):
+                agent_scores.read_warm_project_scores(self.root, self.project, days=30,
+                                                      authority_state=st2, ignore_context=True, now=NOW)
+            # The generation still binds it.
             with mock.patch.object(read_cache, 'project_generation', return_value='c' * 32):
                 self.assertIsNone(agent_scores.read_warm_project_scores(self.root, self.project, days=30,
-                                                                        authority_state=st2, ignore_context=True))
+                                                                        authority_state=st1, now=NOW))
+        # Where the cache directory cannot be pinned, or is refused, there is no cache (Slice 1 r2
+        # review, SHOULD): nothing warm, and neither the tracker nor the fold is asked.
+        for verdict in ('unsupported', 'refused', 'absent'):
+            with self.subTest(verdict=verdict), \
+                    mock.patch.object(read_cache, 'pin_cache_directory', return_value=(None, verdict)), \
+                    mock.patch.object(read_cache, 'project_generation',
+                                      side_effect=AssertionError('the tracker was asked')) as asked, \
+                    mock.patch.object(agent_scores, 'compute_scores',
+                                      side_effect=AssertionError('the fold ran')):
+                self.assertIsNone(agent_scores.read_warm_project_scores(self.root, self.project, days=30,
+                                                                        authority_state=st1, now=NOW))
+                self.assertEqual(0, asked.call_count)
         self.assertEqual(1, run.exports)
 
     def test_compact_summary_primary_model_rounds_honesty_blocking_reply_and_line(self):

@@ -1533,7 +1533,7 @@ def _computed_lately(raw, now):
 
 
 def read_warm_project_scores(root, project, days=30, *, authority_state=None, nudges=None,
-                             coordinators=None):
+                             coordinators=None, now=None):
     """A warm snapshot of the project's scores, or ``None``: never a cold read (Slice 2).
 
     ``brief`` asks this (plan section 3 item 4 and section 4, mutant M7): a brief pays no export
@@ -1544,7 +1544,8 @@ def read_warm_project_scores(root, project, days=30, *, authority_state=None, nu
     the same ``days``, and computed inside ``SCORES_CACHE_TIME_BUCKET_SECONDS``. So nothing a brief
     shows is older, or judged under another registry, than what the caller's own scores read would
     show; which lane of it a caller may see is the caller's rule (``briefing.attach_brief_scores``).
-    A caller that names no authority context is shown a snapshot computed under none.
+    A caller that names no authority context is shown a snapshot computed under none. ``now`` is
+    the moment the time bucket ends at (the current time by default).
 
     The steps are ordered by cost. A project with no cache directory costs one failed ``openat``
     and a project whose snapshot went stale with time costs one small file read: neither is asked
@@ -1559,15 +1560,15 @@ def read_warm_project_scores(root, project, days=30, *, authority_state=None, nu
     try:
         if verdict != 'pinned':
             return None
-        now = datetime.now(timezone.utc)
+        now_at = _now_of(now)
         raw = read_cache.read_at(dir_fd, CACHE_FILE)
-        if not _computed_lately(raw, now):
+        if not _computed_lately(raw, now_at):
             return None
         key = read_cache.project_generation(root, project.name)
         if key is None:
             return None
         context = _context_key(authority_state, nudges, coordinators, project.name)
-        stored = _stored_scores(raw, key, days, context, now)
+        stored = _stored_scores(raw, key, days, context, now_at)
     finally:
         os.close(dir_fd)
     if stored is None:
