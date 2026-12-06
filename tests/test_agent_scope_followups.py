@@ -628,7 +628,12 @@ client.getresponse()
         self.assertEqual(set(ids[1:]), set(seen['filteredFirst']))
         self.assertEqual(len(seen['filteredFirst']), len(set(seen['filteredFirst'])))
         agent_reads = [path for path in seen['reads'] if path.startswith('/v1/agents?')]
-        self.assertEqual(['/v1/accounts'], [path for path in seen['reads'] if path not in agent_reads])
+        # kittrial-5bb.650.4 Slice 2 adds ONE read beside the accounts: the signed-in person's
+        # cross-project scores for the owner's score line under each agent, fired after the rows are
+        # drawn and never once per row (test_web_agent_scores pins that nothing waits for it and
+        # that a redraw reads nothing again).
+        self.assertEqual(['/v1/accounts', '/v1/scores?days=30&limit=50'],
+                         [path for path in seen['reads'] if path not in agent_reads])
         self.assertTrue(agent_reads)
         # the harness wraps the api to page by 2 on the wire
         self.assertTrue(all('limit=2' in path for path in agent_reads))
