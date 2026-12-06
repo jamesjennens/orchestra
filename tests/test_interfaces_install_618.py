@@ -105,9 +105,11 @@ class TheCheck(unittest.TestCase):
                                                            first_release=True)))
 
     def test_first_release_is_refused_from_release_two(self):
-        with self.assertRaises(manifest.ManifestError) as caught:
-            manifest.check(needs(), {'im2': needs()}, first_release=True)
-        self.assertIn('im2', str(caught.exception))
+        # r2 (Neon SHOULD 2): a refusal FINDING, printed and exited like any other (exit 2), not an error (exit 1).
+        findings = manifest.check(needs(), {'im2': needs()}, first_release=True)
+        self.assertEqual('refuse', findings[0][0])
+        self.assertIn('im2', findings[0][1])
+        self.assertIn('--first-release', findings[0][1])
 
     def test_refusals_come_first_and_each_finding_is_one_line(self):
         release = doc('im2', consumes=[{'key': 'iface.a.v1', 'min_revision': 9}, {'key': 'iface.b.v1', 'min_revision': 1}])
@@ -153,6 +155,33 @@ class TheRecords(unittest.TestCase):
         manifest.log_event(self.dir, {'action': 'test'})
         self.assertEqual({}, manifest.load_installed(self.dir))
         self.assertEqual('test', json.loads((self.dir / manifest.LOG_NAME).read_text().splitlines()[0])['action'])
+
+    def test_a_read_only_record_is_replaced_and_removed_where_the_system_refuses_read_only_files(self):
+        # r2 (Windows CI WinError 5): Windows refuses to replace or delete a read-only file. The record is made
+        # writable just before, and left read-only after. Simulated: replace and remove refuse a read-only target.
+        from unittest import mock
+        real_replace, real_remove = os.replace, os.remove
+
+        def strict(target):
+            return os.path.exists(target) and not os.stat(target).st_mode & stat.S_IWUSR
+
+        def replace(src, dst):
+            if strict(dst):
+                raise PermissionError(5, 'Access is denied', dst)
+            return real_replace(src, dst)
+
+        def remove(path):
+            if strict(path):
+                raise PermissionError(5, 'Access is denied', path)
+            return real_remove(path)
+        manifest.write_record(self.dir, self.raw(refdata()))
+        with mock.patch.object(manifest.os, 'replace', replace), mock.patch.object(manifest.os, 'remove', remove):
+            manifest.write_record(self.dir, self.raw(refdata(5)))
+            path = self.dir / 'refdata.json'
+            self.assertEqual(5, json.loads(path.read_text())['provides'][0]['revision'])
+            self.assertFalse(os.stat(str(path)).st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
+            manifest.remove_record(self.dir, 'refdata')
+        self.assertFalse((self.dir / 'refdata.json').exists())
 
     def test_a_record_is_removed_when_the_release_gone_back_to_had_none(self):
         manifest.write_record(self.dir, self.raw(refdata()))
@@ -280,6 +309,37 @@ class TheInstaller(office.ReleaseFixture):
         self.assertEqual('releases/k9', self.current())
         self.assertEqual([], self.record()['consumes'])
 
+    def test_a_failed_switch_leaves_the_record_unchanged(self):
+        # r2 (Neon SHOULD 1, C3): the record is written only AFTER the switch; a switch that fails, on install and on
+        # activate, leaves it as it was. Mutant M4a (the record before the switch) passed every r1 test.
+        import argparse
+        from unittest import mock
+        tools_dir = str(ROOT / 'tools')
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        import office_release as tool
+        self.provide_refdata()
+        first = self.release('k12')
+        second = self.release('k13', consumes=[{'key': 'iface.im-refdata.v1', 'min_revision': 3}])
+        self.assertEqual(0, self.install(first).returncode)
+        before = (self.current(), self.record())
+
+        def failing(*_args, **_kwargs):
+            raise OSError('the switch failed')
+        install_args = argparse.Namespace(archive=str(second), sha256=office.sha(second.read_bytes()),
+                                          install_root=str(self.root), installed_interfaces=str(self.records),
+                                          first_release=False)
+        with mock.patch.object(tool, '_switch', failing), mock.patch.dict(os.environ, {'TMPDIR': str(self.scratch)}):
+            with self.assertRaises(OSError):
+                tool.install(install_args)
+        self.assertEqual(before, (self.current(), self.record()))
+        activate_args = argparse.Namespace(install_root=str(self.root), release='k13',
+                                           installed_interfaces=str(self.records), first_release=False)
+        with mock.patch.object(tool, '_switch', failing):
+            with self.assertRaises(OSError):
+                tool.activate(activate_args)
+        self.assertEqual(before, (self.current(), self.record()))
+
     def test_a_release_without_interfaces_json_is_said_and_its_record_removed_on_the_way_back(self):
         first = self.release('k10')
         self.assertEqual(0, self.install(first).returncode)
@@ -323,6 +383,17 @@ class TheCommands(unittest.TestCase):
         self.assertEqual(0, self.run_tool('check-interfaces', '--release', release, '--installed', self.records).returncode)
         self.assertFalse([p for p in self.records.iterdir() if p.name != 'refdata.json'])   # the check writes nothing
 
+    def test_first_release_on_release_two_is_a_printed_refusal_with_exit_2(self):
+        # r2 (Neon SHOULD 2): it exited 1 with an error and skipped phone().
+        self.records.mkdir()
+        (self.records / 'im2.json').write_text(json.dumps(needs()), encoding='utf-8')
+        release = self.file('im2-next.json', needs())
+        done = self.run_tool('check-interfaces', '--release', release, '--installed', self.records, '--first-release')
+        self.assertEqual(2, done.returncode, done.stderr)
+        self.assertIn('REFUSED', done.stdout)
+        self.assertIn('--first-release', done.stdout)
+        self.assertTrue(all(len(line) <= 72 for line in done.stdout.splitlines()), done.stdout)
+
     def test_register_installed_writes_once(self):
         path = self.file('refdata-rc7.json', refdata(4))
         done = self.run_tool('register-installed', '--interfaces', path, '--installed', self.records)
@@ -337,6 +408,7 @@ class TheCommands(unittest.TestCase):
         self.assertNotEqual(0, self.run_tool('register-installed', '--interfaces', bad, '--installed', self.base / 'x').returncode)
         self.assertFalse((self.base / 'x').exists())
 
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux release install only (symlink switches)')
     def test_the_tool_alone_says_it_needs_its_companion_and_still_rolls_back(self):
         # The docs publish "this installation tool" as a file: without interfaces_manifest.py beside it, an install
         # is refused with a sentence (no traceback) and the way back still works (C1).

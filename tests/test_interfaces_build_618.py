@@ -134,6 +134,68 @@ class Generation(unittest.TestCase):
                 generate(declared(provides=provides), snapshot(item('iface.thing.v1', 1, **item_kwargs)),
                          shipped={'contracts/thing/schema.json': shipped_bytes}, pinned=pinned_map)
 
+    def test_only_an_accepted_or_superseded_view_is_usable(self):
+        # r2 (Neon MUST-1): an allowlist of view states, not a blocklist. A 'conflicted' or 'draft-only' view that still
+        # carries a record dict is not usable (keyed_entries.py:1723-1731).
+        for state in ('conflicted', 'draft-only', 'malformed', 'unsupported', 'proposed', None):
+            with self.subTest(state=state), self.assertRaises(build.BuildRefusal):
+                generate(declared(consumes=[{'key': 'iface.thing.v1', 'min_revision': 1}]),
+                         snapshot(item('iface.thing.v1', 1, state=state)))
+        for state in ('accepted', 'superseded'):
+            with self.subTest(state=state):
+                generate(declared(consumes=[{'key': 'iface.thing.v1', 'min_revision': 1}]),
+                         snapshot(item('iface.thing.v1', 1, state=state)))
+
+    def test_a_retirement_counts_only_in_a_usable_view(self):
+        # r2 (Neon MUST-1 probes): HOSTILE_dropped_retired_in_conflicted_view and _in_draft_only_view.
+        thing = {'key': 'iface.thing.v1', 'schema': 'contracts/thing/schema.json'}
+        files = {'contracts/thing/schema.json': SAME}
+        previous, _ = generate(declared(provides=[thing, dict(thing, key='iface.gone.v1')]),
+                               snapshot(item('iface.thing.v1', 1), item('iface.gone.v1', 1)), shipped=dict(files))
+        for state in ('conflicted', 'draft-only'):
+            with self.subTest(state=state), self.assertRaises(build.BuildRefusal):
+                generate(declared(provides=[thing]),
+                         snapshot(item('iface.thing.v1', 1), item('iface.gone.v1', 2, lifecycle='retired', state=state)),
+                         shipped=files, previous=previous)
+
+    def test_a_pin_without_a_string_media_type_is_a_named_refusal(self):
+        # r2 (Neon MUST-2): a missing or non-string media type was a TypeError traceback.
+        provides = [{'key': 'iface.thing.v1', 'schema': 'contracts/thing/schema.json', 'note': 'pending'}]
+        pin = (PIN_COMMIT, 'contracts/iface.thing.v1/schema.json')
+        for media in (None, 7):
+            view = item('iface.thing.v1', 1)
+            view['record']['schema']['media_type'] = media
+            with self.subTest(media=media), self.assertRaises(build.BuildRefusal) as caught:
+                generate(declared(provides=provides), snapshot(view),
+                         shipped={'contracts/thing/schema.json': REORDERED}, pinned={pin: OLD})
+            self.assertIn('iface.thing.v1', str(caught.exception))
+
+    def test_nan_is_not_json_here(self):
+        # r2 (Neon NOTE): the declaration and the snapshot refuse NaN and Infinity, as the parser does.
+        for raw in (declared().replace(b'"schema_version": 1', b'"schema_version": NaN'),
+                    declared().replace(b'"schema_version": 1', b'"schema_version": Infinity')):
+            with self.subTest(raw=raw[:40]), self.assertRaises(build.BuildRefusal):
+                generate(raw, snapshot())
+        with self.assertRaises(build.BuildRefusal):
+            generate(declared(), b'{"schema_version": NaN, "items": []}')
+        # NaN where nothing else checks the value: an unvalidated field of a snapshot view
+        view = json.dumps(item('iface.thing.v1', 1))[:-1] + ', "warnings": NaN}'
+        with self.assertRaises(build.BuildRefusal):
+            generate(declared(consumes=[{'key': 'iface.thing.v1', 'min_revision': 1}]),
+                     ('{"schema_version": 1, "items": [%s]}' % view).encode('utf-8'))
+
+    def test_the_docs_build_examples_show_the_new_inputs(self):
+        # r2 (the coordinator's note at 05:37Z): the docs' own build examples carried neither new input.
+        text = (ROOT / 'docs' / 'OFFICE_SERVICE.md').read_text(encoding='utf-8')
+        examples = [line for line in text.splitlines() if 'office_release.py build' in line]
+        self.assertGreaterEqual(len(examples), 2)
+        start = text.index('python3 tools/office_release.py build --repo <SOURCE_CHECKOUT>')
+        first = text[start:text.index('```', start)]
+        self.assertIn('--register-snapshot', first)
+        self.assertIn('--no-previous-candidate', first)
+        for line in examples[1:]:
+            self.assertIn('--register-snapshot', line)
+
     def test_a_home_release_never_consumes_an_office_key(self):
         with self.assertRaises(build.BuildRefusal) as caught:
             generate(declared(consumes=[{'key': 'iface.office.desk.v1', 'min_revision': 1}]),

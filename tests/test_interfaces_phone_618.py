@@ -42,6 +42,13 @@ class PhoneText(unittest.TestCase):
         rest = ''.join(p.strip() for p in printed[1:]).replace('key:', '', 1).strip()
         self.assertEqual(LONG, rest)
 
+    def test_no_printed_line_ends_with_a_space(self):
+        # r2 (Neon SHOULD 2): a line that is not a finding wrapped with a trailing space (73 characters).
+        for line in ('x' * 30 + ' ' + 'y' * 30 + ' ' + 'z' * 30, 'Interfaces: ' + 'word ' * 20):
+            with self.subTest(line=line[:30]):
+                printed = manifest.phone(line)
+                self.assertTrue(all(p == p.rstrip() and len(p) <= WIDTH for p in printed), printed)
+
     def test_long_text_wraps_at_spaces(self):
         line = 'WARNING iface.thing.v1: ' + ' '.join(['component-name-%d' % n for n in range(8)])
         printed = manifest.phone(line)
