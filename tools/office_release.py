@@ -617,7 +617,7 @@ def _check_interfaces(release, records, first_release=False, warn_only=False):
         findings = [(interfaces_manifest.WARN, 'WARNING' + line[len('REFUSED'):]) if level == interfaces_manifest.REFUSE
                     else (level, line) for level, line in findings]
     for _, line in findings:
-        print(line)
+        print('\n'.join(interfaces_manifest.phone(line)))      # C5: at most 72 characters a line
     refused = [line for level, line in findings if level == interfaces_manifest.REFUSE]
     if refused and not warn_only:
         print('Interfaces: REFUSED (%d). Nothing was switched.' % len(refused))
@@ -852,7 +852,7 @@ def check_interfaces(args):
     findings = interfaces_manifest.check(document, interfaces_manifest.load_installed(args.installed),
                                          args.first_release)
     for _, line in findings:
-        print(line)
+        print('\n'.join(interfaces_manifest.phone(line)))      # C5: at most 72 characters a line
     refused = [line for level, line in findings if level == interfaces_manifest.REFUSE]
     print('Interfaces: REFUSED (%d).' % len(refused) if refused else
           'Interfaces: passes%s.' % (' with %d warning(s)' % len(findings) if findings else ''))

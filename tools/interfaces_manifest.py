@@ -311,3 +311,71 @@ def log_event(directory, event):
     line = dict(event, at=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()))
     with open(os.path.join(directory, LOG_NAME), 'a') as handle:
         handle.write(json.dumps(line, sort_keys=True) + '\n')
+
+
+# -- Phone-readable text (kittrial-5bb.618 slice 4; coordinator C5) ---------------------------------------------------
+
+WIDTH = 72
+ELLIPSIS = '...'
+_FINDING = re.compile(r'(REFUSED|WARNING) (iface\.\S+?): (.*)\Z', re.DOTALL)
+
+
+def _pieces(key):
+    """The key cut AFTER each '.' or '-', so the pieces join back to the key and no token is split."""
+    return re.findall(r'[^.-]+[.-]?|[.-]', key)
+
+
+def _wrap(pieces, width, indent):
+    """Lines of at most ``width`` made of whole pieces, each line after the first indented; a piece longer than the
+    line stands alone, whole."""
+    lines, line = [], ''
+    for piece in pieces:
+        if line and len(line) + len(piece) > width:
+            lines.append(line)
+            line = indent
+        line += piece
+    if line.strip():
+        lines.append(line)
+    return lines
+
+
+def _elide(key, budget):
+    """The key with middle tokens replaced by '...', at boundaries, within ``budget`` if it can be; else as short as
+    it gets (its first and last tokens)."""
+    tokens = re.split(r'([.-])', key)          # tokens at even places, separators between
+    words = tokens[0::2]
+    if len(key) <= budget or len(words) <= 2:
+        return key
+    keep_head, keep_tail = len(words) - 1, 1
+    while keep_head >= 1:
+        head = ''.join(tokens[:2 * keep_head])               # whole tokens and their separators
+        tail = ''.join(tokens[-(2 * keep_tail - 1):])
+        candidate = head.rstrip('.-') + ELLIPSIS + tail
+        if len(candidate) <= budget or keep_head == 1:
+            return candidate
+        keep_head -= 1
+
+
+def phone(line):
+    """The printed lines of one finding: as it is when it fits in WIDTH, else with its key elided at a boundary and
+    the full key below, and long text wrapped at spaces. Never cuts a token."""
+    if len(line) <= WIDTH:
+        return [line]
+    found = _FINDING.match(line)
+    if found is None:
+        return _wrap([word + ' ' for word in line.split(' ')], WIDTH, '  ')
+    prefix, key, text = found.groups()
+    budget = WIDTH - len(prefix) - len(': ') - len(text) - 1
+    short = _elide(key, max(budget, 0))
+    first = '%s %s: %s' % (prefix, short, text)
+    if len(first) <= WIDTH:
+        lines = [first]
+    else:
+        if len('%s %s:' % (prefix, key)) <= WIDTH:
+            short = key                    # the text is what is long: the key stays whole, the text wraps
+        lines = _wrap([word + ' ' for word in ('%s %s:' % (prefix, short)).split(' ')] +
+                      [word + ' ' for word in text.split(' ')], WIDTH, '  ')
+        lines = [entry.rstrip() for entry in lines]
+    if short != key:
+        lines.extend(entry.rstrip() for entry in _wrap(['  key: '] + _pieces(key), WIDTH, '  '))
+    return lines

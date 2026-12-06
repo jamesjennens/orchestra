@@ -39,7 +39,7 @@ class PhoneText(unittest.TestCase):
         shown = first[len('REFUSED '):first.index(':')].replace('...', '.')
         self.assertTrue(set(tokens(shown)) <= set(tokens(LONG)), shown)
         # the full key, given back whole from the continuation lines
-        rest = ''.join(p.strip() for p in printed[1:]).replace('key:', '', 1)
+        rest = ''.join(p.strip() for p in printed[1:]).replace('key:', '', 1).strip()
         self.assertEqual(LONG, rest)
 
     def test_long_text_wraps_at_spaces(self):
@@ -73,6 +73,23 @@ class PhoneText(unittest.TestCase):
                         self.assertTrue(all(len(p) <= WIDTH for p in printed), printed)
         self.assertGreaterEqual(seen, 6)
 
+
+class TheCommandPrints(unittest.TestCase):
+    def test_check_interfaces_prints_phone_lines(self):
+        import json
+        import subprocess
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            release = Path(tmp) / 'im2.json'
+            release.write_text(json.dumps({'schema_version': 1, 'component': 'im2', 'release': 'a' * 40, 'provides': [],
+                                           'consumes': [{'key': LONG, 'min_revision': 3}]}), encoding='utf-8')
+            done = subprocess.run([sys.executable, str(ROOT / 'tools' / 'office_release.py'), 'check-interfaces',
+                                   '--release', str(release), '--installed', str(Path(tmp) / 'none')],
+                                  capture_output=True, text=True)
+        self.assertEqual(2, done.returncode, done.stderr)
+        self.assertTrue(all(len(line) <= WIDTH for line in done.stdout.splitlines()), done.stdout)
+        self.assertIn('...', done.stdout)
+        self.assertNotIn('Traceback', done.stderr)
 
 if __name__ == '__main__':
     unittest.main()

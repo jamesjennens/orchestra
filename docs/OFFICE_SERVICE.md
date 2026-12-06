@@ -222,6 +222,79 @@ principal", Downgrade limit) documents: remove the `owners` key from
 before the rollback, or restore with a kit that knows rule 2. Decide this before rolling
 back an installation that has used rule 2, exactly as for the binary pins above.
 
+### Interfaces: interfaces.json at build, and the install check (kittrial-5bb.618)
+
+Each release carries `interfaces.json` (format version 1, INTERFACE_DISCIPLINE
+section 2): the register interfaces it provides, consumes and implements. It is
+generated at build, so it cannot drift from the register, and it is checked at
+install against what is already on the box.
+
+**At build** (home). The source commits `interfaces.declared.json`, which names
+only keys and roles. Each provides entry carries the path of its shipped schema
+under `contracts/`, and any entry may carry a `note`. The build needs no network
+and no credentials. Its other inputs are:
+
+- `--register-snapshot FILE`: a saved register snapshot,
+  `{"schema_version": 1, "items": [...]}`. Each item is the answer of the kit
+  read `interface get KEY --json` on the program project, one per declared key.
+  The manifest records the snapshot's sha256 and the generated file's.
+- `--previous-interfaces FILE` (the previous candidate's `interfaces.json`), or
+  `--no-previous-candidate` for the first. One of the two is required. A
+  provides key may be dropped only when the register shows it `retired`.
+
+**The build refuses:**
+
+- a key that is not accepted in the snapshot;
+- a shipped schema that is missing, or is not its register pin and has no `note`;
+- a `note` whose schema is not proved additive over the pinned bytes (both
+  directions for a JSON schema);
+- a consumed `iface.office.*` key;
+- a revision above the register's.
+
+**At install.** The box keeps one folder, `installed-interfaces/`, holding
+`<component>.json` per installed component (that component's current
+`interfaces.json`). Name it with `--installed-interfaces DIR`; by default it is
+beside the install root.
+
+- **The check refuses** (exit 2, nothing switched):
+  - a consumed key with no installed provider;
+  - a provider at another major;
+  - an installed component left without a provider it had.
+- **The check warns about:**
+  - a lower revision in the same major;
+  - any revision difference on a `-draft.` key;
+  - an entry carrying a note.
+- `implements` gets no provider check.
+- `install` and `activate` (and the same release installed again) check before
+  switching. They write the record only after the switch, atomically and
+  read-only. A refused or failed install leaves it unchanged.
+- `rollback` checks too, but only warns: the way back stays open. It restores
+  the record of the release gone back to, or removes it when that release carries
+  none.
+- **Release one** may pass `--first-release`. A consumed interface that no
+  installed file names is then a warning. The flag is refused once this
+  component has a record, and its use is logged in
+  `installed-interfaces/install-log.jsonl`. Note it in the install checkpoint.
+- The kit ships no contract vectors, so its installer runs none. Each component's
+  vectors run in its own CI and release gates.
+
+**By hand, for any component** (no JVM; standard library only; these write
+nothing except `register-installed`):
+
+```sh
+<INSTALLER_PYTHON> office_release.py check-interfaces --release <interfaces.json> \
+  --installed <installed-interfaces/> [--first-release]
+<INSTALLER_PYTHON> office_release.py register-installed --interfaces <interfaces.json> \
+  --installed <installed-interfaces/>
+```
+
+- `check-interfaces` exits 0 when the release passes (perhaps with warnings), and
+  2 when it is refused.
+- `register-installed` is run once, for a component already on the box without a
+  record (for example refdata RC 7). Note it in the install checkpoint.
+- Every printed line is at most 72 characters, to read on a phone. A long key
+  is shortened in the middle at a `.` or `-`, and given whole on the next lines.
+
 ## Prepare a private runtime
 
 Use the bundled interpreter, with `<PYTHON>` denoting
