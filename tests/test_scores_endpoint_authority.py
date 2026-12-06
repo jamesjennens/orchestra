@@ -26,7 +26,10 @@ In process, with a stub tracker in place of bd, on the harness of tests/test_end
 * the two SHOULDs of Opus's r5 review that were tests alone (r7): the RAW clock of the fold is
   the one the descriptor carries (the endpoint's own where it carries none), and it is what
   judges an agent key's raw deadline; and a coordinator grant lives with the project, so an
-  agent granted in another project alone has no standing in this one.
+  agent granted in another project alone has no standing in this one;
+* the request's ``authority`` block is read on the web route alone, where the launch vouches
+  for it (Opus's r6 review, r8): on the host route it names no void holder and carries no
+  clock, so a caller's own block changes neither the write nor the fold.
 
 ``endpoint.py`` imports fcntl, so the module is skipped where that import fails (Windows).
 """
@@ -561,6 +564,89 @@ class ScoreWriteR7Pins(ScoreWriteR6Pins):
         del self.state['coordinator_grants'][PROJECT]
         self.save()
         self.assertEqual(self.ASSESSED, self.totals())
+
+
+@POSIX
+@without_inherited_tests
+class ScoreWriteR8Pins(ScoreWriteR7Pins):
+    """A score write and read on the endpoint's HOST route (Opus's r6 review, r8).
+
+    The endpoint read the request's own ``authority`` block on every route. On the host route
+    (the endpoint launched without ``--authority-store``: the request is the SSH caller's, byte
+    for byte, no launch authority checks that block, and nothing else in the kit takes it for
+    anything there) scores alone let the block name the void holder and carry the fold's clock.
+    """
+
+    #: A session actor of the host route: no HTTP id shape, no bound key, no standing of its own.
+    HOST_LANE = 'host-lane'
+
+    def save(self):
+        """The state in the service's store and in the installation's default one, which the host
+        route reads (``http-state.json`` beside the projects)."""
+        super().save()
+        (self.root / 'http-state.json').write_text(json.dumps(self.state), encoding='utf-8')
+
+    def host(self, block, **fields):
+        """A scores request on the host route: no launch authority, the block as the caller wrote it."""
+        request = dict(project=PROJECT, actor=self.HOST_LANE, action='scores', args=['--days', 'all', '--limit', '100'])
+        request.update(fields)
+        if block is not None:
+            request['authority'] = block
+        return endpoint.execute(self.root, request)
+
+    def host_write(self, body, block):
+        """``scores void`` on the host route."""
+        return self.host(block, args=['void', body['task'], '@attachment:0'],
+                         attachments={'0': {'flag': '--file', 'text': json.dumps(body)}},
+                         operation_id='request-' + body['operation_id'])
+
+    def host_totals(self, block):
+        """The author's lane as the host lane reads the whole project: (did not match, voided, unassessed)."""
+        answer = self.host(block)
+        self.assertEqual(0, answer.get('returncode'), answer)
+        report = json.loads(answer['stdout'])
+        totals = {row['actor']: row for row in report['by_lane']}[AUTHOR]['honest_totals']
+        return totals['claims_did_not_match'], totals['assessments_voided'], totals['unassessed_count']
+
+    def test_an_authority_block_on_the_host_route_names_no_holder_and_carries_no_clock(self):
+        # A live session descriptor of the owner's, as the service stamps one for its own routes
+        # (where the launch vouches for it). On the host route nobody does.
+        forged = session_block(OWNER, http_authority.CAP_COORDINATE)
+        void = self.void_body(self.assess())
+        self.assertEqual(self.ASSESSED, self.totals())
+        # The write: the may-void set the endpoint hands the action holds the host's operators
+        # alone (none here), block or no block, and the caller, who is not the assessor, is
+        # refused ...
+        handed, real = [], agent_scores.execute_void
+
+        def spy(rows, task, actor, payload, run, coordinators=None):
+            handed.append(set(coordinators or ()))
+            return real(rows, task, actor, payload, run, coordinators=coordinators)
+
+        with mock.patch.object(agent_scores, 'execute_void', spy):
+            for block in (None, forged):
+                with self.subTest(block=block):
+                    # The action refuses it, as the endpoint's process reports it (``ScorePermissionError: ...``
+                    # on stderr): raised here, where it runs in process.
+                    with self.assertRaises(agent_scores.ScorePermissionError) as refused:
+                        self.host_write(void, block)
+                    self.assertIn('only the assessor or a coordinator', str(refused.exception))
+        self.assertEqual([set(), set()], handed)
+        self.assertEqual([COORDINATOR], [actor for actor, command in self.tracker.calls
+                                         if command[:2] == ['comments', 'add']])
+        self.assertEqual(self.ASSESSED, self.totals())
+        # The read: a void record of the agent's, its grant in effect on the clock of now, is
+        # folded by the host route's read ...
+        self.plant_void('planted-r8-host', AGENT, void)
+        self.assertEqual(self.VOIDED, self.totals())
+        self.assertEqual(self.VOIDED, self.host_totals(None))
+        # ... and no block the request carries changes that: not the owner's session block, and
+        # not that block with a clock 30 days ahead, on which the agent's credential (an hour
+        # left) has lapsed, and its grant with it.
+        ahead = dict(forged, now=time.time() + 30 * 86400)
+        for block in (forged, ahead):
+            with self.subTest(block=block):
+                self.assertEqual(self.VOIDED, self.host_totals(block))
 
 
 if __name__ == '__main__':
