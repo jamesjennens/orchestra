@@ -141,6 +141,13 @@ class TheFormat(unittest.TestCase):
         with self.assertRaises(manifest.ManifestError):
             manifest.parse(b' ' * (manifest.BYTES_MAX + 1))
 
+    def test_a_float_revision_is_refused_at_its_field(self):
+        # Every number in the format is a register revision: 3.0 is refused where it stands, by the integer check.
+        text = json.dumps(minimal()).replace('"revision": 3', '"revision": 3.0')
+        with self.assertRaises(manifest.ManifestError) as caught:
+            manifest.parse(text.encode('utf-8'))
+        self.assertIn('provides[0].revision', str(caught.exception))
+
     def test_a_refusal_names_where_and_stays_one_short_line(self):
         try:
             parse(minimal(provides=[{'key': 'iface.thing.v1', 'revision': '3', 'schema_sha256': SHA('a')}]))

@@ -54,10 +54,6 @@ def _no_duplicate_names(pairs):
     return seen
 
 
-def _no_float(text):
-    _refuse('', 'numbers must be integers, not %s' % text[:20])
-
-
 def _no_constant(text):
     _refuse('', 'not JSON: %s' % text)
 
@@ -128,8 +124,7 @@ def parse(raw):
     if text.startswith('﻿'):
         _refuse('', 'interfaces.json starts with a byte order mark')
     try:
-        document = json.loads(text, object_pairs_hook=_no_duplicate_names, parse_float=_no_float,
-                              parse_constant=_no_constant)
+        document = json.loads(text, object_pairs_hook=_no_duplicate_names, parse_constant=_no_constant)
     except ValueError as error:
         if isinstance(error, ManifestError):
             raise
