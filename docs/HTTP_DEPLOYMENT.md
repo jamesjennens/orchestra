@@ -107,8 +107,8 @@ a rollback. So a credential whose scope is **fenced** is kept where an older kit
     credential.
 - **After another kit wrote the state.** While the state holds fenced credentials, this kit keeps a record
   beside the file, `<state>.writer.json` (mode 0600, schema 2). It names what this kit last wrote, as the file's
-  sha256 AND its identity on disk: device, inode, size and mtime (`os.stat`, taken after the file is closed and
-  replaced). Before each replace it names the file it trusted and the new one; after the replace, the new one
+  sha256 AND its identity on disk: device, inode, size and mtime (`os.fstat` of the open file, as a load checks
+  it). Before each replace it names the file it trusted and the new one; after the replace, the new one
   alone. A state file it does not name was written or restored by another kit: every kit writer replaces the
   file, so even an older kit's restore of byte-equal content has a new inode and mtime. This kit then
   **suspends every fenced credential** and saves that at once, with one `credential.suspend` audit event: each

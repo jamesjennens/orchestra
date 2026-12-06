@@ -187,7 +187,8 @@ def write_writer_record(path, entries):
     text = json.dumps({'schema_version': WRITER_SCHEMA, 'kit': WRITER_KIT,
                        'entries': [dict(entry) for entry in entries if entry]}) + '\n'
     try:
-        descriptor = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        # r4 (Neon NOTE-1): binary where the platform has text-mode descriptors (Windows), so no newline is changed.
+        descriptor = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0), 0o600)
         with os.fdopen(descriptor, 'w', encoding='utf-8', newline='\n') as handle:
             handle.write(text)
             handle.flush()
@@ -227,7 +228,8 @@ def write_state_bytes(path, data, trusted, fenced, replace=None):
     temporary = path.with_name('%s.%d.%s.tmp' % (path.name, os.getpid(), secrets.token_hex(4)))
     replace = replace or (lambda source: os.replace(str(source), str(path)))
     try:
-        descriptor = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        # r4 (Neon NOTE-1): binary where the platform has text-mode descriptors (Windows), so no newline is changed.
+        descriptor = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0), 0o600)
         with os.fdopen(descriptor, 'wb') as handle:
             handle.write(data)
             handle.flush()
@@ -1487,6 +1489,7 @@ class Store:
             theirs = self._parse(raw)
             mine = self.state
             trusted_before = self._trusted_entry
+            suspended_before = list(self._suspended_unsaved)   # r4 (Neon SHOULD-1): restored with the rest
             # kittrial-5bb.607 r2: another kit's file is checked here too; a suspension rides on this write.
             self._check_writer(theirs, entry)
             base = self._parse(self._durable) if self._durable else _blank_state()
@@ -1505,6 +1508,7 @@ class Store:
             except BaseException:
                 self.state = mine
                 self._trusted_entry = trusted_before
+                self._suspended_unsaved = suspended_before
                 raise
             self._suspended_unsaved = []
             try:

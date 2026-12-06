@@ -9307,10 +9307,13 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/rooms/(?P<rid>' + ID + r')/items', fenced=True)
     def rooms_item_post(self, ctx):
-        project = self._rooms_project(ctx)
+        # kittrial-5bb.607 r4 (Neon MUST-1): the project is judged FIRST, as rooms_post does, so a fenced credential
+        # gets the same answer for a foreign project as for one that does not exist (no existence oracle); only then
+        # the credential refusal, then the room's files.
+        record, role = self._project(ctx, CAP_ROOMS_POST)
         if ctx.principal.via == 'credential':
             raise forbidden('Rooms are for people in this slice: an agent credential cannot write to a room.')
-        record, role = self._project(ctx, CAP_ROOMS_POST)
+        project = self._rooms_project(ctx)
         if isinstance(record, dict) and record.get('archived'):
             raise conflict('The project is archived: its rooms can be read and exported, and no room is written.')
         payload = ctx.payload if isinstance(ctx.payload, dict) else {}
