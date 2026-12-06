@@ -40,6 +40,10 @@ SAME = OLD
 # Additive for both directions under interface-subset-2: identical shape (byte-different only by key order).
 REORDERED = json.dumps(json.loads(OLD.decode('utf-8')), sort_keys=False, indent=2).encode('utf-8')
 BREAKING = schema_bytes({'id': {'type': 'integer'}}, ['id'])
+# A new optional field: old values are still accepted (request: additive), new values are not (response: breaking).
+WIDER = schema_bytes({'id': {'type': 'string'}, 'name': {'type': 'string'}}, ['id'])
+# No 2020-12 dialect: the classifier answers unknown.
+NO_DIALECT = json.dumps({'type': 'object'}).encode('utf-8')
 
 
 def sha(data):
@@ -101,9 +105,11 @@ class Generation(unittest.TestCase):
         provides = [{'key': 'iface.thing.v1', 'schema': 'contracts/thing/schema.json'}]
         with self.assertRaises(build.BuildRefusal):
             generate(declared(provides=provides), snapshot(item('iface.thing.v1', 1)))               # not shipped
-        with self.assertRaises(build.BuildRefusal):
+        with self.assertRaises(build.BuildRefusal) as caught:                                   # no note, pin readable
             generate(declared(provides=provides), snapshot(item('iface.thing.v1', 1)),
-                     shipped={'contracts/thing/schema.json': REORDERED})                             # no note
+                     shipped={'contracts/thing/schema.json': REORDERED},
+                     pinned={(PIN_COMMIT, 'contracts/iface.thing.v1/schema.json'): OLD})
+        self.assertIn('no note', str(caught.exception))
         for bad in ('../x.json', 'schema.json', '/abs/contracts/x.json', 'contracts/../x.json', 'contracts/'):
             with self.subTest(path=bad), self.assertRaises(build.BuildRefusal):
                 generate(declared(provides=[{'key': 'iface.thing.v1', 'schema': bad}]), snapshot(item('iface.thing.v1', 1)))
@@ -120,7 +126,9 @@ class Generation(unittest.TestCase):
                 (REORDERED, {}, {}),                                         # the pinned bytes are not in the repo
                 (REORDERED, {pin: b'{not json'}, {}),                        # unreadable: unknown, not additive
                 (REORDERED, {pin: REORDERED}, {}),                           # pinned bytes do not match the pin sha
-                (REORDERED, {pin: OLD}, {'pin_type': 'url'})):               # a url pin cannot be read offline
+                (REORDERED, {pin: OLD}, {'pin_type': 'url'}),                # a url pin cannot be read offline
+                (WIDER, {pin: OLD}, {}),                                     # additive one way only: not additive
+                (REORDERED, {pin: NO_DIALECT}, {'schema': NO_DIALECT})):     # classified unknown: not additive
             with self.subTest(case=(shipped_bytes[:20], sorted(pinned_map), item_kwargs)), \
                     self.assertRaises(build.BuildRefusal):
                 generate(declared(provides=provides), snapshot(item('iface.thing.v1', 1, **item_kwargs)),
@@ -225,7 +233,8 @@ class TheBuild(office.ReleaseFixture):
         self.commit()
         result, output = self.try_build('b618-nodecl')
         self.assertNotEqual(0, result.returncode)
-        self.assertIn('interfaces.declared.json', result.stderr)
+        self.assertIn('a release declares its interfaces', result.stderr)
+        self.assertNotIn('Traceback', result.stderr)
         self.assertFalse(output.exists())
 
 
