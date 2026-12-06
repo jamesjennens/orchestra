@@ -352,6 +352,34 @@ class SuspendingLoadTests(R2Case):
             store.refresh_authority(reload=True)         # a failed reconcile write is answered as busy
         self.assertEqual(before, store._suspended_unsaved)
 
+class BinaryOpenTests(unittest.TestCase):
+    """r4 (Neon NOTE-1): on Windows an os.open descriptor without O_BINARY is text mode, so a 'wb' write through it
+    turned each newline into CRLF and the bytes on disk differed from the sha recorded. Both writers open with
+    O_BINARY where the platform defines it (patched in here, as Linux has none)."""
+
+    def test_both_writers_open_binary(self):
+        import tempfile
+        from unittest import mock
+        seen = []
+        real_open = os.open
+
+        def recording(path, flags, *rest):
+            seen.append(flags)
+            return real_open(path, flags & ~0x8000, *rest)
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(os, 'O_BINARY', 0x8000, create=True), \
+                mock.patch.object(http_auth.os, 'open', recording):
+            state = Path(tmp) / 'state.json'
+            http_auth.write_writer_record(state, [{'sha256': 'a' * 64}])
+            http_auth.write_state_bytes(state, b'{}\n', None, False)
+        self.assertGreaterEqual(len(seen), 2)
+        self.assertTrue(all(flags & 0x8000 for flags in seen), seen)
+
+    def test_the_docs_say_fstat(self):
+        text = (Path(__file__).resolve().parents[1] / 'docs' / 'HTTP_DEPLOYMENT.md').read_text(encoding='utf-8')
+        start = text.index('**After another kit wrote the state.**')
+        self.assertIn('fstat', text[start:start + 600])
+        self.assertNotIn('`os.stat`', text[start:start + 600])
+
 class LifecycleTests(R2Case):
     def suspend(self):
         self.service.state['credentials'][self.rooms_id]['suspended'] = {'at': '2026-11-29T00:00:00Z',
