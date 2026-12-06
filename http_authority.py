@@ -1051,22 +1051,26 @@ def still_coordinates(state, requested_by, project_id):
     return grant is not None and grant_issuer_holds(state, project_id, grant) and CAP_COORDINATE in held
 
 
-def coordinate_holder(state, request, project):
-    """The actor the LIVE caller of a score-assessment void may stand as, or ``None``
-    (kittrial-5bb.650.4 Slice 1 r5 review, item 1).
+def coordinate_standing(state, request, project):
+    """The standing the LIVE caller of a score-assessment void writes its void under, or ``None``
+    (kittrial-5bb.650.4 Slice 1 r5 review, item 1; the evidence shape of kittrial-5bb.669).
 
     ``request`` is the request the web service sent the endpoint, carrying its ``authority``
     descriptor, and ``project`` the project the write is for. The caller must hold ``coordinate``
     there NOW, as :func:`decide` judges it on the descriptor's own clock: the session of an
     owner, a coordinator or a superuser, or an agent credential whose coordinator grant is in
-    effect. What is answered is the account of the session or the agent of the credential
-    (:func:`descriptor_principal_actor`), never the actor the request names: a worker
-    credential of a person's never coordinates and is refused here, whatever name it sends.
-    A request without a descriptor for this project (the host route) has no holder; the host's
-    operators are the host's. Anything unreadable is no holder. A descriptor vouches for its
-    writer only where the endpoint was launched with the authority store, so the endpoint asks
-    this on the web route alone: on the host route a request's block is the caller's own writing
-    (Opus's r6 review, r8).
+    effect. What is answered is the authority evidence the void is written with
+    (``agent_scores.void_authority``, which adds the project and the time): ``{'kind': 'role',
+    'holder': <account>, 'credential_id': None}`` for the account of the session, ``{'kind':
+    'agent-grant', 'holder': <agent>, 'credential_id': <credential>}`` for the agent of the
+    credential (:func:`descriptor_principal_actor`), never the actor the request names: a worker
+    credential of a person's never coordinates and is refused here, whatever name it sends. The
+    fold reads that evidence as it stands and never asks the live authority again, so the
+    standing is judged once, here, at the write. A request without a descriptor for this project
+    (the host route) has no standing; the host's operators are the host's. Anything unreadable is
+    no standing. A descriptor vouches for its writer only where the endpoint was launched with
+    the authority store, so the endpoint asks this on the web route alone: on the host route a
+    request's block is the caller's own writing (Opus's r6 review, r8).
     """
     descriptor = request.get('authority') if isinstance(request, dict) else None
     if not isinstance(descriptor, dict) or request.get('project') != project \
@@ -1076,7 +1080,16 @@ def coordinate_holder(state, request, project):
         decide(state, dict(descriptor, capability=CAP_COORDINATE))
     except AuthorityDenied:
         return None
-    return descriptor_principal_actor(state, descriptor)
+    if descriptor.get('via') == 'session':
+        user = descriptor.get('user_id')
+        return {'kind': 'role', 'holder': user, 'credential_id': None} if isinstance(user, str) and user else None
+    credential = None
+    if isinstance(state, dict) and descriptor.get('credential_id'):
+        credential = (state.get('credentials') or {}).get(descriptor.get('credential_id'))
+    agent = credential.get('agent_id') if isinstance(credential, dict) else None
+    if not (isinstance(agent, str) and agent):
+        return None
+    return {'kind': 'agent-grant', 'holder': agent, 'credential_id': descriptor.get('credential_id')}
 
 
 def descriptor_principal_actor(state, descriptor):

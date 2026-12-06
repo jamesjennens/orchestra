@@ -1238,23 +1238,26 @@ class ReviewR5Pins(ScoresFixture):
         self.assertEqual(403, refused.status, refused.data)
         self.assertEqual([self.VOIDED], self._totals(self.a1_actor, self.alex))
 
-    def test_the_grant_is_judged_live_at_the_write_and_at_every_read(self):
+    def test_the_grant_is_judged_live_at_the_write_and_never_again_at_a_read(self):
+        # Slice 1 r5 judged the grant live at every read; kittrial-5bb.669 fixes a void's validity
+        # when the void is made: the WRITE needs the live grant, and no grant, role, account or key
+        # afterwards moves the void that was written, nor does a new one restore anything.
         target = self._assess(self.a1_actor, 'assess-r5-live-1')
         self._grant(self.a2_id, True)
         done = self._void(self.a2_secret, self.a1_actor, target, 'void-r5-live-1')
         self.assertEqual(201, done.status, done.data)
         self.assertEqual([self.VOIDED], self._totals(self.a1_actor, self.alex))
-        # Revoked: the standing ends at the next read and at the next write, as a person's
-        # membership does; the grant given again restores both.
+        # Revoked: the standing ends at the next WRITE, as a person's membership does; the void it
+        # made stands, and the grant given again adds nothing to it.
         self._grant(self.a2_id, False)
-        self.assertEqual([self.ASSESSED], self._totals(self.a1_actor, self.alex))
+        self.assertEqual([self.VOIDED], self._totals(self.a1_actor, self.alex))
         refused = self._void(self.a2_secret, self.a1_actor, target, 'void-r5-live-2')
         self.assertEqual(403, refused.status, refused.data)
         self._grant(self.a2_id, True)
         self.assertEqual([self.VOIDED], self._totals(self.a1_actor, self.alex))
-        # The grant is capped by its owner's live role: Blair, a coordinator, has one for b1;
-        # Blair lowered to a contributor, b1's void is no longer honoured, and is again when
-        # Blair coordinates again.
+        # The grant is capped by its owner's live role at the write: Blair, a coordinator, holds
+        # one for b1; Blair lowered to a contributor, b1's NEXT void is refused, and the one it
+        # made stands.
         self._set_member(self.alex, self.alpha, self.blair_id, 'coordinator')
         self._grant(self.b1_id, True)
         second = self._assess(self.a2_actor, 'assess-r5-live-3')
@@ -1262,27 +1265,31 @@ class ReviewR5Pins(ScoresFixture):
         self.assertEqual(201, done.status, done.data)
         self.assertEqual([self.VOIDED], self._totals(self.a2_actor, self.alex))
         self._set_member(self.alex, self.alpha, self.blair_id, 'contributor')
-        self.assertEqual([self.ASSESSED], self._totals(self.a2_actor, self.alex))
+        self.assertEqual([self.VOIDED], self._totals(self.a2_actor, self.alex))
+        refused = self._void(self.b1_secret, self.a2_actor, second, 'void-r5-live-3b')
+        self.assertEqual(403, refused.status, refused.data)
         self._set_member(self.alex, self.alpha, self.blair_id, 'coordinator')
         self.assertEqual([self.VOIDED], self._totals(self.a2_actor, self.alex))
-        # A disabled agent holds nothing, grant or not. Disabling also revoked its credential, and
-        # re-enabling leaves it revoked (http_auth.enable_agent): the old secret is then refused
-        # as any revoked credential is, and the read keeps the assessment. A new secret, once the
-        # agent is enabled again, carries the grant it still holds.
+        # A disabled agent holds nothing, grant or not: nothing more can be written in its name.
+        # Disabling also revoked its credential, and re-enabling leaves it revoked
+        # (http_auth.enable_agent): the old secret is then refused as any revoked credential is,
+        # and the read keeps the void it made. A new secret, once the agent is enabled again,
+        # carries the grant it still holds and restores nothing: the earlier void was never gone.
         patched = self.request('PATCH', '/v1/agents/%s' % self.a2_id, {'enabled': False}, token=self.alex)
         self.assertEqual(200, patched.status, patched.data)
-        self.assertEqual([self.ASSESSED], self._totals(self.a1_actor, self.alex))
+        self.assertEqual([self.VOIDED], self._totals(self.a1_actor, self.alex))
         refused = self._void(self.a2_secret, self.a1_actor, target, 'void-r5-live-4')
         self.assertEqual(401, refused.status, refused.data)
         patched = self.request('PATCH', '/v1/agents/%s' % self.a2_id, {'enabled': True}, token=self.alex)
         self.assertEqual(200, patched.status, patched.data)
-        self.assertEqual([self.ASSESSED], self._totals(self.a1_actor, self.alex))
+        self.assertEqual([self.VOIDED], self._totals(self.a1_actor, self.alex))
         issued = self.request('POST', '/v1/agents/%s/credentials' % self.a2_id, {}, token=self.alex)
         self.assertEqual(201, issued.status, issued.data)
         a2_again = issued.data['credential']['secret']
         self.assertEqual([self.VOIDED] * 2, self._totals(self.a1_actor, self.alex, a2_again))
         done = self._void(a2_again, self.a1_actor, target, 'void-r5-live-5')
         self.assertEqual(201, done.status, done.data)
+        self.assertEqual([self.VOIDED] * 2, self._totals(self.a1_actor, self.alex, a2_again))
 
     def test_the_per_agent_route_accepts_nothing_once_the_deadline_has_passed_under_its_final_lock(self):
         # Review item 2 (r4): r4 added the look to the per-agent route and shipped no pin for it,
@@ -1464,8 +1471,10 @@ class ReviewR6Pins(ReviewR5Pins):
     def test_a_disabled_owner_coordinator_or_superuser_has_no_standing_to_void(self):
         # SHOULD (r5 review). r5's may-void set named every owner, coordinator and superuser of
         # the project whatever the state of their account, so the void of an account that was
-        # disabled afterwards kept voiding. The standing is judged live at each read, as an
-        # agent's grant is.
+        # disabled afterwards kept voiding. The standing is judged live at the WRITE, as an
+        # agent's grant is, and a disabled account's session is refused before any write. A void
+        # written while the account stood keeps its validity when the account is disabled
+        # afterwards (kittrial-5bb.669): the account's lifetime does not move scores.
         # A coordinator by role.
         self._set_member(self.alex, self.alpha, self.carol_id, 'coordinator')
         target = self._assess(self.a1_actor, 'assess-r6-3-coordinator')
@@ -1473,7 +1482,10 @@ class ReviewR6Pins(ReviewR5Pins):
         self.assertEqual(201, done.status, done.data)
         self.assertEqual([self.VOIDED], self._totals(self.a1_actor, self.alex))
         self._account(self.carol_id, disabled=True)
-        self.assertEqual([self.ASSESSED], self._totals(self.a1_actor, self.alex))
+        self.assertEqual([self.VOIDED], self._totals(self.a1_actor, self.alex))
+        refused = self._void(self.carol, self.a1_actor, target, 'void-r6-3-coordinator-2')
+        self.assertEqual(401, refused.status, refused.data)
+        self.assertEqual([self.VOIDED], self._totals(self.a1_actor, self.alex))
         self._account(self.carol_id, disabled=False)
         self.assertEqual([self.VOIDED], self._totals(self.a1_actor, self.alex))
         # The owner (read by the superuser while the owner's own session is refused).
@@ -1482,7 +1494,10 @@ class ReviewR6Pins(ReviewR5Pins):
         self.assertEqual(201, done.status, done.data)
         self.assertEqual([self.VOIDED], self._totals(self.a2_actor, self.admin))
         self._account(self.alex_id, disabled=True)
-        self.assertEqual([self.ASSESSED], self._totals(self.a2_actor, self.admin))
+        self.assertEqual([self.VOIDED], self._totals(self.a2_actor, self.admin))
+        refused = self._void(self.alex, self.a2_actor, target, 'void-r6-3-owner-2')
+        self.assertEqual(401, refused.status, refused.data)
+        self.assertEqual([self.VOIDED], self._totals(self.a2_actor, self.admin))
         self._account(self.alex_id, disabled=False)
         self.assertEqual([self.VOIDED], self._totals(self.a2_actor, self.admin))
         # A superuser who is no member of the project.
@@ -1498,7 +1513,10 @@ class ReviewR6Pins(ReviewR5Pins):
         self.assertEqual(201, done.status, done.data)
         self.assertEqual([self.VOIDED], self._totals(a3['agent']['actor'], self.alex))
         self._account(self.dave_id, disabled=True)
-        self.assertEqual([self.ASSESSED], self._totals(a3['agent']['actor'], self.alex))
+        self.assertEqual([self.VOIDED], self._totals(a3['agent']['actor'], self.alex))
+        refused = self._void(self.dave, a3['agent']['actor'], target, 'void-r6-3-superuser-2')
+        self.assertEqual(401, refused.status, refused.data)
+        self.assertEqual([self.VOIDED], self._totals(a3['agent']['actor'], self.alex))
         self._account(self.dave_id, disabled=False)
         self.assertEqual([self.VOIDED], self._totals(a3['agent']['actor'], self.alex))
 
@@ -1691,13 +1709,15 @@ class ReviewR7Pins(ReviewR6Pins):
         done = self._void(self.a2_secret, self.a1_actor, target, 'void-r7-1-b')
         self.assertEqual(201, done.status, done.data)
         self.assertEqual([self.VOIDED], self._totals(self.a1_actor, self.alex))
-        # Taken back in Alpha alone, Beta's grant untouched and still in effect: the record stops
-        # at the next read, and the next write is refused.
+        # Taken back in Alpha alone, Beta's grant untouched and still in effect: the record the
+        # Alpha grant made stands (its evidence is Alpha's, fixed when it was written:
+        # kittrial-5bb.669), and the next write in Alpha is refused.
         self._grant(self.a2_id, False)
         self.assertEqual((self.blair_id, True), granted_in_beta())
-        self.assertEqual([self.ASSESSED], self._totals(self.a1_actor, self.alex))
+        self.assertEqual([self.VOIDED], self._totals(self.a1_actor, self.alex))
         refused = self._void(self.a2_secret, self.a1_actor, target, 'void-r7-1-c')
         self.assertEqual(403, refused.status, refused.data)
+        self.assertEqual([self.VOIDED], self._totals(self.a1_actor, self.alex))
 
 
 @without_inherited_tests

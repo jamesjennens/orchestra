@@ -4518,6 +4518,39 @@ without writing again. A refresh failure retains the user's inputs. Neither comm
 assignment notices infer checkpoint acknowledgements, activity digests or lifecycle
 facts.
 
+### Voided assessments: validity fixed when the void is made (kittrial-5bb.669)
+
+An assessment (`Kind: score-assessment-v1`) is retired by a void record (`Kind:
+score-assessment-void-v1`), written with `POST /v1/projects/{project}/tasks/{task}/score-assessments`
+and `operation: void-claim-check`: by the assessor's own hand, or by standing (a signed-in
+owner, coordinator or superuser of the project, or an agent whose coordinator grant there is
+in effect through the credential it sends). A void by standing is written only while that
+standing holds, and the kit stores the evidence of that moment on the record (`authority`:
+the kind of grant, `role` or `agent-grant`; the holder; the credential an agent's standing was
+judged through; the project; and the time). From then on the void's validity is fixed: the
+fold reads that evidence and never asks the live authority again, so a grant taken back, a
+role lowered, an account disabled, or a key that lapses, expires or is rotated moves no score,
+and a new key or grant restores nothing. The next void needs a live standing again and is
+refused (403) without one; an exact retry of a written void reconciles to the record it made.
+A void written by an older kit, with no evidence on it, is still judged against its author's
+live standing, as before. A worker credential of an owner's has no standing, whatever actor
+name it sends.
+
+**Compromise is the one exception.** `POST /v1/agents/{agent}/credentials/{credential}/revoke`
+takes an optional `compromised_at` (text: an ISO-8601 moment that is not in the future; a
+credential already revoked can still take the statement, and a second, different time is a
+conflict, 409). The credential views show `compromised_at`, and a credential that carries one
+is never pruned. A void whose evidence stands through that credential and was made at or after
+the stated time is listed in the scores report (`listed_voids`: the void record, the
+assessment, the task, the credential, the agent, both times and `reversed`) and still counts:
+a compromise alone moves no score. Such a void is reversed only by an explicit, recorded
+operator un-void of the void record (`admin.py void-record PROJECT --actor OPERATOR --file
+PAYLOAD`, a `void-record` payload whose target is the void record's own comment id with
+`target_kind: score-assessment-void`), which the fold honours on a host whose operators
+(`ORCHESTRA_OPERATORS`, or the deployment's operator list) name its author; `reversed` then
+reads `true` and the assessment stands again. Under `scope: own` a caller's listing shows
+only the voids their own lanes made.
+
 ## 11. Unresolved office decisions (owner, before rollout)
 
 1. Hostname, certificate operator and renewal process.
@@ -4708,6 +4741,18 @@ Default30 keys keep their original raw issuance stamp as well.
 
 Expiry timestamps must have a representable RFC3339 year from 1 through 9999;
 a clock or requested expiry beyond that range is refused before credential effects.
+
+**Revoking a key as compromised (kittrial-5bb.669).** `POST /v1/agents/AGENT/credentials/CREDENTIAL/revoke`
+revokes a key, by the agent's own account or a superuser (a session, never a credential), and
+may state that the key was compromised: send `{"compromised_at": "<ISO-8601 moment>"}`, a
+moment that is not in the future (the field, when sent, must be text). The statement is kept on
+the credential record once (the same moment again is a retry; another moment is a conflict,
+409, and the first stands), also on a key that was already revoked; the revocation's audit
+event names it (a statement on a key already revoked is audited on its own, and the agent's
+history shows it as *credential stated compromised*), the credential views show it as
+`compromised_at`, and a credential that carries it is never pruned. What it does to scores is a
+listing for review and never an automatic change: see [Voided
+assessments](#voided-assessments-validity-fixed-when-the-void-is-made-kittrial-5bb669).
 
 
 ### Extending an agent credential

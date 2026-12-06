@@ -75,6 +75,7 @@ from http_authority import (ALL_CAPABILITIES, CAP_ACCOUNTS_ADMIN, CAP_AGENT_SELF
                             actor_parties as full_actor_parties, namespace_holds)
 import http_authority
 from regular_file import open_regular
+import lanes
 
 # Password verifier policy. n=2**14, r=8 needs ~16 MiB per hash; scrypt is the
 # memory-hard scheme available in the standard library without third-party wheels.
@@ -4059,6 +4060,10 @@ class Service:
                 'expires_at': now_iso(credential['expires_at'])}
         if credential.get('agent_id'):
             view.update(self.agent_credential_expiry_view(credential, moment=moment))
+        # A revoke that stated the key was compromised names when (kittrial-5bb.669): the one
+        # fact the scores fold lists voids by.
+        if credential.get('compromised_at'):
+            view['compromised_at'] = credential['compromised_at']
         # A waived name is shown as allowed, by whom and when (kittrial-5bb.188 item 4): it is
         # not colliding and it does write. Never actor_rows_checked: the two are distinct.
         if isinstance(credential.get('actor_waived'), dict):
@@ -4731,12 +4736,15 @@ class Service:
         renewal for good, and every read of the agent carried them all (kittrial-5bb.208
         review). What goes is the record (label, scopes, when made and last used); that it was
         issued and revoked, by whom and when, remains until the shared audit tail's
-        fixed AUDIT_LIMIT retention evicts it.
+        fixed AUDIT_LIMIT retention evicts it. A credential revoked AS COMPROMISED is never
+        pruned (kittrial-5bb.669): the scores fold lists the voids made with it by the time
+        its record states, for as long as those voids can be read.
         """
         moment = self._expiry_now() if moment is None else moment
         # A suspended credential is kept, however old, until an operator confirms or revokes it (r2, item 3c).
         dead = sorted((c for c in self._agent_credentials(agent)
-                       if not self._credential_live(c, moment) and not self._suspended_kept(c)),
+                       if not self._credential_live(c, moment) and not self._suspended_kept(c)
+                       and not c.get('compromised_at')),
                       key=self._credential_age)
         for credential in dead[:max(0, len(dead) - AGENT_DEAD_CREDENTIALS_KEPT)]:
             self.state['credentials'].pop(credential['id'], None)
@@ -4744,17 +4752,21 @@ class Service:
 
     def _agent_credentials_shown(self, agent, moment=None, *, credentials=None):
         """What an agent read carries: bounded whether or not anything was pruned yet (a
-        credential also stops working by expiry, with no write)."""
+        credential also stops working by expiry, with no write). A credential revoked AS
+        COMPROMISED is always carried, whatever its age (kittrial-5bb.669)."""
         moment = self._expiry_now() if moment is None else moment
         rows = sorted(self._agent_credentials(agent) if credentials is None else credentials, key=self._credential_age)
         live = [c for c in rows if self._credential_live(c, moment)]
         # kittrial-5bb.607 r2 (condition 4): a suspended credential is always shown, never cut by the dead tail.
         held = [c for c in rows if self._suspended_kept(c)]
         dead = [c for c in rows if not self._credential_live(c, moment) and not self._suspended_kept(c)]
-        shown = sorted(live + held + dead[-AGENT_DEAD_CREDENTIALS_KEPT:], key=self._credential_age)
+        recent = [c for c in dead if not c.get('compromised_at')][-AGENT_DEAD_CREDENTIALS_KEPT:]
+        compromised = [c for c in dead if c.get('compromised_at')]
+        shown = sorted(live + held + recent + compromised, key=self._credential_age)
         views = []
         for credential in shown:
-            view = self.credential_view(credential, moment=moment)
+            view = dict(self.credential_view(credential, moment=moment),
+                        working=self._credential_live(credential, moment))
             if credential.get('user_id') != agent['owner'] or credential.get('project_id') is not None:
                 for field in self.AGENT_CREDENTIAL_WARNING_FIELDS:
                     view.pop(field, None)
@@ -4767,6 +4779,7 @@ class Service:
         'agents.created': 'created',
         'agents.credentials.issued': 'credential issued',
         'agents.credentials.revoked': 'credential revoked',
+        'agents.credentials.compromised': 'credential stated compromised',
         'agents.credentials.extended': 'credential extended',
         'agents.disable': 'disabled',
         'agents.enable': 'enabled',
@@ -6964,7 +6977,8 @@ class Service:
                 del self.state['audit'][:len(self.state['audit']) - AUDIT_LIMIT]
 
     def _audit_agent_credential(self, principal, agent, credential, action, before, request_id):
-        """Metadata independent of credential pruning, within fixed audit retention."""
+        """Metadata independent of credential pruning, within fixed audit retention. The event is
+        returned, so a caller may name one more fact on it."""
         after = self.agent_scopes(agent)
         event = self.audit(request_id, principal, action, 'committed', actor=self.agent_actor(agent))
         event.update(agent_id=agent['id'], target_credential_id=credential['id'],
@@ -6972,6 +6986,7 @@ class Service:
                      scopes_before=None if before[0] is None else list(before[0]),
                      scopes_after=None if after[0] is None else list(after[0]),
                      scopes_source_before=before[1], scopes_source_after=after[1])
+        return event
 
     def _issue_agent_credential_locked(self, principal, agent, scopes=None, label=None, expiry=None, moment=None):
         """Create one agent credential. Caller holds ``store.lock`` and has authorized.
@@ -7602,16 +7617,26 @@ class Service:
         return updated
 
     def revoke_agent_credential(self, principal, agent_id, credential_id,
-                                request_id=None, keep=None):
+                                request_id=None, keep=None, compromised_at=None):
         """Revoke in memory; the HTTP boundary saves without resurrecting access.
 
         ``keep`` (kittrial-5bb.630 r2, codexrev M4): a superseded-key revoke names the newer key it keeps, and it is
         verified here, under the store lock, before anything changes: this agent's, not this key, not revoked, working
         now, of the same scope set, and newer. Otherwise 409 and nothing is revoked or audited. Without ``keep`` the
         revoke is unchanged.
+
+        ``compromised_at`` (kittrial-5bb.669): the revoke states that the key was COMPROMISED, and when. It must
+        read as an ISO-8601 moment that is not in the future, else 400 and nothing changes. The time is kept on the
+        credential record (``compromised_at``, shown by :meth:`credential_view`, named on the revocation's audit
+        event) and is what the scores fold lists voids by: the voids made with the key at or after it are listed for
+        review, and no score moves. It is stated ONCE: the same moment again is the retry of a revoke (nothing is
+        audited twice), another moment is a conflict (409), and a key already revoked plain takes the statement on
+        its record without a second revocation. The record of a compromised credential is never pruned
+        (:meth:`_prune_agent_credentials`): the listing reads it.
         """
         if principal is None or principal.via == 'credential':
             raise forbidden('Session authority required to revoke an agent credential')
+        stated = self._compromise_time(compromised_at)
         with self.store.lock:
             self._refresh_authority(principal)
             agent = self._agent_owned(principal, agent_id)
@@ -7625,14 +7650,61 @@ class Service:
                 self._require_kept_credential(agent, credential, keep)
             if credential.get('revoked'):
                 # A retry after a failed save can persist the pending revocation,
-                # without claiming another revocation or appending a second event.
+                # without claiming another revocation or appending a second event. A compromise
+                # stated on a key already revoked is kept on its record the same way, and is
+                # audited once on its own: the statement is a fact the scores listing reads, so
+                # who stated it and when is kept (the retry of a statement writes nothing).
+                if self._state_compromise(credential, compromised_at, stated):
+                    self._audit_compromise(request_id, principal, agent, credential)
                 return {'id': credential_id, 'agent': agent['id'], 'revoked': True}
             before = self.agent_scopes(agent)
             credential['revoked'] = True
+            self._state_compromise(credential, compromised_at, stated)
             self._prune_agent_credentials(agent)
-            self._audit_agent_credential(principal, agent, credential, 'agents.credentials.revoked',
-                                         before, request_id)
+            event = self._audit_agent_credential(principal, agent, credential, 'agents.credentials.revoked',
+                                                 before, request_id)
+            if stated is not None:
+                event['compromised_at'] = credential['compromised_at']
         return {'id': credential_id, 'agent': agent['id'], 'revoked': True}
+
+    def _compromise_time(self, value):
+        """The moment a revoke states a key was compromised at: ``None`` when it states none, an aware UTC
+        ``datetime`` that is not in the future, else 400 (kittrial-5bb.669)."""
+        if value is None:
+            return None
+        parsed = lanes.moment(value.strip()) if isinstance(value, str) else None
+        if parsed is None:
+            raise invalid('compromised_at must be an ISO-8601 moment')
+        if parsed.timestamp() > self._expiry_now():
+            raise invalid('compromised_at must not be in the future')
+        return parsed
+
+    def _state_compromise(self, credential, value, stated):
+        """Keep the stated compromise time on the credential record, once (kittrial-5bb.669).
+
+        The same moment again is a retry; another moment is a conflict and the first one stands.
+        The text is kept as it was stated, so the record quotes the statement. Answered: whether
+        the statement was written now (a retry and no statement answer ``False``).
+        """
+        if stated is None:
+            return False
+        held = lanes.moment(credential.get('compromised_at'))
+        if held is not None:
+            if held == stated:
+                return False
+            raise conflict('The credential already states a compromise time; another time is a conflict',
+                           {'compromised_at': credential['compromised_at']})
+        credential['compromised_at'] = value.strip()
+        return True
+
+    def _audit_compromise(self, request_id, principal, agent, credential):
+        """One ``agents.credentials.compromised`` event: a key already revoked is stated compromised
+        (kittrial-5bb.669). A revoke that states it carries the time on its own event instead."""
+        event = self.audit(request_id, principal, 'agents.credentials.compromised', 'committed',
+                           actor=self.agent_actor(agent))
+        event.update(agent_id=agent['id'], target_credential_id=credential['id'],
+                     compromised_at=credential['compromised_at'])
+        return event
 
     def _require_kept_credential(self, agent, credential, keep):
         """Refuse (409) unless ``keep`` names a newer working key of the same scopes on the same agent."""

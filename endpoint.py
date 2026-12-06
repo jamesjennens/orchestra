@@ -45,7 +45,7 @@ from reserved_comments import (attachment_value_refusal, bd_flag_value_slots, bd
                                is_merge_slot_id, shown_token, write_targets, MERGE_SLOT_LABEL, MERGE_SLOT_SUFFIX,
                                reserved_label_in_args, refuse_http_actor, status_change_targets, title_change_targets,
                                unresolved_bd_flags)
-from http_authority import AuthorityConfig, NativeRunner, CAP_APPROVE, CAP_COORDINATE, CAP_PROJECT_ADMIN, CAP_READ, CAP_RECORDS, verified_web_authority, block_mismatch_denial, required_capability, descriptor_actor_denial, http_actor_denial, is_mutating_invocation, journal_path, run_guarded, stamp_write, coordinate_holder, descriptor_clock
+from http_authority import AuthorityConfig, NativeRunner, CAP_APPROVE, CAP_COORDINATE, CAP_PROJECT_ADMIN, CAP_READ, CAP_RECORDS, verified_web_authority, block_mismatch_denial, required_capability, descriptor_actor_denial, http_actor_denial, is_mutating_invocation, journal_path, run_guarded, stamp_write, coordinate_standing, descriptor_clock
 
 #: One warning per line on stderr (kittrial-5bb.197 review request 01a12894, item 6):
 #: the configuration warnings and the native warnings are collected in one list, and
@@ -2282,19 +2282,21 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                         read_context['budget_seconds'] = (float(budget) if isinstance(budget, (int, float))
                                                            and not isinstance(budget, bool) else None)
                     # A void by a caller who is not the assessor stands on the LIVE caller (Slice
-                    # 1 r5 review, item 1): decided HERE on the state read above, from the
-                    # descriptor the service sent, as the account of its session or the agent of
-                    # its credential, never from the actor the request names; and the fold judges
-                    # grants on the clock that descriptor carries (item 2), as the service does.
-                    # The descriptor is the service's own only where this endpoint was launched
+                    # 1 r5 review, item 1), and is written with the evidence of that standing
+                    # (kittrial-5bb.669): decided HERE on the state read above, from the
+                    # descriptor the service sent, as the account of its session by role or the
+                    # agent of its credential by grant, never from the actor the request names;
+                    # and the fold judges grants on the clock that descriptor carries (item 2),
+                    # as the service does, which is the clock the evidence is dated by. The
+                    # descriptor is the service's own only where this endpoint was launched
                     # with the authority store (``authority_config``: a command-line flag no
                     # request can set). On the host route the block is the caller's own writing,
                     # checked by nobody, and is ignored as the kit ignores it elsewhere there
-                    # (Opus's r6 review, r8): it names no holder and carries no clock; the host's
-                    # operators are the host's and the fold runs on the host clock.
+                    # (Opus's r6 review, r8): it names no standing and carries no clock; the host's
+                    # operators stand by their own evidence and the fold runs on the host clock.
                     trusted = authority_config is not None
-                    read_context['coordinate_holder'] = (
-                        coordinate_holder(read_context['authority_state'], request, name)
+                    read_context['coordinate_standing'] = (
+                        coordinate_standing(read_context['authority_state'], request, name)
                         if trusted and isinstance(read_context.get('authority_state'), dict)
                         and isinstance(request, dict) else None)
                     read_context['authority_clock'] = (
