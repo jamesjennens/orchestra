@@ -539,8 +539,8 @@ class VoidValidityOnTheService(http_scores.ReviewR7Pins):
         return [payload for kind, payload in (agent_scores._classify(c.get('text'))
                 for c in self.backend._task(project, tid).get('comments') or ()) if kind == 'void']
 
-    def _report(self, token, project=None):
-        res = self.request('GET', '/v1/projects/%s/scores?days=30' % (project or self.alpha), token=token)
+    def _report(self, token, project=None, query=''):
+        res = self.request('GET', '/v1/projects/%s/scores?days=30%s' % (project or self.alpha, query), token=token)
         self.assertEqual(200, res.status, res.data)
         return res.data
 
@@ -676,6 +676,165 @@ class VoidValidityOnTheService(http_scores.ReviewR7Pins):
             self.assertEqual([self.ASSESSED] * 2, self._totals(self.a1_actor, self.alex, self.admin))
         self.assertTrue(after['listed_voids'][0]['reversed'])
         self.assertEqual(tid, written[0][2])
+
+    def test_a_void_outlives_the_expiry_of_the_key_that_made_it(self):
+        # The decision's second point, on the key's own lifetime: the key the void was made with
+        # reaches its expiry, on the registry still and never revoked. The void it made stands.
+        target = self._assess(self.a1_actor, 'assess-669-expire-1')
+        self._grant(self.a2_id, True)
+        done = self._void(self.a2_secret, self.a1_actor, target, 'void-669-expire-1')
+        self.assertEqual(201, done.status, done.data)
+        self.assertEqual(self.a2_credential, self._void_records(self.a1_actor)[0]['authority']['credential_id'])
+        key = self.service.state['credentials'][self.a2_credential]
+        self.assertFalse(key.get('revoked'), key)
+        # Both of the key's deadlines behind it: the stored expiry and the raw one an agent key
+        # is issued with.
+        key['expires_at'] = self.service._now() - 60
+        key['agent_raw_expires_at'] = self.service._now() - 120
+        self.assertEqual([self.VOIDED] * 2, self._totals(self.a1_actor, self.alex, self.admin))
+        # The expired key writes nothing more ...
+        expired = self._void(self.a2_secret, self.a1_actor, target, 'void-669-expire-2')
+        self.assertEqual(401, expired.status, expired.data)
+        # ... and a new key changes nothing: the void was never gone, and one more record on the
+        # assessment already voided leaves the totals where they are.
+        issued = self.request('POST', '/v1/agents/%s/credentials' % self.a2_id, {}, token=self.alex)
+        self.assertEqual(201, issued.status, issued.data)
+        again = self._void(issued.data['credential']['secret'], self.a1_actor, target, 'void-669-expire-3')
+        self.assertEqual(201, again.status, again.data)
+        self.assertEqual([self.VOIDED] * 2, self._totals(self.a1_actor, self.alex, self.admin))
+
+    def _as_written_before_the_model(self, subject_actor, comment_id):
+        """Turn the void record ``comment_id`` on ``subject_actor``'s lane into the shape a kit
+        before the model wrote: no evidence on it, its bytes otherwise the kit's own."""
+        record = next(c for c in self.backend._task(self.alpha, self.deliveries[subject_actor][0])['comments']
+                      if c['id'] == comment_id)
+        payload = json.loads(record['text'][len(agent_scores.SCORE_ASSESSMENT_VOID_PREFIX):])
+        del payload[agent_scores.VOID_AUTHORITY_FIELD]
+        record['text'] = agent_scores.SCORE_ASSESSMENT_VOID_PREFIX + canonical_bytes(payload).decode('utf-8')
+
+    def test_a_void_written_before_the_model_is_judged_live_at_every_read(self):
+        # A record of a kit before the model carries no evidence, and the fold judges its author's
+        # standing live, as that kit did: a disabled owner, coordinator or superuser holds none,
+        # and the void such a record made counts for nothing until the account stands again.
+        self._set_member(self.alex, self.alpha, self.carol_id, 'coordinator')
+        self._account(self.dave_id, superuser=True)
+        target = self._assess(self.a1_actor, 'assess-669-legacy-1')
+        written = []
+        for who, name in ((self.alex, 'owner'), (self.carol, 'coordinator'), (self.dave, 'superuser')):
+            done = self._void(who, self.a1_actor, target, 'void-669-legacy-' + name)
+            self.assertEqual(201, done.status, done.data)
+            written.append(done.data['comment_id'])
+        self.assertEqual([self.VOIDED], self._totals(self.a1_actor, self.admin))
+        for comment_id in written:
+            self._as_written_before_the_model(self.a1_actor, comment_id)
+        stored = [json.loads(c['text'][len(agent_scores.SCORE_ASSESSMENT_VOID_PREFIX):])
+                  for c in self.backend._task(self.alpha, self.deliveries[self.a1_actor][0])['comments']
+                  if c['id'] in written]
+        self.assertEqual(3, len(stored))
+        for payload in stored:
+            self.assertEqual('void-claim-check', payload['operation'])
+            self.assertNotIn(agent_scores.VOID_AUTHORITY_FIELD, payload)
+        # Still written by three who hold ``coordinate`` now: folded.
+        self.assertEqual([self.VOIDED], self._totals(self.a1_actor, self.admin))
+        for uid in (self.alex_id, self.carol_id, self.dave_id):
+            self._account(uid, disabled=True)
+        # None of the three holds it any more: judged live, the records count for nothing.
+        self.assertEqual([self.ASSESSED], self._totals(self.a1_actor, self.admin))
+        # One of them standing again is enough for the record it made ...
+        self._account(self.carol_id, disabled=False)
+        self.assertEqual([self.VOIDED], self._totals(self.a1_actor, self.admin))
+        self._account(self.carol_id, disabled=True)
+        self.assertEqual([self.ASSESSED], self._totals(self.a1_actor, self.admin))
+        self._account(self.dave_id, disabled=False)
+        self.assertEqual([self.VOIDED], self._totals(self.a1_actor, self.admin))
+        self._account(self.dave_id, disabled=True)
+        self.assertEqual([self.ASSESSED], self._totals(self.a1_actor, self.admin))
+        self._account(self.alex_id, disabled=False)
+        self.assertEqual([self.VOIDED], self._totals(self.a1_actor, self.admin))
+
+    def test_a_void_an_older_kit_wrote_with_a_grant_is_judged_live_through_the_grant(self):
+        # The same rule for a record an older kit wrote with an agent's grant: no evidence on it,
+        # so the read judges that grant live, as Slice 1 did -- the grant itself, the account's
+        # role that caps it, and the key -- and the record is never rewritten.
+        target = self._assess(self.a2_actor, 'assess-669-legacy-agent-1')
+        self._set_member(self.alex, self.alpha, self.blair_id, 'coordinator')
+        self._grant(self.b1_id, True)
+        done = self._void(self.b1_secret, self.a2_actor, target, 'void-669-legacy-agent-1')
+        self.assertEqual(201, done.status, done.data)
+        self._as_written_before_the_model(self.a2_actor, done.data['comment_id'])
+        self.assertEqual([self.VOIDED], self._totals(self.a2_actor, self.alex))
+        # The grant taken back, and given again.
+        self._grant(self.b1_id, False)
+        self.assertEqual([self.ASSESSED], self._totals(self.a2_actor, self.alex))
+        self._grant(self.b1_id, True)
+        self.assertEqual([self.VOIDED], self._totals(self.a2_actor, self.alex))
+        # The grant is capped by its account's live role: Blair lowered, the record counts for
+        # nothing; Blair a coordinator again, it stands again.
+        self._set_member(self.alex, self.alpha, self.blair_id, 'contributor')
+        self.assertEqual([self.ASSESSED], self._totals(self.a2_actor, self.alex))
+        self._set_member(self.alex, self.alpha, self.blair_id, 'coordinator')
+        self.assertEqual([self.VOIDED], self._totals(self.a2_actor, self.alex))
+        # And bounded by the key: its raw deadline passed on the service's raw clock, the grant
+        # is not in effect; the key live again, it is.
+        key = next(c for c in self.service.state['credentials'].values()
+                   if c.get('agent_id') == self.b1_id and not c.get('revoked'))
+        key['agent_raw_expires_at'] = self.service._raw_now() - 60
+        self.assertEqual([self.ASSESSED], self._totals(self.a2_actor, self.alex))
+        key['agent_raw_expires_at'] = self.service._raw_now() + 3600
+        self.assertEqual([self.VOIDED], self._totals(self.a2_actor, self.alex))
+
+    def test_the_listing_names_the_own_lanes_alone_and_is_narrowed_with_the_answer(self):
+        # Two voids of one assessment, each made with a granted agent's key: Alex's a2 and Blair's
+        # b1, both keys then revoked as compromised before the voids. The listing follows the
+        # lanes the caller may see: the owner and the superuser see both, Blair his own agent's
+        # alone, and an answer narrowed after its read is narrowed in its listing too.
+        target = self._assess(self.a1_actor, 'assess-669-own-1')
+        self._grant(self.a2_id, True)
+        # b1's grant needs Blair to be a coordinator of Alpha; he is a contributor again before
+        # he reads, and the void b1 made stands.
+        self._set_member(self.alex, self.alpha, self.blair_id, 'coordinator')
+        self._grant(self.b1_id, True)
+        b1_credential = next(cid for cid, c in self.service.state['credentials'].items()
+                             if c.get('agent_id') == self.b1_id and not c.get('revoked'))
+        voids = []
+        for secret, name in ((self.a2_secret, 'a2'), (self.b1_secret, 'b1')):
+            done = self._void(secret, self.a1_actor, target, 'void-669-own-' + name)
+            self.assertEqual(201, done.status, done.data)
+            voids.append(done.data['comment_id'])
+        self._set_member(self.alex, self.alpha, self.blair_id, 'contributor')
+        compromised = http_auth.now_iso(self.service._now() - 3600)
+        for token, aid, cid, name in ((self.alex, self.a2_id, self.a2_credential, 'a2'),
+                                      (self.blair, self.b1_id, b1_credential, 'b1')):
+            revoked = self.request('POST', '/v1/agents/%s/credentials/%s/revoke' % (aid, cid),
+                                   {'compromised_at': compromised}, token=token,
+                                   key='revoke-669-own-' + name)
+            self.assertIn(revoked.status, (200, 204), revoked.data)
+
+        def listed(report):
+            return [entry['void_comment_id'] for entry in report['listed_voids']]
+
+        self.assertEqual(sorted(voids), sorted(listed(self._report(self.admin))))
+        self.assertEqual(sorted(voids), sorted(listed(self._report(self.alex))))
+        # The lane filter names that lane's void alone (a lane is its agent's id).
+        self.assertEqual([voids[0]], listed(self._report(self.admin, query='&lane=%s' % self.a2_id)))
+        self.assertEqual([voids[1]], listed(self._report(self.admin, query='&lane=%s' % self.b1_id)))
+        # Blair, a contributor: his own agent's void alone, under 'own'.
+        own = self._report(self.blair)
+        self.assertEqual('own', own['scope'])
+        self.assertEqual([voids[1]], listed(own))
+        # Alex reads under 'all' and is lowered to a contributor while the read runs: the answer
+        # is 'own' over the own rows, and its listing is the own lanes' alone.
+
+        def demote():
+            with self.service.store.lock:
+                self.service.state['memberships'][self.alpha][self.alex_id] = 'contributor'
+        read = http_scores.ReviewR3Pins._during_read(self, lambda project_id: demote() if project_id == self.alpha else None)
+        with read:
+            narrowed = self.request('GET', '/v1/projects/%s/scores?days=30' % self.alpha, token=self.alex)
+        self.assertEqual(200, narrowed.status, narrowed.data)
+        self.assertEqual(('own', 'own'), (narrowed.data['scope'], narrowed.data['scope_basis']), narrowed.data)
+        self.assertEqual([voids[0]], listed(narrowed.data))
+        self.assertEqual([voids[0]], listed(self._report(self.alex)))
 
 
 @http_scores.without_inherited_tests
