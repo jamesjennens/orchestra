@@ -158,6 +158,46 @@ class ScopeRuleTests(FencedCase):
         self.assertEqual({'rooms_post', 'rooms_item_post'}, http_service.FENCED_ROUTES)
 
 
+class ExistenceOracleTests(FencedCase):
+    """r4 (Neon MUST-1): on a backend whose files_project answers from the project directories (EndpointBackend:
+    404 only when <root>/projects/<pid> is absent), a rooms credential learned which projects exist: 403 for an
+    existing foreign project, 404 for one that does not exist. Both fenced routes now judge the project first, so
+    the two answer the same status and body."""
+
+    def setUp(self):
+        super().setUp()
+        import tempfile
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+
+        def endpoint_like(project_id):            # EndpointBackend.files_project, over a scratch root
+            path = root / 'projects' / project_id
+            if not path.is_dir():
+                raise http_service.not_found('Project not found')
+            return path
+        self.backend.files_project = endpoint_like
+        admin_token = self.admin_token()
+        made = self.request('POST', '/v1/projects', {'project_id': 'beta', 'name': 'Beta'}, token=admin_token)
+        self.assertIn(made.status, (200, 201), made.data)
+        for name in ('beta', self.project):
+            (root / 'projects' / name).mkdir(parents=True)
+
+    def test_a_foreign_project_and_a_missing_one_answer_alike_on_both_fenced_routes(self):
+        bodies = {'messages': {'text': 'hello'}, 'items': {'item_kind': 'note', 'title': 't', 'text': 'x'}}
+        self.assertEqual({'rooms_post', 'rooms_item_post'}, http_service.FENCED_ROUTES)
+        for route, body in bodies.items():
+            answers = []
+            for project in ('beta', 'nosuchproj'):
+                answer = self.request('POST', '/v1/projects/%s/rooms/general/%s' % (project, route), body,
+                                      token=self.rooms)
+                error = (answer.data or {}).get('error') or {}
+                answers.append((answer.status, error.get('code'), error.get('message')))
+            with self.subTest(route=route):
+                self.assertEqual(answers[0], answers[1], answers)
+                self.assertEqual(404, answers[0][0], answers)
+
+
 class LiveCheckTests(FencedCase):
     def test_revoke_reaches_it_and_the_list_shows_it(self):
         listed = self.request('GET', '/v1/agents/%s' % self.rooms_agent, token=self.tokens['carl'])
