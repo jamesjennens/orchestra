@@ -39,6 +39,7 @@ class Carried(rules.RulesHelpers, unittest.TestCase):
     def deployment(self, operators=None, **settings):
         document = json.loads((self.root / 'deployment.private.json').read_text(encoding='utf-8'))
         document.pop('external_builder_contributions', None)
+        document.pop('http_state', None)                                  # r2: a test may name its own state path
         (self.root / 'deployment.private.json').write_text(json.dumps(document), encoding='utf-8')
         super().deployment(operators=[OPS, PM] if operators is None else operators, **settings)
 
@@ -158,6 +159,26 @@ class Carried(rules.RulesHelpers, unittest.TestCase):
         state = self.root / 'http-state.json'
         self.assertFalse(os.path.lexists(str(state)))
         os.symlink(str(self.root / 'no-such-state.json'), str(state))
+        self.addCleanup(lambda: state.unlink(missing_ok=True))
+        self.refused_on_the_cli_route('accounts and agents could not be read')
+
+    def test_the_deployments_state_path_is_read_on_the_cli_route(self):
+        # r2 (combined RC, cli-known-actors d): a deployment that names its http_state elsewhere was not read.
+        harness, _ = self.web()
+        elsewhere = self.root / 'state-elsewhere' / 'http-state.json'
+        elsewhere.parent.mkdir(exist_ok=True)
+        shutil.copyfile(str(harness.tmp / 'state.json'), str(elsewhere))
+        self.addCleanup(lambda: elsewhere.unlink(missing_ok=True))
+        self.deployment(external_builder_contributions=True, independent_approval=True, http_state=str(elsewhere))
+        self.assertFalse(os.path.lexists(str(self.root / 'http-state.json')))
+        self.refused_on_the_cli_route('lane zcbuild is a known actor')
+
+    def test_an_unreadable_state_file_fails_closed_on_the_cli_route(self):
+        # r2 (pins, M15): a state file that is there but cannot be read refuses.
+        self.deployment(external_builder_contributions=True, independent_approval=True)
+        state = self.root / 'http-state.json'
+        self.assertFalse(os.path.lexists(str(state)))
+        state.write_text('{not json', encoding='utf-8')
         self.addCleanup(lambda: state.unlink(missing_ok=True))
         self.refused_on_the_cli_route('accounts and agents could not be read')
 

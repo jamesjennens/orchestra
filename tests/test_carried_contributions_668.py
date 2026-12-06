@@ -126,6 +126,15 @@ class Contribute(unittest.TestCase):
         with self.assertRaises(ValueError):
             Chain().write(CARRIER, contribute(), owners=no_registry, **ON)
 
+    def test_unreadable_known_names_fail_closed(self):
+        # r2 (pins, M13): the route's accounts and agents loader failing refuses.
+        def unreadable():
+            raise ValueError('the authority document could not be read')
+        with self.assertRaises(ValueError):
+            Chain().write(CARRIER, contribute(), known_names=unreadable, **ON)
+        with self.assertRaises(ValueError):
+            Chain().write(CARRIER, contribute(), known_names={'zcbuild'}, **ON)
+
     def test_a_caller_cannot_declare_the_vendor(self):
         body = contribute()
         body['carried_for'] = {'lane': 'zcbuild', 'vendor': 'google', 'model_family': 'gemini'}
@@ -228,6 +237,32 @@ class Approve(unittest.TestCase):
         self.assertEqual(2, len(chain.issue()['comments']))
         with self.assertRaises(ValueError):
             chain.write(APPROVER, approve(cid, lane='codexg'), **ON)
+
+    def test_the_builder_lanes_listing_must_still_match_its_stamp(self):
+        # r2 (combined RC, approve-current-listing): an operator relisted zcbuild zai -> google after the
+        # contribution; a google reviewer then passed against the old stamp. The builder lane is looked up again and
+        # a disagreement refuses (an operator reconciles).
+        chain, cid = self.carried_chain()
+        relisted = dict(LANES, zcbuild={'vendor': 'google', 'model_family': 'gemini'})
+        with self.assertRaises(ValueError) as caught:
+            chain.write(APPROVER, approve(cid, lane='codexg'), lanes=relisted, **ON)
+        self.assertIn('zcbuild', str(caught.exception))
+        delisted = {name: entry for name, entry in LANES.items() if name != 'zcbuild'}
+        with self.assertRaises(ValueError):
+            chain.write(APPROVER, approve(cid, lane='codexg'), lanes=delisted, **ON)
+
+    def test_the_builder_lane_is_not_its_own_reviewer(self):
+        chain, cid = self.carried_chain()
+        with self.assertRaises(ValueError) as caught:
+            chain.write(APPROVER, approve(cid, lane='zcbuild'), **ON)
+        self.assertIn('its own reviewer', str(caught.exception))
+
+    def test_the_setting_is_needed_at_approve_too(self):
+        # r2 (pins, M10)
+        chain, cid = self.carried_chain()
+        with self.assertRaises(ValueError) as caught:
+            chain.write(APPROVER, approve(cid), external_builder=False, independent_approval=True)
+        self.assertIn('external_builder_contributions', str(caught.exception))
 
     def test_a_reviewer_lane_on_an_uncarried_approve_is_refused(self):
         chain = Chain()

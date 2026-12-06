@@ -50,6 +50,13 @@ class TheList(unittest.TestCase):
             lanes.load(self.project)
         self.assertIn('record_json', (ROOT / 'external_lanes.py').read_text(encoding='utf-8'))
 
+    def test_a_deeply_nested_list_fails_closed(self):
+        # r2 (combined RC, lane-list-parse): a list nested ~200000 deep raised RecursionError through the review write.
+        (self.project / lanes.FILE).write_text('{"schema_version": 1, "audit": [], "lanes": ' + '[' * 200000 +
+                                               ']' * 200000 + '}', encoding='utf-8')
+        with self.assertRaises(lanes.LanesUnreadable):
+            lanes.load(self.project)
+
     def test_a_malformed_list_fails_closed(self):
         for bad in ('{', '[]', json.dumps({'schema_version': 2, 'lanes': {}, 'audit': []}),
                     json.dumps({'schema_version': 1, 'lanes': [], 'audit': []}),
