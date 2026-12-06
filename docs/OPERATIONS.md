@@ -3684,9 +3684,11 @@ The deployment operator rolls out the route in this order:
 Each draft has a host-private, signed binding under
 `<project>/.interface-ssh-provenance/<digest>.json` (directory 0700, file
 0600). The binding ties the route and principal to the program, native anchor,
-author and comment, revision and hash. The acceptance route requires the
-complete matching binding. Incomplete, missing or edited evidence leaves the
-draft readable and blocks this proposer from web acceptance. Retry an
+author and comment, revision and hash. Staging web acceptance requires an
+enabled route and the complete matching binding. Turning the route off
+blocks staging proposals, revisions and acceptance under the staging authority.
+Existing drafts stay readable. Incomplete, missing or edited evidence also
+blocks this proposer from web acceptance. Retry an
 uncertain staging write using the same operation ID and content. The audit
 directory is included in the coordination backup. Restore it alongside the
 original project's native rows and preserve the deployment's private

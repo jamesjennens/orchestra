@@ -5342,8 +5342,9 @@ program coordinator accepts, with an interfaces-scoped owner delegation for agen
 For the [JJBP staging draft route](OPERATIONS.md#jjbp-staging-interface-drafts),
 GET detail adds a verified `proposal_origin` for the reviewed draft. The PM
 uses the same pinned accept request. Acceptance of a draft from this route
-requires its completed host-private provenance and an independent accepting
-party even when the installation's general independence rule is off.
+requires the staging route to be enabled, completed host-private provenance,
+and an independent accepting party even when the installation's general
+independence rule is off. Draft detail remains readable when staging is off.
 No link adds membership or read permission. A complete readable, consumer-free view
 is required to accept a state-only retirement; no override is implemented. Schemas
 are pointers/digests, never automatically fetched, and compatibility reads unverified.

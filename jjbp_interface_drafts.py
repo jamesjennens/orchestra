@@ -125,7 +125,8 @@ def admitted(root, path, wrapper, project, actor, principal, projects):
         if options is None or not options['enabled']:
             return None
         if (project != options['program'] or actor != options['coordinator']
-                or principal != options['principal'] or projects != frozenset((AREA, project))
+                or principal != options['principal'] or not isinstance(projects, frozenset)
+                or projects != frozenset((AREA, project))
                 or str(Path(wrapper).resolve(strict=True)) != options['wrapper']
                 or not live_binding(options, path, operators(root))):
             return None
@@ -323,6 +324,8 @@ def web_draft_author(root, path, operators, state, payload, acceptor, user_id, r
     options = current_setting(root)
     if options is None or options['program'] != Path(path).name or options['coordinator'] != author:
         return None
+    if not options['enabled']:
+        return False
     draft = revisions.get(payload['revision'])
     if draft is None or draft['sha256'] != payload['record_sha256']:
         return False
