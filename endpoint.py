@@ -1617,7 +1617,7 @@ def _interface_origin(root, path, project, operators):
 
 
 def _write_jjbp_interface(root, path, request, args, run, warnings, wrapper, project,
-                          actor, key_projects, key_principal):
+                          actor, key_projects, key_principal, project_path):
     import interface_lock
     import interface_records
     import jjbp_interface_drafts as staging
@@ -1656,7 +1656,7 @@ def _write_jjbp_interface(root, path, request, args, run, warnings, wrapper, pro
         def read_project(other):
             if not allowed(other):
                 return None
-            other_path = project_dir(root, other)
+            other_path = project_path(other)
             if not (other_path / '.beads/metadata.json').is_file():
                 return None
             with held_coordination_lock(other_path, shared=True):
@@ -2475,7 +2475,8 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                 options = admitted(root, path, jjbp_wrapper, name, actor, key_principal, key_projects)
                 if options is not None:
                     return _write_jjbp_interface(root, path, request, args, run, run_warnings,
-                                                 jjbp_wrapper, name, actor, key_projects, key_principal)
+                                                 jjbp_wrapper, name, actor, key_projects, key_principal,
+                                                 lambda other: project_dir(root, other))
             return {'returncode':2,'stdout':'','stderr':'Interface writes need authenticated web authority or the operator interface-apply command.\n','records_status':403}
         def ctx_for(writing):
             from http_authority import read_state,decide,CAP_READ,CAP_COORDINATE
