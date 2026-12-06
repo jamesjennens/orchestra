@@ -8896,6 +8896,15 @@ class ApiHandler(BaseHTTPRequestHandler):
         if self.command == 'POST' and isinstance(key, str) and key.startswith(rooms.RESERVED_KEY_PREFIXES):
             raise invalid('An Idempotency-Key may not start with %s: those names belong to the '
                           'room itself.' % ' or '.join(rooms.RESERVED_KEY_PREFIXES))
+        # kittrial-5bb.607 r4 (m1; zcrev NOTE 1): the project's visibility is judged BEFORE its folder is looked
+        # up, on every rooms route at once. A caller for whom it does not exist, or is not theirs, gets the same
+        # 404 for both, never a 403 that tells a foreign project from a missing one. A 403 here means the project
+        # IS theirs to see; the route then answers with its own refusal (a credential, a missing role).
+        try:
+            self._project(ctx, CAP_READ)
+        except HttpError as error:
+            if error.status != 403:
+                raise
         place = getattr(self.backend, 'files_project', None)
         project = place(ctx.params['pid']) if place is not None else None
         if project is None:
@@ -9635,8 +9644,8 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/rooms/(?P<rid>' + ID + r')/messages', fenced=True)
     def rooms_post(self, ctx):
+        _record, role = self._project(ctx, CAP_ROOMS_POST)      # r4 (m1): authority first, as rooms_item_post
         self._rooms_project(ctx)
-        _record, role = self._project(ctx, CAP_ROOMS_POST)
         payload = ctx.payload if isinstance(ctx.payload, dict) else {}
         if set(payload) != {'text'}:
             raise invalid('Send exactly: text')

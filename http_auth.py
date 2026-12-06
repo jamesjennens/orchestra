@@ -162,7 +162,7 @@ FENCED_KEYS = ('fenced_credentials', 'fenced_credential_tokens')
 # endpoint shares; the Store adds the writes (the record before and after each replace) and saves a suspension.
 from http_authority import (CREDENTIAL_SUSPENDED_MESSAGE, WRITER_KIT, WRITER_SCHEMA, WRITER_SUFFIX,  # noqa: E402
                             is_fenced, mark_suspended, merge_fenced, parse_state_document, read_writer_record,
-                            writer_entry, writer_trusted_entry)
+                            writer_entries_match, writer_entry, writer_trusted_entry)
 
 
 def split_fenced(state):
@@ -1042,14 +1042,17 @@ class _ActivityExpired(Exception):
 # kittrial-5bb.592 r2 (review item unsaved-wedge, VERIFIED condition 1): what a reconcile may carry from this
 # process's unsaved memory onto a newer image another writer committed. An explicit list, never a general merge.
 #: A flag whose setting narrows: carried when set to True.
-RECONCILE_TRUE_NARROWS = frozenset({'revoked', 'disabled', 'archived', 'used', 'suspended'})
+RECONCILE_TRUE_NARROWS = frozenset({'revoked', 'disabled', 'archived', 'used'})
+#: kittrial-5bb.607 r4 (Neon): a marker whose setting narrows: carried when set to a non-empty map (mark_suspended's
+#: {"at", "reason"}), and never over the marker the newer image already has.
+RECONCILE_MARKER_NARROWS = frozenset({'suspended'})
 #: A flag whose clearing narrows: carried when set to False.
 RECONCILE_FALSE_NARROWS = frozenset({'enabled'})
 #: The time and actor of a narrowing just carried, set only where the newer image has none.
 RECONCILE_NARROWING_NOTES = frozenset({'revoked_at', 'revoked_by', 'used_at', 'disabled_at', 'disabled_by',
                                        'archived_at', 'archived_by'})
 #: A field whose removal would WIDEN (a flag, a deadline): a removal is carried only for other keys.
-RECONCILE_KEEP_ON_REMOVAL = RECONCILE_TRUE_NARROWS | RECONCILE_FALSE_NARROWS | frozenset(
+RECONCILE_KEEP_ON_REMOVAL = RECONCILE_TRUE_NARROWS | RECONCILE_MARKER_NARROWS | RECONCILE_FALSE_NARROWS | frozenset(
     {'expires_at', 'idle_expires', 'absolute_expires', 'expires'})
 #: A use stamp: carried only onto a record theirs still has live, and never past its own absolute deadline.
 RECONCILE_STAMPS = frozenset({'last_used', 'last_used_raw', 'idle_expires', 'last_seen_at'})
@@ -1106,6 +1109,9 @@ def reconcile_states(base, mine, theirs, appended=None):
         """Carry one changed value into ``record`` (theirs), or say it is dropped."""
         if key in RECONCILE_TRUE_NARROWS and new is True:
             record[key] = True
+        elif key in RECONCILE_MARKER_NARROWS and isinstance(new, dict) and new:
+            if not record.get(key):
+                record[key] = copy.deepcopy(new)
         elif key in RECONCILE_FALSE_NARROWS and new is False:
             record[key] = False
         elif key in RECONCILE_NARROWING_NOTES and old is None and new is not None:
@@ -1156,7 +1162,8 @@ def reconcile_states(base, mine, theirs, appended=None):
                 continue
             if key not in old:
                 if isinstance(theirs_here, dict) and theirs_here is not None and (
-                        key in RECONCILE_TRUE_NARROWS | RECONCILE_FALSE_NARROWS | RECONCILE_NARROWING_NOTES) \
+                        key in RECONCILE_TRUE_NARROWS | RECONCILE_FALSE_NARROWS | RECONCILE_NARROWING_NOTES
+                        | RECONCILE_MARKER_NARROWS) \
                         and len(path) >= 2:
                     leaf(key, here, None, new[key], theirs_here, False)
                 else:
@@ -1229,11 +1236,14 @@ class Store:
         self._trusted_entry = None
         #: The fenced credentials a load just suspended, to be saved at once (VERIFIED condition 6).
         self._suspended_unsaved = []
+        #: r4 (zcrev S1): the entry a load trusted out of a two-entry (pending) record, to be confirmed alone.
+        self._confirm_pending = None
         self.state = self._load()
         if self.state['cursor_key'] is None:
             self.state['cursor_key'] = secrets.token_hex(32)
             self.save()
         self._save_suspension()
+        self._confirm_trusted()
         self.records = RecordStore(
             self.path.with_name(self.path.name + RECORD_STORE_SUFFIX),
             clock=lambda: self.clock())
@@ -1352,6 +1362,10 @@ class Store:
         trusted = writer_trusted_entry(self.path, entry)
         fenced = {key for key, record in data['credentials'].items() if is_fenced(record)}
         self._trusted_entry = trusted
+        # r4 (zcrev S1): a stop between a replace and its confirm leaves [old, new], and a later load would trust
+        # either; the one this load trusted is confirmed alone once the load is done (_confirm_trusted).
+        self._confirm_pending = trusted if trusted is not None and len(read_writer_record(self.path) or ()) > 1 \
+            else None
         if not fenced or trusted is not None:
             return []
         marked = mark_suspended(data['credentials'], fenced, now_iso(self.clock()))
@@ -1370,6 +1384,34 @@ class Store:
             except (OSError, ValueError):
                 pass
         return marked
+
+    def _confirm_trusted(self):
+        """r4 (zcrev S1): name the file a load trusted out of a pending pair alone, so the other entry (a file a
+        stop left behind, or one moved back) is never trusted again. Under the exclusive lock, and only while the
+        file is still that entry and the record still the pair; never raises (a pair left as it was is r3's state).
+        A read-only loader (load_state_document) does not come here and writes nothing."""
+        trusted, self._confirm_pending = self._confirm_pending, None
+        if trusted is None:
+            return
+        try:
+            with file_lock(str(self.path) + '.lock', timeout=self.GENERATION_WAIT):
+                entries = read_writer_record(self.path) or []
+                if len(entries) < 2 or trusted not in entries:
+                    return
+                handle = open_regular(Path(os.path.realpath(str(self.path))))
+                try:
+                    current = writer_entry(handle.read(), os.fstat(handle.fileno()))
+                finally:
+                    handle.close()
+                if not writer_entries_match(current, trusted):
+                    return
+                write_writer_record(self.path, [trusted])
+        except Exception as error:                  # (TimeoutError, OSError, ValueError): the pair stays
+            try:
+                print('The writer record of %s was not confirmed after a load (%s); the pair stays.'
+                      % (ascii(str(self.path)), ascii(str(error)[:200])), file=sys.stderr, flush=True)
+            except (OSError, ValueError):
+                pass
 
     def _save_suspension(self):
         """Save a suspension a load just made (condition 6). A save that cannot run now leaves it in memory, unsaved,
@@ -1442,6 +1484,7 @@ class Store:
                 # file lock above is released.
                 if self._suspended_unsaved:
                     self._save_suspension()
+                self._confirm_trusted()
 
     def _refresh_locked(self, reload, timeout):
         """The body of :meth:`refresh_authority`, under ``self.lock``."""
