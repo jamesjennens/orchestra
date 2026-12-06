@@ -1,0 +1,368 @@
+"""Private configuration and provenance for the JJBP staging draft route."""
+from datetime import datetime, timezone
+import hmac
+import os
+from pathlib import Path
+import re
+import secrets
+import stat
+
+from coordination import atomic
+import record_json
+from requirements import canonical_bytes, content_hash
+from sessions import valid_actor, valid_principal
+
+
+AREA = 'jjbp'
+ROUTE = 'ssh-jjbp-staging'
+SETTING = 'jjbp_interface_drafts'
+JOURNAL = '.interface-ssh-provenance'
+HEX = re.compile(r'[0-9a-f]{64}')
+OPTIONS = frozenset(('enabled', 'wrapper', 'program', 'principal', 'coordinator'))
+FIELDS = frozenset(('schema_version', 'route', 'program', 'id', 'key', 'revision',
+                    'record_sha256', 'actor', 'principal', 'operation_id',
+                    'status', 'comment_id', 'mac'))
+
+
+def _private(path, *, directory=False):
+    info = path.lstat()
+    kind = stat.S_ISDIR if directory else stat.S_ISREG
+    if not kind(info.st_mode) or (os.name != 'nt' and
+            (info.st_uid != os.geteuid() or info.st_mode & 0o077)):
+        raise ValueError('Staging configuration and provenance must be private and host-owned')
+
+
+def _options(value):
+    from admin import validate_name
+    from reserved_comments import http_actor_like
+
+    if not isinstance(value, dict) or set(value) != OPTIONS or type(value['enabled']) is not bool:
+        raise ValueError('Expected one JJBP staging configuration and one coordinator')
+    wrapper = value['wrapper']
+    if not isinstance(wrapper, str) or not Path(wrapper).is_absolute() or Path(wrapper).name != 'staging_endpoint.py':
+        raise ValueError('Expected the absolute JJBP staging wrapper path')
+    if not isinstance(value['program'], str) or validate_name(value['program']) == AREA:
+        raise ValueError('Expected one program project distinct from jjbp')
+    valid_principal(value['principal'], 'JJBP staging principal')
+    actor = valid_actor(value['coordinator'], 'JJBP staging coordinator')
+    if http_actor_like(actor):
+        raise ValueError('JJBP staging must name a bound host actor')
+    return value
+
+
+def _document(root):
+    from admin import _unique_json_object, read_regular_text
+
+    path = Path(root) / 'deployment.private.json'
+    _private(path)
+    data = record_json.loads(read_regular_text(path), object_pairs_hook=_unique_json_object)
+    if not isinstance(data, dict):
+        raise ValueError('Unreadable JJBP staging deployment configuration')
+    return data
+
+
+def setting(document):
+    if SETTING not in document:
+        return None
+    value = document[SETTING]
+    if not isinstance(value, dict) or set(value) != OPTIONS | {'proof_secret'}:
+        raise ValueError('Expected one complete JJBP staging configuration')
+    _options({key: value[key] for key in OPTIONS})
+    if not _digest(value['proof_secret']):
+        raise ValueError('Invalid JJBP staging provenance configuration')
+    return value
+
+
+def configure(root, actor, options):
+    """Host-only operation. Commit the policy and its audit in one private replacement."""
+    import admin
+    import interface_lock
+    from keyed_records import require_configured_operator
+    from sessions import owners
+
+    with interface_lock.held(root), admin.deployment_config_lock(root):
+        operators = admin.operators(root, strict=True)
+        require_configured_operator(actor, operators, 'configure JJBP staging interface drafts')
+        options = dict(_options(options))
+        options['wrapper'] = str(Path(options['wrapper']).resolve(strict=options['enabled']))
+        if options['enabled'] and not Path(options['wrapper']).is_file():
+            raise ValueError('Expected a regular JJBP staging wrapper file')
+        _options(options)
+        document = _document(root)
+        prior = setting(document)
+        project = admin.project_dir(root, options['program'])
+        if options['enabled'] and (options['coordinator'] in operators or
+                owners(project).get(options['coordinator']) != options['principal']):
+            raise ValueError('The staging coordinator must be the bound non-operator actor in the program')
+        before = {key: prior[key] for key in OPTIONS} if prior is not None else None
+        if before == options:
+            return {'changed': False, **options}
+        history = document.get(SETTING + '_audit', [])
+        if not isinstance(history, list):
+            raise ValueError('JJBP staging configuration audit is unreadable')
+        document[SETTING] = dict(options, proof_secret=prior['proof_secret'] if prior else secrets.token_hex(32))
+        event = {'actor': actor, 'at': datetime.now(timezone.utc).isoformat(timespec='seconds'),
+                 'before': before, 'after': options}
+        document[SETTING + '_audit'] = [*history[-199:], event]
+        admin.atomic_private_write(Path(root) / 'deployment.private.json',
+                                   canonical_bytes(document).decode('utf-8'))
+        return {'changed': True, **options}
+
+
+def live_binding(options, path, operators):
+    from sessions import owners
+
+    return (options['coordinator'] not in operators and
+            owners(path).get(options['coordinator']) == options['principal'])
+
+
+def admitted(root, path, wrapper, project, actor, principal, projects):
+    """Evaluate the host launch and the live project registry, never request origin."""
+    from admin import operators
+
+    try:
+        options = setting(_document(root))
+        if options is None or not options['enabled']:
+            return None
+        if (project != options['program'] or actor != options['coordinator']
+                or principal != options['principal'] or not isinstance(projects, frozenset)
+                or projects != frozenset((AREA, project))
+                or str(Path(wrapper).resolve(strict=True)) != options['wrapper']
+                or not live_binding(options, path, operators(root))):
+            return None
+        return options
+    except (OSError, ValueError, TypeError, RecursionError):
+        return None
+
+
+def _digest(value):
+    return isinstance(value, str) and HEX.fullmatch(value) is not None
+
+
+def _file_name(program, anchor, revision):
+    return content_hash({'program': program, 'id': anchor, 'revision': revision}) + '.json'
+
+
+def validate_entry(entry, filename, program=None):
+    """Validate the closed sidecar format for reads, backup and restore."""
+    from admin import validate_name
+    from interface_records import valid_key
+
+    if not isinstance(entry, dict) or set(entry) != FIELDS or type(entry['schema_version']) is not int \
+            or entry['schema_version'] != 1 or entry['route'] != ROUTE:
+        raise ValueError('Invalid JJBP staging provenance')
+    if not isinstance(entry['program'], str) or validate_name(entry['program']) == AREA \
+            or (program is not None and entry['program'] != program):
+        raise ValueError('JJBP staging provenance is for a different program')
+    valid_key(entry['key'])
+    valid_actor(entry['actor'])
+    valid_principal(entry['principal'])
+    if any(not isinstance(entry[key], str) or not entry[key] or len(entry[key]) > 160
+           for key in ('id', 'operation_id')) or type(entry['revision']) is not int or entry['revision'] < 1:
+        raise ValueError('Invalid JJBP staging revision binding')
+    if filename != _file_name(entry['program'], entry['id'], entry['revision']) \
+            or not _digest(entry['record_sha256']) or not _digest(entry['mac']):
+        raise ValueError('Invalid JJBP staging provenance digest or path')
+    comment = entry['comment_id']
+    if entry['status'] == 'pending' and comment is None:
+        return entry
+    if entry['status'] == 'complete' and isinstance(comment, str) and 0 < len(comment) <= 160:
+        return entry
+    raise ValueError('Invalid JJBP staging provenance completion')
+
+
+def _signature(data, secret):
+    fields = {key: value for key, value in data.items() if key != 'mac'}
+    return hmac.digest(bytes.fromhex(secret), canonical_bytes(fields), 'sha256').hex()
+
+
+def _load(path, secret, program):
+    from admin import _unique_json_object, read_regular_text
+
+    try:
+        _private(path.parent, directory=True)
+        _private(path)
+    except FileNotFoundError:
+        return None
+    data = record_json.loads(read_regular_text(path, limit=8192), object_pairs_hook=_unique_json_object)
+    validate_entry(data, path.name, program)
+    if not hmac.compare_digest(data['mac'], _signature(data, secret)):
+        raise ValueError('JJBP staging provenance authentication failed')
+    return data
+
+
+def _store(path, data, secret, program):
+    signed = dict(data, mac=_signature(data, secret))
+    validate_entry(signed, path.name, program)
+    try:
+        atomic(path, signed, mode=0o600)
+    except OSError:
+        raise ValueError('Could not write the private JJBP staging provenance') from None
+    return signed
+
+
+def _comment(row, record, actor):
+    from interface_records import KIND
+
+    body = KIND.entry_comment(record)
+    hits = [comment for comment in row.get('comments') or []
+            if isinstance(comment, dict) and comment.get('text') == body]
+    if len(hits) != 1 or hits[0].get('author') != actor or not hits[0].get('id'):
+        return None
+    return hits[0]['id']
+
+
+def writer(path, options, operation_id):
+    """Return two hooks for one draft write, called with the project lock held."""
+    program = options['program']
+    secret = options['proof_secret']
+    folder = Path(path) / JOURNAL
+
+    def begin(row, record, actor, existing):
+        target = folder / _file_name(program, row['id'], record['revision'])
+        candidate = {'schema_version': 1, 'route': ROUTE, 'program': program, 'id': row['id'],
+                     'key': record['key'], 'revision': record['revision'], 'record_sha256': record['sha256'],
+                     'actor': actor, 'principal': options['principal'], 'operation_id': operation_id,
+                     'status': 'pending', 'comment_id': None}
+        try:
+            prior = _load(target, secret, program)
+        except OSError:
+            raise ValueError('Could not read the private JJBP staging provenance') from None
+        if prior is not None:
+            if any(prior[key] != value for key, value in candidate.items() if key not in ('status', 'comment_id')):
+                raise ValueError('JJBP staging provenance belongs to a different draft attempt')
+            return prior
+        if existing:
+            raise ValueError('An existing draft cannot acquire staging provenance on retry')
+        try:
+            folder.mkdir(mode=0o700, exist_ok=True)
+            _private(folder, directory=True)
+        except OSError:
+            raise ValueError('Could not create the private JJBP staging provenance directory') from None
+        return _store(target, candidate, secret, program)
+
+    def complete(binding, row, record):
+        comment = _comment(row, record, binding['actor'])
+        if comment is None or (binding['status'] == 'complete' and binding['comment_id'] != comment):
+            raise ValueError('Could not confirm the exact JJBP staging draft comment')
+        if binding['status'] == 'pending':
+            target = folder / _file_name(program, row['id'], record['revision'])
+            _store(target, dict(binding, status='complete', comment_id=comment), secret, program)
+
+    return begin, complete
+
+
+def proof(path, options, row, draft):
+    """The exact completed binding or None, including on damage or journal loss."""
+    if draft is None or draft['acceptance_state'] != 'draft' or draft['owner_project'] != AREA:
+        return None
+    if options is None or options['program'] != Path(path).name:
+        return None
+    target = Path(path) / JOURNAL / _file_name(options['program'], row['id'], draft['revision'])
+    try:
+        entry = _load(target, options['proof_secret'], options['program'])
+        if (entry is not None and entry['status'] == 'complete' and entry['key'] == draft['key']
+                and entry['record_sha256'] == draft['sha256']
+                and entry['actor'] == options['coordinator'] and entry['principal'] == options['principal']
+                and _comment(row, draft, entry['actor']) == entry['comment_id']):
+            return entry
+    except (OSError, ValueError, TypeError, RecursionError):
+        pass
+    return None
+
+
+def current_setting(root):
+    try:
+        return setting(_document(root))
+    except (OSError, ValueError, TypeError, RecursionError):
+        return None
+
+
+def check_lineage(context, path, options, payload, actor):
+    """Check the same locked snapshot that the draft writer is about to use."""
+    from interface_records import KIND, DraftRefusal
+
+    key = payload['key']
+    owner = context.stored_owner(key)
+    if owner is None and payload['operation'] == 'propose':
+        return
+    if owner != AREA:
+        raise DraftRefusal('JJBP staging may change only a draft owned by jjbp')
+    if payload['owner_project'] != owner:
+        raise DraftRefusal('JJBP staging cannot change the stored owner_project')
+    rows = context.own()
+    entry = KIND.find_entry(rows, key, context.operators)
+    row = next(row for row in rows if row.get('id') == entry['native_id'])
+    raw = KIND.existing_revisions(row)
+    if (any(item['acceptance_state'] != 'draft' for item in raw.values()) or
+            KIND.existing_acceptances(row)):
+        raise DraftRefusal('JJBP staging may change only a never-accepted draft')
+    live = KIND.live_row(row, context.operators)[0]
+    revisions = KIND.existing_revisions(live)
+    if not revisions:
+        raise DraftRefusal('No current JJBP staging draft')
+    latest = max(revisions)
+    if KIND.revision_authors_on(live).get(latest) != actor:
+        raise DraftRefusal('The current JJBP staging draft belongs to another actor')
+    if payload['operation'] == 'revise':
+        # An interrupted retry of the current revision checks the preceding draft.
+        # The native CAS and the signed pending binding still require the same operation.
+        base = latest - 1 if payload.get('revision') == latest else latest
+        if proof(path, options, live, revisions.get(base)) is None:
+            raise DraftRefusal('The current draft has no verified JJBP staging provenance')
+
+
+def web_draft_author(root, path, operators, state, payload, acceptor, user_id, row, revisions, author):
+    """Decide the staging author's standing, or leave an unrelated author to the web rule."""
+    from http_authority import actor_parties, http_actor_id
+    from interface_records import DraftRefusal
+    from review_workflow import same_party
+    from sessions import owners
+
+    if http_actor_id(author) is not None:
+        return None
+    options = current_setting(root)
+    if options is None:
+        return None if author in operators else False
+    if options['program'] != Path(path).name or options['coordinator'] != author:
+        return None
+    if not options['enabled']:
+        return False
+    draft = revisions.get(payload['revision'])
+    if draft is None or draft['sha256'] != payload['record_sha256']:
+        return False
+    entry = proof(path, options, row, draft)
+    if entry is None or entry['actor'] != author:
+        return False
+    try:
+        if not live_binding(options, path, operators):
+            return False
+        ownership = owners(path)
+    except (OSError, ValueError):
+        return False
+    if not all(isinstance(state.get(key), dict) for key in ('agents', 'users', 'credentials')):
+        return False
+    callers = set(actor_parties(state, acceptor, options['program']))
+    if user_id:
+        callers.add(user_id)
+    proposers = actor_parties(state, author, options['program'])
+    if (same_party(acceptor, author, ownership) or callers & proposers or
+            any(ownership.get(party) == entry['principal'] for party in callers)):
+        raise DraftRefusal('JJBP staging drafts require an independent accepting party')
+    return True
+
+
+def origin_for_view(path, options, row, view, operators):
+    from interface_records import KIND
+
+    if options is None or row is None:
+        return None
+    draft = view.get('proposed')
+    if draft is None and view.get('record') is not None:
+        try:
+            live = KIND.live_row(row, operators)[0]
+            draft = KIND.existing_revisions(live).get(view['record']['revision'] - 1)
+        except (ValueError, TypeError, KeyError):
+            return None
+    entry = proof(path, options, row, draft)
+    return {key: entry[key] for key in ('route', 'principal', 'actor')} if entry else None

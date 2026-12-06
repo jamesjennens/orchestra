@@ -2687,8 +2687,13 @@ linked defining area. A program coordinator accepts through
 ordinary F3 acceptance fields and `Idempotency-Key`. An agent also needs the
 person owner's live `record-acceptance` delegation scoped to **interfaces**;
 reference/capability delegations do not grant it. Both authority checks run again
-at the endpoint under its canonical write guard. A self-declared host actor is
-not proof of coordinator standing: SSH interface writes are refused. A configured
+at the endpoint under its canonical write guard. The ordinary SSH endpoint
+refuses interface writes. The [JJBP staging exception](OPERATIONS.md#jjbp-staging-interface-drafts)
+is default-off and admits `interface propose --file FILE` and
+`interface revise --file FILE` for the configured actor's own jjbp drafts.
+`interface get` adds verified `proposal_origin` (route, principal, actor) when
+the exact draft carries the host-issued binding. The separate web acceptor must
+be independent. A configured
 host operator uses `admin.py interface-apply` instead: `operation: "draft"`
 writes a direct-accepted revision 1 with F3 evidence, `operation: "revise"`
 writes a draft revision `N+1` (`revision >= 2`, `expected_sha256` of the newest
@@ -2702,7 +2707,7 @@ draft proposers in the active unaccepted cycle against the current operator
 allowlist and defining-area authority, and requiring eligible non-HTTP host
 operator standing for any host-attributed draft). Only plain non-HTTP configured
 host operators run `admin.py interface-apply` (`usr_*`/`agent_*` actors are
-refused before dispatch). No new web, SSH, or cross-project grant is added;
+refused before dispatch). The host command does not change remote authority;
 duplicate JSON keys are refused before any write, exact retries with the same
 `operation_id`, actor, and bytes reconcile idempotently while fresh operation
 IDs for an already-written revision are refused with no new receipt — except

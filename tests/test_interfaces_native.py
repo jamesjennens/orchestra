@@ -18,6 +18,91 @@ from test_web_records import _valid_cap_propose
 
 @unittest.skipIf(native_fixture.endpoint is None,'native endpoint is POSIX-only')
 @unittest.skipIf(native_fixture.BD is None,'requires pinned ORCHESTRA_BD_BIN')
+class NativeJJBPInterfaceDrafts(fixture.NativeLinkTests):
+    # Do not rerun the inherited unrelated native-link test.
+    test_native_a_program_link_from_proposal_to_the_read=None
+
+    def test_jjbp_staging_draft_reaches_native_and_independent_web_accept(self):
+        from coordination import atomic
+        from jjbp_interface_drafts import configure
+
+        self.deployment(operators=['ops'], coordinator_writes=True, independent_approval=False)
+        admin = native_fixture.admin
+        h = self.harness
+        area = self.root / 'projects' / 'jjbp'
+        area.mkdir()
+        initialized = subprocess.run([
+            str(self.r.bd_path), 'init', '--server', '--external', '--server-host', '127.0.0.1',
+            '--server-port', str(self.runtime.port), '--server-user', 'root', '--prefix', 'jjbp',
+            '--database', 'jjbp', '--skip-agents', '--skip-hooks', '--non-interactive',
+        ], cwd=area, env=admin.environment(self.root), capture_output=True, text=True, timeout=90)
+        self.assertEqual(0, initialized.returncode, initialized.stderr)
+        made = h.request('POST', '/v1/projects', {'project_id': 'jjbp', 'name': 'Synthetic area'}, token=self.owner)
+        self.assertEqual(201, made.status, made.data)
+        links = [('pp', 'program.area.jjbp', 'Area: jjbp\nState: in'),
+                 ('jjbp', 'program.member-of', 'Program: pp\nState: in')]
+        for project, key, statement in links:
+            def run(args):
+                return admin.run_bd(self.root, project, ['--actor', 'ops', *args])
+            decision = json.loads(run(['create', 'Join program', '--type', 'decision', '--json']))['id']
+            body = {'schema_version': 1, 'operation': 'draft', 'operation_id': 'stage-link-' + key,
+                    'key': key, 'title': 'Synthetic link', 'statement': statement,
+                    'authority': {'type': 'decision', 'id': decision},
+                    'owner': 'person:maintainer', 'review_by': payload()['review_by'], 'tags': [],
+                    'decisions': [], 'acceptance_state': 'accepted',
+                    'acceptance': acceptance(decision_id=decision)}
+            refs.apply_native(body, 'ops', run, self.root / 'projects' / project,
+                              operator=True, operators=['ops'])
+        actor, principal = 'synthetic-jjbp-coordinator', 'person:synthetic-jjbp'
+        program = self.root / 'projects' / 'pp'
+        atomic(program / '.sessions.json', {'schema_version': 1, 'records': {}, 'owners': {actor: principal}})
+        wrapper = self.root / 'staging_endpoint.py'
+        wrapper.touch()
+        marker = self.root / 'deployment.private.json'
+        marker.chmod(0o600)
+        configure(self.root, 'ops', {'enabled': True, 'wrapper': str(wrapper), 'program': 'pp',
+                                    'principal': principal, 'coordinator': actor})
+
+        def staging_request(verb, body):
+            clean = {key: value for key, value in body.items() if key != 'operation'}
+            request = {'project': 'pp', 'actor': actor, 'action': 'interface',
+                       'args': [verb, '@attachment:request'],
+                       'attachments': {'request': {'flag': '--file', 'text': json.dumps(clean)}}}
+            return native_fixture.endpoint.execute_jjbp_staging(
+                self.root, request, wrapper=wrapper, key_projects=frozenset({'pp', 'jjbp'}),
+                key_principal=principal,
+            )
+
+        first = staging_request('propose', payload(owner_project='jjbp'))
+        self.assertEqual(0, first['returncode'], first)
+        draft = json.loads(first['stdout'])
+        second = staging_request('revise', payload(owner_project='jjbp', operation_id='stage-revision',
+                                  revision=2, expected_sha256=draft['sha256'], meaning='Synthetic revision'))
+        self.assertEqual(0, second['returncode'], second)
+        revised = json.loads(second['stdout'])
+        path = '/v1/projects/pp/interfaces/iface.quotes.v1'
+        read = h.request('GET', path, token=self.owner)
+        self.assertEqual(200, read.status, read.data)
+        self.assertEqual((2, revised['sha256'], actor),
+                         (read.data['proposed']['revision'], read.data['proposed']['sha256'], read.data['proposed_by']))
+        origin = {'route': 'ssh-jjbp-staging', 'principal': principal, 'actor': actor}
+        self.assertEqual(origin, read.data['proposal_origin'])
+        register = h.request('GET', '/v1/projects/pp/program', token=self.owner)
+        self.assertEqual(200, register.status, register.data)
+        self.assertEqual(origin, register.data['interfaces']['items'][0]['proposal_origin'])
+        body = {'expected_revision': 2, 'record_sha256': revised['sha256'], 'evidence': 'Synthetic review'}
+        refused = h.request('POST', path + '/accept', dict(body, proposal_origin=origin),
+                            token=self.owner, key='reject-origin-input')
+        self.assertEqual(422, refused.status, refused.data)
+        accepted = h.request('POST', path + '/accept', body, token=self.owner, key='staging-pm-accept')
+        self.assertEqual(200, accepted.status, accepted.data)
+        read = h.request('GET', path, token=self.owner)
+        self.assertEqual(3, read.data['record']['revision'])
+        self.assertEqual(origin, read.data['proposal_origin'])
+
+
+@unittest.skipIf(native_fixture.endpoint is None,'native endpoint is POSIX-only')
+@unittest.skipIf(native_fixture.BD is None,'requires pinned ORCHESTRA_BD_BIN')
 class NativeInterfaceTests(fixture.NativeLinkTests):
     # Do not rerun the inherited unrelated native-link test.
     test_native_a_program_link_from_proposal_to_the_read=None
