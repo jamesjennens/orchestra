@@ -257,9 +257,9 @@ class JJBPInterfaceDrafts(unittest.TestCase):
         with patch.object(staging, '_store', side_effect=pending_only):
             self.assertEqual(124, self.request('propose', self.draft())['returncode'])
         before = self.success('get', self.draft()['key'], route='web')
+        self.refused('accept', self.accept_body(before['proposed']), route='web', message='stored draft proposer')
         self.assertNotIn('proposal_origin', before)
         self.assertEqual('pending', json.loads(self.evidence_file().read_text())['status'])
-        self.refused('accept', self.accept_body(before['proposed']), route='web', message='stored draft proposer')
         draft = self.proposed()
         self.assertEqual(1, draft['revision'])
         self.assertEqual('complete', json.loads(self.evidence_file().read_text())['status'])
