@@ -1839,8 +1839,7 @@ def attach_brief_scores(result, *, warm_scores=None, scope='own', actor=None, ow
 
     assignee_allowed = allowed(assignee)
     reviewer_allowed = (allowed(reviewer)
-                        and (not isinstance(assignee, str)
-                             or review_workflow.author_key(reviewer) != review_workflow.author_key(assignee)))
+                        and (not isinstance(assignee, str) or not same_lane(reviewer, assignee)))
     if not assignee_allowed and not reviewer_allowed:
         return result
 
@@ -1878,6 +1877,12 @@ def _own_score_keys(actor, own_actors):
     return {review_workflow.author_key(name)
             for name in list(own_actors or ()) + ([actor] if isinstance(actor, str) and actor else [])
             if isinstance(name, str) and name}
+
+
+def same_lane(one, other):
+    """Whether two labels name the same attributing lane (``review_workflow.author_key``)."""
+    import review_workflow
+    return review_workflow.author_key(one) == review_workflow.author_key(other)
 
 
 def lane_scoreable(target, scope, own_actors=None):
