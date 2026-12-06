@@ -337,6 +337,31 @@ class TheCommands(unittest.TestCase):
         self.assertNotEqual(0, self.run_tool('register-installed', '--interfaces', bad, '--installed', self.base / 'x').returncode)
         self.assertFalse((self.base / 'x').exists())
 
+    def test_the_tool_alone_says_it_needs_its_companion_and_still_rolls_back(self):
+        # The docs publish "this installation tool" as a file: without interfaces_manifest.py beside it, an install
+        # is refused with a sentence (no traceback) and the way back still works (C1).
+        import shutil
+        alone = self.base / 'alone'
+        alone.mkdir()
+        shutil.copy(str(ROOT / 'tools' / 'office_release.py'), str(alone / 'office_release.py'))
+        import subprocess
+        said = subprocess.run([sys.executable, '-I', str(alone / 'office_release.py'), 'check-interfaces',
+                               '--release', self.file('im2.json', needs()), '--installed', self.records],
+                              capture_output=True, text=True)
+        self.assertEqual(1, said.returncode)
+        self.assertIn('interfaces_manifest.py', said.stderr)
+        self.assertNotIn('Traceback', said.stderr)
+        root = self.base / 'root'
+        (root / 'releases' / 'r1').mkdir(parents=True)
+        (root / 'releases' / 'r2').mkdir(parents=True)
+        os.symlink('releases/r2', str(root / 'current'))
+        os.symlink('releases/r1', str(root / 'previous'))
+        back = subprocess.run([sys.executable, '-I', str(alone / 'office_release.py'), 'rollback', '--install-root', root],
+                              capture_output=True, text=True)
+        self.assertEqual(0, back.returncode, back.stderr)
+        self.assertEqual('releases/r1', os.readlink(str(root / 'current')))
+        self.assertIn('record was not updated', back.stdout)
+
     def test_no_vector_runner_in_the_check(self):
         # Q3: check-interfaces never runs vectors; the kit ships none, so its installer runs none (C2 dropped).
         source = (ROOT / 'tools' / 'interfaces_manifest.py').read_text(encoding='utf-8')

@@ -192,7 +192,7 @@ class TheInterpreter(unittest.TestCase):
         tree = ast.parse(source, feature_version=(3, 6))
         imported = {alias.name.split('.')[0] for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}
         imported |= {node.module.split('.')[0] for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)}
-        self.assertLessEqual(imported, {'json', 're', 'math'}, imported)
+        self.assertLessEqual(imported, {'json', 'os', 're', 'time'}, imported)    # slice 3: os and time for the records
         self.assertFalse([n for n in ast.walk(tree) if isinstance(n, ast.NamedExpr)])
         self.assertNotIn('dataclass', source)
         self.assertFalse([n for n in tree.body if isinstance(n, ast.ImportFrom) and n.module == '__future__'])

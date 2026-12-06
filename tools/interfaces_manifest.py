@@ -13,9 +13,15 @@ key with the ``-draft.`` segment (``iface.<name>-draft.v1``; PM ruling 2026-12-0
 
 Library only (kittrial-5bb.618). The installer (tools/office_release.py) runs under the host's Python 3.6, so this is
 Python 3.6 standard library only. A refusal is a ``ManifestError`` whose text names where, on one short line.
+
+The install check (slice 3; the PM's answers Q2-Q4, 2026-12-06) compares a release with the box's
+installed-interfaces/ folder: one <component>.json per installed component, its current interfaces.json. It is a
+reusable check for any component's release and never runs vectors (Q3): those are each component's own job.
 """
 import json
+import os
 import re
+import time
 
 #: The register's key grammar, copied from interface_records.KEY (a test pins the two equal): the installer cannot
 #: import the register module.
@@ -157,3 +163,151 @@ def parse(raw):
             seen.add(key)
     return document
 
+
+
+# -- The install check and the installed records (kittrial-5bb.618 slice 3) -------------------------------------------
+
+LOG_NAME = 'install-log.jsonl'
+REFUSE, WARN = 'refuse', 'warn'
+
+
+def _providers(documents):
+    """{key: highest provided revision} and {interface name: {major, ...}} over the given interfaces.json documents."""
+    keys, names = {}, {}
+    for document in documents:
+        for entry in document.get('provides') or ():
+            keys[entry['key']] = max(keys.get(entry['key'], 0), entry['revision'])
+            name, major = name_and_major(entry['key'])
+            names.setdefault(name, set()).add(major)
+    return keys, names
+
+
+def _status(entry, keys, names):
+    """How one consumes entry stands against the providers: ('ok'|'lower'|'draft'|'major'|'missing', detail)."""
+    key, wanted = entry['key'], entry['min_revision']
+    if key in keys:
+        have = keys[key]
+        if is_draft(key):
+            return ('draft', (have, wanted)) if have != wanted else ('ok', None)
+        return ('lower', (have, wanted)) if have < wanted else ('ok', None)
+    name, _ = name_and_major(key)
+    if name in names:
+        return 'major', sorted(names[name])
+    return 'missing', None
+
+
+def _majors(majors):
+    return '/'.join('v%d' % major for major in majors)
+
+
+def check(release, installed, first_release=False):
+    """[(REFUSE|WARN, line), ...], refusals first, for installing ``release`` on a box whose installed-interfaces/ holds
+    ``installed`` ({component: interfaces.json document}).
+
+    The release's own old file is replaced by it, so it is never its own provider. ``first_release`` (Q4) downgrades a
+    missing provider that no installed file names at all; it is refused when the release's component already has a
+    file (release two or later)."""
+    own = release['component']
+    if first_release and own in installed:
+        raise ManifestError('--first-release: %s already has an installed file' % own)
+    others = [document for component, document in sorted(installed.items()) if component != own]
+    after_keys, after_names = _providers(others + [release])
+    before_keys, before_names = _providers(list(installed.values()))
+    findings = []
+    for entry in release['consumes']:
+        state, detail = _status(entry, after_keys, after_names)
+        key = entry['key']
+        if state == 'missing':
+            findings.append((WARN, 'WARNING %s: no provider (first release)' % key) if first_release
+                            else (REFUSE, 'REFUSED %s: no installed provider' % key))
+        elif state == 'major':
+            findings.append((REFUSE, 'REFUSED %s: box has %s' % (key, _majors(detail))))
+        elif state == 'lower':
+            findings.append((WARN, 'WARNING %s: box has rev %d, wants %d' % (key, detail[0], detail[1])))
+        elif state == 'draft':
+            findings.append((WARN, 'WARNING %s: draft, box rev %d, wants %d' % (key, detail[0], detail[1])))
+    for component, document in sorted(installed.items()):
+        if component == own:
+            continue
+        for entry in document.get('consumes') or ():
+            before, _ = _status(entry, before_keys, before_names)
+            if before in ('missing', 'major'):
+                continue                                    # unmet already: not this release's refusal
+            state, detail = _status(entry, after_keys, after_names)
+            key = entry['key']
+            if state == 'missing':
+                findings.append((REFUSE, 'REFUSED %s: %s needs it; this drops it' % (key, component)))
+            elif state == 'major':
+                findings.append((REFUSE, 'REFUSED %s: %s needs it; this has %s' % (key, component, _majors(detail))))
+            elif state in ('lower', 'draft') and before == 'ok':
+                findings.append((WARN, 'WARNING %s: %s wants rev %d, this has %d' % (key, component, detail[1],
+                                                                                   detail[0])))
+    for role in ROLES:
+        for entry in release.get(role) or ():
+            if 'note' in entry:
+                findings.append((WARN, 'WARNING %s: carries a note' % entry['key']))
+    return [finding for finding in findings if finding[0] == REFUSE] + \
+        [finding for finding in findings if finding[0] == WARN]
+
+
+def load_installed(directory):
+    """{component: document} from installed-interfaces/; an absent folder is an empty box. A file that is not
+    <component>.json of a valid v1 document is refused by its name."""
+    found = {}
+    if not os.path.isdir(directory):
+        return found
+    for name in sorted(os.listdir(directory)):
+        if not name.endswith('.json') or name.startswith('.'):
+            continue
+        path = os.path.join(directory, name)
+        try:
+            with open(path, 'rb') as handle:
+                document = parse(handle.read())
+        except (OSError, ManifestError) as error:
+            raise ManifestError('installed-interfaces/%s: %s' % (name[:40], str(error)[:40]))
+        if document['component'] + '.json' != name:
+            raise ManifestError('installed-interfaces/%s names %s' % (name[:40], document['component'][:30]))
+        found[document['component']] = document
+    return found
+
+
+def preflight(directory):
+    """The record folder exists and can be written, BEFORE anything is switched (C3)."""
+    try:
+        os.makedirs(directory, exist_ok=True)
+        probe = os.path.join(directory, '.write-probe-%d' % os.getpid())
+        with open(probe, 'wb'):
+            pass
+        os.remove(probe)
+    except OSError:
+        raise ManifestError('cannot write %s' % directory)
+
+
+def write_record(directory, raw):
+    """installed-interfaces/<component>.json := ``raw``, atomically (a temporary file, then a rename), read-only."""
+    component = parse(raw)['component']
+    os.makedirs(directory, exist_ok=True)
+    target = os.path.join(directory, component + '.json')
+    temporary = os.path.join(directory, '.%s.json.%d' % (component, os.getpid()))
+    with open(temporary, 'wb') as handle:
+        handle.write(raw)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.chmod(temporary, 0o444)
+    os.replace(temporary, target)
+    return component
+
+
+def remove_record(directory, component):
+    """No record for ``component``: the release now current carries no interfaces.json."""
+    path = os.path.join(directory, component + '.json')
+    if os.path.lexists(path):
+        os.remove(path)
+
+
+def log_event(directory, event):
+    """Append one line to installed-interfaces/install-log.jsonl (the install checkpoint's local record)."""
+    os.makedirs(directory, exist_ok=True)
+    line = dict(event, at=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()))
+    with open(os.path.join(directory, LOG_NAME), 'a') as handle:
+        handle.write(json.dumps(line, sort_keys=True) + '\n')

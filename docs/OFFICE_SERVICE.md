@@ -121,7 +121,10 @@ python3 tools/office_release.py build ... --bd-archive <BD_STATIC_TARBALL>   --d
   is and whether it starts on the host.
 
 Publish the artifact, its SHA-256, this installation tool and the source commit
-through the approved artifact route. On RHEL 8, run the installer with
+through the approved artifact route. The installation tool is two files, kept side
+by side: `tools/office_release.py` and `tools/interfaces_manifest.py` (the interface
+check, kittrial-5bb.618); without the second, `install` and `activate` refuse with a
+sentence, and `rollback` still works. On RHEL 8, run the installer with
 `/usr/libexec/platform-python` (Python 3.6); `python3` may not be installed.
 The installer needs only that standard library; the service uses the bundled
 interpreter. `install` verifies the artifact digest and inner archives, extracts
