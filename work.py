@@ -1483,6 +1483,15 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
             limit=a.capability_limit,offset=a.capability_offset)
     return result
 
+def pin_tool_model(payload,std_extracted):
+    """(tool, model) of a contribution's standards pin. kittrial-5bb.668: a carried contribution's model is the builder
+    lane's LISTED model family, labelled as listed, never the carrier's declaration (C4)."""
+    carried=payload.get('carried_for')
+    if isinstance(carried,dict) and isinstance(carried.get('model_family'),str):
+        return 'listed for lane %s'%carried['lane'],carried['model_family']
+    return std_extracted.get('declared_tool'),std_extracted.get('declared_model')
+
+
 def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None,review_writes=None,
             independent_approval=False,coordinator_writes=False,owners=None,verified_web_authority=False,
             lanes_scope='all',provenance_writes=True,identity_names=None,comment_authority=None,
@@ -1738,13 +1747,10 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                       coordinator_writes=coordinator_writes, owners=owners, verified_web_authority=verified_web_authority,
                       verifiers=verifiers, identity_names=identity_names)
         if reg_status=='active' and result.get('comment_id'):
-            tool,model=std_extracted.get('declared_tool'),std_extracted.get('declared_model')
-            carried=cleaned_payload.get('carried_for')
-            if isinstance(carried,dict):
-                # kittrial-5bb.668: a carried contribution's model is the builder lane's LISTED family, labelled as
-                # listed, never the carrier's declaration.
-                listed=external_lanes.lookup(external_lanes.load(path),carried['lane'])
-                tool,model='listed for lane %s'%listed['lane'],listed['model_family']
+            stamped=dict(cleaned_payload)
+            if isinstance(cleaned_payload.get('carried_for'),dict):
+                stamped['carried_for']=external_lanes.lookup(external_lanes.load(path),cleaned_payload['carried_for']['lane'])
+            tool,model=pin_tool_model(stamped,std_extracted)
             review_standards.record_contribution_pin(
                 std_store,result['comment_id'],cleaned_payload['commit'],
                 declared_tool=tool,declared_model=model)
