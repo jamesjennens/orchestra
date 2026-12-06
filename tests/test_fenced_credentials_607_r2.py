@@ -456,6 +456,17 @@ class PendingPairTests(R2Case):
         self.assertTrue(credential.get('suspended') or credential.get('revoked'), credential)
         self.assert_refused(again)
 
+    def test_the_confirm_never_names_an_entry_the_file_no_longer_is(self):
+        # The file moved on to the pair's OTHER entry (this kit's own write, not yet confirmed) between the load and
+        # the confirm: naming the stale entry alone would make this kit's own file look foreign.
+        path, _keep = self.stopped_revoke()
+        old, new = record_of(path)['entries']
+        store = self.service.store
+        store._confirm_pending = old
+        store._confirm_trusted()
+        self.assertEqual([old, new], record_of(path)['entries'])
+        self.assertFalse(self.suspended_in(Store(path)))
+
     def test_a_read_only_load_writes_nothing(self):
         path, _keep = self.stopped_revoke()
         record = Path(str(path) + http_authority.WRITER_SUFFIX)
