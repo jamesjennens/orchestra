@@ -395,6 +395,44 @@ class BinaryOpenTests(unittest.TestCase):
         self.assertIn('fstat', text[start:start + 600])
         self.assertNotIn('`os.stat`', text[start:start + 600])
 
+class PendingPairTests(R2Case):
+    """r4 (zcrev S1, probe D): a stop between the replace and the confirm leaves the record [old, new], and a load
+    trusts either. With the old inode kept by a hard link, the pre-revoke file moved back was TRUSTED. A Store load
+    that trusts one entry of a two-entry record now confirms the record to that entry alone (under the exclusive
+    lock, while the file is still that entry); a read-only load writes nothing."""
+
+    def stopped_revoke(self):
+        path = self.path()
+        keep = path.with_name(path.name + '.old-inode')
+        os.link(str(path), str(keep))                                   # the pre-revoke inode, kept
+        self.addCleanup(lambda: keep.exists() and keep.unlink())
+        self.service.store.refresh_authority(reload=True)              # the link moved the ctime: adopt it
+        self.assertFalse(self.suspended_in(self.service.store))
+        self.service.state['credentials'][self.rooms_id]['revoked'] = True
+        with mock.patch.object(http_auth, 'confirm_writer_record', lambda _path, _data, pending: pending):
+            self.service.store.save()                                   # stopped before step 5
+        self.assertEqual(2, len(record_of(path)['entries']))
+        return path, keep
+
+    def test_a_load_that_trusts_one_of_two_entries_confirms_it_alone(self):
+        path, keep = self.stopped_revoke()
+        reloaded = Store(path)
+        self.assertTrue(reloaded.state['credentials'][self.rooms_id]['revoked'])
+        self.assertFalse(self.suspended_in(reloaded))
+        self.assertEqual(1, len(record_of(path)['entries']))
+        os.replace(str(keep), str(path))                                # probe D: the pre-revoke file moved back
+        again = Store(path)
+        credential = again.state['credentials'][self.rooms_id]
+        self.assertTrue(credential.get('suspended') or credential.get('revoked'), credential)
+        self.assert_refused(again)
+
+    def test_a_read_only_load_writes_nothing(self):
+        path, _keep = self.stopped_revoke()
+        record = Path(str(path) + http_authority.WRITER_SUFFIX)
+        before = record.read_bytes()
+        http_authority.load_state_document(path)
+        self.assertEqual(before, record.read_bytes())
+
 class LifecycleTests(R2Case):
     def suspend(self):
         self.service.state['credentials'][self.rooms_id]['suspended'] = {'at': '2026-11-29T00:00:00Z',
@@ -680,7 +718,13 @@ class OlderKitRestoreTests(unittest.TestCase):
     def check(self, credentials):
         before = self.live.read_bytes()
         self.run_older_restore(credentials)
-        self.assertEqual(before, self.live.read_bytes())           # byte-equal: a digest could not tell
+        after = self.live.read_bytes()
+        # r4 (CI 47686046389, Windows): b1f2356c writes the state through a text-mode stream, so on Windows its
+        # bytes are this kit's with each LF as CRLF (this kit writes LF, O_BINARY). The same text either way; on an
+        # LF platform byte-equal, where a digest could not tell. The suspension is required on both.
+        self.assertEqual(before, after.replace(b'\r\n', b'\n'))
+        if os.linesep == '\n':
+            self.assertEqual(before, after)
         store = Store(self.live)
         self.assertTrue(store.state['credentials']['cred_f'].get('suspended'))
 
