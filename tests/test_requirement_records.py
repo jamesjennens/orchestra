@@ -309,6 +309,19 @@ class RequirementRecordTests(unittest.TestCase):
                     self.apply(payload)
                 self.assertEqual(len(self.native.comments('req-1')), before)
 
+    def test_equal_requirement_revision_without_original_receipt_is_not_a_retry(self):
+        self.apply(self.draft())
+        original = self.revise()
+        self.apply(original)
+        journal = self.project / rr.JOURNAL
+        receipt = journal / (rr.content_hash({'operation_id': original['operation_id']}) + '.json')
+        receipt.unlink()
+        writes = self.native.writes()
+        with self.assertRaisesRegex(ValueError, r'Revision 2 .*already.*alice'):
+            self.apply(original)
+        self.assertFalse(receipt.exists())
+        self.assertEqual(writes, self.native.writes())
+
     def test_revise_requires_an_existing_revision(self):
         self.native.seed('req-x', labels=['requirement'])
         with self.assertRaisesRegex(ValueError, 'use draft first'):
@@ -1008,6 +1021,48 @@ class RequirementRecordTests(unittest.TestCase):
         self.assertEqual(seen['actor'], 'alice')
         self.assertFalse(seen['operator'])
 
+    def test_ssh_fresh_ids_cannot_claim_requirement_draft_or_revision(self):
+        import endpoint
+        root = self.project / 'deployment'
+        root.mkdir()
+        (root / 'deployment.private.json').write_text('{"password":"not-used"}', encoding='utf-8')
+        (self.project / '.beads').mkdir()
+        (self.project / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
+
+        def run(argv, env, timeout=None):
+            self.native.actor = argv[0]
+            return types.SimpleNamespace(returncode=0, stdout=self.native(argv[1:]), stderr='')
+
+        def send(payload, actor='alice'):
+            with patch.object(endpoint, 'project_dir', return_value=self.project), \
+                    patch.object(endpoint, 'environment', return_value={}), \
+                    patch.object(endpoint.native, 'argv', side_effect=lambda root, path, who, args: [who, *args]), \
+                    patch.object(endpoint.native, 'run', side_effect=run):
+                reply = endpoint.execute(root, {'project': 'p', 'actor': actor, 'action': 'requirement',
+                                                'args': [json.dumps(payload)]})
+            self.assertEqual(0, reply['returncode'], reply)
+            return json.loads(reply['stdout'])
+
+        draft = self.draft()
+        task = send(draft)['id']
+        journal = self.project / rr.JOURNAL
+        revised = self.revise(task=task)
+        for revision, original, fresh in (
+            (1, draft, self.draft(task=task, parent=None, operation_id='draft-fresh')),
+            (2, revised, dict(revised, operation_id='revise-fresh')),
+        ):
+            with self.subTest(revision=revision):
+                if revision == 2:
+                    self.assertEqual(2, send(original)['revision'])
+                self.assertTrue(send(original)['reconciled'])
+                original_receipts = {p.name: p.read_bytes() for p in journal.glob('*.json')}
+                writes = self.native.writes()
+                with self.assertRaisesRegex(ValueError, rf'Revision {revision} .*already.*alice'):
+                    send(fresh, actor='bob')
+                self.assertEqual(writes, self.native.writes())
+                self.assertEqual(original_receipts, {p.name: p.read_bytes() for p in journal.glob('*.json')})
+        self.assertEqual(3, send(dict(revised, revision=3, operation_id='revise-next'))['revision'])
+
 
 class RequirementOperatorAllowlistTests(unittest.TestCase):
     """kittrial-5bb.65: the operator CLI routes check the deployment allowlist.
@@ -1077,6 +1132,23 @@ class RequirementOperatorAllowlistTests(unittest.TestCase):
         result = self.invoke('requirement-apply', self.draft(), actor='operator')
         self.assertTrue(result['created'])
         self.assertIn('requirement:draft', self.native.row(result['id'])['labels'])
+
+    def test_admin_fresh_id_cannot_claim_requirement_revision(self):
+        task = self.invoke('requirement-apply', self.draft())['id']
+        revised = dict(self.draft(), task=task, operation='revise', operation_id='host-revise',
+                       revision=2, description='Revised intent.')
+        del revised['parent']
+        self.assertEqual(2, self.invoke('requirement-apply', revised)['revision'])
+        self.assertTrue(self.invoke('requirement-apply', revised)['reconciled'])
+        journal = self.project / rr.JOURNAL
+        receipts = {p.name: p.read_bytes() for p in journal.glob('*.json')}
+        writes = self.native.writes()
+        with self.assertRaisesRegex(ValueError, r'Revision 2 .*already.*operator'):
+            self.invoke('requirement-apply', dict(revised, operation_id='host-fresh'))
+        self.assertEqual(writes, self.native.writes())
+        self.assertEqual(receipts, {p.name: p.read_bytes() for p in journal.glob('*.json')})
+        self.assertEqual(3, self.invoke('requirement-apply',
+                                      dict(revised, operation_id='host-next', revision=3))['revision'])
 
     def test_backfill_refuses_an_unlisted_actor_before_any_write(self):
         with self.assertRaisesRegex(ValueError, 'not a server-side configured operator'):

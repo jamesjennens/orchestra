@@ -867,12 +867,12 @@ class AnchoredKind:
                                      % (revision, payload['key'], self.command, payload['key']))
                 raise ValueError('Revision %d of %s is not the newest (revision %d exists); review the newest '
                                  'revision and accept that one' % (payload['revision'], payload['key'], newest))
-            if existing[revision] == record and reconciled:
-                return   # an identical retry of this operation_id's completed write
-            if existing[revision] == record:
-                raise ValueError('Revision %d of %s already exists; inspect it with %s get %s, retry the '
-                                 'original operation_id if its receipt is still present, or revise from revision %d'
-                                 % (revision, payload['key'], self.command, payload['key'], newest))
+            if core.check_identical_revision(
+                    existing, revision, record, reconciled,
+                    lambda: ('Revision %d of %s already exists; inspect it with %s get %s, retry the '
+                             'original operation_id if its receipt is still present, or revise from revision %d'
+                             % (revision, payload['key'], self.command, payload['key'], newest))):
+                return
             raise ValueError('revision %d of %s already exists with different content' % (revision, payload['key']))
         if operation in ('propose', 'draft'):
             if newest is not None:

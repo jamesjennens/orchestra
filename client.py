@@ -351,7 +351,12 @@ def _wire(project,actor,args,action,path,document=None):
             else:normalized.append(token)
             position+=1
         args=normalized
-    converted,attachments = _attachments(args)
+    if action == 'find':
+        # Find accepts literal arguments only. Unsupported file flags must reach
+        # its closed parser without opening a local file in this standalone client.
+        converted, attachments = list(args), {}
+    else:
+        converted,attachments = _attachments(args)
     if document is not None:
         # The design document's exact text (kittrial-5bb.418), never read through a text-mode file.
         key=str(len(attachments));attachments[key]={'flag':'--document','text':document}
@@ -1869,6 +1874,8 @@ CONTRIBUTOR_COMMANDS = (
     ('work', 'the tasks whose move is yours, and the ones you may claim'),
     ('wait', 'block until something is your move, then print it and its fingerprint'),
     ('waiting ...', 'open waits, silent lanes and wait metrics, oldest first (--on-me, --all, --role, --metrics)'),
+    ('find PHRASE [--kind KIND] [--task TASK] [--state open|all] [--limit N] [--cursor TOKEN] [--json]',
+     'bounded, permission-first topic search in this project'),
     ('ready', 'the tasks nobody holds that you may claim'),
     ('files list|get|put ...', "a task's files over SSH: list them, get one by its sha256 into a folder, put one"),
     ('session register|resume|end', 'the actor session the endpoint keeps for you'),
@@ -1927,7 +1934,7 @@ NEAREST_COMMANDS = {'briefing': 'brief TASK', 'workerguide': 'docs worker-guide'
 #: endpoint. The dispatch in main() is written in terms of this tuple, and a test holds every one of
 #: its names to a line of the table, so the help cannot fall behind the commands (kittrial-5bb.283).
 CLIENT_ACTIONS = ('brief','history','checkpoint','onboard','docs','session','handoff','review','delivery','work',
-                  'wait','waiting','feedback','requirement','requirements','ref','capability','interface','proposal','guidance',
+                  'wait','waiting','find','feedback','requirement','requirements','ref','capability','interface','proposal','guidance',
                   'standards','coordinator')
 
 
@@ -1990,6 +1997,9 @@ def help_requested(args):
 
 
 _COMMAND_HELP_USAGE = {
+    'find': 'find PHRASE [--kind KIND]... [--task TASK] [--state open|all] [--limit 1..20] '
+            '[--author ACTOR|me] [--since DATE] [--until DATE] [--task-prefix PREFIX] '
+            '[--item-kind KIND] [--cursor TOKEN] [--json]',
     'work': 'work [--mine | --owner ACTOR] [--state STATE] [--claimable] [--limit N] [--offset N] '
             '[--handoff-limit N] [--handoff-offset N] [--ref-limit N] [--ref-offset N] [--json]'
             ' | work lanes [--idle-minutes N] [--limit N] [--offset N] [--json]'
@@ -2314,6 +2324,11 @@ def main():
     # refusal is what this replaces. No command at all answers the same way.
     if not args or args[:1]==['help']:
         print(contributor_help_text())
+        return 0
+    if args[:2]==['coordinator','owner-facts'] and help_requested(args[2:]):
+        sys.stdout.write('usage: coordinator owner-facts list [--subject-id ID] [--status current|history]\n'
+                         '       [--type fact|decision] [--q TEXT] [--limit N] [--cursor CURSOR] [--json]\n'
+                         'Requires a confined project key with owner-facts enrollment.\n')
         return 0
     if args[:2]==['coordinator','notes'] and help_requested(args[2:]):
         sys.stdout.write('usage: coordinator notes send|inbox|sent|reply|noted|wait [options]\n\n'

@@ -3124,11 +3124,17 @@ def brief_lines_text(lines,server_line=None):
     # \x1c-\x1e, \x85, U+2028, U+2029 as well as \n), as continued() splits, so a caller's text in a field that
     # relies on the backstop (an attention item, the review JSON, which keeps U+2028 and U+0085 literal) cannot start
     # a line either. Only the first physical line of lines[server_line] is the server's.
+    # kittrial-5bb.615 (point 2): a break in a caller's text never starts a printed line at column 0 either: every
+    # physical line after the first of an entry is indented unless it already starts with whitespace (continued()
+    # indents the server's own multi-line entries already, so they are unchanged).
     out=[]
     for index,line in enumerate(lines):
         for part,physical in enumerate(str(line).splitlines() or ['']):
             server=index==server_line and part==0
-            out.append('  '+physical if not server and BRIEF_LABEL_START.match(folded(physical)) else physical)
+            if part and physical and not physical[:1].isspace():
+                out.append('  '+physical)
+            else:
+                out.append('  '+physical if not server and BRIEF_LABEL_START.match(folded(physical)) else physical)
     return '\n'.join(out)+'\n'
 
 def help_limits(action):

@@ -109,8 +109,7 @@ class RecordSpec:
         self.read_receipt = values.pop('read_receipt', read_host_json)
         # Optional kind-specific check with the existing operation's replay context.
         self.check_accept_request = values.pop('check_accept_request', lambda *args: None)
-        # Optional opt-in so AnchoredKind.check_revision receives `reconciled` without
-        # changing proposal_records or requirement_records (kittrial-5bb.624).
+        # AnchoredKind also needs the replay identity in its accept/retire policy.
         self.check_revision_reconciled = values.pop('check_revision_reconciled', False)
         missing = [name for name in self.VALUES + self.HOOKS if name not in values]
         extra = sorted(set(values) - set(self.VALUES + self.HOOKS))
@@ -425,6 +424,30 @@ def prior_state(prior, digest, actor):
                      'operator reconcile it.')
 
 
+def check_identical_revision(existing, revision, record, reconciled, refusal):
+    """True for an existing identical revision backed by same-operation evidence."""
+    if revision not in existing or existing[revision] != record:
+        return False
+    if not reconciled:
+        raise ValueError(refusal())
+    return True
+
+
+def _revision_comment_match(row, body):
+    return next((comment for comment in row.get('comments') or []
+                 if isinstance(comment, dict) and comment.get('text') == body), {})
+
+
+def _revision_replay_refusal(row, spec, revision, record):
+    # The validated record has canonical bytes, so this locates the same first
+    # native comment as the result's comment ID. The caller cannot supply its author.
+    comment = _revision_comment_match(row, spec.revision_comment(record))
+    author = comment.get('author')
+    writer = repr(author) if isinstance(author, str) and author.strip() else 'unavailable'
+    return ('Revision %d already exists (native writer %s) on %s. Retry the original operation ID '
+            'with the original payload or revise from the latest revision.' % (revision, writer, row['id']))
+
+
 class UncertainOutcome(ValueError):
     """A native write that did not confirm (kittrial-5bb.418 review b1): its outcome is unknown.
 
@@ -546,7 +569,8 @@ def apply_native(payload, actor, run, project, spec, operator=False, operators=N
             raise ValueError('Native %s content mismatch' % spec.noun)
     revision, record = spec.build_record(payload, task, existing)
     spec.require_bound_key(task, payload, existing)
-    if getattr(spec, 'check_revision_reconciled', False):
+    kind_checks_replay = getattr(spec, 'check_revision_reconciled', False)
+    if kind_checks_replay:
         spec.check_revision(payload, revision, existing, record, task, reconciled=reconciled)
     else:
         spec.check_revision(payload, revision, existing, record, task)
@@ -579,6 +603,9 @@ def apply_native(payload, actor, run, project, spec, operator=False, operators=N
             evidence_body = None
         else:
             evidence_body = candidate
+    if not kind_checks_replay:
+        check_identical_revision(existing, revision, record, reconciled,
+                                 lambda: _revision_replay_refusal(row, spec, revision, record))
     if prior is None or prior.get('status') != 'complete' or created:
         # A pending receipt is written only immediately before a real native write,
         # so every refusal above reserves nothing.
@@ -601,8 +628,7 @@ def apply_native(payload, actor, run, project, spec, operator=False, operators=N
         except (ValueError, OSError) as refusal:
             raise uncertain(str(refusal), 'acceptance evidence', spec) from None
     body = spec.revision_comment(record)
-    comment_id = next((comment.get('id') for comment in row.get('comments') or []
-                       if isinstance(comment, dict) and comment.get('text') == body), None)
+    comment_id = _revision_comment_match(row, body).get('id')
     if revision not in existing:
         try:
             raw = run(['comments', 'add', task, body, '--json'])

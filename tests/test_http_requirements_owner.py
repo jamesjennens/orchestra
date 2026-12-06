@@ -576,10 +576,36 @@ class OwnerHttpTests(EndpointCase):
         accepted = self.request('POST', route+'/accept', self.expected(two.data), token=self.owner_token)
         self.assertEqual(accepted.status, 200, accepted.data)
         before = len(self.backend.native.writes())
+        journal = self.path / requirements.JOURNAL
+        receipts = {p.name: p.read_bytes() for p in journal.glob('*.json')}
         repeated = self.request('POST', route+'/accept', self.expected(accepted.data), token=self.owner_token)
         self.assertEqual(repeated.status, 200, repeated.data)
         self.assertEqual(repeated.data['sha256'], accepted.data['sha256'])
         self.assertEqual(len(self.backend.native.writes()), before)
+        self.assertEqual(receipts, {p.name: p.read_bytes() for p in journal.glob('*.json')})
+
+    def test_fresh_http_id_cannot_claim_requirement_revision(self):
+        first = self.create_requirement()
+        route = self.base + '/requirements/' + first['id']
+        update = dict(self.expected(first), title='Revised requirement')
+
+        def send(key, fields=update):
+            return self.request('PATCH', route, fields, token=self.owner_token, key=key)
+
+        revised = send('owner-original')
+        self.assertEqual(200, revised.status, revised.data)
+        self.assertEqual(revised.data, send('owner-original').data)
+        journal = self.path / requirements.JOURNAL
+        receipts = {p.name: p.read_bytes() for p in journal.glob('*.json')}
+        self.assertTrue(receipts)
+        before = self.backend.native.writes()
+        fresh = send('owner-fresh')
+        self.assertEqual(422, fresh.status, fresh.data)
+        self.assertRegex(fresh.data['error']['detail'], 'Revision 2 .*already.*' + self.account)
+        self.assertEqual(before, self.backend.native.writes())
+        self.assertEqual(receipts, {p.name: p.read_bytes() for p in journal.glob('*.json')})
+        after = send('owner-next', dict(self.expected(revised.data), title='Next revision'))
+        self.assertEqual((200, 3), (after.status, after.data.get('revision')), after.data)
 
     def test_lost_committed_owner_answer_replays_in_same_and_new_session(self):
         from http_service import UncertainOutcome
