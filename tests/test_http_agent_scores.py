@@ -2295,6 +2295,47 @@ class BriefAndRosterScoresTests(ScoresFixture):
         self.assertEqual(404, gone.status, gone.data)
         self.assertEqual('Project not found', gone.data['error']['message'])
 
+    def test_a_brief_read_under_own_is_answered_under_own_however_the_scope_moves_meanwhile(self):
+        """The other direction of the rule above: the scope in force after the read is WIDER than
+        the one it was made under. blair (a contributor: 'own') reads the brief of the task their
+        own agent delivered, whose reviewer is alex's agent, and is made an owner of Alpha while
+        the warm read runs; the rows were read under 'own', so the brief answers under 'own':
+        alex's lane is not blair's, and the reviewer's score stays out of the block. blair's next
+        brief, as an owner, carries it."""
+        res = self.request('POST', '/v1/projects/%s/tasks/%s/reviews' % (self.alpha, self.t2), {
+            'schema_version': 1, 'operation': 'request-changes', 'operation_id': 'op-s2-rc-own-0001',
+            'previous': self.c2, 'contribution': self.c2,
+            'summary': 'One blocking item.',
+            'items': [{'id': 'i-1', 'severity': 'blocking', 'text': 'Fix the edge case.'}],
+        }, token=self.a_secret, key='op-s2-rc-own-0001')
+        self.assertEqual(201, res.status, res.data)
+        self.warm()
+        own = self.brief(self.blair, self.t2)
+        self.assertEqual(('warm', 'claude-opus-5-5'),
+                         (own.data['score_state'], own.data['assignee_score']['model']), own.data)
+        self.assertNotIn('reviewer_score', own.data)
+        real_warm = self.backend.warm_scores_read
+
+        def warm_read(project_id, *args, **kwargs):
+            result = real_warm(project_id, *args, **kwargs)
+            if project_id == self.alpha:
+                self._mutate(lambda: self.service.state['memberships'][self.alpha].__setitem__(
+                    self.blair_id, 'owner'))
+            return result
+        with mock.patch.object(self.backend, 'warm_scores_read', side_effect=warm_read):
+            narrowed = self.brief(self.blair, self.t2)
+        self.assertEqual(200, narrowed.status, narrowed.data)
+        self.assertEqual('warm', narrowed.data['score_state'])
+        self.assertEqual('claude-opus-5-5', narrowed.data['assignee_score']['model'])
+        self.assertNotIn('reviewer_score', narrowed.data)
+        # The registry write ended that snapshot: cold until a fresh read, which the owner's is.
+        self.assertEqual('cold', self.brief(self.blair, self.t2).data['score_state'])
+        self.warm(self.alex)
+        after = self.brief(self.blair, self.t2)
+        self.assertEqual(200, after.status, after.data)
+        self.assertEqual(('warm', 'glm-5.4'),
+                         (after.data['score_state'], after.data['reviewer_score']['model']), after.data)
+
     def test_brief_score_block_stays_bounded(self):
         self.request_changes_from_blairs_agent('op-s2-rc-0002')
         self.warm()
