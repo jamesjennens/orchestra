@@ -2058,7 +2058,7 @@ def protected(issue, voided, target):
 def check_void(issue, payload, voided):
     """Whole-transition check for one operator void before any native mutation.
 
-    Two target kinds are voidable. A contribution-review record is voided to
+    Three target kinds are voidable. A contribution-review record is voided to
     reconcile a malformed, duplicate or conflicting one, and is refused when the
     surviving records still link it into the contribution history. An
     ``integration-revert`` record is voided to RETRACT an operator revert
@@ -2066,12 +2066,22 @@ def check_void(issue, payload, voided):
     part of the contribution chain, so it is never protected by it, and the void
     only has to preserve its exact bytes. ``apply_void`` additionally requires the
     retraction to be host-journaled, so a void can only retract a revert the host
-    itself issued.
+    itself issued. A ``score-assessment-void`` record is voided to REVERSE a void
+    (kittrial-5bb.669): the explicit, recorded operator un-void by which alone a
+    void made with a compromised credential stops counting; it is part of no
+    contribution chain, and only has to preserve its exact bytes. The reader that
+    honours it is ``agent_scores``.
     """
     raw = recovery.target_text(issue, payload['target'])
     if payload['target_kind'] == 'integration-revert':
         if not raw.startswith(REVERT_PREFIX):
             raise ValueError('Operator void target is not an integration revert record: ' + payload['target'])
+        if not recovery.preserves(raw, payload):
+            raise ValueError('Operator void record must preserve the exact current bytes of ' + payload['target'])
+        return
+    if payload['target_kind'] == 'score-assessment-void':
+        if not raw.startswith(recovery.SCORE_KIND_PREFIXES['score-assessment-void']):
+            raise ValueError('Operator void target is not a score assessment void record: ' + payload['target'])
         if not recovery.preserves(raw, payload):
             raise ValueError('Operator void record must preserve the exact current bytes of ' + payload['target'])
         return

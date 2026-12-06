@@ -408,8 +408,13 @@ class ReviewRecoveryTests(unittest.TestCase):
         self.assertEqual(recovery.PROPOSAL_KIND_PREFIXES, {})
         for kind in ('requirement-proposal', 'proposal-disposition', 'contribution-settings'):
             self.assertNotIn(kind, recovery.KIND_PREFIXES)
+        # kittrial-5bb.669: the score void record joined the voidable kinds (its reader,
+        # agent_scores, drops a void an operator's record names); an assessment did not.
+        self.assertEqual(recovery.SCORE_KIND_PREFIXES, {'score-assessment-void': r.SCORE_ASSESSMENT_VOID_PREFIX})
+        self.assertNotIn('score-assessment', recovery.KIND_PREFIXES)
         self.assertEqual(set(recovery.KIND_PREFIXES),
-                         set(recovery.REVIEW_KIND_PREFIXES) | set(recovery.KEYED_KIND_PREFIXES))
+                         set(recovery.REVIEW_KIND_PREFIXES) | set(recovery.KEYED_KIND_PREFIXES)
+                         | set(recovery.SCORE_KIND_PREFIXES))
 
 
 class AdminVoidRecordTests(unittest.TestCase):
