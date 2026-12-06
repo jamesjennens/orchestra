@@ -165,14 +165,48 @@ class RehearsalScript(unittest.TestCase):
         self.assertIn("[sys.executable, '-I', '-B', '-c', code, str(kit), str(path)]", script)
 
 
+class NoTouchListingTests(unittest.TestCase):
+    """r4 (zcrev S2): the no-touch check sees ignored paths too, the test scratch root aside."""
+
+    def test_ignored_paths_are_listed_and_the_scratch_root_is_not(self):
+        scratch = Path(os.environ.get('ORCHESTRA_TEST_TMP', str(KIT / '.runtime' / 'test-tmp')))
+        made = [KIT / '.runtime' / 'rehearsal-607-probe' / 'x.json', KIT / '__pycache__' / 'rehearsal_607_probe.pyc',
+                scratch / 'rehearsal-607-probe' / 'y.json']
+        for path in made:                       # cleanups run last-first: the file, then its folder if this made it
+            if not path.parent.exists():
+                path.parent.mkdir(parents=True)
+                self.addCleanup(path.parent.rmdir)
+            path.write_bytes(b'x')
+            self.addCleanup(path.unlink)
+        names = {row[0] for row in checkout_listing()}
+        self.assertIn('.runtime/rehearsal-607-probe/x.json', names)
+        self.assertIn('__pycache__/rehearsal_607_probe.pyc', names)
+        self.assertFalse([name for name in names if 'rehearsal-607-probe/y.json' in name])
+
+
 def checkout_listing():
-    """The checkout as git sees it: every tracked file, and every untracked file that is not ignored, listed as
-    :func:`listing` does. Ignored folders (.runtime, __pycache__) are other test processes' scratch space."""
-    tracked = subprocess.run(['git', '-C', str(KIT), 'ls-files', '-z', '--cached', '--others', '--exclude-standard'],
-                             capture_output=True, check=True, timeout=120).stdout.split(b'\0')
+    """Every file of the checkout, listed as :func:`listing` does: tracked, untracked, AND ignored (.runtime,
+    __pycache__, *.private.json; r4, zcrev S2), so a rehearsal that wrote into an ignored path is seen. The one
+    exception is the test scratch root (ORCHESTRA_TEST_TMP, by default .runtime/test-tmp), where other test
+    processes of this suite make their temporary folders."""
+    def git_files(*args):
+        return subprocess.run(['git', '-C', str(KIT), 'ls-files', '-z'] + list(args), capture_output=True,
+                              check=True, timeout=120).stdout.split(b'\0')
+    tracked = git_files('--cached', '--others', '--exclude-standard') + \
+        git_files('--others', '--ignored', '--exclude-standard')
+    scratch = Path(os.environ.get('ORCHESTRA_TEST_TMP', str(KIT / '.runtime' / 'test-tmp'))).resolve()
+
+    def in_scratch(name):
+        try:
+            (KIT / name).resolve().relative_to(scratch)
+            return True
+        except ValueError:
+            return False
     import hashlib
     rows = []
-    for name in sorted(n.decode() for n in tracked if n):
+    for name in sorted({n.decode() for n in tracked if n} - {''}):
+        if in_scratch(name):
+            continue
         path = KIT / name
         if not path.is_file() or path.is_symlink():
             rows.append((name, None, None, None))

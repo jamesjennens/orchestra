@@ -20,6 +20,7 @@ The rollback rehearsal against b1f2356c itself is tests/test_fenced_credentials_
 """
 import copy
 import json
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -142,17 +143,31 @@ class ScopeRuleTests(FencedCase):
         self.assertEqual(frozenset({http_authority.CAP_ROOMS_POST}), http_authority.SCOPE_CAPABILITIES['rooms'])
 
     def test_every_route_but_the_rooms_posts_refuses_it(self):
+        # r4 (zcrev S3): every swept route function raises if it is reached, so a 403 must come from the dispatcher's
+        # fence, never from a route that let the credential in and refused it later (mutant R1_S2 survived that).
+        handler = next(cls for cls in vars(http_service).values()
+                       if isinstance(cls, type) and hasattr(cls, 'rooms_post') and hasattr(cls, 'rooms_item_post'))
+        reached = []
+
+        def tripwire(name):
+            def reached_route(_self, _ctx):
+                reached.append(name)
+                raise RuntimeError('the fenced credential reached %s' % name)
+            return reached_route
         swept, open_routes = 0, []
         for verb, pattern, name, anonymous, _csrf in http_service.ROUTES:
             if anonymous or name in http_service.FENCED_ROUTES:
                 continue
             path = carrier.fill(pattern)
-            with self.subTest(route=name):
+            with self.subTest(route=name), mock.patch.object(handler, name, tripwire(name)):
                 self.assertIsNotNone(path, 'no sample path matches %s' % pattern.pattern)
                 answer = self.request(verb, path, {} if verb != 'GET' else None, token=self.rooms)
                 swept += 1
-                if answer.status != 403:
-                    open_routes.append((name, answer.status))
+                message = ((answer.data or {}).get('error') or {}).get('message') if isinstance(answer.data, dict) \
+                    else None
+                if answer.status != 403 or message != 'Credential scope does not permit this operation':
+                    open_routes.append((name, answer.status, message))
+        self.assertEqual([], reached)
         self.assertGreater(swept, 100)
         self.assertEqual([], open_routes)
         self.assertEqual({'rooms_post', 'rooms_item_post'}, http_service.FENCED_ROUTES)
@@ -183,20 +198,40 @@ class ExistenceOracleTests(FencedCase):
         for name in ('beta', self.project):
             (root / 'projects' / name).mkdir(parents=True)
 
-    def test_a_foreign_project_and_a_missing_one_answer_alike_on_both_fenced_routes(self):
-        bodies = {'messages': {'text': 'hello'}, 'items': {'item_kind': 'note', 'title': 't', 'text': 'x'}}
-        self.assertEqual({'rooms_post', 'rooms_item_post'}, http_service.FENCED_ROUTES)
-        for route, body in bodies.items():
-            answers = []
-            for project in ('beta', 'nosuchproj'):
-                answer = self.request('POST', '/v1/projects/%s/rooms/general/%s' % (project, route), body,
-                                      token=self.rooms)
-                error = (answer.data or {}).get('error') or {}
-                answers.append((answer.status, error.get('code'), error.get('message')))
-            with self.subTest(route=route):
-                self.assertEqual(answers[0], answers[1], answers)
-                self.assertEqual(404, answers[0][0], answers)
+    def answers(self, verb, pattern, token, body):
+        out = []
+        for project in ('beta', 'nosuchproj'):
+            path = re.sub(r'^/v1/projects/[^/]+/', '/v1/projects/%s/' % project, carrier.fill(pattern))
+            answer = self.request(verb, path, body if verb != 'GET' else None, token=token)
+            error = (answer.data or {}).get('error') or {} if isinstance(answer.data, dict) else {}
+            out.append((answer.status, error.get('code'), error.get('message')))
+        return out
 
+    def test_a_foreign_project_and_a_missing_one_answer_alike_on_both_fenced_routes(self):
+        bodies = {'rooms_post': {'text': 'hello'}, 'rooms_item_post': {'item_kind': 'note', 'title': 't', 'text': 'x'}}
+        self.assertEqual(set(bodies), http_service.FENCED_ROUTES)
+        for verb, pattern, name, _anonymous, _csrf in http_service.ROUTES:
+            if name in bodies:
+                with self.subTest(route=name):
+                    first, second = self.answers(verb, pattern, self.rooms, bodies[name])
+                    self.assertEqual(first, second)
+                    self.assertEqual(404, first[0], first)
+
+    def test_every_rooms_route_answers_alike_for_every_kind_of_caller(self):
+        # zcrev NOTE 1: the same oracle stood on the other rooms routes for an ordinary agent credential (a refusal
+        # after _rooms_project); the visibility check in _rooms_project closes it for every route at once.
+        ordinary, _agent = self.carrier('carl', 'Worker', scopes=['read', 'tasks'])
+        callers = {'rooms credential': self.rooms, 'agent credential': ordinary, 'non-member session': self.tokens['carl']}
+        swept = 0
+        for verb, pattern, name, anonymous, _csrf in http_service.ROUTES:
+            if anonymous or not name.startswith('rooms_'):
+                continue
+            for caller, token in callers.items():
+                with self.subTest(route=name, caller=caller):
+                    first, second = self.answers(verb, pattern, token, {})
+                    swept += 1
+                    self.assertEqual(first, second)        # the same status, code and message: nothing learned
+        self.assertGreater(swept, 30)
 
 class LiveCheckTests(FencedCase):
     def test_revoke_reaches_it_and_the_list_shows_it(self):
