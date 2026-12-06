@@ -290,7 +290,22 @@ class WindowsIdentityTests(R2Case):
                     else:
                         extra['st_mtime_ns'] += 1
                     return os.stat_result(head, extra)
-                with mock.patch('os.stat', stat):
+                # r4 (CI, Linux 3.13 red, 3.10 green): from Python 3.11 Path.stat calls os.stat at call time, so
+                # the lie also reached the store's OWN generation proof (_path_identity: a path stat compared with
+                # the fstat generation, from the .607 base d44f0757), which rightly refused the save as superseded.
+                # That proof is not what this test is about. The lie now reaches os.stat AND Path.stat on every
+                # version (stricter for the writer identity), and the generation proof alone sees the truth, from
+                # an fstat of the open file, as a Linux path stat of a regular file gives.
+                store = self.service.store
+
+                def path_stat(self_path, *args, **kwargs):
+                    return stat(os.fspath(self_path), *args, **kwargs)
+
+                def true_identity():
+                    with open(state, 'rb') as handle:
+                        return store._identity(os.fstat(handle.fileno()))
+                with mock.patch('os.stat', stat), mock.patch('pathlib.Path.stat', path_stat), \
+                        mock.patch.object(store, '_path_identity', true_identity):
                     with self.service.store.lock:
                         self.service.store.state['activity_fixture_nonce'] = field
                         self.service.store.save()
