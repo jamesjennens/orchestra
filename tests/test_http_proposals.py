@@ -96,6 +96,33 @@ class ProposalHarness(EndpointCase):
 
 
 class SubmitAndReadCase(ProposalHarness):
+
+    def test_fresh_http_id_cannot_claim_a_proposal_revision(self):
+        made = self.submit().data
+        fields = {'key': made['key'], 'revision': 2, 'expected_sha256': made['sha256'],
+                  'target': {'kind': 'requirement-new'}, 'text': 'The revised proposal.',
+                  'rationale': None, 'evidence': [], 'attachments': []}
+
+        def send(body, key, who='alex'):
+            return self.request('POST', self.base(), body, token=self.token(who), key=key)
+
+        revised = send(fields, 'original-revision')
+        self.assertEqual(200, revised.status, revised.data)
+        self.assertEqual(revised.data, send(fields, 'original-revision').data)
+        path = stub_module().Canonical(self.canonical_root, self.project).path / pr.JOURNAL
+        receipts = {p.name: p.read_bytes() for p in path.glob('*.json')}
+        self.assertTrue(receipts)
+        before = self.canonical_rows()
+        denied = send(fields, 'wrong-author-revision', 'dana')
+        self.assertEqual(422, denied.status, denied.data)
+        self.assertIn('Only the submitter may revise', denied.data['error']['detail'])
+        fresh = send(dict(fields, expected_sha256='f' * 64), 'fresh-http-revision')
+        self.assertEqual(422, fresh.status, fresh.data)
+        self.assertRegex(fresh.data['error']['detail'], 'Revision 2 .*already.*' + self.uid('alex'))
+        self.assertEqual(before, self.canonical_rows())
+        self.assertEqual(receipts, {p.name: p.read_bytes() for p in path.glob('*.json')})
+        next_revision = send(dict(fields, revision=3, expected_sha256=revised.data['sha256']), 'next-http-revision')
+        self.assertEqual((200, 3), (next_revision.status, next_revision.data.get('revision')), next_revision.data)
     def test_a_member_submits_and_the_submitter_is_the_signed_in_account(self):
         made = self.submit()
         self.assertEqual(201, made.status, made.data)
@@ -404,6 +431,36 @@ class ReviewFixCase(ProposalHarness):
                                 'submitter': 'account:' + self.uid('alex'), 'target': {'kind': 'requirement-new'},
                                 'text': "Mallory's text under alex's name.", 'rationale': None, 'evidence': [],
                                 'attachments': []}, **extra))
+
+    def test_strict_endpoint_refuses_fresh_proposal_revision_identity(self):
+        def send(command, payload):
+            return self.plain('alice', 'proposal', [command, '@attachment:0'],
+                              {'0': {'flag': '--file', 'text': json.dumps(payload)}})
+
+        fields = {'schema_version': 1, 'operation_id': 'strict-proposal', 'submitter': 'person:alice',
+                  'target': {'kind': 'requirement-new'}, 'text': 'First proposal.', 'rationale': None,
+                  'evidence': [], 'attachments': []}
+        made = send('submit', fields)
+        self.assertEqual(0, made['returncode'], made)
+        made = json.loads(made['stdout'])
+        revise = dict(fields, operation_id='strict-revise', key=made['key'], revision=2,
+                      expected_sha256=made['sha256'], text='Second proposal.')
+        original = send('revise', revise)
+        self.assertEqual(0, original['returncode'], original)
+        self.assertTrue(json.loads(send('revise', revise)['stdout'])['reconciled'])
+        path = stub_module().Canonical(self.canonical_root, self.project).path / pr.JOURNAL
+        receipts = {p.name: p.read_bytes() for p in path.glob('*.json')}
+        self.assertTrue(receipts)
+        before = self.canonical_rows()
+        refused = send('revise', dict(revise, operation_id='strict-fresh', expected_sha256='f' * 64))
+        self.assertEqual(2, refused['returncode'], refused)
+        self.assertRegex(refused['stderr'], r'Revision 2 .*already.*alice')
+        self.assertEqual(before, self.canonical_rows())
+        self.assertEqual(receipts, {p.name: p.read_bytes() for p in path.glob('*.json')})
+        revised = json.loads(original['stdout'])
+        after = send('revise', dict(revise, operation_id='strict-next', revision=3, expected_sha256=revised['sha256']))
+        self.assertEqual(0, after['returncode'], after)
+        self.assertEqual(3, json.loads(after['stdout'])['revision'])
 
     def test_an_ssh_caller_cannot_rewrite_a_web_submitted_proposal(self):
         # P1 (the reviewer's p4.py A): alex submits over HTTP; mallory revises over SSH
