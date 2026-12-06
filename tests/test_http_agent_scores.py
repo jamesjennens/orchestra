@@ -43,6 +43,15 @@ import http_service
 from http_auth import HttpError
 from test_http_agents import AgentHarness, BASE, BUNDLE, COMMIT
 
+try:
+    import endpoint
+except ImportError:                                   # fcntl: the endpoint is POSIX only
+    endpoint = None
+
+# The pins that run the real endpoint in place of the service's process (the r6 pins of the
+# endpoint backend) skip off POSIX, as tests/test_endpoint_authority_block.py does.
+POSIX = unittest.skipIf(endpoint is None, 'endpoint imports fcntl (POSIX-only)')
+
 COMMIT_2 = 'd' * 40
 
 
@@ -1567,6 +1576,7 @@ class ReviewR6Pins(ReviewR5Pins):
                                                        service=self.service)
         return requests, tracker
 
+    @POSIX
     def test_the_per_agent_route_folds_the_agents_lane_through_the_endpoint_under_the_callers_own_actor(self):
         # MUST-2 (r5 review). The route sent the AGENT's actor to the endpoint, which judges an
         # HTTP-shaped actor against the caller's own live descriptor and refuses it: on the
@@ -1619,6 +1629,7 @@ class ReviewR6Pins(ReviewR5Pins):
                 self.assertEqual([(self.alex_id, 1)], [
                     (row['actor'], row['rounds']['tasks_delivered']) for row in res.data['by_lane']])
 
+    @POSIX
     def test_a_worker_credential_without_an_actor_reads_its_issuers_lane_through_the_endpoint(self):
         # The same on the endpoint backend: the set the route sends is the issuer's lane and
         # the fold answers that lane.
