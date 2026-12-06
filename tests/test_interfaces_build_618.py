@@ -195,6 +195,10 @@ class Generation(unittest.TestCase):
         self.assertIn('--no-previous-candidate', first)
         for line in examples[1:]:
             self.assertIn('--register-snapshot', line)
+        # r3 (GLM N-5): a later build names the previous candidate's interfaces.json.
+        self.assertIn('--previous-interfaces <PREVIOUS_RELEASE_interfaces.json>', text)
+        # r3 (GLM N-2): the installer says it is Linux only.
+        self.assertIn('Linux only', (ROOT / 'tools' / 'office_release.py').read_text(encoding='utf-8').split('"""')[1])
 
     def test_a_home_release_never_consumes_an_office_key(self):
         with self.assertRaises(build.BuildRefusal) as caught:

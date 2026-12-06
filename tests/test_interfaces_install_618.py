@@ -183,6 +183,24 @@ class TheRecords(unittest.TestCase):
             manifest.remove_record(self.dir, 'refdata')
         self.assertFalse((self.dir / 'refdata.json').exists())
 
+    def test_a_failed_replace_or_removal_leaves_the_record_read_only_and_no_temporary(self):
+        # r3 (GLM N-1): the record was made writable before a replace or removal that then failed, and stayed so;
+        # a failed replace also left its temporary file.
+        from unittest import mock
+        manifest.write_record(self.dir, self.raw(refdata()))
+        path = self.dir / 'refdata.json'
+
+        def refuse(*_args, **_kwargs):
+            raise PermissionError(13, 'refused')
+        with mock.patch.object(manifest.os, 'replace', refuse), self.assertRaises(PermissionError):
+            manifest.write_record(self.dir, self.raw(refdata(5)))
+        self.assertFalse(os.stat(str(path)).st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
+        self.assertEqual(['refdata.json'], sorted(p.name for p in self.dir.iterdir()))
+        self.assertEqual(4, json.loads(path.read_text())['provides'][0]['revision'])
+        with mock.patch.object(manifest.os, 'remove', refuse), self.assertRaises(PermissionError):
+            manifest.remove_record(self.dir, 'refdata')
+        self.assertFalse(os.stat(str(path)).st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
+
     def test_a_record_is_removed_when_the_release_gone_back_to_had_none(self):
         manifest.write_record(self.dir, self.raw(refdata()))
         manifest.remove_record(self.dir, 'refdata')
@@ -340,6 +358,38 @@ class TheInstaller(office.ReleaseFixture):
                 tool.activate(activate_args)
         self.assertEqual(before, (self.current(), self.record()))
 
+    def test_an_interrupted_rollback_leaves_the_record_matching_current(self):
+        # r3 (GLM N-4, C3): rollback links `current`, then writes the record, then links `previous`. Interrupted at
+        # either link, the record names the release `current` names. Mutant M4c (the record before the links) dies.
+        import argparse
+        from unittest import mock
+        tools_dir = str(ROOT / 'tools')
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        import office_release as tool
+        self.provide_refdata()
+        first = self.release('k14', consumes=[{'key': 'iface.im-refdata.v1', 'min_revision': 3}])
+        second = self.release('k15')
+        self.assertEqual(0, self.install(first).returncode)
+        self.assertEqual(0, self.install(second).returncode)
+        args = argparse.Namespace(install_root=str(self.root), installed_interfaces=str(self.records))
+        real_link = tool._link
+        for failing_at in (1, 2):
+            calls = []
+
+            def link(root, name, target, _n=failing_at):
+                calls.append(name)
+                if len(calls) == _n:
+                    raise OSError('interrupted at link %d' % _n)
+                return real_link(root, name, target)
+            with self.subTest(failing_at=failing_at):
+                with mock.patch.object(tool, '_link', link), self.assertRaises(OSError):
+                    tool.rollback(args)
+                expected = {'releases/k15': [], 'releases/k14': [{'key': 'iface.im-refdata.v1', 'min_revision': 3}]}
+                self.assertEqual(expected[self.current()], self.record()['consumes'], (failing_at, self.current()))
+            if failing_at == 2:
+                break
+
     def test_a_release_without_interfaces_json_is_said_and_its_record_removed_on_the_way_back(self):
         first = self.release('k10')
         self.assertEqual(0, self.install(first).returncode)
@@ -408,7 +458,9 @@ class TheCommands(unittest.TestCase):
         self.assertNotEqual(0, self.run_tool('register-installed', '--interfaces', bad, '--installed', self.base / 'x').returncode)
         self.assertFalse((self.base / 'x').exists())
 
-    @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux release install only (symlink switches)')
+    @unittest.skipUnless(sys.platform.startswith('linux'),
+                         'the installer switches releases with symlink renames (current, previous): Linux only, '
+                         'as the office release tests')
     def test_the_tool_alone_says_it_needs_its_companion_and_still_rolls_back(self):
         # The docs publish "this installation tool" as a file: without interfaces_manifest.py beside it, an install
         # is refused with a sentence (no traceback) and the way back still works (C1).
