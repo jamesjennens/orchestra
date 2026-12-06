@@ -3,6 +3,10 @@
 
 The installer uses only Python 3.6 standard library on the target host. The
 installed service uses the separately bundled Python 3.10+ interpreter.
+
+Linux only: install, activate, rollback and verify switch releases by renaming the
+`current` and `previous` symlinks, which Windows does not do. `check-interfaces` and
+`register-installed` run anywhere (kittrial-5bb.618).
 """
 import argparse
 import hashlib
@@ -806,16 +810,19 @@ def rollback(args):
                          'again' % (current, ', '.join(installed)))
     records = _records(args, root)
     left = _component_of(root/current if current else None)
+    # kittrial-5bb.618 r3 (GLM N-4, C3): `current` first, then the record, then `previous`. Interrupted after the
+    # first link, the record is written next; interrupted at `previous`, the record already names what `current`
+    # names (and previous == current, which this command refuses with its sentence until activate repairs it).
     _link(root, 'current', prior)
-    if current:
-        _link(root, 'previous', current)
     print('Current release is now ' + prior)
-    # kittrial-5bb.618 (C1, C3): the check is re-run and only warns; the record follows the release gone back to.
+    # (C1, C3): the check is re-run and only warns; the record follows the release gone back to.
     try:
         raw, _, findings = _check_interfaces(root/prior, records, warn_only=True)
         _record(records, raw, left, 'rollback', prior.rpartition('/')[2], False, findings)
     except (OSError, ValueError) as error:          # ManifestError is a ValueError; so is a missing companion
         print('WARNING: the installed-interfaces record was not updated: %s' % error)
+    if current:
+        _link(root, 'previous', current)
     print('Restart the supervised service after rollback; running processes must not mix revisions.')
     if current:
         # The release that was left is still installed (kittrial-5bb.189).

@@ -243,6 +243,15 @@ and no credentials. Its other inputs are:
 - `--previous-interfaces FILE` (the previous candidate's `interfaces.json`), or
   `--no-previous-candidate` for the first. One of the two is required. A
   provides key may be dropped only when the register shows it `retired`.
+  A later build names the previous candidate's file. It is in the previous
+  release's `source.tar`:
+
+  ```sh
+  tar -xzOf <PREVIOUS_RELEASE_TARBALL> source.tar | tar -xO interfaces.json \
+    > <PREVIOUS_RELEASE_interfaces.json>
+  python3 tools/office_release.py build ... --register-snapshot <REGISTER_SNAPSHOT.json> \
+    --previous-interfaces <PREVIOUS_RELEASE_interfaces.json> --output <RELEASE_TARBALL>
+  ```
 
 **The build refuses:**
 
@@ -296,6 +305,10 @@ nothing except `register-installed`):
   record (for example refdata RC 7). Note it in the install checkpoint.
 - Every printed line is at most 72 characters, to read on a phone. A long key
   is shortened in the middle at a `.` or `-`, and given whole on the next lines.
+  There are two exceptions, both because a token is never cut:
+  - a key segment longer than the line stands whole on its own line;
+  - a component name (at most 80 characters) stands whole on its own indented
+    line, at most 82 characters.
 
 ## Prepare a private runtime
 

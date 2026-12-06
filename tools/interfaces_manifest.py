@@ -296,8 +296,21 @@ def write_record(directory, raw):
         os.fsync(handle.fileno())
     os.chmod(temporary, 0o444)
     _writable(target)                       # r2: Windows refuses to replace a read-only file (WinError 5)
-    os.replace(temporary, target)
+    try:
+        os.replace(temporary, target)
+    except OSError:
+        # r3 (GLM N-1): a failed replace leaves the old record read-only again and no temporary behind.
+        _read_only(target)
+        if os.path.lexists(temporary):
+            os.chmod(temporary, 0o644)
+            os.remove(temporary)
+        raise
     return component
+
+
+def _read_only(path):
+    if os.path.lexists(path) and not os.path.islink(path):
+        os.chmod(path, 0o444)
 
 
 def _writable(path):
@@ -311,7 +324,11 @@ def remove_record(directory, component):
     path = os.path.join(directory, component + '.json')
     if os.path.lexists(path):
         _writable(path)                     # r2: as above, for a removal
-        os.remove(path)
+        try:
+            os.remove(path)
+        except OSError:
+            _read_only(path)                # r3 (GLM N-1): a failed removal leaves it read-only again
+            raise
 
 
 def log_event(directory, event):
