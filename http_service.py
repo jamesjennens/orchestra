@@ -1602,6 +1602,11 @@ class InProcessBackend:
 
     def _review_add(self, principal, project_id, payload, *, prelock_git=None, operation_key=None):
         import review_standards
+        if any(payload.get(name) is not None for name in ('carried_for', 'reviewer_lane')):
+            # kittrial-5bb.668: carried contributions are recorded by the tracker backend only, where the lane list,
+            # the vendor rule and independent approval are judged; this store refuses them rather than half-record.
+            raise invalid('A carried contribution (carried_for, reviewer_lane) is recorded by the tracker backend '
+                          'only; this project\'s store does not record one')
         payload, std_extracted = review_standards.strip_standards_fields(payload)
         task = self._task(project_id, payload.get('task_id'))
         operation = payload.get('operation')
@@ -4448,9 +4453,10 @@ class EndpointBackend:
     #: request-review summary and the withdrawn/resolve dispositions are the same kind
     #: of additive field (kittrial-5bb.94 items 3 and 5).
     REVIEW_OPTIONAL_FIELDS = {
-        'contribute': ('follows', 'declared_tool', 'declared_model'),
-        'request-changes': ('summary', 'checks', 'declared_tool', 'declared_model'),
-        'approve': ('checks', 'adopt_recommendation', 'declared_tool', 'declared_model'),
+        # carried_for / reviewer_lane: kittrial-5bb.668 (carried contributions; the canonical backend judges them).
+        'contribute': ('follows', 'declared_tool', 'declared_model', 'carried_for'),
+        'request-changes': ('summary', 'checks', 'declared_tool', 'declared_model', 'reviewer_lane'),
+        'approve': ('checks', 'adopt_recommendation', 'declared_tool', 'declared_model', 'reviewer_lane'),
         'recommend': ('checks', 'declared_tool', 'declared_model'),
         'request-review': ('summary',),
         'withdraw': ('disposition',),
@@ -16640,6 +16646,31 @@ class ApiHandler(BaseHTTPRequestHandler):
         return self._mutate(ctx, 'checkpoints.add', ctx.params['pid'], add, status=201,
                             capability=CAP_CHECKPOINTS, serialize=False, canonical=True)
 
+    def _carried_lane_not_a_known_name(self, lane):
+        """kittrial-5bb.668 (C3, the web route): a carried builder lane is not an account or an agent of this service
+        (by id, user name, display name or agent name, compared folded). The canonical write judges the session
+        registry and the lane list as well. Fails closed when the authority state cannot be read."""
+        from review_workflow import author_key
+        if not isinstance(lane, str) or not lane:
+            return
+        try:
+            state = self.service.state
+            users = state.get('users') or {}
+            agents = state.get('agents') or {}
+            names = set(users) | set(agents)
+            for user in users.values():
+                if isinstance(user, dict):
+                    names |= {user.get('username'), user.get('display_name')}
+            for agent in agents.values():
+                if isinstance(agent, dict):
+                    names |= {agent.get('name')}
+        except Exception:                                       # noqa: BLE001 - unreadable: refuse, never pass
+            raise conflict('A carried contribution is refused: the accounts and agents could not be read, so the '
+                           'builder lane cannot be shown not to be one') from None
+        if any(isinstance(name, str) and name and author_key(name) == author_key(lane) for name in names):
+            raise conflict('A carried contribution is refused: lane %s is an account or an agent here; a lane with '
+                           'an actor contributes itself' % lane)
+
     @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/tasks/(?P<tid>' + ID + r')/reviews')
     def reviews_add(self, ctx):
         payload = self._task_payload(ctx)
@@ -16701,6 +16732,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             if unknown:
                 raise invalid('Unsupported review payload field(s) for %s: %s'
                               % (operation, unsupported_fields_text(unknown)))
+            if operation == 'contribute' and isinstance(payload.get('carried_for'), dict):
+                self._carried_lane_not_a_known_name(payload['carried_for'].get('lane'))
 
         if operation == 'contribute':
             # kittrial-5bb.540 r2 (gate-fields): the contribution summary is drawn directly above the server's

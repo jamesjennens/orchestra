@@ -1733,6 +1733,18 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         # failing every work/review action (kittrial-5bb.110 item 2).
         switch_warnings=[]
         review_writes=configured_review_writes(root,warnings=switch_warnings)
+        # kittrial-5bb.668: carried contributions (external file-route builder lanes), OFF by default.
+        from admin import external_builder_contributions
+        external_builder=external_builder_contributions(root,warnings=switch_warnings)
+        def known_names():
+            # kittrial-5bb.668 (C3): the accounts and agents a carried lane must not be, read only when a carried
+            # contribution asks. A present but unreadable authority document refuses (fails closed).
+            store=authority_config.store if authority_config is not None else (root/'http-state.json')
+            found=assignee_identities(root,path,authority_config)
+            if not found['complete'] and Path(store).exists():
+                raise ValueError('the authority document could not be read')
+            return {name for entry in found['entries'] for name in (entry.get('actor'),entry.get('name'))
+                    if isinstance(name,str) and name}
         # kittrial-5bb.284: the direction readers must not report an outstanding direction
         # that no reader could ever disposition. The installation switch is read here, once,
         # exactly as review_workflow_writes is.
@@ -1830,6 +1842,8 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                                 operators=operators,
                                 verifiers=configured_verifiers(root),
                                 review_writes=review_writes,
+                                external_builder=external_builder,
+                                known_names=known_names,
                                 provenance_writes=provenance_writes,
                                 independent_approval=rules['independent_approval'],
                                 coordinator_writes=rules['coordinator_writes'],

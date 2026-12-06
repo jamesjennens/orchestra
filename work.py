@@ -1,4 +1,5 @@
 """Review/contribution transport and bounded current work queues."""
+import external_lanes
 import argparse
 import json
 import record_json
@@ -1485,7 +1486,8 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
 def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None,review_writes=None,
             independent_approval=False,coordinator_writes=False,owners=None,verified_web_authority=False,
             lanes_scope='all',provenance_writes=True,identity_names=None,comment_authority=None,
-            authority_state=None,git_observation=None,standards_context=None):
+            authority_state=None,git_observation=None,standards_context=None,external_builder=False,
+            known_names=None):
     """``independent_approval``, ``coordinator_writes`` and ``owners`` are the slices
     6 and 7 settings and the project's actor -> principal map (kittrial-5bb.197),
     supplied by the endpoint; all default OFF/absent, so nothing changes for an
@@ -1644,6 +1646,8 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
         from review_workflow import execute as review
         result=review(rows,task,actor,cleaned_payload,run, operators=operators, journal=path,
                       review_writes=review_writes, independent_approval=independent_approval,
+                      external_builder=external_builder, lanes=lambda: external_lanes.load(path),
+                      known_names=known_names,
                       coordinator_writes=coordinator_writes, owners=owners, verified_web_authority=verified_web_authority,
                       verifiers=verifiers, identity_names=identity_names)
         if cleaned_payload.get('operation')=='request-changes':
@@ -1729,13 +1733,21 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                 std_extracted.get('declared_tool'),std_extracted.get('declared_model'))
         result=review(rows,task,actor,cleaned_payload,run, operators=operators, journal=path,
                       review_writes=review_writes, independent_approval=independent_approval,
+                      external_builder=external_builder, lanes=lambda: external_lanes.load(path),
+                      known_names=known_names,
                       coordinator_writes=coordinator_writes, owners=owners, verified_web_authority=verified_web_authority,
                       verifiers=verifiers, identity_names=identity_names)
         if reg_status=='active' and result.get('comment_id'):
+            tool,model=std_extracted.get('declared_tool'),std_extracted.get('declared_model')
+            carried=cleaned_payload.get('carried_for')
+            if isinstance(carried,dict):
+                # kittrial-5bb.668: a carried contribution's model is the builder lane's LISTED family, labelled as
+                # listed, never the carrier's declaration.
+                listed=external_lanes.lookup(external_lanes.load(path),carried['lane'])
+                tool,model='listed for lane %s'%listed['lane'],listed['model_family']
             review_standards.record_contribution_pin(
                 std_store,result['comment_id'],cleaned_payload['commit'],
-                declared_tool=std_extracted.get('declared_tool'),
-                declared_model=std_extracted.get('declared_model'))
+                declared_tool=tool,declared_model=model)
         return result
 
     if op=='request-changes':
@@ -1782,6 +1794,8 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                             git_timed_out=git_timed_out and not git_tree_avail)
         result=review(rows,task,actor,cleaned_payload,run, operators=operators, journal=path,
                       review_writes=review_writes, independent_approval=independent_approval,
+                      external_builder=external_builder, lanes=lambda: external_lanes.load(path),
+                      known_names=known_names,
                       coordinator_writes=coordinator_writes, owners=owners, verified_web_authority=verified_web_authority,
                       verifiers=verifiers, identity_names=identity_names)
         run(['update',task,'--remove-label','review-ready','--json'])
@@ -1842,6 +1856,8 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
         try:
             result=review(rows,task,actor,cleaned_payload,run, operators=operators, journal=path,
                           review_writes=review_writes, independent_approval=independent_approval,
+                          external_builder=external_builder, lanes=lambda: external_lanes.load(path),
+                          known_names=known_names,
                           coordinator_writes=coordinator_writes, owners=owners, verified_web_authority=verified_web_authority,
                           verifiers=verifiers, identity_names=identity_names)
         except BaseException:
@@ -1874,6 +1890,8 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
 
     result=review(rows,task,actor,cleaned_payload,run, operators=operators, journal=path,
                   review_writes=review_writes, independent_approval=independent_approval,
+                  external_builder=external_builder, lanes=lambda: external_lanes.load(path),
+                  known_names=known_names,
                   coordinator_writes=coordinator_writes, owners=owners, verified_web_authority=verified_web_authority,
                   verifiers=verifiers, identity_names=identity_names)
     if op=='request-changes':
