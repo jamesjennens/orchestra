@@ -115,15 +115,27 @@ class ContributeBoundTests(cred.PinBase):
 
     def test_the_gate_reads_a_bounded_prefix_after_each_label(self):
         handler = http_service.ApiHandler.__new__(http_service.ApiHandler)
-        # r4 at 20,000 characters: about 6 s for the first two; the quoted mention's rest is bounded as well.
-        for unit, length, bound in (('Allowed by: ', 20000, 3.0), ('Approval basis - ', 20000, 3.0),
-                                    ("'Approval basis:' x ", 40000, 6.0)):
-            with self.subTest(unit=unit):
-                text = (unit * (length // len(unit) + 1))[:length]
-                started = time.monotonic()
-                handler._basis_text_in(text)
-                self.assertLess(time.monotonic() - started, bound)
-        self.assertEqual(2 * http_service.TEXT_LIMITS['summary'], handler.BASIS_REST_LIMIT)
+        # kittrial-5bb.615 (REVISE point 4): the worst cases WITHIN the route limit, at most 1200 raw characters
+        # (every route refuses a longer summary before the gate), each under 100 ms (WANT 5). 1200 x U+2057 folds to
+        # exactly BASIS_FOLDED_LIMIT, so it is read, not refused for length.
+        limit = http_service.TEXT_LIMITS['summary']
+        for name, text in (('Allowed by: repeated', ('Allowed by: ' * 200)[:limit]),
+                           ('Approval basis - repeated', ('Approval basis - ' * 200)[:limit]),
+                           ("'Approval basis:' x repeated", ("'Approval basis:' x " * 200)[:limit]),
+                           ('U+2057 x1200', '\u2057' * limit),
+                           ('the dash label then U+2057', 'Approval basis \u2014 ' + '\u2057' * (limit - 17))):
+            with self.subTest(case=name):
+                self.assertLessEqual(len(text), limit)
+                best = None
+                for _ in range(3):
+                    started = time.perf_counter()
+                    handler._basis_text_in(text)
+                    took = time.perf_counter() - started
+                    best = took if best is None else min(best, took)
+                self.assertLess(best, 0.1)
+        self.assertEqual(len(http_service.ApiHandler._folded_basis_text('\u2057' * limit)), handler.BASIS_FOLDED_LIMIT)
+        self.assertEqual(4 * http_service.TEXT_LIMITS['summary'], handler.BASIS_REST_LIMIT)
+        self.assertEqual(handler.BASIS_FOLDED_LIMIT, handler.BASIS_REST_LIMIT)
         # The bounded prefix is the start of the whole normalised text.
         rest = '   — **Same**-Person  Agent, and then a great deal more' * 3
         self.assertEqual(handler._normalize_basis_text(rest)[:handler.BASIS_VALUE_PREFIX], handler._basis_value_prefix(rest))

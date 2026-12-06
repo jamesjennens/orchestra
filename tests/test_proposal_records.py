@@ -254,6 +254,19 @@ class RecordTests(ProposalCase):
         with self.assertRaisesRegex(ValueError, 'already used by actor'):
             self.submit(actor='session-00000000-0000-4000-8000-000000000009')
 
+    def test_missing_create_receipt_can_recover_only_with_the_matching_native_marker(self):
+        first = self.submit()
+        receipt, = (self.project / pr.JOURNAL).glob('*.json')
+        receipt.unlink()
+        writes = self.native.writes()
+        with self.assertRaisesRegex(ValueError, 'Native proposal content mismatch'):
+            self.submit(text='Different content under the original operation ID.')
+        self.assertFalse(receipt.exists())
+        again = self.submit()
+        self.assertEqual((first['sha256'], True, False), (again['sha256'], again['reconciled'], again['created']))
+        self.assertEqual(writes, self.native.writes())
+        self.assertTrue(receipt.exists())
+
     def test_supersedes_is_recorded_once_and_the_reverse_is_derived(self):
         old = self.submit()
         new = self.submit(operation_id='alex-prop-2', supersedes=old['key'])
@@ -688,6 +701,14 @@ class LifecycleTests(ProposalCase):
         self.native.fail_comment_prefix = None
         view = self.get(key)
         self.assertEqual((view['state'], view['revision']), ('needs-info', 2))   # the revision is there, the return is not
+        # A fresh identity cannot take over the partial revision and finish it.
+        journal = self.project / pr.JOURNAL
+        receipts = {p.name: p.read_bytes() for p in journal.glob('*.json')}
+        writes = self.native.writes()
+        with self.assertRaisesRegex(ValueError, 'Revision 2 .*already.*' + SUBMITTER):
+            self.revise_again(key, operation_id='fresh-needs-info')
+        self.assertEqual(writes, self.native.writes())
+        self.assertEqual(receipts, {p.name: p.read_bytes() for p in journal.glob('*.json')})
         done = self.revise_again(key)
         self.assertEqual((done['state'], done['reconciled']), ('under-review', True))
         self.assertEqual(self.get(key)['state'], 'under-review')
@@ -699,10 +720,10 @@ class LifecycleTests(ProposalCase):
         self.assertEqual(len(self.native.writes()), writes)
         self.assertEqual(self.get(key)['state'], 'rejected')
 
-    def revise_again(self, key):
+    def revise_again(self, key, operation_id='alex-rev'):
         """The identical revise payload, as a client retry sends it."""
         self.native.actor = SUBMITTER
-        return pr.apply_native({'schema_version': 1, 'operation_id': 'alex-rev', 'operation': 'revise', 'key': key,
+        return pr.apply_native({'schema_version': 1, 'operation_id': operation_id, 'operation': 'revise', 'key': key,
                                 'revision': 2, 'expected_sha256': self.first_sha, 'submitter': ALEX,
                                 'target': {'kind': 'requirement-new'}, 'text': 'A sharper proposal text.',
                                 'rationale': 'Now with the feed named.', 'evidence': [], 'attachments': []},

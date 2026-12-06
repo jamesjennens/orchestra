@@ -2661,9 +2661,15 @@ credential approved anything; this is the one place where that is lifted.
     sentence end or a blank line as prose: "Approval. basis:", "Approval! basis:", "Approval? basis:" and
     "Approval… basis:" pass, and so does the dash with the setting's words ("Approval basis — by-agent"); a
     sentence end inside markup or quotes ("Needs **approval.** Basis: …"), a semicolon and the ideographic full
-    stop (U+3002) do not end the label, so those honest texts are refused. A Windows line break (`\r\n`) is
-    one break; `\r\n\r\n` is a blank line. The gate reads at most twice the summary limit after a label, and an
-    overlong contribution summary is refused by its own limit before the gate. HTML entities
+    stop (U+3002) do not end the label, so those honest texts are refused. A line break is what Python's
+    `str.splitlines` reads: `\r\n` is one break, and `\r\n\r\n` and `\r\r\n` are a blank line. The gate reads
+    breaks after it drops format characters and combining marks, which is stricter than what a reader sees
+    (`\r`, U+0301, `\n` prints as two lines, and the gate reads one break); the brief's continuation indent covers
+    the display side. NFKD can lengthen a summary up to 18 times (U+FDFA), so the gate caps the normalised
+    text, not the raw one: a summary longer than four times the summary limit once normalised (4800 characters)
+    is refused 422, "too long once normalised", on approve, recommend and contribute. Under that cap the gate
+    reads the whole text after a label. An overlong contribution summary is still refused by its own limit,
+    in the canonical write's words, before either check. HTML entities
     (`&#65;pproval basis:`) pass, but every surface draws summaries as plain text, so they show
     literally. In the host's text brief, a caller's multi-line field (the title, the owner, intent,
     acceptance, current position, next step, an assignment reason, and each field of `brief
@@ -2948,11 +2954,13 @@ since revoking it cannot take away a working key. **A guarded revoke** sends `{"
 table uses it for an **older working** key, and names the newest working key of the same scope set, which must stay.
 The service checks `keep` under the store lock, before anything changes, and also before the no-op answer for a key
 that is already revoked. The kept key must be the same agent's, not the key being revoked, not revoked, working now,
-of the same scope set, and newer. Otherwise the answer is `409`. The target stays live; no
+of the same scope set, and newer. Otherwise the answer is `409`. The target is left as it was: a working key stays
+live, and a key already revoked stays revoked; no
 `agents.credentials.revoked` event is committed; and the refused request is recorded once, as a route audit record
 (action `agents.credentials.revoke`, outcome `rejected`, reason `conflict`). So a key that stopped working while the confirmation was open never takes the last working key with it.
-A supplied `keep` must be a credential id: `null`, an empty string or any other type is refused (`422`). Only an
-**absent** `keep` is a manual revoke. Any other body field is refused.
+A supplied `keep` must be a credential id: `null`, an empty string or any other type is refused (`422`), and so is
+a body that names `keep` twice (kittrial-5bb.660). Only an **absent** `keep` is a manual revoke. Any other body field
+is refused.
 
 #### The service's own certificate route, and the set-up dialog (kittrial-5bb.203)
 

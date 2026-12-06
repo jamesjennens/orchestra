@@ -329,6 +329,106 @@ class NativeProgramViewInterfacesBase(NativeInterfaceTests):
         return {use['area'] for row in section.get('items') or [] for use in row['consumers']}
 
 
+class NativeInterfaceBreakingDecisionTests(NativeProgramViewInterfacesBase):
+    def test_http_breaking_by_decision_round_trips_through_the_native_register(self):
+        self.build_program(ghost=False)
+        key = 'iface.quotes-draft.v1'
+        base = '/v1/projects/pp/interfaces'
+        h = self.harness
+        decision = json.loads(self.r.bd('create', 'Allow synthetic draft change',
+                                        '--type', 'decision', '--json').stdout)['id']
+        initial = payload(key=key, owner_project='north')
+        for field in ('operation', 'operation_id', 'schema_version', 'revision', 'expected_sha256'):
+            initial.pop(field)
+        proposal = h.request('POST', base, initial, token=self.owner, key='draft-key-initial')
+        self.assertEqual(201, proposal.status, proposal.data)
+        path = base + '/' + key
+        accepted = h.request('POST', path + '/accept', {
+            'expected_revision': 1, 'record_sha256': proposal.data['sha256'], 'evidence': 'Synthetic initial review',
+        }, token=self.owner, key='draft-key-initial-accept')
+        self.assertEqual(200, accepted.status, accepted.data)
+        change = {'rule': 'additive-within-major', 'change': 'breaking-by-decision'}
+        revision = dict(
+            initial, compatibility=change, decision_record=decision, expected_revision=2,
+            expected_sha256=accepted.data['sha256'])
+        before = self.r.bd('export', '--all').stdout
+        refused = h.request('POST', path + '/revisions', revision, token=self.owner, key='draft-key-breaking')
+        self.assertEqual(409, refused.status, refused.data)
+        self.assertIn('interface_breaking_writes', str(refused.data))
+        self.assertEqual(before, self.r.bd('export', '--all').stdout)
+        admin_py = Path(__file__).resolve().parents[1] / 'admin.py'
+
+        def switch(action, actor='ops'):
+            return subprocess.run([sys.executable, str(admin_py), '--root', str(self.root),
+                                   'interface-breaking-writes', action, '--actor', actor],
+                                  env=native_fixture.admin.environment(self.root), capture_output=True,
+                                  text=True, timeout=30)
+
+        denied = switch('on', actor='unlisted')
+        self.assertNotEqual(0, denied.returncode)
+        self.assertIn('operator', denied.stderr)
+        status = switch('status')
+        self.assertEqual(0, status.returncode, status.stderr)
+        self.assertFalse(json.loads(status.stdout)['interface_breaking_writes'])
+        enabled = switch('on')
+        self.assertEqual(0, enabled.returncode, enabled.stderr)
+        self.assertTrue(json.loads(enabled.stdout)['interface_breaking_writes'])
+        revised = h.request('POST', path + '/revisions', revision, token=self.owner, key='draft-key-breaking')
+        self.assertEqual(200, revised.status, revised.data)
+        disabled = switch('off')
+        self.assertEqual(0, disabled.returncode, disabled.stderr)
+        self.assertFalse(json.loads(disabled.stdout)['interface_breaking_writes'])
+        response = h.request('GET', path, token=self.owner)
+        self.assertEqual(200, response.status, response.data)
+        self.assertEqual(decision, response.data['proposed']['decision_record'])
+        self.assertEqual(change, response.data['proposed']['compatibility'])
+        self.assertNotIn('decision_record', response.data['record'])
+
+
+class NativeHostBreakingDecisionTests(NativeProgramViewInterfacesBase):
+    def test_interface_apply_writes_a_breaking_draft_with_the_switch_on(self):
+        import interface_records as ir
+
+        self.build_program(ghost=False)
+        admin_py = Path(__file__).resolve().parents[1] / 'admin.py'
+        state = str(self.harness.service.store.path)
+        body_path = self.root / 'breaking-host-interface.json'
+        key = 'iface.host-quotes-draft.v1'
+        decision = json.loads(self.r.bd('create', 'Allow synthetic host draft change',
+                                        '--type', 'decision', '--json').stdout)['id']
+
+        def admin(*args):
+            result = subprocess.run([sys.executable, str(admin_py), '--root', str(self.root), *args],
+                                    env=native_fixture.admin.environment(self.root), capture_output=True,
+                                    text=True, timeout=60)
+            self.assertEqual(0, result.returncode, result.stderr)
+            return json.loads(result.stdout)
+
+        def apply(body):
+            body_path.write_text(json.dumps(body), encoding='utf-8')
+            return admin('interface-apply', 'pp', '--actor', 'ops', '--file', str(body_path), '--state', state)
+
+        initial = apply(payload(operation='draft', operation_id='host-breaking-initial', key=key,
+                                owner_project='north', acceptance_state='accepted',
+                                acceptance=acceptance(decision_id=decision)))
+        self.assertEqual('accepted', initial['lifecycle'])
+        enabled = admin('interface-breaking-writes', 'on', '--actor', 'ops')
+        self.assertTrue(enabled['interface_breaking_writes'])
+
+        change = {'rule': 'additive-within-major', 'change': 'breaking-by-decision'}
+        revision = initial['revision'] + 1
+        written = apply(payload(operation='revise', operation_id='host-breaking-revise', key=key,
+                                owner_project='north', revision=revision, expected_sha256=initial['sha256'],
+                                compatibility=change, decision_record=decision))
+        self.assertEqual((initial['native_id'], revision, 'draft'),
+                         (written['native_id'], written['revision'], written['lifecycle']))
+        row, = json.loads(self.r.bd('show', written['native_id'], '--include-comments', '--json').stdout)
+        record = ir.KIND.existing_revisions(row)[revision]
+        self.assertEqual(change, record['compatibility'])
+        self.assertEqual(decision, record['decision_record'])
+        self.assertEqual(written['sha256'], record['sha256'])
+
+
 class NativeProgramViewInterfacesGateTests(NativeProgramViewInterfacesBase):
     def test_program_view_interfaces_gate_through_the_real_stack(self):
         # No ghost here: a linked area with no project makes every read incomplete, even the owner's.

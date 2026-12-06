@@ -147,6 +147,27 @@ class EndpointDispatchTests(unittest.TestCase):
                              {'0': {'flag': '--file', 'text': '{}'}}, actor=OPERATOR)
         self.assertEqual((len(self.native.writes()), self.locks.call_count, self.guarded), (writes, 0, []))
 
+    def test_fresh_revise_id_cannot_claim_a_native_proposal_revision(self):
+        def send(command, body):
+            return self.execute([command, '@attachment:0'], {'0': {'flag': '--file', 'text': json.dumps(body)}})
+
+        initial = proposal(operation=...)
+        made = send('submit', initial)
+        original = dict(initial, operation_id='proposal-revise', key=made['key'], revision=2,
+                        expected_sha256=made['sha256'], text='The revised proposal.')
+        updated = send('revise', original)
+        self.assertEqual(2, updated['revision'])
+        self.assertTrue(send('revise', original)['reconciled'])
+        journal = self.project / pr.JOURNAL
+        before = {p.name: p.read_bytes() for p in journal.glob('*.json')}
+        writes = self.native.writes()
+        with self.assertRaisesRegex(ValueError, r'Revision 2 .*already.*alice'):
+            send('revise', dict(original, operation_id='proposal-fresh', expected_sha256='f' * 64))
+        self.assertEqual(writes, self.native.writes())
+        self.assertEqual(before, {p.name: p.read_bytes() for p in journal.glob('*.json')})
+        self.assertEqual(3, send('revise', dict(original, operation_id='proposal-next', revision=3,
+                                               expected_sha256=updated['sha256']))['revision'])
+
 
 class HostCommandTests(unittest.TestCase):
     def setUp(self):

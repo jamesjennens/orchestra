@@ -227,10 +227,10 @@ class NoUnguardedParseTests(unittest.TestCase):
         'worker_gate.py': (1, "the endpoint's answer, on the caller's machine"),
     }
     # Files that parse text somebody else wrote, and have no bare json.loads at all.
-    GUARDED_ONLY = ('artifacts.py', 'capability_records.py', 'capability_verification.py', 'feedback.py', 'guidance.py',
+    GUARDED_ONLY = ('artifacts.py', 'capability_records.py', 'capability_verification.py', 'context_find.py', 'feedback.py', 'guidance.py',
                     'keyed_entries.py', 'project_creation.py', 'recovery.py', 'requirement_baseline_records.py',
                     'requirement_baselines.py', 'reserved_comments.py', 'review_standards.py', 'rooms.py', 'task_assignment.py',
-                    'decision_attest.py', 'delegations.py', 'host_notes.py', 'work.py')
+                    'decision_attest.py', 'delegations.py', 'host_notes.py', 'owner_ledger.py', 'work.py')
 
     def bare(self, path):
         return len(re.findall(r'(?<![A-Za-z_.])json\.loads\(', path.read_text(encoding='utf-8')))
@@ -290,6 +290,7 @@ class NoUnguardedParseTests(unittest.TestCase):
             # The seventeenth (kittrial-5bb.500 r2) reads the LIVE state to name what the restore changes;
             # an unreadable one is said so, and the copy kept aside still holds it.
             'admin.py': 17,
+            'context_find.py': 1,  # bounded, duplicate-field-refusing continuation token
             # D2: bounded native history, review VOID and preserved target payload.
             'lifecycle_audit.py': 3,
             # kittrial-5bb.385: rooms.py parses the room record, the index, and each stored
@@ -335,6 +336,7 @@ class NoUnguardedParseTests(unittest.TestCase):
             # kittrial-5bb.520 r2: office_dolt.py reads server.json for cfg_dir/data_dir (privileges.db)
             # and listener.socket (stale Unix socket cleanup) through the guard.
             'office_dolt.py': 1,
+            'owner_ledger.py': 1,  # durable routing lists and operation outcomes
             'task_files.py': 9,
             # kittrial-5bb.592 r5: the JSON-typed columns of the Agents page's direct read (metadata), one by one.
             'agent_page_direct.py': 1,

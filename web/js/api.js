@@ -497,6 +497,8 @@ export function createApi(transport, binaryTransport = fetchBinaryTransport) {
     // projects
     projects: () => call('GET', '/v1/projects'),
     project: (pid) => call('GET', `/v1/projects/${pid}`),
+    ownerFacts: (pid, params) => call('GET', pid
+      ? `/v1/projects/${encodeURIComponent(pid)}/owner-facts` : '/v1/me/owner', { params }),
     lifecycle: readLifecycle,
     // The read-only merge check (kittrial-5bb.374). No key and no write.
     integrationCheck: (pid, tid, target) => call('GET',

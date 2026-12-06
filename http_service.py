@@ -65,6 +65,7 @@ import claim_limit
 import handover_steps
 import project_setup
 import project_coordination
+import owner_facts
 import nudges
 import task_files
 import rooms
@@ -7271,8 +7272,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                     # kittrial-5bb.418: a deferred JSON body refused before it was read is drained
                     # for a clean close only up to the normal body limit, never the upload's 64 MiB.
                     self._linger_cap = self.max_body
-            payload, auth_source = self._read_request(method, anonymous, params, csrf,
-                                                      request_id, stream=stream or deferred)
+            payload, auth_source = self._read_request(method, anonymous, params, csrf, request_id,
+                                                      stream=stream or deferred, route_name=name)
             # The semantic route target is the method plus the concrete path (with the
             # real account/project/task id substituted). It is the idempotency
             # namespace, so two different targets never share a receipt.
@@ -7566,9 +7567,19 @@ class ApiHandler(BaseHTTPRequestHandler):
             raise invalid('Request body must be a JSON object')
         return payload
 
-    def _read_request(self, method, anonymous, params, csrf, request_id, stream=False):
+    def _noting_duplicates(self, pairs):
+        """A JSON object as json builds it (the last value of a repeated field), noting only whether keep is
+        named twice (r2, codexrev SHOULD: the route needs that one flag)."""
+        result = dict(pairs)
+        if len(result) != len(pairs) and sum(1 for key, _ in pairs if key == 'keep') > 1:
+            self._repeated_keep = True
+        return result
+
+    def _read_request(self, method, anonymous, params, csrf, request_id, stream=False, route_name=None):
         body = b'' if stream else self._read_body()
         payload = None
+        # kittrial-5bb.660: whether a credential revoke's body names keep twice (the route refuses it).
+        self._repeated_keep = False
         if body:
             content_type = (self.headers.get('Content-Type') or '').split(';')[0].strip().lower()
             if content_type != 'application/json':
@@ -7577,13 +7588,17 @@ class ApiHandler(BaseHTTPRequestHandler):
                 # Bounded nesting (kittrial-5bb.108): a body nested deeper than the kit ever
                 # writes is refused here, as bad JSON, and never reaches a route or the
                 # operation journal. It used to be an HTTP 500.
-                # Duplicate requirement fields must not silently choose one of
-                # two reasons or successors before closed-schema validation.
-                if re.fullmatch(r'/v1/projects/[^/]+/requirements(?:/.*)?', urlsplit(self.path).path):
+                # Closed record schemas apply to every key before digesting the request.
+                owner_write = route_name in {'owner_steward_provision', 'owner_facts_draft',
+                                             'owner_facts_change', 'owner_facts_import'}
+                if owner_write or re.fullmatch(r'/v1/projects/[^/]+/requirements(?:/.*)?', urlsplit(self.path).path):
                     from export_requirements import _unique
                     payload = record_json.loads(body, object_pairs_hook=_unique)
                 else:
-                    payload = record_json.loads(body)
+                    # kittrial-5bb.660 (.630 r3 notes): a credential revoke whose body names a field twice is refused
+                    # by the route, not read as its last value; the duplicates are noted here.
+                    noting = re.fullmatch(r'/v1/agents/[^/]+/credentials/[^/]+/revoke', urlsplit(self.path).path)
+                    payload = record_json.loads(body, object_pairs_hook=self._noting_duplicates if noting else None)
             except (ValueError, UnicodeError):
                 raise invalid('Request body is not valid JSON')
             if not isinstance(payload, dict):
@@ -8625,6 +8640,16 @@ class ApiHandler(BaseHTTPRequestHandler):
             and ch not in '[](){}<>'
         )
 
+    def _refuse_overfolded_summary(self, summary, field):
+        """Refuse a summary whose folded text is longer than BASIS_FOLDED_LIMIT (kittrial-5bb.615), 422, after the
+        raw-length checks and before the gate reads it. ``field`` names the summary as basis_refusal does."""
+        if not isinstance(summary, str):
+            return
+        folded = len(self._folded_basis_text(summary))
+        if folded > self.BASIS_FOLDED_LIMIT:
+            raise invalid('The %s summary is too long once normalised (%d > %d characters); write it with fewer '
+                          'ligature or symbol characters' % (field, folded, self.BASIS_FOLDED_LIMIT))
+
     def _refuse_overlong_summary(self, summary, recommending):
         """Refuse a summary over the field limit with what the canonical write says, before any normalization.
 
@@ -8662,8 +8687,12 @@ class ApiHandler(BaseHTTPRequestHandler):
     #: r4 (honest-prose): the run between the two words never spans a sentence end (".", "!" or "?" then whitespace)
     #: or a blank line, so "Needs approval. Basis: all tests pass." is prose; "Approval.basis:" is still the label.
     LINE_BREAKS = '\r\n\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029'
-    BASIS_SEP = ('(?:(?![.!?][\\s]|(?:\\r\\n|[' + LINE_BREAKS + '])[^\\S' + LINE_BREAKS + ']*(?:\\r\\n|['
-                 + LINE_BREAKS + ']))[\\s\\W_])*')
+    #: kittrial-5bb.615: ONE line break, as str.splitlines reads it: \r\n, a \r that is not before \n, or another
+    #: break. With no \r\n fold (the fold missed \r+U+0301+\n, and folded \r\r\n into one break), the gate reads
+    #: the breaks of the text after the Cf/M* strip, so a blank line is two of these units, never \r and \n alone.
+    BASIS_BREAK = '(?:\\r\\n|\\r(?!\\n)|[' + LINE_BREAKS.replace('\r', '') + '])'
+    BASIS_SEP = ('(?:(?![.!?][\\s]|' + BASIS_BREAK + '[^\\S' + LINE_BREAKS + ']*' + BASIS_BREAK
+                 + ')[\\s\\W_])*')
     #: r4 (gate-parity): ONE colon set for every label: ":" and the colons that survive NFKD (U+02D0, U+02F8, U+0589,
     #: U+05C3, U+0703, U+0704, U+16EC, U+1361, U+2236, U+2982, U+A4FD, U+A789); U+FF1A, U+FE55 and U+FE13 fold to ":".
     BASIS_COLONS = ':\u02d0\u02f8\u0589\u05c3\u0703\u0704\u16ec\u1361\u2236\u2982\ua4fd\ua789'
@@ -8673,10 +8702,13 @@ class ApiHandler(BaseHTTPRequestHandler):
     #: r3 (SHOULD-1): the label followed by a dash instead of a colon ("Approval basis \u2014 same-person-agent"). A
     #: dash is ordinary prose after the two words, so this form is refused only when a basis follows it. r4
     #: (gate-parity): what follows is the WHOLE remaining text, read from a lookahead so no later label is skipped.
-    #: r5 (contribute-bound): what is read after a label is bounded. Twice the summary limit, because every route
-    #: refuses a longer summary before the gate runs and NFKD can lengthen text; the value checks then normalise only
-    #: a short prefix of it (:meth:`_basis_value_prefix`).
-    BASIS_REST_LIMIT = 2 * TEXT_LIMITS['summary']
+    #: kittrial-5bb.615 (NOTE-1): the FOLDED text is capped, not the raw one: NFKD can lengthen a character up to 18
+    #: times (U+FDFA), so a summary whose folded text is longer than this is refused on every route ("too long once
+    #: normalised", :meth:`_refuse_overfolded_summary`), and a direct call fails closed (:meth:`_basis_label_in`).
+    BASIS_FOLDED_LIMIT = 4 * TEXT_LIMITS['summary']
+    #: What is read after a label: the whole rest of any text under the cap, so no value can sit past the window; the
+    #: value checks then normalise only a short prefix of it (:meth:`_basis_value_prefix`).
+    BASIS_REST_LIMIT = BASIS_FOLDED_LIMIT
     BASIS_DASH_LABEL = re.compile('(?<![^\\W_])approval' + BASIS_SEP + 'basis' + BASIS_TAIL
                                   + '[' + BASIS_DASHES + '](?=(?P<rest>[\\s\\S]{0,%d}))' % BASIS_REST_LIMIT)
     #: What follows "allowed by" and its colon or dash, newlines included (r3: "Allowed by:\nsame-person-agent").
@@ -8693,9 +8725,11 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     @staticmethod
     def _folded_basis_text(text):
-        """NFKD and case folded, format characters (Cf) and marks (M*) dropped; whitespace and punctuation KEPT."""
-        # r5 (crlf-one-break): a Windows line break is ONE break, so \r\n\r\n is a blank line and \r\n is not.
-        folded = unicodedata.normalize('NFKD', unicodedata.normalize('NFKD', text.replace('\r\n', '\n')).casefold())
+        """NFKD and case folded, format characters (Cf) and marks (M*) dropped; whitespace and punctuation KEPT.
+
+        Line breaks are kept as they are: BASIS_SEP reads them as str.splitlines does (kittrial-5bb.615).
+        """
+        folded = unicodedata.normalize('NFKD', unicodedata.normalize('NFKD', text).casefold())
         return ''.join(ch for ch in folded if unicodedata.category(ch) != 'Cf' and unicodedata.category(ch)[0] != 'M')
 
     def _basis_tokens(self):
@@ -8735,7 +8769,8 @@ class ApiHandler(BaseHTTPRequestHandler):
     def _basis_value_in(self, rest):
         """Whether ``rest`` names a basis anywhere: :meth:`_basis_value_starts`, or a token or "coordinator agent"
         later in it (r3: a quoted mention of the label followed by a basis in other words is a claim)."""
-        text = self._normalize_basis_text(rest[:self.BASIS_REST_LIMIT])          # r5: bounded
+        rest = rest[:self.BASIS_REST_LIMIT]          # r5: bounded; kittrial-5bb.615 (NOTE-3): one slice, read twice
+        text = self._normalize_basis_text(rest)
         return self._basis_value_starts(rest) or any(
             value in text for value in self._basis_tokens() + list(self.BASIS_VALUE_WORDS))
 
@@ -8749,6 +8784,9 @@ class ApiHandler(BaseHTTPRequestHandler):
         when a basis token or "coordinator agent" follows. Lookalike letters of another script remain.
         """
         kept = self._folded_basis_text(summary)
+        if len(kept) > self.BASIS_FOLDED_LIMIT:
+            # kittrial-5bb.615: never scanned. The routes refuse such a text first, in its own words.
+            return self.BASIS_LINE_LABEL
         for found in self.BASIS_LABEL.finditer(kept):
             start, end = found.start(), found.end()
             quoted = (not found.group('tail') and start > 0 and kept[start - 1] in self.BASIS_QUOTES
@@ -8792,6 +8830,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         kittrial-5bb.516), on approve and on recommend.
         """
         self._refuse_overlong_summary(summary, recommending)
+        self._refuse_overfolded_summary(summary, 'recommendation' if recommending else 'approval')
         return self._basis_text_in(summary)
 
     def _contains_same_person_approval(self, summary, recommending=False):
@@ -13081,6 +13120,16 @@ class ApiHandler(BaseHTTPRequestHandler):
         # codexrev M1 (r2 review): a SUPPLIED keep must be a credential id, null and empty included; only an ABSENT
         # keep is a manual revoke.
         keep = None
+        if getattr(self, '_repeated_keep', False):
+            # kittrial-5bb.660 (codexrev SHOULD, Neon NOTE-1): the last of two keeps used to win. Refused HERE, before
+            # the mutation boundary and so before any receipt replay (the request hash is of the decoded body, where
+            # the repeat has collapsed), with the one rejected route record the boundary would have written (r2,
+            # codexrev 1).
+            error = invalid('keep must be given once')
+            self.service.audit(ctx.request_id, ctx.principal, 'agents.credentials.revoke', 'rejected',
+                               project_id=None, reason=error.code)
+            self.service.store.save_soon('the audit entry of a refusal')
+            raise error
         if 'keep' in payload:
             keep = payload['keep']
             if not isinstance(keep, str) or not keep:
@@ -15628,7 +15677,7 @@ class ApiHandler(BaseHTTPRequestHandler):
     @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/interfaces/(?P<key>' + CAPABILITY_KEY + r')/revisions')
     def interfaces_revise(self,ctx):
         import interface_records
-        fields=interface_records.CONTENT_FIELDS+('revision','expected_revision','expected_sha256')
+        fields=interface_records.REVISION_FIELDS+('revision','expected_revision','expected_sha256')
         return self._records_write(ctx,'interfaces.revise','revise',fields,'An interface revision')
 
     @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/interfaces/(?P<key>' + CAPABILITY_KEY + r')/verify')
@@ -16965,6 +17014,9 @@ class ApiHandler(BaseHTTPRequestHandler):
             # (r5, contribute-bound: the gate never reads more than a summary may hold).
             summary = payload.get('summary')
             overlong = isinstance(summary, str) and len(summary) > self.SUMMARY_MAX
+            if not overlong:
+                # kittrial-5bb.615 (C2): after the raw-length skip, so an overlong summary keeps the canonical words.
+                self._refuse_overfolded_summary(summary, 'contribution')
             typed = None if overlong else self._basis_text_in(summary)
             if typed is not None:
                 raise invalid(self.basis_refusal('contribution', typed))
@@ -18196,6 +18248,45 @@ class ApiHandler(BaseHTTPRequestHandler):
                 return 'all', 'superuser', None
             role = held
         return 'all', 'project-role', role if role in ('owner', 'coordinator') else None
+
+    @route('PUT', r'/v1/admin/owner-stewards')
+    def owner_steward_provision(self, ctx):
+        return 200, owner_facts.OwnerFacts(self.service).provision(ctx.principal, ctx.payload)
+
+    def _owner_facts_filters(self):
+        pairs = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+        if any(len(values) != 1 for values in pairs.values()):
+            raise invalid('Send each owner facts filter once')
+        return {key: values[0] for key, values in pairs.items()}
+
+    @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/owner-facts')
+    def owner_facts_read(self, ctx):
+        return 200, owner_facts.OwnerFacts(self.service).read(
+            ctx.principal, ctx.params['pid'], self._owner_facts_filters())
+
+    @route('GET', r'/v1/me/owner')
+    def owner_facts_personal(self, ctx):
+        return 200, owner_facts.OwnerFacts(self.service).read(ctx.principal, None, self._owner_facts_filters())
+
+    @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/owner-facts/(?P<sid>' + owner_facts.ledger.RECORD_ID + r')')
+    def owner_facts_one(self, ctx):
+        return 200, owner_facts.OwnerFacts(self.service).read_one(ctx.principal, ctx.params['pid'], ctx.params['sid'])
+
+    @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/owner-facts')
+    def owner_facts_draft(self, ctx):
+        return owner_facts.OwnerFacts(self.service).draft(ctx.principal, ctx.params['pid'],
+                                                        ctx.idempotency_key, ctx.payload)
+
+    @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/owner-facts/(?P<sid>' + owner_facts.ledger.RECORD_ID
+           + r')/(?P<action>publish|safety-review|supersede|withdraw)')
+    def owner_facts_change(self, ctx):
+        return 200, owner_facts.OwnerFacts(self.service).change(
+            ctx.principal, ctx.params['pid'], ctx.params['sid'], ctx.params['action'], ctx.idempotency_key, ctx.payload)
+
+    @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/owner-facts/import')
+    def owner_facts_import(self, ctx):
+        return 200, owner_facts.OwnerFacts(self.service).migrate(ctx.principal, ctx.params['pid'],
+                                                               ctx.idempotency_key, ctx.payload)
 
     @route('GET', r'/v1/me/work')
     def me_work(self, ctx):
