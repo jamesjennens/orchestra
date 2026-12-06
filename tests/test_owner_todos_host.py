@@ -1,13 +1,16 @@
 """Confined CLI owner to-dos and exact host reply delivery."""
+from contextlib import closing
 import json
 import os
 import socket
+import sqlite3
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import host_notes
 from http_auth import Service, Store
+from owner_todos import EXPECTED
 
 try:
     import endpoint
@@ -55,11 +58,11 @@ class HostOwnerTodoTests(unittest.TestCase):
             request['attachments'] = {'0': {'flag': '--file', 'text': json.dumps(attachment)}}
         return endpoint.execute(self.root, request, key_projects=projects, key_principal=principal)
 
-    def add(self, **options):
+    def add(self, *, request_id='fixture-1', **options):
         body = dict(subject_id=self.subject, horizon='now', title='Synthetic date', reason='Pick a date.',
                     default_text='Keep the current date.')
         body.update(options.pop('fields', {}))
-        return self.request('add', '--request-id', 'fixture-1', attachment=body, **options)
+        return self.request('add', '--request-id', request_id, attachment=body, **options)
 
     def body(self, result):
         self.assertEqual(0, result['returncode'], result['stderr'])
@@ -82,6 +85,44 @@ class HostOwnerTodoTests(unittest.TestCase):
         self.assertEqual(409, self.add(fields={'title': 'different title'}).get('owner_todos_status'))
         self.enroll(revoke=True)
         self.assertEqual(403, self.add().get('owner_todos_status'))
+
+    def test_inbox_and_add_refuse_missing_or_drifted_state_without_writes(self):
+        self.enroll()
+        self.body(self.add())
+        self.assertEqual([], self.body(self.request('inbox'))['items'])
+        path = self.service.store.path
+        original = path.read_bytes()
+
+        def ledger_contents():
+            with closing(sqlite3.connect(self.service.store.records.path)) as db:
+                return list(db.iterdump())
+
+        for label in ('missing', 'projects', EXPECTED, 'users', 'memberships'):
+            with self.subTest(state=label):
+                data = json.loads(original)
+                before = ledger_contents()
+                if label == 'missing':
+                    path.unlink()
+                else:
+                    if label == 'projects':
+                        data[label]['north']['archived'] = True
+                    elif label == 'users':
+                        data[label][self.subject]['disabled'] = True
+                    elif label == 'memberships':
+                        data[label]['north'].pop(self.subject)
+                    else:
+                        data.pop(EXPECTED)
+                    path.write_text(json.dumps(data))
+                try:
+                    expected_disk = path.read_bytes() if path.exists() else None
+                    inbox = self.request('inbox')
+                    added = self.add(request_id='fixture-drift-' + label)
+                    self.assertEqual((503, 503), (inbox.get('owner_todos_status'), added.get('owner_todos_status')))
+                    self.assertEqual(expected_disk, path.read_bytes() if path.exists() else None)
+                    self.assertEqual(before, ledger_contents())
+                finally:
+                    path.write_bytes(original)
+        self.body(self.add(request_id='fixture-recovered'))
 
     def test_addressed_reply_wakes_only_the_exact_project_principal_and_has_no_body(self):
         self.enroll()
