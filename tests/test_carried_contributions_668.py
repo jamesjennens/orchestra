@@ -219,6 +219,18 @@ class TheLaterGates(unittest.TestCase):
                 self.assertIn('zcbuild', reason)
 
 
+class ThePin(unittest.TestCase):
+    """The standards pin of a carried contribution records the builder lane's LISTED model family, labelled as listed
+    (C4); an uncarried one keeps the declared tool and model."""
+
+    def test_a_carried_pin_is_the_listed_family_labelled_listed(self):
+        import work
+        listed = {'lane': 'zcbuild', 'vendor': 'zai', 'model_family': 'glm'}
+        self.assertEqual(('listed for lane zcbuild', 'glm'),
+                         work.pin_tool_model({'carried_for': listed}, {'declared_tool': 'x', 'declared_model': 'y'}))
+        self.assertEqual(('x', 'y'), work.pin_tool_model({}, {'declared_tool': 'x', 'declared_model': 'y'}))
+
+
 class OlderReaders(unittest.TestCase):
     def test_an_older_reader_fails_closed_on_a_carried_record(self):
         # The reader at main 986aa976 refuses any unknown field (RW:713-727) and then the whole history
