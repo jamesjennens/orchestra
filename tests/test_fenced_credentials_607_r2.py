@@ -337,6 +337,21 @@ class SuspendingLoadTests(R2Case):
         self.assertTrue(on_disk['fenced_credentials'][self.rooms_id].get('suspended'))
 
 
+    def test_a_failed_reconcile_write_leaves_the_suspensions_as_they_were(self):
+        # r4 (Neon SHOULD-1): a failed write restored the state and the trusted entry but left _suspended_unsaved set.
+        from unittest import mock
+        path = self.path()
+        self.foreign(path)
+        store = self.service.store
+        store.unsaved_since = store.clock()
+        before = list(store._suspended_unsaved)
+
+        def failing():
+            raise OSError('disk full')
+        with mock.patch.object(store, '_write', failing), self.assertRaises((OSError, http_auth.HttpError)):
+            store.refresh_authority(reload=True)         # a failed reconcile write is answered as busy
+        self.assertEqual(before, store._suspended_unsaved)
+
 class LifecycleTests(R2Case):
     def suspend(self):
         self.service.state['credentials'][self.rooms_id]['suspended'] = {'at': '2026-11-29T00:00:00Z',
