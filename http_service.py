@@ -7398,9 +7398,19 @@ class ApiHandler(BaseHTTPRequestHandler):
             raise invalid('Request body must be a JSON object')
         return payload
 
+    def _noting_duplicates(self, pairs):
+        """A JSON object as json builds it (the last value of a repeated field), noting only whether keep is
+        named twice (r2, codexrev SHOULD: the route needs that one flag)."""
+        result = dict(pairs)
+        if len(result) != len(pairs) and sum(1 for key, _ in pairs if key == 'keep') > 1:
+            self._repeated_keep = True
+        return result
+
     def _read_request(self, method, anonymous, params, csrf, request_id, stream=False, route_name=None):
         body = b'' if stream else self._read_body()
         payload = None
+        # kittrial-5bb.660: whether a credential revoke's body names keep twice (the route refuses it).
+        self._repeated_keep = False
         if body:
             content_type = (self.headers.get('Content-Type') or '').split(';')[0].strip().lower()
             if content_type != 'application/json':
@@ -7416,7 +7426,10 @@ class ApiHandler(BaseHTTPRequestHandler):
                     from export_requirements import _unique
                     payload = record_json.loads(body, object_pairs_hook=_unique)
                 else:
-                    payload = record_json.loads(body)
+                    # kittrial-5bb.660 (.630 r3 notes): a credential revoke whose body names a field twice is refused
+                    # by the route, not read as its last value; the duplicates are noted here.
+                    noting = re.fullmatch(r'/v1/agents/[^/]+/credentials/[^/]+/revoke', urlsplit(self.path).path)
+                    payload = record_json.loads(body, object_pairs_hook=self._noting_duplicates if noting else None)
             except (ValueError, UnicodeError):
                 raise invalid('Request body is not valid JSON')
             if not isinstance(payload, dict):
@@ -12851,6 +12864,16 @@ class ApiHandler(BaseHTTPRequestHandler):
         # codexrev M1 (r2 review): a SUPPLIED keep must be a credential id, null and empty included; only an ABSENT
         # keep is a manual revoke.
         keep = None
+        if getattr(self, '_repeated_keep', False):
+            # kittrial-5bb.660 (codexrev SHOULD, Neon NOTE-1): the last of two keeps used to win. Refused HERE, before
+            # the mutation boundary and so before any receipt replay (the request hash is of the decoded body, where
+            # the repeat has collapsed), with the one rejected route record the boundary would have written (r2,
+            # codexrev 1).
+            error = invalid('keep must be given once')
+            self.service.audit(ctx.request_id, ctx.principal, 'agents.credentials.revoke', 'rejected',
+                               project_id=None, reason=error.code)
+            self.service.store.save_soon('the audit entry of a refusal')
+            raise error
         if 'keep' in payload:
             keep = payload['keep']
             if not isinstance(keep, str) or not keep:
