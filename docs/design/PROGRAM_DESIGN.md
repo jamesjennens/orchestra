@@ -235,7 +235,7 @@ draft, accept and evidence flow, revisions and content hashes.
 - **The key is `iface.<name>.v<major>`**, for example `iface.quotes.v2`. Each major version is
   its own entry, so two majors can be live at once with their own states.
 - **A revision of the entry is a minor version.** Revision 3 of `iface.quotes.v2` is 2.3.
-  Revisions are compatible changes only (§4.3).
+  The compatibility rules and the draft exception are in §4.3.
 
 **Fields** (a closed set, like the other kinds):
 
@@ -247,7 +247,8 @@ draft, accept and evidence flow, revisions and content hashes.
 | `owner_project` | the area that defines it (exact project id) |
 | `owner` | the person or role answerable for it, as on reference entries |
 | `schema` | `{type: repo-path, path, commit, anchor}` in the owner project's repository, or `{type: url, url, retrieved}`; plus `media_type` (e.g. `application/schema+json`, `application/vnd.oai.openapi`, `application/x-protobuf`, `text/markdown`) and `sha256` of the schema bytes |
-| `compatibility` | `{rule: additive-within-major, change: additive | initial}` for this revision |
+| `compatibility` | Rule `additive-within-major` and change `initial`, `additive`, or `breaking-by-decision` |
+| `decision_record` | Native program decision issue ID, present only for `breaking-by-decision` and included in the revision hash |
 | `replaces` | for a new major: the key of the major it replaces, or null |
 | `state` | `draft`, `accepted`, `deprecated`, `retired` |
 | `review_by`, `tags` | as on reference entries |
@@ -276,8 +277,13 @@ interfaces: [ {iface: "iface:platform/iface.quotes.v2@3", role: "provides"},
   - The owner project's coordinator proposes it.
   - The program project's coordinator accepts it, as any draft (.401 G1 applies to an agent
     acceptor).
-  - The accept step refuses a revision that declares anything but `additive`.
-- **A breaking change** is a new entry `iface.<name>.v<major+1>` with `replaces` set.
+  - The accept step requires `additive` for ordinary content revisions.
+- **A breaking change to a draft-designated key** can be a later revision of an existing key containing the
+  literal segment `-draft.`. Use `compatibility.change: breaking-by-decision` and provide the top-level
+  `decision_record` ID. The proposal and acceptance verify the issue's native `decision` type against the
+  register's program snapshot using the existing read authority. An unavailable snapshot causes refusal.
+  The draft marker comes from the key and the usual review and acceptance steps apply.
+- **A breaking change to a frozen key** is a new entry `iface.<name>.v<major+1>` with `replaces` set.
   - When it is accepted, the old major becomes `deprecated` (a revision whose only change is the
     state). It stays usable, and the program view lists its consumers.
 - **Retiring** a major (`retired`) is accepted only when no area consumes it. Since the acceptor
@@ -587,7 +593,7 @@ is conventions over records that exist.
 | a token reveals that a private project exists | `not-visible` for both cases, as the 404 | tokens to a missing project and to an unreadable one give byte-identical rows |
 | a one-sided link is taken as membership | `linked` needs both accepted records | accept only the program side: the area is `one-sided`, absent from counts |
 | an agent adopts an owner-only decision | the live attestation and `Authorises:` checks of the as-built under §6 | agent adoption alone: `adoption-invalid`; with a `Per:` decision an agent attested: invalid; with one a person owner attested that authorises another decision: invalid; with one that authorises this one: valid |
-| a breaking change slips into a minor revision | accept refuses non-additive revisions; the verifier check; `compatibility-unverified` | a revision declaring `breaking` is refused; a verifier's breaking report flags `breaking-without-version` |
+| a breaking change slips into a minor revision | Frozen keys require a new key. Draft-designated keys require a program decision for `breaking-by-decision`. | A verifier's breaking report flags `breaking-without-version`. |
 | a major is retired while still consumed | retirement needs a complete view and no consumer, or a program decision | an acceptor missing one area is refused with "1 area not visible to you" |
 | cross-project reads cost too much | one warm export per distinct project, at most 50; check first | a trace citing 3 projects makes 3 reads; a token to an unreadable project makes none |
 | untrusted text from another project | it is shown as text (the context index's escaping) and never put into prompts; pointers only | an interface `meaning` with HTML and bidi controls renders escaped |
@@ -659,8 +665,8 @@ verifier authority. Unsupported or incomplete proofs stay compatibility-unverifi
 See OPERATIONS "Offline interface compatibility checks" for the supported subset,
 source proof, authority bindings and replay rules. Slice 3a itself does not
 fetch/parse schemas. The initial
-accepted content declares `initial`; subsequent content changes within a major
-must declare `additive`. A new major names the predecessor; state-only deprecation
+accepted content declares `initial`. Later content changes use `additive` or the draft exception
+in §4.3. A new major names the predecessor. State-only deprecation
 is journaled across two entries and replayable, not atomically committed with it.
 An already retired predecessor stays retired. No decision override of retirement
 is implemented in this slice. See SYSTEM_DESIGN "Kit lock order" and OPERATIONS: optional semantic deployment mutex, then a single project coordination lock, then authority/store, then journals. Cross-project snapshots finish before the final authority boundary; frozen cached rows are gated against refreshed live authority and never acquire an area lock there. Only the defining pair is needed for draft publication and ordinary acceptance; retirement needs the complete bounded inventory. Unrelated references, v1 capability writes and store-only membership changes do not acquire the semantic mutex. Capabilities with no retained approved interface declarations (including retired interface-free capabilities) are outside the interface inventory. A canonically honoured capability retirement is also outside scope even with interface history; later staff turnover does not undo retirement. Inert or unauthorised retirement still fails closed. Historical decisions are parsed per retained comment, so a valid void repairs malformed content and operator re-acceptance can restore coverage without hiding former declarations. For other records in scope, an existing but currently inert acceptance makes coverage incomplete; only never-accepted records or actual withdrawals whose approval is still live are outside scope.
