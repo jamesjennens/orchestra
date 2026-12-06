@@ -18,7 +18,7 @@ from test_web_records import _valid_cap_propose
 
 @unittest.skipIf(native_fixture.endpoint is None,'native endpoint is POSIX-only')
 @unittest.skipIf(native_fixture.BD is None,'requires pinned ORCHESTRA_BD_BIN')
-class NativeInterfaceTests(fixture.NativeLinkTests):
+class NativeJJBPInterfaceDrafts(fixture.NativeLinkTests):
     # Do not rerun the inherited unrelated native-link test.
     test_native_a_program_link_from_proposal_to_the_read=None
 
@@ -99,6 +99,13 @@ class NativeInterfaceTests(fixture.NativeLinkTests):
         read = h.request('GET', path, token=self.owner)
         self.assertEqual(3, read.data['record']['revision'])
         self.assertEqual(origin, read.data['proposal_origin'])
+
+
+@unittest.skipIf(native_fixture.endpoint is None,'native endpoint is POSIX-only')
+@unittest.skipIf(native_fixture.BD is None,'requires pinned ORCHESTRA_BD_BIN')
+class NativeInterfaceTests(fixture.NativeLinkTests):
+    # Do not rerun the inherited unrelated native-link test.
+    test_native_a_program_link_from_proposal_to_the_read=None
 
     def test_http_interface_capability_v2_complete_retirement_and_host_read(self):
         self.deployment(operators=['ops'],coordinator_writes=True,independent_approval=False)
