@@ -57,6 +57,7 @@ MODULES = ('actor_names.py', 'agent_prompts.py', 'artifacts.py', 'assignee_names
            'host_reads.py', 'host_notes.py', 'http_auth.py', 'http_authority.py', 'interface_lock.py', 'interface_records.py',
            'interface_compatibility.py', 'interface_schema_source.py', 'interface_verification.py',
            'invites.py',  # kittrial-5bb.578: library-only; imported by http_service
+           'jjbp_interface_drafts.py',  # library-only staging configuration and provenance
            'keyed_entries.py', 'keyed_records.py', 'lane_state.py', 'lanes.py', 'lifecycle_audit.py', 'nudges.py', 'lifecycle_voids.py', 'native.py', 'nudge_messages.py',
            'office_dolt.py',  # kittrial-5bb.520: library-only (no __main__ block); imported by office_service and admin
            'onboarding.py', 'open_items.py',
