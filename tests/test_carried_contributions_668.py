@@ -23,8 +23,8 @@ import external_lanes  # noqa: E402
 from requirements import canonical_bytes  # noqa: E402
 
 TASK = 'trial-task'
-CARRIER = 'coord/session'
-APPROVER = 'pm/session'
+CARRIER = 'coord'
+APPROVER = 'pmapprover'
 LANES = {'zcbuild': {'vendor': 'zai', 'model_family': 'glm'},
          'agyim': {'vendor': 'google', 'model_family': 'gemini'},
          'codexg': {'vendor': 'openai', 'model_family': 'gpt'},
@@ -71,7 +71,7 @@ class Chain:
 
     def write(self, actor, body, operators=(CARRIER, APPROVER), owners=None, lanes=LANES, **settings):
         return rw.execute(self.rows, TASK, actor, body, self.run_as(actor), operators=list(operators),
-                          owners=owners if owners is not None else {CARRIER: 'coord', APPROVER: 'pm'},
+                          owners=owners if owners is not None else {CARRIER: 'coordp', APPROVER: 'pmp'},
                           lanes=lanes, **settings)
 
     def stored(self, index=-1):
@@ -111,7 +111,7 @@ class Contribute(unittest.TestCase):
         self.assertIn('an operator must add it', str(caught.exception))
 
     def test_a_lane_that_is_a_known_actor_or_principal_is_refused(self):
-        for owners in ({CARRIER: 'coord', 'zcbuild': 'someone'}, {CARRIER: 'coord', 'x/session': 'zcbuild'}):
+        for owners in ({CARRIER: 'coordp', 'zcbuild': 'someone'}, {CARRIER: 'coordp', 'x/session': 'zcbuild'}):
             with self.subTest(owners=owners), self.assertRaises(ValueError):
                 Chain().write(CARRIER, contribute(), owners=owners, **ON)
 
@@ -185,13 +185,38 @@ class Approve(unittest.TestCase):
             chain.write(CARRIER, approve(cid), **ON)
         with self.assertRaises(ValueError):
             chain.write('zcbuild', approve(cid), operators=(CARRIER, APPROVER, 'zcbuild'),
-                        owners={CARRIER: 'coord', APPROVER: 'pm'}, **ON)
+                        owners={CARRIER: 'coordp', APPROVER: 'pmp'}, **ON)
 
     def test_a_reviewer_lane_on_an_uncarried_approve_is_refused(self):
         chain = Chain()
         chain.write(CARRIER, contribute(carried=()))
         with self.assertRaises(ValueError):
             chain.write(APPROVER, approve(chain.issue()['comments'][-1]['id'], lane='agyim'), **ON)
+
+
+class TheLaterGates(unittest.TestCase):
+    """reviewed, integrated and the merge slot ask independent_approval_state: a carried contribution qualifies only
+    with a listed reviewer lane of another vendor, so a record written around the write rules opens nothing."""
+
+    def forged(self, reviewer):
+        chain = Chain()
+        cid = chain.carried()
+        body = approve(cid, lane=None)
+        if reviewer is not None:
+            body['reviewer_lane'] = reviewer
+        chain.issue()['comments'].append(dict(id='forged', author=APPROVER, created_at='2026-09-18T00:00:00Z',
+                                              text=rw.PREFIX + canonical_bytes(body).decode()))
+        return rw.independent_approval_state(chain.issue(), owners={CARRIER: 'coordp', APPROVER: 'pmp'})
+
+    def test_an_approval_with_another_vendor_qualifies(self):
+        self.assertEqual((True, None), self.forged({'lane': 'agyim', 'vendor': 'google', 'model_family': 'gemini'}))
+
+    def test_no_reviewer_lane_or_the_same_vendor_does_not(self):
+        for reviewer in (None, {'lane': 'glmrev', 'vendor': 'zai', 'model_family': 'glm'}, {'lane': 'agyim'}):
+            with self.subTest(reviewer=reviewer):
+                allowed, reason = self.forged(reviewer)
+                self.assertFalse(allowed)
+                self.assertIn('zcbuild', reason)
 
 
 class OlderReaders(unittest.TestCase):

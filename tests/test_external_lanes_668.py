@@ -104,5 +104,37 @@ class TheCommand(unittest.TestCase):
             self.run_command('remove', name='nothere')
 
 
+class TheSetting(unittest.TestCase):
+    """external_builder_contributions: OFF by default; flipped only by an operator, every flip audited."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        (self.root / 'deployment.private.json').write_text(json.dumps({'operators': [OPERATOR]}), encoding='utf-8')
+
+    def test_off_by_default_and_a_malformed_value_reads_off_with_a_warning(self):
+        self.assertFalse(admin.external_builder_contributions(self.root))
+        (self.root / 'deployment.private.json').write_text(json.dumps({'operators': [OPERATOR],
+                                                                       'external_builder_contributions': 'yes'}))
+        warnings = []
+        self.assertFalse(admin.external_builder_contributions(self.root, warnings=warnings))
+        self.assertTrue(warnings)
+
+    def test_an_operator_flips_it_and_each_flip_is_audited(self):
+        self.assertTrue(admin.external_builder_switch(self.root, 'on', OPERATOR)['changed'])
+        self.assertTrue(admin.external_builder_contributions(self.root))
+        self.assertFalse(admin.external_builder_switch(self.root, 'on', OPERATOR)['changed'])   # no change, no entry
+        admin.external_builder_switch(self.root, 'off', OPERATOR)
+        self.assertFalse(admin.external_builder_contributions(self.root))
+        audit = json.loads((self.root / 'deployment.private.json').read_text())['external_builder_contributions_audit']
+        self.assertEqual([(False, True), (True, False)], [(e['previous'], e['enabled']) for e in audit])
+        self.assertEqual({OPERATOR}, {e['actor'] for e in audit})
+
+    def test_only_an_operator_flips_it(self):
+        with self.assertRaises(ValueError):
+            admin.external_builder_switch(self.root, 'on', 'someone')
+        self.assertFalse(admin.external_builder_contributions(self.root))
+
 if __name__ == '__main__':
     unittest.main()
