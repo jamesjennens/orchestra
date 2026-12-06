@@ -51,6 +51,7 @@ from urllib.parse import parse_qs, quote, urlencode, urlsplit
 import actor_names
 import agent_prompts
 import bd_refusals
+import recovery
 from field_limits import DESCRIPTION_MAX, DESCRIPTION_TOO_LONG
 from review_workflow import TEXT_LIMITS, limited
 
@@ -3413,15 +3414,17 @@ class InProcessBackend:
             raise invalid(str(err)) from None
 
     def _score_coordinators(self, project_id):
-        """Who may void any assessment in ``project_id`` on this backend: the project's owners
+        """Who holds ``coordinate`` in ``project_id`` now, on this backend: the project's owners
         and coordinators by role, superusers, and the agents whose coordinator grant is in
-        effect now (Slice 1 r5, review item 1). The grant lives in ``coordinator_grants`` and
+        effect (Slice 1 r5, review items 1 and 2). The grant lives in ``coordinator_grants`` and
         is judged live on both service clocks, as :func:`http_authority.agent_grant_effective`
-        judges a by-agent approval, so a revoked grant, a lowered account or a lapsed
-        credential ends the standing at the next read. A person's standing is judged live the
-        same way, by :func:`http_authority.still_coordinates`: a disabled owner, coordinator or
-        superuser is in no fold (Slice 1 r5 review, item 2). The write path and every read draw
-        the same rule."""
+        judges a by-agent approval; a person's standing by :func:`http_authority.still_coordinates`,
+        so a disabled owner, coordinator or superuser holds nothing. This is the WRITE's may-void
+        set: a void by standing is written only while its author is in it, with the evidence of
+        that moment on the record (kittrial-5bb.669). The fold asks for it for one thing alone,
+        a void record of an older kit that carries no evidence, which is judged live as it was;
+        a record with its evidence keeps the validity it had when it was written, whatever became
+        of the grant, the role, the account or the key since."""
         import http_authority
         with self.service.store.lock:
             state = self.service.state
@@ -3447,22 +3450,31 @@ class InProcessBackend:
         body['task'] = task['id']
         if body.get('operation') == agent_scores.VOID_OPERATION:
             # A void by a caller who is not the assessor is written only when the LIVE caller
-            # holds ``coordinate`` now (Slice 1 r5 review, item 1): the one admitted is the
-            # account of the session or the agent of the credential, never the actor the
-            # request names. So a worker credential of an owner's, whose actor reads as the
-            # owner's, voids nobody's assessment; and an owner sending a labelled actor of
-            # their own is refused the same way (the fold never reads ``usr_.../label`` as the
-            # account). What the fold honours at read is judged there, live, per record.
-            holder = None
+            # holds ``coordinate`` now (Slice 1 r5 review, item 1), and it is written with the
+            # authority evidence of that moment (kittrial-5bb.669): the one admitted is the
+            # account of the session, by role, or the agent of the credential, by its grant
+            # through that credential, never the actor the request names. So a worker credential
+            # of an owner's, whose actor reads as the owner's, voids nobody's assessment; and an
+            # owner sending a labelled actor of their own is refused the same way (the fold never
+            # reads ``usr_.../label`` as the account). What the fold honours at read is the
+            # evidence, fixed here: no later grant, role or key moves it.
+            authority = None
             try:
                 self.service.check_authority(principal, project_id, CAP_COORDINATE)
-                holder = principal.user_id if principal.via == 'session' else principal.agent_id
-            except HttpError:
+                if principal.via == 'session':
+                    authority = agent_scores.void_authority(
+                        'role', principal.user_id, project=project_id, at=self.service._now())
+                elif principal.agent_id:
+                    authority = agent_scores.void_authority(
+                        'agent-grant', principal.agent_id, credential_id=principal.credential_id,
+                        project=project_id, at=self.service._now())
+            except (HttpError, ValueError):
                 pass
             return self._run_score_comment_write(
                 principal, project_id, task, actor,
-                lambda rows, run: agent_scores.execute_void(rows, task['id'], actor, body, run,
-                                                            coordinators={holder} if holder else set()))
+                lambda rows, run: agent_scores.execute_void(
+                    rows, task['id'], actor, body, run,
+                    coordinators={authority['holder']} if authority else set(), authority=authority))
         body.setdefault('operation', agent_scores.ASSESSMENT_OPERATION)
         return self._run_score_comment_write(
             principal, project_id, task, actor,
@@ -3494,12 +3506,17 @@ class InProcessBackend:
         signature = None
         with self.service.store.lock:
             raw_nudges, coordinators = self._score_nudges_and_coordinators(project_id)
+            # The host's operators, as ``recovery.records`` reads them on this backend (the host's
+            # ORCHESTRA_OPERATORS): a recorded operator un-void of a void record reverses it for a
+            # read under them alone (kittrial-5bb.669), so they are an input of the fold and of the
+            # warm signature alike.
+            operators = recovery.configured_operators()
             if scope == 'all':
                 # Kept for the brief (kittrial-5bb.650.4 Slice 2): taken here, under the lock and
                 # BEFORE the fold, so the signature describes the document the fold is about to
                 # read, never one newer than the one it did (``warm_scores_read``).
                 signature = agent_scores.memory_signature(
-                    rows, self.service.state, raw_nudges, coordinators, project_id)
+                    rows, self.service.state, raw_nudges, coordinators, project_id, operators)
         if agent_scores.budget_spent(deadline):
             raise agent_scores.ScoresBudgetExceeded(
                 'The scores read ran out of its work budget materializing the project')
@@ -3507,7 +3524,7 @@ class InProcessBackend:
         report = agent_scores.compute_scores(
             rows, now=now, days=parsed['days'], scope=scope, actor=actor, own_actors=own_actors,
             authority_state=self.service.state, nudges=raw_nudges, project=project_id,
-            coordinators=coordinators, deadline=deadline)
+            coordinators=coordinators, deadline=deadline, operators=operators)
         page = agent_scores.filter_scores(
             report, lane=parsed['lane'], model=parsed['model'],
             limit=parsed['limit'], offset=parsed['offset'], full=full)
@@ -3565,7 +3582,8 @@ class InProcessBackend:
         with self.service.store.lock:
             raw_nudges, coordinators = self._score_nudges_and_coordinators(project_id)
             if signature != agent_scores.memory_signature(
-                    rows, self.service.state, raw_nudges, coordinators, project_id):
+                    rows, self.service.state, raw_nudges, coordinators, project_id,
+                    recovery.configured_operators()):
                 return None
         out = dict(report)
         out['coverage'] = dict(report.get('coverage') or {}, cache_hit=True)
@@ -14610,8 +14628,10 @@ class ApiHandler(BaseHTTPRequestHandler):
     def agents_credential_revoke(self, ctx):
         # kittrial-5bb.630 r2 (codexrev M4): the one field this route takes is the optional ``keep``, the newer key a
         # superseded-key revoke keeps; the service verifies it under the lock. Anything else is refused, not dropped.
+        # kittrial-5bb.669: a revoke may also state that the key was COMPROMISED, and when (``compromised_at``); the
+        # service judges the time under the lock before anything changes.
         payload = dict(ctx.payload or {})
-        refuse_unknown_fields(payload, {'keep'}, 'A credential revoke')
+        refuse_unknown_fields(payload, {'keep', 'compromised_at'}, 'A credential revoke')
         # codexrev M1 (r2 review): a SUPPLIED keep must be a credential id, null and empty included; only an ABSENT
         # keep is a manual revoke.
         keep = None
@@ -14629,11 +14649,17 @@ class ApiHandler(BaseHTTPRequestHandler):
             keep = payload['keep']
             if not isinstance(keep, str) or not keep:
                 raise invalid('keep must be a credential id')
+        # A SUPPLIED compromised_at must be text, null and empty included; only an ABSENT one is a plain revoke.
+        compromised_at = None
+        if 'compromised_at' in payload:
+            compromised_at = payload['compromised_at']
+            if not isinstance(compromised_at, str):
+                raise invalid('compromised_at must be an ISO-8601 moment')
 
         def revoke():
             result = self.service.revoke_agent_credential(
                 ctx.principal, ctx.params['aid'], ctx.params['cid'],
-                request_id=ctx.request_id, keep=keep)
+                request_id=ctx.request_id, keep=keep, compromised_at=compromised_at)
             return result, result
         return self._mutate_agent_credential(ctx, 'agents.credentials.revoke', revoke, status=204)
 
