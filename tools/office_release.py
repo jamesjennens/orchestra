@@ -384,6 +384,25 @@ def _git(repo, *args):
     return subprocess.check_output(['git', '-C', str(repo), *args])
 
 
+def _generate_interfaces(args, repo, commit, sources):
+    """interfaces.json for this release, generated from the saved register snapshot (kittrial-5bb.618, C4), and the
+    snapshot's sha. Build host only: the installer never imports interfaces_build."""
+    import interfaces_build
+    if 'interfaces.declared.json' not in sources:
+        raise ValueError('The source has no interfaces.declared.json: a release declares its interfaces '
+                         '(INTERFACE_DISCIPLINE section 2)')
+    snapshot = Path(args.register_snapshot).read_bytes()
+    previous = Path(args.previous_interfaces).read_bytes() if args.previous_interfaces else None
+
+    def pinned(pin_commit, path):
+        done = subprocess.run(['git', '-C', str(repo), 'show', '%s:%s' % (pin_commit, path)],
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        return done.stdout if done.returncode == 0 else None
+    raw, _ = interfaces_build.generate(sources['interfaces.declared.json'], snapshot, commit, shipped=sources.get,
+                                       pinned=pinned, previous_raw=previous, no_previous=args.no_previous_candidate)
+    return raw, digest(snapshot)
+
+
 def build(args):
     repo = Path(args.repo).resolve()
     commit = _git(repo, 'rev-parse', '--verify', args.commit+'^{commit}').decode().strip()
@@ -398,16 +417,20 @@ def build(args):
         raise ValueError('Python executable must be a normal relative archive path')
     archived = _git(repo, 'archive', '--format=tar', commit)
     files = {}
+    sources = {}        # kittrial-5bb.618: the declaration and every regular file under contracts/
     with tarfile.open(fileobj=io.BytesIO(archived), mode='r:') as source:
         for item in source:
             if item.name in ('VERSION', 'client.py', 'version.py'):
                 files[item.name] = source.extractfile(item).read()
             if item.name == 'versions.json':
                 lock = json.load(source.extractfile(item))
+            if item.isfile() and (item.name == 'interfaces.declared.json' or item.name.startswith('contracts/')):
+                sources[item.name] = source.extractfile(item).read()
     if set(files) != {'VERSION', 'client.py', 'version.py'}:
         raise ValueError('Source archive lacks version/provenance inputs')
     if 'lock' not in locals():
         raise ValueError('Source archive lacks versions.json')
+    interfaces, snapshot_sha = _generate_interfaces(args, repo, commit, sources)
     vendors = {}
     pins = {}
     for name, path in (('bd', args.bd_archive), ('dolt', args.dolt_archive)):
@@ -460,10 +483,11 @@ def build(args):
     with tarfile.open(fileobj=source_bytes, mode='w') as target:
         with tarfile.open(fileobj=io.BytesIO(archived), mode='r:') as source:
             for item in source:
-                if item.name == 'provenance.json':
+                if item.name in ('provenance.json', 'interfaces.json'):
                     continue
                 target.addfile(item, source.extractfile(item) if item.isfile() else None)
         for name, data in (('provenance.json', canonical(provenance)+b'\n'),
+                           ('interfaces.json', interfaces),
                            ('vendor/bd.tar.gz', vendors['bd']),
                            ('vendor/dolt.tar.gz', vendors['dolt'])):
             target.addfile(member(name, data), io.BytesIO(data))
@@ -472,7 +496,9 @@ def build(args):
                 'python_sha256': digest(python_archive),
                 'python_executable': args.python_executable,
                 # Additive: what each bundled binary needs, and the glibc the build was checked against.
-                'binaries': binaries, 'target_glibc': glibc, 'pins': pins}
+                'binaries': binaries, 'target_glibc': glibc, 'pins': pins,
+                # Additive (kittrial-5bb.618): the generated interfaces.json and the register snapshot it came from.
+                'interfaces_sha256': digest(interfaces), 'register_snapshot_sha256': snapshot_sha}
     output = Path(args.output)
     if output.exists():
         raise ValueError('Refusing to replace existing artifact')
@@ -731,6 +757,12 @@ def main(argv=None):
                                           'for RHEL 8); the build refuses a bundled binary that needs a newer one')
     a.add_argument('--no-run-check', action='store_true',
                    help='do not start bd and dolt on the build host (only for a build host that cannot run them)')
+    a.add_argument('--register-snapshot', required=True,
+                   help='a saved register snapshot: {"schema_version": 1, "items": [interface get KEY --json, ...]}')
+    previous = a.add_mutually_exclusive_group(required=True)
+    previous.add_argument('--previous-interfaces', help="the previous candidate's interfaces.json (provides never "
+                                                         "regress unless retired)")
+    previous.add_argument('--no-previous-candidate', action='store_true', help='this is the first candidate')
     a = sub.add_parser('install')
     a.add_argument('--archive', required=True)
     a.add_argument('--sha256', required=True)
