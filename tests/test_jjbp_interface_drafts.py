@@ -225,6 +225,7 @@ class JJBPInterfaceDrafts(unittest.TestCase):
             read = self.success('get', self.draft()['key'], route=route)
             self.assertEqual(ACTOR, read['proposed_by'])
             self.assertEqual(draft['sha256'], read['proposed']['sha256'])
+            self.assertIn('proposal_origin', read)
             self.assertEqual({'route': 'ssh-jjbp-staging', 'principal': PRINCIPAL, 'actor': ACTOR},
                              read['proposal_origin'])
         self.success('accept', self.accept_body(draft), route='web')
@@ -274,6 +275,15 @@ class JJBPInterfaceDrafts(unittest.TestCase):
         comment = next(c for c in row['comments'] if c['text'].startswith(interfaces.ENTRY_PREFIX))
         comment['text'] = interfaces.KIND.entry_comment(changed)
         self.refused('accept', self.accept_body(changed), route='web', message='stored draft proposer')
+
+    def test_web_accept_refuses_a_different_native_comment_with_the_same_hash(self):
+        import interface_records as interfaces
+
+        draft = self.proposed()
+        row = self.natives[PROGRAM].row(draft['native_id'])
+        comment = next(c for c in row['comments'] if c['text'].startswith(interfaces.ENTRY_PREFIX))
+        comment['id'] = 'different-native-comment-id'
+        self.refused('accept', self.accept_body(draft), route='web', message='stored draft proposer')
 
     def test_web_accept_refuses_a_hand_edited_binding(self):
         draft = self.proposed()
