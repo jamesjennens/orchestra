@@ -449,7 +449,8 @@ def current_key_preflight(payload, run, spec, task=None, operator=False):
 
 # -- the single write entry point ------------------------------------------------------------
 
-def apply_native(payload, actor, run, project, spec, operator=False, operators=None, web_coordinator=False):
+def apply_native(payload, actor, run, project, spec, operator=False, operators=None, web_coordinator=False,
+                 draft_hooks=None):
     """Caller holds the canonical project lock; run(argv) invokes pinned bd.
 
     `operator=True` is the owner/operator route; only it may accept a record (or
@@ -585,6 +586,9 @@ def apply_native(payload, actor, run, project, spec, operator=False, operators=N
         atomic(receipt, {'sha256': digest, 'status': 'pending', 'actor': actor, 'id': task,
                          'created': created, 'operation': payload['operation'], 'revision': revision,
                          **spec.receipt_metadata(spec.read_receipt(receipt) if created else prior)})
+    if draft_hooks is not None:
+        begin_draft, complete_draft = draft_hooks
+        draft_binding = begin_draft(row, record, actor, revision in existing)
     # A crash between creating an anchor and its first record leaves an ordinary
     # row; the same operation's retry reaches this point and finishes it.
     spec.prepare_row(run, row)
@@ -610,6 +614,11 @@ def apply_native(payload, actor, run, project, spec, operator=False, operators=N
             raise uncertain(str(refusal), 'revision comment', spec) from None
         comment_id = _comment_id(raw)
     spec.apply_labels(run, task, row.get('labels') or [], payload, record)
+    if draft_hooks is not None:
+        confirmed = find(spec.read_created(run, task, payload), task)
+        if confirmed is None:
+            raise uncertain('Draft comment is not readable.', 'draft provenance', spec)
+        complete_draft(draft_binding, confirmed, record)
     complete = {'sha256': digest, 'status': 'complete', 'actor': actor, 'id': task,
                 'operation': payload['operation'], 'revision': revision}
     if bound is not None:

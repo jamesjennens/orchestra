@@ -1,10 +1,13 @@
 """Route-bound proposal and acceptance checks with isolated deployment state."""
 import copy
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -73,7 +76,7 @@ class JJBPInterfaceDrafts(unittest.TestCase):
             'memberships': {name: {PM: 'owner'} for name in self.natives},
             'sessions': {'pm-session': {'user_id': PM, 'absolute_expires': time.time() + 3600,
                                         'idle_expires': time.time() + 3600}},
-            'agents': {}, 'delegations': [],
+            'agents': {}, 'credentials': {}, 'delegations': [],
         }
         self.write_state()
         self.web_config = http_authority.AuthorityConfig(str(self.state_file))
@@ -176,8 +179,18 @@ class JJBPInterfaceDrafts(unittest.TestCase):
                      'acceptance': acceptance()}, **changes)
 
     def test_non_jjbp_key_over_ssh_is_refused(self):
+        import interface_records as interfaces
+
         foreign = self.draft(owner_project='elsewhere', operation_id='foreign-key')
-        self.refused('propose', foreign)
+        self.refused('propose', foreign, message='only owner_project jjbp')
+        other = interfaces.entry_record(dict(foreign, key='iface.foreign.v1'), 1, 'draft')
+        native = self.natives[PROGRAM]
+        native.seed('foreign-1', labels=['interface', 'interface:draft',
+                                        interfaces.KIND.key_label(other['key'])], status='closed')
+        native.add_comment('foreign-1', interfaces.KIND.entry_comment(other), OPERATOR)
+        claimed = self.draft(key=other['key'], operation_id='foreign-change', revision=2,
+                             expected_sha256=other['sha256'])
+        self.refused('revise', claimed, message='only a draft owned by jjbp')
         self.assertEqual(1, self.proposed()['revision'])
 
     def test_accept_over_ssh_is_refused(self):
@@ -192,7 +205,8 @@ class JJBPInterfaceDrafts(unittest.TestCase):
 
     def test_forged_owner_project_over_ssh_is_refused(self):
         first = self.proposed()
-        self.refused('revise', self.revised(first, owner_project='elsewhere'))
+        self.refused('revise', self.revised(first, owner_project='elsewhere'),
+                     message='cannot change the stored owner_project')
         self.assertEqual(2, self.success('revise', self.revised(first))['revision'])
 
     def test_http_interface_path_is_unchanged(self):
@@ -213,3 +227,263 @@ class JJBPInterfaceDrafts(unittest.TestCase):
             self.assertEqual(draft['sha256'], read['proposed']['sha256'])
             self.assertEqual({'route': 'ssh-jjbp-staging', 'principal': PRINCIPAL, 'actor': ACTOR},
                              read['proposal_origin'])
+        self.success('accept', self.accept_body(draft), route='web')
+        accepted = self.success('get', self.draft()['key'], route='web')
+        self.assertEqual('accepted', accepted['lifecycle'])
+        self.assertEqual(PRINCIPAL, accepted['proposal_origin']['principal'])
+
+    def evidence_file(self):
+        folder = self.project_path / '.interface-ssh-provenance'
+        evidence, = folder.glob('*.json')
+        self.assertEqual(0o600, evidence.stat().st_mode & 0o777)
+        self.assertEqual(0o700, folder.stat().st_mode & 0o777)
+        return evidence
+
+    def test_web_accept_refuses_missing_provenance(self):
+        draft = self.proposed()
+        self.evidence_file().unlink()
+        self.refused('accept', self.accept_body(draft), route='web', message='stored draft proposer')
+
+    def test_web_accept_refuses_pending_provenance_and_exact_retry_completes_it(self):
+        import jjbp_interface_drafts as staging
+
+        store = staging._store
+
+        def pending_only(path, binding, secret, program):
+            if binding['status'] == 'complete':
+                raise ValueError('synthetic lost provenance completion')
+            return store(path, binding, secret, program)
+
+        with patch.object(staging, '_store', side_effect=pending_only):
+            self.assertEqual(124, self.request('propose', self.draft())['returncode'])
+        before = self.success('get', self.draft()['key'], route='web')
+        self.assertNotIn('proposal_origin', before)
+        self.assertEqual('pending', json.loads(self.evidence_file().read_text())['status'])
+        self.refused('accept', self.accept_body(before['proposed']), route='web', message='stored draft proposer')
+        draft = self.proposed()
+        self.assertEqual(1, draft['revision'])
+        self.assertEqual('complete', json.loads(self.evidence_file().read_text())['status'])
+        self.success('accept', self.accept_body(draft), route='web')
+
+    def test_web_accept_refuses_a_different_hash_from_the_signed_revision(self):
+        import interface_records as interfaces
+
+        draft = self.proposed()
+        row = self.natives[PROGRAM].row(draft['native_id'])
+        changed = interfaces.entry_record(self.draft(meaning='Different reviewed bytes'), 1, 'draft')
+        comment = next(c for c in row['comments'] if c['text'].startswith(interfaces.ENTRY_PREFIX))
+        comment['text'] = interfaces.KIND.entry_comment(changed)
+        self.refused('accept', self.accept_body(changed), route='web', message='stored draft proposer')
+
+    def test_web_accept_refuses_a_hand_edited_binding(self):
+        draft = self.proposed()
+        journal = self.evidence_file()
+        evidence = json.loads(journal.read_text())
+        evidence['operation_id'] = 'changed-private-file'
+        journal.write_text(json.dumps(evidence), encoding='utf-8')
+        self.refused('accept', self.accept_body(draft), route='web', message='stored draft proposer')
+
+    def test_web_accept_never_uses_older_audit_for_a_new_web_revision(self):
+        staged = self.proposed()
+        new = self.success('revise', self.revised(staged), route='web')
+        before = self.success('get', self.draft()['key'], route='web')
+        self.assertNotIn('proposal_origin', before)
+        self.refused('accept', self.accept_body(new), route='web', message='stored draft proposer')
+        self.refused('accept', self.accept_body(staged), route='web')
+
+    def test_interface_payloads_cannot_set_private_provenance(self):
+        self.refused('propose', self.draft(proposal_origin={'route': 'ssh-jjbp-staging'}), route='web')
+        self.refused('propose', self.draft(proof_secret='not-authority'))
+        self.refused('propose', self.draft(), route='ordinary', request_fields={
+            'proposal_origin': {'route': 'ssh-jjbp-staging'}, 'key_principal': PRINCIPAL,
+        })
+        self.assertFalse((self.project_path / '.interface-ssh-provenance').exists())
+        draft = self.proposed()
+        self.refused('accept', self.accept_body(draft, proposal_origin={'route': 'web'}), route='web')
+        self.assertEqual(PRINCIPAL, self.success('get', self.draft()['key'], route='web')['proposal_origin']['principal'])
+
+    def test_accept_party_is_independent_even_with_the_general_switch_off(self):
+        draft = self.proposed()
+        registry = self.project_path / '.sessions.json'
+        owners = json.loads(registry.read_text())
+        owners['owners'][PM] = PRINCIPAL
+        registry.write_text(json.dumps(owners), encoding='utf-8')
+        result = self.refused('accept', self.accept_body(draft), route='web', message='independent accepting party')
+        self.assertEqual(403, result['records_status'])
+
+    def test_disabled_absent_multiple_and_unreadable_deployment_settings(self):
+        original = copy.deepcopy(self.config)
+        for invalid in (dict(original[CONFIG], enabled=False), None,
+                        [original[CONFIG], dict(original[CONFIG], wrapper=str(self.other_wrapper))],
+                        dict(original[CONFIG], coordinator=[ACTOR, 'different-coordinator']),
+                        dict(original[CONFIG], coordinator='different-coordinator')):
+            with self.subTest(invalid=invalid):
+                self.config = copy.deepcopy(original)
+                if invalid is None:
+                    del self.config[CONFIG]
+                else:
+                    self.config[CONFIG] = invalid
+                self.write_config()
+                self.refused('propose', self.draft())
+        self.config_file.write_text('{', encoding='utf-8')
+        self.refused('propose', self.draft())
+        self.config = original
+        self.write_config()
+        self.proposed()
+
+    def test_staging_requires_the_exact_project_set_and_bound_principal(self):
+        for projects in (None, frozenset({PROGRAM}), frozenset({PROGRAM, AREA, 'other'})):
+            with self.subTest(projects=projects):
+                self.refused('propose', self.draft(), projects=projects)
+        self.refused('propose', self.draft(), principal=None)
+        self.refused('propose', self.draft(), principal='lane:other')
+        registry = self.project_path / '.sessions.json'
+        record = json.loads(registry.read_text())
+        record['owners']['different-coordinator'] = PRINCIPAL
+        registry.write_text(json.dumps(record), encoding='utf-8')
+        self.refused('propose', self.draft(), actor='different-coordinator')
+        self.proposed()
+
+    def test_accept_rechecks_the_staging_actor_binding(self):
+        draft = self.proposed()
+        registry = self.project_path / '.sessions.json'
+        record = json.loads(registry.read_text())
+        record['owners'][ACTOR] = 'lane:removed'
+        registry.write_text(json.dumps(record), encoding='utf-8')
+        self.refused('accept', self.accept_body(draft), route='web', message='stored draft proposer')
+
+    def test_mutating_verb_allowlist_and_reads(self):
+        draft = self.proposed()
+        for verb in ('accept', 'web-verify', 'report', 'web-verify-check', 'report-check'):
+            with self.subTest(verb=verb):
+                denied = self.refused(verb, self.accept_body(draft),
+                                      message='Interface writes need authenticated web authority')
+                self.assertEqual(403, denied['records_status'])
+        for verb in ('decide', 'revise-accept', 'draft', 'retire', 'publish'):
+            with self.subTest(verb=verb):
+                self.refused(verb, self.accept_body(draft))
+        self.assertEqual(1, self.success('list')['total'])
+        self.assertEqual(ACTOR, self.success('get', self.draft()['key'])['proposed_by'])
+
+    def test_other_drafter_and_accepted_draft_cannot_be_revised(self):
+        web = self.draft(key='iface.web.v1', operation_id='web-draft')
+        web_draft = self.success('propose', web, route='web')
+        self.refused('revise', self.revised(web_draft, key=web['key']), message='belongs to another actor')
+        staged = self.proposed()
+        self.success('accept', self.accept_body(staged), route='web')
+        self.refused('revise', self.revised(staged), message='never-accepted draft')
+
+    def test_ssh_payload_does_not_offer_a_lifecycle_transition(self):
+        self.refused('propose', self.draft(state='retired'), message='only initial interface drafts')
+        draft = self.proposed()
+        self.refused('revise', self.revised(draft, state='deprecated'), message='only initial interface drafts')
+
+    def test_config_update_is_operator_only_logged_and_never_returns_secret(self):
+        from jjbp_interface_drafts import configure
+
+        options = {key: value for key, value in self.config[CONFIG].items() if key != 'proof_secret'}
+        options['enabled'] = False
+        old_bytes = self.config_file.read_bytes()
+        with self.assertRaises(ValueError):
+            configure(self.root, ACTOR, options)
+        self.assertEqual(old_bytes, self.config_file.read_bytes())
+        result = configure(self.root, OPERATOR, options)
+        self.assertEqual(dict(options, changed=True), result)
+        configured = json.loads(self.config_file.read_text())
+        self.assertEqual('a' * 64, configured[CONFIG]['proof_secret'])
+        event, = configured[CONFIG + '_audit']
+        self.assertEqual(OPERATOR, event['actor'])
+        self.assertTrue(event['before']['enabled'])
+        self.assertFalse(event['after']['enabled'])
+        self.assertNotIn('proof_secret', event['before'])
+        self.assertEqual(0o600, self.config_file.stat().st_mode & 0o777)
+        self.refused('propose', self.draft())
+
+    def test_provenance_round_trips_in_private_coordination_restore(self):
+        import admin
+
+        self.proposed()
+        evidence = self.evidence_file()
+        name = evidence.relative_to(self.project_path).as_posix()
+        data = json.loads(evidence.read_text())
+        files = {name: data}
+        admin.validate_coordination_files(files)
+        with self.assertRaises(ValueError):
+            admin.validate_coordination_files({name: dict(data, revision=2)})
+        evidence.unlink()
+        evidence.parent.rmdir()
+        self.assertNotIn('proposal_origin', self.success('get', self.draft()['key'], route='web'))
+        with patch.object(admin, 'coordination_backup', return_value=files), \
+             patch.object(admin, 'using_last_complete_sidecar', return_value=False), \
+             patch.object(admin, 'report_native_backup_change'), \
+             patch.object(admin, 'run_bd', side_effect=lambda root, project, args: self.natives[project](args)):
+            self.assertTrue(admin.restore_coordination(self.root, PROGRAM, PROGRAM, authority=False))
+        self.assertEqual(evidence, self.evidence_file())
+        self.assertEqual(data, json.loads(evidence.read_text()))
+        self.assertEqual(PRINCIPAL, self.success('get', self.draft()['key'], route='web')['proposal_origin']['principal'])
+
+    def test_unchanged_v1_draft_reads_on_the_prior_kit(self):
+        base = os.environ.get('ORCHESTRA_670_BASE_KIT')
+        if not base:
+            self.skipTest('set ORCHESTRA_670_BASE_KIT to the exact 986aa976 checkout')
+        draft = self.proposed()
+        script = ('import interface_records as ir, json, sys; '
+                  'print(json.dumps(ir.get(json.load(sys.stdin), sys.argv[1], (sys.argv[2],))))')
+        completed = subprocess.run([sys.executable, '-c', script, self.draft()['key'], OPERATOR],
+                                   cwd=base, input=json.dumps(self.natives[PROGRAM].rows),
+                                   text=True, capture_output=True, timeout=30, check=True)
+        entry = json.loads(completed.stdout)
+        self.assertEqual(('draft-only', 'draft', ACTOR), (entry['state'], entry['lifecycle'], entry['proposed_by']))
+        self.assertEqual((1, draft['sha256']), (entry['proposed']['revision'], entry['proposed']['sha256']))
+        self.assertIsNone(entry['record'])
+        self.assertNotIn('proposal_origin', entry)
+
+    def competing_writes(self, first, second, hook):
+        import jjbp_interface_drafts as staging
+
+        entered = threading.Event()
+        released = threading.Event()
+        other_request = threading.Event()
+        original = getattr(staging, hook)
+
+        def hold(*args):
+            entered.set()
+            self.assertTrue(released.wait(10))
+            return original(*args)
+
+        def compete():
+            other_request.set()
+            return second()
+
+        with patch.object(staging, hook, side_effect=hold), ThreadPoolExecutor(max_workers=2) as workers:
+            earlier = workers.submit(first)
+            try:
+                self.assertTrue(entered.wait(10))
+                later = workers.submit(compete)
+                self.assertTrue(other_request.wait(10))
+                self.assertFalse(later.done())
+            finally:
+                released.set()
+            return earlier.result(timeout=10), later.result(timeout=10)
+
+    def test_accept_wins_the_lock_and_later_ssh_revision_is_refused(self):
+        draft = self.proposed()
+        accepted, revised = self.competing_writes(
+            lambda: self.request('accept', self.accept_body(draft), route='web'),
+            lambda: self.request('revise', self.revised(draft)),
+            'web_draft_author',
+        )
+        self.assertEqual(0, accepted['returncode'], accepted)
+        self.assertEqual(403, revised['records_status'], revised)
+        self.assertIn('never-accepted', revised['stderr'])
+
+    def test_ssh_revision_wins_the_lock_and_old_web_accept_is_refused(self):
+        draft = self.proposed()
+        revised, accepted = self.competing_writes(
+            lambda: self.request('revise', self.revised(draft)),
+            lambda: self.request('accept', self.accept_body(draft), route='web'),
+            'check_lineage',
+        )
+        self.assertEqual(0, revised['returncode'], revised)
+        self.assertNotEqual(0, accepted['returncode'], accepted)
+        self.assertEqual(2, self.success('get', self.draft()['key'])['proposed']['revision'])
