@@ -176,14 +176,15 @@ def _signature(data, secret):
 
 
 def _load(path, secret, program):
-    from admin import read_regular_text
+    from admin import _unique_json_object, read_regular_text
 
     try:
         _private(path.parent, directory=True)
         _private(path)
     except FileNotFoundError:
         return None
-    data = validate_entry(record_json.loads(read_regular_text(path, limit=8192)), path.name, program)
+    data = record_json.loads(read_regular_text(path, limit=8192), object_pairs_hook=_unique_json_object)
+    validate_entry(data, path.name, program)
     if not hmac.compare_digest(data['mac'], _signature(data, secret)):
         raise ValueError('JJBP staging provenance authentication failed')
     return data

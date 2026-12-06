@@ -283,6 +283,13 @@ class JJBPInterfaceDrafts(unittest.TestCase):
         journal.write_text(json.dumps(evidence), encoding='utf-8')
         self.refused('accept', self.accept_body(draft), route='web', message='stored draft proposer')
 
+    def test_web_accept_refuses_duplicate_evidence_fields(self):
+        draft = self.proposed()
+        journal = self.evidence_file()
+        document = journal.read_text()
+        journal.write_text('{"operation_id":"ambiguous",' + document[1:], encoding='utf-8')
+        self.refused('accept', self.accept_body(draft), route='web', message='stored draft proposer')
+
     def test_web_accept_never_uses_older_audit_for_a_new_web_revision(self):
         staged = self.proposed()
         new = self.success('revise', self.revised(staged), route='web')
