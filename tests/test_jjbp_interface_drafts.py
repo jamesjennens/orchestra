@@ -1,6 +1,7 @@
 """Route-bound proposal and acceptance checks with isolated deployment state."""
 import copy
 from concurrent.futures import ThreadPoolExecutor
+import io
 import json
 import os
 from pathlib import Path
@@ -203,6 +204,39 @@ class JJBPInterfaceDrafts(unittest.TestCase):
         self.refused('propose', self.draft(), wrapper=self.other_wrapper)
         self.assertEqual(1, self.proposed()['revision'])
 
+    def test_canonical_main_ignores_request_wrapper_identity(self):
+        argv = ['endpoint.py', '--root', str(self.root), '--key-project', PROGRAM,
+                '--key-project', AREA, '--key-principal', PRINCIPAL]
+        body = {key: value for key, value in self.draft().items() if key != 'operation'}
+        request = {'project': PROGRAM, 'actor': ACTOR, 'action': 'interface',
+                   'args': ['propose', '@attachment:p'],
+                   'attachments': {'p': {'flag': '--file', 'text': json.dumps(body)}}}
+        before = self.snapshot()
+        for field in ('jjbp_wrapper', '_jjbp_wrapper'):
+            with self.subTest(field=field), tempfile.TemporaryFile(mode='w+', encoding='utf-8') as stream:
+                stream.write(json.dumps(dict(request, **{field: str(self.wrapper)})))
+                stream.seek(0)
+                output = io.StringIO()
+                with patch.object(sys, 'argv', argv), patch.object(sys, 'stdin', stream), patch.object(sys, 'stdout', output):
+                    self.endpoint.main()
+                response = json.loads(output.getvalue())
+                self.assertEqual((2, 403), (response['returncode'], response.get('records_status')), response)
+                self.assertIn('Interface writes need authenticated web authority', response['stderr'])
+                self.assertEqual(before, self.snapshot())
+
+    def test_adapter_refuses_another_project_even_with_a_bound_actor_there(self):
+        other = 'other-area'
+        self.natives[other] = RefNative()
+        folder = self.root / 'projects' / other
+        (folder / '.beads').mkdir(parents=True)
+        (folder / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
+        (folder / '.sessions.json').write_text(json.dumps({
+            'schema_version': 1, 'records': {}, 'owners': {ACTOR: PRINCIPAL},
+        }), encoding='utf-8')
+        self.assertEqual(0, self.success('list')['total'])
+        self.refused('list', request_fields={'project': other}, message='Unknown/uninitialized project')
+        self.assertEqual([], self.natives[other].calls)
+
     def test_forged_owner_project_over_ssh_is_refused(self):
         first = self.proposed()
         self.refused('revise', self.revised(first, owner_project='elsewhere'),
@@ -249,7 +283,7 @@ class JJBPInterfaceDrafts(unittest.TestCase):
         options = {key: value for key, value in self.config[CONFIG].items() if key != 'proof_secret'}
         configure(self.root, OPERATOR, dict(options, enabled=False))
 
-        self.refused('accept', self.accept_body(staged), route='web', message='stored draft proposer')
+        self.refused('accept', self.accept_body(staged), route='web', message='provenance')
         read = self.success('get', self.draft()['key'], route='web')
         self.assertEqual(staged['sha256'], read['proposed']['sha256'])
         self.assertEqual(PRINCIPAL, read['proposal_origin']['principal'])
@@ -257,12 +291,33 @@ class JJBPInterfaceDrafts(unittest.TestCase):
         self.assertEqual(2, self.success('accept', accepted, route='web')['revision'])
 
     def test_missing_staging_setting_refuses_web_accept_and_preserves_draft(self):
+        import interface_records
+
         staged = self.proposed()
+        ordinary = self.draft(key='iface.operator.v1', operation_id='operator-draft')
+        record = interface_records.entry_record(ordinary, 1, 'draft')
+        kind = interface_records.KIND
+        native = self.natives[PROGRAM]
+        native.seed('operator-interface', labels=['interface', 'interface:draft', kind.key_label(record['key'])],
+                    status='closed')
+        native.add_comment('operator-interface', kind.entry_comment(record), OPERATOR)
         del self.config[CONFIG]
         self.write_config()
-        self.refused('accept', self.accept_body(staged), route='web', message='stored draft proposer')
+        self.refused('accept', self.accept_body(staged), route='web', message='provenance')
         read = self.success('get', self.draft()['key'], route='web')
         self.assertEqual(staged['sha256'], read['proposed']['sha256'])
+        accepted = self.accept_body(record, key=ordinary['key'], operation_id='operator-draft-web-accept')
+        self.assertEqual(2, self.success('accept', accepted, route='web')['revision'])
+
+    def test_disabled_staging_with_missing_provenance_refuses_web_accept(self):
+        from jjbp_interface_drafts import configure
+
+        staged = self.proposed()
+        options = {key: value for key, value in self.config[CONFIG].items() if key != 'proof_secret'}
+        configure(self.root, OPERATOR, dict(options, enabled=False))
+        self.evidence_file().unlink()
+        self.refused('accept', self.accept_body(staged), route='web', message='provenance')
+        self.assertEqual(staged['sha256'], self.success('get', self.draft()['key'], route='web')['proposed']['sha256'])
 
     def test_private_provenance_requires_the_expected_file_type(self):
         from jjbp_interface_drafts import _private
@@ -287,7 +342,7 @@ class JJBPInterfaceDrafts(unittest.TestCase):
         staged = self.proposed()
         evidence = self.evidence_file()
         evidence.chmod(0o640)
-        self.refused('accept', self.accept_body(staged), route='web', message='stored draft proposer')
+        self.refused('accept', self.accept_body(staged), route='web', message='provenance')
         evidence.chmod(0o600)
         self.assertEqual(2, self.success('accept', self.accept_body(staged), route='web')['revision'])
 
@@ -295,6 +350,32 @@ class JJBPInterfaceDrafts(unittest.TestCase):
         staged = self.proposed()
         self.evidence_file().unlink()
         self.refused('revise', self.revised(staged), message='no verified JJBP staging provenance')
+
+    def test_staging_refuses_when_the_bound_coordinator_becomes_an_operator(self):
+        staged = self.proposed()
+        self.config['operators'].append(ACTOR)
+        self.write_config()
+        self.refused('propose', self.draft(key='iface.new.v1', operation_id='operator-stage'))
+        self.refused('accept', self.accept_body(staged), route='web', message='provenance')
+
+    def test_exact_retry_does_not_recreate_deleted_provenance(self):
+        staged = self.proposed()
+        evidence = self.evidence_file()
+        evidence.unlink()
+        self.refused('propose', self.draft(), message='existing draft cannot acquire staging provenance')
+        self.assertFalse(evidence.exists())
+        self.refused('accept', self.accept_body(staged), route='web', message='provenance')
+
+    def test_web_accept_refuses_signed_provenance_for_another_principal(self):
+        from jjbp_interface_drafts import _signature
+
+        staged = self.proposed()
+        evidence = self.evidence_file()
+        entry = json.loads(evidence.read_text(encoding='utf-8'))
+        entry['principal'] = 'person:other-fixture'
+        entry['mac'] = _signature(entry, self.config[CONFIG]['proof_secret'])
+        evidence.write_text(json.dumps(entry), encoding='utf-8')
+        self.refused('accept', self.accept_body(staged), route='web', message='provenance')
 
     def test_proof_refuses_another_defining_area_with_matching_native_evidence(self):
         import interface_records
@@ -314,7 +395,7 @@ class JJBPInterfaceDrafts(unittest.TestCase):
     def test_web_accept_refuses_missing_provenance(self):
         draft = self.proposed()
         self.evidence_file().unlink()
-        self.refused('accept', self.accept_body(draft), route='web', message='stored draft proposer')
+        self.refused('accept', self.accept_body(draft), route='web', message='provenance')
 
     def test_web_accept_refuses_pending_provenance_and_exact_retry_completes_it(self):
         import jjbp_interface_drafts as staging
@@ -329,7 +410,7 @@ class JJBPInterfaceDrafts(unittest.TestCase):
         with patch.object(staging, '_store', side_effect=pending_only):
             self.assertEqual(124, self.request('propose', self.draft())['returncode'])
         before = self.success('get', self.draft()['key'], route='web')
-        self.refused('accept', self.accept_body(before['proposed']), route='web', message='stored draft proposer')
+        self.refused('accept', self.accept_body(before['proposed']), route='web', message='provenance')
         self.assertNotIn('proposal_origin', before)
         self.assertEqual('pending', json.loads(self.evidence_file().read_text())['status'])
         draft = self.proposed()
@@ -345,7 +426,7 @@ class JJBPInterfaceDrafts(unittest.TestCase):
         changed = interfaces.entry_record(self.draft(meaning='Different reviewed bytes'), 1, 'draft')
         comment = next(c for c in row['comments'] if c['text'].startswith(interfaces.ENTRY_PREFIX))
         comment['text'] = interfaces.KIND.entry_comment(changed)
-        self.refused('accept', self.accept_body(changed), route='web', message='stored draft proposer')
+        self.refused('accept', self.accept_body(changed), route='web', message='provenance')
 
     def test_web_accept_refuses_a_different_native_comment_with_the_same_hash(self):
         import interface_records as interfaces
@@ -354,7 +435,7 @@ class JJBPInterfaceDrafts(unittest.TestCase):
         row = self.natives[PROGRAM].row(draft['native_id'])
         comment = next(c for c in row['comments'] if c['text'].startswith(interfaces.ENTRY_PREFIX))
         comment['id'] = 'different-native-comment-id'
-        self.refused('accept', self.accept_body(draft), route='web', message='stored draft proposer')
+        self.refused('accept', self.accept_body(draft), route='web', message='provenance')
 
     def test_web_accept_refuses_a_hand_edited_binding(self):
         draft = self.proposed()
@@ -362,21 +443,21 @@ class JJBPInterfaceDrafts(unittest.TestCase):
         evidence = json.loads(journal.read_text())
         evidence['operation_id'] = 'changed-private-file'
         journal.write_text(json.dumps(evidence), encoding='utf-8')
-        self.refused('accept', self.accept_body(draft), route='web', message='stored draft proposer')
+        self.refused('accept', self.accept_body(draft), route='web', message='provenance')
 
     def test_web_accept_refuses_duplicate_evidence_fields(self):
         draft = self.proposed()
         journal = self.evidence_file()
         document = journal.read_text()
         journal.write_text('{"operation_id":"ambiguous",' + document[1:], encoding='utf-8')
-        self.refused('accept', self.accept_body(draft), route='web', message='stored draft proposer')
+        self.refused('accept', self.accept_body(draft), route='web', message='provenance')
 
     def test_web_accept_never_uses_older_audit_for_a_new_web_revision(self):
         staged = self.proposed()
         new = self.success('revise', self.revised(staged), route='web')
         before = self.success('get', self.draft()['key'], route='web')
         self.assertNotIn('proposal_origin', before)
-        self.refused('accept', self.accept_body(new), route='web', message='stored draft proposer')
+        self.refused('accept', self.accept_body(new), route='web', message='provenance')
         self.refused('accept', self.accept_body(staged), route='web')
 
     def test_interface_payloads_cannot_set_private_provenance(self):
@@ -438,7 +519,7 @@ class JJBPInterfaceDrafts(unittest.TestCase):
         record = json.loads(registry.read_text())
         record['owners'][ACTOR] = 'lane:removed'
         registry.write_text(json.dumps(record), encoding='utf-8')
-        self.refused('accept', self.accept_body(draft), route='web', message='stored draft proposer')
+        self.refused('accept', self.accept_body(draft), route='web', message='provenance')
 
     def test_mutating_verb_allowlist_and_reads(self):
         draft = self.proposed()
@@ -525,6 +606,50 @@ class JJBPInterfaceDrafts(unittest.TestCase):
         self.assertEqual((1, draft['sha256']), (entry['proposed']['revision'], entry['proposed']['sha256']))
         self.assertIsNone(entry['record'])
         self.assertNotIn('proposal_origin', entry)
+
+    def test_prior_restore_requires_removing_only_staging_entries_from_a_backup_copy(self):
+        import admin
+
+        base = os.environ.get('ORCHESTRA_670_BASE_KIT')
+        if not base:
+            self.skipTest('set ORCHESTRA_670_BASE_KIT to the exact 986aa976 checkout')
+        self.proposed()
+        binding = self.evidence_file()
+        name = binding.relative_to(self.project_path).as_posix()
+        remaining = {'.sessions.json': {'schema_version': 1, 'records': {}, 'owners': {ACTOR: PRINCIPAL}}}
+        files = dict(remaining)
+        files[name] = json.loads(binding.read_text(encoding='utf-8'))
+        document = {'schema_version': 1, 'status': 'complete', 'files': files}
+        backup = self.root / 'backups' / (PROGRAM + '.coordination.json')
+        backup.parent.mkdir()
+        backup.write_text(json.dumps(document), encoding='utf-8')
+        self.assertEqual(files, admin.coordination_backup(self.root, PROGRAM))
+
+        restore_copy = self.root / 'old-restore' / 'backups' / backup.name
+        restore_copy.parent.mkdir(parents=True)
+        restore_copy.write_bytes(backup.read_bytes())
+        script = '''import json, sys
+from pathlib import Path
+import admin
+path, project = Path(sys.argv[1]), sys.argv[2]
+root = path.parent.parent
+try:
+    admin.coordination_backup(root, project)
+except ValueError as error:
+    assert 'Invalid coordination backup path' in str(error), error
+else:
+    raise AssertionError('Older kit accepted a sidecar with staging provenance')
+document = json.loads(path.read_text(encoding='utf-8'))
+document['files'] = {name: value for name, value in document['files'].items()
+                     if not name.startswith('.interface-ssh-provenance/')}
+path.write_text(json.dumps(document), encoding='utf-8')
+print(json.dumps(admin.coordination_backup(root, project)))
+'''
+        result = subprocess.run([sys.executable, '-c', script, str(restore_copy), PROGRAM], cwd=base,
+                                text=True, capture_output=True, timeout=30)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(remaining, json.loads(result.stdout))
+        self.assertEqual(document, json.loads(backup.read_text(encoding='utf-8')))
 
     def competing_writes(self, first, second, hook):
         import jjbp_interface_drafts as staging

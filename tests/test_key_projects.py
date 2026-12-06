@@ -565,6 +565,10 @@ class ListingTests(unittest.TestCase):
                        and isinstance(node.ctx,ast.Load) and node.id=='_execute']
         self.assertEqual(len(private_loads),1,'the private dispatcher has no alias or alternate entry')
         for node in ast.walk(tree):
+            if isinstance(node, ast.Name):
+                self.assertNotEqual(node.id, 'execute_jjbp_staging', 'the staging adapter has no local caller or alias')
+            if isinstance(node, ast.Attribute):
+                self.assertNotIn(node.attr, ('execute', 'execute_jjbp_staging'), 'no attribute call path into dispatch')
             if id(node) in inside:
                 continue
             if isinstance(node, ast.Name):
