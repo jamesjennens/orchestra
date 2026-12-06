@@ -20,6 +20,9 @@ Covers:
   grant is honoured by every scores read, the grant being judged live at the write and at each
   read; the capability the route asks the endpoint for, for a score write, is one the endpoint's
   web authority table accepts; the per-agent route accepts nothing past its deadline.
+- Opus's r5 review pins (r7, ReviewR7Pins): a coordinator grant lives with the project, so an
+  agent granted in another project alone has no standing to void in this one, by the write and
+  in the fold.
 """
 import json
 import subprocess
@@ -1632,6 +1635,55 @@ class ReviewR6Pins(ReviewR5Pins):
                          (sent[0]['project'], sent[0]['actor'], sent[0]['own_actors']))
         self.assertEqual([(self.alex_id, 1)], [
             (row['actor'], row['rounds']['tasks_delivered']) for row in res.data['by_lane']])
+
+
+@without_inherited_tests
+class ReviewR7Pins(ReviewR6Pins):
+    """The pins of Opus's r5 review (r7): the SHOULDs that were tests alone.
+
+    A coordinator grant lives with the project (``coordinator_grants[project][agent]``): the same
+    agent, granted in another project alone, has no standing to void in this one, by the write and
+    in the fold; and a grant taken back here stops at the next read while the other one stands.
+    """
+
+    def test_a_grant_in_another_project_alone_gives_no_standing_in_this_one(self):
+        import http_authority
+        # Beta is Blair's, with Alex a contributor there. Alex is raised to coordinator so that an
+        # agent of Alex's may hold a grant there at all (a grant is capped by its account's role),
+        # the agent is registered for Beta too, and Blair, Beta's owner, grants it there.
+        self._set_member(self.blair, self.beta, self.alex_id, 'coordinator')
+        widened = self.request('PATCH', '/v1/agents/%s' % self.a2_id, {'projects': [self.alpha, self.beta]},
+                               token=self.alex)
+        self.assertEqual(200, widened.status, widened.data)
+        granted = self.request('PUT', '/v1/projects/%s/agents/%s/coordinator' % (self.beta, self.a2_id),
+                               {}, token=self.blair)
+        self.assertEqual(200, granted.status, granted.data)
+
+        def granted_in_beta():
+            with self.service.store.lock:
+                record = http_authority.coordinator_grant(self.service.state, self.beta, self.a2_id)
+                effective = http_authority.agent_grant_effective(
+                    self.service.state, self.a2_id, self.beta, self.service._expiry_now(), self.service._raw_now())
+            return (record or {}).get('granted_by'), effective
+
+        self.assertEqual((self.blair_id, True), granted_in_beta())
+        # In effect there, and nothing here: the write is refused and the assessment stands.
+        target = self._assess(self.a1_actor, 'assess-r7-1')
+        refused = self._void(self.a2_secret, self.a1_actor, target, 'void-r7-1-a')
+        self.assertEqual(403, refused.status, refused.data)
+        self.assertEqual([self.ASSESSED], self._totals(self.a1_actor, self.alex))
+        # Granted in Alpha as well, the agent voids, and every read folds it.
+        self._grant(self.a2_id, True)
+        done = self._void(self.a2_secret, self.a1_actor, target, 'void-r7-1-b')
+        self.assertEqual(201, done.status, done.data)
+        self.assertEqual([self.VOIDED], self._totals(self.a1_actor, self.alex))
+        # Taken back in Alpha alone, Beta's grant untouched and still in effect: the record stops
+        # at the next read, and the next write is refused.
+        self._grant(self.a2_id, False)
+        self.assertEqual((self.blair_id, True), granted_in_beta())
+        self.assertEqual([self.ASSESSED], self._totals(self.a1_actor, self.alex))
+        refused = self._void(self.a2_secret, self.a1_actor, target, 'void-r7-1-c')
+        self.assertEqual(403, refused.status, refused.data)
 
 
 class ScoreAssessmentWriteAndPiggybackTests(ScoresFixture):

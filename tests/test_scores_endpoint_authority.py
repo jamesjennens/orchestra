@@ -22,7 +22,11 @@ In process, with a stub tracker in place of bd, on the harness of tests/test_end
 * a void by a caller who is not the assessor stands on the LIVE caller alone (Slice 1 r5 review,
   r6): the owner's worker credential voids by nobody's standing, on the write and in the fold,
   the standing of a disabled account is none, a grant is judged on the clock the descriptor
-  carries, and the per-agent route's read folds the agent's lane alone.
+  carries, and the per-agent route's read folds the agent's lane alone;
+* the two SHOULDs of Opus's r5 review that were tests alone (r7): the RAW clock of the fold is
+  the one the descriptor carries (the endpoint's own where it carries none), and it is what
+  judges an agent key's raw deadline; and a coordinator grant lives with the project, so an
+  agent granted in another project alone has no standing in this one.
 
 ``endpoint.py`` imports fcntl, so the module is skipped where that import fails (Windows).
 """
@@ -44,8 +48,8 @@ import review_workflow as rw
 from requirements import canonical_bytes
 from reserved_comments import SCORE_ASSESSMENT_VOID_PREFIX
 from test_endpoint_authority_block import (
-    AGENT, AUTHOR, CONTRIBUTOR, COORDINATOR, CREDENTIAL, EndpointHarness, OWNER, PROJECT, Tracker, _Completed,
-    agent_block, session_block,
+    AGENT, AUTHOR, CONTRIBUTOR, COORDINATOR, CREDENTIAL, EndpointHarness, OTHER_PROJECT, OWNER, PROJECT, Tracker,
+    _Completed, agent_block, session_block,
 )
 from test_key_principals import MINE, OTHER, write_registry
 
@@ -486,6 +490,77 @@ class ScoreWriteR6Pins(ScoreWriteAuthorityTests):
         self.assertEqual([AGENT], [row['actor'] for row in report['by_lane']])
         self.assertEqual([AGENT], [row['actor'] for row in report['by_lane_model']])
         self.assertEqual((1, 1), (report['pagination']['total_lanes'], report['pagination']['total_lane_models']))
+
+
+@POSIX
+@without_inherited_tests
+class ScoreWriteR7Pins(ScoreWriteR6Pins):
+    """A score read and write through the endpoint, as the web service sends it (Opus's r5 review, r7).
+
+    Two SHOULDs of that review were tests alone, and r6 pinned neither here:
+
+    * an agent key carries two deadlines, its stored expiry on the service's monotone clock and
+      ``agent_raw_expires_at`` on the raw host clock. r6's pin moved the stored expiry alone and
+      the fixture's key carried no raw deadline, so which RAW clock the fold judged on -- the one
+      the descriptor carries, the endpoint's own where it carries none -- could have been any;
+    * a coordinator grant lives with the project: an agent granted in another project alone has
+      no standing in this one, by the write and in the fold.
+    """
+
+    def test_the_raw_clock_the_descriptor_carries_judges_an_agent_keys_raw_deadline(self):
+        void = self.void_body(self.assess())
+        written = self.write('void', void, agent_block(http_authority.CAP_REVIEWS), AGENT)
+        self.assertEqual(0, written['returncode'], written)
+        moment = time.time()
+        key = self.state['credentials'][CREDENTIAL]
+        key['expires_at'] = moment + 3600               # on the expiry clock
+        key['agent_raw_expires_at'] = moment + 1800     # on the raw one, as an agent key is issued
+        self.save()
+
+        def owner(**clocks):
+            return dict(session_block(OWNER, 'read'), **clocks)
+
+        # Both clocks short of their deadlines: the grant is in effect and the void is folded.
+        self.assertEqual(self.VOIDED, self.totals_under(OWNER, owner(now=moment + 100, raw_now=moment + 100)))
+        # The raw clock the descriptor carries is past the key's raw deadline, its expiry clock
+        # short of the stored expiry: the key has lapsed on the clock the service sent, and the
+        # void with it.
+        self.assertEqual(self.ASSESSED, self.totals_under(OWNER, owner(now=moment + 100, raw_now=moment + 1900)))
+        # A descriptor that carries no raw clock (the one the service sends for a scores read,
+        # ``ApiHandler.scores_read``): the endpoint judges the raw deadline on its own host clock,
+        # where the key is live ...
+        self.assertEqual(self.VOIDED, self.totals_under(OWNER, owner(now=moment + 100)))
+        # ... until that clock has passed it too.
+        key['agent_raw_expires_at'] = moment - 3600
+        self.save()
+        self.assertEqual(self.ASSESSED, self.totals_under(OWNER, owner(now=moment + 100)))
+
+    def test_a_grant_in_another_project_alone_gives_no_standing_in_this_one(self):
+        # The agent is enabled and in both projects, its owner a coordinator in both; the grant is
+        # on record in the other project alone, where it is in effect.
+        void = self.void_body(self.assess())
+        grant = {'granted_by': OWNER, 'granted_at': '2026-10-10T00:00:00Z'}
+        self.state['coordinator_grants'] = {OTHER_PROJECT: {AGENT: grant}}
+        self.save()
+        self.assertTrue(http_authority.agent_grant_effective(
+            self.state, AGENT, OTHER_PROJECT, time.time(), time.time()))
+        # The write is refused, as the endpoint's process reports it (``ScorePermissionError: ...``
+        # on stderr, which the service answers as a 403): raised here, where it runs in process.
+        with self.assertRaises(agent_scores.ScorePermissionError) as refused:
+            self.write('void', void, agent_block(http_authority.CAP_REVIEWS), AGENT)
+        self.assertIn('only the assessor or a coordinator', str(refused.exception))
+        # The fold: a void record of the agent's on this project's tracker, as a write of an older
+        # kit left it, is honoured by no read here.
+        self.plant_void('planted-r7-other-project', AGENT, void)
+        self.assertEqual(self.ASSESSED, self.totals())
+        # Granted in this project as well, the same record stands ...
+        self.state['coordinator_grants'][PROJECT] = {AGENT: dict(grant)}
+        self.save()
+        self.assertEqual(self.VOIDED, self.totals())
+        # ... and stops the moment the grant is taken back here, the other project's untouched.
+        del self.state['coordinator_grants'][PROJECT]
+        self.save()
+        self.assertEqual(self.ASSESSED, self.totals())
 
 
 if __name__ == '__main__':
