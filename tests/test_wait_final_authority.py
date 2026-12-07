@@ -53,8 +53,14 @@ class WaitAuthorityPhaseTests(unittest.TestCase):
                 else:
                     rights.append((capability, role))
             projects.append((project, tuple(rights)))
+        # kittrial-5bb.207 C3 (v5 MUST-2): the scope also names the note set N, the coordinate capability AND the
+        # account's own owner or coordinator role, the first 50 sorted.
+        notes = tuple(project for project, rights in projects
+                      if any(capability == http_authority.CAP_COORDINATE for capability, _role in rights)
+                      and self.state['memberships'].get(project, {}).get(self.principal.user_id)
+                      in ('owner', 'coordinator'))[:50]
         return identity, (identity['id'], identity['actor'], tuple(projects),
-                          tuple(self.principal.scopes), self.principal.credential_project)
+                          tuple(self.principal.scopes), self.principal.credential_project, notes)
 
     def test_exact_identity_scope_and_denials_across_projects(self):
         actual = self.service.agent_wait_authority(self.principal)
@@ -89,7 +95,7 @@ class WaitAuthorityPhaseTests(unittest.TestCase):
         actual = self.service.agent_wait_authority(self.principal)
         self.assertEqual(self.previous_phase(), actual)
         self.assertEqual(('replacement', 'replacement'), actual[1][:2])
-        self.assertEqual((('checkpoints',), 'second'), actual[1][3:])
+        self.assertEqual((('checkpoints',), 'second', ()), actual[1][3:])     # kittrial-5bb.207 C3: N is last
         self.assertEqual('agent', identity['actor'])
         self.assertEqual('replacement', self.principal.actor)
 
@@ -184,8 +190,8 @@ class FinalExitTests(test_coordinator_grant.Grants):
                     changed = self.grant(method='DELETE')
                 self.assertIn(changed.status, (200, 204), changed.data)
 
-        def after_projection(handler, principal):
-            notes = original(handler, principal)
+        def after_projection(handler, principal, **kwargs):
+            notes = original(handler, principal, **kwargs)         # kittrial-5bb.207 C3: the note set N is passed
             if form not in ('busy', 'timeout'):
                 change_authority()
             return notes

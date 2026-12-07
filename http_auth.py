@@ -1895,6 +1895,8 @@ _Activity = namedtuple('_Activity', 'via key digest user_id agent_id created mom
 #: kittrial-5bb.207 addendum 2 (v4-v6, B1): an ACCEPTED wait observation: its stamp, the binding (the exact scope of the
 #: authority that answered the wait) and the observation's sequence number, a deterministic tie-break only.
 _Accepted = namedtuple('_Accepted', 'stamp binding seq')
+#: The most note destinations a wait reads (kittrial-5bb.447's cap; kittrial-5bb.207 makes it part of the scope).
+NOTE_PROJECTS_MAX = 50
 
 
 def _iso_epoch(value):
@@ -7441,8 +7443,14 @@ class Service:
                     'projects': list(agent.get('projects') or []),
                     'role': agent.get('role')}
         projects = []
+        notes = []
         for project in sorted(set(identity['projects'])):
             rights = []
+            record = (self.state.get('projects') or {}).get(project)
+            if isinstance(record, dict) and record.get('archived'):
+                # kittrial-5bb.207 (the PM's ruling): an ARCHIVED project contributes no wait authority, fail closed.
+                projects.append((project, ()))
+                continue
             for capability in (CAP_READ, CAP_COORDINATE):
                 try:
                     _project, role = self._decide_authority_locked(principal, project, capability,
@@ -7453,11 +7461,16 @@ class Service:
                 else:
                     rights.append((capability, role))
             projects.append((project, tuple(rights)))
+            # kittrial-5bb.207 (v5 MUST-2): note eligibility, as note_projects decides it: the coordinate capability AND
+            # the account's OWN owner or coordinator role (a superuser who is only a viewer coordinates nothing here).
+            role = ((self.state.get('memberships') or {}).get(project) or {}).get(principal.user_id)
+            if any(capability == CAP_COORDINATE for capability, _role in rights) and role in ('owner', 'coordinator'):
+                notes.append(project)
         # Time can advance while deciding rights even though authority writes
         # cannot interleave. Refuse if the credential expired during this phase.
         self._refresh_authority(principal, moment=moment if fixed else None)
         scope = (identity['id'], identity['actor'], tuple(projects),
-                 tuple(principal.scopes), principal.credential_project)
+                 tuple(principal.scopes), principal.credential_project, tuple(notes[:NOTE_PROJECTS_MAX]))
         return identity, scope
 
     def _wait_binding_holds(self, entry, moment):
