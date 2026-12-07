@@ -151,6 +151,8 @@ substantive design/reasoning revisions through structured review; prefer concise
 reproducible investigations over permanent tools unless ongoing use warrants their
 maintenance. Limit new implementation when review backlog grows; let workers stop
 when nothing authorized is actionable.
+
+An undefined domain term from a worker is a question for you, then the program manager; never answer it from a guess (docs/WORKFLOW.md, Domain terms).
 ```
 
 Keep policy and current obligations in their owned sources, not in recurring prompt
