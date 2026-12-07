@@ -7763,7 +7763,9 @@ class ApiHandler(BaseHTTPRequestHandler):
         self._send_json(status, response)
         done, self._wait_completion = self._wait_completion, None
         if (done is not None and done[0] == 'answered' and status == 200 and done[2] is response
-                and done[1] is not None and done[1] == self._wait_scope_at_read and ctx.principal is not None):
+                and done[1] is not None and self._wait_scope_at_read is not None
+                and done[1] == self.service.wait_binding(self._wait_scope_at_read, done[1][0])
+                and ctx.principal is not None):
             if self.service.accept_wait_activity(ctx.principal, done[1]):
                 self.service.offer_activity()
 
@@ -12298,7 +12300,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                                   'never sleeps and schedules nothing. --since is the caller\'s '
                                   'own memory of the last fingerprint it acted on.')
         # kittrial-5bb.207 (MUST-3, Q1): no project contributed means the unentitled empty 200, which stamps nothing.
-        self._wait_completion = ('answered' if claiming_modes else 'unentitled', self._wait_scope_at_read, view)
+        self._wait_completion = ('answered' if claiming_modes else 'unentitled',
+                                 self.service.wait_binding(self._wait_scope_at_read, 'worker'), view)
         return 200, view
 
     def _finalize_wait(self, ctx, status, response):
@@ -12358,14 +12361,14 @@ class ApiHandler(BaseHTTPRequestHandler):
                 busy_view = {'schema': waiting.WAIT_SCHEMA, 'form': 'coordinator',
                              'agent': agent.get('id'), 'fingerprint': since, 'changed': False,
                              'wait': {'blocked': False, 'reason': 'busy'}}
-                self._wait_completion = ('busy', self._wait_scope_at_read, busy_view)     # never hands off
+                self._wait_completion = ('busy', None, busy_view)     # never hands off
                 return 200, busy_view
         began = time.monotonic()
         try:
             view = self._coordinator_pass(ctx, agent, idle_minutes, comments is not None, since)
             cost = time.monotonic() - began
             if timeout == 0 or since is None or view['changed']:
-                self._wait_completion = ('answered', self._wait_scope_at_read, view)
+                self._wait_completion = ('answered', self.service.wait_binding(self._wait_scope_at_read, 'coordinator'), view)
                 return 200, view
             # Soft bound: a slower pass can overrun it. Nothing is held during
             # sleep except this request's admission slot and connection.
@@ -12387,7 +12390,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                 pause = self._wait_pause(deadline, cost)
             view['wait'] = {'blocked': True, 'timed_out': not view['changed'],
                             'seconds': round(time.monotonic() - began, 1)}
-            self._wait_completion = ('answered', self._wait_scope_at_read, view)
+            self._wait_completion = ('answered', self.service.wait_binding(self._wait_scope_at_read, 'coordinator'), view)
             return 200, view
         finally:
             if key is not None:

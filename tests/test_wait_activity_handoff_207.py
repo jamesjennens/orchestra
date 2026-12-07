@@ -265,8 +265,9 @@ class OfferTests(HandoffCase):
         self.assertEqual(self.base_moment + 1000, self.last_used())
 
     def test_a_graceful_stop_writes_an_accepted_only_entry(self):
-        self.fold()                                          # write the fixture's own pending uses first
-        self.assertEqual({}, dict(self.svc._pending_activity))
+        with self.svc.store.lock:                            # accepted-only: drop the fixture's own pending uses
+            self.svc._pending_activity.clear()                # (its sign-in sessions, not yet due)
+            self.svc._agent_activity.clear()
         self.accept(self.at(self.private(), self.base_moment + 1000))
         self.assertNotIn(('credential', self.credential_id), self.svc._pending_activity)    # accepted-only
         self.svc.stop_activity()
