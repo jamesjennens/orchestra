@@ -522,10 +522,11 @@ def _redact_agent_secret(result):
     never re-deliver a credential.
     """
     stored = dict(result)
-    credential = dict(stored.get('credential') or {})
-    credential.pop('secret', None)
-    credential['secret_available'] = False
-    stored['credential'] = credential
+    if stored.get('credential') is not None:        # an interviewer agent is made with none (kittrial-5bb.674)
+        credential = dict(stored['credential'])
+        credential.pop('secret', None)
+        credential['secret_available'] = False
+        stored['credential'] = credential
     stored['secret_available'] = False
     return stored
 
@@ -6923,6 +6924,35 @@ VERIFY_ROUTES = set()
 #: dispatcher refuses it everywhere else before the route runs, so a route written later is closed to it by
 #: default; ``tests/test_fenced_credentials_607.py`` sweeps every route to prove it.
 FENCED_ROUTES = set()
+#: kittrial-5bb.674 (Q2): the routes of each fenced scope. A fenced credential passes only the routes of ALL its fenced
+#: scopes at once, so the two sets must never overlap and a record carrying both scopes passes nothing. ``rooms`` is
+#: FENCED_ROUTES itself (.607); ``interview`` holds the three interview-agent routes (part 2).
+from http_authority import INTERVIEW_SCOPE, ROOMS_SCOPE  # noqa: E402
+FENCED_ROUTES_BY_SCOPE = {ROOMS_SCOPE: FENCED_ROUTES, INTERVIEW_SCOPE: set()}
+
+
+def fenced_route_allowed(principal, name):
+    """Whether a credential principal may reach route ``name`` past the fences (kittrial-5bb.607, .674).
+
+    - A flagged interviewer agent's credential passes only as an ``interview`` credential: its ordinary credential, if
+      one exists at all (a restore, a hand edit), passes NO protected route (I6).
+    - An ``interview`` credential of an agent that is not flagged (it lost the flag) passes nothing.
+    - A fenced credential passes only the routes of ALL its fenced scopes at once; the sets never overlap, so a
+      record carrying two fenced scopes passes nothing.
+    """
+    fenced = FENCED_SCOPES.intersection(principal.scopes or ())
+    interviewer = getattr(principal, 'interviewer', False) is True
+    if interviewer and fenced != {INTERVIEW_SCOPE}:
+        return False
+    if INTERVIEW_SCOPE in fenced and not interviewer:
+        return False
+    if not fenced:
+        return True
+    allowed = None
+    for scope in fenced:
+        routes = FENCED_ROUTES_BY_SCOPE.get(scope, set())
+        allowed = set(routes) if allowed is None else allowed & routes
+    return name in allowed
 #: kittrial-5bb.418: the routes whose JSON body is read by the route itself, after its own
 #: authority checks, so the larger DESIGN_BODY_BYTES is never read for a caller who may not use it:
 #: the reference propose and revise (a design.<scope> revision carries its document).
@@ -6940,7 +6970,7 @@ def route(method, pattern, *, anonymous=False, csrf=True, stream=False, carrier=
         if verify:
             VERIFY_ROUTES.add(handler.__name__)
         if fenced:
-            FENCED_ROUTES.add(handler.__name__)
+            FENCED_ROUTES_BY_SCOPE[ROOMS_SCOPE if fenced is True else fenced].add(handler.__name__)
         if stream:
             STREAMED.add(handler.__name__)
         return handler
@@ -7296,7 +7326,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                     and VERIFY_SCOPE in self._principal.scopes and name not in VERIFY_ROUTES:
                 raise forbidden('Credential scope does not permit this operation')
             if self._principal is not None and self._principal.via == 'credential' \
-                    and FENCED_SCOPES.intersection(self._principal.scopes or ()) and name not in FENCED_ROUTES:
+                    and not fenced_route_allowed(self._principal, name):
                 raise forbidden('Credential scope does not permit this operation')
             status, response = getattr(self, name)(ctx)
             if status is not None:              # None: the route sent its own answer (a file download)
@@ -8383,7 +8413,7 @@ class ApiHandler(BaseHTTPRequestHandler):
     MEMBER_FIELDS = ('role',)
     CREDENTIAL_ISSUE_FIELDS = ('label', 'scopes', 'actor', 'allow_actor', 'allow_actor_reason')
     AGENT_CREATE_FIELDS = ('name', 'tool', 'working_directory', 'machine', 'notes',
-                           'projects', 'scopes', 'owner', 'claim_limit', 'role')
+                           'projects', 'scopes', 'owner', 'claim_limit', 'role', 'interviews')
     AGENT_UPDATE_FIELDS = ('name', 'tool', 'working_directory', 'machine', 'notes',
                            'projects', 'enabled', 'claim_limit', 'role')
     #: The agent's OWN route (``PATCH /v1/agents/me``, kittrial-5bb.302, .329) takes the
@@ -12702,7 +12732,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                 machine=payload.get('machine'), notes=payload.get('notes'),
                 projects=payload.get('projects'), scopes=payload.get('scopes'),
                 request_id=ctx.request_id, owner=owner, claim_limit=claim_limit_value,
-                role=role_value)
+                role=role_value, interviews=payload.get('interviews', False))
             return result, _redact_agent_secret(result)
         def replay_check():
             owner = self.service.agent_creation_owner(ctx.principal, payload.get('owner', ctx.principal.user_id))
