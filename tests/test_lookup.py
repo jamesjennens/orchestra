@@ -596,7 +596,7 @@ class ConfinedHostLookupTests(unittest.TestCase):
     def test_client_lookup_accepts_stdin_without_shell_arg_query_text(self):
         self.assertIn('lookup', client.contributor_command_names())
         with patch.object(sys, 'stdin', io.StringIO(json.dumps({'q': 'venue'}))):
-            wire = client._wire('north', 'worker-north', ['--stdin'], 'lookup', None)
+            wire = json.loads(client._wire('north', 'worker-north', ['--stdin'], 'lookup', None))
         self.assertEqual('lookup', wire['action'])
         self.assertTrue(any(v.get('flag') == '--file' and 'venue' in v.get('text', '')
                             for v in wire.get('attachments', {}).values()))

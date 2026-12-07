@@ -37,6 +37,8 @@ UNAVAILABLE = 'Host notes unavailable; retry with the same request id. An operat
 ENROLLMENT_UNAVAILABLE = ('Host-note enrollment is unreadable or invalid; '
                           'an operator must repair the enrollment metadata.')
 OWNER_FACTS_SCOPE = 'owner-facts'
+LOOKUP_SCOPE = 'lookup'
+LOOKUP_FORBIDDEN = 'Project lookup is not available to this principal in this project'
 FORBIDDEN = 'Host coordinator notes are not available to this principal in this project'
 OPERATIONS = ('send', 'inbox', 'sent', 'reply', 'noted', 'wait')
 PROJECT = re.compile(r'[a-z][a-z0-9]{1,23}\Z')
@@ -74,7 +76,9 @@ def enrollment_file(root, scope):
         return location(root) / 'enrollment.json'
     if scope == OWNER_FACTS_SCOPE:
         return location(root) / 'owner-facts-enrollment.json'
-    raise ValueError('Choose notes or owner-facts enrollment')
+    if scope == LOOKUP_SCOPE:
+        return location(root) / 'lookup-enrollment.json'
+    raise ValueError('Choose notes, owner-facts or lookup enrollment')
 
 
 def _read_enrollment(root, scope):
@@ -482,6 +486,8 @@ class Manager:
     def execute(self, request):
         if isinstance(request, dict) and request.get('scope') == OWNER_FACTS_SCOPE:
             return self.owner_facts(request)
+        if isinstance(request, dict) and request.get('scope') == LOOKUP_SCOPE:
+            return self.lookup(request)
         if not isinstance(request, dict) or set(request) != {'project', 'principal', 'actor', 'projects', 'payload'}:
             raise Refusal(422, 'Invalid host notes request')
         payload = request['payload']
@@ -515,6 +521,98 @@ class Manager:
             except HttpError as error:
                 raise Refusal(error.status, error.message) from None
             authorize(self.root, request, scope=OWNER_FACTS_SCOPE)
+            return result
+
+    def _lookup_sources(self, project, actor, kinds):
+        provider = getattr(self, 'lookup_sources_provider', None)
+        if callable(provider):
+            return provider(project, actor, kinds)
+        import admin
+        import lookup_sources
+        import native
+        from endpoint import environment
+        path = admin.project_dir(self.root, project)
+        operators = admin.operators(self.root, strict=True)
+        def bounded_run(argv, max_bytes, timeout):
+            return native.run_bounded(native.argv(self.root, path, actor, argv),
+                                      environment(self.root), max_bytes, timeout=timeout)
+        return lookup_sources.read(path, project, run=bounded_run, state=self.service.state,
+                                   operators=operators, kinds=kinds)
+
+    def lookup(self, request):
+        from http_auth import HttpError
+        import lookup
+        from owner_facts import OwnerFacts
+        if set(request) != {'scope', 'project', 'principal', 'actor', 'projects', 'payload'}:
+            raise Refusal(422, 'Invalid host lookup request')
+        try:
+            query = lookup.validate_query(request['payload'])
+        except HttpError as error:
+            raise Refusal(error.status, error.message) from None
+        project = request['project']
+        requested = query['kinds'] or lookup.ALL_KINDS
+
+        def check_owner_scope():
+            try:
+                authorize(self.root, request, scope=OWNER_FACTS_SCOPE)
+            except Refusal as error:
+                if error.status == 403:
+                    return False
+                raise
+            return True
+
+        with locked(self.root), self.service.store.lock:
+            authorize(self.root, request, scope=LOOKUP_SCOPE)
+            self.preflight(notes_scope=False)
+            if not OwnerFacts(self.service).active(project):
+                raise Refusal(404, 'Project not found')
+            can_owner_facts = check_owner_scope()
+            authorized = tuple(k for k in requested if k != 'owner-statement' or can_owner_facts)
+            if not authorized:
+                raise Refusal(403, LOOKUP_FORBIDDEN)
+            native_kinds = tuple(k for k in authorized if k in lookup.NATIVE_KINDS)
+
+        # Native export runs outside locks; live enrollment and state are re-checked below.
+        native_results = self._lookup_sources(project, request['actor'], native_kinds) if native_kinds else {}
+
+        with locked(self.root), self.service.store.lock:
+            authorize(self.root, request, scope=LOOKUP_SCOPE)
+            self.preflight(notes_scope=False)
+            if not OwnerFacts(self.service).active(project):
+                raise Refusal(404, 'Project not found')
+            can_owner_facts = check_owner_scope()
+            authorized = tuple(k for k in requested if k != 'owner-statement' or can_owner_facts)
+            if not authorized:
+                raise Refusal(403, LOOKUP_FORBIDDEN)
+            sources = {}
+            for kind in authorized:
+                if kind in lookup.NATIVE_KINDS:
+                    sources[kind] = native_results.get(kind, {
+                        'status': 'unavailable', 'issues': ['snapshot-unavailable'], 'generation': None, 'items': []})
+                elif kind == 'owner-statement':
+                    need_history = bool(query['history'] or (
+                        query['statuses'] and any(s in ('superseded', 'withdrawn', 'history') for s in query['statuses'])))
+                    try:
+                        raw_owner = OwnerFacts(self.service).host_lookup_read(
+                            project, request['principal'],
+                            id_filter=query['id'] if query['id'] and query['id'].startswith('of-') else None,
+                            subject_id=query['subject_id'], history=need_history,
+                            stated_after=query['stated_after_day'], stated_before=query['stated_before_day'])
+                        sources[kind] = lookup.owner_facts_to_source(project, raw_owner, history=query['history'])
+                    except HttpError as error:
+                        if error.status == 503 and error.code == 'owner_ledger_unavailable':
+                            sources[kind] = {'status': 'unavailable', 'issues': ['owner-ledger-unavailable'],
+                                             'generation': None, 'items': []}
+                        else:
+                            raise Refusal(error.status, error.message) from None
+            try:
+                result = lookup.search_sources(
+                    project, query, sources,
+                    principal_key='host:' + request['principal'],
+                    cursor_key=self.service.state['cursor_key'])
+            except HttpError as error:
+                raise Refusal(error.status, error.message) from None
+            authorize(self.root, request, scope=LOOKUP_SCOPE)
             return result
 
     def pass_once(self, request):
@@ -627,7 +725,9 @@ def start(root, service, pairing):
     if os.name != 'posix' or not hasattr(socket, 'AF_UNIX'):
         raise Refusal(503, 'Host notes listener is Linux-only')
     document = read_enrollment(root)
-    if not any(document['grants'].values()) and not any(read_enrollment(root, OWNER_FACTS_SCOPE)['grants'].values()):
+    if (not any(document['grants'].values())
+            and not any(read_enrollment(root, OWNER_FACTS_SCOPE)['grants'].values())
+            and not any(read_enrollment(root, LOOKUP_SCOPE)['grants'].values())):
         return None
     read_key(root)
     import socketserver
