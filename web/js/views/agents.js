@@ -4,7 +4,7 @@
 import { h, time, toast, copyText, copyButton, confirmDialog } from '../dom.js';
 import { pageHead, setPageKey, empty, field, setFieldError, formValues, act, errorState, describe, loading, idBadge, matchesEntityFilter } from '../ui.js';
 import * as setupText from '../agentSetup.js';
-import { expiryLine, extensionButton } from '../credentialLifetime.js';
+import { expiryLine, expiryWindow, extensionButton } from '../credentialLifetime.js';
 import { SESSION_IDLE_WARNING_EVENT } from '../api.js';
 import { historyPanel } from '../agentHistory.js';
 import { loadAllAgents, supersededKeys, newestWorkingKeys, revokeOrder, extendTargets, runBatch, sortAgents, soonestExpiry, isoOf, revokeSelection } from '../agentsBulk.js';
@@ -348,6 +348,8 @@ export function agentCard(ctx, raw, { compact = false, lean = false } = {}) {
   // the rest, never the same sentence again. Mock-up agents.html:35/46 keeps a
   // bare "nothing from you" Next with no chip on the agent case.
   const rest = agent.items && agent.items.length ? agent.items.slice(1) : [];
+  const expiring = credentialsOf(raw).filter((credential) => credential.expires_soon && works(credential));
+  const warning = expiring.find((credential) => credential.expiry_warning === 'urgent') || expiring[0];
   return h('article', { class: 'agent-card' + (agent.attention === 'feedback' ? ' needs' : '') },
     h('div', { class: 'agent-head' },
       h('div', null, h('h3', null, agent.display_name), h('div', { class: 'small muted' }, agent.tool || 'Agent', agent.last_seen_at ? [' · last active ', time(agent.last_seen_at)] : ' · not connected yet'),
@@ -362,7 +364,8 @@ export function agentCard(ctx, raw, { compact = false, lean = false } = {}) {
     lean ? null : resumeBlock(agent, folder, compact),
     lean ? null : createdByNote(raw),
     manages(ctx, raw) ? disableNotDeleteHint(raw) : null,
-    credentialsOf(raw).some((c) => c.expires_soon && works(c)) ? h('div', { class: 'banner warn', role: 'status' }, 'A credential expires within seven days. Extend it under What it may do; its existing secret keeps working.') : null,
+    warning ? h('div', { class: 'banner ' + (warning.expiry_warning === 'urgent' ? 'crit' : 'warn'), role: 'status' },
+      `A credential expires within ${expiryWindow(warning)}. Extend it under What it may do to keep the existing secret working.`) : null,
     compact || lean ? null : scopesLine(raw),
     compact ? null : credentialCountLine(raw),
     manages(ctx, raw) ? h('div', { class: 'copy-row' },
@@ -1721,37 +1724,26 @@ function secretLinesBlock(payload, secretValue, os, { noproxy = false, bridge = 
   const fingerprint = (meta.certificate && meta.certificate.sha256) || null;
   const posix = setupText.osKind(os) === 'posix';
   const includeCert = Boolean(meta.certificate) && !bridge;
-  // Never derive cacert from working_directory (an agent can edit working_directory via
-  // PATCH /v1/agents/me): emit the <your-name> placeholder here and direct the person to click
-  // Next for "Update the credential options" (preceded by Save/Move the certificate on a new
-  // agent), which expands the real profile path on their machine (and sets mode 600 on POSIX)
-  // without touching the secret (kittrial-5bb.524).
-  const lines = setupText.credentialFileLines(address, fingerprint, secretValue, {
-    noproxy,
-    certFile: includeCert ? payload.certificateFile : null,
-    hasCertificate: includeCert,
-    windows: !posix,
-    macos: os === 'macos',
-    homeDir: null,
-  });
-  const file = setupText.osSecretFile(payload.secretFile, os);
+  // A custom certificate needs the profile path on the agent's computer. The
+  // local writer turns the staged header into the complete curlrc there.
+  const lines = includeCert ? setupText.headerLine(secretValue) + '\n'
+    : setupText.credentialFileLines(address, fingerprint, secretValue, { noproxy });
+  const final = setupText.osSecretFile(payload.secretFile, os);
+  const file = includeCert ? final + '.pending' : final;
   const nextRewriteNotice = certFirst
-    ? (posix
-      ? 'Click Next to walk through “' + SCREEN_TITLES['cert-save'] + '”, “' + SCREEN_TITLES['cert-move'] + '”, and “' + SCREEN_TITLES.rewrite + '” to save the certificate, replace <your-name> with your real $HOME path, and set mode 600 automatically.'
-      : 'Click Next to walk through “' + SCREEN_TITLES['cert-save'] + '”, “' + SCREEN_TITLES['cert-move'] + '”, and “' + SCREEN_TITLES.rewrite + '” to save the certificate and replace <your-name> with your real profile path automatically.')
-    : (posix
-      ? 'Click Next for “' + SCREEN_TITLES.rewrite + '” to replace <your-name> with your real $HOME path and set mode 600 automatically.'
-      : 'Click Next for “' + SCREEN_TITLES.rewrite + '” to replace <your-name> with your real profile path automatically.');
+    ? `Click Next for “${SCREEN_TITLES['cert-save']}”, then “${SCREEN_TITLES['cert-move']}” and “${SCREEN_TITLES.rewrite}”. The last step creates ${final} with the certificate’s full path.`
+    : `Click Next for “${SCREEN_TITLES.rewrite}” to create ${final} with the certificate’s full path.`;
   return h('div', { class: 'stack', 'data-secret-lines': 'true' },
+    includeCert && posix ? h('div', { class: 'stack' },
+      h('p', { class: 'small' }, 'Run this first to create the private pending file.'),
+      commandLine(setupText.preparePendingCredential(payload.secretFile), 'prepare pending file command')) : null,
     h('p', { class: 'small' }, `Open ${osWords(os).editor}, paste these lines, and save them as the file below${posix ? '' : ' (Save as type: All files)'}. They are shown only now.`),
     h('div', { class: 'copy-row' }, h('pre', { class: 'json secret', 'data-secret-file-text': 'true' }, lines),
       copyButton('Copy', lines, { ariaLabel: 'Copy the credential file text with the secret', what: 'Credential file text' })),
     commandLine(file, 'file name'),
     includeCert ? h('p', { class: 'small', 'data-cert-rewrite-next': 'true' }, nextRewriteNotice) : null,
     more(h('p', { class: 'small muted' }, includeCert
-      ? (posix
-        ? 'The first lines name this server and its certificate path for curl; the last line is the secret. Keep the file name exactly, with no .txt at the end. Never put the secret in the agent’s folder, a commit or a command line.'
-        : 'The first lines name this server, its certificate path for curl, and ssl-no-revoke; the last line is the secret. Keep the file name exactly, with no .txt at the end. Never put the secret in the agent’s folder, a commit or a command line.')
+      ? 'The command on the next screen reads the pending header and removes the pending file after creating the curlrc. Keep the file name exactly, with no .txt at the end. Never put the secret in the agent’s folder, a commit or a command line.'
       : 'The first lines tell Orchestra Bridge which server to use (and which certificate to expect); the last line is the secret. Keep the file name exactly, with no .txt at the end. Never put the secret in the agent’s folder, a commit or a command line.')));
 }
 
@@ -1821,7 +1813,7 @@ function setupDialog(ctx, source, { secret = null, certificate = null, created =
     role: (same && setupText.BRIDGE_ROLES.includes(same.role) && same.role) || (agent.role === 'reviewer' ? 'reviewer' : 'worker'),
     coordinatorProject: null,
     screen: 'system',
-    stepStartedAt: Date.now(),
+    checkStep: { startedAt: Date.now() },
     checkVerified: false,
     // The fresh secret, while this dialog is open: never stored, never put anywhere but the
     // "Save your secret" screen. Straight after creation it is the dialog's own.
@@ -2016,15 +2008,19 @@ function setupDialog(ctx, source, { secret = null, certificate = null, created =
         const server = meta.bridgeServer || payload.server;
         const comments = setupText.credentialCommentLines(server, (certificate && certificate.sha256) || null);
         const options = { hasCertificate, noproxy: state.noproxy, server };
-        const rewrite = setupText.credentialFileCommand(payload.secretFile, comments, { ...options, certFile: payload.certificateFile });
+        const rewrite = setupText.credentialFileCommand(payload.secretFile, comments,
+          { ...options, certFile: payload.certificateFile, fromPending: hasCertificate });
         const posix = setupText.osKind(state.os) === 'posix';
-        const body = setupText.credentialFileBody(null, payload.certificateFile, { ...options, windows: !posix, macos: state.os === 'macos' }).trimEnd();
+        const body = hasCertificate ? null : setupText.credentialFileBody(null, payload.certificateFile, { ...options, windows: !posix }).trimEnd();
         return [
-          h('p', { class: 'small' }, `Run this in ${osWords(state.os).shell}. It rewrites the managed options in your credential file for the choices you made.`),
+          h('p', { class: 'small' }, hasCertificate
+            ? `Run this in ${osWords(state.os).shell} to write the credential file with the certificate’s full path on this computer.`
+            : `Run this in ${osWords(state.os).shell} to update the credential file for the choices you made.`),
           h('p', { class: 'small', 'data-noproxy-rewrite-notice': 'true' }, setupText.NOPROXY_REWRITE_NOTICE),
           commandLine(posix ? rewrite.posix : rewrite.powershell, 'rewrite command'),
-          more(h('p', { class: 'small muted' }, 'It rewrites only that one file, in place, and prints nothing; the secret stays where it is. Running it twice leaves the same content. If you cannot run it, type your own full path instead of <your-name>:'),
-            h('pre', { class: 'json' }, body)),
+          hasCertificate
+            ? more(h('p', { class: 'small muted' }, 'The command removes the pending file after saving the curlrc. Running it again keeps the same credential and updates the certificate path from this computer’s profile.'))
+            : more(h('p', { class: 'small muted' }, 'Running the command twice leaves the same content.'), h('pre', { class: 'json' }, body)),
         ];
       } catch (error) {
         return [h('p', { class: 'small error-text', role: 'alert', 'data-rewrite-error': 'true' },
@@ -2230,7 +2226,7 @@ function setupDialog(ctx, source, { secret = null, certificate = null, created =
     const list = plan();
     const index = Math.max(0, Math.min(list.length - 1, list.indexOf(state.screen) + delta));
     state.screen = list[index];
-    state.stepStartedAt = Date.now();
+    state.checkStep = { startedAt: Date.now() };
     state.checkVerified = false;
     wizard.clearError();
     checkStatus.hidden = true;
@@ -2257,7 +2253,8 @@ function setupDialog(ctx, source, { secret = null, certificate = null, created =
       return false;
     }
     if (CHECKED_SCREENS.includes(state.screen) && !state.checkVerified) {
-      if (!(await runCheck())) return false;
+      const step = state.checkStep;
+      if (!(await runCheck()) || !checkIsCurrent(step)) return false;
     }
     go(1);
     return true;
@@ -2302,21 +2299,30 @@ function setupDialog(ctx, source, { secret = null, certificate = null, created =
     const seenStr = String(lastSeen);
     if (baselineLastSeen && seenStr === String(baselineLastSeen)) return false;
     const seenMs = Date.parse(seenStr);
-    if (Number.isNaN(seenMs) || seenMs < state.stepStartedAt) return false;
+    if (Number.isNaN(seenMs) || seenMs < state.checkStep.startedAt) return false;
     if (baselineLastSeen) {
       const baseMs = Date.parse(String(baselineLastSeen));
       if (!Number.isNaN(baseMs) && seenMs <= baseMs) return false;
     }
     return true;
   }
+  function checkIsCurrent(step) {
+    return state.checkStep === step && !disposed && owner.isCurrent();
+  }
   async function runCheck() {
     touchKeepAlive();
+    const step = state.checkStep;
     let latest = null;
     if (ctx && ctx.api && typeof ctx.api.agent === 'function' && payload.agentId) {
-      try { latest = await ctx.api.agent(payload.agentId); } catch (error) { wizard.showError(error); return false; }
+      try { latest = await ctx.api.agent(payload.agentId); }
+      catch (error) {
+        if (checkIsCurrent(step)) wizard.showError(error);
+        return false;
+      }
     }
+    if (!checkIsCurrent(step)) return false;
     const seen = latest && latest.last_seen_at ? String(latest.last_seen_at) : null;
-    if (isNewerThanStart(seen)) {
+    if (latest && latest.id === payload.agentId && isNewerThanStart(seen)) {
       state.checkVerified = true;
       checkStatus.hidden = true;
       skipBtn.hidden = true;
@@ -2411,7 +2417,7 @@ function setupDialog(ctx, source, { secret = null, certificate = null, created =
   dialog.wizard = {
     screen: () => state.screen,
     plan,
-    show(screen) { if (plan().includes(screen)) { state.screen = screen; state.stepStartedAt = Date.now(); state.checkVerified = false; persist(); render(); } },
+    show(screen) { if (plan().includes(screen)) { state.screen = screen; state.checkStep = { startedAt: Date.now() }; state.checkVerified = false; persist(); render(); } },
     next, back: () => go(-1), runCheck, pollOnce, stopPoll, stopKeepAlive, showError: wizard.showError,
     prompt,
   };

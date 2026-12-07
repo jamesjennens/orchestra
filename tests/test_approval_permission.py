@@ -365,6 +365,7 @@ class ApprovalReadCounts(unittest.TestCase):
             actor_parties=lambda actor, *_, **__: {self.person.actor if actor == self.agent.actor else actor},
             list_projects=lambda principal: [self.project],
             list_agents=lambda principal, moment: [],
+            agent_credential_warnings=lambda _agents: [],
             approval_by_another_party=True,
             cursor_key=lambda: b'approval-count-cursor-key',
             public_url=None,

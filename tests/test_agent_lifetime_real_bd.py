@@ -24,6 +24,25 @@ DAY=86400
 @unittest.skipIf(rb.BD is None,'no real bd binary (set ORCHESTRA_BD_BIN or put bd on PATH)')
 @native.only_its_own_tests
 class NativeLifetimeTests(held.RealStackTests):
+    def test_home_credential_still_reads_a_native_project_after_thirty_days(self):
+        tick = [self.store.now()]
+        self.store.clock = lambda: tick[0]
+        admin = self.admin_token()
+        policy = self.request('PATCH', '/v1/admin/agent-credential-policy',
+                              {'profile': 'home', 'reason': 'Synthetic native Home activation'}, token=admin)
+        self.assertEqual(200, policy.status, policy.data)
+        made = self.request('POST', '/v1/agents',
+                            {'name': 'Native Home credential', 'projects': ['pp'], 'scopes': ['read']},
+                            token=self.tokens['casey'])
+        self.assertEqual(201, made.status, made.data)
+        credential = made.data['credential']
+        key = self.service.state['credentials'][credential['id']]
+        self.assertEqual(365 * DAY, key['agent_raw_expires_at'] - key['agent_issued_raw'])
+        task = self.new('Synthetic Home policy native read')
+        tick[0] += 31 * DAY
+        response = self.request('GET', '/v1/projects/pp/tasks/' + task, token=credential['secret'])
+        self.assertEqual(200, response.status, response.data)
+
     def test_extension_real_project_read_replay_restore_and_actual_released_http_reader(self):
         previous=os.environ.get('ORCHESTRA_CREDENTIAL_PREVIOUS_KIT')
         if not previous:self.skipTest('No explicit actual released kit; native old-reader proof not run')
