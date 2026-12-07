@@ -894,10 +894,15 @@ class ProgramContext:
                 raise Refusal('An interface revision cannot change its defining area or replacement')
             if record['state'] == 'retired' and not lifecycle_only:
                 if record.get('review_by') != current.get('review_by'):
+                    current_review = current.get('review_by')
+                    if current_review is not None and refs._date(current_review, 'review_by') < date(*time.gmtime()[:3]):
+                        raise Refusal(
+                            'Retirement changes only state; first publish and accept '
+                            'an additive revision that keeps the current state and refreshes review_by, '
+                            'then a state-only retirement')
                     raise Refusal(
-                        'Retirement changes only state; first publish and accept '
-                        'an additive revision that keeps the current state and refreshes review_by, '
-                        'then a state-only retirement')
+                        'Retirement changes only state; review_by is current, '
+                        'so a state-only retirement is enough')
                 raise Refusal('Retirement changes only state')
             if not lifecycle_only and record['compatibility']['change'] not in ('additive', BREAKING_CHANGE):
                 raise Refusal('Later revisions within a major must declare additive')

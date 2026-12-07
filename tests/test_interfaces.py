@@ -3366,6 +3366,88 @@ class Fable488InterfaceFindingsTests(unittest.TestCase):
             self.accept(operation='f3-step2-accept')
             self.assertEqual('retired', self.entry()['lifecycle'])
 
+    def test_n1_write_time_overdue_refusal_pins_opening_and_two_step_text(self):
+        # kittrial-5bb.685 N1: pins the write-time opening, the step-1 verb and the full two-step text.
+        # Pure pin: passes on 8ebd8fa6; MA4 (step-1 verb dropped) and MA6 (opening dropped) must kill it.
+        from unittest.mock import patch
+        import http_service
+        t0 = datetime.date(2026, 6, 1)
+        overdue_review = (t0 + datetime.timedelta(days=10)).isoformat()
+        t_later = t0 + datetime.timedelta(days=30)
+        with patch.object(ir.time, 'gmtime', return_value=t0.timetuple()):
+            self.apply(payload(review_by=overdue_review))
+            self.accept()
+        record = self.entry()['record']
+        writes = len(self.native.writes())
+        two_step = ('first publish and accept an additive revision that keeps the current state '
+                    'and refreshes review_by, then a state-only retirement')
+        with patch.object(ir.time, 'gmtime', return_value=t_later.timetuple()):
+            with self.assertRaises(ValueError) as err:
+                self.apply(payload(operation='revise', operation_id='n1-write-retire', revision=3,
+                                   expected_sha256=record['sha256'], state='retired',
+                                   review_by=overdue_review))
+        msg = str(err.exception)
+        self.assertTrue(msg.startswith('review_by is overdue; to retire, first publish and accept '), msg)
+        self.assertIn(two_step, msg)
+        self.assertLessEqual(len('ValueError: ' + msg), http_service.EndpointBackend.DETAIL_LIMIT)
+        self.assertEqual(writes, len(self.native.writes()))
+
+    def test_n2_overdue_accept_refusal_keeps_first_publish_step(self):
+        # kittrial-5bb.685 N2, overdue branch: review_by of the accepted revision has elapsed, so step 1 stays.
+        # Passes on 8ebd8fa6 (text unchanged there); MA5 (or its equivalent, see report) must kill it.
+        from unittest.mock import patch
+        import http_service
+        t0 = datetime.date(2026, 6, 1)
+        overdue_review = (t0 + datetime.timedelta(days=10)).isoformat()
+        t_later = t0 + datetime.timedelta(days=30)
+        fresh_review = (t_later + datetime.timedelta(days=90)).isoformat()
+        two_step = ('first publish and accept an additive revision that keeps the current state '
+                    'and refreshes review_by, then a state-only retirement')
+        with patch.object(ir.time, 'gmtime', return_value=t0.timetuple()):
+            self.apply(payload(review_by=overdue_review))
+            self.accept()
+        record = self.entry()['record']
+        with patch.object(ir.time, 'gmtime', return_value=t_later.timetuple()):
+            self.apply(payload(operation='revise', operation_id='n2-overdue-draft', revision=3,
+                               expected_sha256=record['sha256'], state='retired', review_by=fresh_review))
+            writes = len(self.native.writes())
+            with self.assertRaises(ValueError) as err:
+                self.accept(operation='n2-overdue-accept')
+        msg = str(err.exception)
+        self.assertTrue(msg.startswith('Retirement changes only state; first publish and accept '), msg)
+        self.assertIn(two_step, msg)
+        self.assertLessEqual(len('ValueError: ' + msg), http_service.EndpointBackend.DETAIL_LIMIT,
+                             'N2 overdue accept refusal exceeds HTTP DETAIL_LIMIT: %d chars' % len('ValueError: ' + msg))
+        self.assertEqual(writes, len(self.native.writes()))
+
+    def test_n2_current_review_by_accept_refusal_says_state_only_retirement_is_enough(self):
+        # kittrial-5bb.685 N2, current branch: review_by of the accepted revision is still current, so step 1
+        # is not offered and the guidance says a state-only retirement is enough. Same refusal as before.
+        # Fails on 8ebd8fa6 (its text always says 'first publish and accept').
+        from unittest.mock import patch
+        import http_service
+        t0 = datetime.date(2026, 6, 1)
+        current_review = (t0 + datetime.timedelta(days=90)).isoformat()
+        t_later = t0 + datetime.timedelta(days=30)
+        fresh_review = (t_later + datetime.timedelta(days=90)).isoformat()
+        with patch.object(ir.time, 'gmtime', return_value=t0.timetuple()):
+            self.apply(payload(review_by=current_review))
+            self.accept()
+        record = self.entry()['record']
+        with patch.object(ir.time, 'gmtime', return_value=t_later.timetuple()):
+            self.apply(payload(operation='revise', operation_id='n2-current-draft', revision=3,
+                               expected_sha256=record['sha256'], state='retired', review_by=fresh_review))
+            writes = len(self.native.writes())
+            with self.assertRaises(ValueError) as err:
+                self.accept(operation='n2-current-accept')
+        msg = str(err.exception)
+        self.assertTrue(msg.startswith('Retirement changes only state; review_by is current'), msg)
+        self.assertNotIn('first publish', msg)
+        self.assertIn('a state-only retirement is enough', msg)
+        self.assertLessEqual(len('ValueError: ' + msg), http_service.EndpointBackend.DETAIL_LIMIT,
+                             'N2 current accept refusal exceeds HTTP DETAIL_LIMIT: %d chars' % len('ValueError: ' + msg))
+        self.assertEqual(writes, len(self.native.writes()))
+
     def test_f4_accepted_or_deprecated_successor_refuses_predecessor_revival(self):
         self._propose_and_accept_v1()
         self._propose_and_accept_v2(op_prefix='s9-v2')
