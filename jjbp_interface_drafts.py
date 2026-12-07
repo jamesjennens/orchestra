@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import secrets
 import stat
+import sys
 
 from coordination import atomic
 import record_json
@@ -116,6 +117,16 @@ def live_binding(options, path, operators):
             owners(path).get(options['coordinator']) == options['principal'])
 
 
+def running_program_file():
+    """Return the resolved regular file of the running Python program."""
+    main_file = getattr(sys.modules.get('__main__'), '__file__', None)
+    try:
+        running = Path(main_file).resolve(strict=True)
+        return running if running.is_file() else None
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return None
+
+
 def admitted(root, path, wrapper, project, actor, principal, projects):
     """Evaluate the host launch and the live project registry, never request origin."""
     from admin import operators
@@ -127,11 +138,12 @@ def admitted(root, path, wrapper, project, actor, principal, projects):
         if (project != options['program'] or actor != options['coordinator']
                 or principal != options['principal'] or not isinstance(projects, frozenset)
                 or projects != frozenset((AREA, project))
+                or running_program_file() != Path(options['wrapper'])
                 or str(Path(wrapper).resolve(strict=True)) != options['wrapper']
                 or not live_binding(options, path, operators(root))):
             return None
         return options
-    except (OSError, ValueError, TypeError, RecursionError):
+    except (OSError, ValueError, TypeError, RuntimeError):
         return None
 
 

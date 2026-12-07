@@ -1893,10 +1893,9 @@ def execute(root,request,authority_config=None,require_authority=False,key_proje
     refuse_http_actor(request.get('actor') if isinstance(request,dict) else None,authority_config is not None)
     if _jjbp_wrapper is not None:
         # A supplied adapter path cannot make the canonical endpoint the staging process.
-        main_file = getattr(sys.modules.get('__main__'), '__file__', None)
+        from jjbp_interface_drafts import running_program_file
         try:
-            running = Path(main_file).resolve(strict=True)
-            matches = running.is_file() and Path(_jjbp_wrapper).resolve(strict=True) == running
+            matches = Path(_jjbp_wrapper).resolve(strict=True) == running_program_file()
         except (OSError, RuntimeError, TypeError, ValueError):
             matches = False
         if not matches:

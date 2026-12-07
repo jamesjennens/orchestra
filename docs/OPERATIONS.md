@@ -3709,8 +3709,10 @@ The deployment operator rolls out the route in this order:
    Confirm that every branch refuses projects outside the binding and actors
    outside the principal's registry. The supplied wrapper path must resolve to
    the running Python main file before the endpoint dispatches the request.
-   Use the staging wrapper as the program started by the forced command and
-   inspect the resolved target of any symlink used to name it.
+   Staging admission checks the running file against the configured wrapper,
+   including when it rechecks under the project write lock. Use the staging
+   wrapper as the program started by the forced command and inspect the
+   resolved target of any symlink used to name it.
 2. Inspect the actual forced line with the PM. It must be dedicated to this
    wrapper, with one named principal and exactly the program project and
    `jjbp`. Check that the program's session registry binds the one JJBP
