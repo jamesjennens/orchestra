@@ -53,10 +53,10 @@ def now():
     return time.strftime(STAMP, time.gmtime())
 
 
-def read_host_json(path):
+def read_host_json(path, *, limit=None):
     from admin import read_regular_text
     try:
-        text = read_regular_text(path)
+        text = read_regular_text(path) if limit is None else read_regular_text(path, limit=limit)
     except OSError as exc:
         raise ValidationError('cannot read %s: %s' % (path, exc.strerror or exc)) from None
     except UnicodeDecodeError:
