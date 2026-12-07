@@ -55,7 +55,7 @@ import nudges
 from http_authority import (ALL_CAPABILITIES, CAP_ACCOUNTS_ADMIN, CAP_AGENT_SELF, CAP_AGENTS, CAP_APPROVE,
                             CAP_CHECKPOINTS, CAP_FEEDBACK, CAP_NUDGE_CARRY, CAP_PROJECT_ADMIN, CAP_PROPOSALS, NUDGES_SCOPE,
                             CAP_STANDARDS_VERIFY, VERIFY_SCOPE,
-                            CAP_ROOMS_POST,
+                            CAP_ROOMS_POST, CAP_INTERVIEWS_INVITE,
                             CAP_PROJECT_CREATE, CAP_PROJECT_HOST_CREATE, CAP_READ, CAP_RECORDS,
                             CAP_REVIEWS, CAP_TASKS,
                             CAP_COORDINATE, CAP_RELEASE, still_coordinates, account_in_project, coordinator_grant, release_grant, grant_issuer_holds,

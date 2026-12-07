@@ -571,17 +571,22 @@ def write_interview(project, record):
     _atomic_json(interview_dir(project, record['id']) / RECORD, record)
 
 
-def create(project, actor, label, intro, *, reissued_from=None):
+def create(project, actor, label, intro, *, reissued_from=None, created_at=None):
     """A new, open interview of a project: its folder, its record and its index entry.
 
-    ``reissued_from`` names the interview a "Start again" follows, if any. The caller holds the
-    project's coordination lock, as a room's create does, and has already compared the label
-    with the names it knows (``interview_links``).
+    ``reissued_from`` names the interview a "Start again" follows, if any. The caller serializes
+    writes to the project's interviews folder (the service holds ``store.lock``; interviews are
+    outside the task tracker and never take the project's coordination lock) and has already
+    compared the label with the names it knows (``interview_links``).
     """
     label = check_label_form(label)
     intro = check_text(intro.strip() if isinstance(intro, str) else intro, INTRO_MAX, 'An intro')
     if reissued_from is not None:
         check_interview_id(reissued_from)
+    if created_at is None:
+        created_at = now_iso()
+    else:
+        _timestamp(created_at, 'interview time')
     root = interviews_root(project)
     root.mkdir(parents=True, exist_ok=True)
     interview_id = new_interview_id(project)
@@ -589,7 +594,7 @@ def create(project, actor, label, intro, *, reissued_from=None):
         'schema_version': SCHEMA_VERSION,
         'id': interview_id,
         'project': Path(project).name,
-        'created_at': now_iso(),
+        'created_at': created_at,
         'created_by': actor['id'],
         'inviter_name': actor['name'],
         'label': label,
@@ -625,6 +630,34 @@ def close(project, interview_id):
     record['state'] = 'closed'
     write_interview(project, record)
     return record
+
+
+def confirm_binding(project, interview_id, who, confirmed_at, how='button'):
+    """Record on the interview folder who confirmed the binding, when, and how.
+
+    Returns ``(prior_copy, updated)``; when the folder is already confirmed, returns ``(None, record)``
+    without overwriting it. The caller keeps ``prior_copy`` to restore the folder if the companion
+    web-state save fails.
+    """
+    if how not in BINDING_HOW:
+        raise Refusal(422, 'invalid', 'Invalid binding confirmation method')
+    if not isinstance(who, str) or not who.strip() or len(who) > 200:
+        raise Refusal(422, 'invalid', 'Invalid confirmer')
+    _plain_text(who, 'A confirmer')
+    try:
+        _timestamp(confirmed_at, 'interview binding time')
+    except ValueError as error:
+        raise Refusal(422, 'invalid', str(error)) from None
+    record = read_interview(project, interview_id)
+    if record['binding_confirmed_at'] is not None:
+        return None, record
+    prior = dict(record)
+    record['binding_confirmed_by'] = who
+    record['binding_confirmed_at'] = confirmed_at
+    record['binding_confirmed_how'] = how
+    _check_record(record, interview_id)
+    write_interview(project, record)
+    return prior, record
 
 
 # -- lines ----------------------------------------------------------------------------------------

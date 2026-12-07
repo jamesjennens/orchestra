@@ -912,6 +912,36 @@ def agent_credential_extend_all(root, doc=None, warnings=None):
     return False
 
 
+def interview_links_enabled(root, doc=None, warnings=None):
+    """The installation switch ``interview_links_enabled`` from `deployment.private.json` (kittrial-5bb.672).
+
+    Its own switch, read as ``invites_enabled`` reads theirs, and separate from it on purpose: the two carry
+    different risks, and an office may want only one. Absent or false means OFF, so an installation that sets
+    nothing makes no interview links; while it is off every guest route and bind is refused, and listing and
+    revoking stay open. A value that is neither true nor false is read as OFF with a warning naming it. The web
+    service reads it on every interview request, so turning it on or off needs no restart.
+    """
+    if doc is None:
+        marker = Path(root) / 'deployment.private.json'
+        if not marker.is_file():
+            return False
+        doc = deployment_document(marker)
+    if not isinstance(doc, dict):
+        return False
+    value = doc.get('interview_links_enabled')
+    if value is None or value is False:
+        return False
+    if value is True:
+        return True
+    _warn_deployment_setting(
+        warnings,
+        'deployment interview_links_enabled is %s (%s), not the JSON value true or false; '
+        'reading it as off (no interview links)'
+        % (audit_field(json.dumps(value)), type(value).__name__),
+    )
+    return False
+
+
 def serving_repos(root, doc=None, warnings=None):
     """Configured per-project local bare/serving git repositories from ``deployment.private.json``."""
     if doc is None:
