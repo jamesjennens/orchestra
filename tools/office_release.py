@@ -3,6 +3,10 @@
 
 The installer uses only Python 3.6 standard library on the target host. The
 installed service uses the separately bundled Python 3.10+ interpreter.
+
+Linux only: install, activate, rollback and verify switch releases by renaming the
+`current` and `previous` symlinks, which Windows does not do. `check-interfaces` and
+`register-installed` run anywhere (kittrial-5bb.618).
 """
 import argparse
 import hashlib
@@ -18,6 +22,11 @@ import tarfile
 import tempfile
 import time
 from pathlib import Path
+
+try:
+    import interfaces_manifest      # kittrial-5bb.618: published beside this tool (docs/OFFICE_SERVICE.md)
+except ImportError:
+    interfaces_manifest = None
 
 
 ID = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$')
@@ -384,6 +393,25 @@ def _git(repo, *args):
     return subprocess.check_output(['git', '-C', str(repo), *args])
 
 
+def _generate_interfaces(args, repo, commit, sources):
+    """interfaces.json for this release, generated from the saved register snapshot (kittrial-5bb.618, C4), and the
+    snapshot's sha. Build host only: the installer never imports interfaces_build."""
+    import interfaces_build
+    if 'interfaces.declared.json' not in sources:
+        raise ValueError('The source has no interfaces.declared.json: a release declares its interfaces '
+                         '(INTERFACE_DISCIPLINE section 2)')
+    snapshot = Path(args.register_snapshot).read_bytes()
+    previous = Path(args.previous_interfaces).read_bytes() if args.previous_interfaces else None
+
+    def pinned(pin_commit, path):
+        done = subprocess.run(['git', '-C', str(repo), 'show', '%s:%s' % (pin_commit, path)],
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        return done.stdout if done.returncode == 0 else None
+    raw, _ = interfaces_build.generate(sources['interfaces.declared.json'], snapshot, commit, shipped=sources.get,
+                                       pinned=pinned, previous_raw=previous, no_previous=args.no_previous_candidate)
+    return raw, digest(snapshot)
+
+
 def build(args):
     repo = Path(args.repo).resolve()
     commit = _git(repo, 'rev-parse', '--verify', args.commit+'^{commit}').decode().strip()
@@ -398,16 +426,20 @@ def build(args):
         raise ValueError('Python executable must be a normal relative archive path')
     archived = _git(repo, 'archive', '--format=tar', commit)
     files = {}
+    sources = {}        # kittrial-5bb.618: the declaration and every regular file under contracts/
     with tarfile.open(fileobj=io.BytesIO(archived), mode='r:') as source:
         for item in source:
             if item.name in ('VERSION', 'client.py', 'version.py'):
                 files[item.name] = source.extractfile(item).read()
             if item.name == 'versions.json':
                 lock = json.load(source.extractfile(item))
+            if item.isfile() and (item.name == 'interfaces.declared.json' or item.name.startswith('contracts/')):
+                sources[item.name] = source.extractfile(item).read()
     if set(files) != {'VERSION', 'client.py', 'version.py'}:
         raise ValueError('Source archive lacks version/provenance inputs')
     if 'lock' not in locals():
         raise ValueError('Source archive lacks versions.json')
+    interfaces, snapshot_sha = _generate_interfaces(args, repo, commit, sources)
     vendors = {}
     pins = {}
     for name, path in (('bd', args.bd_archive), ('dolt', args.dolt_archive)):
@@ -460,10 +492,11 @@ def build(args):
     with tarfile.open(fileobj=source_bytes, mode='w') as target:
         with tarfile.open(fileobj=io.BytesIO(archived), mode='r:') as source:
             for item in source:
-                if item.name == 'provenance.json':
+                if item.name in ('provenance.json', 'interfaces.json'):
                     continue
                 target.addfile(item, source.extractfile(item) if item.isfile() else None)
         for name, data in (('provenance.json', canonical(provenance)+b'\n'),
+                           ('interfaces.json', interfaces),
                            ('vendor/bd.tar.gz', vendors['bd']),
                            ('vendor/dolt.tar.gz', vendors['dolt'])):
             target.addfile(member(name, data), io.BytesIO(data))
@@ -472,7 +505,9 @@ def build(args):
                 'python_sha256': digest(python_archive),
                 'python_executable': args.python_executable,
                 # Additive: what each bundled binary needs, and the glibc the build was checked against.
-                'binaries': binaries, 'target_glibc': glibc, 'pins': pins}
+                'binaries': binaries, 'target_glibc': glibc, 'pins': pins,
+                # Additive (kittrial-5bb.618): the generated interfaces.json and the register snapshot it came from.
+                'interfaces_sha256': digest(interfaces), 'register_snapshot_sha256': snapshot_sha}
     output = Path(args.output)
     if output.exists():
         raise ValueError('Refusing to replace existing artifact')
@@ -533,6 +568,83 @@ def _current(root, name):
 RESTART = 'Restart the supervised service after this release switch; running processes must not mix revisions.'
 
 
+def _needs_manifest():
+    """The interface check needs tools/interfaces_manifest.py beside this tool (kittrial-5bb.618)."""
+    if interfaces_manifest is None:
+        raise ValueError('interfaces_manifest.py is not beside this tool: publish it with office_release.py '
+                         '(the interface check needs it)')
+
+
+class InterfacesRefused(Exception):
+    """The interface check refused (exit 2): the lines were printed; nothing was switched."""
+
+
+def _records(args, root):
+    """The box's installed-interfaces/ folder (kittrial-5bb.618, the PM's Q2): --installed-interfaces, else beside the
+    install root."""
+    chosen = getattr(args, 'installed_interfaces', None)
+    return (Path(chosen).expanduser().resolve() if chosen else root.parent/'installed-interfaces')
+
+
+def _release_interfaces(release):
+    """(raw, document) of a release folder's kit/interfaces.json, or (None, None) for a release built before it."""
+    path = release/'kit'/'interfaces.json'
+    if not path.is_file():
+        return None, None
+    raw = path.read_bytes()
+    return raw, interfaces_manifest.parse(raw)
+
+
+def _component_of(release):
+    """The component named by a release's interfaces.json, or None (none, unreadable, or no companion module): it only
+    decides which record a release that carries none removes."""
+    if release is None or interfaces_manifest is None:
+        return None
+    try:
+        document = _release_interfaces(release)[1]
+    except (OSError, ValueError):
+        return None
+    return document['component'] if document else None
+
+
+def _check_interfaces(release, records, first_release=False, warn_only=False):
+    """Run the interface check of ``release`` against the box; print its lines; raise InterfacesRefused on a refusal
+    unless ``warn_only`` (rollback: the way back stays open, C1). Returns (raw, document, findings)."""
+    _needs_manifest()
+    raw, document = _release_interfaces(release)
+    if document is None:
+        print('This release has no interfaces.json: the interface check was not run.')
+        return None, None, []
+    findings = interfaces_manifest.check(document, interfaces_manifest.load_installed(str(records)), first_release)
+    if warn_only:
+        # The way back is never refused (C1): what would refuse going forward is said as a warning.
+        findings = [(interfaces_manifest.WARN, 'WARNING' + line[len('REFUSED'):]) if level == interfaces_manifest.REFUSE
+                    else (level, line) for level, line in findings]
+    for _, line in findings:
+        print('\n'.join(interfaces_manifest.phone(line)))      # C5: at most 72 characters a line
+    refused = [line for level, line in findings if level == interfaces_manifest.REFUSE]
+    if refused and not warn_only:
+        print('Interfaces: REFUSED (%d). Nothing was switched.' % len(refused))
+        raise InterfacesRefused()
+    return raw, document, findings
+
+
+def _record(records, raw, left, action, build_id, first_release, findings):
+    """After a successful switch: the box's record is the now-current release's interfaces.json (C3), or none when
+    it carries none; the event goes to the log."""
+    if raw is not None:
+        component = interfaces_manifest.write_record(str(records), raw)
+    else:
+        component = left
+        if left:
+            interfaces_manifest.remove_record(str(records), left)
+    interfaces_manifest.log_event(str(records), {
+        'action': action, 'release': build_id, 'component': component, 'first_release': bool(first_release),
+        'findings': [line for _, line in findings]})
+    if first_release:
+        print('Record --first-release in the install checkpoint (logged in %s).' % (records/interfaces_manifest.LOG_NAME))
+
+
 def _installed_manifest(release):
     """The manifest stored in an installed release, as far as this tool reads it.
 
@@ -586,7 +698,7 @@ def _starts_as_installed(release, manifest):
         remove_scratch(scratch)
 
 
-def _switch_to_installed(root, build_id, manifest, compared):
+def _switch_to_installed(root, build_id, manifest, compared, records=None, first_release=False):
     """Make an already installed release the current one (kittrial-5bb.189).
 
     After `rollback` the release that was rolled back FROM is still installed, and `install` of
@@ -599,8 +711,14 @@ def _switch_to_installed(root, build_id, manifest, compared):
     if old == target:
         print('Release %s is already installed and is the current one; nothing was changed.' % build_id)
         return
+    # kittrial-5bb.618 (C1): going forward to an installed release runs the interface check first.
+    records = records if records is not None else root.parent/'installed-interfaces'
+    raw, _, findings = _check_interfaces(root/target, records, first_release)
+    interfaces_manifest.preflight(str(records))
     _starts_as_installed(root/target, manifest)
+    left = _component_of(root/old if old else None)
     _switch(root, old, target)
+    _record(records, raw, left, 'activate', build_id, first_release, findings)
     print('Current release is now %s (it was installed already; %s) source=%s previous=%s'
           % (build_id, compared, manifest.get('source_commit'), old or 'none'))
     print(RESTART)
@@ -626,8 +744,10 @@ def install(args):
             raise ValueError('Release ID already installed, and what is installed under it is not this archive '
                              '(the manifests differ, or the installed release is incomplete). A different build '
                              'needs a build id of its own')
-        _switch_to_installed(root, manifest['build_id'], manifest, 'its manifest is this archive\'s')
+        _switch_to_installed(root, manifest['build_id'], manifest, 'its manifest is this archive\'s',
+                             _records(args, root), args.first_release)
         return
+    records = _records(args, root)
     staged = Path(tempfile.mkdtemp(prefix='.office-release-', dir=str(releases)))
     try:
         safe_extract(contents['source.tar'], staged/'kit')
@@ -640,13 +760,18 @@ def install(args):
             raise ValueError('Bundled interpreter must be Python 3.10 or newer')
         # bd and dolt must start on THIS host before anything is switched (kittrial-5bb.161).
         start_vendored(staged/'kit', staged/'.start-check')
+        # kittrial-5bb.618: the interface check, and a writable record folder, before anything is switched (C3).
+        raw, _, findings = _check_interfaces(staged, records, args.first_release)
+        interfaces_manifest.preflight(str(records))
         (staged/'manifest.json').write_bytes(contents['manifest.json'])
         os.rename(str(staged), str(final))
     except BaseException:
         shutil.rmtree(str(staged), ignore_errors=True)
         raise
     old = _current(root, 'current')
+    left = _component_of(root/old if old else None)
     _switch(root, old, 'releases/'+manifest['build_id'])
+    _record(records, raw, left, 'install', manifest['build_id'], args.first_release, findings)
     print('Installed %s source=%s previous=%s' % (manifest['build_id'],
                                                   manifest.get('source_commit'), old or 'none'))
     print(RESTART)
@@ -664,7 +789,8 @@ def activate(args):
     if manifest.get('build_id') != args.release:
         raise ValueError('The release installed under %s says it is %s' % (args.release, manifest.get('build_id')))
     _switch_to_installed(root, args.release, manifest,
-                         'not compared with an archive: `install` of its archive does that')
+                         'not compared with an archive: `install` of its archive does that',
+                         _records(args, root), args.first_release)
 
 
 def rollback(args):
@@ -682,10 +808,21 @@ def rollback(args):
                          'the release to go back to is not recorded. Nothing was changed. Installed: %s. Make the '
                          'one you want the current release with `activate --release ID`, or install its archive '
                          'again' % (current, ', '.join(installed)))
+    records = _records(args, root)
+    left = _component_of(root/current if current else None)
+    # kittrial-5bb.618 r3 (GLM N-4, C3): `current` first, then the record, then `previous`. Interrupted after the
+    # first link, the record is written next; interrupted at `previous`, the record already names what `current`
+    # names (and previous == current, which this command refuses with its sentence until activate repairs it).
     _link(root, 'current', prior)
+    print('Current release is now ' + prior)
+    # (C1, C3): the check is re-run and only warns; the record follows the release gone back to.
+    try:
+        raw, _, findings = _check_interfaces(root/prior, records, warn_only=True)
+        _record(records, raw, left, 'rollback', prior.rpartition('/')[2], False, findings)
+    except (OSError, ValueError) as error:          # ManifestError is a ValueError; so is a missing companion
+        print('WARNING: the installed-interfaces record was not updated: %s' % error)
     if current:
         _link(root, 'previous', current)
-    print('Current release is now ' + prior)
     print('Restart the supervised service after rollback; running processes must not mix revisions.')
     if current:
         # The release that was left is still installed (kittrial-5bb.189).
@@ -714,6 +851,36 @@ def verify(args):
         print('%s starts on this host: %s' % (name, (said[name].split('\n') or [''])[0][:120]))
 
 
+def check_interfaces(args):
+    """kittrial-5bb.618 (Q3): the install check alone, for any component's release. Never runs vectors; writes
+    nothing. Exit 0 (passes, perhaps with warnings) or 2 (refused)."""
+    _needs_manifest()
+    document = interfaces_manifest.parse(Path(args.release).read_bytes())
+    findings = interfaces_manifest.check(document, interfaces_manifest.load_installed(args.installed),
+                                         args.first_release)
+    for _, line in findings:
+        print('\n'.join(interfaces_manifest.phone(line)))      # C5: at most 72 characters a line
+    refused = [line for level, line in findings if level == interfaces_manifest.REFUSE]
+    print('Interfaces: REFUSED (%d).' % len(refused) if refused else
+          'Interfaces: passes%s.' % (' with %d warning(s)' % len(findings) if findings else ''))
+    if refused:
+        raise InterfacesRefused()
+
+
+def register_installed(args):
+    """kittrial-5bb.618 (Q2): once, for a box that holds a component installed without a record (e.g. refdata RC 7)."""
+    _needs_manifest()
+    raw = Path(args.interfaces).read_bytes()
+    document = interfaces_manifest.parse(raw)
+    if (Path(args.installed)/(document['component'] + '.json')).exists():
+        raise ValueError('%s already has a record; its installer keeps it' % document['component'])
+    interfaces_manifest.write_record(args.installed, raw)
+    interfaces_manifest.log_event(args.installed, {'action': 'register-installed', 'component': document['component'],
+                                                   'release': document['release']})
+    print('Recorded %s (release %s) in %s. Note it in the install checkpoint.'
+          % (document['component'], document['release'][:12], args.installed))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='action')
@@ -731,20 +898,45 @@ def main(argv=None):
                                           'for RHEL 8); the build refuses a bundled binary that needs a newer one')
     a.add_argument('--no-run-check', action='store_true',
                    help='do not start bd and dolt on the build host (only for a build host that cannot run them)')
+    a.add_argument('--register-snapshot', required=True,
+                   help='a saved register snapshot: {"schema_version": 1, "items": [interface get KEY --json, ...]}')
+    previous = a.add_mutually_exclusive_group(required=True)
+    previous.add_argument('--previous-interfaces', help="the previous candidate's interfaces.json (provides never "
+                                                         "regress unless retired)")
+    previous.add_argument('--no-previous-candidate', action='store_true', help='this is the first candidate')
+    records_help = "the box's installed-interfaces/ folder (default: beside the install root)"
+    first_help = ('release one only: a consumed interface no installed file names is a warning, not a refusal '
+                  '(record it in the install checkpoint)')
     a = sub.add_parser('install')
     a.add_argument('--archive', required=True)
     a.add_argument('--sha256', required=True)
     a.add_argument('--install-root', required=True)
-    for action in ('rollback', 'verify'):
-        sub.add_parser(action).add_argument('--install-root', required=True)
+    a.add_argument('--installed-interfaces', help=records_help)
+    a.add_argument('--first-release', action='store_true', help=first_help)
+    a = sub.add_parser('rollback')
+    a.add_argument('--install-root', required=True)
+    a.add_argument('--installed-interfaces', help=records_help)
+    sub.add_parser('verify').add_argument('--install-root', required=True)
     a = sub.add_parser('activate', help='switch to a release that is already installed (after a rollback, forward again)')
     a.add_argument('--install-root', required=True)
     a.add_argument('--release', required=True, help='its build id: the folder name under releases/')
+    a.add_argument('--installed-interfaces', help=records_help)
+    a.add_argument('--first-release', action='store_true', help=first_help)
+    a = sub.add_parser('check-interfaces', help="check any component's interfaces.json against the box; never runs "
+                                                "vectors and writes nothing")
+    a.add_argument('--release', required=True, help="the release's interfaces.json")
+    a.add_argument('--installed', required=True, help=records_help)
+    a.add_argument('--first-release', action='store_true', help=first_help)
+    a = sub.add_parser('register-installed', help='once, for a component installed without a record')
+    a.add_argument('--interfaces', required=True, help="the installed release's interfaces.json")
+    a.add_argument('--installed', required=True, help=records_help)
     args = parser.parse_args(argv)
     if not args.action:
-        parser.error('Choose build, install, activate, rollback or verify')
+        parser.error('Choose build, install, activate, rollback, verify, check-interfaces or register-installed')
     try:
-        globals()[args.action](args)
+        globals()[args.action.replace('-', '_')](args)
+    except InterfacesRefused:
+        return 2
     except (OSError, ValueError, subprocess.CalledProcessError, tarfile.TarError) as error:
         print('office-release: %s' % error, file=sys.stderr)
         return 1
