@@ -1026,5 +1026,123 @@ class Slice2R10HttpCounterexampleTests(_WaitingHttpBase):
         self.assertNotIn('snooze_journal_damaged_count', woy_bad)
 
 
+class MeWorkCrossProjectOrderTests(_WaitingHttpBase):
+    """kittrial-5bb.644 r2 (review MUST-1): the three waiting lists of ``/v1/me/work`` are oldest
+    first across the caller's projects, and each page is cut after that sort (the panel's own
+    words, waiting.js: "Oldest first across your projects").
+
+    ``me_work`` reads the projects in the order the service lists them (the order they were
+    created) and concatenates each list in that order. A page cut before the cross-project sort
+    would hold the first project's rows, newest ones included, and drop an older row of a project
+    listed later. Both pins put the OLDER rows in the project listed later."""
+
+    def _second_project(self):
+        """A project created after Alpha, which cora coordinates: listed after it by me_work."""
+        pid = 'beta'
+        self.service.state['projects'][pid] = {'id': pid, 'name': 'Beta', 'archived': False}
+        self.service.state['memberships'][pid] = {
+            self.ids['olive']: 'owner', self.ids['cora']: 'coordinator', self.ids['carl']: 'contributor',
+        }
+        return pid
+
+    def _held_task(self, pid, key, hours_ago, *, wait=True):
+        """A task carl holds in ``pid``, last touched ``hours_ago`` ago.
+
+        With ``wait``: an open wait on the coordinator that started then (over 14 days ago it is
+        served under ``stale``, else under ``items``). Without: no comments at all, so its
+        holder's last activity is its creation, and it is a silent lane once that is 4 h ago.
+        """
+        tid = f'{pid}-{key}'
+        self.backend.state['tasks'][tid] = {
+            'id': tid, 'project_id': pid, 'title': f'{pid} {key}', 'status': 'in_progress',
+            'assignee': self.ids['carl'],
+            'created_at': _iso(self._now_dt() - timedelta(hours=hours_ago)),
+            'updated_at': _iso(self._now_dt() - timedelta(hours=hours_ago)),
+            'comments': [], 'version': 1,
+        }
+        if wait:
+            self._plant_wait(tid, self.ids['carl'], hours_ago=hours_ago, expect_hours=2)
+        return tid
+
+    def _close_fixture_tasks(self):
+        for tid, row in self.backend.state['tasks'].items():
+            if row.get('project_id') == self.project:
+                row['status'] = 'closed'
+
+    def _assert_oldest_first(self, rows, label):
+        starts = [row.get('started_at') or '' for row in rows]
+        self.assertEqual(sorted(starts), starts, f'{label}: not oldest first across projects')
+
+    def test_r2_must1_waiting_lists_are_oldest_first_across_two_projects(self):
+        """Two projects, ages interleaved: the older rows are in the project listed later."""
+        self._close_fixture_tasks()
+        beta = self._second_project()
+        # Open waits under 14 days.
+        self._held_task(self.project, 'w1', 8)
+        self._held_task(beta, 'w1', 20)
+        self._held_task(self.project, 'w2', 2)
+        self._held_task(beta, 'w2', 5)
+        # Silent lanes.
+        self._held_task(self.project, 's1', 10, wait=False)
+        self._held_task(beta, 's1', 30, wait=False)
+        # Waits over 14 days: the stale group.
+        self._held_task(self.project, 't1', 720)
+        self._held_task(beta, 't1', 600)
+        self._held_task(self.project, 't2', 400)
+        self._held_task(beta, 't2', 350)
+
+        me = self.request('GET', '/v1/me/work', token=self.cora)
+        self.assertEqual(200, me.status, me.data)
+        woy = me.data['waiting_on_you']
+        self.assertEqual((4, 2, 4, 0, 0), (    # 4 open waits in all: 2 in each project
+            woy['total'], woy['silent_lanes_count'], woy['stale_waits_count'],
+            woy['unreadable_count'], len(woy.get('unavailable') or []),
+        ), woy)
+        alpha = self.project
+        self.assertEqual([f'beta-w1', f'{alpha}-w1', f'beta-w2', f'{alpha}-w2'],
+                         [w['task'] for w in woy['items']])
+        self.assertEqual(['beta-s1', f'{alpha}-s1'], [s['task'] for s in woy['silent']])
+        self.assertEqual([f'{alpha}-t1', 'beta-t1', f'{alpha}-t2', 'beta-t2'],
+                         [t['task'] for t in woy['stale']])
+        for label, rows in (('items', woy['items']), ('silent', woy['silent']), ('stale', woy['stale'])):
+            self._assert_oldest_first(rows, label)
+        self.assertFalse(woy.get('truncated'), woy)
+
+    def test_r2_must1_pages_are_cut_after_the_cross_project_sort(self):
+        """Over the page: 120 rows per list, the 60 older ones in the project listed later. The
+        page of 100 holds the 100 oldest rows, so the 20 newest (all of the first project) are
+        the ones left out."""
+        self._close_fixture_tasks()
+        beta = self._second_project()
+        alpha = self.project
+        # One minute apart, so no two rows share a start and the order is exact.
+        for i in range(60):
+            self._held_task(alpha, 'w%02d' % i, 10 + i / 60)
+            self._held_task(beta, 'w%02d' % i, 20 + i / 60)
+            self._held_task(alpha, 's%02d' % i, 10 + i / 60, wait=False)
+            self._held_task(beta, 's%02d' % i, 30 + i / 60, wait=False)
+            self._held_task(alpha, 't%02d' % i, 350 + i / 60)
+            self._held_task(beta, 't%02d' % i, 400 + i / 60)
+
+        def page(prefix):
+            # Oldest first: the later project's 60 (the larger i, the older), then the first
+            # project's 40 oldest.
+            return [f'beta-{prefix}%02d' % i for i in range(59, -1, -1)] + \
+                   [f'{alpha}-{prefix}%02d' % i for i in range(59, 19, -1)]
+
+        me = self.request('GET', '/v1/me/work', token=self.cora)
+        self.assertEqual(200, me.status, me.data)
+        self.assertTrue(me.data.get('truncated'), 'over the page: the read is truncated')
+        woy = me.data['waiting_on_you']
+        self.assertEqual((120, 120, 120), (
+            woy['total'], woy['silent_lanes_count'], woy['stale_waits_count']), woy)
+        self.assertTrue(woy.get('truncated'), woy)
+        for label, prefix in (('items', 'w'), ('silent', 's'), ('stale', 't')):
+            rows = woy[label]
+            self.assertEqual(100, len(rows), label)
+            self.assertEqual(page(prefix), [row['task'] for row in rows], label)
+            self._assert_oldest_first(rows, label)
+
+
 if __name__ == '__main__':
     unittest.main()

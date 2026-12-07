@@ -481,12 +481,12 @@ export async function waitingPage(ctx, { pid }) {
           u.reason ? h('div', { class: 'small muted' }, u.reason) : null)))
       : null;
 
-    // kittrial-5bb.644 G4: tasks whose holder declared 'no-wait' (counted, never listed as open or silent).
+    // kittrial-5bb.644 G4: tasks with the label 'no-wait', set by a coordinator or owner (counted, never listed as open or silent).
     const noWaitSection = (noWaitCount > 0 && noWaitTasks.length)
       ? h('details', { class: 'fold', 'data-section': 'no-wait-tasks' },
         h('summary', null, 'No-wait tasks ', h('span', { class: 'nav-count', 'data-no-wait-count': String(noWaitCount) }, String(noWaitCount))),
         h('div', { class: 'fold-body small muted' },
-          'The holder declared no wait on these tasks (label no-wait); they are counted here, not as open or silent.',
+          'A coordinator or owner set no wait on these tasks (label no-wait); they are counted here, not as open or silent.',
           h('div', { class: 'chips' }, noWaitTasks.map((t) => h('a', { class: 'chip plain', href: ctx.href(`/p/${pid}/t/${t}`) }, t)))))
       : null;
 

@@ -266,14 +266,14 @@ waits addressed to a named actor directly, and it does not carry the quiet lanes
 `--on-me` adds.
 
 **What ends a wait.** A task in a terminal status - `closed`, `done`, `deferred`,
-`cancelled` or `tombstone` (the escalation config's `terminal_statuses` may add
-statuses; `closed` is always one) - has no open wait and no quiet lane; its
+`cancelled` or `tombstone` (the escalation config's `terminal_statuses` replaces
+the list; `closed` is always one) - has no open wait and no quiet lane; its
 unanswered question counts in `waiting --metrics` as closed unanswered and the list
 shows nothing, so close finished work. A passed integration ends a wait declared
 before it (nobody has to answer a question about work that is done); a wait declared
 again after it stays, with its first since. The exact label `no-wait` on a task opts
-it out of open waits and of the quiet lane: a coordinator sets it on a task whose
-waiting should page nobody (a carrier, or a question answered out of band), its
+it out of open waits and of the quiet lane: a coordinator or owner sets it on a task
+whose waiting should page nobody (a carrier, or a question answered out of band), its
 trailing wait ends `superseded` in the metrics, and the reads count it in
 `no_wait_count` (`no_wait_tasks` with `--json`). Near-misses such as `no wait`,
 `No-Wait` or `no-waiting` do not count.

@@ -18231,6 +18231,13 @@ class ApiHandler(BaseHTTPRequestHandler):
                                 settings[project['id']], True)
                         to_review.append(row)
         waiting_projects_truncated = len(projects) > ME_WORK_MAX_PROJECTS
+        # Oldest first across the caller's projects (the panel's own words, waiting.js), and the
+        # page cut AFTER that sort: the rows arrive grouped by project, in the order the projects
+        # are listed, so a page cut first would keep an earlier project's newer rows and drop an
+        # older row of a project listed later (kittrial-5bb.644 r2, review MUST-1).
+        waiting_items.sort(key=lambda w: (w.get('started_at') or '', w.get('project') or '', w.get('task') or '', w.get('episode_id') or ''))
+        waiting_silent.sort(key=lambda s: (s.get('started_at') or '', s.get('project') or '', s.get('task') or '', s.get('episode_id') or ''))
+        waiting_stale.sort(key=lambda t: (t.get('started_at') or '', t.get('project') or '', t.get('task') or '', t.get('episode_id') or ''))
         waiting_items_page = waiting_items[:MAX_PAGE]
         waiting_silent_page = waiting_silent[:MAX_PAGE]
         waiting_stale_page = waiting_stale[:MAX_PAGE]
@@ -18266,9 +18273,6 @@ class ApiHandler(BaseHTTPRequestHandler):
             self._agent_prompt_projects(agent, principal, classified, settings),
             generated_at, server)
             for agent in agents if agent.get('owner') == principal.user_id]
-        waiting_items.sort(key=lambda w: (w.get('started_at') or '', w.get('project') or '', w.get('task') or '', w.get('episode_id') or ''))
-        waiting_silent.sort(key=lambda s: (s.get('started_at') or '', s.get('project') or '', s.get('task') or '', s.get('episode_id') or ''))
-        waiting_stale.sort(key=lambda t: (t.get('started_at') or '', t.get('project') or '', t.get('task') or '', t.get('episode_id') or ''))
         waiting_partial = bool(
             waiting_unavailable
             or waiting_totals.get('journal_incomplete')
@@ -18286,8 +18290,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             'unreadable_count': waiting_totals['unreadable_count'],
             'stale_waits_count': waiting_totals['stale_waits_count'],
             'unreadable_tasks_count': waiting_totals['unreadable_tasks_count'],
-            'items': waiting_items[:MAX_PAGE],
-            'silent': waiting_silent[:MAX_PAGE],
+            'items': waiting_items_page,
+            'silent': waiting_silent_page,
             'stale': waiting_stale_page,
             'unavailable': waiting_unavailable,
             'partial': waiting_partial,

@@ -1069,7 +1069,7 @@ class WaitsUnreadable613Tests(unittest.TestCase):
             (
                 '4C-control-chars-and-secret-raw-value',
                 't-4c',
-                {'id': 'x\n' + 'y' * 300, 'author': OTHER, 'text': 'note', 'created_at': 'secret‮rawval'},
+                {'id': 'x\n' + 'y' * 300, 'author': OTHER, 'text': 'note', 'created_at': 'secret\u202erawval'},
                 None,
                 'secret',
             ),
