@@ -1093,5 +1093,67 @@ class HostLookupResilienceTests(unittest.TestCase):
         self.assertEqual([], res['items'])
 
 
+@unittest.skipIf(endpoint is None, 'endpoint imports fcntl (POSIX-only)')
+class LookupEndpointGateTests(unittest.TestCase):
+    """r3 authorization gates: both `lookup` and `lookup-sources` are gated by key_projects and key_principal."""
+
+    def setUp(self):
+        scratch = TemporaryDirectory(prefix='lookup-gate-', dir=os.environ.get('TMPDIR'))
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        for project in ('alpha', 'beta'):
+            path = self.root / 'projects' / project
+            (path / '.beads').mkdir(parents=True)
+            (path / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
+            (path / '.sessions.json').write_text(json.dumps({
+                'schema_version': 1, 'records': {},
+                'owners': {'actor-' + project: 'lane:' + project},
+            }), encoding='utf-8')
+
+    def test_lookup_is_refused_by_bound_key_principal_gate_before_host_notes(self):
+        reached = AssertionError('lookup reached host_notes or subprocess past key_principal_refusal')
+        for bad_actor in ('actor-beta', 'legacy-unowned', ''):
+            with self.subTest(actor=bad_actor), \
+                    patch.object(host_notes, 'authorize', side_effect=reached), \
+                    patch.object(host_notes, 'call', side_effect=reached), \
+                    patch.object(subprocess, 'run', side_effect=reached):
+                req = {'project': 'alpha', 'actor': bad_actor, 'action': 'lookup',
+                       'args': ['--q', 'venue'], 'attachments': {}}
+                with self.assertRaises(ValueError) as caught:
+                    endpoint.execute(self.root, req, key_projects=frozenset({'alpha'}), key_principal='lane:alpha')
+                self.assertIn('bound to principal lane:alpha', str(caught.exception))
+
+    def test_lookup_is_refused_by_bound_key_project_gate_before_project_read(self):
+        reached = AssertionError('lookup reached project_dir or host_notes past key_project_refusal')
+        with patch.object(endpoint, 'project_dir', side_effect=reached), \
+                patch.object(host_notes, 'authorize', side_effect=reached), \
+                patch.object(host_notes, 'call', side_effect=reached):
+            for foreign in ('beta', 'gamma', '', None):
+                with self.subTest(project=foreign), self.assertRaises(ValueError) as caught:
+                    endpoint.execute(self.root, {'project': foreign, 'actor': 'actor-alpha',
+                                                 'action': 'lookup', 'args': ['--q', 'venue']},
+                                     key_projects=frozenset({'alpha'}))
+                self.assertEqual('Unknown/uninitialized project', str(caught.exception))
+
+    def test_lookup_sources_is_refused_structurally_for_bound_key_principal(self):
+        reached = AssertionError('lookup-sources reached project_dir past SERVICE_ONLY_ACTIONS')
+        with patch.object(endpoint, 'project_dir', side_effect=reached):
+            with self.assertRaises(ValueError) as caught:
+                endpoint.execute(self.root, {'project': 'alpha', 'actor': 'actor-alpha',
+                                             'action': 'lookup-sources', 'args': ['decision']},
+                                 key_principal='lane:alpha')
+            self.assertEqual('lookup-sources is available only to the web service', str(caught.exception))
+
+    def test_lookup_sources_is_refused_structurally_for_bound_key_project(self):
+        reached = AssertionError('lookup-sources reached project_dir past key_project_refusal')
+        with patch.object(endpoint, 'project_dir', side_effect=reached):
+            for project in ('alpha', 'beta', 'Not A Name', None):
+                with self.subTest(project=project), self.assertRaises(ValueError) as caught:
+                    endpoint.execute(self.root, {'project': project, 'actor': 'actor-alpha',
+                                                 'action': 'lookup-sources', 'args': ['decision']},
+                                     key_projects=frozenset({'alpha'}))
+                self.assertEqual('lookup-sources is available only to the web service', str(caught.exception))
+
+
 if __name__ == '__main__':
     unittest.main()
