@@ -11398,6 +11398,11 @@ def _main():
     a.add_argument('operation',choices=('enroll','revoke'));a.add_argument('project')
     a.add_argument('--principal',required=True);a.add_argument('--actor',required=True)
     a.add_argument('--approved-by');a.add_argument('--approval')
+    a=sub.add_parser('lookup-metrics',help='record or report durable weekly repeated-question metrics for a project')
+    a.add_argument('operation',choices=('record','report'));a.add_argument('project')
+    a.add_argument('--file',default=None);a.add_argument('--stdin',action='store_true')
+    a.add_argument('--week',default=None);a.add_argument('--cohort',default=None)
+    a.add_argument('--rollout',action='append',default=None)
     a=sub.add_parser('delegation-record',help='grant, narrow or revoke a delegation of a decision right (operator allowlist, host journal)')
     a.add_argument('--project',required=True);a.add_argument('--actor',required=True);a.add_argument('--file',required=True)
     a=sub.add_parser('decision-attest',help="attest a decision's exact text (operator allowlist, host journal)")
@@ -12139,6 +12144,17 @@ def _main():
         from host_notes import enroll
         print(json.dumps(enroll(root,args.project,args.principal,args.actor,approved_by=args.approved_by,
                                 approval=args.approval,revoke=args.operation=='revoke',scope=args.scope)))
+    elif args.command=='lookup-metrics':
+        import lookup_metrics
+        path=project_dir(root,args.project)
+        if not (path/'.beads/metadata.json').is_file():raise ValueError('Unknown/uninitialized project')
+        if args.operation=='record':
+            out=lookup_metrics.run_cli_record(path,file_path=args.file,use_stdin=args.stdin)
+        else:
+            if not args.week or not args.cohort:
+                raise ValueError('lookup-metrics report requires --week and --cohort')
+            out=lookup_metrics.report_durable(path,args.week,cohort=args.cohort,rollout_weeks=args.rollout)
+        print(json.dumps(out,ensure_ascii=False))
     elif args.command=='delegation-record':
         # The installation operator's host route for a delegation (kittrial-5bb.407); the
         # SAME delegations.apply the web route and `coordinator delegation-record` call, under

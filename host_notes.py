@@ -536,7 +536,17 @@ class Manager:
         def bounded_run(argv, max_bytes, timeout):
             return native.run_bounded(native.argv(self.root, path, actor, argv),
                                       environment(self.root), max_bytes, timeout=timeout)
-        return lookup_sources.read(path, project, run=bounded_run, state=self.service.state,
+        with self.service.store.lock:
+            state_snapshot = {
+                key: dict(self.service.state.get(key) or {})
+                for key in ('users', 'projects', 'memberships', 'agents', 'credentials', 'sessions')
+            }
+            if isinstance(state_snapshot.get('memberships'), dict):
+                state_snapshot['memberships'] = {
+                    pid: dict(members) if isinstance(members, dict) else members
+                    for pid, members in state_snapshot['memberships'].items()
+                }
+        return lookup_sources.read(path, project, run=bounded_run, state=state_snapshot,
                                    operators=operators, kinds=kinds)
 
     def lookup(self, request):

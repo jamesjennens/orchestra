@@ -3624,18 +3624,29 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                 return refused(error)
     if action=='lookup-sources':
         import lookup_sources
-        from http_authority import CAP_READ, read_state
+        from http_authority import AuthorityDenied, CAP_READ, read_state
         args=request.get('args',[])
-        if not verified_web_authority(request,authority_config,CAP_READ,name):
-            return {'returncode':2,'stdout':'','stderr':'Verified read authority required in this project\n','lookup_status':403}
+        def _require_read_authority():
+            try:
+                if not verified_web_authority(request,authority_config,CAP_READ,name):
+                    return {'returncode':2,'stdout':'','stderr':'Verified read authority required in this project\n','lookup_status':403}
+            except AuthorityDenied as error:
+                return {'returncode':2,'stdout':'','stderr':str(error)+'\n','lookup_status':error.status}
+            return None
+        denied=_require_read_authority()
+        if denied is not None:
+            return denied
         if not isinstance(args,list) or not args or any(k not in lookup_sources.KINDS for k in args) or len(set(args))!=len(args):
             return {'returncode':2,'stdout':'','stderr':'Select the decision or requirement lookup sources\n','lookup_status':422}
         def bounded_run(argv,max_bytes,timeout):
             return native.run_bounded(native.argv(root,path,actor,argv),environment(root),max_bytes,timeout=timeout)
-        with held_coordination_lock(path,shared=True):
-            answer=lookup_sources.read(path,name,run=bounded_run,
-                                       state=read_state(authority_config.store),
-                                       operators=configured_operators(root),kinds=tuple(args))
+        # Export and receipt scan run outside the project coordination lock; re-check live authority post-read.
+        answer=lookup_sources.read(path,name,run=bounded_run,
+                                   state=read_state(authority_config.store),
+                                   operators=configured_operators(root),kinds=tuple(args))
+        denied=_require_read_authority()
+        if denied is not None:
+            return denied
         return {'returncode':0,'stdout':json.dumps(answer,ensure_ascii=False)+'\n','stderr':''}
     if action=='decision-attest':
         # An author's attestation of a decision row's exact text (kittrial-5bb.454 r2). `read` is for any member; `attest`
