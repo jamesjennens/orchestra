@@ -684,12 +684,17 @@ class EndpointAttentionTests(fixes.EndpointCase):
         self.assertEqual(granted.status, 200, granted.data)
         self.assertTrue(self.service.agent_approves(self.agent_id, self.project))
         worker_tokens = []
+        osprey = None
+        osprey_token = None
         for name in ('Merlin', 'Osprey'):
             made = self.request('POST', '/v1/agents',
                                 {'name': name, 'working_directory': '/home/alex/' + name,
                                  'projects': projects, 'role': 'worker'}, token=self.people['alex'])
             self.assertEqual(made.status, 201, made.data)
             worker_tokens.append(made.data['credential']['secret'])
+            if name == 'Osprey':
+                osprey = made.data['agent']['id']
+                osprey_token = made.data['credential']['secret']
 
         credentials = CredentialStore(self.service.state['credentials'])
         # Count credential lookups independently of the session's whole-state save.
@@ -734,6 +739,38 @@ class EndpointAttentionTests(fixes.EndpointCase):
         reviewer = next(item for item in reply.data['items'] if item['id'] == self.agent_id)
         self.assertEqual(1, reviewer['attention']['counts']['to_review'])
         self.assertEqual(credentials.scans, 1, 'credential store scans with an approval hint')
+
+        # Revoking a worker's last credential must keep roster credential scans bounded to 1
+        # (no extra per-dead-worker credential table scan in wake status derivation).
+        wake_post = self.request('POST', '/v1/agents/me/wake-status', {
+            'client_kind': 'vscode-bridge',
+            'bridge_version': '0.14.17',
+            'watching': True,
+            'on_work': 'submit',
+            'max_wakes_per_hour': 12,
+            'poll_seconds': 20,
+            'status': 'awake',
+            'reason': None,
+            'last_wake_at': None,
+            'last_wake_fp': None,
+            'last_tool_at': None,
+        }, token=osprey_token)
+        self.assertEqual(wake_post.status, 200, wake_post.data)
+        osprey_card = next(item for item in reply.data['items'] if item['id'] == osprey)
+        for cred in osprey_card['credentials']:
+            rev = self.request('POST', '/v1/agents/%s/credentials/%s/revoke' % (osprey, cred['id']),
+                               {}, token=self.people['alex'])
+            self.assertIn(rev.status, (200, 204), rev.data)
+        credentials_after = CredentialStore(self.service.state['credentials'])
+        with patch.dict(self.service.state, {'credentials': credentials_after}), \
+                patch.object(self.store, 'save_soon', return_value=True):
+            reply_after = self.request('GET', '/v1/agents?limit=20', token=self.people['alex'])
+        self.assertEqual((reply_after.status, reply_after.data['total']), (200, 3), reply_after.data)
+        dead_card = next(item for item in reply_after.data['items'] if item['id'] == osprey)
+        self.assertTrue(all(not c['working'] for c in dead_card['credentials']))
+        self.assertEqual(dead_card['wake']['wake_state'], 'not-awake')
+        self.assertEqual(dead_card['wake']['wake_reason'], 'no-working-credential')
+        self.assertLessEqual(credentials_after.scans, 1)
 
     def test_agents_page_bounds_worker_attribution_scans(self):
         alex, blair = self.people['alex'], self.people['blair']
@@ -1004,6 +1041,39 @@ class EndpointAttentionTests(fixes.EndpointCase):
         self.assertIs(credentials[credential], False)
         self.assertEqual(1, sum(credentials.values()))
         self.assertEqual([], card['scopes_differ'])
+
+    def test_paged_roster_key_rotation_stays_awake_consistently(self):
+        """r10/r11 PM-2 / R1: key rotation (1 -> 2 -> 1) right after _roster_credential_ids stays awake consistently."""
+        owner = self.service.authenticate(self.people['alex'])
+        wake_post = self.request('POST', '/v1/agents/me/wake-status', {
+            'client_kind': 'vscode-bridge', 'bridge_version': '0.14.17',
+            'watching': True, 'on_work': 'submit', 'max_wakes_per_hour': 12,
+            'poll_seconds': 20, 'status': 'awake',
+        }, token=self.secret)
+        self.assertEqual(200, wake_post.status, wake_post.data)
+        before = self.request('GET', '/v1/agents?limit=1', token=self.people['alex'])
+        self.assertEqual(200, before.status, before.data)
+        old_cid = before.data['items'][0]['credentials'][0]['id']
+        grouped = self.service._roster_credential_ids
+        rotated = [False]
+
+        def rotate_after_grouping(agents, **kwargs):
+            by_agent = grouped(agents, **kwargs)
+            if not rotated[0]:
+                rotated[0] = True
+                self.service.issue_agent_credential(owner, self.agent_id,
+                                                    scopes=['tasks', 'checkpoints', 'reviews', 'feedback'])
+                self.service.revoke_agent_credential(owner, self.agent_id, old_cid)
+            return by_agent
+
+        with patch.object(self.service, '_roster_credential_ids', side_effect=rotate_after_grouping):
+            answer = self.request('GET', '/v1/agents?limit=1', token=self.people['alex'])
+        self.assertEqual(200, answer.status, answer.data)
+        self.assertTrue(rotated[0])
+        card = answer.data['items'][0]
+        self.assertTrue(any(c['working'] for c in card['credentials']), card['credentials'])
+        self.assertEqual('awake', card['wake']['wake_state'], card['wake'])
+        self.assertIsNone(card['wake']['wake_reason'])
 
     def test_paged_success_discards_work_if_membership_ends_during_read(self):
         self.claim(self.tasks[0])
