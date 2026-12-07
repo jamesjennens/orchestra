@@ -189,6 +189,7 @@ class NoUnguardedParseTests(unittest.TestCase):
     ALLOWED = {
         'activity.py': (2, "the tracker export, and a cursor file on the caller's own machine"),
         'admin.py': (25, 'bd output and host files whose validators or callers preserve their established error classifications'),
+        'agent_scores.py': (1, 'the bd comments-add receipt; record comments and the scores cache use the guard'),
         'bootstrap.py': (2, 'bd output on the host'),
         'bd_refusals.py': (1, "bd's own answer to one command; it catches RecursionError itself"),
         'briefing.py': (1, 'bd comment-write receipt; history snapshots use the guard'),
@@ -369,6 +370,10 @@ class NoUnguardedParseTests(unittest.TestCase):
             'review_recommendations.py': 2, 'review_workflow.py': 5,
             'wait_snooze.py': 3,
             'waits.py': 3,  # kittrial-5bb.598 Slice 1: review comment payload, .escalation-config.json, .wait-escalations ledger
+            # agent_scores.py (kittrial-5bb.650.4): every record comment the fold reads (other
+            # people's text, skipped when it does not parse), then the scores cache file's header
+            # line and body: a planted or deeply nested one reads as no cache, never a traceback.
+            'agent_scores.py': 3,
             'work.py': 1, 'worker_gate.py': 1})
 
     def test_the_parsers_that_do_not_call_it_directly_reach_it(self):

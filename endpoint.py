@@ -45,7 +45,7 @@ from reserved_comments import (attachment_value_refusal, bd_flag_value_slots, bd
                                is_merge_slot_id, shown_token, write_targets, MERGE_SLOT_LABEL, MERGE_SLOT_SUFFIX,
                                reserved_label_in_args, refuse_http_actor, status_change_targets, title_change_targets,
                                unresolved_bd_flags)
-from http_authority import AuthorityConfig, NativeRunner, CAP_APPROVE, CAP_COORDINATE, CAP_PROJECT_ADMIN, CAP_RECORDS, verified_web_authority, block_mismatch_denial, required_capability, descriptor_actor_denial, http_actor_denial, is_mutating_invocation, journal_path, run_guarded, stamp_write
+from http_authority import AuthorityConfig, NativeRunner, CAP_APPROVE, CAP_COORDINATE, CAP_PROJECT_ADMIN, CAP_READ, CAP_RECORDS, verified_web_authority, block_mismatch_denial, required_capability, descriptor_actor_denial, http_actor_denial, is_mutating_invocation, journal_path, run_guarded, stamp_write, coordinate_holder, descriptor_clock
 
 #: One warning per line on stderr (kittrial-5bb.197 review request 01a12894, item 6):
 #: the configuration warnings and the native warnings are collected in one list, and
@@ -1068,6 +1068,41 @@ def key_project_refusal(request,key_projects):
     if not isinstance(project,str) or project not in key_projects:
         raise ValueError('Unknown/uninitialized project')
 
+def scores_own_actors(request, path, actor, authority_config, key_principal, lanes_owners):
+    """The lane identities a scores read under scope ``own`` folds besides ``actor``, or ``None``.
+
+    Request data never widens the fold (kittrial-5bb.650.4 Slice 1 review, item 1). On the
+    bound-key route the set is derived HERE from the project's session registry: every actor
+    bound to the key's principal, plus the actor itself (should the registry not read as an
+    actor -> principal map, the actor alone; a registry damaged outright refuses the key
+    earlier, in :func:`key_principal_refusal`). That derivation comes first and does not
+    depend on the request carrying an own list at all: the ordinary client sends none (Slice
+    1 r2 review, item 1), and the read folds the whole principal either way. On the web route
+    the service sends the set it computed (the caller's registered agents); it is taken only
+    under a live ``read`` descriptor for this exact project, and without one the caller's own
+    lane alone is folded.
+    """
+    if key_principal is not None:
+        try:
+            registry = lanes_owners() if callable(lanes_owners) else dict(lanes_owners or {})
+        except Exception:
+            registry = {}
+        mine = {name for name, principal in registry.items()
+                if isinstance(name, str) and name and principal == key_principal}
+        mine.add(actor)
+        return sorted(mine)
+    listed = request.get('own_actors') if isinstance(request, dict) else None
+    if not isinstance(listed, list):
+        return None
+    if authority_config is None:
+        return None
+    try:
+        verified = verified_web_authority(request, authority_config, CAP_READ, path.name)
+    except Exception:
+        verified = False
+    return [x for x in listed if isinstance(x, str)] if verified else None
+
+
 def _ssh_snooze_identity(actor,operators,key_principal,owners=None):
     """Verify SSH waiting-snooze authority and return ``(verified_actor, verified_principal)``.
 
@@ -1341,6 +1376,8 @@ READ_ONLY_ACTIONS={
     # kittrial-5bb.598 Slice 1/2: waiting reads take SHARED lock; waiting snooze takes EXCLUSIVE lock.
     'waiting':lambda args,operation:not (isinstance(args,list) and bool(args) and args[0]=='snooze'),
     'find':_read_only_always,
+    # kittrial-5bb.650.4 Slice 1: agent scores read takes SHARED lock; assess/void writes take EXCLUSIVE lock.
+    'scores':lambda args,operation:not args or args[0] not in ('assess','void'),
     'bd':lambda args,operation:not is_mutating_invocation(args),
     # The integration check (kittrial-5bb.374) is a read with no identity: it must never
     # take the project lock exclusively or write.
@@ -1920,7 +1957,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         if authority_config is not None:
             raise ValueError('HTTP find is not implemented; use the host or confined contributor read')
         return find_read(root, path, name, request, key_projects, key_principal)
-    if action in ('handoff','review','work','wait','waiting') and not (action=='waiting' and isinstance(request.get('args'),list) and request.get('args')[:1]==['snooze']):
+    if action in ('handoff','review','work','wait','waiting','scores') and not (action=='waiting' and isinstance(request.get('args'),list) and request.get('args')[:1]==['snooze']):
         from work import execute as work_execute
         args=request.get('args',[])
         if not isinstance(args,list) or any(not isinstance(x,str) or '\0' in x for x in args):raise ValueError('Expected argument list')
@@ -1955,7 +1992,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         registry_rule='coordinator_writes' if rules['coordinator_writes'] else 'independent_approval'
         if rules['coordinator_writes'] or rules['independent_approval']:
             owners=owner_loader(path,registry_rule)
-        elif action=='review':
+        elif action in ('review','scores'):
             # The party rule of attest/hold/release-hold is not switchable
             # (kittrial-5bb.10 review item 2): a review action always carries the lazy
             # map, and a damaged registry is reported by the write ("parties could not
@@ -2004,15 +2041,26 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                 verified_web_authority=verified_web_authority(request,authority_config,CAP_APPROVE,name))
         def work_effect():
             read_context = {}
-            if action in ('work', 'wait', 'waiting') and args[:1] != ['summary']:
-                read_context['comment_authority'] = comment_contact_authority(root,path,operators,authority_config,
-                                                                              state=authority_state)
+            if action in ('work', 'wait', 'waiting', 'scores') and args[:1] != ['summary']:
+                if action != 'scores':
+                    read_context['comment_authority'] = comment_contact_authority(root,path,operators,authority_config,
+                                                                                  state=authority_state)
                 store = authority_config.store if authority_config is not None else (root / 'http-state.json')
                 try:
                     import http_authority
                     # kittrial-5bb.592: a document the caller already parsed (the direct read's) is the read's state
                     # and is not read again; every other read takes the current state from the store.
-                    read_context['authority_state'] = authority_state if authority_state is not None else http_authority.read_state(store)
+                    st_loaded = authority_state if authority_state is not None else http_authority.read_state(store)
+                    read_context['authority_state'] = st_loaded
+                    if action == 'scores' and isinstance(st_loaded, dict):
+                        raw_nudges = (st_loaded.get('nudges') or {}).get(name) if isinstance(st_loaded.get('nudges'), dict) else None
+                        if isinstance(raw_nudges, list):
+                            read_context['nudges'] = [
+                                {'actor': n.get('lane') or n.get('actor'), 'reason': n.get('reason'),
+                                 'created_at': n.get('created_at'), 'project_id': n.get('project_id', name),
+                                 'id': n.get('id')}
+                                for n in raw_nudges if isinstance(n, dict)
+                            ]
                 except (OSError, ValueError, http_authority.AuthorityDenied):
                     read_context['authority_state'] = None
                 read_context['attention_service'] = authority_config is not None and (
@@ -2020,9 +2068,40 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                 if action == 'work' and read_context['attention_service'] and 'attention_now' in request:
                     from lane_state import due_moment
                     read_context['attention_now'] = due_moment(request['attention_now'], 'attention_now')
+                if action == 'scores':
+                    # The own set is decided here (never taken from request data as sent), and the
+                    # roll-up's two transport parameters travel as fields: ``full`` (a whole
+                    # report the caller merges before paging) and ``budget_seconds`` (what is
+                    # left of the caller's work budget for this project's fold).
+                    read_context['own_actors'] = scores_own_actors(request, path, actor, authority_config,
+                                                                   key_principal, lanes_owners)
+                    if isinstance(request, dict):
+                        read_context['full'] = request.get('full') is True
+                        budget = request.get('budget_seconds')
+                        read_context['budget_seconds'] = (float(budget) if isinstance(budget, (int, float))
+                                                           and not isinstance(budget, bool) else None)
+                    # A void by a caller who is not the assessor stands on the LIVE caller (Slice
+                    # 1 r5 review, item 1): decided HERE on the state read above, from the
+                    # descriptor the service sent, as the account of its session or the agent of
+                    # its credential, never from the actor the request names; and the fold judges
+                    # grants on the clock that descriptor carries (item 2), as the service does.
+                    # The descriptor is the service's own only where this endpoint was launched
+                    # with the authority store (``authority_config``: a command-line flag no
+                    # request can set). On the host route the block is the caller's own writing,
+                    # checked by nobody, and is ignored as the kit ignores it elsewhere there
+                    # (Opus's r6 review, r8): it names no holder and carries no clock; the host's
+                    # operators are the host's and the fold runs on the host clock.
+                    trusted = authority_config is not None
+                    read_context['coordinate_holder'] = (
+                        coordinate_holder(read_context['authority_state'], request, name)
+                        if trusted and isinstance(read_context.get('authority_state'), dict)
+                        and isinstance(request, dict) else None)
+                    read_context['authority_clock'] = (
+                        descriptor_clock(request.get('authority') if isinstance(request, dict) else None)
+                        if trusted else (None, None))
             if action == 'review':
                 read_context['comment_authority'] = comment_contact_authority(root,path,operators,authority_config)
-            if action=='review' and authority_config is not None:
+            if action in ('review','scores') and authority_config is not None:
                 try:
                     import http_authority
                     import review_standards
@@ -2030,6 +2109,20 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                     _,active_person,same_party_pair=review_standards._build_state_person_helpers(st,name)
                     auth_desc=request.get('authority') if isinstance(request.get('authority'),dict) else {}
                     uid=auth_desc.get('user_id') if isinstance(auth_desc.get('user_id'),str) else None
+                    cred_id=auth_desc.get('credential_id') if isinstance(auth_desc.get('credential_id'),str) else None
+                    cred_rec=(st.get('credentials') or {}).get(cred_id) if cred_id and isinstance(st,dict) else None
+                    agent_id=cred_rec.get('agent_id') if isinstance(cred_rec,dict) and isinstance(cred_rec.get('agent_id'),str) else None
+                    is_agent_cred=auth_desc.get('via')=='credential' and bool(agent_id)
+                    score_names=[n for n in (actor,uid) if isinstance(n,str) and n]
+                    def _score_same_party(cand):
+                        if not (same_party_pair(actor,cand) or (bool(uid) and same_party_pair(uid,cand))):
+                            return False
+                        if is_agent_cred and isinstance(st,dict):
+                            decision=http_authority.by_agent_approval(
+                                st,name,agent_id,cand,None,time.time(),names=score_names)
+                            if decision.allowed:
+                                return False
+                        return True
                     read_context['standards_context']={
                         'actor_user_id':uid,
                         'actor_owner_person':uid,
@@ -2037,6 +2130,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                         'active_person_checker':active_person,
                         'same_party_pair':same_party_pair,
                         'same_party_with_actor':lambda cand:(same_party_pair(actor,cand) or (bool(uid) and same_party_pair(uid,cand))),
+                        'score_same_party_with_actor':_score_same_party,
                     }
                 except Exception:
                     pass
@@ -4217,6 +4311,7 @@ CONTRIBUTOR_COMMANDS = (
     ('waiting ...', 'open waits, silent lanes and wait metrics, oldest first (--on-me, --all, --role, --metrics)'),
     ('find PHRASE [--kind KIND] [--task TASK] [--state open|all] [--limit N] [--cursor TOKEN] [--json]',
      'bounded, permission-first topic search in this project'),
+    ('scores ...', 'per-lane and per-model agent scores, or record/void a claim check (--days, --lane, --model, --limit, --offset, --json)'),
     ('ready', 'the tasks nobody holds that you may claim'),
     ('files list|get|put ...', "a task's files over SSH: list them, get one by its sha256 into a folder, put one"),
     ('session register|resume|end', 'the actor session the endpoint keeps for you'),
@@ -4275,7 +4370,7 @@ NEAREST_COMMANDS = {'briefing': 'brief TASK', 'workerguide': 'docs worker-guide'
 #: endpoint. The dispatch in main() is written in terms of this tuple, and a test holds every one of
 #: its names to a line of the table, so the help cannot fall behind the commands (kittrial-5bb.283).
 CLIENT_ACTIONS = ('brief','history','checkpoint','onboard','docs','session','handoff','review','delivery','work',
-                  'wait','waiting','find','feedback','requirement','requirements','ref','capability','interface','proposal','guidance',
+                  'wait','waiting','find','scores','feedback','requirement','requirements','ref','capability','interface','proposal','guidance',
                   'standards','coordinator')
 
 

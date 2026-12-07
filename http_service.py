@@ -670,7 +670,7 @@ class InProcessBackend:
               'files.record', 'files.withdraw',
               'standards.put', 'standards.rule-edit', 'standards.draft-propose',
               'standards.draft-decide', 'standards.gate-set', 'standards.commit-record',
-              'standards.waiver-grant')
+              'standards.waiver-grant', 'scores.assessments.add')
     #: Where this service-local backend keeps task files (kittrial-5bb.370): one folder per
     #: project under it. None (the default) means it has no store and the routes answer 501;
     #: a test or a local trial sets it.
@@ -1114,6 +1114,7 @@ class InProcessBackend:
             'feedback.add': self._feedback_add,
             'files.record': self._files_write,
             'files.withdraw': self._files_write,
+            'scores.assessments.add': self._score_assessment_add,
         }.get(route)
         if handler is None:
             raise invalid('Backend route is not implemented for HTTP mapping')
@@ -1606,8 +1607,11 @@ class InProcessBackend:
         return approval_basis_listed(work.help_payload('review'))
 
     def _review_add(self, principal, project_id, payload, *, prelock_git=None, operation_key=None):
+        import agent_scores
         import review_standards
-        payload, std_extracted = review_standards.strip_standards_fields(payload)
+        raw_payload = dict(payload) if isinstance(payload, dict) else {}
+        payload_no_score, _ = agent_scores.strip_score_fields(raw_payload)
+        payload, std_extracted = review_standards.strip_standards_fields(payload_no_score)
         task = self._task(project_id, payload.get('task_id'))
         operation = payload.get('operation')
         if operation not in ('contribute', 'request-changes', 'respond', 'approve', 'recommend'):
@@ -1616,10 +1620,62 @@ class InProcessBackend:
         std_ro = self._standards_store(project_id, writable=False)
         reg_status, _, _ = std_ro.inspect_register_raw()
         contributions = self.state.setdefault('contributions', {}).setdefault(task['id'], [])
+        actor_eff = payload.get('actor') or principal.actor or principal.user_id
+        op_id_eff = payload.get('operation_id') or operation_key or ('inproc-' + secrets.token_hex(8))
+        has_piggyback = (
+            any(k in raw_payload and raw_payload[k] is not None for k in agent_scores.SCORE_TOP_FIELDS)
+            or (isinstance(raw_payload.get('items'), list)
+                and any(isinstance(i, dict) and i.get(agent_scores.CLAIM_TAG) not in (None, False)
+                        for i in raw_payload['items']))
+        )
+        piggyback_assess = None
+        if has_piggyback:
+            if operation not in ('request-changes', 'approve', 'recommend'):
+                raise invalid('Score assessment fields are only supported on request-changes, approve, and recommend')
+            contribs_only = [r for r in contributions if r.get('kind') == 'contribution']
+            cid = payload.get('contribution') or (contribs_only[-1]['id'] if contribs_only else None)
+            subj = next((r for r in contribs_only if r['id'] == cid), None) if cid else None
+            if subj is not None:
+                try:
+                    piggyback_assess = agent_scores.piggyback_assessment_payload(
+                        raw_payload, task['id'], subj['id'], subj['actor'], op_id_eff,
+                        assessor_model=std_extracted.get('declared_model'))
+                except ValueError as err:
+                    raise invalid(str(err)) from None
+        if reg_status == 'none' and std_extracted.get('declared_model') is not None \
+                and operation in agent_scores.REVIEW_OPERATIONS:
+            try:
+                agent_scores.review_model_payload(
+                    task['id'], 'pending-comment', operation, std_extracted['declared_model'],
+                    op_id_eff, declared_tool=std_extracted.get('declared_tool'))
+            except ValueError as err:
+                raise invalid(str(err)) from None
+
+        def _finish_score_siblings(answer, target_comment_id):
+            if not isinstance(answer, dict):
+                return answer
+            if reg_status == 'none' and std_extracted.get('declared_model') is not None \
+                    and operation in agent_scores.REVIEW_OPERATIONS and target_comment_id:
+                rm_payload = agent_scores.review_model_payload(
+                    task['id'], str(target_comment_id), operation, std_extracted['declared_model'],
+                    op_id_eff, declared_tool=std_extracted.get('declared_tool'))
+                answer['review_model'] = self._run_score_comment_write(
+                    principal, project_id, task, actor_eff,
+                    lambda rows, run: agent_scores.execute_review_model(rows, task['id'], actor_eff, rm_payload, run))
+            if piggyback_assess is not None:
+                answer['score_assessment'] = self._run_score_comment_write(
+                    principal, project_id, task, actor_eff,
+                    lambda rows, run: agent_scores.execute_assessment(
+                        rows, task['id'], actor_eff, piggyback_assess, run,
+                        independent_check=self._score_independent_check(principal, project_id, actor_eff)))
+            return answer
+
         if operation == 'recommend':
-            return self._recommend(principal, project_id, task, contributions, payload,
-                                   std_extracted=std_extracted, reg_status=reg_status,
-                                   prelock_git=prelock_git, operation_key=operation_key)
+            rec_ans = self._recommend(principal, project_id, task, contributions, payload,
+                                      std_extracted=std_extracted, reg_status=reg_status,
+                                      prelock_git=prelock_git, operation_key=operation_key)
+            rec_cid = (rec_ans.get('recommendation') or {}).get('id') or rec_ans.get('comment_id')
+            return _finish_score_siblings(rec_ans, rec_cid)
         if operation == 'contribute':
             commit = payload.get('commit')
             base_commit = payload.get('base_commit')
@@ -1765,7 +1821,7 @@ class InProcessBackend:
             if every:
                 answer['warnings'] = open_items_warnings(
                     every, task['id'], '/v1/projects/%s/tasks/%s' % (project_id, task['id']))
-            return answer
+            return _finish_score_siblings(answer, record['id'])
         current = [r for r in contributions if r['kind'] == 'contribution']
         if not current:
             raise conflict('There is no contribution to review')
@@ -2050,7 +2106,7 @@ class InProcessBackend:
                     'Standards gate (warn mode) would have refused in block mode: '
                     + '; '.join(final_so['would_have_refused'])
                 ]
-        return answer
+        return _finish_score_siblings(answer, record['id'])
 
     def _recommend(self, principal, project_id, task, records, payload, *,
                    std_extracted=None, reg_status='none', prelock_git=None, operation_key=None):
@@ -3198,6 +3254,225 @@ class InProcessBackend:
                 'reconciled': bool(result.get('reconciled')),
             }
 
+    def _score_rows(self, project_id):
+        """Canonical task rows with synthesized review/recommendation comments for ``agent_scores``."""
+        import lane_state
+        import review_recommendations
+        import review_workflow
+        rows = []
+        for task in self._project_rows(project_id):
+            tid = task['id']
+            comments = []
+            seq = 0
+            for c in task.get('comments') or ():
+                if isinstance(c, dict):
+                    comments.append((c.get('created_at') or '', seq, dict(c)))
+                    seq += 1
+            for rec in self.state.get('contributions', {}).get(tid, []):
+                if not isinstance(rec, dict):
+                    continue
+                kind = rec.get('kind')
+                op = 'contribute' if kind == 'contribution' else kind
+                if op not in ('contribute', 'request-changes', 'approve', 'respond', 'withdraw'):
+                    continue
+                body = {'schema_version': 1, 'operation': op, 'task': tid,
+                        'operation_id': rec.get('operation_id') or rec.get('id') or ('op-%d' % seq)}
+                if op == 'contribute':
+                    body.update(commit=rec.get('commit') or '', base_commit=rec.get('base_commit') or '',
+                                summary=rec.get('summary') or '', delivery=rec.get('delivery') or {})
+                elif op == 'request-changes':
+                    body.update(contribution=rec.get('contribution_id') or '',
+                                items=list(rec.get('items') or []),
+                                summary=rec.get('summary') or '')
+                elif op == 'approve':
+                    body.update(contribution=rec.get('contribution_id') or '',
+                                summary=rec.get('summary') or '')
+                elif op == 'respond':
+                    body.update(contribution=rec.get('contribution_id') or '',
+                                resolutions=list(rec.get('resolutions') or []))
+                text = review_workflow.PREFIX + json.dumps(body, sort_keys=True, separators=(',', ':'))
+                comments.append((rec.get('created_at') or '', seq,
+                                 {'id': rec['id'], 'author': rec.get('actor') or '',
+                                  'created_at': rec.get('created_at') or '', 'text': text}))
+                seq += 1
+            for rec in self.state.get('recommendations', {}).get(tid, []):
+                if not isinstance(rec, dict):
+                    continue
+                body = {'schema_version': 1, 'operation': 'recommend', 'task': tid,
+                        'operation_id': rec.get('operation_id') or rec.get('id') or ('rec-%d' % seq),
+                        'contribution': rec.get('contribution_id') or '',
+                        'commit': rec.get('commit') or '',
+                        'verdict': rec.get('verdict') or 'approve',
+                        'summary': rec.get('summary') or '',
+                        'items': list(rec.get('items') or [])}
+                text = review_recommendations.PREFIX + json.dumps(body, sort_keys=True, separators=(',', ':'))
+                comments.append((rec.get('created_at') or '', seq,
+                                 {'id': rec['id'], 'author': rec.get('actor') or '',
+                                  'created_at': rec.get('created_at') or '', 'text': text}))
+                seq += 1
+            for cp in self.state.get('checkpoints', {}).get(tid, []):
+                if isinstance(cp, dict) and isinstance(cp.get('lane_state'), dict):
+                    ls = dict(cp['lane_state'])
+                    ls.setdefault('schema_version', 1)
+                    ls.setdefault('task', tid)
+                    text = lane_state.PREFIX + json.dumps(ls, sort_keys=True, separators=(',', ':'))
+                    comments.append((cp.get('created_at') or '', seq,
+                                     {'id': cp.get('id') or ('cp-%d' % seq),
+                                      'author': cp.get('actor') or '',
+                                      'created_at': cp.get('created_at') or '', 'text': text}))
+                    seq += 1
+            comments.sort(key=lambda pair: (pair[0], pair[1]))
+            rows.append(dict(task, issue_type=task.get('issue_type') or 'task',
+                             comments=[c for _, _, c in comments]))
+        return rows
+
+    def _score_independent_check(self, principal, project_id, actor):
+        """Party independence for score assessments, honoring ``agent_approval`` (kittrial-5bb.650.4)."""
+        by_agent = principal is not None and principal.via == 'credential'
+        agent_id = principal.agent_id if by_agent and isinstance(principal.agent_id, str) else ''
+        names = [n for n in (actor, principal.user_id if principal is not None else None) if isinstance(n, str) and n]
+
+        def _independent(left, right):
+            taken = self.service.actor_parties(right, project_id, by_agent)
+            for name in names:
+                if self.service.actor_parties(name, project_id, by_agent) & taken:
+                    if by_agent and agent_id:
+                        _, decision = self.service.by_agent_approval(project_id, agent_id, right, None, names)
+                        if decision.allowed:
+                            return True
+                    return False
+            return True
+        return _independent
+
+    def _run_score_comment_write(self, principal, project_id, task, actor, writer):
+        def run(argv):
+            if argv[:2] == ['comments', 'add'] and len(argv) >= 4:
+                record = dict(id='comment_' + secrets.token_hex(8), issue_id=task['id'], author=actor,
+                              text=argv[3], created_at=now_iso(self.service._now()))
+                task.setdefault('comments', []).append(record)
+                self._event(project_id, task['id'], 'comment', principal, actor)
+                return json.dumps(record)
+            raise ValueError('unexpected native command')
+        rows = self._score_rows(project_id)
+        import agent_scores
+        try:
+            return writer(rows, run)
+        except agent_scores.ScorePermissionError as err:
+            raise forbidden(str(err)) from None
+        except ValueError as err:
+            raise invalid(str(err)) from None
+
+    def _score_coordinators(self, project_id):
+        """Who may void any assessment in ``project_id`` on this backend: the project's owners
+        and coordinators by role, superusers, and the agents whose coordinator grant is in
+        effect now (Slice 1 r5, review item 1). The grant lives in ``coordinator_grants`` and
+        is judged live on both service clocks, as :func:`http_authority.agent_grant_effective`
+        judges a by-agent approval, so a revoked grant, a lowered account or a lapsed
+        credential ends the standing at the next read. A person's standing is judged live the
+        same way, by :func:`http_authority.still_coordinates`: a disabled owner, coordinator or
+        superuser is in no fold (Slice 1 r5 review, item 2). The write path and every read draw
+        the same rule."""
+        import http_authority
+        with self.service.store.lock:
+            state = self.service.state
+            coordinators = set()
+            memberships = (state.get('memberships') or {}).get(project_id) or {}
+            for uid, role in memberships.items():
+                if role in ('owner', 'coordinator') and http_authority.still_coordinates(
+                        state, {'user_id': uid}, project_id):
+                    coordinators.add(uid)
+            for uid, user in (state.get('users') or {}).items():
+                if isinstance(user, dict) and user.get('superuser') and http_authority.still_coordinates(
+                        state, {'user_id': uid}, project_id):
+                    coordinators.add(uid)
+            return coordinators | http_authority.coordinator_grant_holders(
+                state, project_id, self.service._expiry_now(), self.service._raw_now())
+
+    def _score_assessment_add(self, principal, project_id, payload):
+        import agent_scores
+        task = self._task(project_id, payload.get('task_id'))
+        actor = payload.get('actor') or principal.actor or principal.user_id
+        body = {k: v for k, v in payload.items() if k not in ('task_id', 'actor')}
+        body.setdefault('schema_version', 1)
+        body['task'] = task['id']
+        if body.get('operation') == agent_scores.VOID_OPERATION:
+            # A void by a caller who is not the assessor is written only when the LIVE caller
+            # holds ``coordinate`` now (Slice 1 r5 review, item 1): the one admitted is the
+            # account of the session or the agent of the credential, never the actor the
+            # request names. So a worker credential of an owner's, whose actor reads as the
+            # owner's, voids nobody's assessment; and an owner sending a labelled actor of
+            # their own is refused the same way (the fold never reads ``usr_.../label`` as the
+            # account). What the fold honours at read is judged there, live, per record.
+            holder = None
+            try:
+                self.service.check_authority(principal, project_id, CAP_COORDINATE)
+                holder = principal.user_id if principal.via == 'session' else principal.agent_id
+            except HttpError:
+                pass
+            return self._run_score_comment_write(
+                principal, project_id, task, actor,
+                lambda rows, run: agent_scores.execute_void(rows, task['id'], actor, body, run,
+                                                            coordinators={holder} if holder else set()))
+        body.setdefault('operation', agent_scores.ASSESSMENT_OPERATION)
+        return self._run_score_comment_write(
+            principal, project_id, task, actor,
+            lambda rows, run: agent_scores.execute_assessment(
+                rows, task['id'], actor, body, run,
+                independent_check=self._score_independent_check(principal, project_id, actor)))
+
+    def scores_read(self, project_id, principal, args, actor, scope='own', own_actors=None,
+                    full=False, budget_seconds=None, deadline=None):
+        """Project scores over this backend's own rows (kittrial-5bb.650.4).
+
+        ``full`` answers the whole (filtered) report for the caller to merge before paging.
+        ``deadline`` is the ONE absolute moment (``time.monotonic()``) the read must be done by,
+        taken by the route before its first read; ``budget_seconds`` (the whole budget of this one
+        read) is turned into such a moment here. Either way the clock starts before the rows are
+        materialized and is asked before the fold and after the page was cut, so a materialization
+        that outlives the budget is refused and never hands the fold a fresh one (Slice 1 r2
+        review, item 4); a read that runs out raises ``ScoresBudgetExceeded``.
+        """
+        from datetime import datetime, timezone
+        import agent_scores
+        if deadline is None and budget_seconds is not None:
+            deadline = time.monotonic() + max(0.0, float(budget_seconds))
+        if agent_scores.budget_spent(deadline):
+            raise agent_scores.ScoresBudgetExceeded(
+                'The scores read ran out of its work budget before the project was read')
+        parsed = agent_scores.parse_read_args(list(args))
+        rows = self._score_rows(project_id)
+        raw_nudges = []
+        with self.service.store.lock:
+            try:
+                nudge_list = self.service._nudge_records(project_id)
+            except HttpError:
+                nudge_list = []
+            for n in nudge_list:
+                if isinstance(n, dict):
+                    raw_nudges.append({
+                        'id': n.get('id'), 'actor': n.get('lane') or n.get('actor'),
+                        'reason': n.get('reason'), 'created_at': n.get('created_at'),
+                        'project_id': n.get('project_id', project_id),
+                    })
+            coordinators = self._score_coordinators(project_id)
+        if agent_scores.budget_spent(deadline):
+            raise agent_scores.ScoresBudgetExceeded(
+                'The scores read ran out of its work budget materializing the project')
+        now = datetime.fromtimestamp(self.service._now(), tz=timezone.utc)
+        report = agent_scores.compute_scores(
+            rows, now=now, days=parsed['days'], scope=scope, actor=actor, own_actors=own_actors,
+            authority_state=self.service.state, nudges=raw_nudges, project=project_id,
+            coordinators=coordinators, deadline=deadline)
+        page = agent_scores.filter_scores(
+            report, lane=parsed['lane'], model=parsed['model'],
+            limit=parsed['limit'], offset=parsed['offset'], full=full)
+        if agent_scores.budget_spent(deadline):
+            # The fold answered in time and the page was cut past the deadline (Slice 1 r3
+            # review, item 2): the read is not done by the deadline.
+            raise agent_scores.ScoresBudgetExceeded(
+                'The scores read ran out of its work budget before the report was answered')
+        return page
+
     def coordinator_wait(self, project_id, principal, idle_minutes, comments=False):
         """The disposable model's queue and board at one locked state."""
         import waiting
@@ -3916,17 +4191,20 @@ class EndpointBackend:
 
     def _endpoint(self, action, project, actor, args, attachments=None, operation_id=None,
                   authority=None, require_authority=False, route=None, check_usable=True, timeout=None,
-                  extra=None):
+                  extra=None, deadline=None):
         """One answer of the canonical endpoint; its mark of a configuration fault is raised here.
 
         Here and not where a route reads the answer, so that no route can hand the
         endpoint's line (the path of the file, the parser's or the system's words) to the
         person: some routes read a return code of 2 their own way (kittrial-5bb.156 review).
         ``extra`` adds one named field to the request the service sends (kittrial-5bb.188:
-        ``tracker`` asks the host to read the project's rows for this answer).
+        ``tracker`` asks the host to read the project's rows for this answer); a callable
+        value is asked at the moment of the send. ``timeout`` is the time the call is given;
+        ``deadline``, an absolute ``time.monotonic()`` moment, bounds the WHOLE send instead
+        (:meth:`_ask`).
         """
         reply = self._ask(action, project, actor, args, attachments, operation_id, authority,
-                          require_authority, route, check_usable, timeout, extra)
+                          require_authority, route, check_usable, timeout, extra, deadline)
         if isinstance(reply, dict) and reply.get('returncode') == 2 and reply.get('fault') == 'configuration':
             # The server's own configuration file cannot be read: the endpoint's line names the
             # file and the parser's words. Those are for the operator, in this service's log;
@@ -3939,8 +4217,24 @@ class EndpointBackend:
             raise refused
         return reply
 
+    @staticmethod
+    def _deadline_passed():
+        """503 for a request whose deadline passed before it was sent: nothing was done, and
+        the reason is the caller's own budget, not a busy server nor an unknown outcome."""
+        refused = HttpError(503, 'budget_exceeded',
+                            'The work budget ran out before the request was sent to the endpoint')
+        refused.nothing_done = True
+        return refused
+
     def _ask(self, action, project, actor, args, attachments, operation_id, authority,
-             require_authority, route, check_usable, timeout, extra=None):
+             require_authority, route, check_usable, timeout, extra=None, deadline=None):
+        """The send itself. ``deadline`` (an absolute ``time.monotonic()`` moment) bounds the
+        WHOLE send when the caller has one (the scores roll-up's ONE deadline,
+        kittrial-5bb.650.4): the authority save before it waits for no more than what is left,
+        the process is given what is left at the moment it is started (decided again there,
+        never before the save: Slice 1 r3 review, item 3), and a request whose deadline has
+        passed is not sent at all.
+        """
         if isinstance(project, str):
             # A record the backend will not serve is refused here, before any endpoint
             # process starts: a `proj_...` id (no canonical project can be behind it;
@@ -3951,20 +4245,31 @@ class EndpointBackend:
                 None if CANONICAL_PROJECT.fullmatch(project) else ('no-canonical', NO_CANONICAL))
             if verdict is not None:
                 raise conflict(verdict[1])
+        if deadline is not None and time.monotonic() >= deadline:
+            raise self._deadline_passed()
         store = self.service.store
         if authority and store.unsaved_since is not None:
             # The endpoint reads the session's idle deadline from the state file. A last-use
             # stamp that is only in memory (Store.save_soon) is written before the endpoint is
             # asked, so a live session is never refused as idle for it; when the lock still
-            # cannot be had the request is answered busy, and nothing was sent.
+            # cannot be had the request is answered busy, and nothing was sent. The wait for the
+            # lock is no longer than what is left of the deadline, when there is one.
             try:
-                store.save()
+                store.save(wait=60.0 if deadline is None else min(60.0, deadline - time.monotonic()))
             except TimeoutError as waited:
                 print('busy: the state could not be saved before %s was sent to the endpoint, so it was not sent: %s'
                       % (action, ascii(str(waited)[:400])), file=sys.stderr, flush=True)
                 not_sent = busy()
                 not_sent.nothing_done = True
                 raise not_sent from None
+        if deadline is not None:
+            # What is left of the deadline is decided HERE, after the save and at the moment of
+            # the send (Slice 1 r3 review, item 3): a relative time captured before the save sent
+            # the process with a 12 s save still ahead of its whole budget.
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise self._deadline_passed()
+            timeout = remaining
         if self.runner is not None:
             return self.runner(action=action, project=project, actor=actor, args=args,
                                attachments=attachments or {}, operation_id=operation_id,
@@ -3973,7 +4278,12 @@ class EndpointBackend:
         payload = {'project': project, 'actor': actor, 'action': action, 'args': args,
                    'attachments': attachments or {}}
         if extra:
-            payload.update({key: value for key, value in extra.items() if value is not None})
+            for key, value in extra.items():
+                # A callable is asked now, at the send: what is left of a deadline depends on
+                # the save that may have come before it.
+                value = value() if callable(value) else value
+                if value is not None:
+                    payload[key] = value
         # The operation identity and the authority descriptor travel with the
         # mutation: the endpoint reserves the identity and re-validates live
         # authority immediately before the canonical effect. The descriptor carries
@@ -4015,10 +4325,11 @@ class EndpointBackend:
             raise uncertain('Canonical endpoint returned an invalid response')
 
     def _run(self, action, project, actor, args, attachments=None, operation_id=None,
-             authority=None, require_authority=False, route=None, extra=None):
+             authority=None, require_authority=False, route=None, extra=None, timeout=None):
         reply = self._endpoint(action, project, actor, args, attachments,
                                operation_id=operation_id, authority=authority,
-                               require_authority=require_authority, route=route, extra=extra)
+                               require_authority=require_authority, route=route, extra=extra,
+                               timeout=timeout)
         if (action in ('assignment-roster','task-assign','task-release') and isinstance(reply, dict)
                 and reply.get('returncode') == 2 and reply.get('assignment_status') in (403, 404, 409, 422, 503)):
             status = reply['assignment_status']
@@ -4574,9 +4885,15 @@ class EndpointBackend:
     #: of additive field (kittrial-5bb.94 items 3 and 5).
     REVIEW_OPTIONAL_FIELDS = {
         'contribute': ('follows', 'declared_tool', 'declared_model'),
-        'request-changes': ('summary', 'checks', 'declared_tool', 'declared_model', 'next_actor_id', 'due_at'),
-        'approve': ('checks', 'adopt_recommendation', 'declared_tool', 'declared_model', 'next_actor_id', 'due_at'),
-        'recommend': ('checks', 'declared_tool', 'declared_model'),
+        'request-changes': ('summary', 'checks', 'declared_tool', 'declared_model', 'next_actor_id', 'due_at',
+                            'claims_held', 'claims_refuted', 'refuted_items',
+                            'subject_model', 'assessor_model'),
+        'approve': ('checks', 'adopt_recommendation', 'declared_tool', 'declared_model', 'next_actor_id', 'due_at',
+                    'claims_held', 'claims_refuted', 'refuted_items',
+                    'subject_model', 'assessor_model'),
+        'recommend': ('checks', 'declared_tool', 'declared_model',
+                      'claims_held', 'claims_refuted', 'refuted_items',
+                      'subject_model', 'assessor_model'),
         'request-review': ('summary',),
         'withdraw': ('disposition',),
         'resolve-item': ('disposition',),
@@ -4757,6 +5074,19 @@ class EndpointBackend:
             body['task'] = task_id
             return ('checkpoint', project_id, [str(task_id), '@attachment:0'],
                     {'0': {'flag': '--file', 'text': json.dumps(body)}})
+        if route == 'scores.assessments.add':
+            import agent_scores
+            body = {k: v for k, v in payload.items() if k not in ('task_id', 'actor') and v is not None}
+            body['schema_version'] = payload.get('schema_version', 1)
+            body['task'] = task_id
+            op = body.get('operation') or agent_scores.ASSESSMENT_OPERATION
+            body['operation'] = op
+            body['operation_id'] = body.get('operation_id') or operation_id
+            if not body['operation_id']:
+                raise invalid('Score assessment payload needs an operation_id')
+            sub = 'void' if op == agent_scores.VOID_OPERATION else 'assess'
+            return ('scores', project_id, [sub, str(task_id), '@attachment:0'],
+                    {'0': {'flag': '--file', 'text': json.dumps(body, ensure_ascii=False)}})
         if route == 'reviews.add':
             operation = payload.get('operation')
             # A fixed sentence, never the caller's value: `%r` of a 5,000-character
@@ -5089,6 +5419,65 @@ class EndpointBackend:
             'suppresses_owner_notice': payload.get('suppresses_owner_notice'),
             'reconciled': bool(payload.get('reconciled')),
         }
+
+    def scores_read(self, project_id, principal, args, actor, scope, own_actors=None,
+                    full=False, budget_seconds=None, deadline=None):
+        """Per-project scores through the endpoint's ``scores`` action (kittrial-5bb.650.4).
+
+        ``full`` asks for the whole (filtered) report, which the caller merges before paging.
+        The endpoint decides the own set itself under the verified read descriptor; the set the
+        service computed travels beside it for the host's own check.
+
+        ``deadline`` is the ONE absolute moment (``time.monotonic()``) the read must be done by,
+        taken by the route before its first read; ``budget_seconds`` (the whole budget of this
+        one read) is turned into such a moment here. The deadline itself travels into the call:
+        what is left of it is the fold's budget AND the time the call is given, both decided at
+        the moment the process is sent, after the authority save that may come before it (Slice
+        1 r3 review, item 3). The call is stopped at the deadline, since an answer that is back
+        after it would be refused like one that never came (``ScoresBudgetExceeded``), as is a
+        call that ran out of time at it, a save that outlived it and a request not sent in time.
+        """
+        import agent_scores
+        if deadline is None and budget_seconds is not None:
+            deadline = time.monotonic() + max(0.0, float(budget_seconds))
+        if agent_scores.budget_spent(deadline):
+            raise agent_scores.ScoresBudgetExceeded(
+                'The scores read ran out of its work budget before the project was sent')
+        authority = (authority_request(principal, project_id, CAP_READ, now=self.service._expiry_now())
+                     if principal is not None else None)
+        extra = {'lanes_scope': scope}
+        if own_actors is not None:
+            extra['own_actors'] = sorted(own_actors)
+        if full:
+            extra['full'] = True
+        if deadline is not None:
+            # Asked at the moment of the send (``_ask``): what is left of the deadline then,
+            # not what was left of it before the save.
+            extra['budget_seconds'] = lambda: deadline - time.monotonic()
+        try:
+            reply = self._endpoint('scores', project_id, actor, list(args),
+                                   authority=authority,
+                                   require_authority=principal is not None, extra=extra,
+                                   deadline=deadline)
+        except HttpError as err:
+            if deadline is not None and agent_scores.budget_spent(deadline) and (
+                    (err.code == 'uncertain' and err.status == 503) or getattr(err, 'nothing_done', False)):
+                # The call was stopped at the deadline, the save before it outlived it, or the
+                # request was not sent in time: nothing was written (a read), so the outcome is
+                # not unknown, and the reason is the budget, not a busy server.
+                raise agent_scores.ScoresBudgetExceeded(
+                    'The scores read ran out of its work budget waiting for the project to answer') from None
+            raise
+        payload = self._checked(reply, reading=True)
+        if agent_scores.budget_spent(deadline):
+            raise agent_scores.ScoresBudgetExceeded(
+                'The scores read ran out of its work budget before the project answered')
+        if isinstance(payload, dict) and payload.get('budget_exceeded') is True:
+            raise HttpError(503, 'budget_exceeded',
+                            'The canonical scores read ran out of its work budget; the project was not read')
+        if not isinstance(payload, dict):
+            raise uncertain('The canonical scores read returned an unexpected shape')
+        return payload
 
     def wake_project_dir(self, project_id):
         """The project directory the empty-wake host log lives under (kittrial-5bb.397).
@@ -6240,20 +6629,23 @@ class EndpointBackend:
     #: its id for this long.
     HOST_NAMES_SECONDS = 30
 
-    def host_coordination(self, project_id, fresh=False):
+    def host_coordination(self, project_id, fresh=False, timeout=None):
         """The installation's operators and the project's sessions (kittrial-5bb.198).
 
         One read-only ``host-coordination`` endpoint action, sent without an authority block:
         ``{'operators': [...], 'sessions': [{'actor', 'name', 'principal'}] or None,
         'sessions_note'}``. Kept for :data:`HOST_NAMES_SECONDS` per project unless ``fresh``.
         An endpoint that predates the action refuses it as an unknown action (``HttpError``).
+        ``timeout`` bounds the question itself (what is left of a caller's deadline); a question
+        without one is sent as it always was, with no timeout named.
         """
         cache = self.__dict__.setdefault('_host_coordination', {})
         now = time.monotonic()
         held = cache.get(project_id)
         if not fresh and held is not None and now - held[0] < self.HOST_NAMES_SECONDS:
             return held[1]
-        result = self._run('host-coordination', project_id, self.actor_namespace + '/read', [])
+        asked = {} if timeout is None else {'timeout': timeout}
+        result = self._run('host-coordination', project_id, self.actor_namespace + '/read', [], **asked)
         if not isinstance(result, dict):
             raise HttpError(502, 'bad_gateway', 'The server answered the host-coordination read with no document')
         cache[project_id] = (now, result)
@@ -8541,15 +8933,15 @@ class ApiHandler(BaseHTTPRequestHandler):
     CHECKPOINT_BODY_FIELDS = EndpointBackend.CHECKPOINT_FIELDS + ('actor',)
     MEMBER_FIELDS = ('role',)
     CREDENTIAL_ISSUE_FIELDS = ('label', 'scopes', 'actor', 'allow_actor', 'allow_actor_reason')
-    AGENT_CREATE_FIELDS = ('name', 'tool', 'working_directory', 'machine', 'notes',
+    AGENT_CREATE_FIELDS = ('name', 'tool', 'model', 'working_directory', 'machine', 'notes',
                            'projects', 'scopes', 'owner', 'claim_limit', 'role')
-    AGENT_UPDATE_FIELDS = ('name', 'tool', 'working_directory', 'machine', 'notes',
+    AGENT_UPDATE_FIELDS = ('name', 'tool', 'model', 'working_directory', 'machine', 'notes',
                            'projects', 'enabled', 'claim_limit', 'role')
-    #: The agent's OWN route (``PATCH /v1/agents/me``, kittrial-5bb.302, .329) takes the
+    #: The agent's OWN route (``PATCH /v1/agents/me``, kittrial-5bb.302, .329, .650.4) takes the
     #: fields an agent may change on its own record: its claim limit (downward only),
     #: its working_directory (when the extension or agent records the open workspace folder),
-    #: and its role ('worker' or 'reviewer').
-    AGENT_ME_UPDATE_FIELDS = ('claim_limit', 'working_directory', 'role')
+    #: its role ('worker' or 'reviewer'), and its declared model label.
+    AGENT_ME_UPDATE_FIELDS = ('claim_limit', 'working_directory', 'role', 'model')
     AGENT_CREDENTIAL_FIELDS = ('label', 'scopes')
     ACCOUNT_CREATE_FIELDS = ('username', 'display_name')
 
@@ -12147,15 +12539,20 @@ class ApiHandler(BaseHTTPRequestHandler):
         has_limit = 'claim_limit' in payload
         has_dir = 'working_directory' in payload
         has_role = 'role' in payload
-        action = ('agents.claim_limit.lower' if has_limit and not has_dir and not has_role
-                  else 'agents.working_directory.set' if has_dir and not has_limit and not has_role
-                  else 'agents.role.set' if has_role and not has_limit and not has_dir
-                  else 'agents.me.update')
+        has_model = 'model' in payload
+        changed_count = sum(1 for flag in (has_limit, has_dir, has_role, has_model) if flag)
+        if changed_count == 1:
+            action = ('agents.claim_limit.lower' if has_limit
+                      else 'agents.working_directory.set' if has_dir
+                      else 'agents.role.set' if has_role
+                      else 'agents.model.set')
+        else:
+            action = 'agents.me.update'
         metadata = {}
 
         def update_self():
             result = self.service.update_own_agent(ctx.principal, payload)
-            # Who changed what, on the committed audit event (kittrial-5bb.302 item 4, .329).
+            # Who changed what, on the committed audit event (kittrial-5bb.302 item 4, .329, .650.4).
             metadata.update({'agent': result['agent']['id'], 'actor': ctx.principal.actor})
             if has_limit:
                 metadata.update({'old_limit': result['old_limit'],
@@ -12166,6 +12563,9 @@ class ApiHandler(BaseHTTPRequestHandler):
             if has_role:
                 metadata.update({'old_role': result['old_role'],
                                  'new_role': result['new_role']})
+            if has_model:
+                metadata.update({'old_model': result['old_model'],
+                                 'new_model': result['new_model']})
             return result, result
         return self._mutate(ctx, action, None, update_self,
                             capability=CAP_AGENT_SELF, audit_metadata=metadata)
@@ -12983,6 +13383,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                           if 'role' in payload else None)
             result = self.service.create_agent(
                 ctx.principal, name=payload.get('name'), tool=payload.get('tool'),
+                model=payload.get('model'),
                 working_directory=payload.get('working_directory'),
                 machine=payload.get('machine'), notes=payload.get('notes'),
                 projects=payload.get('projects'), scopes=payload.get('scopes'),
@@ -18277,6 +18678,374 @@ class ApiHandler(BaseHTTPRequestHandler):
         self._waiting_display_names(body, ctx.params['pid'])
         return 200, body
 
+    def _scores_query(self, ctx, allowed, *, limit_max=100):
+        import agent_scores
+        refuse_ambiguous_query(urlsplit(self.path).query, allowed)
+        refuse_unknown_fields(ctx.query, allowed, 'A scores query')
+        try:
+            days = agent_scores.parse_days(ctx.query.get('days'))
+            limit = agent_scores.parse_limit(ctx.query.get('limit'), default=min(50, limit_max), maximum=limit_max)
+            offset = agent_scores.parse_offset(ctx.query.get('offset'))
+        except ValueError as err:
+            raise invalid(str(err)) from None
+        lane = (ctx.query.get('lane') or '').strip() or None if 'lane' in allowed else None
+        model = (ctx.query.get('model') or '').strip() or None if 'model' in allowed else None
+        return days, lane, model, limit, offset
+
+    @staticmethod
+    def _scores_args(days, limit, offset, *, lane=None, model=None):
+        args = ['--days', 'all' if days is None else str(days),
+                '--limit', str(limit), '--offset', str(offset)]
+        if lane is not None:
+            args.extend(['--lane', lane])
+        if model is not None:
+            args.extend(['--model', model])
+        return args
+
+    def _own_actors_locked(self, principal, project_id=None):
+        if principal is None:
+            return set()
+        if principal.via == 'credential':
+            return {name for name in (principal.actor,) if isinstance(name, str) and name}
+        actors = {name for name in (principal.actor, principal.user_id) if isinstance(name, str) and name}
+        for agent in (self.service.state.get('agents') or {}).values():
+            if not isinstance(agent, dict) or agent.get('owner') != principal.user_id:
+                continue
+            if project_id is not None and project_id not in (agent.get('projects') or ()):
+                continue
+            actors.add(self.service.agent_actor(agent))
+        return actors
+
+    @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/scores')
+    def project_scores(self, ctx):
+        """Per-project agent scores (kittrial-5bb.650.4): per lane, per model, and per (lane, model).
+
+        Follows the exact ``_lanes_scope`` contract: operators, project owners/coordinators,
+        superusers, and effective coordinator agents see ``scope='all'``; everyone else sees
+        ``scope='own'`` with ``by_model`` strictly scoped to their own lane(s).
+
+        The WHOLE report is read under the scope in force before the read. The answer's scope
+        is the one in force AFTER it (Slice 1 review, item 2), never wider than the one read:
+        the read may have taken a while, and a project the caller lost meanwhile is the same
+        uniform 404 as before the read; an operator basis is asked of the host again (Slice 1
+        r2 review, item 2); a ``own`` answer is the whole report narrowed to the lanes the
+        caller owns now. The client's lane and model filters and its page are then applied
+        ONCE, to that final report (Slice 1 r2 review, item 3). Only the host's decision
+        comes from outside that lock: a fallback to a project role is decided under the lock
+        the answer is fixed in, at its moment (Slice 1 r3 review, item 1).
+        """
+        self._project(ctx, CAP_READ)
+        import agent_scores
+        pid = ctx.params['pid']
+        days, lane, model, limit, offset = self._scores_query(
+            ctx, ('days', 'lane', 'model', 'limit', 'offset'), limit_max=100)
+        read_scope, read_basis, _role = self._lanes_scope(ctx.principal, pid)
+        own_actors = self.service.agent_own_actors(ctx.principal, pid) if read_scope == 'own' else None
+        read = self.backend.scores_read(
+            pid, ctx.principal, self._scores_args(days, 100, 0), self._lanes_actor(ctx.principal),
+            read_scope, own_actors=own_actors, full=True)
+        # An operator basis is the host's, kept by the backend for a while: ask the host again
+        # now, outside the lock (the read may reach a process), for the basis in force. Only
+        # the host's decision is taken from there: it is carried into the lock below, where a
+        # service-based scope is decided at the lock's own moment, never before it.
+        operator_now = (self._lanes_scope(ctx.principal, pid, fresh=True, host_only=True)
+                        if read_basis == 'operator' else None)
+        with self.service.store.lock:
+            moment_after = self.service._expiry_now()
+            self.service._refresh_authority(ctx.principal, moment=moment_after)
+            self.service._check_authority_locked(ctx.principal, pid, CAP_READ, moment=moment_after)
+            scope, basis, role = operator_now or self._service_lanes_scope(
+                ctx.principal, pid, moment=moment_after)
+            if read_scope == 'own' and scope == 'all':
+                # The rows were read under 'own': the answer cannot be wider than the read. The
+                # caller's next read, under the scope in force now, is 'all'.
+                scope, basis, role = 'own', 'own', None
+            if scope == 'own':
+                read = agent_scores.rescope_report_own(read, self._own_actors_locked(ctx.principal, pid))
+        body = dict(agent_scores.filter_scores(read, lane=lane, model=model, limit=limit, offset=offset),
+                    project=pid, scope_basis=basis, scope_role=role)
+        return 200, body
+
+    #: Wall-clock budget for cross-project scores aggregation before returning partial results.
+    CROSS_SCORES_BUDGET_SECONDS = 15.0
+
+    def _live_scores_candidates_locked(self, principal, moment, agent_id=None):
+        """Project ids whose scores ``principal`` may read right now, in listing order.
+
+        The caller holds ``store.lock``. Every project is one live
+        :meth:`Service.check_authority` decision at ``moment``, the same decision the
+        route boundary takes, so a project the caller lost while a read ran is no
+        candidate afterwards. With ``agent_id`` only a live, enabled agent's own projects
+        are candidates (a disabled or deleted agent has none).
+        """
+        agent_projects = None
+        if agent_id is not None:
+            live_agent = (self.service.state.get('agents') or {}).get(agent_id)
+            if not isinstance(live_agent, dict) or not live_agent.get('enabled'):
+                return []
+            agent_projects = set(live_agent.get('projects') or ())
+        candidates = []
+        for project in self.service.list_projects(principal, moment=moment):
+            if project.get('archived'):
+                continue
+            pid = project['id']
+            if agent_projects is not None and pid not in agent_projects:
+                continue
+            try:
+                self.service._check_authority_locked(principal, pid, CAP_READ, moment=moment)
+            except HttpError:
+                continue
+            candidates.append(pid)
+        return candidates
+
+    @route('GET', r'/v1/scores')
+    def scores_cross_project(self, ctx):
+        """Cross-project scores for the authenticated caller (kittrial-5bb.650.4).
+
+        Whole reports are read from the live ``CAP_READ`` projects (the first
+        ``ME_WORK_MAX_PROJECTS`` in listing order) and merged before anything is paged, so the
+        totals are counts of the whole answer. ONE deadline, :data:`CROSS_SCORES_BUDGET_SECONDS`
+        from before the first read, bounds the whole roll-up (Slice 1 r2 review, item 4): every
+        read gets what is left of it, none is started or accepted after it (``budget_exceeded``).
+        The response's project list, truncation flag, own lane sets and ``unavailable`` rows are
+        rebuilt from the authority in force AFTER the last read under ``store.lock``: a project
+        revoked or downgraded mid-read is dropped or narrowed to ``own`` before returning, an
+        operator basis is asked of the host again (Slice 1 r2 review, item 2), and a project
+        that is readable now but was not read is named ``not_read``. The host's question is
+        bounded by the deadline too, and the clock is looked at under that final lock before
+        each project is accepted: a report whose final processing, host question or wait for
+        the lock outlived the budget is ``budget_exceeded``, never answered as complete
+        (Slice 1 r3 review, item 2).
+        """
+        import agent_scores
+        days, lane, model, limit, offset = self._scores_query(
+            ctx, ('days', 'lane', 'model', 'limit', 'offset'), limit_max=50)
+        principal = ctx.principal
+        agent_id = principal.agent_id if principal.via == 'credential' and principal.agent_id else None
+        with self.service.store.lock:
+            selected = self._live_scores_candidates_locked(
+                principal, self.service._expiry_now(), agent_id=agent_id)[:ME_WORK_MAX_PROJECTS]
+        actor = self._lanes_actor(principal)
+        read_args = self._scores_args(days, 100, 0)
+        deadline = time.monotonic() + self.CROSS_SCORES_BUDGET_SECONDS
+        failures, skipped, raw_reads = {}, {}, []
+        for pid in selected:
+            # The deadline is checked before EVERY read: a read that failed still took its time.
+            if agent_scores.budget_spent(deadline):
+                skipped[pid] = 'budget_exceeded'
+                continue
+            scope, basis, _ = self._lanes_scope(principal, pid)
+            own_actors = self.service.agent_own_actors(principal, pid) if scope == 'own' else None
+            try:
+                report = self.backend.scores_read(
+                    pid, principal, read_args, actor, scope, own_actors=own_actors,
+                    full=True, deadline=deadline)
+            except (HttpError, agent_scores.ScoresBudgetExceeded) as err:
+                failures[pid] = err.code if isinstance(err, HttpError) else 'budget_exceeded'
+                continue
+            raw_reads.append((pid, scope, basis, report))
+        # An operator basis is the host's, kept by the backend for a while: ask the host again
+        # now, outside the lock (the read may reach a process), for the basis in force. Each
+        # question gets only what is left of the deadline and none is asked once it has passed.
+        operators_now = {}
+        for pid, _scope, read_basis, _report in raw_reads:
+            if read_basis != 'operator':
+                continue
+            operators_now[pid] = (not agent_scores.budget_spent(deadline)
+                                  and self._lanes_scope(principal, pid, fresh=True, host_only=True,
+                                                        deadline=deadline) is not None)
+        # Post-read re-authorization under store.lock (Plan §5.2; kills M4): the answer's
+        # project list, scopes and lane sets are the ones in force now, not at read time.
+        reads = dict((pid, (read_scope, read_basis, report)) for pid, read_scope, read_basis, report in raw_reads)
+        kept, unavailable = [], []
+        with self.service.store.lock:
+            moment_after = self.service._expiry_now()
+            live = self._live_scores_candidates_locked(principal, moment_after, agent_id=agent_id)
+            for pid in live[:ME_WORK_MAX_PROJECTS]:
+                read = reads.get(pid)
+                if read is None:
+                    unavailable.append({'project': pid, 'reason': failures.get(pid) or skipped.get(pid) or 'not_read'})
+                    continue
+                if agent_scores.budget_spent(deadline):
+                    # Accepted only by the deadline, whatever took the time: the final processing
+                    # of the report, the host's question, or the wait for this lock.
+                    unavailable.append({'project': pid, 'reason': 'budget_exceeded'})
+                    continue
+                read_scope, read_basis, report = read
+                eff_scope = read_scope
+                if read_scope == 'all':
+                    # The host's decision, carried from the question into this lock, is the
+                    # operator basis; any other basis, and an operator the host no longer
+                    # lists, is the project role's to decide, here, at the lock's own moment.
+                    still_all = operators_now[pid] if read_basis == 'operator' else False
+                    if not still_all:
+                        try:
+                            self.service._check_authority_locked(principal, pid, CAP_COORDINATE, moment=moment_after)
+                            still_all = True
+                        except HttpError:
+                            still_all = False
+                    if not still_all:
+                        eff_scope = 'own'
+                if eff_scope == 'own':
+                    report = agent_scores.rescope_report_own(report, self._own_actors_locked(principal, pid))
+                kept.append({'project': pid, 'scope': eff_scope, 'report': report})
+        body = agent_scores.merge_project_scores(
+            kept, now=now_iso(self.service._now()), days=days,
+            lane=lane, model=model, limit=limit, offset=offset)
+        body['unavailable'] = unavailable
+        body['truncated'] = len(live) > ME_WORK_MAX_PROJECTS
+        body['partial'] = bool(unavailable)
+        return 200, body
+
+    @route('GET', r'/v1/agents/(?P<aid>' + ID + r')/scores')
+    def agent_scores_get(self, ctx):
+        """Per-agent scores across the agent's projects readable by the owner/superuser (kittrial-5bb.650.4).
+
+        Whole reports are read under ONE deadline (:data:`CROSS_SCORES_BUDGET_SECONDS` from
+        before the first read; none is started or accepted after it, the clock being looked at
+        under the final lock before each project is kept) and merged before paging; the
+        coverage, the agent's actor and model are the ones in force after the last read.
+
+        The read is sent under the CALLER's own actor with the agent's actor as the whole own set
+        (Slice 1 r5 review, item 2): the endpoint checks the descriptor against the actor that
+        sends, and the fold folds the agent's lane alone, never the caller's human lane.
+        """
+        import agent_scores
+        principal = ctx.principal
+        if principal.via == 'credential':
+            raise forbidden('Session authority required to read agent scores')
+        moment = self.service._expiry_now()
+        self.require(ctx, CAP_AGENTS, moment=moment)
+        aid = ctx.params['aid']
+        agent = self.service.get_agent(principal, aid, moment=moment)
+        days, _lane, model, limit, offset = self._scores_query(
+            ctx, ('days', 'model', 'limit', 'offset'), limit_max=50)
+        agent_actor = agent['actor']
+        caller_actor = self._lanes_actor(principal)
+        with self.service.store.lock:
+            selected = self._live_scores_candidates_locked(principal, moment, agent_id=aid)[:ME_WORK_MAX_PROJECTS]
+        read_args = self._scores_args(days, 100, 0, lane=agent_actor)
+        deadline = time.monotonic() + self.CROSS_SCORES_BUDGET_SECONDS
+        failures, skipped, raw_reads = {}, {}, []
+        for pid in selected:
+            if agent_scores.budget_spent(deadline):
+                skipped[pid] = 'budget_exceeded'
+                continue
+            try:
+                report = self.backend.scores_read(
+                    pid, principal, read_args, caller_actor, 'own', own_actors={agent_actor},
+                    full=True, deadline=deadline)
+            except (HttpError, agent_scores.ScoresBudgetExceeded) as err:
+                failures[pid] = err.code if isinstance(err, HttpError) else 'budget_exceeded'
+                continue
+            raw_reads.append((pid, report))
+        kept, unavailable = [], []
+        with self.service.store.lock:
+            moment_after = self.service._expiry_now()
+            self.service._check_authority_locked(principal, None, CAP_AGENTS, moment=moment_after)
+            live_agent = self.service._agent_owned(principal, aid)
+            live = self._live_scores_candidates_locked(principal, moment_after, agent_id=aid)
+            reads = dict(raw_reads)
+            for pid in live[:ME_WORK_MAX_PROJECTS]:
+                report = reads.get(pid)
+                if report is None:
+                    unavailable.append({'project': pid, 'reason': failures.get(pid) or skipped.get(pid) or 'not_read'})
+                    continue
+                if agent_scores.budget_spent(deadline):
+                    unavailable.append({'project': pid, 'reason': 'budget_exceeded'})
+                    continue
+                kept.append({'project': pid, 'scope': 'own', 'report': report})
+        body = agent_scores.merge_project_scores(
+            kept, now=now_iso(self.service._now()), days=days,
+            lane=agent_actor, model=model, limit=limit, offset=offset)
+        body['agent_id'] = aid
+        body['actor'] = live_agent.get('actor') or agent_actor
+        body['model'] = live_agent.get('model')
+        body['model_first_seen_at'] = live_agent.get('model_first_seen_at')
+        body['unavailable'] = unavailable
+        body['truncated'] = len(live) > ME_WORK_MAX_PROJECTS
+        body['partial'] = bool(unavailable)
+        return 200, body
+
+    def _project_score_write_capability(self, ctx):
+        """Authorize a score-assessment write: ``CAP_REVIEWS``, ``CAP_COORDINATE``, or ``CAP_APPROVE``."""
+        first_error = None
+        for cap in (CAP_REVIEWS, CAP_COORDINATE, CAP_APPROVE):
+            try:
+                self._project(ctx, cap)
+                return cap
+            except HttpError as err:
+                if err.status != 403:
+                    raise
+                if first_error is None:
+                    first_error = err
+        raise first_error
+
+    @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/tasks/(?P<tid>' + ID + r')/score-assessments')
+    def score_assessments_add(self, ctx):
+        """Record or void an independent claim check (``Kind: score-assessment-v1`` / ``score-assessment-void-v1``).
+
+        Requires ``CAP_REVIEWS``, ``CAP_COORDINATE``, or ``CAP_APPROVE`` in ``pid`` and enforces
+        strict party independence (honoring the project's ``agent_approval`` setting) so nobody
+        can score or self-credit their own work.
+        """
+        import agent_scores
+        payload = self._task_payload(ctx)
+        payload.setdefault('schema_version', 1)
+        capability = self._project_score_write_capability(ctx)
+        pid = ctx.params['pid']
+        tid = ctx.params['tid']
+        self._refuse_record_anchor(self.backend.get_task(pid, tid), write=True)
+        if 'actor' in payload:
+            payload['actor'] = self.service.bind_actor(ctx.principal, payload.get('actor'))
+        operation = payload.get('operation') or agent_scores.ASSESSMENT_OPERATION
+        payload['operation'] = operation
+        if operation == agent_scores.VOID_OPERATION:
+            allowed = set(agent_scores.VOID_FIELDS) | {'task_id', 'actor'}
+            refuse_unknown_fields(payload, tuple(sorted(allowed)), 'A score assessment void')
+        elif operation == agent_scores.ASSESSMENT_OPERATION:
+            allowed = set(agent_scores.ASSESSMENT_FIELDS) | set(agent_scores.ASSESSMENT_OPTIONAL) | {'task_id', 'actor'}
+            refuse_unknown_fields(payload, tuple(sorted(allowed)), 'A score assessment')
+        else:
+            raise invalid('Unsupported score assessment operation; expected %s or %s'
+                          % (agent_scores.ASSESSMENT_OPERATION, agent_scores.VOID_OPERATION))
+        payload['task'] = tid
+        if not payload.get('operation_id') and ctx.idempotency_key:
+            payload['operation_id'] = ctx.idempotency_key
+
+        def add():
+            actor = payload.get('actor') or ctx.principal.actor or ctx.principal.user_id
+            by_agent = ctx.principal.via == 'credential'
+            if operation == agent_scores.ASSESSMENT_OPERATION:
+                subject_actor = payload.get('subject_actor')
+                if isinstance(subject_actor, str) and subject_actor:
+                    names = [actor, ctx.principal.user_id]
+                    if not self._independent_all(names, [subject_actor], pid, by_agent):
+                        if by_agent:
+                            refusal, _ = self._agent_approval_refusal(
+                                ctx.principal, names, None, subject_actor, pid)
+                            if refusal:
+                                raise forbidden(refusal)
+                        else:
+                            raise forbidden('Nobody scores their own work or their own party')
+            try:
+                result = self.backend.invoke(
+                    'scores.assessments.add', ctx.principal, pid, payload, ctx.idempotency_key,
+                    target=ctx.route_target, authorize=ctx.authorize, capability=capability)
+            except HttpError as refusal:
+                if refusal.status == 422 and isinstance(refusal.detail, str):
+                    for prefix in ('ScorePermissionError: ', 'ValueError: '):
+                        if refusal.detail.startswith(prefix):
+                            text = refusal.detail[len(prefix):]
+                            if prefix == 'ScorePermissionError: ' or 'Nobody scores their own work' in text \
+                                    or 'same party' in text or 'only the assessor or a coordinator' in text:
+                                raise forbidden(text, refusal.detail) from None
+                            raise invalid(text, refusal.detail) from None
+                raise
+            return result, result
+        return self._mutate(ctx, 'scores.assessments.add', pid, add, status=201,
+                            capability=capability, serialize=False, canonical=True)
+
     #: The one body a nudge request takes (kittrial-5bb.413). ``operation_id`` is the retry key of
     #: the design when the caller sends no ``Idempotency-Key`` header.
     NUDGE_FIELDS = ('lane', 'message', 'reason', 'note', 'acknowledge_declared_wait', 'operation_id')
@@ -18680,7 +19449,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         """
         return principal.actor or principal.user_id
 
-    def _lanes_scope(self, principal, project_id):
+    def _lanes_scope(self, principal, project_id, fresh=False, host_only=False, deadline=None):
         """The lanes panel's own isolation of the read: ``(scope, basis, role)``.
 
         This service calls the endpoint WITHOUT a bound key, so the endpoint's own
@@ -18709,6 +19478,22 @@ class ApiHandler(BaseHTTPRequestHandler):
         revoked grant or an expired credential narrows the very next read. Any refusal of
         that check is ``'own'``: this falls back to the narrower view, never the wider.
         ``role`` is the decided role for ``project-role`` and ``None`` otherwise.
+
+        The first is the host's answer, which the backend keeps for a while
+        (:data:`EndpointBackend.HOST_NAMES_SECONDS`). ``fresh`` asks the host again now,
+        bypassing that: a route that read under operator authority calls this with
+        ``fresh=True`` after its read, because the basis it read under may have been
+        withdrawn meanwhile (Slice 1 r2 review, item 2); a host that cannot answer then
+        is not an operator list, so the read narrows. With ``deadline`` (an absolute
+        ``time.monotonic()`` moment) that question is given only what is left of the deadline
+        and is not asked once it has passed (Slice 1 r3 review, item 2).
+
+        ``host_only`` answers the host's decision alone: ``('all', 'operator', None)`` when
+        the host lists the caller, ``None`` when it does not or cannot say, with no
+        service-based case asked. A route that fixes its answer's scope under ``store.lock``
+        carries the host's decision to that lock this way and asks
+        :meth:`_service_lanes_scope` there, so a role change between the question and the lock
+        cannot keep the earlier scope (Slice 1 r3 review, item 1).
         """
         from review_workflow import listed_operator_actor
         actor = self._lanes_actor(principal)
@@ -18716,7 +19501,12 @@ class ApiHandler(BaseHTTPRequestHandler):
         document = {}
         if read is not None:
             try:
-                document = read(project_id) or {}
+                if fresh and deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining > 0:
+                        document = read(project_id, fresh=True, timeout=remaining) or {}
+                else:
+                    document = (read(project_id, fresh=True) if fresh else read(project_id)) or {}
             except HttpError:
                 document = {}
         operators = [name for name in (document.get('operators') or []) if isinstance(name, str)]
@@ -18729,8 +19519,22 @@ class ApiHandler(BaseHTTPRequestHandler):
             allowed = actor in set(operators)
         if allowed:
             return 'all', 'operator', None
+        if host_only:
+            return None
+        return self._service_lanes_scope(principal, project_id)
+
+    def _service_lanes_scope(self, principal, project_id, moment=None):
+        """The service-based cases of :meth:`_lanes_scope` (``project-role``, ``superuser``,
+        ``coordinator-grant``), or ``('own', 'own', None)``.
+
+        ONE live :meth:`Service.check_authority` decision. With ``moment`` it is taken at the
+        caller's own moment, under the ``store.lock`` the caller holds (the lock an answer's
+        scope is fixed in), never at a moment of its own: a demotion, a revoked grant or an
+        expired credential narrows the scope decided there (Slice 1 r3 review, item 1).
+        """
         try:
-            _project, role = self.service.check_authority(principal, project_id, CAP_COORDINATE)
+            _project, role = self.service.check_authority(principal, project_id, CAP_COORDINATE,
+                                                          moment=moment)
         except HttpError:
             return 'own', 'own', None
         if principal.via == 'credential':

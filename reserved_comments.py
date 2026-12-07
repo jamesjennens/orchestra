@@ -262,6 +262,13 @@ WAIT_SNOOZE_PREFIX = 'Kind: wait-snooze-v1\n'
 # kittrial-5bb.598 Slice 3. Server-side wait escalation notice written only by wait-sweep; reserved
 # here and excluded from lane wake markers (SHOULD-5).
 WAIT_ESCALATION_PREFIX = 'Kind: wait-escalation-v1\n'
+# kittrial-5bb.650.4 slice 1 (agent scores). Independent reviewer/coordinator claim-check record,
+# its append-only void record, and standards-independent event-time model/harness attribution.
+# Deliberately NOT in RECORD_ANCHOR_FAMILIES or RECORD_COMMENT_FAMILIES: older kits ignore them
+# cleanly as ordinary comments, and review_workflow chains stay strictly unchanged.
+SCORE_ASSESSMENT_PREFIX = 'Kind: score-assessment-v1\n'
+SCORE_ASSESSMENT_VOID_PREFIX = 'Kind: score-assessment-void-v1\n'
+REVIEW_MODEL_PREFIX = 'Kind: review-model-v1\n'
 
 RESERVED = (
     (TASK_ASSIGNMENT_PREFIX, 'task assignment notice', 'the dedicated coordinate assignment operation'),
@@ -320,6 +327,12 @@ RESERVED = (
      'the waiting snooze route (POST /v1/projects/PID/waiting/snooze)'),
     (WAIT_ESCALATION_PREFIX, 'wait escalation record',
      'admin.py wait-sweep on the coordination host'),
+    (SCORE_ASSESSMENT_PREFIX, 'score claim-check assessment',
+     'scores assess TASK --file assessment.json or review TASK --file payload.json'),
+    (SCORE_ASSESSMENT_VOID_PREFIX, 'score claim-check void',
+     'scores void TASK --file void.json'),
+    (REVIEW_MODEL_PREFIX, 'review model attribution record',
+     'review TASK --file payload.json (with declared_model / declared_tool)'),
 )
 
 PREFIXES = tuple(prefix for prefix, _, _ in RESERVED)

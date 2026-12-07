@@ -48,6 +48,7 @@ import errno
 import json
 import os
 import re
+import stat
 from pathlib import Path
 
 #: Where the cache lives, under the project directory (never inside the tracker).
@@ -218,6 +219,127 @@ def _write_one_file(cache, payload, name=FILE_NAME):
         except OSError:
             pass
         raise
+
+
+def _dir_fds():
+    """Whether this platform's file operations take a directory descriptor (POSIX; not Windows).
+
+    ``os.replace`` is judged by ``os.rename``: it is the same operation with the replacement
+    flag, and older interpreters list only the latter in ``os.supports_dir_fd``.
+    """
+    return (hasattr(os, 'O_DIRECTORY') and hasattr(os, 'O_NOFOLLOW')
+            and all(operation in os.supports_dir_fd for operation in (os.open, os.stat, os.rename, os.unlink)))
+
+
+def pin_cache_directory(path):
+    """``(fd, verdict)``: an open descriptor of the real directory ``path/.read-cache``, or why
+    there is none.
+
+    ``verdict`` is ``'pinned'`` (the descriptor is open and IS the directory the check saw: the
+    no-follow stat of the name and the stat of the open descriptor agree on device and inode),
+    ``'absent'`` (nothing has the name), ``'refused'`` (a symlink, not a directory, unreadable,
+    or changed between the check and the open) or ``'unsupported'`` (no directory descriptors
+    here: the caller uses the path functions instead). The name check and the atomic rename
+    guard different operations: a caller that reads and writes relative to ``fd``
+    (``read_at``, ``write_one_file_at``) holds the directory it checked, and a later change of
+    the name reaches nothing. The caller closes ``fd``.
+    """
+    if not _dir_fds():
+        return None, 'unsupported'
+    cache = Path(path) / CACHE_DIR
+    try:
+        checked = os.lstat(str(cache))
+    except FileNotFoundError:
+        return None, 'absent'
+    except (OSError, ValueError):
+        return None, 'refused'
+    if not stat.S_ISDIR(checked.st_mode):
+        return None, 'refused'
+    try:
+        fd = os.open(str(cache), os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except (OSError, ValueError):
+        return None, 'refused'
+    try:
+        opened = os.fstat(fd)
+    except OSError:
+        opened = None
+    if (opened is None or not stat.S_ISDIR(opened.st_mode)
+            or (opened.st_dev, opened.st_ino) != (checked.st_dev, checked.st_ino)):
+        os.close(fd)
+        return None, 'refused'
+    return fd, 'pinned'
+
+
+def read_at(dir_fd, name):
+    """The bytes of the regular file ``name`` in the pinned directory ``dir_fd``, or ``None``.
+
+    The name is opened relative to the descriptor, so no path is resolved again and nothing
+    outside the pinned directory is reached; a final symlink is refused, and what was opened
+    must be the regular file that was looked at. Absent, a symlink, not a regular file or
+    unreadable: ``None``.
+    """
+    try:
+        looked = os.stat(str(name), dir_fd=dir_fd, follow_symlinks=False)
+        if not stat.S_ISREG(looked.st_mode):
+            return None
+        fd = os.open(str(name), os.O_RDONLY | os.O_CLOEXEC | getattr(os, 'O_NONBLOCK', 0) | os.O_NOFOLLOW
+                     | getattr(os, 'O_BINARY', 0), dir_fd=dir_fd)
+    except (OSError, ValueError):
+        return None
+    try:
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode) or (opened.st_dev, opened.st_ino) != (looked.st_dev, looked.st_ino):
+            return None
+        with os.fdopen(fd, 'rb') as handle:
+            fd = None
+            return handle.read()
+    except (OSError, ValueError):
+        return None
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def write_one_file_at(dir_fd, payload, name=FILE_NAME, may_rename=None):
+    """Write the whole cache as ONE privately-moded file of the pinned directory, one rename.
+
+    As ``_write_one_file``, relative to ``dir_fd``: the temporary name is created in the
+    pinned directory (never following a link) and renamed over ``name`` in that same
+    directory, so nothing outside it is written. A write that fails leaves no temp file
+    behind.
+
+    ``may_rename`` is asked once the temporary file is written and just before the rename:
+    a False answer removes the temporary file and renames nothing (the answer is False),
+    so a caller with a deadline decides at the last moment before the entry takes the name
+    whether the write is still within it (kittrial-5bb.650.4 Slice 1 r3 review). Returns
+    True after the rename.
+    """
+    import uuid
+    temp = '.read-cache-' + uuid.uuid4().hex
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600,
+                 dir_fd=dir_fd)
+    try:
+        view = memoryview(payload)
+        while view:
+            view = view[os.write(fd, view):]
+        os.close(fd)
+        fd = None
+        if may_rename is not None and not may_rename():
+            os.unlink(temp, dir_fd=dir_fd)
+            return False
+        os.replace(temp, str(name), src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    except BaseException:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(temp, dir_fd=dir_fd)
+        except OSError:
+            pass
+        raise
+    return True
 
 
 #: How long a miss that finds another refresh already running waits for it to

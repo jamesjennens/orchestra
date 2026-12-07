@@ -286,16 +286,24 @@ class FastRealEndpointBackend(http_service.EndpointBackend):
         self.trackers = trackers
 
     def _ask(self, action, project, actor, args, attachments, operation_id, authority,
-             require_authority, route, check_usable, timeout, extra=None):
+             require_authority, route, check_usable, timeout, extra=None, deadline=None):
+        """``EndpointBackend._ask``'s contract, in process, its ``deadline`` included (kittrial-5bb.650.4):
+        a request whose deadline has passed is not sent; the save before it and the authority wait get
+        only what is left of the deadline, decided at the send; a callable ``extra`` value is asked there."""
         if isinstance(project, str):
             verdict = http_service.project_unusable(self.service, project) if check_usable else (
                 None if http_service.CANONICAL_PROJECT.fullmatch(project) else ('no-canonical', http_service.NO_CANONICAL)
             )
             if verdict is not None:
                 raise http_service.conflict(verdict[1])
+        if deadline is not None and time.monotonic() >= deadline:
+            raise self._deadline_passed()
         store = self.service.store
         if authority and store.unsaved_since is not None:
-            store.save()
+            store.save(wait=60.0 if deadline is None else min(60.0, deadline - time.monotonic()))
+        left = None if deadline is None else deadline - time.monotonic()
+        if left is not None and left <= 0:
+            raise self._deadline_passed()
         payload = {
             'project': project,
             'actor': actor,
@@ -304,7 +312,10 @@ class FastRealEndpointBackend(http_service.EndpointBackend):
             'attachments': attachments or {},
         }
         if extra:
-            payload.update({k: v for k, v in extra.items() if v is not None})
+            for key, value in extra.items():
+                value = value() if callable(value) else value
+                if value is not None:
+                    payload[key] = value
         if operation_id:
             payload['operation_id'] = operation_id
         if authority:
@@ -316,7 +327,7 @@ class FastRealEndpointBackend(http_service.EndpointBackend):
             str(self.authority_store),
             str(self.authority_lock),
             self.actor_namespace,
-            self.timeout,
+            self.timeout if left is None else min(self.timeout, left),
         )
 
         real_sub_run = subprocess.run
@@ -2454,6 +2465,59 @@ class HttpStandardsEndpointSuite(_HttpStandardsMixin, Harness):
         self.owner_uid = self.create_account(self.admin_tok, 'olive', 'olive-pw-123456')
         self.owner_tok, _, _ = self.login('olive', 'olive-pw-123456')
         self.pid = self.new_project('Main Project', 'mainproj')
+
+
+@POSIX
+class FastRealEndpointBackendContractTests(Harness):
+    """The in-process endpoint double keeps ``EndpointBackend._ask``'s contract (kittrial-5bb.650.4 r5).
+
+    Slice 1 r4 gave ``_ask`` a ``deadline`` and ``_endpoint`` sends it as a 13th positional argument; the
+    double's ``_ask`` still took 12, so every HttpStandardsEndpointSuite test failed in setUp with a 500
+    (CI 47525728397) while the modules the slice ran stayed green.
+    """
+
+    def make_backend(self):
+        self.delivery_root = self.tmp / 'bundles'
+        self.delivery_root.mkdir(parents=True, exist_ok=True)
+        self.canonical_root = self.tmp / 'canonical'
+        (self.canonical_root / 'projects').mkdir(parents=True, exist_ok=True)
+        self.trackers = {}
+        return FastRealEndpointBackend(self.canonical_root, service=self.service, trackers=self.trackers)
+
+    def test_a_request_whose_deadline_has_passed_is_not_sent(self):
+        deadline = time.monotonic() - 1.0
+        with mock.patch.object(endpoint, 'execute', side_effect=AssertionError('sent')) as sent:
+            with self.assertRaises(http_service.HttpError) as refused:
+                self.backend._endpoint('bd', 'mainproj', 'http/read', ['list', '--limit', '1', '--json'],
+                                       check_usable=False, deadline=deadline)
+        self.assertEqual((503, 'budget_exceeded'), (refused.exception.status, refused.exception.code))
+        self.assertTrue(getattr(refused.exception, 'nothing_done', False))
+        self.assertEqual(0, sent.call_count)
+
+    def test_the_double_ask_takes_what_the_base_class_sends(self):
+        import inspect
+        sent = list(inspect.signature(http_service.EndpointBackend._ask).parameters)
+        taken = list(inspect.signature(FastRealEndpointBackend._ask).parameters)
+        self.assertEqual(sent, taken)
+
+    def test_what_is_left_of_the_deadline_is_decided_at_the_send(self):
+        deadline = time.monotonic() + 30.0
+        seen = {}
+
+        def _execute(root, payload, authority_config=None, require_authority=False):
+            seen['budget'] = payload['budget_seconds']
+            seen['timeout'] = authority_config.terminal_endpoint_timeout
+            return {'returncode': 0, 'stdout': '', 'stderr': ''}
+
+        with mock.patch.object(endpoint, 'execute', side_effect=_execute) as sent:
+            self.backend._endpoint('scores', 'mainproj', 'http/read', ['lanes'],
+                                   extra={'budget_seconds': lambda: deadline - time.monotonic()},
+                                   deadline=deadline)
+        self.assertEqual(1, sent.call_count)
+        # Asked at the send: no more than the whole budget, and the authority wait no more than
+        # what was left then (the double's own timeout is far larger).
+        self.assertTrue(0 < seen['budget'] <= seen['timeout'] <= 30.0, seen)
+        self.assertLess(seen['timeout'], self.backend.timeout)
 
 
 class WebAndRouteSweepStandardsTests(Harness):
