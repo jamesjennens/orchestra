@@ -98,6 +98,27 @@ async function type(root, text) {
   assert.deepEqual([...localStorage.entries], []);
 }
 
+if (scenario === 'member-finished-binding') {
+  const { detail } = await import(new URL('./views/interviews.js', appFile));
+  const actions = [];
+  const source = { enabled: true, may_invite: true, lines: [], last_sequence: 0,
+    interview: { state: 'closed', label: 'Morning desk', intro: 'Hand over',
+      links: [{ id: link, state: 'finished', inviter: 'usr_inviter', binding_confirmed_at: null }] } };
+  const ctx = { me: { id: 'usr_inviter' }, projects: [{ id: 'north' }], href: (value) => '#' + value,
+    api: { interview: async () => source, interviewAction: async (...args) => {
+      actions.push(args);
+      source.interview.links[0].binding_confirmed_at = new Date().toISOString();
+      return { link: source.interview.links[0] };
+    } } };
+  const memberPage = await detail(ctx, { pid: 'north', iid: 'iv-000000000002' });
+  const confirm = () => memberPage.all((item) => item.tagName === 'BUTTON' && item.textContent === 'That was them')[0];
+  assert.ok(confirm(), memberPage.textContent);
+  await confirm().dispatch('click');
+  assert.deepEqual(actions, [['north', 'iv-000000000002', 'confirm-binding', { link_id: link }]]);
+  assert.equal(confirm(), undefined);
+  process.exit(0);
+}
+
 if (scenario === 'unknown') {
   miss = true;
   const root = await boot('#/interview/' + secret);

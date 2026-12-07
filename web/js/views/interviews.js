@@ -38,7 +38,7 @@ function submission(host, run, show) {
     if (pending) return;
     pending = true;
     alert.textContent = '';
-    try { show(await run()); }
+    try { await show(await run()); }
     catch (error) { alert.textContent = describe(error); }
     finally { pending = false; }
   };
@@ -100,6 +100,7 @@ export async function detail(ctx, { pid, iid }) {
     const question = data.open_question;
     const project = ctx.projects.find((item) => item.id === pid) || {};
     const mayWrite = data.enabled && data.may_invite && !project.archived;
+    const finished = newest && newest.state === 'finished';
 
     function action(name, label, confirmation) {
       const key = name === 'start-again' || !newest ? {} : { link_id: newest.id };
@@ -111,26 +112,28 @@ export async function detail(ctx, { pid, iid }) {
         if (result.interview) issued = linkOnce(result, result.interview.label);
         if (name === 'start-again' && result.interview) {
           mount(actions, issued, h('a', { href: ctx.href(interviewPath(pid, result.interview.id)) }, 'Open new interview'));
-        } else refresh(actions);
+        } else return refresh(actions);
       });
       actions.appendChild(h('button', { type: 'button', onclick: invoke }, label));
     }
 
-    if (view.state === 'closed') {
+    if (newest && ['bound', 'finished'].includes(newest.state) && mayWrite && inviter && !newest.binding_confirmed_at) {
+      action('confirm-binding', 'That was them');
+    }
+    if (!finished && view.state === 'closed') {
       if (mayWrite) action('start-again', 'Start again for ' + view.label);
-    } else {
+    } else if (!finished) {
       if (newest && ['pending', 'bound'].includes(newest.state) && (inviter || data.may_invite)) {
         action('revoke', 'Revoke link', 'This ends the link and any guest session it holds.');
         if (newest.state === 'bound') {
           action('not-them', 'Not them: revoke', 'This closes the interview for good.');
-          if (data.enabled && inviter && !newest.binding_confirmed_at) action('confirm-binding', 'That was them');
         }
       }
       if (mayWrite) action('reissue', 'Re-issue link');
     }
 
     let form = null;
-    if (mayWrite && view.state === 'open' && !question) {
+    if (mayWrite && !finished && view.state === 'open' && !question) {
       const input = h('textarea', { id: 'member-interview-question', rows: 3, maxlength: 600, required: true });
       form = h('form', { class: 'panel stack' }, h('label', { for: 'member-interview-question' }, 'Question'), input,
         h('button', { type: 'submit', class: 'primary' }, 'Ask question'));

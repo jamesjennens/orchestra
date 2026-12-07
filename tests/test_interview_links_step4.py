@@ -6,7 +6,9 @@ import unittest
 from unittest.mock import patch
 
 import admin
+from http_auth import now_iso
 import interview_links
+import interview_store
 import record_json
 from test_interview_links_guest import GuestCase
 
@@ -24,6 +26,84 @@ class StepFourTests(GuestCase):
         self.assertEqual(403, self.call('GET', other_path, token=self.carl)[0])
         self.assertEqual(403, self.call('GET', chosen_path, token=self.vera)[0])
         self.assertIn(self.call('GET', chosen_path, token=self.nora)[0], (403, 404))
+
+    def test_q4_consenting_owner_keeps_the_same_read_gate_for_ended_links(self):
+        for state in ('revoked', 'finished'):
+            with self.subTest(state=state):
+                made = self.create(label='Ended interview ' + state, check_code=False)
+                self.start(made)
+                with self.store.lock:
+                    self.record(made)['consenting_owner'] = self.ids['carl']
+                if state == 'revoked':
+                    self.act('revoke', made)
+                else:
+                    self.finish_link(made)
+                path = '/v1/projects/north/interviews/' + made['interview']['id']
+                self.assertEqual(200, self.call('GET', path, token=self.carl)[0])
+                self.assertEqual(403, self.call('GET', path, token=self.vera)[0])
+                self.assertEqual(403, self.call('POST', path + '/posts', {'kind': 'question', 'text': 'A question?'},
+                                                self.carl, key='ended-reader-post')[0])
+
+    def test_q4_the_reader_uses_user_id_instead_of_a_bound_keys_actor_label(self):
+        made = self.create()
+        record = self.record(made)
+        record['consenting_owner'] = self.ids['carl']
+        interview = interview_store.read_interview(self.files_root / 'north', made['interview']['id'])
+        carl = self.service.authenticate(self.carl)
+        vera = self.service.authenticate(self.vera)
+        # Native bound keys supply actor labels. The HTTP reader uses the account of the live person session.
+        carl.actor = self.ids['vera']
+        vera.actor = self.ids['carl']
+        self.assertTrue(interview_links.can_read_interview(self.service, carl, 'north', interview, [record]))
+        self.assertFalse(interview_links.can_read_interview(self.service, vera, 'north', interview, [record]))
+        self.assertFalse(interview_links.can_read_interview(
+            self.service, vera, 'north', dict(interview, consenting_owner=vera.user_id), [record]))
+
+    def finish_link(self, made):
+        """The saved part of the guest's summary confirmation that S1 reads."""
+        with self.store.lock:
+            record = self.record(made)
+            record.update(state='finished', finished_at=now_iso(self.clock()),
+                          confirmed_summary_sequence=1, confirmed_drafts_digest='0' * 64,
+                          bound_session_hash=None, bound_csrf=None, bind_nonce_hash=None, bind_nonce_until=None)
+            interview_links.check_record(record)
+            self.store.save()
+
+    def test_g12_a_finished_unconfirmed_link_can_be_confirmed_and_replayed_once(self):
+        made = self.create(check_code=False)
+        self.start(made)
+        self.finish_link(made)
+        key = 'confirm-finished-first'
+        path = '/v1/projects/north/interviews/' + made['interview']['id']
+        self.assertTrue(any(notice.get('needs_confirmation') for notice in
+                            self.call('GET', path, token=self.cora)[1]['notices']))
+        self.act('confirm-binding', made, token=self.cody, expect=403)
+        _, confirmed = self.act('confirm-binding', made, key=key)
+        at = confirmed['link']['binding_confirmed_at']
+        self.assertEqual(('finished', self.ids['cora'], at, 'button'),
+                         (confirmed['link']['state'], confirmed['link']['binding_confirmed_by'],
+                          self.folder_record(made)['binding_confirmed_at'], self.folder_record(made)['binding_confirmed_how']))
+        self.assertIsNotNone(at)
+        self.assertEqual(at, self.act('confirm-binding', made, key=key)[1]['link']['binding_confirmed_at'])
+        self.act('confirm-binding', made, expect=409)
+        self.assertEqual(1, self.record(made)['confirmed_summary_sequence'])
+
+    def test_g12_confirmation_before_finish_survives_the_saved_summary_and_refuses_a_second_confirmation(self):
+        made = self.create(check_code=False)
+        self.start(made)
+        _, confirmed = self.act('confirm-binding', made)
+        at = confirmed['link']['binding_confirmed_at']
+        self.finish_link(made)
+        self.act('confirm-binding', made, expect=409)
+        self.assertEqual(at, self.record(made)['binding_confirmed_at'])
+        self.assertEqual(at, self.folder_record(made)['binding_confirmed_at'])
+
+    def test_g12_an_expired_link_never_gets_a_binding_confirmation(self):
+        made = self.create(check_code=False)
+        with self.store.lock:
+            self.record(made)['state'] = 'expired'
+        self.act('confirm-binding', made, expect=409)
+        self.assertIsNone(self.folder_record(made)['binding_confirmed_at'])
 
     def test_miss_budget_is_soft_and_separate_from_member_sign_in(self):
         for _ in range(30):
@@ -233,8 +313,6 @@ class StepFourTests(GuestCase):
         self.assertEqual({}, document['release_grants'])
 
     def test_pruning_caps_ended_records_and_preserves_an_unfinished_receipt(self):
-        from http_auth import now_iso
-
         old = self.create(label='Old link')
         self.act('revoke', old)
         receipt = self.create(label='Incomplete receipt')

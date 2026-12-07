@@ -10455,17 +10455,18 @@ class ApiHandler(BaseHTTPRequestHandler):
 
         def confirm():
             interview_links._person(self.service, ctx.principal)
-            enabled = self._interview_links_enabled()
-            interview_links.require_enabled(enabled)
+            interview_links.require_enabled(self._interview_links_enabled())
             refuse_unknown_fields(payload, interview_links.LINK_FIELDS, 'Confirming a binding')
             folder = self._interviews_project(ctx)
             result = interview_links.confirm_binding(self.service, ctx.principal, ctx.params['pid'], folder,
-                                                     ctx.params['ivid'], payload.get('link_id'), enabled=enabled)
+                                                     ctx.params['ivid'], payload.get('link_id'),
+                                                     enabled=self._interview_links_enabled)
             metadata.update(reason='interview=%s link=%s' % (ctx.params['ivid'], result['link']['id']),
                             interview_id=ctx.params['ivid'], link_id=result['link']['id'])
             return result, result
         return self._mutate(ctx, 'interviews.confirm_binding', ctx.params['pid'], confirm,
-                            capability=CAP_INTERVIEWS_INVITE, reason='interview=%s' % ctx.params['ivid'][:40],
+                            capability=CAP_INTERVIEWS_INVITE, serialize=False,
+                            reason='interview=%s' % ctx.params['ivid'][:40],
                             audit_metadata=metadata)
 
     # -- the guest's routes (kittrial-5bb.672, slice 1, step 3) -------------------------------------------

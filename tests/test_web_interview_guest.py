@@ -33,6 +33,9 @@ class InterviewGuestPageTests(unittest.TestCase):
     def test_g19_guest_start_does_not_call_member_current_or_retry_a_refusal(self):
         self.run_page('unknown')
 
+    def test_g12_the_inviter_can_confirm_after_the_guest_finished(self):
+        self.run_page('member-finished-binding')
+
 
 if __name__ == '__main__':
     unittest.main()

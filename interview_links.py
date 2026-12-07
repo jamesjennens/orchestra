@@ -529,7 +529,7 @@ def can_read_interview(service, principal, project_id, interview, links_of_it=()
         if _holds_invite(service, principal, project_id):
             return True
         service._check_authority_locked(principal, project_id, CAP_READ)
-        if principal.user_id in (interview.get('created_by'), interview.get('consenting_owner')):
+        if principal.user_id == interview.get('created_by'):
             return True
         records = links_of_it or _of_interview(links(service), project_id, interview['id'])
         return any(record['project'] == project_id and record['interview_id'] == interview['id']
@@ -941,19 +941,20 @@ def _notices(service, record, enabled, interview=None, lines=()):
                   RECHECK_UNUSABLE: 'the project can no longer run interviews',
                   RECHECK_INVITER: 'you no longer hold the right to run interviews in %s' % record['project']}
         return [notice('recheck', '%s’s interview ended: %s.' % (label, detail[cause]))]
-    if interview is not None and interview['state'] == 'closed':
+    if state != 'finished' and interview is not None and interview['state'] == 'closed':
         return [notice('not_them', '%s’s interview was closed because the link was used by someone else. '
                        'Start again for %s?' % (label, label))]
     if state == 'expired':
         return [notice('expired', '%s’s link expired unused.' % label)]
-    if state == 'revoked' or state == 'finished':
+    if state == 'revoked' or (state == 'finished' and record['binding_confirmed_at'] is not None):
         return []
     if enabled is not True:
         return [notice('suspended', INTERVIEW_LINKS_OFF)]
-    if state != 'bound':
+    if state not in ('bound', 'finished'):
         return []
     output = []
-    binding = '%s’s link was used at %s (%s).' % (label, record['bound_at'], record['bound_from']['browser_family'])
+    browser = (record['bound_from'] or {}).get('browser_family', 'unknown browser')
+    binding = '%s’s link was used at %s (%s).' % (label, record['bound_at'], browser)
     if not record['binding_confirmed_at']:
         binding += ' Was that them?'
     output.append(notice('bound', binding, needs_confirmation=record['binding_confirmed_at'] is None))
@@ -1164,15 +1165,15 @@ def confirm_binding(service, principal, project_id, folder, interview_id, link_i
     """"That was them": the inviter confirms that the person who bound the link is the guest.
 
     The inviter only (403 ``NOT_YOURS_TO_CONFIRM`` for anyone else): they are the one who knows
-    the guest. A link that has not bound has nobody to confirm (409), and one that ended is refused
-    like ``revoke``. The interview's folder is written first; when the link record's save fails the
-    folder is written back, so the two never disagree. Confirming again changes nothing.
+    the guest. The inviter can confirm while the link is bound, or after the guest finishes when
+    the binding has yet to be confirmed. A second confirmation while bound is idempotent. The
+    interview's folder is written first, with its prior state restored if the link save fails.
     """
     _person(service, principal)
-    require_enabled(enabled)
+    require_enabled(enabled() if callable(enabled) else enabled)
     _check_interview(interview_id)
-    with service.store.lock:
-        service._refresh_authority(principal)
+
+    def binding():
         project, _role = service._check_authority_locked(principal, project_id, CAP_INTERVIEWS_INVITE)
         _check_open_project(project)
         digest, record = _find_link(service, project_id, interview_id, link_id)
@@ -1181,8 +1182,19 @@ def confirm_binding(service, principal, project_id, folder, interview_id, link_i
         state_now = status(service, record)
         if state_now == 'pending':
             raise conflict(NOT_BOUND)
-        if state_now != 'bound':
+        if state_now not in ('bound', 'finished') or (state_now == 'finished' and record['binding_confirmed_at'] is not None):
             raise conflict(ENDED % state_now)
+        return digest, record
+
+    with service.store.lock:
+        _digest, record = binding()
+        if record['binding_confirmed_at'] is not None:
+            return {'link': link_view(service, record)}
+        _meta(folder, interview_id)
+    with interview_lock(folder, interview_id), service.store.lock:
+        if callable(enabled):
+            require_enabled(enabled())
+        digest, record = binding()
         if record['binding_confirmed_at'] is None:
             confirmed_at = now_iso(service._now())
             try:
