@@ -844,7 +844,12 @@ class WaitRoleAndMetricTests(unittest.TestCase):
         self.assertIn('waiting', endpoint.READ_ONLY_ACTIONS)
 
     def test_work_execute_forwards_lanes_scope_validates_args_early(self):
-        """MUST-2 (M11) + NOTE 6: work.execute forwards lanes_scope and parses args pre-export."""
+        """MUST-2 (M11) + NOTE 6: work.execute forwards lanes_scope and parses args pre-export.
+
+        kittrial-5bb.644 r3: the two reads are clocked at BASE_NOW (``waiting_now``), the rows' own
+        clock, because the 14-day cut of the stale group reads the read's clock. Before, the test
+        depended on the wall-clock date: it went red on 2026-12-07 06:00Z, when its waits (6 hours
+        old at BASE_NOW) turned 14 days old by the wall clock. The empty stale group is pinned too."""
         t0 = BASE_NOW - timedelta(hours=6)
         r_wa = make_task('t-ex-wa', LANE_A, created_at=t0)
         add_checkpoint(r_wa, 'cp1', t0)
@@ -869,15 +874,47 @@ class WaitRoleAndMetricTests(unittest.TestCase):
                 mock_exp.assert_not_called()
 
                 res_own = work.execute(jdir, LANE_A, 'waiting', ['--all'], {}, lambda a: '',
-                                       operators=[COORD], lanes_scope='own')
+                                       operators=[COORD], lanes_scope='own', waiting_now=BASE_NOW)
                 self.assertEqual(res_own['scope'], 'own')
                 self.assertEqual([w['task'] for w in res_own['items']], ['t-ex-wa'])
                 self.assertEqual([s['task'] for s in res_own['silent']], ['t-ex-sa'])
+                self.assertEqual((res_own['stale'], res_own['stale_count']), ([], 0))
 
                 res_all = work.execute(jdir, COORD, 'waiting', ['--all'], {}, lambda a: '',
-                                       operators=[COORD], lanes_scope='all')
+                                       operators=[COORD], lanes_scope='all', waiting_now=BASE_NOW)
                 self.assertEqual({w['task'] for w in res_all['items']}, {'t-ex-wa', 't-ex-wb'})
                 self.assertEqual({s['task'] for s in res_all['silent']}, {'t-ex-sa', 't-ex-sb'})
+                self.assertEqual((res_all['stale'], res_all['stale_count']), ([], 0))
+
+    def test_work_execute_waiting_cut_reads_the_given_clock_not_the_wall_clock(self):
+        """kittrial-5bb.644 r3 (the 14-day clock bomb): ``waiting_now`` is the clock of the stale cut.
+
+        The rows are dated against BASE_NOW. A wait 13 days old there stays under ``items`` while
+        the wall clock, at any moment from BASE_NOW on, already calls it 14 days old or older; a
+        wait 15 days old there is stale whatever the wall clock says. The cut must read the given
+        clock, and ``computed_at`` names it."""
+        fresh = BASE_NOW - timedelta(days=13)
+        r_13 = make_task('t-cut-13d', LANE_A, created_at=fresh)
+        add_checkpoint(r_13, 'cp1', fresh)
+        add_lane_state(r_13, 'ls1', 'cp1', fresh, state='waiting-on-coordinator', waiting_on='coordinator')
+        old = BASE_NOW - timedelta(days=15)
+        r_15 = make_task('t-cut-15d', LANE_A, created_at=old)
+        add_checkpoint(r_15, 'cp1', old)
+        add_lane_state(r_15, 'ls1', 'cp1', old, state='waiting-on-coordinator', waiting_on='coordinator')
+        rows = [r_13, r_15]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            jdir = Path(tmp) / 'projects' / PROJECT
+            jdir.mkdir(parents=True)
+            with mock.patch('read_cache.cached_export_rows', return_value=rows), \
+                 mock.patch('record_json.classify', side_effect=lambda rs, *a, **kw: rs), \
+                 mock.patch('lifecycle.host_snapshot', side_effect=lambda rs, *a, **kw: rs), \
+                 mock.patch('sessions.read_registry', return_value=default_reg()):
+                res = work.execute(jdir, COORD, 'waiting', ['--all'], {}, lambda a: '',
+                                   operators=[COORD], lanes_scope='all', waiting_now=BASE_NOW)
+        self.assertEqual([w['task'] for w in res['items']], ['t-cut-13d'])
+        self.assertEqual([w['task'] for w in res['stale']], ['t-cut-15d'])
+        self.assertEqual((res['total'], res['stale_count'], res['computed_at']), (1, 1, iso(BASE_NOW)))
 
     def test_lanes_board_agrees_with_waits_on_clamped_and_unextended_expect_by_and_clears_verdict(self):
         """SHOULD-2 (P3, P3b) + M16: lanes.read shares effective expect_by, overdue, and verdict clearing."""

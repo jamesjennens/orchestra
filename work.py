@@ -1488,7 +1488,7 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
 def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None,review_writes=None,
             independent_approval=False,coordinator_writes=False,owners=None,verified_web_authority=False,
             lanes_scope='all',provenance_writes=True,identity_names=None,comment_authority=None,
-            authority_state=None,git_observation=None,standards_context=None):
+            authority_state=None,git_observation=None,standards_context=None,waiting_now=None):
     """``independent_approval``, ``coordinator_writes`` and ``owners`` are the slices
     6 and 7 settings and the project's actor -> principal map (kittrial-5bb.197),
     supplied by the endpoint; all default OFF/absent, so nothing changes for an
@@ -1500,7 +1500,13 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
     ``lanes_scope`` is the route's lanes isolation (kittrial-5bb.263): ``'all'`` on the
     host route and the bound-key coordinator route, ``'own'`` for a bound key whose actor
     is not a configured operator, so a lane sees only its own board row. It defaults to
-    ``'all'``, so every existing caller is unchanged."""
+    ``'all'``, so every existing caller is unchanged.
+
+    ``waiting_now`` (kittrial-5bb.644 r3) is the clock of the ``waiting`` read when the
+    caller has one: the 14-day cut that moves a wait to the stale group reads it, so a
+    test that dates its rows against a fixed clock gives that clock here instead of
+    depending on the wall-clock date. ``None`` (every server and CLI caller) reads the
+    wall clock."""
     # Help is recognised anywhere as a standalone token and never touches the
     # native export, the coordination lock or an attachment.
     if help_requested(args):
@@ -1533,7 +1539,8 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
             from sessions import read_registry
             return waits_read(rows,actor,read_registry(path),args,operators=operators,
                               journal=path,scope=lanes_scope,project=path.name,
-                              authority_state=authority_state,identity_names=identity_names)
+                              authority_state=authority_state,identity_names=identity_names,
+                              now=waiting_now)
         if action=='wait':
             # The blocking wait's ONE read per poll (kittrial-5bb.285). The export is already
             # in hand: the worker form needs no further read, and the coordinator form's lane
