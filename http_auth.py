@@ -7473,6 +7473,16 @@ class Service:
                  tuple(principal.scopes), principal.credential_project, tuple(notes[:NOTE_PROJECTS_MAX]))
         return identity, scope
 
+    @staticmethod
+    def wait_binding(scope, form):
+        """What a wait reply of ``form`` is bound to (addendum 2 v5/v6): the identity, the projects THAT form used (a
+        worker the readable ones, its empty reads included; a coordinator the coordinable ones), the credential's
+        scopes and project, and the note set N. Two replies of different forms keep separate candidates."""
+        capability = CAP_COORDINATE if form == 'coordinator' else CAP_READ
+        used = tuple(project for project, rights in scope[2]
+                     if any(held == capability for held, _role in rights))
+        return (form, scope[0], scope[1], used, scope[3], scope[4], scope[5])
+
     def _wait_binding_holds(self, entry, moment):
         """Whether an accepted wait observation's binding still holds now (addendum 2 v3 section 3, MUST-2): True, False
         (the authority changed: the entry is obsolete), or None (a transient refusal, such as a busy store: kept).
@@ -7481,7 +7491,8 @@ class Service:
         principal = Principal(stamp.user_id, '', False, 'credential', '', credential_id=stamp.key,
                               agent_id=stamp.agent_id)
         try:
-            return self._wait_scope_locked(principal, moment, fixed=True)[1] == entry.binding
+            scope = self._wait_scope_locked(principal, moment, fixed=True)[1]
+            return self.wait_binding(scope, entry.binding[0]) == entry.binding
         except HttpError as error:
             return False if error.status in (401, 403, 404) else None
 
