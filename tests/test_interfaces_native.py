@@ -1169,3 +1169,171 @@ class Fable488NativeInterfaceFindingsTests(fixture.NativeLinkTests):
         self.assertIn('iface.f4.v2', refused.data['error']['message'])
         self.assertEqual(before, self.r.bd('export', '--all').stdout)
         self.assertEqual('deprecated', h.request('GET', '/v1/projects/pp/interfaces/iface.f4.v1', token=self.owner).data['lifecycle'])
+
+
+@unittest.skipIf(native_fixture.endpoint is None,'native endpoint is POSIX-only')
+@unittest.skipIf(native_fixture.BD is None,'requires pinned ORCHESTRA_BD_BIN')
+class Fable488NativeR2Tests(Fable488NativeInterfaceFindingsTests):
+    """kittrial-5bb.488 r2: isolated real-bd + HTTP pins for must-1 (F3 422 untruncated) and F4 Q1/Q2."""
+    test_native_f1_area_left_blocks_retirement_and_c3_unauthorized_read_isolation = None
+    test_native_f2_unqualified_token_warns_host_and_http_byte_equal_apart_from_warning = None
+    test_native_f4_accepted_successor_refuses_revival_over_http = None
+
+    def test_native_f3_overdue_retirement_refusal_arrives_untruncated_over_http(self):
+        from unittest.mock import patch
+        import interface_records as ir
+        self.deployment(operators=['ops'], coordinator_writes=True, independent_approval=False)
+        h = self.harness
+        self._init_linked_area('area3')
+        try:
+            # Seed a genuine accepted interface in real bd whose review_by has already elapsed.
+            past_today = datetime.date.today() - datetime.timedelta(days=45)
+            overdue_review = (datetime.date.today() - datetime.timedelta(days=15)).isoformat()
+            run_pp = lambda args: native_fixture.admin.run_bd(self.root, 'pp', ['--actor', 'ops', *args])
+            decision = json.loads(run_pp(['create', 'Seed overdue interface', '--type', 'decision', '--json']))['id']
+            def read_project(name):
+                p = self.root / 'projects' / name
+                if not p.is_dir():
+                    return None
+                out = native_fixture.admin.run_bd(self.root, name, ['--actor', 'ops', 'export', '--all'])
+                return [json.loads(line) for line in out.splitlines() if line.strip()]
+            ctx = ir.ProgramContext('pp', read_project, operators=['ops'])
+            with patch.object(ir.time, 'gmtime', return_value=past_today.timetuple()), ir.context(ctx):
+                ir.apply_native(
+                    payload(operation='draft', operation_id='f488-f3-seed', key='iface.f3.v1',
+                            owner_project='area3', review_by=overdue_review,
+                            acceptance_state='accepted', acceptance=acceptance(decision_id=decision)),
+                    'ops', run_pp, self.root / 'projects' / 'pp', operator=True, operators=['ops'])
+            rec = h.request('GET', '/v1/projects/pp/interfaces/iface.f3.v1', token=self.owner).data['record']
+            self.assertEqual(overdue_review, rec['review_by'])
+            # Attempt state-only retirement over real HTTP (real endpoint subprocess + real 200-char DETAIL_LIMIT).
+            body = payload(key='iface.f3.v1', owner_project='area3', review_by=overdue_review)
+            for k in ('operation', 'operation_id', 'schema_version', 'revision', 'expected_sha256'):
+                body.pop(k, None)
+            before = self.r.bd('export', '--all').stdout
+            refused = h.request(
+                'POST', '/v1/projects/pp/interfaces/iface.f3.v1/revisions',
+                dict(body, revision=rec['revision'] + 1, expected_sha256=rec['sha256'], state='retired'),
+                token=self.owner, key='f488-f3-http-retire')
+            self.assertEqual(422, refused.status, refused.data)
+            msg = refused.data['error']['message']
+            self.assertIn('an additive revision that keeps the current state and refreshes review_by', msg)
+            self.assertTrue(msg.endswith('then a state-only retirement'),
+                            'F3 guidance truncated or incomplete over HTTP: %r' % (msg,))
+            self.assertEqual(before, self.r.bd('export', '--all').stdout)
+        finally:
+            self._update_link_state('pp', 'program.area.area3', 'Area: area3\nState: left', 'f488-area3-cleanup')
+
+    def test_native_f4_q1_stale_retry_same_idempotency_key_and_q2_chain_over_http(self):
+        self.deployment(operators=['ops'], coordinator_writes=True, independent_approval=False)
+        h = self.harness
+        self._init_linked_area('area5')
+        try:
+            def clean_body(key, **kw):
+                b = payload(key=key, owner_project='area5', **kw)
+                for k in ('operation', 'operation_id', 'schema_version', 'revision', 'expected_sha256'):
+                    b.pop(k, None)
+                return b
+            def propose_and_accept(key, tag, **kw):
+                b = clean_body(key, **kw)
+                p = h.request('POST', '/v1/projects/pp/interfaces', b, token=self.owner, key=tag + '-p')
+                self.assertEqual(201, p.status, p.data)
+                a = h.request('POST', '/v1/projects/pp/interfaces/%s/accept' % key,
+                              {'expected_revision': 1, 'record_sha256': p.data['sha256'], 'evidence': 'ok'},
+                              token=self.owner, key=tag + '-a')
+                self.assertEqual(200, a.status, a.data)
+                return b
+            def retire_over_http(key, base_body, tag):
+                cur = h.request('GET', '/v1/projects/pp/interfaces/%s' % key, token=self.owner).data['record']
+                d = h.request('POST', '/v1/projects/pp/interfaces/%s/revisions' % key,
+                              dict(base_body, revision=cur['revision'] + 1, expected_sha256=cur['sha256'],
+                                   state='retired'),
+                              token=self.owner, key=tag + '-rd')
+                self.assertEqual(200, d.status, d.data)
+                a = h.request('POST', '/v1/projects/pp/interfaces/%s/accept' % key,
+                              {'expected_revision': cur['revision'] + 1, 'record_sha256': d.data['sha256'],
+                               'evidence': 'retire'},
+                              token=self.owner, key=tag + '-ra')
+                self.assertEqual(200, a.status, a.data)
+                self.assertEqual('retired', a.data['lifecycle'])
+
+            # Part 1 (P488F4 S3 / Q1): stale revival draft refused on retry with SAME Idempotency-Key after v2 retires.
+            b1 = propose_and_accept('iface.q1.v1', 'f488-q1-v1')
+            b2 = propose_and_accept('iface.q1.v2', 'f488-q1-v2', name='Quotes v2', replaces='iface.q1.v1')
+            dep_v1 = h.request('GET', '/v1/projects/pp/interfaces/iface.q1.v1', token=self.owner).data['record']
+            stale_draft = h.request('POST', '/v1/projects/pp/interfaces/iface.q1.v1/revisions',
+                                    dict(b1, revision=dep_v1['revision'] + 1, expected_sha256=dep_v1['sha256'],
+                                         compatibility={'rule': 'additive-within-major', 'change': 'additive'},
+                                         meaning='Stale HTTP revival', state='accepted'),
+                                    token=self.owner, key='f488-q1-stale-draft')
+            self.assertEqual(200, stale_draft.status, stale_draft.data)
+            accept_body = {'expected_revision': dep_v1['revision'] + 1,
+                           'record_sha256': stale_draft.data['sha256'], 'evidence': 'revive'}
+            ref1 = h.request('POST', '/v1/projects/pp/interfaces/iface.q1.v1/accept', accept_body,
+                             token=self.owner, key='f488-q1-same-key')
+            self.assertEqual(409, ref1.status, ref1.data)
+            self.assertIn('iface.q1.v2', ref1.data['error']['message'])
+            retire_over_http('iface.q1.v2', b2, 'f488-q1-v2-ret')
+            # Retry EXACT same accept with SAME Idempotency-Key -> MUST STILL BE 409 with zero native delta.
+            before_retry = self.r.bd('export', '--all').stdout
+            ref2 = h.request('POST', '/v1/projects/pp/interfaces/iface.q1.v1/accept', accept_body,
+                             token=self.owner, key='f488-q1-same-key')
+            self.assertEqual(409, ref2.status, ref2.data)
+            self.assertIn('iface.q1.v2', ref2.data['error']['message'])
+            self.assertEqual(before_retry, self.r.bd('export', '--all').stdout)
+            self.assertEqual('deprecated', h.request('GET', '/v1/projects/pp/interfaces/iface.q1.v1',
+                                                     token=self.owner).data['lifecycle'])
+            # Fresh revival drafted AFTER v2 retired -> 200 accepted.
+            fresh_draft = h.request('POST', '/v1/projects/pp/interfaces/iface.q1.v1/revisions',
+                                    dict(b1, revision=dep_v1['revision'] + 2, expected_sha256=stale_draft.data['sha256'],
+                                         compatibility={'rule': 'additive-within-major', 'change': 'additive'},
+                                         meaning='Fresh HTTP revival after v2 retired', state='accepted'),
+                                    token=self.owner, key='f488-q1-fresh-draft')
+            self.assertEqual(200, fresh_draft.status, fresh_draft.data)
+            fresh_acc = h.request('POST', '/v1/projects/pp/interfaces/iface.q1.v1/accept',
+                                  {'expected_revision': dep_v1['revision'] + 2,
+                                   'record_sha256': fresh_draft.data['sha256'], 'evidence': 'revive fresh'},
+                                  token=self.owner, key='f488-q1-fresh-acc')
+            self.assertEqual(200, fresh_acc.status, fresh_acc.data)
+            self.assertEqual('accepted', fresh_acc.data['lifecycle'])
+
+            # Part 2 (P488F4 S6 / Q2): transitive chain v1 <- v2 <- v3 over HTTP.
+            c1 = propose_and_accept('iface.q2.v1', 'f488-q2-v1')
+            c2 = propose_and_accept('iface.q2.v2', 'f488-q2-v2', name='Quotes v2', replaces='iface.q2.v1')
+            c3 = propose_and_accept('iface.q2.v3', 'f488-q2-v3', name='Quotes v3', replaces='iface.q2.v2')
+            retire_over_http('iface.q2.v2', c2, 'f488-q2-v2-ret')
+            dep_c1 = h.request('GET', '/v1/projects/pp/interfaces/iface.q2.v1', token=self.owner).data['record']
+            c1_stale = h.request('POST', '/v1/projects/pp/interfaces/iface.q2.v1/revisions',
+                                 dict(c1, revision=dep_c1['revision'] + 1, expected_sha256=dep_c1['sha256'],
+                                      compatibility={'rule': 'additive-within-major', 'change': 'additive'},
+                                      meaning='HTTP revival while v3 accepted', state='accepted'),
+                                 token=self.owner, key='f488-q2-stale-draft')
+            self.assertEqual(200, c1_stale.status, c1_stale.data)
+            c1_acc_body = {'expected_revision': dep_c1['revision'] + 1,
+                           'record_sha256': c1_stale.data['sha256'], 'evidence': 'revive vs v3'}
+            before_q2 = self.r.bd('export', '--all').stdout
+            q2_ref = h.request('POST', '/v1/projects/pp/interfaces/iface.q2.v1/accept', c1_acc_body,
+                               token=self.owner, key='f488-q2-same-key')
+            self.assertEqual(409, q2_ref.status, q2_ref.data)
+            self.assertIn('iface.q2.v3', q2_ref.data['error']['message'])
+            self.assertEqual(before_q2, self.r.bd('export', '--all').stdout)
+            # Retire v3 too -> retrying stale draft still 409; fresh post-retirement draft succeeds.
+            retire_over_http('iface.q2.v3', c3, 'f488-q2-v3-ret')
+            q2_retry = h.request('POST', '/v1/projects/pp/interfaces/iface.q2.v1/accept', c1_acc_body,
+                                 token=self.owner, key='f488-q2-same-key')
+            self.assertEqual(409, q2_retry.status, q2_retry.data)
+            self.assertIn('iface.q2.v3', q2_retry.data['error']['message'])
+            c1_fresh = h.request('POST', '/v1/projects/pp/interfaces/iface.q2.v1/revisions',
+                                 dict(c1, revision=dep_c1['revision'] + 2, expected_sha256=c1_stale.data['sha256'],
+                                      compatibility={'rule': 'additive-within-major', 'change': 'additive'},
+                                      meaning='HTTP fresh revival after v2 and v3 retired', state='accepted'),
+                                 token=self.owner, key='f488-q2-fresh-draft')
+            self.assertEqual(200, c1_fresh.status, c1_fresh.data)
+            c1_ok = h.request('POST', '/v1/projects/pp/interfaces/iface.q2.v1/accept',
+                              {'expected_revision': dep_c1['revision'] + 2,
+                               'record_sha256': c1_fresh.data['sha256'], 'evidence': 'revive ok'},
+                              token=self.owner, key='f488-q2-fresh-acc')
+            self.assertEqual(200, c1_ok.status, c1_ok.data)
+            self.assertEqual('accepted', c1_ok.data['lifecycle'])
+        finally:
+            self._update_link_state('pp', 'program.area.area5', 'Area: area5\nState: left', 'f488-area5-cleanup')

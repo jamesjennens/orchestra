@@ -7,7 +7,7 @@ import contextvars
 import json
 import re
 import time
-from datetime import date
+from datetime import date, datetime, timezone
 from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
@@ -36,6 +36,8 @@ ATTRIBUTION_PATTERN = re.compile(
 MAX_INTERFACES = 32
 PAGE_MAX = 50
 AREA_MAX = 50
+_UUIDV7_ID = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}\Z', re.IGNORECASE)
+_SEQ_COMMENT_ID = re.compile(r'^([A-Za-z_-]*?)(\d+)\Z')
 _CONTEXT = contextvars.ContextVar('interface_context', default=None)
 
 
@@ -242,9 +244,9 @@ def write_time_rules(record):
         if review < today or review > refs._months_ahead(today,24):
             if review < today and record.get('state') == 'retired':
                 raise ValueError(
-                    'review_by must be current and at most 24 months ahead; '
-                    'to retire an overdue interface, first publish and accept an additive revision refreshing review_by, '
-                    'then publish and accept a state-only retirement')
+                    'review_by is overdue; to retire, first publish and accept '
+                    'an additive revision that keeps the current state and refreshes review_by, '
+                    'then a state-only retirement')
             raise ValueError('review_by must be current and at most 24 months ahead')
     if record['schema']['type']=='url' and refs._date(record['schema']['retrieved'],'schema.retrieved') > date(*time.gmtime()[:3]):
         raise ValueError('schema.retrieved cannot be in the future')
@@ -645,6 +647,7 @@ class ProgramContext:
     def usage(self):
         import capability_records
         areas, complete, hidden = self._area_inventory(include_area_left=True)
+        bilateral = set(self.areas()[0]) | {self.project}
         links = []
         for area in [self.project, *areas]:
             entries, incomplete = capability_records.catalog(self.rows(area), self.operators)
@@ -662,7 +665,7 @@ class ProgramContext:
                     for item in record.get('interfaces', []):
                         project, key, revision = token(item['iface'], area)
                         if project == self.project:
-                            if item['role']=='provides' and not self.accepted_pin(key,revision):
+                            if item['role']=='provides' and (area not in bilateral or not self.accepted_pin(key,revision)):
                                 continue
                             links.append(dict(item, project=area, key=key, minimum=revision))
         return links, {'complete': complete, 'read_areas': len(areas), 'unavailable_areas': hidden}
@@ -781,23 +784,63 @@ class ProgramContext:
         if decision.get('issue_type') != 'decision':
             raise Refusal('decision_record must have native issue type decision')
 
-    def _non_retired_accepted_successor(self, entries, key):
-        for entry in entries:
-            if entry.get('key') == key:
-                continue
-            rec = entry.get('record')
-            if entry.get('state') == 'accepted' and isinstance(rec, dict):
-                if rec.get('replaces') == key and rec.get('state') != 'retired':
-                    return entry['key']
-            if entry.get('acceptance_inert'):
-                row = self.row(self.project, entry.get('native_id'))
-                if row is None:
-                    return entry.get('key') or 'unknown'
-                approved = KIND.retained_approved_revisions(row)
-                if any(isinstance(r, dict) and r.get('replaces') == key and r.get('state') != 'retired'
-                       for r in approved):
-                    return entry.get('key') or 'unknown'
-        return None
+    def _accepted_successors(self, entries, key):
+        visited = {key}
+        frontier = {key}
+        successors = []
+        while frontier:
+            next_frontier = set()
+            for entry in entries:
+                ekey = entry.get('key')
+                if not ekey or ekey in visited:
+                    continue
+                rec = entry.get('record')
+                if entry.get('state') == 'accepted' and isinstance(rec, dict):
+                    if rec.get('replaces') in frontier:
+                        visited.add(ekey)
+                        next_frontier.add(ekey)
+                        successors.append((entry, rec, False))
+                elif entry.get('acceptance_inert'):
+                    row = self.row(self.project, entry.get('native_id'))
+                    if row is None:
+                        visited.add(ekey)
+                        successors.append((entry, None, True))
+                    else:
+                        approved = KIND.retained_approved_revisions(row)
+                        if any(isinstance(r, dict) and r.get('replaces') in frontier for r in approved):
+                            visited.add(ekey)
+                            next_frontier.add(ekey)
+                            successors.append((entry, None, True))
+            frontier = next_frontier
+        return successors
+
+    def _check_revival_allowed(self, entries, selected, record):
+        successors = self._accepted_successors(entries, record['key'])
+        if not successors:
+            return
+        for entry, rec, inert in successors:
+            if inert or rec is None or rec.get('state') != 'retired':
+                raise Refusal(
+                    'A deprecated interface major cannot be revived to accepted while accepted successor %s is not retired'
+                    % (entry.get('key') or 'unknown'))
+        v1_raw = self.row(self.project, selected.get('native_id')) if selected is not None else None
+        if v1_raw is None:
+            raise Refusal('A deprecated interface major revival must be drafted after its successor retired')
+        v1_live = KIND.live_row(v1_raw, self.operators)[0]
+        draft_comment = _revision_comment(v1_live, record['revision'] - 1, acceptance_state='draft')
+        for entry, rec, _ in successors:
+            succ_key = entry.get('key') or 'unknown'
+            succ_raw = self.row(self.project, entry.get('native_id'))
+            if draft_comment is None or succ_raw is None:
+                raise Refusal(
+                    'A deprecated interface major revival must be drafted after successor %s retired' % succ_key)
+            succ_live = KIND.live_row(succ_raw, self.operators)[0]
+            retire_rev = _revision_comment(succ_live, rec['revision'], expected_sha256=rec['sha256'])
+            retire_acc = _live_acceptance_comment(succ_live, rec['revision'], rec['sha256'], self.operators)
+            if not (_comment_strictly_after(draft_comment, retire_acc)
+                    and _comment_strictly_after(draft_comment, retire_rev)):
+                raise Refusal(
+                    'A deprecated interface major revival must be drafted after successor %s retired' % succ_key)
 
     def accept(self, record):
         entries, incomplete = catalog(self.own(), self.operators)
@@ -846,19 +889,15 @@ class ProgramContext:
             if current['state'] == 'retired':
                 raise Refusal('A retired interface major cannot be reactivated')
             if current['state'] == 'deprecated' and record['state'] == 'accepted':
-                successor = self._non_retired_accepted_successor(entries, record['key'])
-                if successor is not None:
-                    raise Refusal(
-                        'A deprecated interface major cannot be revived to accepted while accepted successor %s is not retired'
-                        % successor)
+                self._check_revival_allowed(entries, selected, record)
             if record['owner_project'] != current['owner_project'] or record['replaces'] != current['replaces']:
                 raise Refusal('An interface revision cannot change its defining area or replacement')
             if record['state'] == 'retired' and not lifecycle_only:
                 if record.get('review_by') != current.get('review_by'):
                     raise Refusal(
-                        'Retirement changes only state; to retire an overdue interface, '
-                        'first publish and accept an additive revision refreshing review_by, '
-                        'then publish and accept a state-only retirement')
+                        'Retirement changes only state; first publish and accept '
+                        'an additive revision that keeps the current state and refreshes review_by, '
+                        'then a state-only retirement')
                 raise Refusal('Retirement changes only state')
             if not lifecycle_only and record['compatibility']['change'] not in ('additive', BREAKING_CHANGE):
                 raise Refusal('Later revisions within a major must declare additive')
@@ -1107,9 +1146,74 @@ def reconcile(project,operation_id,actor,reason,disposition,run,issue_id=None,op
     return result
 
 
+def _comment_timestamp(comment):
+    raw = comment.get('created_at') if isinstance(comment, dict) else None
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw[:-1] + '+00:00' if raw.endswith('Z') else raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return None
+    return dt.astimezone(timezone.utc)
+
+
+def _comment_strictly_after(later, earlier):
+    if not isinstance(later, dict) or not isinstance(earlier, dict):
+        return False
+    lid = later.get('id')
+    eid = earlier.get('id')
+    lts = _comment_timestamp(later)
+    ets = _comment_timestamp(earlier)
+    if lts is not None and ets is not None and lts < ets:
+        return False
+    lstr = '' if lid is None else str(lid)
+    estr = '' if eid is None else str(eid)
+    if _UUIDV7_ID.fullmatch(lstr) and _UUIDV7_ID.fullmatch(estr):
+        return lstr.lower() > estr.lower()
+    lm = _SEQ_COMMENT_ID.fullmatch(lstr)
+    em = _SEQ_COMMENT_ID.fullmatch(estr)
+    if lm and em and lm.group(1) == em.group(1):
+        return int(lm.group(2)) > int(em.group(2))
+    if lts is not None and ets is not None:
+        return lts > ets
+    return False
+
+
+def _revision_comment(row, revision, expected_sha256=None, acceptance_state=None):
+    for comment in (row.get('comments') if isinstance(row, dict) else None) or []:
+        if not isinstance(comment, dict):
+            continue
+        rec = KIND.parse_entry(comment.get('text'))
+        if rec is not None and KIND.entry_belongs(rec, row) and rec['revision'] == revision:
+            if expected_sha256 is not None and rec['sha256'] != expected_sha256:
+                continue
+            if acceptance_state is not None and rec['acceptance_state'] != acceptance_state:
+                continue
+            return comment
+    return None
+
+
+def _live_acceptance_comment(row, revision, expected_sha256, operators):
+    allowlist = keyed_entries.configured_operators(operators) if operators is not None else None
+    for comment in (row.get('comments') if isinstance(row, dict) else None) or []:
+        if not isinstance(comment, dict):
+            continue
+        ev = KIND.parse_acceptance(comment.get('text'))
+        if (ev is None or ev['id'] != row.get('id')
+                or KIND.key_label(ev['key']) not in KIND.key_labels(row)
+                or ev['revision'] != revision or ev['record_sha256'] != expected_sha256):
+            continue
+        if allowlist is not None and not keyed_entries.evidence_is_live(ev, comment.get('author'), allowlist):
+            continue
+        return comment
+    return None
+
+
 def help_payload():
     return {'command':'interface','usage':'interface list [--offset N --limit N] | get KEY | propose|revise --file FILE',
             'limits':{'page':PAGE_MAX,'areas':AREA_MAX,'capability_interfaces':MAX_INTERFACES},
             'writes':'Web propose/revise require authenticated web authority and a program coordinator accepts; configured host operators use admin.py interface-apply for draft (revision 1), revise (draft revision N+1 on the defining area\'s behalf) or accept.',
-            'retirement':'Revise only state to retired and accept with a complete, consumer-free view; if review_by has elapsed, first publish and accept an additive revision refreshing review_by, then publish and accept a state-only retirement.',
+            'retirement':'Revise only state to retired and accept with a complete, consumer-free view; if review_by has elapsed, first publish and accept an additive revision that keeps the current state and refreshes review_by, then publish and accept a state-only retirement.',
             'compatibility':'Configured verifier checks pinned JSON Schema/OpenAPI sources within a bounded subset; unsupported, untrusted or stale evidence remains compatibility-unverified.'}

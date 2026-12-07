@@ -3325,9 +3325,12 @@ class Fable488InterfaceFindingsTests(unittest.TestCase):
                 self.apply(payload(operation='revise', operation_id='f3-overdue-retire', revision=3,
                                    expected_sha256=record['sha256'], state='retired', review_by=overdue_review))
             msg1 = str(err1.exception)
-            self.assertTrue(msg1.startswith('review_by must be current and at most 24 months ahead'))
-            self.assertIn('first publish and accept an additive revision refreshing review_by', msg1)
-            self.assertIn('then publish and accept a state-only retirement', msg1)
+            self.assertIn('an additive revision that keeps the current state and refreshes review_by', msg1)
+            self.assertIn('state-only retirement', msg1)
+            # must-1 unit pin: full stderr line ('ValueError: ' + msg) must fit inside HTTP DETAIL_LIMIT (200).
+            import http_service
+            self.assertLessEqual(len('ValueError: ' + msg1), http_service.EndpointBackend.DETAIL_LIMIT,
+                                 'F3 write-time refusal truncated over HTTP: %d chars' % len('ValueError: ' + msg1))
             self.assertEqual(writes, len(self.native.writes()))
             # Refusal 2: refreshing review_by AND setting state='retired' in one revision refuses on accept with guidance.
             self.apply(payload(operation='revise', operation_id='f3-combined-retire', revision=3,
@@ -3337,12 +3340,15 @@ class Fable488InterfaceFindingsTests(unittest.TestCase):
                 self.accept(operation='f3-combined-accept')
             msg2 = str(err2.exception)
             self.assertTrue(msg2.startswith('Retirement changes only state'))
-            self.assertIn('first publish and accept an additive revision refreshing review_by', msg2)
-            self.assertIn('then publish and accept a state-only retirement', msg2)
+            self.assertIn('an additive revision that keeps the current state and refreshes review_by', msg2)
+            self.assertIn('state-only retirement', msg2)
+            self.assertLessEqual(len('ValueError: ' + msg2), http_service.EndpointBackend.DETAIL_LIMIT,
+                                 'F3 accept refusal exceeds HTTP DETAIL_LIMIT: %d chars' % len('ValueError: ' + msg2))
             self.assertEqual(writes_after_draft, len(self.native.writes()))
-            # Help payload also documents the overdue two-step recovery.
+            # Help payload also documents the overdue two-step recovery (with note N1).
             self.assertIn('review_by', ir.help_payload()['retirement'])
-            self.assertIn('additive revision', ir.help_payload()['retirement'])
+            self.assertIn('an additive revision that keeps the current state and refreshes review_by',
+                          ir.help_payload()['retirement'])
             # Actual two-step recovery succeeds: (1) additive refresh of review_by, then (2) state-only retirement.
             draft3 = self.entry()['proposed']
             self.apply(payload(operation='revise', operation_id='f3-step1-refresh', revision=4,
@@ -3548,4 +3554,153 @@ class Fable488InterfaceFindingsTests(unittest.TestCase):
                            compatibility={'rule': 'additive-within-major', 'change': 'additive'},
                            meaning='Explicit revival after v2 retired', state='accepted'))
         self.accept(operation='ret-v1-post-retire-accept')
+        self.assertEqual('accepted', self.entry()['lifecycle'])
+
+    def test_f1_departed_provider_excluded_from_flags_and_program_view(self):
+        import program_view
+        record = self._propose_and_accept_v1()
+        # Add a second bilateral area ('consumer') consuming the interface.
+        consumer_native = RefNative()
+        self.projects['consumer'] = consumer_native.rows
+        consumer_path = self.path.parent / 'consumer'
+        consumer_path.mkdir(exist_ok=True)
+        for native, path, key, text in [
+            (self.native, self.path, 'program.area.consumer', 'Area: consumer\nState: in'),
+            (consumer_native, consumer_path, 'program.member-of', 'Program: prog\nState: in'),
+        ]:
+            native.seed('decision-42', issue_type='decision')
+            native.actor = OPERATOR
+            rr.apply_native(
+                {'schema_version': 1, 'operation': 'draft', 'operation_id': 'prov-c-link-' + key,
+                 'key': key, 'title': 'Link', 'statement': text,
+                 'authority': {'type': 'decision', 'id': 'decision-42'}, 'owner': 'person:example',
+                 'review_by': (datetime.date.today() + datetime.timedelta(days=90)).isoformat(),
+                 'tags': [], 'decisions': [], 'acceptance_state': 'accepted', 'acceptance': acceptance()},
+                OPERATOR, native, path, operator=True, operators=[OPERATOR])
+        consumer_native.actor = OPERATOR
+        cr.apply_native(
+            cap_entry(operation='draft', operation_id='prov-consumer-cap', key='synthetic.consumer',
+                      interfaces=[{'iface': 'iface:prog/iface.quotes.v1@2', 'role': 'consumes'}],
+                      acceptance_state='accepted', acceptance=acceptance()),
+            OPERATOR, consumer_native, consumer_path, operator=True, operators=[OPERATOR])
+        # 'area' is an accepted PROVIDER of iface.quotes.v1@2.
+        self.area.actor = OPERATOR
+        cr.apply_native(
+            cap_entry(operation='draft', operation_id='prov-provider-cap', key='synthetic.provider',
+                      interfaces=[{'iface': 'iface:prog/iface.quotes.v1@2', 'role': 'provides'}],
+                      acceptance_state='accepted', acceptance=acceptance()),
+            OPERATOR, self.area, self.path.parent / 'area', operator=True, operators=[OPERATOR])
+        # Sanity while bilateral: provider is present -> no no-provider/provider-behind warnings.
+        links_before, cov_before = self.context().usage()
+        flags_before = ir.flags(record, links_before, cov_before['complete'])
+        self.assertNotIn('no-provider', flags_before)
+        self.assertNotIn('provider-behind', flags_before)
+        # Now provider area 'area' leaves unilaterally (State: left) while program still says State: in.
+        self._area_leave()
+        links, cov = self.context().usage()
+        self.assertTrue(cov['complete'])
+        # Departed area's 'provides' row MUST NOT enter usage(); bilateral consumer stays.
+        self.assertEqual([{'iface': 'iface:prog/iface.quotes.v1@2', 'role': 'consumes',
+                           'project': 'consumer', 'key': 'iface.quotes.v1', 'minimum': 2}], links)
+        # Warnings stay as on base: no-provider and provider-behind remain active.
+        got_flags = ir.flags(record, links, cov['complete'])
+        self.assertIn('no-provider', got_flags)
+        self.assertIn('provider-behind', got_flags)
+        # Program view lists NO provider (and still lists the bilateral consumer).
+        entries, _ = ir.catalog(self.native.rows, [OPERATOR])
+        views = [ir.view(e, entries, operators=[OPERATOR]) for e in entries]
+        section = program_view.interfaces_section(
+            views, links, cov['complete'], lambda r: ir.flags(r, links, cov['complete']), 0)
+        self.assertEqual(1, len(section['items']))
+        row = section['items'][0]
+        self.assertEqual([], row['providers'])
+        self.assertEqual([{'area': 'consumer', 'minimum': 2}], row['consumers'])
+        self.assertIn('no-provider', row['flags'])
+        self.assertIn('provider-behind', row['flags'])
+
+    def test_f4_q1_stale_revival_draft_refused_on_retry_after_successor_retires(self):
+        self._propose_and_accept_v1()
+        self._propose_and_accept_v2(op_prefix='q1-v2')
+        dep_v1 = self.entry()['record']
+        self.assertEqual('deprecated', dep_v1['state'])
+        # Draft revival while v2 is accepted; first accept refused.
+        self.apply(payload(operation='revise', operation_id='q1-v1-stale-draft', revision=dep_v1['revision'] + 1,
+                           expected_sha256=dep_v1['sha256'],
+                           compatibility={'rule': 'additive-within-major', 'change': 'additive'},
+                           meaning='Stale revival drafted while v2 accepted', state='accepted'))
+        stale_draft = self.entry()['proposed']
+        with self.assertRaisesRegex(ValueError, 'iface\\.quotes\\.v2'):
+            self.accept(stale_draft, operation='q1-same-op-key')
+        # Now retire v2.
+        v2_rec = ir.get(self.native.rows, 'iface.quotes.v2', [OPERATOR])['record']
+        self.apply(payload(key='iface.quotes.v2', name='Quotes v2', replaces='iface.quotes.v1',
+                           operation='revise', operation_id='q1-v2-retire', revision=v2_rec['revision'] + 1,
+                           expected_sha256=v2_rec['sha256'], state='retired'))
+        v2_draft = ir.get(self.native.rows, 'iface.quotes.v2', [OPERATOR])['proposed']
+        self.accept(v2_draft, operation='q1-v2-retire-acc')
+        self.assertEqual('retired', ir.get(self.native.rows, 'iface.quotes.v2', [OPERATOR])['lifecycle'])
+        # Retry original accept of the stale draft with the SAME operation_id -> MUST STILL BE REFUSED (zero writes).
+        writes = len(self.native.writes())
+        with self.assertRaisesRegex(ValueError, 'iface\\.quotes\\.v2'):
+            self.accept(stale_draft, operation='q1-same-op-key')
+        self.assertEqual(writes, len(self.native.writes()))
+        self.assertEqual('deprecated', self.entry()['lifecycle'])
+        # A fresh revision drafted AFTER v2 retired succeeds.
+        self.apply(payload(operation='revise', operation_id='q1-v1-fresh-draft', revision=stale_draft['revision'] + 1,
+                           expected_sha256=stale_draft['sha256'],
+                           compatibility={'rule': 'additive-within-major', 'change': 'additive'},
+                           meaning='Fresh revival drafted after v2 retired', state='accepted'))
+        self.accept(operation='q1-v1-fresh-acc')
+        self.assertEqual('accepted', self.entry()['lifecycle'])
+
+    def test_f4_q2_transitive_successor_chain_blocks_revival_until_all_later_majors_retire(self):
+        self._propose_and_accept_v1()
+        self._propose_and_accept_v2(op_prefix='q2-v2')
+        # Add v3 replacing v2 (v1 <- v2 <- v3).
+        self.apply(payload(key='iface.quotes.v3', name='Quotes v3', replaces='iface.quotes.v2',
+                           operation_id='q2-v3-prop'))
+        d3 = ir.get(self.native.rows, 'iface.quotes.v3', [OPERATOR])['proposed']
+        self.accept(d3, operation='q2-v3-acc')
+        self.assertEqual('deprecated', ir.get(self.native.rows, 'iface.quotes.v2', [OPERATOR])['lifecycle'])
+        self.assertEqual('accepted', ir.get(self.native.rows, 'iface.quotes.v3', [OPERATOR])['lifecycle'])
+        # Retire v2 while v3 remains accepted.
+        v2_rec = ir.get(self.native.rows, 'iface.quotes.v2', [OPERATOR])['record']
+        self.apply(payload(key='iface.quotes.v2', name='Quotes v2', replaces='iface.quotes.v1',
+                           operation='revise', operation_id='q2-v2-retire', revision=v2_rec['revision'] + 1,
+                           expected_sha256=v2_rec['sha256'], state='retired'))
+        v2_draft = ir.get(self.native.rows, 'iface.quotes.v2', [OPERATOR])['proposed']
+        self.accept(v2_draft, operation='q2-v2-retire-acc')
+        self.assertEqual('retired', ir.get(self.native.rows, 'iface.quotes.v2', [OPERATOR])['lifecycle'])
+        # Attempt to revive v1 while v2 is retired and v3 is accepted -> MUST BE REFUSED naming v3 (zero writes).
+        dep_v1 = self.entry()['record']
+        self.apply(payload(operation='revise', operation_id='q2-v1-stale-draft', revision=dep_v1['revision'] + 1,
+                           expected_sha256=dep_v1['sha256'],
+                           compatibility={'rule': 'additive-within-major', 'change': 'additive'},
+                           meaning='Revival drafted while v3 accepted', state='accepted'))
+        stale_draft = self.entry()['proposed']
+        writes = len(self.native.writes())
+        with self.assertRaisesRegex(ValueError, 'iface\\.quotes\\.v3'):
+            self.accept(stale_draft, operation='q2-v1-revive-vs-v3')
+        self.assertEqual(writes, len(self.native.writes()))
+        self.assertEqual('deprecated', self.entry()['lifecycle'])
+        # Now retire v3 as well (both v2 and v3 retired).
+        v3_rec = ir.get(self.native.rows, 'iface.quotes.v3', [OPERATOR])['record']
+        self.apply(payload(key='iface.quotes.v3', name='Quotes v3', replaces='iface.quotes.v2',
+                           operation='revise', operation_id='q2-v3-retire', revision=v3_rec['revision'] + 1,
+                           expected_sha256=v3_rec['sha256'], state='retired'))
+        v3_draft = ir.get(self.native.rows, 'iface.quotes.v3', [OPERATOR])['proposed']
+        self.accept(v3_draft, operation='q2-v3-retire-acc')
+        self.assertEqual('retired', ir.get(self.native.rows, 'iface.quotes.v3', [OPERATOR])['lifecycle'])
+        # Retrying the stale draft written before v3 retired -> STILL REFUSED naming v3.
+        writes2 = len(self.native.writes())
+        with self.assertRaisesRegex(ValueError, 'iface\\.quotes\\.v3'):
+            self.accept(stale_draft, operation='q2-v1-revive-vs-v3')
+        self.assertEqual(writes2, len(self.native.writes()))
+        self.assertEqual('deprecated', self.entry()['lifecycle'])
+        # Fresh revival drafted AFTER v3 retired -> ACCEPTED.
+        self.apply(payload(operation='revise', operation_id='q2-v1-fresh-draft', revision=stale_draft['revision'] + 1,
+                           expected_sha256=stale_draft['sha256'],
+                           compatibility={'rule': 'additive-within-major', 'change': 'additive'},
+                           meaning='Fresh revival after v2 and v3 retired', state='accepted'))
+        self.accept(operation='q2-v1-fresh-acc')
         self.assertEqual('accepted', self.entry()['lifecycle'])
