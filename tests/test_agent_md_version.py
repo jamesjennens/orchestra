@@ -32,7 +32,7 @@ PINS = {
     #: external worker/empty-grants/coordinator renders).
     5: '6a2062b61793b74f9b73d0fd0e0b909def51d7a969f59fc6a1673fbba8c90aab',
     #: Version 6 (kittrial-5bb.650.2): both worker and coordinator AGENT.md add the "Search before asking" section.
-    6: '7db7f765c8b88b03c885a14b94048a39d9d4736910c100b02d3a1d609e489098',
+    6: 'd7ff3a1e017d0885f9d66ad238c2468cfeb75d22dc608b124ceb62a2dda52386',
 }
 
 

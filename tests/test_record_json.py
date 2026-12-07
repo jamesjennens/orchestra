@@ -230,7 +230,7 @@ class NoUnguardedParseTests(unittest.TestCase):
     GUARDED_ONLY = ('artifacts.py', 'capability_records.py', 'capability_verification.py', 'context_find.py', 'feedback.py', 'guidance.py',
                     'keyed_entries.py', 'project_creation.py', 'recovery.py', 'requirement_baseline_records.py',
                     'requirement_baselines.py', 'reserved_comments.py', 'review_standards.py', 'rooms.py', 'task_assignment.py',
-                    'decision_attest.py', 'delegations.py', 'host_notes.py', 'lookup.py', 'owner_ledger.py', 'work.py')
+                    'decision_attest.py', 'delegations.py', 'host_notes.py', 'lookup.py', 'lookup_metrics.py', 'owner_ledger.py', 'work.py')
 
     def bare(self, path):
         return len(re.findall(r'(?<![A-Za-z_.])json\.loads\(', path.read_text(encoding='utf-8')))
@@ -338,6 +338,7 @@ class NoUnguardedParseTests(unittest.TestCase):
             'office_dolt.py': 1,
             'owner_ledger.py': 1,  # durable routing lists and operation outcomes
             'lookup.py': 2,  # signed lookup cursor and transported CLI query file
+            'lookup_metrics.py': 1,  # durable project metrics ledger and CLI JSON payload
             'task_files.py': 9,
             # kittrial-5bb.592 r5: the JSON-typed columns of the Agents page's direct read (metadata), one by one.
             'agent_page_direct.py': 1,

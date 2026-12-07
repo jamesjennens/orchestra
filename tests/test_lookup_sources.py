@@ -335,7 +335,7 @@ class LookupSourceTests(unittest.TestCase):
         except ModuleNotFoundError:
             self.skipTest('endpoint requires POSIX fcntl')
         import native
-        from http_authority import AuthorityConfig
+        from http_authority import AuthorityConfig, SCHEMA_VERSION
 
         scratch = TemporaryDirectory(prefix='s3-lock-')
         self.addCleanup(scratch.cleanup)
@@ -343,11 +343,15 @@ class LookupSourceTests(unittest.TestCase):
         proj = root / 'projects' / 'north'
         (proj / '.beads').mkdir(parents=True)
         (proj / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
-        (root / 'deployment.private.json').write_text('{"operators":["operator"]}', encoding='utf-8')
+        (root / 'bin').mkdir()
+        (root / 'bin' / 'bd').write_text('#!/bin/sh\n', encoding='utf-8')
+        (root / 'deployment.private.json').write_text(
+            '{"operators":["operator"],"password":"x"}', encoding='utf-8'
+        )
         store_path = root / 'http-state.json'
         lock_path = root / 'http-state.json.lock'
         store_path.write_text(json.dumps({
-            'schema_version': 8,
+            'schema_version': SCHEMA_VERSION,
             'users': {'u-coord': {'id': 'u-coord', 'username': 'coord', 'display_name': 'Coord',
                                   'superuser': False, 'disabled': False}},
             'projects': {'north': {'id': 'north', 'archived': False}},
@@ -400,7 +404,7 @@ class LookupSourceTests(unittest.TestCase):
         self.assertTrue(acquired_exclusive, 'exclusive writer was blocked by lookup-sources during export')
         self.assertEqual(0, result_holder['ans']['returncode'], result_holder['ans'])
 
-        # Post-read re-check: revoking membership while export is in flight refuses the answer (403).
+        # Post-read re-check: revoking membership while export is in flight refuses the answer (403/404, no stdout).
         def revoking_export(argv, env, max_bytes, timeout=10):
             state = json.loads(store_path.read_text(encoding='utf-8'))
             state['memberships']['north'].pop('u-coord', None)
@@ -409,7 +413,9 @@ class LookupSourceTests(unittest.TestCase):
 
         with patch.object(native, 'run_bounded', side_effect=revoking_export):
             refused = endpoint.execute(root, req, authority_config=auth_cfg, require_authority=True)
-        self.assertEqual(403, refused.get('lookup_status'), refused)
+        self.assertEqual(2, refused.get('returncode'), refused)
+        self.assertEqual('', refused.get('stdout'), refused)
+        self.assertIn(refused.get('lookup_status'), (403, 404), refused)
 
 
 if __name__ == '__main__':

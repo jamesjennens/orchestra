@@ -25,6 +25,8 @@ MAX_ROWS = 20000
 MAX_DECISION_PROOFS = 512
 MAX_REQUIREMENT_RECEIPTS = 2048
 MAX_REQUIREMENT_RECEIPT_BYTES = 65536
+MAX_REQUIREMENT_SCAN_BYTES = 8 * 1024 * 1024
+MAX_REQUIREMENT_SCAN_SECONDS = 5.0
 MAX_TEXT = 4096
 MAX_TITLE = 512
 ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z')
@@ -138,7 +140,7 @@ def decision_source(path, project, rows, state, operators, issues):
             evidence = decision_attest.reading(row, project, path)
             standing = decision_attest._standing(row, project, state, operators, evidence)
             digest = decision_attest.digest(row)
-        except (OSError, ValueError, TypeError, KeyError, UnicodeError):
+        except (OSError, ValueError, TypeError, KeyError, UnicodeError, RuntimeError):
             issues.add('unverifiable-decision')
             continue
         trusted_id = standing['id']
@@ -161,7 +163,9 @@ def requirement_source(path, project, rows, operators, issues):
     try:
         receipts, damaged = requirement_terminal.scan(
             path, project, max_entries=MAX_REQUIREMENT_RECEIPTS,
-            max_receipt_bytes=MAX_REQUIREMENT_RECEIPT_BYTES)
+            max_receipt_bytes=MAX_REQUIREMENT_RECEIPT_BYTES,
+            max_total_bytes=MAX_REQUIREMENT_SCAN_BYTES,
+            max_seconds=MAX_REQUIREMENT_SCAN_SECONDS)
         if any(entry['id'] is None for entry in damaged):
             return result(issues=(*issues, 'unavailable-requirement-evidence'), unavailable=True)
         items, _ = requirement_http.validated_items(path, project, rows, operators, receipts, damaged)

@@ -753,7 +753,7 @@ class InProcessBackend:
         if callable(provider):
             return provider(project_id, principal, kinds)
         import lookup_sources as ls
-        return {k: ls.result() for k in kinds}
+        return {k: ls.result(issues=('snapshot-unavailable',), unavailable=True) for k in kinds}
 
     def get_delivery_roots(self):
         return tuple(self.delivery_roots or ())
@@ -11659,9 +11659,11 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/guidance')
     def project_guidance(self, ctx):
+        import lookup as lookup_mod
         self._guidance_project(ctx)
         result = self.backend.guidance_command(ctx.principal, ctx.params['pid'], 'read')
-        return 200, dict(result, can_coordinate=self._guidance_can_coordinate(ctx))
+        return 200, dict(result, can_coordinate=self._guidance_can_coordinate(ctx),
+                         lookup_guidance=lookup_mod.LOOKUP_GUIDANCE_LINE)
 
     @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/guidance/status')
     def project_guidance_status(self, ctx):
@@ -16980,6 +16982,18 @@ class ApiHandler(BaseHTTPRequestHandler):
         history. Reading never acknowledges anything.
         """
         self._project(ctx, CAP_READ)
+        pairs = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+        if set(pairs) - {'include_lookup_hint'} or any(len(v) != 1 for v in pairs.values()):
+            raise invalid('Unsupported brief query parameter')
+        include_lookup_hint = False
+        if 'include_lookup_hint' in pairs:
+            raw_hint = pairs['include_lookup_hint'][0].strip().lower()
+            if raw_hint in ('1', 'true'):
+                include_lookup_hint = True
+            elif raw_hint in ('0', 'false', ''):
+                include_lookup_hint = False
+            else:
+                raise invalid('Use include_lookup_hint=1 or 0')
         pid, tid = ctx.params['pid'], ctx.params['tid']
         try:
             brief = self.backend.task_brief(pid, tid)
@@ -17095,7 +17109,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         # kittrial-5bb.443: the project's hand-over note, as a pointer only (version, for whom, by whom, when,
         # acknowledged): briefs stay bounded and never carry the note's text. Null when there is none.
         brief['handover'] = self.service.handover_pointer(pid)
-        brief['lookup'] = self._lookup_hint(ctx.principal, pid)
+        if include_lookup_hint:
+            brief['lookup'] = self._lookup_hint(ctx.principal, pid)
         brief['generated_at'] = now_iso(self.service._now())
         return 200, brief
 

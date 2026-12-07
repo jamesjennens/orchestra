@@ -555,7 +555,7 @@ class LookupHttpTests(ServerHarness):
                     'type': 'fact', 'stated_on': f'2026-12-0{i + 1}',
                     'statement': f'Cap test statement {i} ' + ('z' * 80),
                     'links': [{'project_id': self.area, 'task_id': f'{self.area}-1'},
-                              {'project_id': self.other, 'task_id': f'{self.other}-9'}],
+                              {'project_id': self.source, 'task_id': f'{self.source}-9'}],
                 }, (self.pm, 'pm'), f'2026-12-0{i + 1}T00:00:00Z', status='current')
         with self.service.store.lock, owner_ledger.transaction(self.service.store, write=True) as db:
             owner_ledger.insert(db, (self.source, self.james), {
@@ -573,7 +573,7 @@ class LookupHttpTests(ServerHarness):
         self.assertIn('owner-row-limit', r_row['issues'])
         self.assertEqual(2, len(r_row['items']))
         self.assertNotIn('Secret unpublished draft', json.dumps(r_row))
-        self.assertNotIn(self.other, json.dumps(r_row))
+        self.assertNotIn(self.source + '-9', json.dumps(r_row))
 
         # Byte cap -> partial with owner-byte-limit
         r_byte = reader.lookup_read(coord_principal, self.area, history=True, max_bytes=350)
@@ -588,10 +588,10 @@ class LookupHttpTests(ServerHarness):
         self.assertEqual('partial', r_time['status'])
         self.assertIn('owner-time-limit', r_time['issues'])
 
-        # Audience rule: viewer cannot call lookup_read
-        viewer_principal = self.service.authenticate(self.viewer)
+        # Audience rule: viewer (self.worker on self.source) cannot call lookup_read
+        viewer_principal = self.service.authenticate(self.worker)
         with self.assertRaises(http_service.HttpError) as err:
-            reader.lookup_read(viewer_principal, self.area)
+            reader.lookup_read(viewer_principal, self.source)
         self.assertEqual(403, err.exception.status)
 
         # Q1: owner-facts lookup refuses a sidecar symlink pointing outside the install root
@@ -621,19 +621,18 @@ class LookupHttpTests(ServerHarness):
         self.assertIn('local-install-only', doc.lower())
 
     def test_owner_statements_viewer_and_expired_credential_cases(self):
-        # N1: viewer gets decision+requirement only (403 on explicit owner-statement); expired coord credential -> 401.
-        res_viewer = self.expect(200, self.lookup(self.area, {'q': 'venue'}, token=self.viewer))
+        # N1: viewer (dana/self.worker on self.source) gets decision+requirement only (403 on explicit owner-statement);
+        # expired coordinator credential -> 401 with zero owner-statement leak.
+        res_viewer = self.expect(200, self.lookup(self.source, {'q': 'venue'}, token=self.worker))
         self.assertEqual({'decision', 'requirement'}, set(res_viewer['sources']))
         self.assertNotIn('Synthetic Tuesday venue briefing', json.dumps(res_viewer))
-        denied_viewer = self.lookup(self.area, {'q': 'venue', 'kinds': ['owner-statement']}, token=self.viewer)
+        denied_viewer = self.lookup(self.source, {'q': 'venue', 'kinds': ['owner-statement']}, token=self.worker)
         self.assertEqual(403, denied_viewer.status)
 
         # Expired coordinator credential -> 401, zero owner-statement leak
-        issued = self.expect(201, self.request('POST', f'/v1/projects/{self.area}/credentials', {
-            'label': 'expiring-coord', 'scopes': ['read', 'tasks'], 'actor': 'exp-coord-1',
-        }, token=self.coordinator, key='exp-coord-cred'))
-        cred_token = issued['token']
-        cred_id = issued['credential']['id']
+        issued = self.issue_credential(self.coordinator, self.area, label='expiring-coord', scopes=['read', 'tasks'])
+        cred_token = issued['secret']
+        cred_id = issued['id']
         with self.service.store.lock:
             self.service.state['credentials'][cred_id]['expires_at'] = 1.0
             self.service.store.save()
