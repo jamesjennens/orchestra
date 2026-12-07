@@ -115,7 +115,7 @@ class ThePanelList(unittest.TestCase):
 
     def test_a_used_invite_to_an_existing_account_says_what_it_did_in_each_project(self):
         seen = observations(self)['list']
-        self.assertEqual('@ivy (existing account)', seen['existingTitle'])
+        self.assertEqual('ivy (existing account)', seen['existingTitle'])
         self.assertEqual(['added as contributor in North', 'kept owner in South', 'raised from viewer to contributor in East'],
                          seen['membershipLines'])
         self.assertEqual('Lena Park', seen['newTitle'])
@@ -162,7 +162,7 @@ class TheInvitePageForAnExistingAccount(unittest.TestCase):
 
     def test_signed_out_it_signs_in_as_the_named_account_and_accepts_without_navigating(self):
         seen = observations(self)['page']['signedOut']
-        self.assertEqual(['Olga invites @ivy to North, South, West.'], seen['intro'])
+        self.assertEqual(['Olga invites ivy to North, South, West.'], seen['intro'])
         self.assertEqual('ivy', seen['username'])
         self.assertTrue(seen['readonly'])
         self.assertEqual(0, seen['acceptButtons'])
@@ -188,7 +188,7 @@ class TheInvitePageForAnExistingAccount(unittest.TestCase):
 
     def test_signed_in_as_another_account_it_names_the_account_and_offers_no_accept(self):
         seen = observations(self)['page']['other']
-        self.assertEqual(['This invite is for @ivy. Sign out and sign in as @ivy to accept it.'], seen['hint'])
+        self.assertEqual(['This invite is for ivy. Sign out and sign in as ivy to accept it.'], seen['hint'])
         self.assertEqual(0, seen['acceptButtons'])
 
     def test_signing_out_there_keeps_the_invite_and_shows_the_sign_in_form(self):
@@ -216,7 +216,7 @@ class TheInvitePageForAnExistingAccount(unittest.TestCase):
         self.assertEqual('You are invited', seen['title'])
 
     def test_the_agent_line_names_the_agents_role(self):
-        self.assertEqual(['Olga invites @ivy to North, South, West and adds a reviewer agent “Ivy review bot” for you.'],
+        self.assertEqual(['Olga invites ivy to North, South, West and adds a reviewer agent “Ivy review bot” for you.'],
                          observations(self)['page']['agentIntro'])
 
 
@@ -228,7 +228,7 @@ class TheInvitePageForANewPerson(unittest.TestCase):
         self.assertTrue(seen['hasConfirm'])
         self.assertEqual(0, seen['signInForms'])
         self.assertEqual(0, seen['acceptButtons'])
-        self.assertEqual('Olga invites Lena Park to Orchestra, with the username @lena.', seen['firstLine'])
+        self.assertEqual('Olga invites Lena Park to Orchestra, with the username lena.', seen['firstLine'])
         self.assertEqual([['viewInvite', TOKEN], ['redeemInvite', TOKEN, 'a good long password']], seen['calls'])
         self.assertEqual('Your account is ready', seen['title'])
 

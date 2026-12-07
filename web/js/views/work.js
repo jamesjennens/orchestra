@@ -181,7 +181,7 @@ export async function welcome(ctx) {
         h('p', { class: 'muted' }, start[0]), create ? h('div', null, create) : null),
       h('section', { class: 'step' }, h('h2', { class: 'small' }, 'Join an existing project'),
         h('p', { class: 'muted' }, 'Projects are private. Ask a project owner to add you — tell them your username:'),
-        h('p', null, h('code', null, '@' + (ctx.me.username || ctx.me.id)))),
+        h('p', null, h('code', null, (ctx.me.username || ctx.me.id)))),
       h('section', { class: 'step' }, h('h2', { class: 'small' }, 'How work flows'),
         h('p', { class: 'muted' }, 'Define a task → someone claims it → they deliver a contribution → an owner reviews it, requesting changes or approving → it is integrated and deployed. Each of the six completion facts is recorded separately.'))));
 }
@@ -320,7 +320,7 @@ export async function directory(ctx) {
     const drawReview = async () => {
       const found = mode === 'register' ? await ctx.api.unconfirmedProjects().catch(() => null) : null;
       const items = (found && found.items) || [];
-      const who = (u) => '@' + (u.username || u.id);
+      const who = (u) => (u.username || u.id);
       review.replaceChildren(items.length ? h('section', { class: 'panel' },
         h('div', { class: 'panel-head' }, h('h2', { class: 'small' }, 'Projects to confirm or archive ', h('span', { class: 'nav-count' }, items.length))),
         h('div', { class: 'panel-body stack' },
