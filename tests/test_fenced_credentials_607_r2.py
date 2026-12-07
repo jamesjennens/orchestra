@@ -301,14 +301,16 @@ class WindowsIdentityTests(R2Case):
                 def path_stat(self_path, *args, **kwargs):
                     return stat(os.fspath(self_path), *args, **kwargs)
 
-                def true_identity():
-                    with open(state, 'rb') as handle:
-                        return store._identity(os.fstat(handle.fileno()))
+                def true_identity(self_store=store):
+                    with open(os.path.realpath(str(self_store.path)), 'rb') as handle:
+                        return self_store._identity(os.fstat(handle.fileno()))
                 with mock.patch('os.stat', stat), mock.patch('pathlib.Path.stat', path_stat), \
-                        mock.patch.object(store, '_path_identity', true_identity):
+                        mock.patch.object(Store, '_path_identity', true_identity):
                     with self.service.store.lock:
                         self.service.store.state['activity_fixture_nonce'] = field
                         self.service.store.save()
+                    # kittrial-5bb.677 (NOTE 3, mutant M4b): pin the load's fstat inside the mocked block too.
+                    self.assertFalse(self.suspended_in(Store(path)))
                 self.assertFalse(self.suspended_in(Store(path)))
 
 
@@ -473,6 +475,30 @@ class PendingPairTests(R2Case):
         before = record.read_bytes()
         http_authority.load_state_document(path)
         self.assertEqual(before, record.read_bytes())
+
+    def test_a_refresh_at_a_request_boundary_confirms_a_pending_pair_alone(self):
+        # kittrial-5bb.677 (NOTE 2, mutant G3e): another Store writes the stopped revoke leaving a two-entry
+        # writer record; the running service's refresh_authority(reload=True) must adopt it and confirm the
+        # record down to one entry so the pre-revoke inode cannot be trusted again if moved back.
+        path = self.path()
+        keep = path.with_name(path.name + '.old-inode')
+        os.link(str(path), str(keep))
+        self.addCleanup(lambda: keep.exists() and keep.unlink())
+        other = Store(path)
+        self.assertFalse(self.suspended_in(other))
+        other.state['credentials'][self.rooms_id]['revoked'] = True
+        with mock.patch.object(http_auth, 'confirm_writer_record', lambda _path, _data, pending: pending):
+            other.save()
+        self.assertEqual(2, len(record_of(path)['entries']))
+        self.service.store.refresh_authority(reload=True)
+        self.assertTrue(self.service.state['credentials'][self.rooms_id]['revoked'])
+        self.assertFalse(self.suspended_in(self.service.store))
+        self.assertEqual(1, len(record_of(path)['entries']))
+        os.replace(str(keep), str(path))
+        again = Store(path)
+        credential = again.state['credentials'][self.rooms_id]
+        self.assertTrue(credential.get('suspended') or credential.get('revoked'), credential)
+        self.assert_refused(again)
 
 class LifecycleTests(R2Case):
     def suspend(self):

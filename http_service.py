@@ -9301,8 +9301,8 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     def _rooms_write(self, ctx, action, capability, fn, *, status=200, reason=None,
                      stored=None, item_first=False):
-        # Rooms are for people in this slice: the new rooms.post capability is on no
-        # credential scope, and a coordinator grant must not become a room-write grant.
+        # Rooms are for people in this slice: rooms.post is the fenced rooms scope's one
+        # capability (not on any task/coordinator scope), and no agent credential may write here yet.
         if ctx.principal.via == 'credential':
             raise forbidden('Rooms are for people in this slice: an agent credential cannot write to a room.')
         record, _role = self._project(ctx, CAP_READ)
