@@ -78,7 +78,7 @@ class ArchiveTests(EligibleSetCase):
 
     def test_archiving_after_the_reply_drops_the_stamp(self):
         principal = self.service.authenticate(self.agent, private_activity=True)
-        binding = self.service.agent_wait_authority(principal)[1]
+        binding = self.service.wait_binding(self.service.agent_wait_authority(principal)[1], 'worker')
         credential_id = principal.credential_id
         with self.service.store.lock:
             credential = self.service.state['credentials'][credential_id]
@@ -151,7 +151,7 @@ class NoteSetTests(EligibleSetCase):
 
     def test_note_eligibility_lost_after_the_reply_drops_the_stamp(self):
         principal = self.service.authenticate(self.root_agent, private_activity=True)
-        binding = self.service.agent_wait_authority(principal)[1]
+        binding = self.service.wait_binding(self.service.agent_wait_authority(principal)[1], 'worker')
         credential_id = principal.credential_id
         with self.service.store.lock:
             credential = self.service.state['credentials'][credential_id]
@@ -176,8 +176,8 @@ class EmptyContributorTests(EligibleSetCase):
         self.assertEqual(200, self.member('cora', 'viewer', project=q).status)
         self.assign([self.project, q])
         principal = self.service.authenticate(self.agent, private_activity=True)
-        binding = self.service.agent_wait_authority(principal)[1]
-        self.assertIn(q, dict(binding[2]))
+        binding = self.service.wait_binding(self.service.agent_wait_authority(principal)[1], 'worker')
+        self.assertIn(q, binding[3])                          # the worker form used Q's (empty) read
         credential_id = principal.credential_id
         with self.service.store.lock:
             credential = self.service.state['credentials'][credential_id]

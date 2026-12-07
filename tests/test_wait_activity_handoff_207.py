@@ -31,8 +31,18 @@ class HandoffCase(test_coordinator_grant.Grants):
         self.svc = self.service
         self.principal = self.svc.authenticate(self.agent, private_activity=True)
         self.credential_id = self.principal.credential_id
-        self.binding = self.svc.agent_wait_authority(self.principal)[1]
+        self.binding = self.form_binding('worker')
         self.base_moment = self.svc._expiry_now()
+
+    def form_binding(self, form, secret=None):
+        """The binding a reply of ``form`` carries (v5/v6): the projects THAT form used, plus the note set."""
+        return self.svc.wait_binding(self.svc.agent_wait_authority(self.private(secret))[1], form)
+
+    def age(self, credential_id=None):
+        with self.svc.store.lock:
+            credential = self.svc.state['credentials'][credential_id or self.credential_id]
+            credential['last_used'] = (credential.get('last_used') or self.svc._expiry_now()) - 600
+            self.svc.store.save()
 
     def private(self, secret=None):
         return self.svc.authenticate(secret or self.agent, private_activity=True)
@@ -59,8 +69,11 @@ class HandoffCase(test_coordinator_grant.Grants):
 
 class PrivacyTests(HandoffCase):
     def test_a_private_observation_is_in_no_shared_index_and_no_save_folds_it(self):
-        self.assertNotIn(('credential', self.credential_id), self.svc._pending_activity)
+        self.age()                                            # so a use would be DUE: a leak would be written
         before = self.last_used()
+        self.private()
+        self.assertNotIn(('credential', self.credential_id), self.svc._pending_activity)
+        self.assertEqual(before, self.last_used())
         self.assertEqual(201, self.request('POST', '/v1/projects/%s/tasks' % self.project,
                                            {'title': 'unrelated'}, token=self.tokens['olive']).status)
         self.fold()
@@ -82,7 +95,8 @@ class CandidateTests(HandoffCase):
         self.assertEqual([self.base_moment + 2000], [c.stamp.moment for c in self.candidates()])
 
     def second_project(self):
-        """A second project Q where the agent's account may read but not coordinate (codexrev's P/Q case)."""
+        """A second project Q where the agent's account may read but not coordinate (codexrev's P/Q case); the agent
+        holds the coordinator grant on P."""
         made = self.request('POST', '/v1/projects', {'name': 'Queue'}, token=self.tokens['olive'])
         self.assertIn(made.status, (200, 201), made.data)
         q = made.data.get('id') or made.data.get('project', {}).get('id')
@@ -90,42 +104,55 @@ class CandidateTests(HandoffCase):
         moved = self.request('PATCH', '/v1/agents/%s' % self.agent_id, {'projects': [self.project, q]},
                              token=self.tokens['cora'])
         self.assertEqual(200, moved.status, moved.data)
+        self.assertEqual(200, self.grant().status)
         return q
 
-    def two_bindings(self):
-        binding_p = self.binding
+    def two_forms(self):
         q = self.second_project()
-        binding_pq = self.svc.agent_wait_authority(self.private())[1]
-        self.assertNotEqual(binding_p, binding_pq)
-        return q, binding_p, binding_pq
+        coordinator, worker = self.form_binding('coordinator'), self.form_binding('worker')
+        self.assertNotEqual(coordinator, worker)                  # P only, against P and Q
+        return q, coordinator, worker
 
-    def drop_q(self):
-        moved = self.request('PATCH', '/v1/agents/%s' % self.agent_id, {'projects': [self.project]},
-                             token=self.tokens['cora'])
-        self.assertEqual(200, moved.status, moved.data)
+    def archive(self, project):
+        answer = self.request('POST', '/v1/projects/%s/archive' % project, {}, token=self.tokens['olive'])
+        self.assertIn(answer.status, (200, 204), answer.data)
 
-    def test_distinct_bindings_the_older_valid_one_is_written_when_the_newer_lost_its_project(self):
+    def test_codexrevs_case_the_older_coordinator_reply_is_written_when_q_is_archived(self):
         for order in ('older first', 'newer first'):
             with self.subTest(order=order):
                 self.setUp()
-                _q, binding_p, binding_pq = self.two_bindings()
-                older = (self.at(self.private(), self.base_moment + 1000), binding_p)
-                newer = (self.at(self.private(), self.base_moment + 2000), binding_pq)
+                q, coordinator, worker = self.two_forms()
+                older = (self.at(self.private(), self.base_moment + 1000), coordinator)
+                newer = (self.at(self.private(), self.base_moment + 2000), worker)
                 for principal, binding in ((older, newer) if order == 'older first' else (newer, older)):
                     self.accept(principal, binding)
                 self.assertEqual(2, len(self.candidates()))
-                self.drop_q()
+                self.archive(q)
                 self.fold()
                 self.assertEqual(self.base_moment + 1000, self.last_used())
                 self.assertEqual([], self.candidates())
                 self.tearDown()
 
-    def test_distinct_bindings_control_both_survive_and_the_newer_wins(self):
-        _q, binding_p, binding_pq = self.two_bindings()
-        self.accept(self.at(self.private(), self.base_moment + 1000), binding_p)
-        self.accept(self.at(self.private(), self.base_moment + 2000), binding_pq)
+    def test_codexrevs_case_control_both_survive_and_the_newer_wins(self):
+        _q, coordinator, worker = self.two_forms()
+        self.accept(self.at(self.private(), self.base_moment + 1000), coordinator)
+        self.accept(self.at(self.private(), self.base_moment + 2000), worker)
         self.fold()
         self.assertEqual(self.base_moment + 2000, self.last_used())
+
+    def test_a_pending_ordinary_use_and_an_accepted_wait_the_greater_moment_wins_both_orders(self):
+        for ordinary, waited in ((2000, 1000), (1000, 2000)):
+            with self.subTest(ordinary=ordinary, waited=waited):
+                self.setUp()
+                record = self.svc.state['credentials'][self.credential_id]
+                stamp = self.private()._private_activity[0]._replace(moment=self.base_moment + ordinary,
+                                                                     raw=self.base_moment + ordinary)
+                with self.svc.store.lock:
+                    self.svc._observe_activity(stamp, record, True)
+                self.accept(self.at(self.private(), self.base_moment + waited))
+                self.fold()
+                self.assertEqual(self.base_moment + 2000, self.last_used())
+                self.tearDown()
 
     def test_a_not_due_newer_candidate_stays_and_the_durable_value_is_the_written_one(self):
         self.accept(self.at(self.private(), self.base_moment + 1000))
@@ -221,8 +248,13 @@ class OfferTests(HandoffCase):
         try:
             self.assertTrue(held.wait(10))
             err = io.StringIO()
+            answers = []
+            offering = threading.Thread(target=lambda: answers.append(self.svc.offer_activity()))
             with mock.patch('sys.stderr', err):
-                self.assertFalse(self.svc.offer_activity())
+                offering.start()
+                offering.join(2)                             # the competitor still holds the lock throughout
+                self.assertFalse(offering.is_alive(), 'the offer waited for the lock')
+            self.assertEqual([False], answers)
             self.assertEqual(1, self.svc.activity_counters['skipped_busy'])
             self.assertIn('kept for the next save', err.getvalue())
         finally:
@@ -233,6 +265,8 @@ class OfferTests(HandoffCase):
         self.assertEqual(self.base_moment + 1000, self.last_used())
 
     def test_a_graceful_stop_writes_an_accepted_only_entry(self):
+        self.fold()                                          # write the fixture's own pending uses first
+        self.assertEqual({}, dict(self.svc._pending_activity))
         self.accept(self.at(self.private(), self.base_moment + 1000))
         self.assertNotIn(('credential', self.credential_id), self.svc._pending_activity)    # accepted-only
         self.svc.stop_activity()
