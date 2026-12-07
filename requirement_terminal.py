@@ -5,6 +5,7 @@ and writes only missing evidence. Acceptance and content are never rewritten.
 """
 import hashlib
 import math
+import os
 import time
 from datetime import datetime, timezone
 import keyed_records as core
@@ -502,7 +503,24 @@ def receipt_sha256(receipt):
     return hashlib.sha256(canonical_bytes(receipt)).hexdigest()
 
 
-def scan(project_path, project):
+class ReceiptScanLimit(ValueError):
+    """A bounded reader cannot establish current state within its receipt budget."""
+
+
+def receipt_paths(path, max_entries):
+    if max_entries is None:
+        return path.glob('*.json')
+    paths = []
+    with os.scandir(path) as entries:
+        for index, entry in enumerate(entries):
+            if index >= max_entries:
+                raise ReceiptScanLimit('Requirement receipt directory exceeds the read budget')
+            if entry.name.endswith('.json'):
+                paths.append(path / entry.name)
+    return paths
+
+
+def scan(project_path, project, *, max_entries=None, max_receipt_bytes=None):
     """Damage belongs to its file, and to its id only when that id is readable.
 
     An unidentifiable file is an operator diagnostic, never proof that every
@@ -514,12 +532,13 @@ def scan(project_path, project):
     if path.is_symlink() or not path.is_dir():
         return [], [dict(id=None, message='Requirement receipt directory is damaged; ask the host operator to reconcile it')]
     found, damaged = [], []
-    for entry in path.glob('*.json'):
+    for entry in receipt_paths(path, max_entries):
         saved = None
         try:
             if entry.is_symlink() or not entry.is_file():
                 raise ValueError('Unusable owner receipt')
-            saved = core.read_host_json(entry)
+            saved = (core.read_host_json(entry) if max_receipt_bytes is None
+                     else core.read_host_json(entry, limit=max_receipt_bytes))
             if not isinstance(saved, dict):
                 raise ValueError('Unusable owner receipt')
             if (saved.get('operation') not in ('withdraw', 'supersede')
