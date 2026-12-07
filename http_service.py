@@ -7461,6 +7461,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             raise invalid('The request holds text that is not valid Unicode (half of a surrogate pair)') from None
         self._principal = None
         self._set_cookie_token = None
+        self._guest_cookie = None            # kittrial-5bb.672: the interview page's own cookie (a bind, a forget)
         auth_source = None
         if not anonymous:
             self._principal, auth_source = self._authenticate()
@@ -7593,6 +7594,11 @@ class ApiHandler(BaseHTTPRequestHandler):
             self._say_close = False
         if getattr(self, '_set_cookie_token', None):
             self._send_cookie(self._set_cookie_token)
+        if getattr(self, '_guest_cookie', None):
+            # kittrial-5bb.672: the interview page's own cookie, named for its link (a bind sets it, a
+            # forget ends it); its attributes are made by ``interview_links.guest_cookie``.
+            self.send_header('Set-Cookie', self._guest_cookie)
+            self._guest_cookie = None
         self.end_headers()
         if payload and self.command != 'HEAD':
             self.wfile.write(payload)
@@ -10402,6 +10408,146 @@ class ApiHandler(BaseHTTPRequestHandler):
         return self._mutate(ctx, 'interviews.confirm_binding', ctx.params['pid'], confirm,
                             capability=CAP_INTERVIEWS_INVITE, reason='interview=%s' % ctx.params['ivid'][:40],
                             audit_metadata=metadata)
+
+    # -- the guest's routes (kittrial-5bb.672, slice 1, step 3) -------------------------------------------
+    #
+    # Anonymous to the dispatcher, as the invites' routes are: nobody is authenticated, so the built
+    # CSRF comparison never runs and ``orchestra_session`` is never resolved. What these routes read
+    # of a request is listed here and in ``interview_links.guest_request``, and nothing else: TLS
+    # (``ctx.secure``); for the bind, the Origin header (or ``Sec-Fetch-Site`` when it is absent)
+    # against the configured public origin; the body, whose fields each route names; for the guest
+    # route family, the link's OWN cookie (``_link_cookie``), an Authorization header (refused) and
+    # the X-CSRF-Token the page holds. Every refusal is marked ``_audited_refusal`` before it is
+    # raised, so the default denial audit neither audits nor saves (a guest's refusal is counted in
+    # the interview links' own bucket, step 4): a view, a guest read and a refusal that changes
+    # nothing write nothing (G19, W1).
+
+    def _link_cookie(self, link_id):
+        """What the request's Cookie header carries for THIS link alone: the token, None when the
+        cookie is absent or empty, False when the header carries it twice (refused). No other cookie
+        of the header is read, and no route but the guest routes calls this (1.5)."""
+        header = self.headers.get('Cookie')
+        if not isinstance(header, str):
+            return None
+        name = interview_links.GUEST_COOKIE_PREFIX + link_id + '='
+        found = [part.strip()[len(name):] for part in header.split(';') if part.strip().startswith(name)]
+        if not found:
+            return None
+        return False if len(found) > 1 else (found[0] or None)
+
+    def _member_cookie(self):
+        """Whether the request carries a member's session cookie at all (never resolved): what the
+        view tells its page, so a member is warned before pressing Start (1.3 step 2)."""
+        header = self.headers.get('Cookie')
+        if not isinstance(header, str):
+            return False
+        return any(part.strip().partition('=')[0] == 'orchestra_session' and part.strip().partition('=')[2]
+                   for part in header.split(';'))
+
+    def _interviews_folder(self, project_id):
+        """The project's interviews folder by project id, for the guest's paths (their URLs name no
+        project); 501 on a backend without one."""
+        place = getattr(self.backend, 'files_project', None)
+        project = place(project_id) if place is not None else None
+        if project is None:
+            raise not_implemented(self.INTERVIEWS_UNAVAILABLE)
+        return project
+
+    def _interview_no_query(self):
+        """A guest's route takes no query string at all: the token and the check code travel in the
+        body only (1.3)."""
+        if '?' in self.path:
+            raise HttpError(400, 'invalid_request', 'This request takes nothing in its query string.')
+
+    @route('POST', r'/v1/interview/view', anonymous=True, csrf=False)
+    def interview_view(self, ctx):
+        """What the signed-out interview page shows for a link's token (1.3 step 2): the link id, its
+        state and whether a check code is needed; the inviter's name, the label and the intro when no
+        code is needed. Nothing is written (G2). TLS is required, as it is for a bind."""
+        try:
+            self._interview_no_query()
+            refuse_unknown_fields(ctx.payload, interview_links.VIEW_FIELDS, 'An interview link view')
+            shown = interview_links.public_view(self.service, ctx.payload.get('token'),
+                                                enabled=self._interview_links_enabled(), secure=ctx.secure,
+                                                folder_of=self._interviews_folder)
+            if self._member_cookie():
+                shown['member_cookie'] = True
+            return 200, shown
+        except HttpError:
+            self._audited_refusal = True
+            raise
+
+    @route('POST', r'/v1/interview/bind', anonymous=True, csrf=False)
+    def interview_bind(self, ctx):
+        """Start the interview: the one change that makes a pending link bound (1.3 step 3, G4),
+        answered with the link's own cookie, the CSRF value and the intro. Requires TLS and the
+        configured public origin; takes the token, the check code and the page's nonce from the body
+        only. A same-nonce retry within two minutes is the page's own (a fresh token and value)."""
+        try:
+            self._interview_no_query()
+            refuse_unknown_fields(ctx.payload, interview_links.BIND_BODY, 'An interview bind')
+            interview_links.check_transport(ctx.secure, self.headers.get('Origin'),
+                                            self.headers.get('Sec-Fetch-Site'),
+                                            interview_links.expected_public_origin(self.service))
+            answer, guest_token = interview_links.bind(
+                self.service, ctx.payload, folder_of=self._interviews_folder, source=self._source(),
+                user_agent=self.headers.get('User-Agent'), enabled=self._interview_links_enabled(),
+                unusable=self._unusable, request_id=ctx.request_id)
+            self._guest_cookie = interview_links.guest_cookie(answer['link'], guest_token)
+            return 200, answer
+        except HttpError:
+            self._audited_refusal = True
+            raise
+
+    @route('GET', r'/v1/interview/(?P<ilid>' + ID + r')/me', anonymous=True, csrf=False)
+    def interview_me(self, ctx):
+        """The guest's page (1.5): the intro, the label, whether the interview is paused, the open
+        question, this session's lines and the CSRF value. To the link's own cookie, while the link
+        is bound, the interview is open and the session lives; a refusal carries none of them."""
+        return self._guest_route(ctx, 'me')
+
+    @route('POST', r'/v1/interview/(?P<ilid>' + ID + r')/answer', anonymous=True, csrf=False)
+    def interview_answer(self, ctx):
+        """The guest's answer to the open question: a line in the interview's folder, behind the
+        session's CSRF value."""
+        return self._guest_route(ctx, 'answer')
+
+    @route('POST', r'/v1/interview/(?P<ilid>' + ID + r')/skip', anonymous=True, csrf=False)
+    def interview_skip(self, ctx):
+        """The guest skips the open question."""
+        return self._guest_route(ctx, 'skip')
+
+    @route('POST', r'/v1/interview/(?P<ilid>' + ID + r')/pause', anonymous=True, csrf=False)
+    def interview_pause(self, ctx):
+        """The guest pauses the interview (a pause while paused writes no line and refreshes nothing)."""
+        return self._guest_route(ctx, 'pause')
+
+    @route('POST', r'/v1/interview/(?P<ilid>' + ID + r')/forget', anonymous=True, csrf=False)
+    def interview_forget(self, ctx):
+        """"Forget this browser" (1.5): the session's token hash and CSRF value go, the interview pauses
+        and the link's cookie ends. To go on, the inviter re-issues the link (1.6): a link that is
+        bound binds no more."""
+        return self._guest_route(ctx, 'forget')
+
+    def _guest_route(self, ctx, action):
+        """The guest route family's one way in (1.5): the fields the action takes, then
+        ``interview_links.guest_request``, which reads the link's own cookie and nothing else of the
+        browser; a forget ends that cookie."""
+        try:
+            self._interview_no_query()
+            payload = ctx.payload if ctx.payload is not None else {}
+            refuse_unknown_fields(payload, interview_links.GUEST_FIELDS[action], 'An interview %s' % action)
+            status, body, forget = interview_links.guest_request(
+                self.service, ctx.params['ilid'], self._link_cookie(ctx.params['ilid']), action, payload,
+                secure=ctx.secure, enabled=self._interview_links_enabled(), folder_of=self._interviews_folder,
+                unusable=self._unusable, bearer=self.headers.get('Authorization') is not None,
+                csrf=self.headers.get('X-CSRF-Token'), request_id=ctx.request_id)
+            if forget:
+                self._guest_cookie = interview_links.guest_cookie(body['link'])
+            return status, body
+        except HttpError:
+            self._audited_refusal = True
+            raise
 
     @route('POST', r'/v1/accounts/(?P<uid>' + ID + r')/disable')
     def account_disable(self, ctx):
@@ -19631,6 +19777,12 @@ def main(argv=None):
     parser.add_argument('--session-absolute-hours', type=int, default=None, metavar='HOURS',
                         help='session absolute limit: 1 to 168 whole hours (default 12), never shorter than '
                              '--session-idle-minutes. No use extends it')
+    parser.add_argument('--interview-session-idle-minutes', type=int, default=None, metavar='MINUTES',
+                        help='guest interview session idle limit: 60 to 4320 whole minutes (default 1440), '
+                             'refreshed only by an answer, a skip or a pause that really pauses (kittrial-5bb.672)')
+    parser.add_argument('--interview-session-absolute-hours', type=int, default=None, metavar='HOURS',
+                        help='guest interview session absolute limit: 24 to 336 whole hours (default 168), never '
+                             'shorter than --interview-session-idle-minutes. No use extends it')
     parser.add_argument('--approval-by-another-party', action='store_true',
                         help='nobody approves (or recommends) work of their own party: an account, its agents '
                              'and the worker credentials it issued. Off unless given')
@@ -19640,6 +19792,11 @@ def main(argv=None):
     parser.add_argument('--public-url',
                         help='canonical base URL of this service, used only to render '
                              'copyable agent setup/resume snippets (e.g. https://host)')
+    parser.add_argument('--public-origin',
+                        help='the origin a browser sends for this site, https only with a host and an '
+                             'optional port (e.g. https://host or https://host:port): an interview link\'s bind '
+                             'compares the request\'s Origin header with it. Without it no interview link binds '
+                             '(kittrial-5bb.672)')
     parser.add_argument('--password-min-length', type=int, default=DEFAULT_PASSWORD_MIN, metavar='N',
                         help='the installation password minimum: 1 to 1024 characters (default '
                              + str(DEFAULT_PASSWORD_MIN) + '). A password already set keeps working '
@@ -19672,6 +19829,12 @@ def main(argv=None):
         # never a clamped value (kittrial-5bb.330). An omitted flag keeps 30 min / 12 h.
         session_idle, session_absolute = session_limit_seconds(args.session_idle_minutes,
                                                                args.session_absolute_hours)
+        # The guest interview session's life (kittrial-5bb.672), refused the same way: one sentence
+        # and a non-zero exit before the state is opened. An omitted flag keeps 24 h / 7 days.
+        interview_session = interview_links.session_lives(
+            None if args.interview_session_idle_minutes is None else args.interview_session_idle_minutes * 60,
+            None if args.interview_session_absolute_hours is None
+            else args.interview_session_absolute_hours * 3600)
     except ValueError as error:
         parser.error(str(error))
 
@@ -19767,6 +19930,12 @@ def main(argv=None):
         problem = public_url_problem(args.public_url, 'the service start (--public-url)')
         if problem:
             parser.error(problem)
+    if args.public_origin:
+        # kittrial-5bb.672: one sentence, before the state is opened or a port is bound.
+        from server_address import public_origin_problem
+        problem = public_origin_problem(args.public_origin, 'the service start (--public-origin)')
+        if problem:
+            parser.error(problem)
     store = Store(args.state)
     if args.backend == 'endpoint' and (not args.endpoint or not args.root):
         parser.error('--backend endpoint requires --endpoint and --root '
@@ -19774,10 +19943,13 @@ def main(argv=None):
     trusted = list(args.trusted_proxy)
     if args.trust_proxy and 'localhost' not in trusted:
         trusted.append('localhost')
-    service = Service(store, public_url=args.public_url, approval_by_another_party=args.approval_by_another_party,
+    service = Service(store, public_url=args.public_url, public_origin=args.public_origin,
+                      approval_by_another_party=args.approval_by_another_party,
                       agent_credential_days=args.agent_credential_days,
                       password_min_length=password_min_length,
-                      session_idle=session_idle, session_absolute=session_absolute)
+                      session_idle=session_idle, session_absolute=session_absolute,
+                      interview_session_idle=interview_session[0],
+                      interview_session_absolute=interview_session[1])
     service.LOGINS_PER_ADDRESS = args.logins_per_address
     backend = build_backend(service, args)
     for line in operator_allowlist_warnings(args.root if args.backend == 'endpoint' else None):

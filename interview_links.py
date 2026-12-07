@@ -13,7 +13,9 @@ while ``schema_version`` stays 1, so nothing here bumps it.
 The first part is the record: the ids, the fields, what each state requires of them, the label a
 guest is named by, and ``status``. The second part (slice 1, step 2) is what a member does with a
 link through the service: create, list, read, revoke, "Not them", re-issue, "Start again" and
-confirm the binding, each under ``store.lock``; the guest's view and bind follow in step 3.
+confirm the binding, each under ``store.lock``. The third part (step 3) is the guest's: the view,
+the bind (TLS, the configured public origin, the check code, one widening) and the guest route
+family behind its one entry point, ``guest_request``.
 
 * **The clocks.** A life is checked on both clocks, as every auth life is. ``expires_at`` is a
   deadline on the service's monotone clock (``Service._expiry_now``); ``issued_raw`` with ``ttl`` is
@@ -34,10 +36,11 @@ import secrets
 import shutil
 
 import interview_store
-from http_auth import (HttpError, conflict, forbidden, hash_password, invalid, needs_rehash, new_token,
-                       not_found, now_iso, token_hash, verify_password)
-from http_authority import CAP_INTERVIEWS_INVITE, CAP_READ
+from http_auth import (HttpError, address_group, conflict, forbidden, hash_password, invalid, needs_rehash,
+                       new_token, not_found, now_iso, token_hash, verify_password)
+from http_authority import CAP_INTERVIEWS_INVITE, CAP_READ, ROLE_CAPABILITIES
 from rooms import _timestamp
+from server_address import origin_form
 
 SCHEMA_VERSION = 1
 LINK_ID = interview_store.LINK_ID
@@ -71,6 +74,7 @@ RESTORE = '(restore)'
 CHECK_CODE = '(check code)'
 RECHECK = 're-check: '
 RECHECK_ARCHIVED = RECHECK + 'project archived'
+RECHECK_UNUSABLE = RECHECK + 'project unusable'
 RECHECK_INVITER = RECHECK + 'inviter right'
 
 RECORD_FIELDS = frozenset((
@@ -664,9 +668,15 @@ def _answer(service, interview, record, token, code, *, shown):
 
 def _ended(service, record, principal):
     """Revoke ``record`` by ``principal``: its guest session and the bind nonce go with it. (Lock held.)"""
+    return _end_by(service, record, principal.user_id)
+
+
+def _end_by(service, record, by):
+    """Revoke ``record`` with ``by`` as its ``revoked_by`` (an account's id, or one of the service's own
+    names, ``_actor``): its guest session and the bind nonce go with it. (Lock held.)"""
     record['state'] = 'revoked'
     record['revoked_at'] = now_iso(service._now())
-    record['revoked_by'] = principal.user_id
+    record['revoked_by'] = by
     record['bound_session_hash'] = None
     record['bound_csrf'] = None
     record['bind_nonce_hash'] = None
@@ -967,3 +977,616 @@ def confirm_binding(service, principal, project_id, folder, interview_id, link_i
                         pass
                 raise
         return {'link': link_view(service, record)}
+
+
+# -- the guest: view, bind and the guest route family (slice 1, step 3) --------------------------------
+#
+# Anonymous to the dispatcher (``anonymous=True, csrf=False``), as the invites' routes are: nobody is
+# authenticated, so the built CSRF comparison never runs. ``guest_request`` below is the guest route
+# family's ONE entry point and does what those two would have, for a guest: it reads ONLY the link's
+# own cookie (the handler's ``_guest_cookie``), refuses an ``Authorization`` header, ignores
+# ``orchestra_session``, takes the interview's one authority decision (``interview_decision``), finds
+# the session unexpired and checks the link's own CSRF value on every write (``guest_csrf_ok``). No
+# route but the guest routes reads an ``orchestra_guest_*`` cookie, and these read no other one
+# (the isolation rule of the design, M4).
+#
+# Nothing a guest does makes a session, an account or a credential: a guest token is kept as
+# ``bound_session_hash`` in its link record alone, and ``Service.authenticate`` is not changed.
+#
+# What writes (design 1.5), so W1 and G19 can be counted exactly: a view, a guest read and every
+# refusal that changes nothing write nothing (the routes mark their refusals ``_audited_refusal``, so
+# the default denial audit does not write either). A bind is one widening. The fifth wrong code, a
+# revocation by the decision and ``forget`` are narrowings. The first guest request a bound session's
+# token authenticates clears the bind nonce: one narrowing, and none after it. A guest's lines and
+# the idle stamp go to the interview's folder, never to the state.
+
+#: How long a page's bind nonce may retry its bind, in seconds (1.3 step 4).
+BIND_NONCE_TTL = 120
+#: Wrong check codes that end a link (1.9, G13).
+CHECK_CODE_MAX_MISSES = 5
+#: A guest session's life, in seconds: idle, refreshed only by an answer, a skip or a pause that
+#: really pauses (1.4, G15), and absolute, from the bind. The installation's settings are held to
+#: the bounds beside them (``session_lives``).
+SESSION_IDLE = 24 * 3600
+SESSION_IDLE_MIN = 3600
+SESSION_IDLE_MAX = 72 * 3600
+SESSION_ABSOLUTE = 7 * 24 * 3600
+SESSION_ABSOLUTE_MIN = 24 * 3600
+SESSION_ABSOLUTE_MAX = 14 * 24 * 3600
+#: The idle stamp is kept in memory and saved to the interview's folder at most this often (1.4).
+STAMP_SAVE_EVERY = 300
+#: The forms of what the guest routes take: a link token (as ``http_auth.new_token`` makes one), the
+#: nonce a page makes once (16 random bytes or more, URL-safe), a check code, and the link's cookie.
+TOKEN = re.compile(r'[A-Za-z0-9_-]{43}\Z')
+NONCE = re.compile(r'[A-Za-z0-9_-]{22,128}\Z')
+CODE = re.compile(r'[0-9]{6}\Z')
+GUEST_COOKIE_PREFIX = 'orchestra_guest_'
+#: What the view and the bind take in their body; a skip and a pause take an empty ``text`` or none.
+VIEW_FIELDS = ('token',)
+BIND_BODY = ('token', 'nonce', 'code')
+ANSWER_FIELDS = ('text', 'operation_id')
+SKIP_FIELDS = ('operation_id', 'text')
+#: What each guest route takes in its body: a read takes nothing, and a forget its operation id (its pause).
+GUEST_FIELDS = {'me': (), 'answer': ANSWER_FIELDS, 'skip': SKIP_FIELDS, 'pause': SKIP_FIELDS,
+              'forget': ('operation_id',)}
+#: The guest route family's actions; a write (every one but ``me``) is behind ``guest_csrf_ok``.
+GUEST_ACTIONS = ('me', 'answer', 'skip', 'pause', 'forget')
+
+HTTPS_REQUIRED = ('An interview link needs HTTPS: this request came over plain HTTP, so it is refused and '
+                  'the link is untouched.')
+ORIGIN_REFUSED = 'This request does not come from the site the interview link was opened on, so it is refused.'
+NO_PUBLIC_ORIGIN = ('Interview links are not ready on this installation: the operator starts the service with '
+                    'its public origin (--public-origin) first.')
+LINK_UNKNOWN = 'This link is not one this site made, or it is not written right.'
+LINK_ENDED = 'This link is %s. Ask %s for a new one.'
+LINK_USED = 'This link has already been used. Ask %s for a new one.'
+THE_SENDER = 'the person who sent it to you'
+TOO_MANY_OPEN = ('Too many interviews are open in this project already (at most %d). Ask %s to go on later.')
+CODE_WRONG = 'That is not the check code. %d tries left.'
+CODE_GONE = 'This link was closed after %d wrong check codes. Ask %s for a new one.'
+CODE_NOT_NEEDED = 'This link needs no check code.'
+BEARER_REFUSED = 'An interview page takes no Authorization header.'
+SESSION_REFUSED = 'This browser holds no session of that interview. Open the link again.'
+SESSION_ENDED = 'This interview\'s session ended after a time with no answer. Ask %s for a new link.'
+CSRF_REFUSED = 'The page\'s security value does not match this interview session. Reload the page.'
+INTERVIEW_CLOSED = 'This interview is closed.'
+PAUSED = 'Interviews are switched off on this installation: this one waits until they are on again.'
+SESSION_LIFE_REFUSAL = ('The guest interview session\'s life must be an idle limit from 1 to 72 hours and an '
+                        'absolute limit from 1 to 14 days, the absolute one never shorter than the idle one.')
+
+
+def session_lives(idle=None, absolute=None):
+    """The guest session's idle and absolute limits, in seconds: the reviewed defaults when ``None``,
+    each within its bounds, and the absolute one never shorter than the idle one. Anything else is
+    refused with one sentence, where the setting is read and before any state is opened."""
+    idle = SESSION_IDLE if idle is None else idle
+    absolute = SESSION_ABSOLUTE if absolute is None else absolute
+    for value, low, high in ((idle, SESSION_IDLE_MIN, SESSION_IDLE_MAX),
+                             (absolute, SESSION_ABSOLUTE_MIN, SESSION_ABSOLUTE_MAX)):
+        if type(value) is not int or not low <= value <= high:
+            raise ValueError(SESSION_LIFE_REFUSAL)
+    if absolute < idle:
+        raise ValueError(SESSION_LIFE_REFUSAL)
+    return idle, absolute
+
+
+def expected_public_origin(service):
+    """The origin a browser sends for this site (``https://host[:port]``): the installation's configured
+    public origin (``Service.public_origin``) in the one compared form, or None when it has none or it
+    is not an https origin, and then no link binds. A bind compares the request's Origin with THIS,
+    never with its Host (1.3 step 3)."""
+    return origin_form(getattr(service, 'public_origin', None))
+
+
+def check_transport(secure, origin, fetch_site, expected):
+    """G3 and N2 at the edge, before anything of a link is read. ``secure`` is ``_is_secure()``;
+    ``origin`` is the Origin header (None when absent) and ``fetch_site`` Sec-Fetch-Site; ``expected``
+    is ``expected_public_origin``. TLS first. Then the origin the request claims: an Origin header must
+    be the configured one (``Origin: null`` never is), and an absent one needs ``Sec-Fetch-Site:
+    same-origin``."""
+    if secure is not True:
+        raise HttpError(403, 'https_required', HTTPS_REQUIRED)
+    if expected is None:
+        raise HttpError(503, 'interview_links_unavailable', NO_PUBLIC_ORIGIN)
+    if origin is not None:
+        if origin_form(origin) != expected:
+            raise HttpError(403, 'origin_refused', ORIGIN_REFUSED)
+        return
+    if fetch_site != 'same-origin':
+        raise HttpError(403, 'origin_refused', ORIGIN_REFUSED)
+
+
+def guest_path(link_id):
+    return '/v1/interview/%s/' % link_id
+
+
+def guest_cookie(link_id, token=None):
+    """The ``Set-Cookie`` value of the interview page's own cookie for ``link_id``: the guest token on a
+    bind, or the cookie's end (``Max-Age=0``) on a forget (1.3 step 3, 1.5). HttpOnly, SameSite=Strict
+    and Secure, and named for the link, so two interviews fit in one browser. The path is tidiness, not
+    isolation: the server rule is (``_guest_cookie`` reads only this one)."""
+    attributes = '%s=%s; Path=%s; HttpOnly; SameSite=Strict; Secure' % (
+        GUEST_COOKIE_PREFIX + link_id, token if token is not None else '', guest_path(link_id))
+    return attributes if token is not None else attributes.replace('; HttpOnly', '; Max-Age=0; HttpOnly')
+
+
+_FAMILIES = ((re.compile(r'Firefox/'), 'Firefox'), (re.compile(r'Edg/'), 'Edge'), (re.compile(r'OPR/'), 'Opera'),
+             (re.compile(r'Chrome/'), 'Chrome'), (re.compile(r'Safari/'), 'Safari'), (re.compile(r'curl/'), 'curl'),
+             (re.compile(r'[Ww]get'), 'wget'), (re.compile(r'Python-urllib|python-requests'), 'python'))
+
+
+def browser_family(user_agent):
+    """A coarse family of the User-Agent (what ``bound_from`` keeps, never the whole string)."""
+    text = user_agent if isinstance(user_agent, str) else ''
+    for pattern, family in _FAMILIES:
+        if pattern.search(text):
+            return family
+    return 'other' if text else 'none'
+
+
+def _guest_off():
+    error = HttpError(403, 'interview_links_disabled', PAUSED)
+    error.nothing_done = True
+    return error
+
+
+def _narrowing(service, request_id=None, action=None, *, project_id=None, reason=None):
+    """Save a narrowing on the guest's path, with its audit line when ``action`` names one: the line
+    says ``committed`` when the save wrote, and ``committed-unsaved`` when it failed (the narrowing
+    then holds in memory and the state is marked unsaved, so the next save writes both: a kept
+    narrowing, as ``Service._save_narrowing`` keeps one). The nonce's clear has no line. A failed
+    save is not the guest's to be told: the answer stays the one the narrowing earns."""
+    event = None
+    if action is not None:
+        event = service.audit(request_id, None, action, 'committed', project_id=project_id, reason=reason)
+    try:
+        service._save_narrowing()
+    except Exception:
+        if event is not None:
+            event['outcome'] = 'committed-unsaved'
+
+
+def _ask(service, record):
+    """Whom the holder of ``record`` is told to ask: the inviter's name when the link needs no check code
+    (the view gives it then too), else nobody's. A holder without the code learns nothing (1.9)."""
+    if record['check_code_hash'] is not None:
+        return THE_SENDER
+    return str(_name_of(service, record['inviter']))[:ID_MAX]
+
+
+def _by_token(service, token):
+    """(Lock held.) The record a token names and its key in the state: the one answer (404) for a token
+    that is unknown, is not a token's shape, or whose record is damaged. A miss, which step 4 counts."""
+    if not _matches(token, TOKEN):
+        raise HttpError(404, 'link_not_found', LINK_UNKNOWN)
+    digest = token_hash(token)
+    record = links(service).get(digest)
+    if record is None:
+        raise HttpError(404, 'link_not_found', LINK_UNKNOWN)
+    return digest, record
+
+
+def _by_id(service, link_id):
+    """(Lock held.) The link ``link_id`` names, in any project (a guest route's path names none): 404
+    when none does. The id is unique across the state (``new_record`` makes it so)."""
+    for record in links(service).values():
+        if record['id'] == link_id:
+            return record
+    raise HttpError(404, 'link_not_found', LINK_UNKNOWN)
+
+
+def public_view(service, token, *, enabled, secure, folder_of):
+    """What the signed-out interview page shows for a token (1.3 step 2). Nothing is written (G2).
+
+    The link id, its state and whether a check code is needed; the inviter's name, the label and the
+    intro only when no code is needed, so a holder without the code learns neither the project nor
+    the topic (1.9). For a bound link the link id and ``bound``, and nothing else: the page then reads
+    ``GET me`` with the cookie it holds. An ended link is a 410 that says which end. TLS is required,
+    as it is for a bind: the token would cross the network in clear.
+    """
+    if secure is not True:
+        raise HttpError(403, 'https_required', HTTPS_REQUIRED)
+    with service.store.lock:
+        _digest, record = _by_token(service, token)
+        state_now = status(service, record)
+        if state_now == 'bound':
+            return {'link': record['id'], 'state': 'bound'}
+        if state_now != 'pending':
+            raise HttpError(410, 'link_ended', LINK_ENDED % (state_now, _ask(service, record)))
+        if enabled is not True:
+            raise _guest_off()
+        shown = {'link': record['id'], 'state': 'pending',
+                 'check_code_needed': record['check_code_hash'] is not None}
+        if not shown['check_code_needed']:
+            interview = _meta(folder_of(record['project']), record['interview_id'])
+            shown.update(label=record['label'], inviter=str(_name_of(service, record['inviter']))[:ID_MAX],
+                         intro=interview['intro'])
+        return shown
+
+
+def _inviter_holds(service, record):
+    """(Lock held.) Whether the link's inviter still holds ``interviews.invite`` in the link's project and
+    is not disabled, read from the state alone (there is no session on the guest's path): as
+    ``invites._holds`` reads it."""
+    user = (service.state.get('users') or {}).get(record['inviter'])
+    if not isinstance(user, dict) or user.get('disabled'):
+        return False
+    if user.get('superuser'):
+        return True
+    members = (service.state.get('memberships') or {}).get(record['project'])
+    role = members.get(record['inviter']) if isinstance(members, dict) else None
+    return CAP_INTERVIEWS_INVITE in ROLE_CAPABILITIES.get(role, frozenset())
+
+
+def interview_decision(service, project_id, record, *, enabled, unusable=None, request_id=None):
+    """The interview's one authority decision for the link ``record`` (design 2.6): steps 1 to 3 in
+    slice 1; steps 4 and 5, the consenting owner and the interviewer, come with the interviewer.
+
+    Answers ``'open'``; ``'suspended'`` while the switch is off (nothing is written: the interview
+    waits); or ``'revoked'``: the project is archived or unusable, or the inviter lost
+    ``interviews.invite`` there or is disabled. A revocation is stored on the link first
+    (``revoked_by`` names the re-check), audited and saved as a narrowing, so whichever caller comes
+    next sees the same outcome. (Lock held.) ``unusable`` is the handler's ``_unusable``, answering a
+    verdict or None; a backend without the rule has none.
+    """
+    if enabled is not True:
+        return 'suspended'
+    project = (service.state.get('projects') or {}).get(project_id)
+    if not isinstance(project, dict) or project.get('archived'):
+        cause = RECHECK_ARCHIVED
+    elif unusable is not None and unusable(project_id) is not None:
+        cause = RECHECK_UNUSABLE
+    elif not _inviter_holds(service, record):
+        cause = RECHECK_INVITER
+    else:
+        return 'open'
+    _end_by(service, record, cause)
+    _narrowing(service, request_id, 'interviews.revoked', project_id=project_id,
+               reason='interview=%s link=%s %s' % (record['interview_id'], record['id'], cause))
+    return 'revoked'
+
+
+def _open_count(service, project_id, moment):
+    """(Lock held.) The project's open interviews: its links that are bound and not finished (the cap
+    of 1.1 is held where a link binds)."""
+    return sum(1 for record in links(service).values()
+               if record['project'] == project_id and status(service, record, moment) == 'bound')
+
+
+def _nonce_live(record, nonce, moment):
+    """Whether ``nonce`` is the page's own, still within its two minutes."""
+    return (record['bind_nonce_hash'] is not None and moment < record['bind_nonce_until']
+            and secrets.compare_digest(record['bind_nonce_hash'], token_hash(nonce)))
+
+
+def _session_secrets(service, record, nonce, moment):
+    """A fresh guest token (answered once, for the cookie) and CSRF value for ``record``; the nonce's
+    hash and its deadline go on the record with them, so the page may retry its bind once."""
+    guest_token = new_token()
+    record['bound_session_hash'] = token_hash(guest_token)
+    record['bound_csrf'] = secrets.token_urlsafe(32)
+    record['bind_nonce_hash'] = token_hash(nonce)
+    record['bind_nonce_until'] = moment + BIND_NONCE_TTL
+    return guest_token
+
+
+def _bind_answer(service, record, interview):
+    """A bind's answer (1.3 step 3): the CSRF value and the intro, with the label and the inviter's
+    name the view held back while a code was needed. The guest token goes to the cookie alone."""
+    return {'link': record['id'], 'state': 'bound', 'csrf': record['bound_csrf'], 'intro': interview['intro'],
+            'label': record['label'], 'inviter': str(_name_of(service, record['inviter']))[:ID_MAX]}
+
+
+def bind(service, payload, *, folder_of, source, user_agent, enabled, unusable, request_id):
+    """Start the interview: the one change that makes a pending link bound (1.3 step 3, G4).
+
+    Called after ``check_transport``. Under ``store.lock``, in order: the record by the token's hash
+    (404 ``link_not_found``, a miss); its state: a bound link answers ``link_used`` unless its own
+    nonce retries within the two minutes (a fresh token and CSRF value replace both and the nonce is
+    used up, in one widening: the one retry); an ended link is a 410; ``interview_decision`` (which
+    may revoke the link first); the check code, each wrong one counted and saved (403
+    ``check_code_refused``) and the fifth ending the link (410 ``link_ended``, G13); the project's
+    open cap (409 ``too_many_open``); then the bind in ONE ``Service._widening``: the record, the audit line and
+    the folder's confirmation of the binding when the code was used (the folder first, written back
+    when the record's save fails). A failed save undoes all of it, so no cookie is issued for a link
+    the file still calls pending. Answers ``(body, guest token for the link's cookie)``.
+    """
+    token, nonce, code = payload.get('token'), payload.get('nonce'), payload.get('code')
+    if not _matches(nonce, NONCE):
+        raise invalid('The bind nonce must be 22-128 URL-safe characters the page makes once.')
+    if code is not None and not _matches(code, CODE):
+        raise invalid('The check code is six digits.')
+    if enabled is not True:
+        raise _guest_off()
+    with service.store.lock:
+        digest, record = _by_token(service, token)
+        moment = service._expiry_now()
+        state_now = status(service, record, moment)
+        if state_now == 'bound':
+            if _nonce_live(record, nonce, moment):
+                interview = _meta(folder_of(record['project']), record['interview_id'])
+                # The retry's rotation and the nonce's clear are ONE change: remembered before
+                # either is made, so a failed save takes both back together (1.3 step 4).
+                with service._widening() as change:
+                    change.remember(service.state['interview_links'], digest)
+                    guest_token = _session_secrets(service, record, nonce, moment)
+                    record['bind_nonce_hash'] = None
+                    record['bind_nonce_until'] = None
+                    check_record(record)
+                    change.save()
+                return _bind_answer(service, record, interview), guest_token
+            raise HttpError(409, 'link_used', LINK_USED % _ask(service, record))
+        if state_now != 'pending':
+            raise HttpError(410, 'link_ended', LINK_ENDED % (state_now, _ask(service, record)))
+        if interview_decision(service, record['project'], record, enabled=enabled, unusable=unusable,
+                              request_id=request_id) != 'open':
+            raise HttpError(410, 'link_ended', LINK_ENDED % ('revoked', _ask(service, record)))
+        if record['check_code_hash'] is None:
+            if code is not None:
+                raise invalid(CODE_NOT_NEEDED)
+        elif code is None or not verify_password(record['check_code_hash'], code):
+            record['check_code_misses'] += 1
+            misses = record['check_code_misses']
+            ended = misses >= CHECK_CODE_MAX_MISSES
+            if ended:
+                _end_by(service, record, CHECK_CODE)
+            check_record(record)
+            # Each wrong code is the record's one change; the fifth is the link's end (G13).
+            _narrowing(service, request_id, 'interviews.revoked' if ended else None,
+                       project_id=record['project'] if ended else None,
+                       reason='interview=%s link=%s %s' % (record['interview_id'], record['id'], CHECK_CODE)
+                       if ended else None)
+            if ended:
+                raise HttpError(410, 'link_ended', CODE_GONE % (CHECK_CODE_MAX_MISSES, _ask(service, record)))
+            raise HttpError(403, 'check_code_refused', CODE_WRONG % (CHECK_CODE_MAX_MISSES - misses))
+        if _open_count(service, record['project'], moment) >= OPEN_MAX_PER_PROJECT:
+            raise HttpError(409, 'too_many_open', TOO_MANY_OPEN % (OPEN_MAX_PER_PROJECT, _ask(service, record)))
+        folder = folder_of(record['project'])
+        interview = _meta(folder, record['interview_id'])
+        if interview['state'] != 'open':
+            raise HttpError(410, 'interview_closed', INTERVIEW_CLOSED)
+        # The bind is ONE change, remembered before the record is touched: a failed save takes
+        # the record back as it was, and the folder's confirmation with it.
+        prior = None
+        try:
+            with service._widening() as change:
+                change.remember(service.state['interview_links'], digest)
+                guest_token = _session_secrets(service, record, nonce, moment)
+                record['state'] = 'bound'
+                record['bound_at'] = now_iso(service._now())
+                record['bound_from'] = {'address_group': address_group(source)[:ADDRESS_GROUP_MAX] if source else 'unknown',
+                                        'browser_family': browser_family(user_agent)}
+                record['bound_issued_at'] = moment
+                record['bound_issued_raw'] = service._raw_now()
+                record['bound_ttl'] = service.interview_session_absolute
+                if record['check_code_hash'] is not None:
+                    # The code reached the guest by another way than the link, so the binding stands confirmed.
+                    record['binding_confirmed_by'] = record['inviter']
+                    record['binding_confirmed_at'] = record['bound_at']
+                    record['binding_confirmed_how'] = 'check code'
+                check_record(record)
+                if record['binding_confirmed_at'] is not None:
+                    try:
+                        prior, _updated = interview_store.confirm_binding(
+                            folder, record['interview_id'], record['inviter'], record['bound_at'], 'check code')
+                    except interview_store.Refusal as error:
+                        raise _refused(error) from None
+                service.audit(request_id, None, 'interviews.bound', 'committed', project_id=record['project'],
+                              reason='interview=%s link=%s from=%s/%s' % (
+                                  record['interview_id'], record['id'], record['bound_from']['address_group'],
+                                  record['bound_from']['browser_family']))
+                change.save()
+        except BaseException:
+            if prior is not None:
+                try:
+                    interview_store.write_interview(folder, prior)
+                except Exception:
+                    pass
+            raise
+        return _bind_answer(service, record, interview), guest_token
+
+
+def _session_expired(service, folder, record, moment):
+    """(Lock held.) Whether the guest session of ``record`` is past its absolute life or its idle one,
+    each on both clocks. The idle one is refreshed only by an answer, a skip or a real pause."""
+    if service._expired(moment, expires_at=record['bound_issued_at'] + record['bound_ttl'],
+                        issued_raw=record['bound_issued_raw'], lifetime=record['bound_ttl']):
+        return True
+    last_at, last_raw = _activity(service, folder, record)
+    idle = service.interview_session_idle
+    return service._expired(moment, expires_at=last_at + idle, issued_raw=last_raw, lifetime=idle)
+
+
+def _stamps(service):
+    """The idle stamps this process keeps, by ``(project, interview)``: ``guest.json`` in memory."""
+    stamps = service.__dict__.get('_interview_stamps')
+    if stamps is None:
+        stamps = service._interview_stamps = {}
+    return stamps
+
+
+def _activity(service, folder, record):
+    """(Lock held.) When the guest of ``record`` was last active, as ``(monotone moment, raw clock)``:
+    the stamp kept in memory, else the one saved in the interview's folder, else the bind. A stamp
+    older than the bind belongs to an earlier link of the interview and is not used."""
+    key = (record['project'], record['interview_id'])
+    entry = _stamps(service).get(key)
+    if entry is None:
+        try:
+            saved = interview_store.read_guest_stamps(folder, record['interview_id'])
+        except interview_store.Refusal as error:
+            raise _refused(error) from None
+        if saved is None:
+            return record['bound_issued_at'], record['bound_issued_raw']
+        entry = dict(saved, saved_raw=service._raw_now())
+        _stamps(service)[key] = entry
+    if entry['last_activity_at'] < record['bound_issued_at']:
+        return record['bound_issued_at'], record['bound_issued_raw']
+    return entry['last_activity_at'], entry['last_activity_raw']
+
+
+def _touch(service, folder, record):
+    """(Lock held.) The guest was active now: the idle stamp moves, and is saved to the interview's
+    folder at most every STAMP_SAVE_EVERY (a folder write, never a state write). A stamp that cannot
+    be saved stays in memory, and the next one saves it: losing it only shortens the session."""
+    key = (record['project'], record['interview_id'])
+    stamps = _stamps(service)
+    kept = stamps.get(key)
+    now_raw, moment = service._raw_now(), service._expiry_now()
+    entry = {'last_activity_raw': now_raw, 'last_activity_at': moment,
+             'saved_at': kept['saved_at'] if kept else None, 'saved_raw': kept['saved_raw'] if kept else None}
+    stamps[key] = entry
+    if entry['saved_raw'] is not None and now_raw - entry['saved_raw'] < STAMP_SAVE_EVERY:
+        return
+    try:
+        saved = {'schema_version': interview_store.SCHEMA_VERSION, 'last_activity_raw': now_raw,
+                 'last_activity_at': moment, 'saved_at': now_iso(service._now())}
+        interview_store.save_guest_stamps(folder, record['interview_id'], saved)
+    except (interview_store.Refusal, OSError, ValueError):
+        return
+    entry['saved_at'], entry['saved_raw'] = saved['saved_at'], now_raw
+
+
+def guest_csrf_ok(supplied, record):
+    """(1.5, G20.) Whether a guest write carries the CSRF value of THIS link's session: equal by
+    ``secrets.compare_digest`` to the record's ``bound_csrf``, which no other link shares. A session
+    that ended holds no value, so nothing passes for it."""
+    value = record['bound_csrf']
+    return (isinstance(supplied, str) and supplied.isascii() and value is not None
+            and secrets.compare_digest(supplied, value))
+
+
+def _paused(lines):
+    return bool(lines) and lines[-1]['kind'] == 'pause'
+
+
+def session_lines(lines, link_id):
+    """What ``GET me`` shows the guest of ``link_id`` (1.5, G14): the interview's lines from this
+    session on. The lines of another link's guest (an earlier link of the interview) and what came
+    before them are not this guest's to read; the member's lines since then are."""
+    start = 0
+    for number, line in enumerate(lines):
+        if line['kind'] in interview_store.GUEST_KINDS and line.get('link_id') != link_id:
+            start = number + 1
+    return lines[start:]
+
+
+def _me(record, interview, lines):
+    """``GET me``'s answer (1.5): the intro, the label, whether the interview is paused, the open
+    question, this session's lines and the session's CSRF value. The progress line and the summary
+    to confirm come with the brief (slice 2): None until then."""
+    return {'link': record['id'], 'state': 'bound', 'csrf': record['bound_csrf'], 'label': record['label'],
+            'intro': interview['intro'], 'paused': _paused(lines), 'progress': None,
+            'open_question': interview_store.open_question(lines), 'messages': session_lines(lines, record['id']),
+            'summary': None}
+
+
+def guest_request(service, link_id, cookie_token, action, payload, *, secure, enabled, folder_of, unusable,
+                  bearer, csrf, request_id=None):
+    """The guest route family's ONE entry point (design 1.5). ``action`` is one of GUEST_ACTIONS;
+    ``cookie_token`` is what the handler read of the link's own cookie (False when the header carries
+    it twice); ``bearer`` says the request carried an Authorization header; ``csrf`` is its
+    X-CSRF-Token. In order: TLS; the link id's form (404 ``link_not_found``, the answer an unknown
+    token gets); no Authorization header (403 ``authorization_refused``); then under the lock the
+    link by its id (404: an id that names no link is told so whatever cookie came, as the id is no
+    secret); a request that carries no cookie of THIS link, an empty one or a doubled one (403
+    ``guest_session_refused``), before the link's state is read; its state (410 ``interview_closed``
+    for an ended link, whatever cookie came); its cookie's token against ``bound_session_hash`` (403
+    ``guest_session_refused``); ``interview_decision`` (403 while suspended, 410 once revoked); the
+    interview's record (410 when the interview is closed); the session's life on both clocks (410
+    ``guest_session_expired``); the bind nonce's clear at the first request the token authenticates
+    (one narrowing); then the action, a write behind ``guest_csrf_ok`` (403 ``guest_csrf_refused``).
+    Every refusal carries its own code, as the store's do, so the page can tell them apart without
+    reading a sentence. Answers ``(status, body, forget)``, where ``forget`` says the handler ends
+    the link's cookie. Nothing else of the request is read.
+    """
+    if secure is not True:
+        raise HttpError(403, 'https_required', HTTPS_REQUIRED)
+    try:
+        interview_store.check_link_id(link_id)
+    except interview_store.Refusal:
+        raise HttpError(404, 'link_not_found', LINK_UNKNOWN) from None
+    if bearer:
+        raise HttpError(403, 'authorization_refused', BEARER_REFUSED)
+    if action not in GUEST_ACTIONS:
+        raise not_found('No such operation')
+    with service.store.lock:
+        record = _by_id(service, link_id)
+        if cookie_token is False or not isinstance(cookie_token, str) or not cookie_token:
+            raise HttpError(403, 'guest_session_refused', SESSION_REFUSED)
+        state_now = status(service, record)
+        if state_now not in ('pending', 'bound'):
+            # Ended (revoked, expired, finished): "closed" at once, whatever cookie came, so a guest
+            # whose link was ended while they were away hears it on their next read (G7), the same
+            # answer a request that finds the cause itself gives. The answer tells a holder of the
+            # link id alone no more than that the id names an ended link.
+            raise HttpError(410, 'interview_closed', INTERVIEW_CLOSED)
+        held = record['bound_session_hash']
+        if held is None or not secrets.compare_digest(held, token_hash(cookie_token)):
+            raise HttpError(403, 'guest_session_refused', SESSION_REFUSED)
+        # The nonce is used up by the first request the session's token authenticates (1.3): one
+        # narrowing, and none after it.
+        if record['bind_nonce_hash'] is not None:
+            record['bind_nonce_hash'] = None
+            record['bind_nonce_until'] = None
+            check_record(record)
+            _narrowing(service)
+        decision = interview_decision(service, record['project'], record, enabled=enabled, unusable=unusable,
+                                      request_id=request_id)
+        if decision == 'suspended':
+            raise _guest_off()
+        if decision == 'revoked':
+            raise HttpError(410, 'interview_closed', INTERVIEW_CLOSED)
+        folder = folder_of(record['project'])
+        interview = _meta(folder, record['interview_id'])
+        if interview['state'] != 'open':
+            raise HttpError(410, 'interview_closed', INTERVIEW_CLOSED)
+        if _session_expired(service, folder, record, service._expiry_now()):
+            raise HttpError(410, 'guest_session_expired', SESSION_ENDED % _ask(service, record))
+        if action == 'me':
+            return 200, _me(record, interview, _lines(folder, record)), False
+        if not guest_csrf_ok(csrf, record):
+            raise HttpError(403, 'guest_csrf_refused', CSRF_REFUSED)
+        lines = _lines(folder, record)
+        if action == 'forget':
+            # The interview pauses with the guest's leaving (1.5): the line goes to the folder first,
+            # as a line does, then the session's hash and CSRF value go from the record.
+            if not _paused(lines):
+                try:
+                    interview_store.guest_post(folder, record['interview_id'], 'pause', '', payload.get('operation_id'),
+                                               record['id'], guest_name(service, record))
+                except interview_store.Refusal as error:
+                    raise _refused(error) from None
+            record['bound_session_hash'] = None
+            record['bound_csrf'] = None
+            record['bind_nonce_hash'] = None
+            record['bind_nonce_until'] = None
+            check_record(record)
+            _narrowing(service)
+            return 200, {'link': record['id'], 'state': 'bound', 'forgotten': True}, True
+        if action == 'pause' and _paused(lines):
+            # Already paused: no line, and the idle limit is not refreshed (G15).
+            return 200, {'line': None, 'paused': True, 'replayed': False}, False
+        text = payload.get('text', '') if action in ('skip', 'pause') else payload.get('text')
+        try:
+            line = interview_store.guest_post(
+                folder, record['interview_id'], action, text, payload.get('operation_id'), record['id'],
+                guest_name(service, record))
+        except interview_store.Refusal as error:
+            raise _refused(error) from None
+        if not line['replayed']:
+            _touch(service, folder, record)
+        return 200, {'line': line, 'paused': action == 'pause', 'replayed': line['replayed']}, False
+
+
+def _lines(folder, record):
+    try:
+        return interview_store.load_lines(folder, record['interview_id'])
+    except interview_store.Refusal as error:
+        raise _refused(error) from None
+
+
+def guest_name(service, record):
+    """How the service names the guest on every line (1.8): "LABEL (guest, invited by INVITER)", from the
+    link record and never from text."""
+    return ('%s (guest, invited by %s)' % (record['label'], _name_of(service, record['inviter'])))[:ID_MAX]

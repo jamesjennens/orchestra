@@ -16,6 +16,13 @@ whitespace and the rest), and a ``%XX`` escape of a character it refuses. The re
 sentence naming the setting, where it came from, and the first character it refuses.
 
 The commands quote the address as well (defence in depth): ``sh_quote`` and ``ps_quote``.
+
+The public origin (kittrial-5bb.672) is a second setting, ``public_origin`` (office.json, or
+``http_service.py --public-origin``): the origin a browser sends for this site, ``https://host``
+or ``https://host:port``, which an interview link's bind compares the request's ``Origin``
+header with. It is https only and holds no path, query or fragment; ``public_origin_problem``
+refuses anything else in one sentence, and ``origin_form`` is the one form both sides of the
+comparison take.
 """
 import ipaddress
 import re
@@ -77,6 +84,76 @@ def public_url_problem(value, source, setting='public_url'):
             return ('%s has the escape %%%s, which stands for a character a server address may not hold '
                     '(got %s).' % (where, code.upper(), _show(value)))
     return None
+
+
+#: An origin as a browser sends it in ``Origin`` (RFC 6454): the https scheme, a host and an
+#: optional port, and nothing else. The public origin (interview links, kittrial-5bb.672) is https
+#: only: an interview page refuses plain HTTP before it reads anything, so an http origin would
+#: never be matched.
+_ORIGIN = re.compile(
+    r'[Hh][Tt][Tt][Pp][Ss]://'
+    r'(?P<host>\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+)'
+    r'(?::(?P<port>[0-9]{1,5}))?')
+
+
+def origin_form(value):
+    """``value`` in the one form an origin is compared in (``https://host[:port]``: the host in lower
+    case, IPv6 compressed, the default port 443 left out), or None when it is not an https origin.
+    Both sides of a bind's comparison go through this: the configured public origin once
+    (``Service.public_origin``) and the request's Origin header per request."""
+    if not isinstance(value, str):
+        return None
+    match = _ORIGIN.fullmatch(value)
+    if not match:
+        return None
+    host = match.group('host')
+    if host.startswith('['):
+        try:
+            host = '[%s]' % ipaddress.IPv6Address(host[1:-1])
+        except ValueError:
+            return None
+    elif _NAME.fullmatch(host):
+        host = host.lower()
+    else:
+        return None
+    port = match.group('port')
+    if port is not None and int(port) != 443:
+        if not 1 <= int(port) <= 65535:
+            return None
+        return 'https://%s:%d' % (host, int(port))
+    return 'https://%s' % host
+
+
+def public_origin_problem(value, source, setting='public_origin'):
+    """``None`` when ``value`` is the origin a browser sends for this site (``https://host[:port]``,
+    the setting an interview link's bind compares the request's Origin with), else one sentence
+    naming the setting, where it came from and what is wrong, as ``public_url_problem`` does for a
+    server address."""
+    where = '%s from %s' % (setting, source)
+    if not isinstance(value, str) or not value:
+        return '%s must be an https origin, got %s.' % (where, _show(value))
+    for character in value:
+        if character not in _ALLOWED:
+            return ('%s has the character %r, which an origin may not hold: give an https origin with a host '
+                    'and an optional port, and no path, query or fragment (got %s).'
+                    % (where, character, _show(value)))
+    if origin_form(value) is not None:
+        return None
+    match = _ORIGIN.fullmatch(value)
+    if match is None:
+        if value[:7].lower() == 'http://':
+            return '%s must start with https:// (got %s).' % (where, _show(value))
+        return ('%s must be an https origin with a host and an optional port, and no path, query or fragment '
+                '(got %s).' % (where, _show(value)))
+    host = match.group('host')
+    if host.startswith('['):
+        return '%s has a bracketed host that is not an IPv6 address (got %s).' % (where, _show(value))
+    if not _NAME.fullmatch(host):
+        return '%s has a host that is not a name or an address (got %s).' % (where, _show(value))
+    port = match.group('port')
+    if port is not None and not 1 <= int(port) <= 65535:
+        return '%s has a port outside 1..65535 (got %s).' % (where, _show(value))
+    return '%s is not an https origin (got %s).' % (where, _show(value))
 
 
 def sh_quote(text):

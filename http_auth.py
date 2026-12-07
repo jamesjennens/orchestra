@@ -1222,7 +1222,8 @@ class Service:
                  credential_ttl=CREDENTIAL_TTL_SECONDS, reset_ttl=RESET_TTL_SECONDS,
                  idempotency_ttl=IDEMPOTENCY_TTL_SECONDS,
                  result_retention=RESULT_RETENTION_SECONDS,
-                 login_max_attempts=LOGIN_MAX_ATTEMPTS, public_url=None,
+                 login_max_attempts=LOGIN_MAX_ATTEMPTS, public_url=None, public_origin=None,
+                 interview_session_idle=None, interview_session_absolute=None,
                  lookup_max=LOOKUP_MAX_PER_WINDOW, lookup_window=LOOKUP_WINDOW_SECONDS,
                  approval_by_another_party=False, agent_credential_days=_AGENT_LIFETIME_DEFAULT,
                  password_min_length=DEFAULT_PASSWORD_MIN):
@@ -1264,6 +1265,24 @@ class Service:
             if problem:
                 raise ValueError(problem)
         self.public_url = (public_url or '').rstrip('/') or None
+        #: The origin a browser sends for this site (kittrial-5bb.672): an interview link's bind
+        #: compares the request's Origin header with it, never with its Host. Deployment
+        #: configuration like public_url, https only, kept in the one form both sides of that
+        #: comparison take (server_address.origin_form); None until the operator sets it, and
+        #: then no link binds (the view and the bind say so).
+        if public_origin:
+            from server_address import origin_form, public_origin_problem
+            problem = public_origin_problem(public_origin, 'the service start (--public-origin)')
+            if problem:
+                raise ValueError(problem)
+            self.public_origin = origin_form(public_origin)
+        else:
+            self.public_origin = None
+        #: A guest interview session's life, idle and absolute, in seconds (kittrial-5bb.672): the
+        #: reviewed defaults unless the operator sets them, each within its bounds.
+        from interview_links import session_lives
+        self.interview_session_idle, self.interview_session_absolute = session_lives(
+            interview_session_idle, interview_session_absolute)
         self._failures = {}              # 'account|source group' -> failure times (the pair count)
         self._failures_account = {}      # account -> failure times, any source
         self._failures_source = {}       # source group (SHARED_SOURCE_KEY for the tunnel) -> failure times, any account
