@@ -1891,6 +1891,17 @@ def execute(root,request,authority_config=None,require_authority=False,key_proje
     # kittrial-5bb.454 (the trust boundary): an HTTP-shaped actor, or a look-alike, is refused on every action of a
     # host route before any action is answered, so no native row a host route writes carries one.
     refuse_http_actor(request.get('actor') if isinstance(request,dict) else None,authority_config is not None)
+    if _jjbp_wrapper is not None:
+        # A supplied adapter path cannot make the canonical endpoint the staging process.
+        main_file = getattr(sys.modules.get('__main__'), '__file__', None)
+        try:
+            running = Path(main_file).resolve(strict=True)
+            matches = running.is_file() and Path(_jjbp_wrapper).resolve(strict=True) == running
+        except (OSError, RuntimeError, TypeError, ValueError):
+            matches = False
+        if not matches:
+            return {'returncode': 2, 'stdout': '', 'records_status': 403,
+                    'stderr': 'JJBP staging requires the running staging wrapper.\n'}
     import interface_lock
     try:
         return _execute(root,request,authority_config,require_authority,key_projects,key_principal,frame,_jjbp_wrapper)

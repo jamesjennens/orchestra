@@ -3707,9 +3707,10 @@ The deployment operator rolls out the route in this order:
    wrapper's own canonical path and both host-parsed bindings. On every other
    permitted branch, pass both of the same bindings to `endpoint.execute`.
    Confirm that every branch refuses projects outside the binding and actors
-   outside the principal's registry. Both the configured and launched wrapper
-   paths resolve to the canonical file. Inspect the resolved target of any
-   symlink used to name it.
+   outside the principal's registry. The supplied wrapper path must resolve to
+   the running Python main file before the endpoint dispatches the request.
+   Use the staging wrapper as the program started by the forced command and
+   inspect the resolved target of any symlink used to name it.
 2. Inspect the actual forced line with the PM. It must be dedicated to this
    wrapper, with one named principal and exactly the program project and
    `jjbp`. Check that the program's session registry binds the one JJBP
@@ -3740,8 +3741,10 @@ Each draft has a host-private, signed binding under
 author and comment, revision and hash. Staging web acceptance requires an
 enabled route and the complete matching binding. Turning the route off
 blocks staging proposals, revisions and acceptance under the staging authority.
-Existing drafts stay readable. Incomplete, missing or edited evidence also
-blocks this proposer from web acceptance. Retry an
+Existing drafts stay readable. With the setting absent, a retained binding
+blocks staging acceptance. Drafts without a binding use the ordinary author
+standing rule. When the route is configured, incomplete, missing or edited
+evidence blocks this proposer from web acceptance. Retry an
 uncertain staging write using the same operation ID and content. An operator
 must reconcile the lineage when another author has written its current draft
 before the staging coordinator can proceed. The audit

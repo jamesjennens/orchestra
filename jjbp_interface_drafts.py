@@ -323,7 +323,16 @@ def web_draft_author(root, path, operators, state, payload, acceptor, user_id, r
         return None
     options = current_setting(root)
     if options is None:
-        return None if author in operators else False
+        program = Path(path)
+        binding = program / JOURNAL / _file_name(program.name, row['id'], payload['revision'])
+        try:
+            binding.lstat()
+        except FileNotFoundError:
+            return None
+        except OSError:
+            # An unreadable binding path does not establish absence.
+            pass
+        return False
     if options['program'] != Path(path).name or options['coordinator'] != author:
         return None
     if not options['enabled']:

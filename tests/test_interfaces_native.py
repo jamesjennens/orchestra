@@ -60,20 +60,24 @@ class NativeJJBPInterfaceDrafts(fixture.NativeLinkTests):
         wrapper = self.root / 'staging_endpoint.py'
         kit = Path(__file__).resolve().parents[1]
         wrapper.write_text(
-            'import argparse, json, sys\n'
+            'import argparse, json, os, sys\n'
             'from pathlib import Path\n'
             f'sys.path.insert(0, {str(kit)!r})\n'
-            'from endpoint import execute_jjbp_staging\n'
             'parser = argparse.ArgumentParser(allow_abbrev=False)\n'
             'parser.add_argument("--root", required=True)\n'
             'parser.add_argument("--key-project", action="append", required=True)\n'
             'parser.add_argument("--key-principal", required=True)\n'
             'args = parser.parse_args()\n'
-            'print(json.dumps(execute_jjbp_staging(Path(args.root), json.load(sys.stdin),\n'
+            'root = Path(args.root)\n'
+            'os.environ["TMPDIR"] = str(root / "tmp")\n'
+            'sys.dont_write_bytecode = True\n'
+            'from endpoint import execute_jjbp_staging\n'
+            'print(json.dumps(execute_jjbp_staging(root, json.load(sys.stdin),\n'
             '    wrapper=Path(__file__).resolve(), key_projects=frozenset(args.key_project),\n'
             '    key_principal=args.key_principal)))\n',
             encoding='utf-8',
         )
+        (self.root / 'tmp').mkdir(exist_ok=True)
         launch_path = self.root / 'staging-launch.py'
         launch_path.symlink_to(wrapper.name)
         marker = self.root / 'deployment.private.json'
