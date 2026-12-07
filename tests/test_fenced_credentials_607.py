@@ -53,6 +53,11 @@ class FencedCase(carrier.CarrierCase):
         self.rooms, self.rooms_agent = self.carrier('carl', 'Scribe', scopes=ROOMS)
         self.rooms_id = self.credential_of(self.rooms_agent)['id']
 
+    def clocks(self):
+        """The trusted clocks credential_capabilities needs since release 1207a (.651 r4): without them an agent
+        credential is treated as expired and holds nothing (r5, merge onto 5f8c1714)."""
+        return dict(now=self.service._expiry_now(), raw_now=self.service._raw_now())
+
     def credential_of(self, agent_id):
         found = [c for c in self.service.state['credentials'].values() if c.get('agent_id') == agent_id]
         self.assertEqual(1, len(found))
@@ -84,7 +89,7 @@ class TheFenceTests(FencedCase):
         credential = self.service.state['credentials'][self.rooms_id]
         issuer = self.service.state['users'][credential['user_id']]
         self.assertEqual(frozenset({http_authority.CAP_ROOMS_POST}),
-                         http_authority.credential_capabilities(self.service.state, credential, issuer, self.project))
+                         http_authority.credential_capabilities(self.service.state, credential, issuer, self.project, **self.clocks()))
 
     def test_an_ordinary_credential_stays_where_it_was(self):
         stored = on_disk(self.service.store.path)
@@ -132,12 +137,12 @@ class ScopeRuleTests(FencedCase):
         credential['scopes'] = ['rooms', 'read', 'tasks']
         issuer = self.service.state['users'][credential['user_id']]
         self.assertEqual(frozenset({http_authority.CAP_ROOMS_POST}),
-                         http_authority.credential_capabilities(self.service.state, credential, issuer, self.project))
+                         http_authority.credential_capabilities(self.service.state, credential, issuer, self.project, **self.clocks()))
 
     def test_no_baseline_read_and_no_grant_reaches_it(self):
         credential = self.service.state['credentials'][self.rooms_id]
         issuer = self.service.state['users'][credential['user_id']]
-        caps = http_authority.credential_capabilities(self.service.state, credential, issuer, self.project)
+        caps = http_authority.credential_capabilities(self.service.state, credential, issuer, self.project, **self.clocks())
         self.assertNotIn(http_authority.CAP_READ, caps)
         self.assertEqual({'rooms'}, set(http_authority.FENCED_SCOPES))
         self.assertEqual(frozenset({http_authority.CAP_ROOMS_POST}), http_authority.SCOPE_CAPABILITIES['rooms'])
@@ -258,7 +263,7 @@ class LiveCheckTests(FencedCase):
         issuer = self.service.state['users'][credential['user_id']]
         self.service.state['memberships'][self.project].pop(credential['user_id'])
         with self.assertRaises(Exception):
-            http_authority.credential_capabilities(self.service.state, credential, issuer, self.project)
+            http_authority.credential_capabilities(self.service.state, credential, issuer, self.project, **self.clocks())
 
 
 class DecideTests(FencedCase):
