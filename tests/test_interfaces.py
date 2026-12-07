@@ -2949,3 +2949,603 @@ class AnchoredRouteReplayTests(unittest.TestCase):
                     except RecursionError as err:
                         self.fail('reference-apply leaked bare RecursionError: %s' % err)
                 self.assertEqual((before_rows, before_r), (self.natives['prog'].rows, self._receipts('prog', '.reference-requests')))
+
+
+class Fable488InterfaceFindingsTests(unittest.TestCase):
+    """kittrial-5bb.488: Fable audit .481 findings F1-F4 (C2-C5)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / 'prog'
+        self.path.mkdir()
+        self.native = RefNative()
+        self.area = RefNative()
+        self.projects = {'prog': self.native.rows, 'area': self.area.rows}
+        for native, path, key, text in [
+            (self.native, self.path, 'program.area.area', 'Area: area\nState: in'),
+            (self.area, self.path.parent / 'area', 'program.member-of', 'Program: prog\nState: in'),
+        ]:
+            path.mkdir(exist_ok=True)
+            native.seed('decision-42', issue_type='decision')
+            native.actor = OPERATOR
+            rr.apply_native(
+                {'schema_version': 1, 'operation': 'draft', 'operation_id': 'link-' + key,
+                 'key': key, 'title': 'Link', 'statement': text,
+                 'authority': {'type': 'decision', 'id': 'decision-42'}, 'owner': 'person:example',
+                 'review_by': (datetime.date.today() + datetime.timedelta(days=90)).isoformat(),
+                 'tags': [], 'decisions': [], 'acceptance_state': 'accepted', 'acceptance': acceptance()},
+                OPERATOR, native, path, operator=True, operators=[OPERATOR])
+        self.native.calls.clear()
+
+    def context(self, may=None):
+        return ir.ProgramContext('prog', lambda name: self.projects.get(name), operators=[OPERATOR], may_propose=may)
+
+    def apply(self, p, actor=OPERATOR, operator=False, ctx=None):
+        self.native.actor = actor
+        with ir.context(ctx or self.context()):
+            return ir.apply_native(p, actor, self.native, self.path, operator=operator, operators=[OPERATOR])
+
+    def entry(self):
+        return ir.get(self.native.rows, 'iface.quotes.v1', [OPERATOR])
+
+    def accept(self, p=None, operation='accept-1', ctx=None):
+        draft = self.entry()['proposed'] if p is None else p
+        return self.apply(
+            {'schema_version': 1, 'operation': 'accept', 'operation_id': operation,
+             'key': draft['key'], 'revision': draft['revision'], 'record_sha256': draft['sha256'],
+             'acceptance_state': 'accepted', 'acceptance': acceptance()},
+            OPERATOR, True, ctx=ctx)
+
+    def _set_link_state(self, native, path, key, text, op_id, prev_sha):
+        native.actor = OPERATOR
+        return rr.apply_native(
+            {'schema_version': 1, 'operation': 'revise', 'operation_id': op_id + '-rev',
+             'key': key, 'revision': 2, 'expected_sha256': prev_sha,
+             'title': 'Link', 'statement': text,
+             'authority': {'type': 'decision', 'id': 'decision-42'},
+             'owner': 'person:example',
+             'review_by': (datetime.date.today() + datetime.timedelta(days=90)).isoformat(),
+             'tags': [], 'decisions': []},
+            OPERATOR, native, path, operator=False, operators=[OPERATOR])
+
+    def _accept_ref(self, native, path, key, op_id):
+        entry = rr.get(native.rows, key, [OPERATOR])
+        draft = entry['proposed']
+        native.actor = OPERATOR
+        return rr.apply_native(
+            {'schema_version': 1, 'operation': 'accept', 'operation_id': op_id,
+             'key': key, 'revision': draft['revision'], 'record_sha256': draft['sha256'],
+             'acceptance_state': 'accepted', 'acceptance': acceptance()},
+            OPERATOR, native, path, operator=True, operators=[OPERATOR])
+
+    def _area_leave(self):
+        cur = rr.get(self.area.rows, 'program.member-of', [OPERATOR])['record']
+        self._set_link_state(self.area, self.path.parent / 'area', 'program.member-of',
+                             'Program: prog\nState: left', 'area-left', cur['sha256'])
+        self._accept_ref(self.area, self.path.parent / 'area', 'program.member-of', 'area-left-accept')
+
+    def _program_withdraw_area(self):
+        cur = rr.get(self.native.rows, 'program.area.area', [OPERATOR])['record']
+        self._set_link_state(self.native, self.path, 'program.area.area',
+                             'Area: area\nState: left', 'prog-left', cur['sha256'])
+        self._accept_ref(self.native, self.path, 'program.area.area', 'prog-left-accept')
+
+    def _add_area_consumer(self, iface_token='iface:prog/iface.quotes.v1@2', key='synthetic.consumer', op_id='f488-cap'):
+        self.area.actor = OPERATOR
+        cap = cap_entry(operation='draft', operation_id=op_id, key=key,
+                        interfaces=[{'iface': iface_token, 'role': 'consumes'}],
+                        acceptance_state='accepted', acceptance=acceptance())
+        return cr.apply_native(cap, OPERATOR, self.area, self.path.parent / 'area',
+                               operator=True, operators=[OPERATOR])
+
+    def _propose_and_accept_v1(self):
+        self.apply(payload())
+        self.accept()
+        return self.entry()['record']
+
+    def _propose_and_accept_v2(self, op_prefix='v2', actor=OPERATOR, operators=None):
+        ops = operators if operators is not None else [OPERATOR]
+        p2 = payload(key='iface.quotes.v2', name='Quotes v2', replaces='iface.quotes.v1',
+                     operation_id=op_prefix + '-propose')
+        ctx = ir.ProgramContext('prog', lambda name: self.projects.get(name), operators=ops)
+        self.native.actor = actor
+        with ir.context(ctx):
+            ir.apply_native(p2, actor, self.native, self.path, operator=False, operators=ops)
+        draft = ir.get(self.native.rows, 'iface.quotes.v2', ops)['proposed']
+        self.native.actor = actor
+        with ir.context(ctx):
+            return ir.apply_native(
+                {'schema_version': 1, 'operation': 'accept', 'operation_id': op_prefix + '-accept',
+                 'key': 'iface.quotes.v2', 'revision': draft['revision'], 'record_sha256': draft['sha256'],
+                 'acceptance_state': 'accepted', 'acceptance': acceptance()},
+                actor, self.native, self.path, operator=True, operators=ops)
+
+    def test_f1_area_left_program_in_still_counts_accepted_consumer_and_blocks_retirement(self):
+        record = self._propose_and_accept_v1()
+        self._add_area_consumer()
+        self._area_leave()
+        ctx = self.context()
+        # C2: areas() remains strictly bilateral (signature and return tuple unchanged).
+        self.assertEqual(([], True, 0), ctx.areas())
+        # F1: usage() still scans the readable area while program.area.area is State: in.
+        links, coverage = ctx.usage()
+        self.assertEqual(1, len(links))
+        self.assertEqual('area', links[0]['project'])
+        self.assertEqual({'complete': True, 'read_areas': 1, 'unavailable_areas': 0}, coverage)
+        # Re-link briefly only to propose retirement draft (defining area is 'area'), then leave again.
+        cur_member = rr.get(self.area.rows, 'program.member-of', [OPERATOR])['record']
+        self.area.actor = OPERATOR
+        rr.apply_native(
+            {'schema_version': 1, 'operation': 'revise', 'operation_id': 'area-rejoin-rev',
+             'key': 'program.member-of', 'revision': cur_member['revision'] + 1,
+             'expected_sha256': cur_member['sha256'], 'title': 'Link', 'statement': 'Program: prog\nState: in',
+             'authority': {'type': 'decision', 'id': 'decision-42'}, 'owner': 'person:example',
+             'review_by': (datetime.date.today() + datetime.timedelta(days=90)).isoformat(),
+             'tags': [], 'decisions': []},
+            OPERATOR, self.area, self.path.parent / 'area', operator=False, operators=[OPERATOR])
+        self._accept_ref(self.area, self.path.parent / 'area', 'program.member-of', 'area-rejoin-accept')
+        # Add a second area 'consumer' that leaves unilaterally while 'area' stays linked as defining area.
+        consumer_native = RefNative()
+        self.projects['consumer'] = consumer_native.rows
+        consumer_path = self.path.parent / 'consumer'
+        consumer_path.mkdir(exist_ok=True)
+        for native, path, key, text in [
+            (self.native, self.path, 'program.area.consumer', 'Area: consumer\nState: in'),
+            (consumer_native, consumer_path, 'program.member-of', 'Program: prog\nState: in'),
+        ]:
+            native.seed('decision-42', issue_type='decision')
+            native.actor = OPERATOR
+            rr.apply_native(
+                {'schema_version': 1, 'operation': 'draft', 'operation_id': 'c-link-' + key,
+                 'key': key, 'title': 'Link', 'statement': text,
+                 'authority': {'type': 'decision', 'id': 'decision-42'}, 'owner': 'person:example',
+                 'review_by': (datetime.date.today() + datetime.timedelta(days=90)).isoformat(),
+                 'tags': [], 'decisions': [], 'acceptance_state': 'accepted', 'acceptance': acceptance()},
+                OPERATOR, native, path, operator=True, operators=[OPERATOR])
+        # Move consumer only to consumer; clear area's consumer so only departed consumer holds one.
+        self.area.rows[:] = [r for r in self.area.rows if 'capability' not in r.get('labels', [])]
+        consumer_native.actor = OPERATOR
+        cr.apply_native(
+            cap_entry(operation='draft', operation_id='departed-consumer', key='synthetic.departed',
+                      interfaces=[{'iface': 'iface:prog/iface.quotes.v1@2', 'role': 'consumes'}],
+                      acceptance_state='accepted', acceptance=acceptance()),
+            OPERATOR, consumer_native, consumer_path, operator=True, operators=[OPERATOR])
+        # Unilateral State: left on consumer while program still says State: in.
+        c_cur = rr.get(consumer_native.rows, 'program.member-of', [OPERATOR])['record']
+        self._set_link_state(consumer_native, consumer_path, 'program.member-of',
+                             'Program: prog\nState: left', 'c-area-left', c_cur['sha256'])
+        self._accept_ref(consumer_native, consumer_path, 'program.member-of', 'c-area-left-accept')
+        # Propose state-only retirement and attempt acceptance: MUST be refused for consumer's capability.
+        self.apply(payload(operation='revise', operation_id='f1-retire-draft', revision=3,
+                           expected_sha256=record['sha256'], state='retired'))
+        writes = len(self.native.writes())
+        with self.assertRaisesRegex(ValueError, '1 known current consumers'):
+            self.accept(operation='f1-retire-refused')
+        self.assertEqual(writes, len(self.native.writes()))
+        self.assertEqual('accepted', self.entry()['lifecycle'])
+        # Also test absent program.member-of on consumer while program still says State: in.
+        consumer_native.rows[:] = [r for r in consumer_native.rows if 'reference' not in r.get('labels', [])]
+        with self.assertRaisesRegex(ValueError, '1 known current consumers'):
+            self.accept(operation='f1-retire-refused-absent')
+        # Program-side withdrawal cutoff: program accepts program.area.consumer State: left -> retirement succeeds.
+        p_cur = rr.get(self.native.rows, 'program.area.consumer', [OPERATOR])['record']
+        self._set_link_state(self.native, self.path, 'program.area.consumer',
+                             'Area: consumer\nState: left', 'p-withdraw-c', p_cur['sha256'])
+        self._accept_ref(self.native, self.path, 'program.area.consumer', 'p-withdraw-c-accept')
+        self.accept(operation='f1-retire-after-cutoff')
+        self.assertEqual('retired', self.entry()['lifecycle'])
+
+    def test_f1_unreadable_left_area_keeps_retirement_incomplete_without_content_leak(self):
+        record = self._propose_and_accept_v1()
+        consumer_native = RefNative()
+        self.projects['departed'] = consumer_native.rows
+        consumer_path = self.path.parent / 'departed'
+        consumer_path.mkdir(exist_ok=True)
+        for native, path, key, text in [
+            (self.native, self.path, 'program.area.departed', 'Area: departed\nState: in'),
+            (consumer_native, consumer_path, 'program.member-of', 'Program: prog\nState: in'),
+        ]:
+            native.seed('decision-42', issue_type='decision')
+            native.actor = OPERATOR
+            rr.apply_native(
+                {'schema_version': 1, 'operation': 'draft', 'operation_id': 'dep-link-' + key,
+                 'key': key, 'title': 'Link', 'statement': text,
+                 'authority': {'type': 'decision', 'id': 'decision-42'}, 'owner': 'person:example',
+                 'review_by': (datetime.date.today() + datetime.timedelta(days=90)).isoformat(),
+                 'tags': [], 'decisions': [], 'acceptance_state': 'accepted', 'acceptance': acceptance()},
+                OPERATOR, native, path, operator=True, operators=[OPERATOR])
+        consumer_native.actor = OPERATOR
+        cr.apply_native(
+            cap_entry(operation='draft', operation_id='dep-secret-cap', key='secret.departed.cap',
+                      interfaces=[{'iface': 'iface:prog/iface.quotes.v1@2', 'role': 'consumes'}],
+                      acceptance_state='accepted', acceptance=acceptance()),
+            OPERATOR, consumer_native, consumer_path, operator=True, operators=[OPERATOR])
+        c_cur = rr.get(consumer_native.rows, 'program.member-of', [OPERATOR])['record']
+        self._set_link_state(consumer_native, consumer_path, 'program.member-of',
+                             'Program: prog\nState: left', 'dep-left', c_cur['sha256'])
+        self._accept_ref(consumer_native, consumer_path, 'program.member-of', 'dep-left-accept')
+        # First confirm an authorized reader sees the consumer (fails on base).
+        auth_links, auth_cov = self.context().usage()
+        self.assertEqual(1, len(auth_links))
+        self.assertTrue(auth_cov['complete'])
+        # C3: Unauthorized caller (may_read blocks 'departed') must NEVER read or receive departed area records.
+        read_log = []
+        def tracked_read(project_name):
+            read_log.append(project_name)
+            return self.projects.get(project_name)
+        restricted_ctx = ir.ProgramContext(
+            'prog', tracked_read, operators=[OPERATOR],
+            may_read=lambda p: p in ('prog', 'area'))
+        links, cov = restricted_ctx.usage()
+        self.assertNotIn('departed', read_log)
+        self.assertEqual([], links)
+        self.assertEqual({'complete': False, 'read_areas': 1, 'unavailable_areas': 1}, cov)
+        self.apply(payload(operation='revise', operation_id='c3-retire-draft', revision=3,
+                           expected_sha256=record['sha256'], state='retired'))
+        writes = len(self.native.writes())
+        with self.assertRaisesRegex(ValueError, 'incomplete coverage; 1 areas unavailable; 0 known current consumers'):
+            self.accept(operation='c3-retire-refused', ctx=restricted_ctx)
+        self.assertEqual(writes, len(self.native.writes()))
+        self.assertNotIn('departed', read_log)
+
+    def test_f1_consumer_inventory_never_reauthorizes_departed_defining_area(self):
+        record = self._propose_and_accept_v1()
+        self._add_area_consumer()
+        # Create a pending additive revision while linked, then area leaves unilaterally.
+        self.apply(payload(operation='revise', operation_id='pending-rev', revision=3,
+                           expected_sha256=record['sha256'],
+                           compatibility={'rule': 'additive-within-major', 'change': 'additive'},
+                           meaning='Additive after leave'))
+        self._area_leave()
+        ctx = self.context()
+        # F1: consumer inventory still counts departed area's consumer (fails on base).
+        links, cov = ctx.usage()
+        self.assertEqual(1, len(links))
+        self.assertTrue(cov['complete'])
+        # C2: areas() remains strictly bilateral -> departed defining area is NOT reauthorized.
+        self.assertEqual(([], True, 0), ctx.areas())
+        writes = len(self.native.writes())
+        with self.assertRaisesRegex(ValueError, 'currently linked readable program member'):
+            self.apply(payload(key='iface.other.v1', operation_id='propose-after-leave'))
+        with self.assertRaisesRegex(ValueError, 'currently linked readable program member'):
+            self.accept(operation='accept-after-leave')
+        self.assertEqual(writes, len(self.native.writes()))
+
+    def test_f2_unqualified_local_token_warns_with_actual_project_host_and_http(self):
+        self._add_area_consumer(iface_token='iface:iface.quotes.v1@2', key='synthetic.unqual', op_id='f2-unqual')
+        # Also add a newer proposed draft carrying a second unqualified token.
+        accepted = cr.get(self.area.rows, 'synthetic.unqual', [OPERATOR])['record']
+        self.area.actor = OPERATOR
+        cr.apply_native(
+            cap_entry(operation='revise', operation_id='f2-unqual-draft', key='synthetic.unqual',
+                      revision=2, expected_sha256=accepted['sha256'],
+                      interfaces=[{'iface': 'iface:iface.quotes.v1@2', 'role': 'consumes'},
+                                  {'iface': 'iface:iface.extra.v1@1', 'role': 'provides'}]),
+            OPERATOR, self.area, self.path.parent / 'area', operator=False, operators=[OPERATOR])
+        calls = []
+        def tracked_run(argv):
+            calls.append(list(argv))
+            return self.area(argv)
+        host_out = cr.read(['get', 'synthetic.unqual'], tracked_run, [OPERATOR], project='area', web_service=False)
+        http_out = cr.read(['get', 'synthetic.unqual'], tracked_run, [OPERATOR], project='area', web_service=True)
+        expected_warnings = [
+            {'code': 'unqualified-interface-token',
+             'detail': 'Unqualified interface token iface:iface.quotes.v1@2 resolves in project area; '
+                       'use iface:<program>/iface.quotes.v1@2 to target another program'},
+            {'code': 'unqualified-interface-token',
+             'detail': 'Unqualified interface token iface:iface.extra.v1@1 resolves in project area; '
+                       'use iface:<program>/iface.extra.v1@1 to target another program'},
+        ]
+        self.assertEqual(expected_warnings, host_out['warnings'])
+        self.assertEqual(
+            json.dumps(host_out['warnings'], sort_keys=True).encode('utf-8'),
+            json.dumps(http_out['warnings'], sort_keys=True).encode('utf-8'))
+        # No cross-project reads (tracked_run only ran against self.area).
+        self.assertTrue(len(calls) > 0)
+        self.assertTrue(all('prog' not in ' '.join(c) for c in calls))
+        # project=None fallback still warns cleanly without crashing.
+        no_proj = cr.get(self.area.rows, 'synthetic.unqual', [OPERATOR])
+        self.assertEqual(['unqualified-interface-token', 'unqualified-interface-token'],
+                         [w['code'] for w in no_proj['warnings']])
+        self.assertIn("this capability's own project", no_proj['warnings'][0]['detail'])
+        # C4 byte-equality pin: compare an identical capability using qualified iface:area/... vs unqualified iface:...
+        # on BOTH host (web_service=False) and HTTP (web_service=True): apart from the warning (and the token string/hash
+        # intrinsic to the record itself), serialized JSON bytes are identical.
+        def build_single(token_str):
+            n = RefNative(); p = self.path.parent / ('f2-' + ('qual' if '/' in token_str else 'unqual'))
+            p.mkdir(exist_ok=True); n.actor = OPERATOR
+            cr.apply_native(
+                cap_entry(operation='draft', operation_id='f2-eq', key='synthetic.eq',
+                          interfaces=[{'iface': token_str, 'role': 'consumes'}],
+                          acceptance_state='accepted', acceptance=acceptance()),
+                OPERATOR, n, p, operator=True, operators=[OPERATOR])
+            return n
+        n_unqual = build_single('iface:iface.quotes.v1@2')
+        n_qual = build_single('iface:area/iface.quotes.v1@2')
+        for web_service in (False, True):
+            u = cr.read(['get', 'synthetic.eq'], n_unqual, [OPERATOR], project='area', web_service=web_service)
+            q = cr.read(['get', 'synthetic.eq'], n_qual, [OPERATOR], project='area', web_service=web_service)
+            self.assertEqual(['unqualified-interface-token'], [w['code'] for w in u['warnings']])
+            self.assertEqual([], q['warnings'])
+            u_norm = copy.deepcopy(u)
+            u_norm['warnings'] = [w for w in u_norm['warnings'] if w.get('code') != 'unqualified-interface-token']
+            # Normalize only the content hash and write timestamp intrinsic to the two distinct fixture writes.
+            u_norm['record']['sha256'] = q['record']['sha256']
+            u_norm['acceptance']['record_sha256'] = q['acceptance']['record_sha256']
+            u_norm['acceptance']['at'] = q['acceptance']['at']
+            self.assertEqual(
+                json.dumps(u_norm, sort_keys=True).encode('utf-8'),
+                json.dumps(q, sort_keys=True).encode('utf-8'))
+
+    def test_f2_qualified_token_counts_without_unqualified_warning(self):
+        self._propose_and_accept_v1()
+        self._add_area_consumer(iface_token='iface:prog/iface.quotes.v1@2', key='synthetic.qual', op_id='f2-qual')
+        self._add_area_consumer(iface_token='iface:iface.quotes.v1@2', key='synthetic.unqual2', op_id='f2-unqual2')
+        qual_out = cr.read(['get', 'synthetic.qual'], self.area, [OPERATOR], project='area')
+        unqual_out = cr.read(['get', 'synthetic.unqual2'], self.area, [OPERATOR], project='area')
+        self.assertEqual([], qual_out['warnings'])
+        self.assertEqual(['unqualified-interface-token'], [w['code'] for w in unqual_out['warnings']])
+        links, _ = self.context().usage()
+        self.assertEqual(1, len(links))
+        self.assertEqual('iface:prog/iface.quotes.v1@2', links[0]['iface'])
+
+    def test_f2_local_token_grammar_and_local_resolution_unchanged(self):
+        self.assertEqual(('prog', 'iface.quotes.v1', 2), ir.token('iface:iface.quotes.v1@2', 'prog'))
+        record = self._propose_and_accept_v1()
+        # Local capability in prog itself using unqualified token still resolves locally, warns, and blocks retirement.
+        self.native.actor = OPERATOR
+        cr.apply_native(
+            cap_entry(operation='draft', operation_id='prog-local-cap', key='prog.local',
+                      interfaces=[{'iface': 'iface:iface.quotes.v1@2', 'role': 'consumes'}],
+                      acceptance_state='accepted', acceptance=acceptance()),
+            OPERATOR, self.native, self.path, operator=True, operators=[OPERATOR])
+        got = cr.read(['get', 'prog.local'], self.native, [OPERATOR], project='prog')
+        self.assertEqual(['unqualified-interface-token'], [w['code'] for w in got['warnings']])
+        self.assertIn('project prog', got['warnings'][0]['detail'])
+        self.apply(payload(operation='revise', operation_id='local-retire', revision=3,
+                           expected_sha256=record['sha256'], state='retired'))
+        with self.assertRaisesRegex(ValueError, '1 known current consumers'):
+            self.accept(operation='local-retire-refused')
+
+    def test_f3_overdue_retirement_refusals_name_two_step_refresh_then_retire_recovery(self):
+        from unittest.mock import patch
+        t0 = datetime.date(2026, 6, 1)
+        overdue_review = (t0 + datetime.timedelta(days=10)).isoformat()
+        t_later = t0 + datetime.timedelta(days=30)
+        fresh_review = (t_later + datetime.timedelta(days=90)).isoformat()
+        with patch.object(ir.time, 'gmtime', return_value=t0.timetuple()):
+            self.apply(payload(review_by=overdue_review))
+            self.accept()
+        record = self.entry()['record']
+        with patch.object(ir.time, 'gmtime', return_value=t_later.timetuple()):
+            # Refusal 1: state-only retirement with elapsed review_by refuses with zero writes and two-step guidance.
+            writes = len(self.native.writes())
+            with self.assertRaises(ValueError) as err1:
+                self.apply(payload(operation='revise', operation_id='f3-overdue-retire', revision=3,
+                                   expected_sha256=record['sha256'], state='retired', review_by=overdue_review))
+            msg1 = str(err1.exception)
+            self.assertTrue(msg1.startswith('review_by must be current and at most 24 months ahead'))
+            self.assertIn('first publish and accept an additive revision refreshing review_by', msg1)
+            self.assertIn('then publish and accept a state-only retirement', msg1)
+            self.assertEqual(writes, len(self.native.writes()))
+            # Refusal 2: refreshing review_by AND setting state='retired' in one revision refuses on accept with guidance.
+            self.apply(payload(operation='revise', operation_id='f3-combined-retire', revision=3,
+                               expected_sha256=record['sha256'], state='retired', review_by=fresh_review))
+            writes_after_draft = len(self.native.writes())
+            with self.assertRaises(ValueError) as err2:
+                self.accept(operation='f3-combined-accept')
+            msg2 = str(err2.exception)
+            self.assertTrue(msg2.startswith('Retirement changes only state'))
+            self.assertIn('first publish and accept an additive revision refreshing review_by', msg2)
+            self.assertIn('then publish and accept a state-only retirement', msg2)
+            self.assertEqual(writes_after_draft, len(self.native.writes()))
+            # Help payload also documents the overdue two-step recovery.
+            self.assertIn('review_by', ir.help_payload()['retirement'])
+            self.assertIn('additive revision', ir.help_payload()['retirement'])
+            # Actual two-step recovery succeeds: (1) additive refresh of review_by, then (2) state-only retirement.
+            draft3 = self.entry()['proposed']
+            self.apply(payload(operation='revise', operation_id='f3-step1-refresh', revision=4,
+                               expected_sha256=draft3['sha256'],
+                               compatibility={'rule': 'additive-within-major', 'change': 'additive'},
+                               state='accepted', review_by=fresh_review))
+            self.accept(operation='f3-step1-accept')
+            refreshed = self.entry()['record']
+            self.assertEqual(fresh_review, refreshed['review_by'])
+            self.assertEqual('accepted', self.entry()['lifecycle'])
+            self.apply(payload(operation='revise', operation_id='f3-step2-retire', revision=6,
+                               expected_sha256=refreshed['sha256'],
+                               compatibility={'rule': 'additive-within-major', 'change': 'additive'},
+                               state='retired', review_by=fresh_review))
+            self.accept(operation='f3-step2-accept')
+            self.assertEqual('retired', self.entry()['lifecycle'])
+
+    def test_f4_accepted_or_deprecated_successor_refuses_predecessor_revival(self):
+        self._propose_and_accept_v1()
+        self._propose_and_accept_v2(op_prefix='s9-v2')
+        dep_v1 = self.entry()['record']
+        self.assertEqual('deprecated', dep_v1['state'])
+        # S9 reproduction: additive revival of deprecated v1 to accepted is refused with zero writes.
+        self.apply(payload(operation='revise', operation_id='s9-v1-revive', revision=dep_v1['revision'] + 1,
+                           expected_sha256=dep_v1['sha256'],
+                           compatibility={'rule': 'additive-within-major', 'change': 'additive'},
+                           meaning='Attempted revival', state='accepted'))
+        writes = len(self.native.writes())
+        with self.assertRaisesRegex(ValueError, 'iface\\.quotes\\.v2'):
+            self.accept(operation='s9-v1-revive-accept')
+        self.assertEqual(writes, len(self.native.writes()))
+        self.assertEqual('deprecated', self.entry()['lifecycle'])
+        # An additive revision of v1 keeping state='deprecated' (e.g. F3 review_by refresh) still succeeds.
+        draft = self.entry()['proposed']
+        self.apply(payload(operation='revise', operation_id='s9-v1-keep-dep', revision=draft['revision'] + 1,
+                           expected_sha256=draft['sha256'],
+                           compatibility={'rule': 'additive-within-major', 'change': 'additive'},
+                           meaning='Still deprecated', state='deprecated'))
+        self.accept(operation='s9-v1-keep-dep-accept')
+        self.assertEqual('deprecated', self.entry()['lifecycle'])
+        # Even when v2 itself becomes deprecated (replaced by v3), v2 is not retired -> v1 revival still refused.
+        p3 = payload(key='iface.quotes.v3', name='Quotes v3', replaces='iface.quotes.v2', operation_id='s9-v3-propose')
+        self.apply(p3)
+        d3 = ir.get(self.native.rows, 'iface.quotes.v3', [OPERATOR])['proposed']
+        self.accept(d3, operation='s9-v3-accept')
+        self.assertEqual('deprecated', ir.get(self.native.rows, 'iface.quotes.v2', [OPERATOR])['lifecycle'])
+        dep_v1_now = self.entry()['record']
+        self.apply(payload(operation='revise', operation_id='s9-v1-revive2', revision=dep_v1_now['revision'] + 1,
+                           expected_sha256=dep_v1_now['sha256'],
+                           compatibility={'rule': 'additive-within-major', 'change': 'additive'},
+                           meaning='Attempted revival vs deprecated v2', state='accepted'))
+        writes2 = len(self.native.writes())
+        with self.assertRaisesRegex(ValueError, 'iface\\.quotes\\.v2'):
+            self.accept(operation='s9-v1-revive2-accept')
+        self.assertEqual(writes2, len(self.native.writes()))
+
+    def test_f4_late_successor_acceptance_blocks_pending_revival_draft(self):
+        v1 = self._propose_and_accept_v1()
+        # Manually deprecate v1 first.
+        self.apply(payload(operation='revise', operation_id='late-dep', revision=3,
+                           expected_sha256=v1['sha256'], state='deprecated'))
+        self.accept(operation='late-dep-accept')
+        dep_v1 = self.entry()['record']
+        self.assertEqual('deprecated', dep_v1['state'])
+        # Draft revival of v1 while no accepted successor exists yet.
+        self.apply(payload(operation='revise', operation_id='late-revive-draft', revision=dep_v1['revision'] + 1,
+                           expected_sha256=dep_v1['sha256'],
+                           compatibility={'rule': 'additive-within-major', 'change': 'additive'},
+                           meaning='Pending revival draft', state='accepted'))
+        pending_revival = self.entry()['proposed']
+        # Simulate an accepted v2 arriving in native history before the pending revival draft's accept runs/retries.
+        v2_rec = ir.entry_record(
+            payload(key='iface.quotes.v2', name='Quotes v2', replaces='iface.quotes.v1'),
+            revision=1, acceptance_state='accepted')
+        self.native.actor = OPERATOR
+        created = json.loads(self.native([
+            'create', '--title', 'Interface iface.quotes.v2', '--description', 'Interface iface.quotes.v2',
+            '--type', 'task',
+            '--labels', '%s,%s,%s' % (ir.KIND.type_label, ir.KIND.state_labels['accepted'],
+                                      ir.KIND.key_label('iface.quotes.v2')), '--json']))
+        bound = ir.core.bind_acceptance(acceptance(), v2_rec)
+        _, ev_body = ir.KIND.acceptance_evidence(bound, created['id'], 1, v2_rec, OPERATOR)
+        self.native(['comments', 'add', created['id'], ev_body, '--json'])
+        self.native(['comments', 'add', created['id'], ir.KIND.entry_comment(v2_rec), '--json'])
+        writes = len(self.native.writes())
+        with self.assertRaisesRegex(ValueError, 'iface\\.quotes\\.v2'):
+            self.accept(pending_revival, operation='late-revive-refused')
+        self.assertEqual(writes, len(self.native.writes()))
+        self.assertEqual('deprecated', self.entry()['lifecycle'])
+
+    def test_f4_draft_only_successor_does_not_block_and_inert_successor_fails_closed(self):
+        v1 = self._propose_and_accept_v1()
+        # Part A: draft-only successor (never accepted) does NOT block revival of manually deprecated v1.
+        self.apply(payload(operation='revise', operation_id='parta-dep', revision=3,
+                           expected_sha256=v1['sha256'], state='deprecated'))
+        self.accept(operation='parta-dep-accept')
+        dep_v1 = self.entry()['record']
+        self.apply(payload(key='iface.quotes.v2', name='Quotes v2 draft', replaces='iface.quotes.v1',
+                           operation_id='parta-v2-draft'))
+        self.assertEqual('draft-only', ir.get(self.native.rows, 'iface.quotes.v2', [OPERATOR])['state'])
+        self.apply(payload(operation='revise', operation_id='parta-revive', revision=dep_v1['revision'] + 1,
+                           expected_sha256=dep_v1['sha256'],
+                           compatibility={'rule': 'additive-within-major', 'change': 'additive'},
+                           meaning='Revived over draft-only v2', state='accepted'))
+        self.accept(operation='parta-revive-accept')
+        self.assertEqual('accepted', self.entry()['lifecycle'])
+        # Part B: inert accepted successor (accepted by ops2, then ops2 removed from allowlist) FAILS CLOSED.
+        ops2 = 'operator-two'
+        v2_draft = ir.get(self.native.rows, 'iface.quotes.v2', [OPERATOR, ops2])['proposed']
+        ctx_both = ir.ProgramContext('prog', lambda name: self.projects.get(name), operators=[OPERATOR, ops2])
+        self.native.actor = ops2
+        with ir.context(ctx_both):
+            ir.apply_native(
+                {'schema_version': 1, 'operation': 'accept', 'operation_id': 'partb-v2-accept',
+                 'key': 'iface.quotes.v2', 'revision': v2_draft['revision'], 'record_sha256': v2_draft['sha256'],
+                 'acceptance_state': 'accepted', 'acceptance': acceptance()},
+                ops2, self.native, self.path, operator=True, operators=[OPERATOR, ops2])
+        # Now ops2 is removed from operators; v1's deprecation was also by ops2 so let OPERATOR deprecate v1 cleanly.
+        # Actually _finish_deprecation used ops2 so with [OPERATOR] alone v1 would also see inert deprecation;
+        # instead test a clean setup where OPERATOR accepted v1's deprecation and ops2 accepted v2.
+        n2 = RefNative(); a2 = RefNative()
+        p2_dir = self.path.parent / 'prog_inert'; a2_dir = self.path.parent / 'area_inert'
+        p2_dir.mkdir(exist_ok=True); a2_dir.mkdir(exist_ok=True)
+        projs2 = {'prog': n2.rows, 'area': a2.rows}
+        for nat, pth, key, text in [(n2, p2_dir, 'program.area.area', 'Area: area\nState: in'),
+                                    (a2, a2_dir, 'program.member-of', 'Program: prog\nState: in')]:
+            nat.seed('decision-42', issue_type='decision'); nat.actor = OPERATOR
+            rr.apply_native(
+                {'schema_version': 1, 'operation': 'draft', 'operation_id': 'inert-link-' + key,
+                 'key': key, 'title': 'Link', 'statement': text,
+                 'authority': {'type': 'decision', 'id': 'decision-42'}, 'owner': 'person:example',
+                 'review_by': (datetime.date.today() + datetime.timedelta(days=90)).isoformat(),
+                 'tags': [], 'decisions': [], 'acceptance_state': 'accepted', 'acceptance': acceptance()},
+                OPERATOR, nat, pth, operator=True, operators=[OPERATOR])
+        def apply2(pl, actor=OPERATOR, operator=False, ops=(OPERATOR,)):
+            n2.actor = actor
+            ctx2 = ir.ProgramContext('prog', lambda name: projs2.get(name), operators=list(ops))
+            with ir.context(ctx2):
+                return ir.apply_native(pl, actor, n2, p2_dir, operator=operator, operators=list(ops))
+        apply2(payload(operation_id='inert-v1-prop'))
+        d1 = ir.get(n2.rows, 'iface.quotes.v1', [OPERATOR])['proposed']
+        apply2({'schema_version': 1, 'operation': 'accept', 'operation_id': 'inert-v1-acc',
+                'key': 'iface.quotes.v1', 'revision': d1['revision'], 'record_sha256': d1['sha256'],
+                'acceptance_state': 'accepted', 'acceptance': acceptance()}, OPERATOR, True)
+        r1 = ir.get(n2.rows, 'iface.quotes.v1', [OPERATOR])['record']
+        apply2(payload(operation='revise', operation_id='inert-v1-dep', revision=3,
+                       expected_sha256=r1['sha256'], state='deprecated'))
+        d1_dep = ir.get(n2.rows, 'iface.quotes.v1', [OPERATOR])['proposed']
+        apply2({'schema_version': 1, 'operation': 'accept', 'operation_id': 'inert-v1-dep-acc',
+                'key': 'iface.quotes.v1', 'revision': d1_dep['revision'], 'record_sha256': d1_dep['sha256'],
+                'acceptance_state': 'accepted', 'acceptance': acceptance()}, OPERATOR, True)
+        # ops2 accepts v2 (replaces v1; v1 is already deprecated so _finish_deprecation is a no-op).
+        apply2(payload(key='iface.quotes.v2', name='Quotes v2', replaces='iface.quotes.v1',
+                       operation_id='inert-v2-prop'), ops2, False, ops=(OPERATOR, ops2))
+        d2 = ir.get(n2.rows, 'iface.quotes.v2', [OPERATOR, ops2])['proposed']
+        apply2({'schema_version': 1, 'operation': 'accept', 'operation_id': 'inert-v2-acc',
+                'key': 'iface.quotes.v2', 'revision': d2['revision'], 'record_sha256': d2['sha256'],
+                'acceptance_state': 'accepted', 'acceptance': acceptance()}, ops2, True, ops=(OPERATOR, ops2))
+        # Now remove ops2 from operators -> v2 is draft-only with acceptance_inert=True.
+        v2_view = ir.get(n2.rows, 'iface.quotes.v2', [OPERATOR])
+        self.assertEqual('draft-only', v2_view['state'])
+        self.assertTrue(v2_view['acceptance_inert'])
+        self.assertIsNone(v2_view['record'])
+        r1_dep = ir.get(n2.rows, 'iface.quotes.v1', [OPERATOR])['record']
+        apply2(payload(operation='revise', operation_id='inert-v1-revive', revision=r1_dep['revision'] + 1,
+                       expected_sha256=r1_dep['sha256'],
+                       compatibility={'rule': 'additive-within-major', 'change': 'additive'},
+                       meaning='Revive past inert v2', state='accepted'))
+        d1_rev = ir.get(n2.rows, 'iface.quotes.v1', [OPERATOR])['proposed']
+        writes_inert = len(n2.writes())
+        with self.assertRaisesRegex(ValueError, 'iface\\.quotes\\.v2'):
+            apply2({'schema_version': 1, 'operation': 'accept', 'operation_id': 'inert-v1-revive-acc',
+                    'key': 'iface.quotes.v1', 'revision': d1_rev['revision'], 'record_sha256': d1_rev['sha256'],
+                    'acceptance_state': 'accepted', 'acceptance': acceptance()}, OPERATOR, True, ops=(OPERATOR,))
+        self.assertEqual(writes_inert, len(n2.writes()))
+
+    def test_f4_retired_successor_allows_explicit_new_revival_revision(self):
+        self._propose_and_accept_v1()
+        self._propose_and_accept_v2(op_prefix='ret-v2')
+        dep_v1 = self.entry()['record']
+        self.assertEqual('deprecated', dep_v1['state'])
+        # Before v2 is retired, reviving v1 is refused (fails on base).
+        self.apply(payload(operation='revise', operation_id='ret-v1-early-revive', revision=dep_v1['revision'] + 1,
+                           expected_sha256=dep_v1['sha256'],
+                           compatibility={'rule': 'additive-within-major', 'change': 'additive'},
+                           meaning='Too early revival', state='accepted'))
+        with self.assertRaisesRegex(ValueError, 'iface\\.quotes\\.v2'):
+            self.accept(operation='ret-v1-early-revive-refused')
+        # Now retire v2 (state-only).
+        v2_rec = ir.get(self.native.rows, 'iface.quotes.v2', [OPERATOR])['record']
+        self.apply(payload(key='iface.quotes.v2', name='Quotes v2', replaces='iface.quotes.v1',
+                           operation='revise', operation_id='ret-v2-retire', revision=v2_rec['revision'] + 1,
+                           expected_sha256=v2_rec['sha256'], state='retired'))
+        v2_draft = ir.get(self.native.rows, 'iface.quotes.v2', [OPERATOR])['proposed']
+        self.accept(v2_draft, operation='ret-v2-retire-accept')
+        self.assertEqual('retired', ir.get(self.native.rows, 'iface.quotes.v2', [OPERATOR])['lifecycle'])
+        # Retiring v2 does NOT auto-revive v1.
+        self.assertEqual('deprecated', self.entry()['lifecycle'])
+        # Now an explicit new additive revision of v1 to accepted succeeds.
+        early_draft = self.entry()['proposed']
+        self.apply(payload(operation='revise', operation_id='ret-v1-post-retire-revive',
+                           revision=early_draft['revision'] + 1, expected_sha256=early_draft['sha256'],
+                           compatibility={'rule': 'additive-within-major', 'change': 'additive'},
+                           meaning='Explicit revival after v2 retired', state='accepted'))
+        self.accept(operation='ret-v1-post-retire-accept')
+        self.assertEqual('accepted', self.entry()['lifecycle'])

@@ -940,7 +940,37 @@ def _replaces(entries, key):
                   if entry['state'] == 'superseded' and (entry['record'] or {}).get('successor') == key)
 
 
-def get(rows, key, operators, trust=None, web_service=False):
+def _unqualified_interface_warnings(entry, project=None):
+    import interface_records
+    warnings, seen = [], set()
+    for source in (entry.get('record'), entry.get('proposed')):
+        if not isinstance(source, dict):
+            continue
+        interfaces = source.get('interfaces')
+        if not isinstance(interfaces, list):
+            continue
+        for item in interfaces:
+            if not isinstance(item, dict) or not isinstance(item.get('iface'), str):
+                continue
+            iface = item['iface']
+            if iface in seen:
+                continue
+            try:
+                target_project, key, revision = interface_records.token(iface)
+            except ValueError:
+                continue
+            if target_project is None:
+                seen.add(iface)
+                scope = 'project %s' % project if project else "this capability's own project"
+                warnings.append({
+                    'code': 'unqualified-interface-token',
+                    'detail': 'Unqualified interface token %s resolves in %s; '
+                              'use iface:<program>/%s@%d to target another program' % (iface, scope, key, revision),
+                })
+    return warnings
+
+
+def get(rows, key, operators, trust=None, web_service=False, project=None):
     entry = KIND.find_entry(rows, key, operators, view=entry_view)
     entries, _ = catalog(rows, operators)
     checked = verification.public(verification_of(entry, trust)) \
@@ -955,7 +985,7 @@ def get(rows, key, operators, trust=None, web_service=False):
               'replaces': _replaces(entries, key),
               'resolved': (entry['record'] or {}).get('successor') if entry['state'] == 'superseded' else None,
               'verification': checked,
-              'warnings': entry['warnings'][:10],
+              'warnings': (list(entry['warnings']) + _unqualified_interface_warnings(entry, project=project))[:10],
               'coverage': 'newest accepted revision and its acceptance evidence; the newest draft after it is in '
                           'proposed; verification describes the accepted revision, or the newest draft when none '
                           'is accepted, and is verified only by an operator or listed verifier'}
@@ -1576,7 +1606,7 @@ WRITE_COMMANDS = CONTRIBUTOR_OPERATIONS + ('propose-alias', 'verify')
 HTTP_WRITE_COMMANDS = ('accept', 'retire', 'reject-alias', 'web-verify')
 
 
-def read(args, run, operators, verifiers=None, journal=None, web_service=False):
+def read(args, run, operators, verifiers=None, journal=None, web_service=False, project=None):
     """`capability get|list|find|--help`: read-only, one label-filtered read, no lock.
 
     `verifiers` is the deployment verifiers list and `journal` the project directory
@@ -1596,7 +1626,8 @@ def read(args, run, operators, verifiers=None, journal=None, web_service=False):
         if len(rest) != 1:
             raise ValueError('capability get takes exactly one KEY')
         valid_key(rest[0])
-        return get(read_key_and_retired(run, rest[0]), rest[0], operators, trust, web_service=web_service)
+        return get(read_key_and_retired(run, rest[0]), rest[0], operators, trust,
+                   web_service=web_service, project=project)
     if command == 'list':
         options = parse_list_options(rest, web_service=web_service)
         rows, lifecycle = read_catalog(run)

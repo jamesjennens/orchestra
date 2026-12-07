@@ -1,4 +1,5 @@
 """Actual HTTP service + canonical endpoint + pinned bd interface/capability workflow."""
+import copy
 import datetime
 import json
 import os
@@ -966,3 +967,205 @@ class NativeHostOperatorInterfaceReviseTests(NativeInterfaceTests):
         after_o2_receipts = {p.name: p.read_bytes() for p in (self.root / 'projects' / 'pp' / '.interface-requests').glob('*.json')}
         self.assertEqual(before_o2_receipts, after_o2_receipts)
 
+
+
+@unittest.skipIf(native_fixture.endpoint is None,'native endpoint is POSIX-only')
+@unittest.skipIf(native_fixture.BD is None,'requires pinned ORCHESTRA_BD_BIN')
+class Fable488NativeInterfaceFindingsTests(fixture.NativeLinkTests):
+    """kittrial-5bb.488: real-bd + HTTP + canonical endpoint pins for F1 (incl. C3), F2 (incl. C4), F4."""
+    test_native_a_program_link_from_proposal_to_the_read=None
+
+    def _init_linked_area(self, area_name='area'):
+        area = self.root / 'projects' / area_name
+        area.mkdir()
+        init = subprocess.run(
+            [str(self.r.bd_path), 'init', '--server', '--external', '--server-host', '127.0.0.1',
+             '--server-port', str(self.runtime.port), '--server-user', 'root', '--prefix', area_name,
+             '--database', area_name, '--skip-agents', '--skip-hooks', '--non-interactive'],
+            cwd=area, env=native_fixture.admin.environment(self.root),
+            capture_output=True, text=True, timeout=90)
+        self.assertEqual(0, init.returncode, init.stderr)
+        made = self.harness.request('POST', '/v1/projects', {'project_id': area_name, 'name': 'Synthetic ' + area_name},
+                                    token=self.owner)
+        self.assertEqual(201, made.status, made.data)
+        for project, key, text in [('pp', 'program.area.' + area_name, 'Area: %s\nState: in' % area_name),
+                                   (area_name, 'program.member-of', 'Program: pp\nState: in')]:
+            run = lambda args, project=project: native_fixture.admin.run_bd(self.root, project, ['--actor', 'ops', *args])
+            decision = json.loads(run(['create', 'Join program', '--type', 'decision', '--json']))['id']
+            body = {'schema_version': 1, 'operation': 'draft', 'operation_id': 'f488-link-%s-%s' % (project, key),
+                    'key': key, 'title': 'Synthetic link', 'statement': text,
+                    'authority': {'type': 'decision', 'id': decision}, 'owner': 'person:maintainer',
+                    'review_by': (datetime.date.today() + datetime.timedelta(days=90)).isoformat(),
+                    'tags': [], 'decisions': [], 'acceptance_state': 'accepted',
+                    'acceptance': acceptance(decision_id=decision)}
+            refs.apply_native(body, 'ops', run, self.root / 'projects' / project, operator=True, operators=['ops'])
+
+    def _update_link_state(self, project, key, text, op_prefix):
+        run = lambda args: native_fixture.admin.run_bd(self.root, project, ['--actor', 'ops', *args])
+        rows = refs.KIND.read_key_rows(run, key)
+        cur = refs.get(rows, key, ['ops'])['record']
+        decision = json.loads(run(['create', 'Update link', '--type', 'decision', '--json']))['id']
+        rev_body = {'schema_version': 1, 'operation': 'revise', 'operation_id': op_prefix + '-rev',
+                    'key': key, 'revision': cur['revision'] + 1, 'expected_sha256': cur['sha256'],
+                    'title': 'Synthetic link', 'statement': text,
+                    'authority': {'type': 'decision', 'id': decision}, 'owner': 'person:maintainer',
+                    'review_by': (datetime.date.today() + datetime.timedelta(days=90)).isoformat(),
+                    'tags': [], 'decisions': []}
+        refs.apply_native(rev_body, 'ops', run, self.root / 'projects' / project, operator=False, operators=['ops'])
+        rows2 = refs.KIND.read_key_rows(run, key)
+        draft = refs.get(rows2, key, ['ops'])['proposed']
+        acc_body = {'schema_version': 1, 'operation': 'accept', 'operation_id': op_prefix + '-acc',
+                    'key': key, 'revision': draft['revision'], 'record_sha256': draft['sha256'],
+                    'acceptance_state': 'accepted', 'acceptance': acceptance(decision_id=decision)}
+        refs.apply_native(acc_body, 'ops', run, self.root / 'projects' / project, operator=True, operators=['ops'])
+
+    def test_native_f1_area_left_blocks_retirement_and_c3_unauthorized_read_isolation(self):
+        import program_isolation
+        self.deployment(operators=['ops'], coordinator_writes=True, independent_approval=False)
+        h = self.harness
+        self._init_linked_area('area1')
+        self._init_linked_area('dep1')
+        body = payload(key='iface.f1.v1', owner_project='area1')
+        for k in ('operation', 'operation_id', 'schema_version', 'revision', 'expected_sha256'):
+            body.pop(k, None)
+        proposed = h.request('POST', '/v1/projects/pp/interfaces', body, token=self.owner, key='f488-n-iface')
+        self.assertEqual(201, proposed.status, proposed.data)
+        acc = h.request('POST', '/v1/projects/pp/interfaces/iface.f1.v1/accept',
+                        {'expected_revision': 1, 'record_sha256': proposed.data['sha256'], 'evidence': 'ok'},
+                        token=self.owner, key='f488-n-iface-acc')
+        self.assertEqual(200, acc.status, acc.data)
+        rec = h.request('GET', '/v1/projects/pp/interfaces/iface.f1.v1', token=self.owner).data['record']
+        # Accepted consumer in 'dep1'.
+        cap = _valid_cap_propose('synthetic.dep.consumer')
+        cap['interfaces'] = [{'iface': 'iface:pp/iface.f1.v1@2', 'role': 'consumes'}]
+        c_made = h.request('POST', '/v1/projects/dep1/capabilities', cap, token=self.owner, key='f488-n-cap')
+        self.assertEqual(201, c_made.status, c_made.data)
+        c_acc = h.request('POST', '/v1/projects/dep1/capabilities/synthetic.dep.consumer/accept',
+                          {'expected_revision': 1, 'record_sha256': c_made.data['sha256'],
+                           'evidence': 'ok', 'unverified_pointer_reason': 'Synthetic test'},
+                          token=self.owner, key='f488-n-cap-acc')
+        self.assertEqual(200, c_acc.status, c_acc.data)
+        # Unilateral State: left on 'dep1' while pp still says State: in.
+        self._update_link_state('dep1', 'program.member-of', 'Program: pp\nState: left', 'f488-dep-leave')
+        # Propose state-only retirement and attempt accept -> 409 blocked by consumer, zero native delta.
+        ret_draft = h.request('POST', '/v1/projects/pp/interfaces/iface.f1.v1/revisions',
+                              dict(body, revision=3, expected_sha256=rec['sha256'], state='retired'),
+                              token=self.owner, key='f488-n-ret-draft')
+        self.assertEqual(200, ret_draft.status, ret_draft.data)
+        before = self.r.bd('export', '--all').stdout
+        refused = h.request('POST', '/v1/projects/pp/interfaces/iface.f1.v1/accept',
+                            {'expected_revision': 3, 'record_sha256': ret_draft.data['sha256'], 'evidence': 'retire'},
+                            token=self.owner, key='f488-n-ret-refused')
+        self.assertEqual(409, refused.status, refused.data)
+        self.assertIn('1 known current consumers', refused.data['error']['message'])
+        self.assertEqual(before, self.r.bd('export', '--all').stdout)
+        # C3: A program coordinator who CANNOT read 'dep1' never receives departed area records or consumer counts.
+        uid = h.create_account(self.owner, 'limited-pp-coord', 'limited-password-1')
+        self.assertEqual(200, h.request('PUT', '/v1/projects/pp/members/' + uid, {'role': 'coordinator'}, token=self.owner).status)
+        self.assertEqual(200, h.request('PUT', '/v1/projects/area1/members/' + uid, {'role': 'viewer'}, token=self.owner).status)
+        limited_tok = h.login('limited-pp-coord', 'limited-password-1')[0]
+        lim_ifaces = h.request('GET', '/v1/projects/pp/interfaces', token=limited_tok)
+        self.assertEqual(200, lim_ifaces.status, lim_ifaces.data)
+        self.assertFalse(lim_ifaces.data['program_coverage']['complete'])
+        self.assertGreaterEqual(lim_ifaces.data['program_coverage']['unavailable_areas'], 1)
+        lim_prog = h.request('GET', '/v1/projects/pp/program', token=limited_tok)
+        self.assertEqual(200, lim_prog.status, lim_prog.data)
+        program_isolation.assert_interfaces_section_hidden(self, lim_prog.data['interfaces'], {'dep1'})
+        lim_ret = h.request('POST', '/v1/projects/pp/interfaces/iface.f1.v1/accept',
+                            {'expected_revision': 3, 'record_sha256': ret_draft.data['sha256'], 'evidence': 'retire'},
+                            token=limited_tok, key='f488-n-ret-limited')
+        self.assertEqual(409, lim_ret.status, lim_ret.data)
+        self.assertIn('incomplete coverage', lim_ret.data['error']['message'])
+        self.assertIn('0 known current consumers', lim_ret.data['error']['message'])
+        self.assertEqual(before, self.r.bd('export', '--all').stdout)
+        # Program-side withdrawal cutoff -> retirement succeeds.
+        self._update_link_state('pp', 'program.area.dep1', 'Area: dep1\nState: left', 'f488-pp-withdraw')
+        ok_ret = h.request('POST', '/v1/projects/pp/interfaces/iface.f1.v1/accept',
+                           {'expected_revision': 3, 'record_sha256': ret_draft.data['sha256'], 'evidence': 'retire'},
+                           token=self.owner, key='f488-n-ret-ok')
+        self.assertEqual(200, ok_ret.status, ok_ret.data)
+        self.assertEqual('retired', ok_ret.data['lifecycle'])
+
+    def test_native_f2_unqualified_token_warns_host_and_http_byte_equal_apart_from_warning(self):
+        self.deployment(operators=['ops'], coordinator_writes=True, independent_approval=False)
+        h = self.harness
+        self._init_linked_area('area2')
+        for key, token_str in [('synthetic.unqual', 'iface:iface.quotes.v1@2'),
+                               ('synthetic.qual', 'iface:pp/iface.quotes.v1@2')]:
+            cap = _valid_cap_propose(key)
+            cap['interfaces'] = [{'iface': token_str, 'role': 'consumes'}]
+            made = h.request('POST', '/v1/projects/area2/capabilities', cap, token=self.owner, key='f488-cap-' + key)
+            self.assertEqual(201, made.status, made.data)
+            acc = h.request('POST', '/v1/projects/area2/capabilities/%s/accept' % key,
+                            {'expected_revision': 1, 'record_sha256': made.data['sha256'],
+                             'evidence': 'ok', 'unverified_pointer_reason': 'Synthetic test'},
+                            token=self.owner, key='f488-cap-acc-' + key)
+            self.assertEqual(200, acc.status, acc.data)
+        # Compare host (canonical endpoint.py) vs HTTP (GET /v1/projects/area2/capabilities/{key}).
+        host_u_rep = native_fixture.endpoint.execute(
+            self.root, {'project': 'area2', 'actor': 'ops', 'action': 'capability', 'args': ['get', 'synthetic.unqual']})
+        self.assertEqual(0, host_u_rep['returncode'], host_u_rep)
+        host_u = json.loads(host_u_rep['stdout'])
+        http_u_rep = h.request('GET', '/v1/projects/area2/capabilities/synthetic.unqual', token=self.owner)
+        self.assertEqual(200, http_u_rep.status, http_u_rep.data)
+        http_u = http_u_rep.data
+        expected_w = [{'code': 'unqualified-interface-token',
+                       'detail': 'Unqualified interface token iface:iface.quotes.v1@2 resolves in project area2; '
+                                 'use iface:<program>/iface.quotes.v1@2 to target another program'}]
+        self.assertEqual(expected_w, host_u['warnings'])
+        self.assertEqual(
+            json.dumps(host_u['warnings'], sort_keys=True).encode('utf-8'),
+            json.dumps(http_u['warnings'], sort_keys=True).encode('utf-8'))
+        # Core host fields (stripping HTTP _enrich_record_view display-name keys on acceptance) are byte-equal.
+        http_u_core = {k: copy.deepcopy(http_u[k]) for k in host_u}
+        if isinstance(http_u_core.get('acceptance'), dict):
+            http_u_core['acceptance'].pop('operator_name', None)
+            http_u_core['acceptance'].pop('proposer_name', None)
+        self.assertEqual(
+            json.dumps(host_u, sort_keys=True).encode('utf-8'),
+            json.dumps(http_u_core, sort_keys=True).encode('utf-8'))
+        # Qualified token emits zero unqualified-interface-token warnings on both host and HTTP.
+        host_q_rep = native_fixture.endpoint.execute(
+            self.root, {'project': 'area2', 'actor': 'ops', 'action': 'capability', 'args': ['get', 'synthetic.qual']})
+        self.assertEqual(0, host_q_rep['returncode'], host_q_rep)
+        host_q = json.loads(host_q_rep['stdout'])
+        http_q = h.request('GET', '/v1/projects/area2/capabilities/synthetic.qual', token=self.owner).data
+        self.assertEqual([], host_q['warnings'])
+        self.assertEqual([], http_q['warnings'])
+
+    def test_native_f4_accepted_successor_refuses_revival_over_http(self):
+        self.deployment(operators=['ops'], coordinator_writes=True, independent_approval=False)
+        h = self.harness
+        self._init_linked_area('area4')
+        body = payload(key='iface.f4.v1', owner_project='area4')
+        for k in ('operation', 'operation_id', 'schema_version', 'revision', 'expected_sha256'):
+            body.pop(k, None)
+        p1 = h.request('POST', '/v1/projects/pp/interfaces', body, token=self.owner, key='f488-s9-p1')
+        self.assertEqual(201, p1.status, p1.data)
+        self.assertEqual(200, h.request('POST', '/v1/projects/pp/interfaces/iface.f4.v1/accept',
+                                        {'expected_revision': 1, 'record_sha256': p1.data['sha256'], 'evidence': 'ok'},
+                                        token=self.owner, key='f488-s9-a1').status)
+        body2 = dict(body, key='iface.f4.v2', name='Quotes v2', replaces='iface.f4.v1')
+        p2 = h.request('POST', '/v1/projects/pp/interfaces', body2, token=self.owner, key='f488-s9-p2')
+        self.assertEqual(201, p2.status, p2.data)
+        a2 = h.request('POST', '/v1/projects/pp/interfaces/iface.f4.v2/accept',
+                       {'expected_revision': 1, 'record_sha256': p2.data['sha256'], 'evidence': 'ok'},
+                       token=self.owner, key='f488-s9-a2')
+        self.assertEqual(200, a2.status, a2.data)
+        dep_v1 = h.request('GET', '/v1/projects/pp/interfaces/iface.f4.v1', token=self.owner).data['record']
+        self.assertEqual('deprecated', dep_v1['state'])
+        revive = h.request('POST', '/v1/projects/pp/interfaces/iface.f4.v1/revisions',
+                           dict(body, revision=dep_v1['revision'] + 1, expected_sha256=dep_v1['sha256'],
+                                compatibility={'rule': 'additive-within-major', 'change': 'additive'},
+                                meaning='HTTP revival attempt', state='accepted'),
+                           token=self.owner, key='f488-s9-revive-draft')
+        self.assertEqual(200, revive.status, revive.data)
+        before = self.r.bd('export', '--all').stdout
+        refused = h.request('POST', '/v1/projects/pp/interfaces/iface.f4.v1/accept',
+                            {'expected_revision': dep_v1['revision'] + 1, 'record_sha256': revive.data['sha256'],
+                             'evidence': 'revive'},
+                            token=self.owner, key='f488-s9-revive-acc')
+        self.assertEqual(409, refused.status, refused.data)
+        self.assertIn('iface.f4.v2', refused.data['error']['message'])
+        self.assertEqual(before, self.r.bd('export', '--all').stdout)
+        self.assertEqual('deprecated', h.request('GET', '/v1/projects/pp/interfaces/iface.f4.v1', token=self.owner).data['lifecycle'])

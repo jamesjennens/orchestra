@@ -2725,7 +2725,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                 return {'returncode':0,'stdout':json.dumps(result,ensure_ascii=True)+'\n','stderr':''.join(run_warnings)}
             result=capability_records.read(args,run,configured_operators(root),
                                            verifiers=configured_verifiers(root),journal=path,
-                                           web_service=authority_config is not None)
+                                           web_service=authority_config is not None,project=name)
             if args[:1]==['find'] and isinstance(result,dict) and isinstance(result.get('found'),bool):
                 # Telemetry (kittrial-5bb.77): count the find and, with no exact match, its
                 # normalised phrase. Its own non-blocking lock file, never .coordination.lock;

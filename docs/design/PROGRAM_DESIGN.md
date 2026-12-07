@@ -114,7 +114,9 @@ A link counts only when **both** sides have accepted their record:
 - **States:** `linked`, `one-sided`, `left` and `proposed`.
   - `left` is the program side saying so, or its record superseded.
   - An area that leaves makes the link `one-sided` from the program's view; an area learns one fact about the
-    program, and the program one fact about an area: whether the other side counts.
+    program, and the program one fact about an area: whether the other side counts. While the program side still
+    says `State: in`, consumer inventory still scans readable areas (granting no membership, role, or read access;
+    an unreadable area keeps coverage incomplete) until the program side accepts `State: left` or supersedes it.
   - `proposed` is a program side that does not count yet; no area is read for it.
 - **The read:** `GET /v1/projects/{pid}/program-links`, 50 areas a page and so at most 50 area reads. The host's
   `ref links` lists one project's link records only.
@@ -289,7 +291,9 @@ interfaces: [ {iface: "iface:platform/iface.quotes.v2@3", role: "provides"},
 - **Retiring** a major (`retired`) is accepted only when no area consumes it. Since the acceptor
   may not see every area, the accept step reads consumers **as the acceptor** and refuses unless
   its view is complete:
-  - every linked area was readable;
+  - every area the program side still lists as `State: in` was readable (including an area that unilaterally
+    declared `State: left` on its own side; program-side `State: left` or supersession is the cutoff, and
+    consumer inventory grants no membership, role, or read access);
   - and none of them consumes the major.
 
   Otherwise it answers "3 areas not visible to you; 1 still consumes". The alternative is a

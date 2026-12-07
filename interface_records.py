@@ -240,6 +240,11 @@ def write_time_rules(record):
         today=date(*time.gmtime()[:3])
         review=refs._date(record['review_by'],'review_by')
         if review < today or review > refs._months_ahead(today,24):
+            if review < today and record.get('state') == 'retired':
+                raise ValueError(
+                    'review_by must be current and at most 24 months ahead; '
+                    'to retire an overdue interface, first publish and accept an additive revision refreshing review_by, '
+                    'then publish and accept a state-only retirement')
             raise ValueError('review_by must be current and at most 24 months ahead')
     if record['schema']['type']=='url' and refs._date(record['schema']['retrieved'],'schema.retrieved') > date(*time.gmtime()[:3]):
         raise ValueError('schema.retrieved cannot be in the future')
@@ -601,7 +606,7 @@ class ProgramContext:
         except (ValueError,TypeError,KeyError):
             return 'incomplete'
 
-    def areas(self):
+    def _area_inventory(self, *, include_area_left=False):
         import program_links
         entries, incomplete = refs.KIND.catalog(self.own(), self.operators)
         candidates = []
@@ -628,12 +633,18 @@ class ProgramContext:
             if len(selected)==1:
                 status=self.coverage_state(refs.KIND,selected[0],area,link=True)
                 if status=='incomplete':complete=False
-                if status=='live':linked.append(area)
+                if status=='live' or include_area_left:linked.append(area)
+            elif include_area_left:
+                if len(selected) > 1:complete=False
+                linked.append(area)
         return linked, complete, unavailable
+
+    def areas(self):
+        return self._area_inventory(include_area_left=False)
 
     def usage(self):
         import capability_records
-        areas, complete, hidden = self.areas()
+        areas, complete, hidden = self._area_inventory(include_area_left=True)
         links = []
         for area in [self.project, *areas]:
             entries, incomplete = capability_records.catalog(self.rows(area), self.operators)
@@ -770,6 +781,24 @@ class ProgramContext:
         if decision.get('issue_type') != 'decision':
             raise Refusal('decision_record must have native issue type decision')
 
+    def _non_retired_accepted_successor(self, entries, key):
+        for entry in entries:
+            if entry.get('key') == key:
+                continue
+            rec = entry.get('record')
+            if entry.get('state') == 'accepted' and isinstance(rec, dict):
+                if rec.get('replaces') == key and rec.get('state') != 'retired':
+                    return entry['key']
+            if entry.get('acceptance_inert'):
+                row = self.row(self.project, entry.get('native_id'))
+                if row is None:
+                    return entry.get('key') or 'unknown'
+                approved = KIND.retained_approved_revisions(row)
+                if any(isinstance(r, dict) and r.get('replaces') == key and r.get('state') != 'retired'
+                       for r in approved):
+                    return entry.get('key') or 'unknown'
+        return None
+
     def accept(self, record):
         entries, incomplete = catalog(self.own(), self.operators)
         if incomplete or any(e['state'] in ('malformed', 'unsupported', 'conflicted') for e in entries):
@@ -816,8 +845,21 @@ class ProgramContext:
         else:
             if current['state'] == 'retired':
                 raise Refusal('A retired interface major cannot be reactivated')
+            if current['state'] == 'deprecated' and record['state'] == 'accepted':
+                successor = self._non_retired_accepted_successor(entries, record['key'])
+                if successor is not None:
+                    raise Refusal(
+                        'A deprecated interface major cannot be revived to accepted while accepted successor %s is not retired'
+                        % successor)
             if record['owner_project'] != current['owner_project'] or record['replaces'] != current['replaces']:
                 raise Refusal('An interface revision cannot change its defining area or replacement')
+            if record['state'] == 'retired' and not lifecycle_only:
+                if record.get('review_by') != current.get('review_by'):
+                    raise Refusal(
+                        'Retirement changes only state; to retire an overdue interface, '
+                        'first publish and accept an additive revision refreshing review_by, '
+                        'then publish and accept a state-only retirement')
+                raise Refusal('Retirement changes only state')
             if not lifecycle_only and record['compatibility']['change'] not in ('additive', BREAKING_CHANGE):
                 raise Refusal('Later revisions within a major must declare additive')
             if record['state'] == 'draft':
@@ -1069,5 +1111,5 @@ def help_payload():
     return {'command':'interface','usage':'interface list [--offset N --limit N] | get KEY | propose|revise --file FILE',
             'limits':{'page':PAGE_MAX,'areas':AREA_MAX,'capability_interfaces':MAX_INTERFACES},
             'writes':'Web propose/revise require authenticated web authority and a program coordinator accepts; configured host operators use admin.py interface-apply for draft (revision 1), revise (draft revision N+1 on the defining area\'s behalf) or accept.',
-            'retirement':'Revise only state to retired and accept with a complete, consumer-free view.',
+            'retirement':'Revise only state to retired and accept with a complete, consumer-free view; if review_by has elapsed, first publish and accept an additive revision refreshing review_by, then publish and accept a state-only retirement.',
             'compatibility':'Configured verifier checks pinned JSON Schema/OpenAPI sources within a bounded subset; unsupported, untrusted or stale evidence remains compatibility-unverified.'}
