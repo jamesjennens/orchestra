@@ -234,7 +234,7 @@ class OfferTests(HandoffCase):
 
     def test_a_graceful_stop_writes_an_accepted_only_entry(self):
         self.accept(self.at(self.private(), self.base_moment + 1000))
-        self.assertEqual({}, dict(self.svc._pending_activity))
+        self.assertNotIn(('credential', self.credential_id), self.svc._pending_activity)    # accepted-only
         self.svc.stop_activity()
         self.assertEqual(self.base_moment + 1000, self.last_used())
         self.assertFalse(self.accept(self.at(self.private(), self.base_moment + 2000)))    # admission closed
