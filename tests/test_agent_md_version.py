@@ -31,6 +31,8 @@ PINS = {
     #: tool hints; adds batched curl -K reads, empty-grant safe intake, and wake-is-trigger guidance; pins normal +
     #: external worker/empty-grants/coordinator renders).
     5: '6a2062b61793b74f9b73d0fd0e0b909def51d7a969f59fc6a1673fbba8c90aab',
+    #: Version 6 (kittrial-5bb.650.2): both worker and coordinator AGENT.md add the "Search before asking" section.
+    6: '7db7f765c8b88b03c885a14b94048a39d9d4736910c100b02d3a1d609e489098',
 }
 
 
@@ -56,7 +58,7 @@ class VersionTests(md.CoordinatorGuideTests):
     def test_the_first_line_is_the_version_line_and_the_server_knows_the_same_version(self):
         for text in self.texts():
             first = text.split('\n', 1)[0]
-            self.assertEqual('AGENT.md version 5 (kittrial-5bb.656)', first)
+            self.assertEqual('AGENT.md version 6 (kittrial-5bb.650)', first)
             self.assertTrue(text.split('\n')[1].startswith('# '))
             found = int(re.fullmatch(r'AGENT\.md version (\d+) \(kittrial-5bb\.\d+\)', first).group(1))
             self.assertEqual(http_service.ApiHandler.AGENT_MD_VERSION, found)
