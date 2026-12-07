@@ -1178,6 +1178,43 @@ class HttpNewReviewOperationsCase(EndpointCase):
         self.assertEqual(422, denied.status, denied.data)
         self.assertIn('review_workflow_writes off', json.dumps(denied.data))
 
+    def test_named_review_and_lane_deferral_require_their_switches_over_http(self):
+        from http_auth import now_iso
+
+        token, project = self.setup_project()
+        task = self.create_task(token, project, 'Staged move fields').data['id']
+        path = '/v1/projects/%s/tasks/%s' % (project, task)
+        self.assertEqual(200, self.request('POST', path + '/claim', {}, token=token).status)
+        contribution = self.contribute(token, project, task)
+        self.assertEqual(201, contribution.status, contribution.data)
+        cid = contribution.data.get('comment_id') or contribution.data['contribution']['comment_id']
+        actor = self.request('GET', path, token=token).data['assignee']
+        due = now_iso(time.time() + 300)
+        verdict = {'operation': 'request-changes', 'previous': cid, 'operation_id': 'op-named-verdict',
+                   'contribution': cid, 'items': [{'id': 'fix', 'text': 'Fix.'}],
+                   'next_actor_id': actor, 'due_at': due}
+        denied = self.request('POST', path + '/reviews', verdict, token=token)
+        self.assertEqual(422, denied.status, denied.data)
+        self.assertIn('review_workflow_writes off', json.dumps(denied.data))
+        marker = self.canonical_root / 'deployment.private.json'
+        marker.write_text(json.dumps({'operators': [], 'review_workflow_writes': True}), encoding='utf-8')
+        allowed = self.request('POST', path + '/reviews', verdict, token=token)
+        self.assertEqual(201, allowed.status, allowed.data)
+
+        history = self.request('GET', path + '/history', token=token).data
+        checkpoint = {'previous': None, 'summary': 'Test checkpoint.', 'intent': 'Keep context.',
+                      'acceptance': 'Checks pass.', 'next_action': 'Resume when due.',
+                      'activity_cursor': history['activity_cursor'],
+                      'lane_state': {'schema_version': 1, 'task': task, 'state': 'working',
+                                     'not_before': due, 'defer_reason': 'Build window.'}}
+        denied = self.request('POST', path + '/checkpoints', checkpoint, token=token)
+        self.assertEqual(422, denied.status, denied.data)
+        self.assertIn('lane_state_defer_writes is off', json.dumps(denied.data))
+        marker.write_text(json.dumps({'operators': [], 'review_workflow_writes': True,
+                                      'lane_state_defer_writes': True}), encoding='utf-8')
+        allowed = self.request('POST', path + '/checkpoints', checkpoint, token=token)
+        self.assertEqual(201, allowed.status, allowed.data)
+
     def test_brief_and_queue_expose_the_withdrawn_state(self):
         alex, project = self.setup_project()
         task_id = self.create_task(alex, project, 'withdrawn reads').data['id']
@@ -1205,6 +1242,71 @@ class HttpNewReviewOperationsCase(EndpointCase):
         queue = self.request('GET', '/v1/projects/%s/queue?state=withdrawn' % project, token=alex)
         self.assertEqual(200, queue.status, queue.data)
         self.assertEqual([task_id], [item['id'] for item in queue.data['items']])
+
+
+class NamedVerdictRetryCase(unittest.TestCase):
+    def test_operation_id_retries_compare_both_named_move_fields(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from http_auth import now_iso
+        import http_service
+
+        expiry = now_iso(time.time() + 300)
+        for operation in ('request-changes', 'approve'):
+            with self.subTest(operation=operation):
+                backend = http_service.InProcessBackend(SimpleNamespace(state={'canonical': {}}))
+                task = {'id': 'task-1', 'version': 2, 'assignee': 'holder'}
+                payload = {'task_id': task['id'], 'operation': operation, 'operation_id': 'verdict-1',
+                           'contribution': 'contribution-1', 'summary': 'Reviewed.',
+                           'next_actor_id': 'holder' if operation == 'request-changes' else 'reviewer',
+                           'due_at': expiry}
+                stored = dict(payload, kind=operation, actor='reviewer', id='review-1',
+                              contribution_id=payload['contribution'])
+                if operation == 'request-changes':
+                    stored['items'] = payload['items'] = [{'id': 'fix', 'text': 'Fix.'}]
+                backend.state['contributions'] = {task['id']: [
+                    {'kind': 'contribution', 'id': payload['contribution']}, stored,
+                ]}
+                backend._task = Mock(return_value=task)
+                backend._standards_store = Mock()
+                backend._standards_store.return_value.inspect_register_raw.return_value = ('active', None, None)
+                principal = SimpleNamespace(actor='reviewer')
+                with unittest.mock.patch('review_standards.read_signoff_for_contribution', return_value=None):
+                    exact = backend._review_add(principal, 'project', payload)
+                    self.assertEqual(stored, exact['review'])
+                    for key, other in (('next_actor_id', 'other'), ('due_at', now_iso(time.time() + 600))):
+                        without = {name: value for name, value in payload.items() if name != key}
+                        for changed in (without, dict(payload, **{key: other})):
+                            with self.subTest(field=key), self.assertRaisesRegex(
+                                    http_service.HttpError, 'different payload or actor'):
+                                backend._review_add(principal, 'project', changed)
+
+    def test_in_process_named_verdict_requires_opt_in_and_reconciles_without_standards(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from http_auth import now_iso
+        import http_service
+
+        backend = http_service.InProcessBackend(SimpleNamespace(state={'canonical': {}}, _now=time.time))
+        task = {'id': 'task-1', 'version': 1, 'assignee': 'holder'}
+        contribution = {'kind': 'contribution', 'id': 'contribution-1'}
+        backend.state['contributions'] = {task['id']: [contribution]}
+        backend._task = Mock(return_value=task)
+        backend._event = Mock()
+        principal = SimpleNamespace(actor='reviewer')
+        verdict = {'task_id': task['id'], 'operation': 'approve', 'operation_id': 'approve-1',
+                   'contribution': contribution['id'], 'summary': 'Reviewed.',
+                   'due_at': now_iso(time.time() + 300)}
+        with self.assertRaisesRegex(http_service.HttpError, 'review_workflow_writes off'):
+            backend._review_add(principal, 'project', verdict)
+        self.assertEqual([contribution], backend.state['contributions'][task['id']])
+        backend.review_workflow_writes = True
+        sent = backend._review_add(principal, 'project', verdict)
+        backend.review_workflow_writes = False
+        retry = backend._review_add(principal, 'project', verdict)
+        self.assertEqual(sent['review'], retry['review'])
+        with self.assertRaisesRegex(http_service.HttpError, 'different payload or actor'):
+            backend._review_add(principal, 'project', dict(verdict, due_at=now_iso(time.time() + 600)))
 
 
 class HttpClientEveryReviewOperationCase(EndpointCase):

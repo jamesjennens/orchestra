@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""Run a locally enrolled wake carrier in the foreground."""
+import sys
+if sys.version_info < (3, 10):
+    # Before every other import, and in syntax Python 3.6 reads: an older interpreter failed in
+    # an import further down, with a traceback that hid the cause (kittrial-5bb.191).
+    sys.stderr.write('wake_carrier.py needs Python 3.10 or newer and was started with Python %d.%d.%d (%s). '
+                     'Nothing was carried out. Run it with Python 3.10 or newer.\n'
+                     % (sys.version_info[0], sys.version_info[1], sys.version_info[2], sys.executable))
+    sys.exit(2)
+import argparse
+import importlib
+import json
+import os
+import stat
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from http_client import Client, HttpApiError
+from tools.nudge.supervisor import Refused, open_config
+from wake_delivery import Carrier, Desktop, ParkedLane
+
+
+@contextmanager
+def carrier_lock(path):
+    """Take the carrier's private POSIX lock on the opened file itself."""
+    if os.name != 'posix' or not hasattr(os, 'O_NOFOLLOW'):
+        raise Refused('The wake carrier requires a POSIX private lock')
+    import fcntl
+
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    except OSError:
+        raise Refused('The wake carrier lock could not be opened safely') from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            raise Refused('The wake carrier lock must be your regular file')
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise Refused('The wake carrier lock is unavailable') from None
+        yield
+    finally:
+        os.close(fd)
+
+
+def foreground(carrier, *, sleep=time.sleep):
+    """Keep the foreground carrier running at the feed's bounded cadence."""
+    while True:
+        delay = 30
+        try:
+            delay = carrier.pass_once()
+        except HttpApiError as error:
+            if error.status in (401, 403, 404):
+                raise
+        except OSError:
+            pass
+        sleep(delay)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--config', type=Path, required=True)
+    args = parser.parse_args(argv)
+    path = args.config.absolute()
+    with open_config(path) as handle:
+        config = json.load(handle)
+    adapters = {}
+    if config.get('desktop_module'):
+        module = importlib.import_module(config['desktop_module'])
+        adapters['desktop'] = Desktop(config['desktop_bindings'], module.send, module.verify)
+    if config.get('parked_module'):
+        module = importlib.import_module(config['parked_module'])
+        adapters['parked'] = ParkedLane(config['parked_recipient'], module.idle_claim, module.resume_if_idle)
+    client = Client(config['server'], timeout=25).use_credential(config['token'])
+    carrier = Carrier(client.request, config['project'], adapters)
+    with carrier_lock(path.with_name(path.name + '.lock')):
+        foreground(carrier)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(0)
+    except (HttpApiError, Refused, OSError, ValueError, ImportError, KeyError, TypeError, AttributeError):
+        print('Wake carrier stopped. Check the local enrollment and the Kit carrier authorization.', file=sys.stderr)
+        sys.exit(2)

@@ -56,6 +56,86 @@ file; a directory that holds anything else is refused, not used or deleted.
     linux/crontab.example           a cron line doing the same
     macos/com.orchestra.wake.plist   launchd agent at login and every N minutes
 
+## Enrolled wake carrier
+
+The foreground tool `python3 tools/wake_carrier.py --config PRIVATE.json`
+consumes durable wake offers for one project. Run it on the recipient's
+machine while signed into the account that owns the carrier and its enrolled
+sessions. Reuse the same private config on restart. The process holds an
+exclusive local lock in a regular file owned by the account running the carrier.
+The launcher is POSIX-only. Its configuration ownership and permissions check
+requires POSIX support. An empty, complete feed without pending delivery sets
+the next read to the Kit wait interval (five minutes by default). The service
+can answer an early repeat of that idle cursor without a new move scan or wake
+heartbeat write. Pending deliveries and incomplete reads are checked after
+15 seconds. A temporary connection failure is retried after 30 seconds.
+
+Desktop delivery is off by default. The HTTP service operator enables it
+with the startup flag `--enable-desktop-wakes` after the deployment canary.
+While the setting is off, the service withholds Desktop offers and refuses
+delivery authorization even for an existing lease. Parked lanes have their
+own enrollment. Removing the flag disables Desktop delivery on the next
+service start.
+
+If the switch is disabled after a delivery was authorized, the adapter may
+already have received the authorization and the service may refuse its later
+outcome report. Before enabling delivery again, check the enrolled chat and
+its receipt. An expired sending lease has an unknown outcome and is terminal.
+
+Use a dedicated agent credential with the `nudges` scope and put its token in
+the private configuration file with `server`, `project` and `token`.
+In the owner's authenticated Kit session, send
+`PUT /v1/projects/PROJECT/wake-requests/enrollment` with `recipient` set to
+the exact Kit actor, `carrier` set to the dedicated agent's ID, and `kind`
+set to `desktop` or `parked`. Use `kind=off` in that request to stop delivery
+and withdraw pending offers for that actor. The server rechecks ownership,
+live project membership and the current move during claim and before issuing
+the single-use delivery authorization.
+
+The enrollment limit applies per project. Each recipient in a project has a
+separate active request limit. At that limit, new requests for that recipient
+wait for room, and their carrier feed reports incomplete. Existing offers
+and lease steps continue, as does delivery for other recipients. Fresh carrier
+scans withdraw requests whose enrollment has lost its live binding and age out
+withdrawn and terminal receipts after 24 hours. A withdrawn request ID can
+remain suppressed during that window even if the recipient reenrolls or the
+task is assigned back. A compact marker keeps a pruned terminal request from
+being offered again while its move is still current in the same enrollment.
+Lease expiry, retry eligibility, and carrier heartbeat freshness use the
+service's monotone expiry clock.
+
+For Desktop, configure `desktop_bindings` as a mapping from each exact Kit
+actor to the enrolled chat's exact `local_` ID. Keep this mapping on the local
+machine. The signed-in owner's `desktop_module` supplies
+`verify(local_id)` and `send(local_id, signal, request_id)`. The verification
+callback returns `active` only after confirming the exact session belongs to
+that account and can be addressed through its supported transport. Use
+`inactive` for a confirmed inactive session and `unknown` for uncertain
+reachability. The delivery callback returns `accepted`, `inactive`, `busy`,
+`unavailable`, or `unsupported`. A retryable result means the callback knows
+it sent nothing. Use a timeout shorter than 45 seconds. Keep the fixed signal
+and request ID when forwarding the call.
+
+For a parked lane, set `parked_recipient` to the exact enrolled Kit actor.
+`parked_module` supplies `idle_claim()` and `resume_if_idle(lease, signal)`
+for that actor's runner. For more than one parked actor, use a separate carrier
+and config for each. The runner
+issues a lease from its own idle prompt and consumes the lease together with
+the prompt-state check. If the prompt changed, the runner returns false.
+A regular foreground Kit wait already returns in the same turn.
+
+An accepted delivery remains distinct from the first successful Kit write
+on the task or note, including a task update, claim, release, or assignment
+by the recipient. The recipient's authorized project attention displays
+an expired delivery, a disconnected carrier, a missing first write, or an
+inactive target. The inactive entry retains one pending owner action keyed
+by request ID. The owner can reopen the enrolled chat and consult the project
+attention. For the deployment canary, the PM uses a consented synthetic chat
+in its own signed-in Desktop account with the flag enabled in the canary setup.
+Verify delivery to the exact `local_` ID and archive the synthetic chat.
+Record acceptance and any observed first Kit write separately. Enable
+delivery for real sessions after the canary passes.
+
 The core script is shared by Linux and macOS: POSIX sh, the shell's own
 noclobber (`set -C`, an `O_EXCL` create) of `"$LOCK/pid"` as the lock step,
 `kill -0` for the pid check, and `rm -f "$LOCK/pid"` then `rmdir "$LOCK"` to

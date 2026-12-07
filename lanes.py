@@ -459,6 +459,15 @@ def held_task(row, task, actor, now, threshold, review=None, error=None, comment
         # r7 (Neon MUST-2): the row stays, marked, never silently clean.
         open_waits, waits_read = [], False
         unreadable = unreadable_wait_reason(row, task)
+    if error is None and state in (None, 'none'):
+        from work import coordinator_plan_wait
+        resolver = waits_mod._AuthorityResolver(project, operators, owners, authority_state)
+        plan = coordinator_plan_wait(open_waits, lambda who: resolver.matches(who, 'coordinator'))
+        if plan:
+            move, text, next_actor_value = move_decision(
+                state, task, True, assignee=row.get('assignee'), closed=row.get('status') == 'closed',
+                plan_wait=plan, followon=review.get('followon'),
+            )
     # kittrial-5bb.588 r5: a declared waiting-on-own-job record is the lane's OWN wait, and lane_state alone dates
     # it: the start of its own-job run, the 4 h default and the 24 h cap the writer also enforces. waits.py opens
     # no episode for it (it waits on nobody and must page nobody; like 'working' it ends an open checkpoint

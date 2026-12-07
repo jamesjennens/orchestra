@@ -142,12 +142,13 @@ class ScopeTests(CarrierCase):
                 self.assertEqual(403, answer.status, '%s answered %s' % (name, answer.status))
         self.assertGreater(swept, 100)
         self.assertEqual([], open_routes)
-        self.assertEqual({'me_nudges', 'me_carrier', 'me_nudge_claim', 'me_nudge_outcome'}, http_service.CARRIER_ROUTES)
+        self.assertEqual({'me_nudges', 'me_carrier', 'me_nudge_claim', 'me_nudge_outcome',
+                          'wake_requests', 'wake_request_step'}, http_service.CARRIER_ROUTES)
 
 
 SAMPLES = ('a1', '1', 'abc123', 'a.b', 'a.b-c', 'p-' + '0' * 12, 'nudge-' + '0' * 24, '0' * 8, 'usr_' + '0' * 16, 'cred_' + '0' * 16,
            'a' * 40, 'a.b.c', 'f' * 64,
-           'cnote-' + '0' * 24, 'of-' + '0' * 32, 'publish')
+           'cnote-' + '0' * 24, 'wake-' + '0' * 64, 'claim', 'of-' + '0' * 32, 'publish')
 
 
 def fill(pattern):
@@ -177,6 +178,67 @@ def fill(pattern):
 
 
 class CarrierReadTests(CarrierCase):
+    def test_desktop_delivery_defaults_off_and_a_disabled_lease_cannot_send(self):
+        from wake_delivery import Carrier, Desktop
+        secret, carrier = self.carrier('carl')
+        project = self.project
+        recipient = self.ids['carl']
+        inbox = '/v1/projects/%s/wake-requests' % project
+        enrolled = self.request('PUT', inbox + '/enrollment',
+                                {'recipient': recipient, 'carrier': carrier, 'kind': 'desktop'},
+                                token=self.tokens['carl'])
+        self.assertEqual(200, enrolled.status, enrolled.data)
+
+        def request(method, path, body=None):
+            reply = self.request(method, path, body, token=secret)
+            self.assertEqual(200, reply.status, reply.data)
+            return reply.data
+
+        def send(session, signal, key):
+            self.fail('Disabled Desktop delivery reached the sender')
+
+        adapter = Desktop({recipient: 'local_fixture'}, send, lambda target: 'active')
+        watcher = Carrier(request, project, {'desktop': adapter})
+        watcher.pass_once()
+        self.assertEqual([], request('GET', inbox)['items'])
+        self.assertFalse(self.service.state.get('wake_requests'))
+        self.service.desktop_wakes_enabled = True
+        offer = next(item for item in request('GET', inbox)['items'] if item['recipient'] == recipient)
+        path = inbox + '/' + offer['id']
+        lease = request('POST', path + '/claim', {})['lease']
+        self.service.desktop_wakes_enabled = False
+        answer = self.request('POST', path + '/begin', {'lease': lease}, token=secret)
+        self.assertEqual(404, answer.status, answer.data)
+        watcher.pass_once()
+
+    def test_wake_enrollment_and_begin_recheck_the_live_recipient(self):
+        self.service.desktop_wakes_enabled = True
+        secret, carrier = self.carrier('carl')
+        other, _ = self.carrier('dave')
+        project = self.project
+        inbox = '/v1/projects/%s/wake-requests' % project
+        recipient = self.ids['carl']
+        config = {'recipient': recipient, 'carrier': carrier, 'kind': 'desktop'}
+        self.assertEqual(404, self.request('PUT', inbox + '/enrollment', config, token=self.tokens['dave']).status)
+        self.assertEqual(200, self.request('PUT', inbox + '/enrollment', config, token=self.tokens['carl']).status)
+        attention = self.request('GET', '/v1/projects/%s/attention' % project, token=self.tokens['carl'])
+        self.assertEqual(200, attention.status, attention.data)
+        persisted = {row['id'] for row in self.service.state['wake_requests'].values()
+                     if row['recipient'] == recipient}
+        self.assertTrue(persisted)
+        feed = self.request('GET', inbox, token=secret)
+        self.assertEqual(200, feed.status, feed.data)
+        request = next(item for item in feed.data['items'] if item['recipient'] == recipient)
+        self.assertIn(request['id'], persisted)
+        path = inbox + '/' + request['id']
+        self.assertEqual(404, self.request('POST', path + '/claim', {}, token=other).status)
+        lease = self.request('POST', path + '/claim', {}, token=secret)
+        self.assertEqual(200, lease.status, lease.data)
+        with self.service.store.lock:
+            self.backend.state['tasks'][request['task']]['assignee'] = self.ids['dave']
+        refused = self.request('POST', path + '/begin', {'lease': lease.data['lease']}, token=secret)
+        self.assertEqual(409, refused.status, refused.data)
+
     def test_a_carrier_lists_only_its_own_accounts_lanes_and_only_five_fields(self):
         secret, _ = self.carrier('carl')
         self.ask(self.ids['dave'])
@@ -269,6 +331,290 @@ class CarrierReadTests(CarrierCase):
         secret, agent_id = self.carrier('carl')
         self.service.state['agents'][agent_id]['enabled'] = False
         self.assertEqual(401, self.request('GET', '/v1/me/nudges', token=secret).status)
+
+
+class WakeCarrierTests(CarrierCase):
+    def enrolled(self, name='carl', label='WakeCarrier'):
+        secret, carrier = self.carrier(name, label)
+        inbox = '/v1/projects/%s/wake-requests' % self.project
+        recipient = self.ids[name]
+        reply = self.request('PUT', inbox + '/enrollment',
+                             {'recipient': recipient, 'carrier': carrier, 'kind': 'parked'},
+                             token=self.tokens[name])
+        self.assertEqual(200, reply.status, reply.data)
+        return inbox, secret, recipient
+
+    def offer(self, inbox, secret, recipient):
+        reply = self.request('GET', inbox, token=secret)
+        self.assertEqual(200, reply.status, reply.data)
+        return next(item for item in reply.data['items'] if item['recipient'] == recipient)
+
+    def wake_begin(self, inbox, secret, recipient):
+        offer = self.offer(inbox, secret, recipient)
+        path = inbox + '/' + offer['id']
+        reply = self.request('POST', path + '/claim', {}, token=secret)
+        self.assertEqual(200, reply.status, reply.data)
+        lease = reply.data['lease']
+        started = self.request('POST', path + '/begin', {'lease': lease}, token=secret)
+        self.assertEqual(200, started.status, started.data)
+        return offer, path, lease
+
+    def accept_wake(self, inbox, secret, recipient):
+        offer, path, lease = self.wake_begin(inbox, secret, recipient)
+        done = self.request('POST', path + '/outcome', {'lease': lease, 'result': 'accepted'}, token=secret)
+        self.assertEqual(200, done.status, done.data)
+        return offer
+
+    def test_a_silent_recipients_full_quota_does_not_block_another_carriers_lease(self):
+        import wake_delivery
+        inbox, silent_carrier, carl = self.enrolled()
+        _, carrier, dave = self.enrolled('dave')
+        with mock.patch.object(wake_delivery, 'MAX_REQUESTS', 1):
+            # The owner has read attention. Carl's carrier has never read its feed.
+            attention = self.request('GET', '/v1/projects/%s/attention' % self.project,
+                                     token=self.tokens['carl'])
+            self.assertEqual(200, attention.status, attention.data)
+            [silent] = list(self.service.state['wake_requests'].values())
+            self.assertEqual((carl, 'pending'), (silent['recipient'], silent['state']))
+            deferred = self.claimed('carl')
+            active = self.accept_wake(inbox, carrier, dave)
+            rows = self.service.state['wake_requests']
+            self.assertEqual('accepted', rows[active['id']]['state'])
+            self.assertEqual('pending', rows[silent['id']]['state'])
+            self.assertNotIn(deferred, {row['task'] for row in rows.values()})
+
+            attention = self.request('GET', '/v1/projects/%s/attention' % self.project, token=self.tokens['carl'])
+            self.assertEqual(200, attention.status, attention.data)
+            self.assertEqual('Wake receipt quota exhausted', attention.data['wake_error'])
+            capped = self.request('GET', inbox, token=silent_carrier)
+            self.assertEqual(200, capped.status, capped.data)
+            self.assertFalse(capped.data['complete'])
+            self.assertEqual([silent['id']], [item['id'] for item in capped.data['items']])
+            first = self.accept_wake(inbox, silent_carrier, carl)
+            self.assertEqual(silent['id'], first['id'])
+            current = self.request('GET', inbox, token=silent_carrier)
+            self.assertEqual(200, current.status, current.data)
+            self.assertTrue(current.data['complete'])
+            self.assertEqual([deferred], [item['task'] for item in current.data['items']])
+
+    def test_offered_and_backoff_pending_feeds_keep_the_active_cadence(self):
+        import wake_delivery
+        inbox, secret, recipient = self.enrolled()
+        with mock.patch.object(self.service, '_expiry_now', return_value=self.service._expiry_now()):
+            current = self.request('GET', inbox, token=secret)
+            self.assertEqual(200, current.status, current.data)
+            self.assertTrue(current.data['items'])
+            self.assertEqual(wake_delivery.ACTIVE_POLL_SECONDS, current.data['poll_after'])
+            _, path, lease = self.wake_begin(inbox, secret, recipient)
+            busy = self.request('POST', path + '/outcome', {'lease': lease, 'result': 'busy'}, token=secret)
+            self.assertEqual(200, busy.status, busy.data)
+            pending = self.request('GET', inbox, token=secret)
+            self.assertEqual(200, pending.status, pending.data)
+            self.assertEqual([], pending.data['items'])
+            self.assertEqual(wake_delivery.ACTIVE_POLL_SECONDS, pending.data['poll_after'])
+
+    def test_an_idle_cursor_is_rechecked_when_its_binding_changes(self):
+        import wake_delivery
+        inbox, secret, recipient = self.enrolled()
+        task = self.backend.state['tasks'][self.carl_task]
+        task['assignee'] = None
+        with mock.patch.object(self.service, '_expiry_now', return_value=self.service._expiry_now()), \
+                mock.patch.object(self.backend, 'wake_snapshot', wraps=self.backend.wake_snapshot) as scan:
+            idle = self.request('GET', inbox, token=secret)
+            self.assertEqual(200, idle.status, idle.data)
+            self.assertEqual([], idle.data['items'])
+            key = wake_delivery.identity(self.project, recipient, 'enrollment', None, 'recipient')
+            binding = self.service.state['wake_enrollments'][key]
+            self.service.desktop_wakes_enabled = True
+            replaced = self.request('PUT', inbox + '/enrollment',
+                                    {'recipient': recipient, 'carrier': binding['carrier'], 'kind': 'desktop'},
+                                    token=self.tokens['carl'])
+            self.assertEqual(200, replaced.status, replaced.data)
+            task['assignee'] = recipient
+            current = self.request('GET', inbox + '?since=' + idle.data['cursor'], token=secret)
+            self.assertEqual(200, current.status, current.data)
+            self.assertEqual(2, scan.call_count)
+            [offer] = current.data['items']
+            self.assertEqual((recipient, 'desktop'), (offer['recipient'], offer['kind']))
+
+    def test_an_incomplete_empty_scan_never_uses_the_idle_cache(self):
+        import wake_delivery
+        inbox, secret, _ = self.enrolled()
+        with mock.patch.object(self.service, '_expiry_now', return_value=self.service._expiry_now()), \
+                mock.patch.object(self.backend, 'wake_snapshot', return_value={'items': [], 'complete': False}) as scan:
+            first = self.request('GET', inbox, token=secret)
+            self.assertEqual(200, first.status, first.data)
+            retry = self.request('GET', inbox + '?since=' + first.data['cursor'], token=secret)
+            self.assertEqual(200, retry.status, retry.data)
+            for reply in (first, retry):
+                self.assertFalse(reply.data['complete'])
+                self.assertEqual(wake_delivery.ACTIVE_POLL_SECONDS, reply.data['poll_after'])
+            self.assertEqual(2, scan.call_count)
+
+    def test_attention_decides_missing_first_write_on_the_expiry_clock(self):
+        import wake_delivery
+        inbox, secret, recipient = self.enrolled()
+        accepted = self.accept_wake(inbox, secret, recipient)
+        row = self.service.state['wake_requests'][accepted['id']]
+        decision = row['accepted_at'] + wake_delivery.FIRST_WRITE_WINDOW
+        with mock.patch.object(self.service, '_expiry_now', return_value=decision), \
+                mock.patch.object(self.service, '_now', return_value=row['accepted_at']):
+            attention = self.request('GET', '/v1/projects/%s/attention' % self.project, token=self.tokens['carl'])
+        self.assertEqual(200, attention.status, attention.data)
+        issues = [item['issue'] for item in attention.data['wake_issues'] if item['id'] == accepted['id']]
+        self.assertEqual(['first-write-missing'], issues)
+
+    def test_first_write_uses_the_expiry_clock(self):
+        inbox, secret, recipient = self.enrolled()
+        accepted = self.accept_wake(inbox, secret, recipient)
+        row = self.service.state['wake_requests'][accepted['id']]
+        decision = row['accepted_at'] + 5
+        task = '/v1/projects/%s/tasks/%s' % (self.project, accepted['task'])
+        version = self.backend.state['tasks'][accepted['task']]['version']
+        with mock.patch.object(self.service, '_expiry_now', return_value=decision), \
+                mock.patch.object(self.service, '_now', return_value=row['accepted_at'] - 5):
+            changed = self.request('PATCH', task, {'title': 'Recipient acted', 'version': version},
+                                   token=self.tokens['carl'])
+        self.assertEqual(200, changed.status, changed.data)
+        self.assertEqual(decision, self.service.state['wake_requests'][accepted['id']]['first_write_at'])
+
+    def test_unenrollment_withdraws_on_the_expiry_clock(self):
+        import wake_delivery
+        inbox, secret, recipient = self.enrolled()
+        offer = self.offer(inbox, secret, recipient)
+        key = wake_delivery.identity(self.project, recipient, 'enrollment', None, 'recipient')
+        binding = self.service.state['wake_enrollments'][key]
+        decision = offer['created_at'] + 5
+        with mock.patch.object(self.service, '_expiry_now', return_value=decision), \
+                mock.patch.object(self.service, '_now', return_value=offer['created_at'] - 5):
+            off = self.request('PUT', inbox + '/enrollment',
+                               {'recipient': recipient, 'carrier': binding['carrier'], 'kind': 'off'},
+                               token=self.tokens['carl'])
+        self.assertEqual(200, off.status, off.data)
+        row = self.service.state['wake_requests'][offer['id']]
+        self.assertEqual(('withdrawn', decision), (row['state'], row['withdrawn_at']))
+
+    def test_only_the_enrolled_carrier_receives_the_offer(self):
+        inbox, enrolled, recipient = self.enrolled()
+        other, _ = self.carrier('carl', 'SecondCarrier')
+        offer = self.offer(inbox, enrolled, recipient)
+        empty = self.request('GET', inbox, token=other)
+        self.assertEqual(200, empty.status, empty.data)
+        denied = self.request('POST', inbox + '/' + offer['id'] + '/claim', {}, token=other)
+        self.assertEqual(([], 404), (empty.data['items'], denied.status))
+
+    def test_a_viewer_cannot_receive_assigned_work_from_a_surviving_enrollment(self):
+        inbox, secret, recipient = self.enrolled()
+        offer = self.offer(inbox, secret, recipient)
+        self.assertEqual(200, self.member('carl', 'viewer').status)
+        reply = self.request('GET', inbox, token=secret)
+        self.assertEqual(200, reply.status, reply.data)
+        self.assertEqual([], reply.data['items'])
+        self.assertEqual('withdrawn', self.service.state['wake_requests'][offer['id']]['state'])
+
+    def test_a_full_projects_enrollments_do_not_block_another_project(self):
+        import wake_delivery
+        reply = self.request('POST', '/v1/projects', {'name': 'Second Wake Project'}, token=self.admin)
+        self.assertEqual(201, reply.status, reply.data)
+        second = reply.data['id']
+        self.assertEqual(200, self.member('dave', 'contributor', token=self.admin, project=second).status)
+        _, carrier = self.carrier('dave', 'MultiProjectCarrier', projects=[self.project, second])
+        body = {'recipient': self.ids['dave'], 'carrier': carrier, 'kind': 'parked'}
+        with mock.patch.object(wake_delivery, 'MAX_ENROLLMENTS', 1, create=True):
+            inbox, _, _ = self.enrolled()
+            full = self.request('PUT', inbox + '/enrollment', body, token=self.tokens['dave'])
+            free = self.request('PUT', '/v1/projects/%s/wake-requests/enrollment' % second, body,
+                                token=self.tokens['dave'])
+        self.assertEqual((503, 200), (full.status, free.status), (full.data, free.data))
+
+    def test_wall_clock_rollback_does_not_keep_a_sending_lease_live(self):
+        import wake_delivery
+        inbox, secret, recipient = self.enrolled()
+        started = self.service._expiry_now()
+        with mock.patch.object(self.service, '_expiry_now', return_value=started) as decision, \
+                mock.patch.object(self.service, '_now', return_value=started) as wall:
+            offer, path, lease = self.wake_begin(inbox, secret, recipient)
+            decision.return_value += wake_delivery.LEASE_SECONDS
+            wall.return_value -= 100
+            up = self.request('GET', inbox, token=secret)
+            self.assertEqual(200, up.status, up.data)
+            self.assertEqual('failed', self.service.state['wake_requests'][offer['id']]['state'])
+
+    def test_feed_reports_expired_sending_and_refuses_a_late_acceptance(self):
+        import wake_delivery
+        inbox, secret, recipient = self.enrolled()
+        with mock.patch.object(self.service, '_expiry_now', return_value=self.service._expiry_now()) as clock:
+            offer, path, lease = self.wake_begin(inbox, secret, recipient)
+            clock.return_value += wake_delivery.LEASE_SECONDS
+            feed = self.request('GET', inbox, token=secret)
+            self.assertEqual(200, feed.status, feed.data)
+            self.assertNotIn(offer['id'], {item['id'] for item in feed.data['items']})
+            attention = self.request('GET', '/v1/projects/%s/attention' % self.project,
+                                     token=self.tokens['carl'])
+            self.assertEqual(200, attention.status, attention.data)
+            [issue] = [row for row in attention.data['wake_issues'] if row['id'] == offer['id']]
+            self.assertEqual(('failed', 'delivery-outcome-unknown'), (issue['state'], issue['issue']))
+            late = self.request('POST', path + '/outcome', {'lease': lease, 'result': 'accepted'}, token=secret)
+            self.assertEqual(409, late.status, late.data)
+            self.assertEqual('failed', self.service.state['wake_requests'][offer['id']]['state'])
+
+    def test_idle_cursor_reuses_an_empty_feed_without_scan_or_heartbeat_write(self):
+        import waiting
+        inbox, secret, recipient = self.enrolled()
+        with self.service.store.lock:
+            for task in self.backend.state['tasks'].values():
+                if task.get('assignee') == recipient:
+                    task['assignee'] = None
+        with mock.patch.object(self.service, '_expiry_now', return_value=self.service._expiry_now()) as clock, \
+                mock.patch.object(self.backend, 'wake_snapshot', wraps=self.backend.wake_snapshot) as scan, \
+                mock.patch.object(http_service.ApiHandler, '_save_wake_queue', autospec=True) as write:
+            first = self.request('GET', inbox, token=secret)
+            self.assertEqual(200, first.status, first.data)
+            self.assertEqual([], first.data['items'])
+            self.assertEqual(waiting.DEFAULT_INTERVAL, first.data.get('poll_after'))
+            self.assertEqual((1, 1), (scan.call_count, write.call_count))
+            clock.return_value += 31
+            again = self.request('GET', inbox + '?since=' + first.data['cursor'], token=secret)
+            self.assertEqual(200, again.status, again.data)
+            self.assertFalse(again.data['changed'])
+            self.assertEqual((1, 1), (scan.call_count, write.call_count))
+            clock.return_value += waiting.DEFAULT_INTERVAL - 31
+            self.assertEqual(200, self.request('GET', inbox + '?since=' + first.data['cursor'],
+                                              token=secret).status)
+            self.assertEqual(2, scan.call_count)
+
+    def test_task_update_records_the_recipients_first_write(self):
+        inbox, secret, recipient = self.enrolled()
+        offer, path, lease = self.wake_begin(inbox, secret, recipient)
+        outcome = self.request('POST', path + '/outcome', {'lease': lease, 'result': 'accepted'}, token=secret)
+        self.assertEqual(200, outcome.status, outcome.data)
+        row = self.service.state['wake_requests'][offer['id']]
+        self.assertNotIn('first_write_at', row)
+        task = '/v1/projects/%s/tasks/%s' % (self.project, offer['task'])
+        version = self.backend.state['tasks'][offer['task']]['version']
+        edit = self.request('PATCH', task, {'title': 'Recipient updated the task', 'version': version},
+                            token=self.tokens['carl'])
+        self.assertEqual(200, edit.status, edit.data)
+        self.assertGreaterEqual(row.get('first_write_at', 0), row['accepted_at'])
+
+    def test_another_live_carriers_scan_withdraws_a_departed_recipients_rows(self):
+        inbox, carl, recipient = self.enrolled()
+        _, dave, dave_recipient = self.enrolled('dave')
+        _, _, disabled_recipient = self.enrolled('cora')
+        offer = self.offer(inbox, carl, recipient)
+        still_bound = self.offer(inbox, dave, dave_recipient)
+        member = '/v1/projects/%s/members/%s' % (self.project, recipient)
+        removed = self.request('DELETE', member, token=self.tokens['olive'])
+        self.assertEqual(200, removed.status, removed.data)
+        self.assertEqual(404, self.request('GET', inbox, token=carl).status)
+        with self.service.store.lock:
+            self.service.state['users'][disabled_recipient]['disabled'] = True
+        feed = self.request('GET', inbox, token=dave)
+        self.assertEqual(200, feed.status, feed.data)
+        self.assertIn(still_bound['id'], {item['id'] for item in feed.data['items']})
+        self.assertEqual('withdrawn', self.service.state['wake_requests'][offer['id']]['state'])
+        remaining = {entry['recipient'] for entry in self.service.state['wake_enrollments'].values()}
+        self.assertEqual({dave_recipient}, remaining)
 
 
 class ClaimAndOutcomeTests(CarrierCase):
@@ -538,13 +884,16 @@ class HeartbeatIntervalTests(CarrierCase):
     def test_a_burst_of_beats_does_no_extra_scan_and_no_write_and_repeats_the_first_answer(self):
         secret, agent = self.carrier('carl')
         nudge_id = self.ask(self.ids['carl'])
-        first = self.beat(secret, [self.ids['carl']])
-        stamp, entry = self.state(nudge_id)['carrier_seen_ts'], dict(self.service.state['nudge_carriers'][agent])
-        baseline = self.reads(secret)
-        for gap in (1, 4, 5, 7):
-            self.later(gap)
-            again, saves, scans = self.measured(lambda: self.beat(secret, [self.ids['carl']], kind='bridge'))
-            self.assertEqual((200, first.data, baseline, 0), (again.status, again.data, saves, scans))
+        started_at = self.service._now()
+        with mock.patch.object(self.service, '_now', return_value=started_at) as clock:
+            first = self.beat(secret, [self.ids['carl']])
+            stamp = self.state(nudge_id)['carrier_seen_ts']
+            entry = dict(self.service.state['nudge_carriers'][agent])
+            baseline = self.reads(secret)
+            for elapsed in (1, 5, 10, nudges.CARRIER_MIN_INTERVAL - 1):
+                clock.return_value = started_at + elapsed
+                again, saves, scans = self.measured(lambda: self.beat(secret, [self.ids['carl']], kind='bridge'))
+                self.assertEqual((200, first.data, baseline, 0), (again.status, again.data, saves, scans))
         self.assertEqual(stamp, self.state(nudge_id)['carrier_seen_ts'])
         self.assertEqual(entry, self.service.state['nudge_carriers'][agent])
 

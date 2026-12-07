@@ -1701,7 +1701,7 @@ class Service:
                  login_max_attempts=LOGIN_MAX_ATTEMPTS, public_url=None,
                  lookup_max=LOOKUP_MAX_PER_WINDOW, lookup_window=LOOKUP_WINDOW_SECONDS,
                  approval_by_another_party=False, agent_credential_days=_AGENT_LIFETIME_DEFAULT,
-                 password_min_length=DEFAULT_PASSWORD_MIN):
+                 password_min_length=DEFAULT_PASSWORD_MIN, desktop_wakes_enabled=False):
         self.store = store
         self._pending_activity = OrderedDict()
         self._agent_activity = {}
@@ -1720,6 +1720,8 @@ class Service:
         #: docs/WEB_COORDINATOR_DESIGN.md, kittrial-5bb.199). OFF unless the operator turns it
         #: on: with it off every review rule is exactly what it was.
         self.approval_by_another_party = approval_by_another_party is True
+        self.desktop_wakes_enabled = desktop_wakes_enabled is True
+        self._idle_wake_feeds = {}
         self.session_idle = session_idle
         self.session_absolute = session_absolute
         #: The installation's password minimum (kittrial-5bb.363), default 5 (kittrial-5bb.547). Every
@@ -4835,6 +4837,12 @@ class Service:
         settled = note.get('settled')
         if not (settled is None or (isinstance(settled, dict) and settled.get('how') in self.NOTE_SETTLED)):
             return False
+        if 'due_at' in note:
+            from lane_state import due_moment
+            try:
+                due_moment(note['due_at'])
+            except ValueError:
+                return False
         if 'kind' in note:
             # A member note (kittrial-5bb.508): written inside one project, to its coordinator role, or back to
             # the one member whose thread it is. Any other shape is damage and reads as no note.
@@ -4960,6 +4968,7 @@ class Service:
         settled = note.get('settled')
         return {'id': note['id'], 'kind': 'member', 'project': note['to']['project'], 'thread': note['thread'],
                 'reply_to': note.get('reply_to'), 'created_at': note['created_at'], 'text': note['text'],
+                **({'due_at': note['due_at']} if 'due_at' in note else {}),
                 'from': {'kind': sender.get('kind') if sender.get('kind') in ('person', 'agent') else 'person',
                          'name': sender.get('name'), 'project': sender['project'],
                          'you': sender.get('kind') == 'person' and sender.get('user_id') == user_id},
@@ -4967,7 +4976,8 @@ class Service:
                 'settled': {'how': settled['how'], 'at': settled.get('at')} if settled else None,
                 'unread': note['to']['role'] == 'member' and settled is None}
 
-    def write_member_note(self, principal, project, text, reply_to, mode, *, throttle=True, allow_any_member=False):
+    def write_member_note(self, principal, project, text, reply_to, mode, *, throttle=True, allow_any_member=False,
+                          due_at=None):
         """Keep one member note in ``project`` (kittrial-5bb.508). Returns ``(note, dropped)``.
 
         ``mode='coordinators'``: a PERSON's session (never an agent's credential) holding contributor, coordinator
@@ -5041,6 +5051,8 @@ class Service:
                                  'installation': None}),
                     'text': text, 'reply_to': reply_to, 'thread': parent['thread'] if parent else None,
                     'created_at': now, 'settled': None}
+            if due_at is not None:
+                note['due_at'] = due_at
             note['thread'] = note['thread'] or note['id']
             settling = []
             if parent is not None and mode == 'member':
@@ -5124,7 +5136,8 @@ class Service:
             return any(n['id'] == note_id and n['to']['project'] == project_id and n['to'].get('role') == 'member'
                        and n['to'].get('user_id') == user_id for n in self._notes())
 
-    def write_note(self, principal, from_project, to_project, text, reply_to, linked, unlinked_sentence, *, persist=True):
+    def write_note(self, principal, from_project, to_project, text, reply_to, linked, unlinked_sentence, *,
+                   persist=True, due_at=None):
         """Keep one note from ``from_project``'s coordinator to ``to_project``'s coordinator role.
 
         The route holds CAP_COORDINATE in ``from_project`` and passes ``linked``, its live program-link check.
@@ -5168,6 +5181,8 @@ class Service:
                     'to': {'project': to_project, 'role': 'coordinator', 'installation': None},
                     'text': text, 'reply_to': reply_to, 'thread': parent['thread'] if parent else None,
                     'created_at': now, 'settled': None}
+            if due_at is not None:
+                note['due_at'] = due_at
             note['thread'] = note['thread'] or note['id']
             if parent is not None and parent['settled'] is None:
                 parent['settled'] = {'by': principal.user_id or getattr(principal, 'principal', None), 'actor': principal.actor, 'at': now, 'how': 'replied',
@@ -5876,6 +5891,65 @@ class Service:
         if list(principal.scopes) != [NUDGES_SCOPE] or not isinstance(agent, dict) or not agent.get('enabled'):
             raise forbidden('A carrier credential is required')
         return agent
+
+    def wake_transport_enabled(self, kind):
+        """Only the service operator can enable Desktop delivery after its canary."""
+        return kind == 'parked' or (kind == 'desktop' and self.desktop_wakes_enabled)
+
+    def wake_recipient_live(self, enrollment, role=None):
+        """A registered actor and carrier still held by their one live project member."""
+        pid, actor, owner = (enrollment[key] for key in ('project', 'recipient', 'owner'))
+        user = self.state['users'].get(owner)
+        carrier = self.state['agents'].get(enrollment['carrier'])
+        member = self._project_role(pid, owner)
+        if (not isinstance(user, dict) or user.get('disabled') or member not in ROLE_CAPABILITIES
+                or not isinstance(carrier, dict) or not carrier.get('enabled') or carrier.get('owner') != owner
+                or pid not in (carrier.get('projects') or [])):
+            return False
+        if actor != owner:
+            recipient = self.state['agents'].get(actor)
+            if (not isinstance(recipient, dict) or not recipient.get('enabled')
+                    or recipient.get('owner') != owner or pid not in (recipient.get('projects') or [])):
+                return False
+        if role in ('coordinator', 'reviewer'):
+            from waits import _AuthorityResolver
+            return _AuthorityResolver(pid, authority_state=self.state).matches(actor, role)
+        return role not in ('assignee', 'member') or member != 'viewer'
+
+    def live_wake_enrollments(self):
+        """Current enrollment bindings, called under the authority store lock."""
+        return {key: entry for key, entry in (self.state.get('wake_enrollments') or {}).items()
+                if self.wake_recipient_live(entry)}
+
+    def wake_enrollment(self, principal, project, payload):
+        import wake_delivery
+        self._refresh_authority(principal)
+        if not self._is_person_session(principal):
+            raise forbidden('A signed-in person manages their own wake enrollment')
+        actor, carrier, kind = (payload.get(key) for key in ('recipient', 'carrier', 'kind'))
+        if (not isinstance(actor, str) or len(actor) > 160 or not isinstance(carrier, str)
+                or len(carrier) > 160 or kind not in ('desktop', 'parked', 'off')):
+            raise invalid('Supply a recipient actor, carrier agent and kind desktop, parked or off')
+        self.check_authority(principal, project, CAP_READ)
+        key = wake_delivery.identity(project, actor, 'enrollment', None, 'recipient')
+        entry = {'project': project, 'recipient': actor, 'carrier': carrier, 'owner': principal.user_id, 'kind': kind}
+        old = (self.state.get('wake_enrollments') or {}).get(key)
+        if not self.wake_recipient_live(entry) or (old is not None and old['owner'] != principal.user_id):
+            raise not_found('Wake enrollment not found')
+        enrollments = self.live_wake_enrollments()
+        if kind == 'off':
+            if old is not None:
+                queue = wake_delivery.Queue(self.state, self._expiry_now())
+                queue.observe(project, {actor}, [], allowed=set())
+                queue.heartbeats.pop(wake_delivery.identity(project, actor, 'heartbeat', None, 'carrier'), None)
+                enrollments.pop(key, None)
+        else:
+            project_size = sum(binding['project'] == project for binding in enrollments.values())
+            if key not in enrollments and project_size >= wake_delivery.MAX_ENROLLMENTS:
+                raise HttpError(503, 'unavailable', 'Wake enrollment quota exhausted')
+            enrollments[key] = entry
+        self.state['wake_enrollments'] = enrollments
+        return {'project': project, 'recipient': actor, 'kind': kind}
 
     def _carrier_sees(self, principal, agent, record):
         """A record this carrier may handle: in a project the agent is granted, for a lane of its own account only."""
