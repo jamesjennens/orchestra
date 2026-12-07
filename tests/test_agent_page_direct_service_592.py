@@ -276,6 +276,72 @@ class DirectPage(held.Members, fixes.Harness, rb.RealBdLabelAliasTests):
         for table in direct.EXPORTED_TABLES:
             self.assertNotIn(table, dirty.split())
 
+    def test_dirty_cached_export_after_undo_without_commit_pins_read_cache_limit(self):
+        """kittrial-5bb.667 item 4 (.592 GLM SHOULD): pin the Agents-page consequence of read_cache's HEAD-only key.
+
+        Committed HEAD holds a malformed review record on a closed task. An uncommitted SQL DELETE
+        removes it, a fallback page read populates read_cache under HEAD with that dirty (error-free)
+        export while working_set_clean is False (no index written), and DOLT_RESET('--hard') then
+        restores the committed record without moving HEAD. Now working_set_clean is True, so the
+        fallback read serves the stale dirty export from read_cache and certifies an index with the
+        restored closed task omitted; the warm page then answers complete:true with review_errors=0
+        even though the committed tracker holds the malformed record (needs a product fix in read_cache.py).
+        """
+        import read_cache
+        agent = sorted(item['id'] for item in self.page()[0]['items'])[0]
+        self.assertEqual(0, self.bd('update', self.closed, '--assignee', agent).returncode)
+        noted = self.bd('comments', 'add', self.closed, 'Kind: contribution-review-v1\n{committed malformed')
+        self.assertEqual(0, noted.returncode, noted.stderr)
+        # Age the closed task and its committed comment past the direct-read skew window (derived from
+        # the database clock, no hard-coded date) so warm reads rely on `closed_open` to include it.
+        self.sql("UPDATE `issues` SET `updated_at` = UTC_TIMESTAMP() - INTERVAL 1 DAY WHERE `id` = '%s'"
+                 % self.closed)
+        self.sql("UPDATE `comments` SET `created_at` = UTC_TIMESTAMP() - INTERVAL 1 DAY WHERE `issue_id` = '%s'"
+                 % self.closed)
+        self.commit_exported()
+        head_before = read_cache.project_generation(self.root, 'pp')
+        self.assertIsNotNone(head_before)
+        # Clear both index and read-cache at HEAD so the next work read populates read_cache while dirty.
+        (self.project / direct.INDEX_NAME).unlink(missing_ok=True)
+        (self.project / read_cache.CACHE_DIR / read_cache.FILE_NAME).unlink(missing_ok=True)
+
+        # Uncommitted DELETE removes the committed malformed review comment (no DOLT_COMMIT).
+        self.sql("DELETE FROM `comments` WHERE `issue_id` = '%s'" % self.closed)
+        self.assertEqual(head_before, read_cache.project_generation(self.root, 'pp'))
+        self.assertIn('comments', self.sql("SELECT `table_name` FROM `dolt_status`").split())
+
+        # Dirty page read: working_set_clean=False -> no index built, BUT work path caches dirty export under HEAD.
+        dirty_page, counts = self.page()
+        self.assertIs(False, dirty_page['complete'])
+        self.assertGreaterEqual(counts.get('work', 0), 1, counts)
+        self.assertIsNone(direct.read_index(self.project))
+        self.assertEqual(0, self.attention(dirty_page)[agent]['counts']['review_errors'])
+
+        # Undo the uncommitted DELETE on `comments` without a commit (keeping bd's `config` intact):
+        # committed malformed comment is back, exported tables are clean, HEAD is unchanged.
+        self.sql("CALL DOLT_CHECKOUT('comments')")
+        self.assertEqual(head_before, read_cache.project_generation(self.root, 'pp'))
+        self.assertIn('committed malformed', self.sql("SELECT `text` FROM `comments` WHERE `issue_id` = '%s'"
+                                                      % self.closed))
+
+        # Documented limit today: working_set_clean is True, so fallback rebuilds the index from the
+        # HEAD-cached dirty export (omitting self.closed) and the next warm read answers complete:true
+        # with review_errors=0 even though the fresh (uncached) tracker has review_errors=1.
+        rebuilt, counts = self.page()
+        self.assertIs(False, rebuilt['complete'])
+        self.assertGreaterEqual(counts.get('work', 0), 1, counts)
+        self.assertIsNotNone(direct.read_index(self.project))
+        self.assertNotIn(self.closed, direct.read_index(self.project)['closed_open'])
+        warm, counts = self.page()
+        self.assertIs(True, warm['complete'])
+        self.assertEqual(0, counts.get('work', 0), counts)
+        self.assertEqual(0, self.attention(warm)[agent]['counts']['review_errors'])
+        # Deleting the stale read-cache export restores ground truth on a fresh full read.
+        (self.project / read_cache.CACHE_DIR / read_cache.FILE_NAME).unlink(missing_ok=True)
+        fresh_full = self.full_page()
+        self.assertEqual(('error', 1), (self.attention(fresh_full)[agent]['state'],
+                                        self.attention(fresh_full)[agent]['counts']['review_errors']))
+
 
 for name in unittest.defaultTestLoader.getTestCaseNames(rb.RealBdLabelAliasTests):
     if name not in DirectPage.__dict__:
