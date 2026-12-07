@@ -750,9 +750,12 @@ class ConfinedHostLookupTests(unittest.TestCase):
         self.assertEqual([{'project_id': 'north', 'task_id': 'north-1'}], of_hit['links'])
         self.assertNotIn('south-1', json.dumps(body2))
 
-        # Unbound actor / missing principal / wrong principal / extra fields all refused
-        for bad_kw in (dict(principal=None), dict(scope=None), dict(actor='worker-south'), dict(principal='lane:south')):
+        # Missing principal or project scope -> 403; bound principal acting as unowned actor -> ValueError gate
+        for bad_kw in (dict(principal=None), dict(scope=None)):
             self.assertEqual(403, self.call_endpoint(['--file', '@attachment:0'], attachments=att, **bad_kw).get('lookup_status'))
+        for bad_kw in (dict(actor='worker-south'), dict(principal='lane:south')):
+            with self.assertRaises(ValueError):
+                self.call_endpoint(['--file', '@attachment:0'], attachments=att, **bad_kw)
         self.assertEqual(422, self.call_endpoint(['--file', '@attachment:0'], attachments=att, extra_key=1).get('lookup_status'))
 
         # Revoke lookup enrollment -> refused
@@ -931,11 +934,11 @@ class RepeatMetricsTests(unittest.TestCase):
             'recorded_at': '2026-12-08T10:00:00Z',
         }), encoding='utf-8')
 
-        # Record via admin.py lookup-metrics record in separate subprocesses (real restart boundary!)
+        # Record via lookup_metrics.py CLI in separate subprocesses (real restart boundary on POSIX and Windows!)
         for fpath in (rec1, rec2):
             p = subprocess.run(
-                [sys.executable, str(KIT / 'admin.py'), '--root', str(root),
-                 'lookup-metrics', 'record', 'alpha', '--file', str(fpath)],
+                [sys.executable, str(KIT / 'lookup_metrics.py'),
+                 'record', '--project-dir', str(proj), '--file', str(fpath)],
                 capture_output=True, text=True, timeout=30)
             self.assertEqual(0, p.returncode, p.stderr + p.stdout)
 
@@ -944,25 +947,55 @@ class RepeatMetricsTests(unittest.TestCase):
         raw_doc = json.loads(metrics_file.read_text(encoding='utf-8'))
         self.assertEqual(mod.SCHEMA_VERSION, raw_doc['schema_version'])
 
-        # Fresh subprocess report after restart
-        rep = subprocess.run(
-            [sys.executable, str(KIT / 'admin.py'), '--root', str(root),
-             'lookup-metrics', 'report', 'alpha', '--week', '2026-W50', '--cohort', 'pilot'],
-            capture_output=True, text=True, timeout=30)
-        self.assertEqual(0, rep.returncode, rep.stderr + rep.stdout)
-        body = json.loads(rep.stdout)
-        self.assertEqual(2, body['total_observed'])
-        self.assertEqual(1, body['repeated_already_answerable'])
-        self.assertEqual(50.0, body['repeats_per_100'])
-        self.assertEqual(0.5, body['prior_lookup_fraction'])
-
-        # Direct lookup_metrics.py CLI also works cleanly
+        # Fresh subprocess report after restart (works on both POSIX and Windows)
         rep_direct = subprocess.run(
             [sys.executable, str(KIT / 'lookup_metrics.py'),
              'report', '--project-dir', str(proj), '--week', '2026-W50', '--cohort', 'pilot'],
             capture_output=True, text=True, timeout=30)
         self.assertEqual(0, rep_direct.returncode, rep_direct.stderr + rep_direct.stdout)
-        self.assertEqual(body, json.loads(rep_direct.stdout))
+        body = json.loads(rep_direct.stdout)
+        self.assertEqual(2, body['total_observed'])
+        self.assertEqual(1, body['repeated_already_answerable'])
+        self.assertEqual(50.0, body['repeats_per_100'])
+        self.assertEqual(0.5, body['prior_lookup_fraction'])
+
+        # Also verify admin.py lookup-metrics record + report end-to-end (subprocess on POSIX;
+        # admin.root_path requires a POSIX absolute path, so Windows uses the same in-process
+        # root_path patch used by test_authority_changes / test_backup).
+        rec3 = root / 'rec3.json'
+        rec3.write_text(json.dumps({
+            'request_id': 'cli-w50-3', 'week': '2026-W50', 'cohort': 'pilot', 'actor_role': 'lane',
+            'topic': 'cadence-check', 'outcome': 'first-question', 'prior_lookup': True,
+            'recorded_at': '2026-12-09T10:00:00Z',
+        }), encoding='utf-8')
+        if os.name == 'posix':
+            p_adm = subprocess.run(
+                [sys.executable, str(KIT / 'admin.py'), '--root', str(root),
+                 'lookup-metrics', 'record', 'alpha', '--file', str(rec3)],
+                capture_output=True, text=True, timeout=30)
+            self.assertEqual(0, p_adm.returncode, p_adm.stderr + p_adm.stdout)
+            rep = subprocess.run(
+                [sys.executable, str(KIT / 'admin.py'), '--root', str(root),
+                 'lookup-metrics', 'report', 'alpha', '--week', '2026-W50', '--cohort', 'pilot'],
+                capture_output=True, text=True, timeout=30)
+            self.assertEqual(0, rep.returncode, rep.stderr + rep.stdout)
+            adm_body = json.loads(rep.stdout)
+        else:
+            import admin as admin_mod
+            with patch.object(admin_mod, 'root_path', return_value=root), \
+                    patch.object(sys, 'argv', ['admin.py', '--root', str(root),
+                                               'lookup-metrics', 'record', 'alpha', '--file', str(rec3)]), \
+                    patch('sys.stdout', new_callable=io.StringIO):
+                admin_mod.main()
+            with patch.object(admin_mod, 'root_path', return_value=root), \
+                    patch.object(sys, 'argv', ['admin.py', '--root', str(root),
+                                               'lookup-metrics', 'report', 'alpha',
+                                               '--week', '2026-W50', '--cohort', 'pilot']), \
+                    patch('sys.stdout', new_callable=io.StringIO) as out_buf:
+                admin_mod.main()
+            adm_body = json.loads(out_buf.getvalue())
+        self.assertEqual(3, adm_body['total_observed'])
+        self.assertEqual(1, adm_body['repeated_already_answerable'])
 
     def test_m1_damaged_metrics_file_is_reported_and_never_silently_reset(self):
         mod = self.mod()

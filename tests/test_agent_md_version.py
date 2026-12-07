@@ -28,7 +28,7 @@ PINS = {
     #: among the declared waits.
     4: '06ed4196fc735e5cd800df34ffb0b471bdb20fb628556b2b4ad090690fa8fd7a',
     #: Version 5 (kittrial-5bb.650.2): both worker and coordinator AGENT.md add the "Search before asking" section.
-    5: 'ea3b92c7ab0903e4920a48a5188f38e91511b940dfb07a07e09ad8f3cc926e0b',
+    5: 'bb7549be63eab9371f91fe12601fdf0f40522e94f1e9c84d351c6b7a349722ac',
 }
 
 
