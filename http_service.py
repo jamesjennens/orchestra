@@ -4502,12 +4502,12 @@ class EndpointBackend:
             # configuration (``self.authority_store``), not request data. The decision
             # time is the service's monotone expiry clock, so the canonical endpoint
             # re-check cannot revive an item expired by a backward step.
-            # The web-lifecycle writers also get the raw host clock: integration judges an
-            # agent key's raw deadline against it (kittrial-5bb.560 r2).
+            # Carry the raw clock for agent credentials and lifecycle integration,
+            # which also judges the approving agent's key against that clock.
+            raw_now = (self.service._raw_now() if getattr(principal, 'agent_id', None) or
+                       route.startswith('lifecycle.') else None)
             authority = authority_request(principal, project_id, capability,
-                                          now=self.service._expiry_now(),
-                                          raw_now=(self.service._raw_now() if route.startswith('lifecycle.')
-                                                   else None))
+                                          now=self.service._expiry_now(), raw_now=raw_now)
             if self.service.approval_by_another_party and (
                     route.startswith('references.') or route.startswith('capabilities.') or route.startswith('interfaces.')):
                 authority['approval_by_another_party'] = True
@@ -13702,9 +13702,14 @@ class ApiHandler(BaseHTTPRequestHandler):
         """
         agent_id = agent.get('id')
         actor = agent.get('actor') or agent_id
-        may_review, owner_approves = self.service.agent_review_standing(agent_id, project_id, moment=moment,
-                                                                       credential_ids=credential_ids)
-        approves = self.service.agent_approves(agent_id, project_id, moment=moment, credential_ids=credential_ids)
+        moment = self.service._expiry_now() if moment is None else moment
+        raw_now = self.service._raw_now()
+        may_review, owner_approves = self.service.agent_review_standing(
+            agent_id, project_id, moment=moment, credential_ids=credential_ids, raw_now=raw_now,
+        )
+        approves = self.service.agent_approves(
+            agent_id, project_id, moment=moment, credential_ids=credential_ids, raw_now=raw_now,
+        )
         if not may_review and not approves:
             return []
         # kittrial-5bb.438: under the project's default agent-approval setting a granted agent may approve the
