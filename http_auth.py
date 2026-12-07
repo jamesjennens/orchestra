@@ -663,6 +663,9 @@ def _blank_state():
         'projects': {},
         'memberships': {},
         'agents': {},
+        # Interview links live under their own key, never under 'invites' (kittrial-5bb.672). The
+        # key stays at schema_version 1: an older kit keeps it and never reads it.
+        'interview_links': {},
         'audit': [],
         'canonical': {'tasks': {}, 'checkpoints': {}, 'contributions': {}, 'feedback': {}},
     }
