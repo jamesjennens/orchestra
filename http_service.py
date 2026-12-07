@@ -7504,6 +7504,9 @@ class ApiHandler(BaseHTTPRequestHandler):
         self._agent_own_cache = {}
         self._request_reads = {}
         self._wait_scope_at_read = None
+        #: kittrial-5bb.207 addendum 2 (MUST-3): the wait's outcome (outcome, binding, the exact response), set by the
+        #: route and by each rebuild, read once by _send_wait. Reset for every request on a keep-alive connection.
+        self._wait_completion = None
         # What the answer to a lock wait that runs out depends on: whether the route had begun
         # (before it, nothing can have been carried out), which route, and whether a key came.
         begun = None
@@ -7563,7 +7566,9 @@ class ApiHandler(BaseHTTPRequestHandler):
                     self.service.complete_activity(ctx.principal)
                 if name == 'agents_me_wait':
                     status, response = self._finalize_wait(ctx, status, response)
-                self._send_json(status, response)
+                    self._send_wait(ctx, status, response)
+                else:
+                    self._send_json(status, response)
         except HttpError as error:
             if begun is not None and begun[0] == 'agents_me_wait' \
                     and self._wait_scope_at_read is not None:
@@ -7575,7 +7580,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                     if status >= 400:
                         self._note_denied(error, request_id)
                         self._retry_after = getattr(error, 'retry_after', None)
-                    self._send_json(status, response)
+                    self._send_wait(ctx, status, response)
                     return
             self._note_denied(error, request_id)
             self._retry_after = getattr(error, 'retry_after', None)
@@ -7899,7 +7904,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         self._set_cookie_token = None
         auth_source = None
         if not anonymous:
-            self._principal, auth_source = self._authenticate()
+            # kittrial-5bb.207 addendum 2 (MUST-1): on the wait route the use observation stays private to the request.
+            self._principal, auth_source = self._authenticate(private_activity=route_name == 'agents_me_wait')
             if csrf and method in WRITE_METHODS:
                 if auth_source == 'cookie':
                     supplied = self.headers.get('X-CSRF-Token')
@@ -7962,7 +7968,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             raise ConnectionAbortedError('the request body did not arrive')
         return body
 
-    def _authenticate(self):
+    def _authenticate(self, private_activity=False):
         header = self.headers.get('Authorization')
         token = None
         source = None
@@ -7978,7 +7984,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         if not token:
             raise unauthenticated()
         defer_activity = self.command in WRITE_METHODS
-        return self.service.authenticate(token, source=self._source(), defer_activity=defer_activity), source
+        return self.service.authenticate(token, source=self._source(), defer_activity=defer_activity,
+                                         private_activity=private_activity), source
 
     def _note_denied(self, error, request_id):
         if getattr(self, '_audited_refusal', False):
@@ -8005,6 +8012,20 @@ class ApiHandler(BaseHTTPRequestHandler):
         """``Strict-Transport-Security``, only on an HTTPS answer and only when it is turned on."""
         if getattr(self, 'hsts', False) and getattr(self.server, 'tls_context', None) is not None:
             self.send_header('Strict-Transport-Security', HSTS_HEADER)
+
+    def _send_wait(self, ctx, status, response):
+        """The ONE send of a wait reply, for both dispatcher branches (kittrial-5bb.207 addendum 2, MUST-3).
+
+        The reply is written first (the handler's write stream is unbuffered, so the bytes are with the socket when
+        _send_json returns; a write error raises and nothing is handed off). Then the private use observation is
+        accepted ONLY for an 'answered' outcome whose exact body was sent with 200, bound to the scope that authorized
+        it, and the post-reply offer tries the store lock without waiting."""
+        self._send_json(status, response)
+        done, self._wait_completion = self._wait_completion, None
+        if (done is not None and done[0] == 'answered' and status == 200 and done[2] is response
+                and done[1] is not None and done[1] == self._wait_scope_at_read and ctx.principal is not None):
+            if self.service.accept_wait_activity(ctx.principal, done[1]):
+                self.service.offer_activity()
 
     def _send_json(self, status, body):
         self._expect_100 = False            # r2 (s4c): one request's Expect ends with its answer
@@ -12603,6 +12624,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         view['manual_cadence'] = ('Read this route again to see a change; it never blocks, '
                                   'never sleeps and schedules nothing. --since is the caller\'s '
                                   'own memory of the last fingerprint it acted on.')
+        # kittrial-5bb.207 (MUST-3, Q1): no project contributed means the unentitled empty 200, which stamps nothing.
+        self._wait_completion = ('answered' if claiming_modes else 'unentitled', self._wait_scope_at_read, view)
         return 200, view
 
     def _finalize_wait(self, ctx, status, response):
@@ -12619,6 +12642,9 @@ class ApiHandler(BaseHTTPRequestHandler):
             _agent, scope = self.service.agent_wait_authority(ctx.principal)
             if scope == self._wait_scope_at_read:
                 return status, response
+            # kittrial-5bb.207 (MUST-3): the old outcome and header never outlive a rebuild, even one that raises.
+            self._wait_completion = None
+            self._retry_after = None
             self._agent_task_cache = {}
             self._request_reads = {}
             query = ctx.query
@@ -12656,14 +12682,17 @@ class ApiHandler(BaseHTTPRequestHandler):
             key = ctx.principal.credential_id
             if not self._take_wait_slot(key):
                 self._retry_after = 5
-                return 200, {'schema': waiting.WAIT_SCHEMA, 'form': 'coordinator',
+                busy_view = {'schema': waiting.WAIT_SCHEMA, 'form': 'coordinator',
                              'agent': agent.get('id'), 'fingerprint': since, 'changed': False,
                              'wait': {'blocked': False, 'reason': 'busy'}}
+                self._wait_completion = ('busy', self._wait_scope_at_read, busy_view)     # never hands off
+                return 200, busy_view
         began = time.monotonic()
         try:
             view = self._coordinator_pass(ctx, agent, idle_minutes, comments is not None, since)
             cost = time.monotonic() - began
             if timeout == 0 or since is None or view['changed']:
+                self._wait_completion = ('answered', self._wait_scope_at_read, view)
                 return 200, view
             # Soft bound: a slower pass can overrun it. Nothing is held during
             # sleep except this request's admission slot and connection.
@@ -12685,6 +12714,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                 pause = self._wait_pause(deadline, cost)
             view['wait'] = {'blocked': True, 'timed_out': not view['changed'],
                             'seconds': round(time.monotonic() - began, 1)}
+            self._wait_completion = ('answered', self._wait_scope_at_read, view)
             return 200, view
         finally:
             if key is not None:
