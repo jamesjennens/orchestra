@@ -31,7 +31,9 @@ from another process and refuses a write based on a superseded snapshot.
 import hashlib
 import heapq
 import copy
-from collections import OrderedDict, namedtuple
+import calendar
+import itertools
+from collections import Counter, OrderedDict, namedtuple
 from contextlib import contextmanager, nullcontext
 import hmac
 from server_address import ps_quote, sh_quote
@@ -508,7 +510,7 @@ class Principal:
 
     __slots__ = ('user_id', 'display_name', 'superuser', 'via', 'credential_id',
                  'credential_project', 'scopes', 'actor', 'csrf', 'session_hash',
-                 'agent_id', '_deferred_activity')
+                 'agent_id', '_deferred_activity', '_private_activity')
 
     def __init__(self, user_id, display_name, superuser, via, actor, *, credential_id=None,
                  credential_project=None, scopes=(), csrf=None, session_hash=None,
@@ -525,6 +527,9 @@ class Principal:
         self.session_hash = session_hash
         self.agent_id = agent_id
         self._deferred_activity = deferred_activity
+        #: kittrial-5bb.207 addendum 2 (MUST-1): the wait route's own use observation, (stamp, seq), private to this
+        #: request until the wait is answered and sent; never in the service's shared activity indexes.
+        self._private_activity = None
 
     def __repr__(self):
         return 'Principal(user_id=%r, via=%r, credential_id=%r)' % (
@@ -1606,6 +1611,17 @@ _ABSENT = object()
 # r3 (codexrev MUST 1): ``seen`` is the session's stored last_used_raw when the use was observed, so a fold can tell
 # that the stored value was lowered after it (a later observation corrected a backward step).
 _Activity = namedtuple('_Activity', 'via key digest user_id agent_id created moment raw seen', defaults=(None,))
+#: kittrial-5bb.207 addendum 2 (v4-v6, B1): an ACCEPTED wait observation: its stamp, the binding (the exact scope of the
+#: authority that answered the wait) and the observation's sequence number, a deterministic tie-break only.
+_Accepted = namedtuple('_Accepted', 'stamp binding seq')
+
+
+def _iso_epoch(value):
+    """Seconds since the epoch of a ``now_iso`` text, or None when it is not one."""
+    try:
+        return calendar.timegm(time.strptime(value, '%Y-%m-%dT%H:%M:%SZ'))
+    except (TypeError, ValueError):
+        return None
 _ActivityWrite = namedtuple('_ActivityWrite', 'state check')
 
 
@@ -1706,6 +1722,14 @@ class Service:
         self._pending_activity = OrderedDict()
         self._agent_activity = {}
         self._activity_closed = False
+        # kittrial-5bb.207 addendum 2: accepted wait observations, per credential key a list of per-binding candidates.
+        # _accepted_lock is a LEAF: never held while taking store.lock, doing I/O or calling out. Lock order is always
+        # store.lock -> _accepted_lock.
+        self._accepted_activity = {}
+        self._accepted_lock = threading.Lock()
+        self._activity_seq = itertools.count(1)
+        self.activity_counters = Counter()
+        self._activity_logged_at = {}
         store._fold_activity = weakref.WeakMethod(self._persist_activity)
         # Built by the paged roster, then kept current for pages doing native reads
         # outside the store lock. Only candidate IDs are shared, never decisions.
@@ -2781,23 +2805,70 @@ class Service:
                 obsolete.extend(expired_keys)
                 raise _ActivityExpired()
 
+        # kittrial-5bb.207 addendum 2 (v4-v6): the accepted wait observations, snapshotted by identity under the leaf
+        # mutex. Nothing is removed from the map here: only entries this fold wrote (or that were dominated by what it
+        # wrote) are acknowledged after a successful replace, and proven-obsolete ones in the finally; an entry that
+        # arrives while the file is being written stays.
+        with self._accepted_lock:
+            accepted = {key: list(entries) for key, entries in self._accepted_activity.items()}
+        acknowledged, retired = [], []          # (key, entry): after success / always
+        superseded = []                         # pending keys whose stamp an accepted entry dominated
+        from_entry = {}                         # key -> the accepted entry staged for it
+        presence = {}                           # agent id -> the staged stamp with the greatest raw time
+
+        def need_moment():
+            nonlocal moment
+            if moment is None:
+                moment = self.store.records.activity_expiry_now()
+            return moment
+
         try:
-            for key, stamp in self._pending_activity.items():
-                record = self._activity_record(stamp)
-                if record is None:
-                    obsolete.append(key)
-                    continue
-                if not self._activity_due(stamp, record, force):
-                    continue
-                if moment is None:
+            keys = list(self._pending_activity) + [key for key in accepted if key not in self._pending_activity]
+            for key in keys:
+                pending = self._pending_activity.get(key)
+                candidates = []                 # (order, stamp, entry or None, record)
+                if pending is not None:
+                    record = self._activity_record(pending)
+                    if record is None:
+                        obsolete.append(key)
+                    elif self._activity_due(pending, record, force):
+                        candidates.append(((pending.moment, pending.raw, 0), pending, None, record))
+                for entry in accepted.get(key, ()):
+                    record = self._activity_record(entry.stamp)
+                    if record is None:
+                        retired.append((key, entry))
+                        continue
+                    if not self._activity_due(entry.stamp, record, force):
+                        continue                # eligible later, perhaps: kept
                     try:
-                        moment = self.store.records.activity_expiry_now()
+                        at = need_moment()
                     except (sqlite3.Error, ValueError, OSError):
                         yield None
                         return
-                if expired(stamp, record, moment):
-                    obsolete.append(key)
+                    holds = self._wait_binding_holds(entry, at)
+                    if holds is False:
+                        retired.append((key, entry))
+                    elif holds:
+                        candidates.append((self._accepted_order(entry), entry.stamp, entry, record))
+                if not candidates:
                     continue
+                try:
+                    at = need_moment()
+                except (sqlite3.Error, ValueError, OSError):
+                    yield None
+                    return
+                live = []
+                for candidate in candidates:
+                    if expired(candidate[1], candidate[3], at):
+                        if candidate[2] is None:
+                            obsolete.append(key)
+                        else:
+                            retired.append((key, candidate[2]))
+                    else:
+                        live.append(candidate)
+                if not live:
+                    continue
+                order, stamp, entry, record = max(live, key=lambda candidate: candidate[0])
                 stored_raw = record.get('last_used_raw') if stamp.via == 'session' else None
                 if (stamp.via == 'session' and isinstance(stored_raw, (int, float))
                         and isinstance(stamp.seen, (int, float)) and stored_raw < stamp.seen):
@@ -2816,27 +2887,161 @@ class Service:
                                                       stamp.moment + self.session_idle)})
                 else:
                     stamp_fields('credentials', stamp.key, record, {'last_used': stamp.moment})
-                    if self._agent_activity.get(stamp.agent_id) is stamp:
-                        agent = self.state['agents'][stamp.agent_id]
-                        stamp_fields('agents', stamp.agent_id, agent, {'last_seen_at': now_iso(stamp.raw)})
+                    if stamp.agent_id is not None and (entry is not None
+                                                       or self._agent_activity.get(stamp.agent_id) is stamp):
+                        best = presence.get(stamp.agent_id)
+                        if best is None or stamp.raw > best.raw:
+                            presence[stamp.agent_id] = stamp
                 saved.append((key, stamp, record))
+                if entry is not None:
+                    from_entry[key] = entry
+                    acknowledged.extend((key, other) for other in accepted.get(key, ())
+                                        if self._accepted_order(other) <= order)
+                    if pending is not None and (pending.moment, pending.raw, 0) <= order:
+                        superseded.append(key)
+            # kittrial-5bb.207 (v5 MUST-1): agent presence never moves back, on every fold: the greatest raw time
+            # among this fold's staged uses of the agent, written only when it is later than the durable value.
+            for agent_id, stamp in presence.items():
+                agent = self.state['agents'].get(agent_id)
+                if not isinstance(agent, dict):
+                    continue
+                stored = _iso_epoch(agent.get('last_seen_at'))
+                if stored is None or int(stamp.raw) > stored:
+                    stamp_fields('agents', agent_id, agent, {'last_seen_at': now_iso(stamp.raw)})
             yield _ActivityWrite(dict(self.state, **views), check) if saved else None
             for record, values in applied:
                 record.update(values)
             for key, _, _ in saved:
+                if key not in from_entry:
+                    self._discard_activity(key)
+            for key in superseded:
                 self._discard_activity(key)
+            self._drop_accepted(acknowledged)
+            if saved:
+                self.activity_counters['written'] += 1
         finally:
             for key in obsolete:
-                self._discard_activity(key)
+                if key in from_entry:
+                    retired.append((key, from_entry[key]))
+                else:
+                    self._discard_activity(key)
+            self._drop_accepted(retired)
+            if retired:
+                self.activity_counters['obsolete'] += len(retired)
+
+    def _drop_accepted(self, pairs):
+        """Remove exactly these accepted entries, by identity (v4 MUST-1): a newer entry for the same key stays."""
+        if not pairs:
+            return
+        with self._accepted_lock:
+            for key, entry in pairs:
+                entries = self._accepted_activity.get(key)
+                if not entries:
+                    continue
+                entries[:] = [other for other in entries if other is not entry]
+                if not entries:
+                    del self._accepted_activity[key]
 
     def _flush_activity(self, *, force=False, wait=0.0):
         unsaved = self.store.unsaved_since
         try:
             self.store.save(wait=wait, activity_only=True, force_activity=force)
-        except Exception:
+        except Exception as error:
             # Optional use stamps never change a user's authority or schedule a
             # pre-effect save. Preserve any earlier real mutation or audit mark.
             self.store.unsaved_since = unsaved
+            # kittrial-5bb.207 (v4 MUST-4 b): a transient failure; every still-current entry stays for the next save.
+            self.activity_counters['failed'] += 1
+            self._activity_log('failed', 'activity save failed (%s); %d kept for the next save'
+                               % (type(error).__name__, self._activity_pending_count()))
+
+    # -- kittrial-5bb.207 addendum 2: the wait route's accepted observations ----------------------------------------
+    ACTIVITY_LOG_SECONDS = 60.0
+
+    def _activity_log(self, kind, line):
+        """One token-free stderr line per kind per ACTIVITY_LOG_SECONDS (v4 MUST-4 b)."""
+        now = time.monotonic()
+        last = self._activity_logged_at.get(kind)
+        if last is not None and now - last < self.ACTIVITY_LOG_SECONDS:
+            return
+        self._activity_logged_at[kind] = now
+        try:
+            print('activity: ' + line, file=sys.stderr, flush=True)
+        except (OSError, ValueError):
+            pass
+
+    def _activity_pending_count(self):
+        with self._accepted_lock:
+            accepted = sum(len(entries) for entries in self._accepted_activity.values())
+        return len(self._pending_activity) + accepted
+
+    @staticmethod
+    def _accepted_order(entry):
+        return (entry.stamp.moment, entry.stamp.raw, entry.seq)
+
+    def accept_wait_activity(self, principal, binding):
+        """Hand an ANSWERED and SENT wait's private observation over to the shared fold (addendum 2 v3 section 2; v6).
+
+        Per credential, one candidate per distinct binding: an equal binding keeps the greater (moment, raw, seq); a
+        different one is appended, so a newer wait never discards an older one whose binding differs. Answers whether
+        it was taken (never after shutdown closed admission)."""
+        item = getattr(principal, '_private_activity', None)
+        principal._private_activity = None
+        if item is None or binding is None:
+            return False
+        stamp, seq = item
+        if stamp.via != 'credential':
+            return False
+        if self._activity_closed:
+            self.activity_counters['dropped_closed'] += 1
+            return False
+        entry = _Accepted(stamp, binding, seq)
+        key = (stamp.via, stamp.key)
+        with self._accepted_lock:
+            candidates = self._accepted_activity.setdefault(key, [])
+            for index, other in enumerate(candidates):
+                if other.binding == binding:
+                    if self._accepted_order(entry) > self._accepted_order(other):
+                        candidates[index] = entry
+                    break
+            else:
+                candidates.append(entry)
+            self._evict_accepted_locked()
+        return True
+
+    def _evict_accepted_locked(self):
+        """B1 (the coordinator's VERIFIED, 21:00Z): no per-credential cap. Above ACTIVITY_LIMIT candidates in all, evict
+        the smallest (moment, raw, seq) only among credentials holding two or more, never a credential's last one while
+        any credential holds two; only when every credential holds one does the smallest overall go (base's best-effort
+        loss, counted and logged once per window). _accepted_lock held."""
+        total = sum(len(entries) for entries in self._accepted_activity.values())
+        while total > self.ACTIVITY_LIMIT:
+            several = [(key, entry) for key, entries in self._accepted_activity.items() if len(entries) >= 2
+                       for entry in entries]
+            pool = several or [(key, entry) for key, entries in self._accepted_activity.items() for entry in entries]
+            key, victim = min(pool, key=lambda pair: self._accepted_order(pair[1]))
+            entries = self._accepted_activity[key]
+            entries[:] = [entry for entry in entries if entry is not victim]
+            if not entries:
+                del self._accepted_activity[key]
+            total -= 1
+            self.activity_counters['evicted'] += 1
+            self._activity_log('evicted', '%d accepted use(s) dropped at the cap' % self.activity_counters['evicted'])
+
+    def offer_activity(self):
+        """The post-reply offer (addendum 2 v3 section 5; Q-B): try the store lock WITHOUT waiting; when it is free, one
+        activity save folds every due entry; when it is held, nothing waits and the next save of any kind carries the
+        entries. Answers whether the lock was had."""
+        if not self.store.lock.acquire(blocking=False):
+            self.activity_counters['skipped_busy'] += 1
+            self._activity_log('busy', '%d accepted use(s) kept for the next save (lock busy)'
+                               % self._activity_pending_count())
+            return False
+        try:
+            self._flush_activity(wait=0.0)
+        finally:
+            self.store.lock.release()
+        return True
 
     def stop_activity(self):
         """Close stamp admission and allow one bounded final durability attempt."""
@@ -2849,7 +3054,10 @@ class Service:
             if not self.store.lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
                 return
             try:
-                if not self._pending_activity or time.monotonic() >= deadline:
+                with self._accepted_lock:
+                    accepted = bool(self._accepted_activity)
+                # kittrial-5bb.207 (v4 MUST-4 a): accepted wait observations count as work to finish too.
+                if (not self._pending_activity and not accepted) or time.monotonic() >= deadline:
                     return
                 self.store.refresh_authority(reload=True, wait=max(0.0, deadline - time.monotonic()))
                 if time.monotonic() < deadline:
@@ -2868,7 +3076,7 @@ class Service:
             return
         worker.join(max(0.0, deadline - time.monotonic()))
 
-    def authenticate(self, token, *, source='local', required_scope=None, defer_activity=False):
+    def authenticate(self, token, *, source='local', required_scope=None, defer_activity=False, private_activity=False):
         """Resolve a bearer session/credential value to a principal, or raise 401.
 
         Session and credential expiry are evaluated on the monotone clock
@@ -2895,10 +3103,15 @@ class Service:
                 stamp = _Activity('session', digest, digest, user['id'], None,
                                   session.get('issued_at'), moment, self._raw_now(), session.get('last_used_raw'))
                 self._narrow_now(stamp, session)
-                deferred = self._observe_activity(stamp, session, defer_activity)
-                return Principal(user['id'], user['display_name'], user['superuser'],
+                # kittrial-5bb.207: on the wait route a session's use is private too (a session is refused there, so it
+                # is dropped); the backward-clock narrowing above is a safety write and stays.
+                deferred = None if private_activity else self._observe_activity(stamp, session, defer_activity)
+                made = Principal(user['id'], user['display_name'], user['superuser'],
                                  'session', user['id'], csrf=session['csrf'],
                                  session_hash=digest, deferred_activity=deferred)
+                if private_activity:
+                    made._private_activity = (stamp, next(self._activity_seq))
+                return made
             credential_id = self.state['credential_tokens'].get(digest)
             credential = self.state['credentials'].get(credential_id) if credential_id else None
             if credential is not None:
@@ -2928,15 +3141,20 @@ class Service:
                 observed_at = self._now() if agent_id else self._raw_now()
                 stamp = _Activity('credential', credential_id, digest, user['id'], agent_id,
                                   credential.get('created_at'), moment, observed_at)
-                deferred = self._observe_activity(stamp, credential, defer_activity)
+                # kittrial-5bb.207 addendum 2 (MUST-1): the wait route keeps its observation PRIVATE to the request (no
+                # shared index, no eviction of another entry, nothing a third party's save can fold) until it is accepted.
+                deferred = None if private_activity else self._observe_activity(stamp, credential, defer_activity)
                 # A credential carries ONLY the authority granted by its type, project
                 # and scopes. It never inherits the issuing account's global superuser
                 # authority: ``superuser`` is always False here, and scopes are the
                 # only source of capability.
-                return Principal(user['id'], user['display_name'], False,
+                made = Principal(user['id'], user['display_name'], False,
                                  'credential', actor, credential_id=credential['id'],
                                  credential_project=credential['project_id'],
                                  scopes=credential['scopes'], agent_id=agent_id, deferred_activity=deferred)
+                if private_activity:
+                    made._private_activity = (stamp, next(self._activity_seq))
+                return made
         raise unauthenticated('Authentication required')
 
     # -- live authority --------------------------------------------------------
@@ -6687,28 +6905,46 @@ class Service:
         f82490bb); with the pass clock open they reuse that reading."""
         moment = self._expiry_now()
         with self.store.lock:
-            agent = self._credential_agent(principal, moment=moment)
-            identity = {'id': agent['id'], 'actor': self.agent_actor(agent),
-                        'projects': list(agent.get('projects') or []),
-                        'role': agent.get('role')}
-            projects = []
-            for project in sorted(set(identity['projects'])):
-                rights = []
-                for capability in (CAP_READ, CAP_COORDINATE):
-                    try:
-                        _project, role = self._decide_authority_locked(principal, project, capability)
-                    except HttpError as error:
-                        if error.status not in (403, 404):
-                            raise
-                    else:
-                        rights.append((capability, role))
-                projects.append((project, tuple(rights)))
-            # Time can advance while deciding rights even though authority writes
-            # cannot interleave. Refuse if the credential expired during this phase.
-            self._refresh_authority(principal)
-            scope = (identity['id'], identity['actor'], tuple(projects),
-                     tuple(principal.scopes), principal.credential_project)
-            return identity, scope
+            return self._wait_scope_locked(principal, moment)
+
+    def _wait_scope_locked(self, principal, moment, *, fixed=False):
+        """The wait identity and scope; ``store.lock`` held. ``fixed`` (the activity fold's re-derivation of a binding)
+        decides every step at ``moment`` and so reads no clock at all."""
+        agent = self._credential_agent(principal, moment=moment)
+        identity = {'id': agent['id'], 'actor': self.agent_actor(agent),
+                    'projects': list(agent.get('projects') or []),
+                    'role': agent.get('role')}
+        projects = []
+        for project in sorted(set(identity['projects'])):
+            rights = []
+            for capability in (CAP_READ, CAP_COORDINATE):
+                try:
+                    _project, role = self._decide_authority_locked(principal, project, capability,
+                                                                   moment=moment if fixed else None)
+                except HttpError as error:
+                    if error.status not in (403, 404):
+                        raise
+                else:
+                    rights.append((capability, role))
+            projects.append((project, tuple(rights)))
+        # Time can advance while deciding rights even though authority writes
+        # cannot interleave. Refuse if the credential expired during this phase.
+        self._refresh_authority(principal, moment=moment if fixed else None)
+        scope = (identity['id'], identity['actor'], tuple(projects),
+                 tuple(principal.scopes), principal.credential_project)
+        return identity, scope
+
+    def _wait_binding_holds(self, entry, moment):
+        """Whether an accepted wait observation's binding still holds now (addendum 2 v3 section 3, MUST-2): True, False
+        (the authority changed: the entry is obsolete), or None (a transient refusal, such as a busy store: kept).
+        Caller holds store.lock; reads no clock."""
+        stamp = entry.stamp
+        principal = Principal(stamp.user_id, '', False, 'credential', '', credential_id=stamp.key,
+                              agent_id=stamp.agent_id)
+        try:
+            return self._wait_scope_locked(principal, moment, fixed=True)[1] == entry.binding
+        except HttpError as error:
+            return False if error.status in (401, 403, 404) else None
 
     def update_agent(self, principal, agent_id, payload, request_id=None):
         if principal is None or principal.via == 'credential':
