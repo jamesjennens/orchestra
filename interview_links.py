@@ -34,9 +34,10 @@ import math
 import re
 import secrets
 import shutil
+from datetime import datetime
 
 import interview_store
-from http_auth import (HttpError, address_group, conflict, forbidden, hash_password, invalid, needs_rehash,
+from http_auth import (AUDIT_LIMIT, HttpError, address_group, conflict, forbidden, hash_password, invalid, needs_rehash,
                        new_token, not_found, now_iso, token_hash, verify_password)
 from http_authority import CAP_INTERVIEWS_INVITE, CAP_READ, ROLE_CAPABILITIES
 from rooms import _timestamp
@@ -65,12 +66,15 @@ BROWSER_FAMILY_MAX = 40
 DEFAULT_TTL = 72 * 3600
 MIN_TTL = 3600
 MAX_TTL = 7 * 24 * 3600
+ENDED_KEEP_SECONDS = 90 * 86400
+ENDED_KEEP_LIMIT = 500
 
 STATES = ('pending', 'bound', 'finished', 'revoked', 'expired')
 UNBOUND = ('pending', 'expired')
 BINDING_HOW = interview_store.BINDING_HOW
 #: Who ended a link when no account did. The notice reads the string; there is no extra field.
 RESTORE = '(restore)'
+ROLLBACK = '(upgrade after rollback)'
 CHECK_CODE = '(check code)'
 RECHECK = 're-check: '
 RECHECK_ARCHIVED = RECHECK + 'project archived'
@@ -147,7 +151,7 @@ def _actor(value):
         return False
     if USER_ID.fullmatch(value):
         return True
-    return value in (RESTORE, CHECK_CODE) or (value.startswith(RECHECK) and _plain_line(value, ID_MAX))
+    return value in (RESTORE, ROLLBACK, CHECK_CODE) or (value.startswith(RECHECK) and _plain_line(value, ID_MAX))
 
 
 def check_record(record):
@@ -427,6 +431,19 @@ def _meta(folder, interview_id):
         raise _refused(error) from None
 
 
+def interview_lock(folder, interview_id):
+    """The interview's outer item-decision lock. The caller checks reader authority first."""
+    from http_authority import file_lock
+
+    try:
+        path = interview_store.interview_dir(folder, interview_id) / '.item-decisions.lock'
+    except interview_store.Refusal as error:
+        raise _refused(error) from None
+    if path.is_symlink():
+        raise HttpError(500, 'damaged', 'The interview lock is a symlink; refusing to use it.')
+    return file_lock(path)
+
+
 def _intro(value):
     try:
         return interview_store.check_text(value.strip() if isinstance(value, str) else value,
@@ -499,11 +516,11 @@ def can_read_interview(service, principal, project_id, interview, links_of_it=()
 
     A person's session only. The project's coordinators and owners (and a superuser) read every
     interview of the project. Anyone else who may read the project reads the interviews they
-    invited: ``links_of_it`` are the interview's link records (looked up when none are given), and
+    invited or consented to run: ``links_of_it`` are the interview's link records (looked up when none are given), and
     the caller is an inviter when one names them, or when the interview's record says they made it
     (a pruned link record, or a re-issue by someone else, takes no right away). Raises the
     authority refusal (401, 403, 404) for a caller who may not read the project at all; answers
-    False for a member who may, but did not invite.
+    False for any other member.
     """
     _person(service, principal)
     with service.store.lock:
@@ -511,10 +528,12 @@ def can_read_interview(service, principal, project_id, interview, links_of_it=()
         if _holds_invite(service, principal, project_id):
             return True
         service._check_authority_locked(principal, project_id, CAP_READ)
-        if interview.get('created_by') == principal.user_id:
+        if principal.user_id in (interview.get('created_by'), interview.get('consenting_owner')):
             return True
         records = links_of_it or _of_interview(links(service), project_id, interview['id'])
-        return any(record['inviter'] == principal.user_id for record in records)
+        return any(record['project'] == project_id and record['interview_id'] == interview['id']
+                   and principal.user_id in (record['inviter'], record.get('consenting_owner'))
+                   for record in records)
 
 
 def link_view(service, record, moment=None):
@@ -648,8 +667,34 @@ def _file_link(service, principal, project_id, label, interview_id, *, ttl_hours
             state['interview_links'] = {}
         change.created(state['interview_links'], digest)
         state['interview_links'][digest] = record
+        _prune_links(service, change=change)
         change.save()
     return record, token, code
+
+
+def _prune_links(service, *, change=None):
+    """Prune old ended links without opening an interview or discarding an incomplete receipt."""
+    ended = []
+    raw, moment = service._raw_now(), service._expiry_now()
+    for digest, record in links(service).items():
+        state = status(service, record, moment)
+        if state == 'finished' and record['items_complete_at'] is None:
+            continue
+        if state in ('revoked', 'finished'):
+            stamp = record['revoked_at'] or record['finished_at']
+            age_from = datetime.fromisoformat(stamp.replace('Z', '+00:00')).timestamp()
+        elif state == 'expired':
+            age_from = min(raw, record['issued_raw'] + record['ttl'])
+        else:
+            continue
+        ended.append((age_from, digest))
+    ended.sort(reverse=True)
+    records = service.state.get('interview_links', {})
+    for index, (stamp, digest) in enumerate(ended):
+        if index >= ENDED_KEEP_LIMIT or raw - stamp >= ENDED_KEEP_SECONDS:
+            if change is not None:
+                change.remember(records, digest)
+            del records[digest]
 
 
 def _answer(service, interview, record, token, code, *, shown):
@@ -674,14 +719,110 @@ def _ended(service, record, principal):
 def _end_by(service, record, by):
     """Revoke ``record`` with ``by`` as its ``revoked_by`` (an account's id, or one of the service's own
     names, ``_actor``): its guest session and the bind nonce go with it. (Lock held.)"""
+    return _end_record(record, by, now_iso(service._now()))
+
+
+def _end_record(record, by, when):
     record['state'] = 'revoked'
-    record['revoked_at'] = now_iso(service._now())
+    record['revoked_at'] = when
     record['revoked_by'] = by
     record['bound_session_hash'] = None
     record['bound_csrf'] = None
     record['bind_nonce_hash'] = None
     record['bind_nonce_until'] = None
     return check_record(record)
+
+
+def _offline_map(document, key):
+    value = document.get(key, {})
+    if not isinstance(value, dict) or any(not isinstance(row, dict) for row in value.values()):
+        raise ValueError('The HTTP state has a damaged %s map. Nothing was changed.' % key)
+    return value
+
+
+def validate_maintenance(document):
+    """Validate the maps an offline interview operation may narrow, before a restore begins."""
+    for key in ('agents', 'credentials', 'fenced_credentials', 'coordinator_grants', 'release_grants'):
+        _offline_map(document, key)
+    for record in _offline_map(document, 'interview_links').values():
+        check_record(record)
+    if not isinstance(document.get('audit', []), list):
+        raise ValueError('The HTTP state has a damaged audit list. Nothing was changed.')
+
+
+def _narrow_interviewers(document, result, *, clear_grants):
+    flagged = {agent for agent, row in document.get('agents', {}).items() if row.get('interviews') is True}
+    for agent in sorted(flagged):
+        row = document['agents'][agent]
+        if row.get('enabled') is not False or (clear_grants and row.get('projects') != []):
+            result['agents'].append(agent)
+        row['enabled'] = False
+        if clear_grants:
+            row['projects'] = []
+    for credential, row in document.get('credentials', {}).items():
+        agent = row.get('agent_id')
+        if isinstance(agent, str) and agent in flagged and row.get('revoked') is not True:
+            row['revoked'] = True
+            result['credentials'].append(credential)
+    if clear_grants:
+        for kind in ('coordinator_grants', 'release_grants'):
+            grants = document.get(kind, {})
+            for project, holders in list(grants.items()):
+                removed = sorted(flagged.intersection(holders))
+                for agent in removed:
+                    del holders[agent]
+                    result['grants'].append({'kind': kind, 'project': project, 'agent': agent})
+                if removed and not holders:
+                    del grants[project]
+
+
+def prepare_downgrade(document):
+    """Disable flagged agents and revoke their ordinary credentials before running an older kit."""
+    validate_maintenance(document)
+    result = {'links': [], 'credentials': [], 'agents': [], 'grants': []}
+    _narrow_interviewers(document, result, clear_grants=False)
+    return result
+
+
+def revoke_unfinished(document, *, now, reason=RESTORE, revoke_credentials=False):
+    """End unfinished links and unsafe fenced credentials in an offline web-state document."""
+    validate_maintenance(document)
+    records = document.get('interview_links', {})
+    when = now_iso(now)
+    result = {'links': [], 'credentials': [], 'agents': [], 'grants': []}
+    finished = {(row['interview_id'], row['interviewer_credential_id']) for row in records.values()
+                if row['state'] == 'finished'}
+    assigned = {row['interviewer_credential_id'] for row in records.values() if row['state'] != 'finished'}
+    for credential, row in document.get('fenced_credentials', {}).items():
+        scopes = row.get('scopes')
+        interview = isinstance(scopes, list) and 'interview' in scopes
+        interview_id = row.get('interview_id')
+        paired = isinstance(interview_id, str) and (interview_id, credential) in finished
+        if (revoke_credentials or credential in assigned or (interview and not paired)) and row.get('revoked') is not True:
+            row['revoked'] = True
+            result['credentials'].append(credential)
+    if reason == ROLLBACK:
+        _narrow_interviewers(document, result, clear_grants=True)
+    audited = set()
+    for record in records.values():
+        if record['state'] == 'finished':
+            continue
+        if record['revoked_by'] == reason and all(record[field] is None for field in
+                ('bound_session_hash', 'bound_csrf', 'bind_nonce_hash', 'bind_nonce_until')):
+            continue
+        _end_record(record, reason, when)
+        result['links'].append(record['id'])
+        key = (record['project'], record['interview_id'])
+        if key in audited:
+            continue
+        audited.add(key)
+        document.setdefault('audit', []).append({
+            'time': when, 'action': 'interviews.revoked', 'outcome': 'committed', 'project_id': record['project'],
+            'request_id': None, 'user_id': None, 'actor': None, 'credential_id': None,
+            'reason': 'interview=%s link=%s %s' % (record['interview_id'], record['id'], reason)})
+    if audited:
+        del document['audit'][:-AUDIT_LIMIT]
+    return result
 
 
 def _may_end(service, principal, project_id, record):
@@ -775,7 +916,88 @@ def list_for(service, principal, project_id, folder, *, enabled):
     }
 
 
-def read(service, principal, project_id, folder, interview_id, since, limit):
+def _notices(service, record, enabled, interview=None, lines=()):
+    """Notices carry identifiers and a display sentence, for the inviter only."""
+    label = record['label']
+    link = record['id']
+
+    def notice(kind, message, **fields):
+        return dict(fields, kind=kind, message=message, link_id=link,
+                    project=record['project'], interview_id=record['interview_id'])
+
+    cause = record['revoked_by']
+    state = status(service, record)
+    if cause == RESTORE:
+        return [notice('restore', '%s’s link was ended by a restore of the web state on %s; re-issue it '
+                       'if the interview should go on.' % (label, record['revoked_at']))]
+    if cause == ROLLBACK:
+        return [notice('rollback', '%s’s link was ended after a rollback on %s; re-issue it if the '
+                       'interview should go on.' % (label, record['revoked_at']))]
+    if cause == CHECK_CODE:
+        return [notice('check_code', '%s’s link was closed after 5 wrong codes.' % label)]
+    if cause in (RECHECK_ARCHIVED, RECHECK_UNUSABLE, RECHECK_INVITER):
+        detail = {RECHECK_ARCHIVED: 'the project was archived',
+                  RECHECK_UNUSABLE: 'the project can no longer run interviews',
+                  RECHECK_INVITER: 'you no longer hold the right to run interviews in %s' % record['project']}
+        return [notice('recheck', '%s’s interview ended: %s.' % (label, detail[cause]))]
+    if interview is not None and interview['state'] == 'closed':
+        return [notice('not_them', '%s’s interview was closed because the link was used by someone else. '
+                       'Start again for %s?' % (label, label))]
+    if state == 'expired':
+        return [notice('expired', '%s’s link expired unused.' % label)]
+    if state == 'revoked' or state == 'finished':
+        return []
+    if enabled is not True:
+        return [notice('suspended', INTERVIEW_LINKS_OFF)]
+    if state != 'bound':
+        return []
+    output = []
+    binding = '%s’s link was used at %s (%s).' % (label, record['bound_at'], record['bound_from']['browser_family'])
+    if not record['binding_confirmed_at']:
+        binding += ' Was that them?'
+    output.append(notice('bound', binding, needs_confirmation=record['binding_confirmed_at'] is None))
+    recent = _traffic_window(service, ('refused-bind', link), service._now(), AUDIT_WINDOW)
+    if recent:
+        first = now_iso(recent[0])
+        output.append(notice('refused_bind', 'Someone tried to use %s’s link again (%d times since %s). '
+                             'If %s did not ask for a new one, revoke and re-issue.' %
+                             (label, len(recent), first, label), count=len(recent), since=first))
+    if lines and _paused(lines) and interview is not None:
+        paused_at = datetime.fromisoformat(lines[-1]['created_at'].replace('Z', '+00:00')).timestamp()
+        if service._now() - paused_at >= 24 * AUDIT_WINDOW:
+            output.append(notice('paused', '%s has not answered for a day.' % label))
+    return output
+
+
+def notices_for(service, principal, folder_of, *, enabled, limit):
+    """The inviter's notices on My work, from projects they can still read."""
+    if principal.via != 'session':
+        return []
+    with service.store.lock:
+        service._refresh_authority(principal)
+        result = []
+        for record in reversed(list(links(service).values())):
+            if record['inviter'] != principal.user_id:
+                continue
+            try:
+                service._check_authority_locked(principal, record['project'], CAP_READ)
+            except HttpError:
+                continue
+            interview, lines = None, ()
+            try:
+                folder = folder_of(record['project'])
+                interview = _meta(folder, record['interview_id'])
+                if record['state'] == 'bound':
+                    lines = _lines(folder, record)
+            except HttpError:
+                pass
+            result.extend(_notices(service, record, enabled, interview, lines))
+            if len(result) >= limit:
+                break
+        return result[:limit]
+
+
+def read(service, principal, project_id, folder, interview_id, since, limit, *, enabled=True):
     """One interview: its record, the lines from ``since`` on (at most ``limit``), the open question and
     the last sequence. Only a reader (:func:`can_read_interview`); anyone else who may read the
     project gets 403 ``NOT_A_READER``."""
@@ -785,8 +1007,8 @@ def read(service, principal, project_id, folder, interview_id, since, limit):
         service._refresh_authority(principal)
         records = links(service)
         interview = _meta(folder, interview_id)
-        if not can_read_interview(service, principal, project_id, interview,
-                                  links_of_it=_of_interview(records, project_id, interview_id)):
+        matching = _of_interview(records, project_id, interview_id)
+        if not can_read_interview(service, principal, project_id, interview, links_of_it=matching):
             raise forbidden(NOT_A_READER)
         try:
             lines = interview_store.load_lines(folder, interview_id)
@@ -798,6 +1020,10 @@ def read(service, principal, project_id, folder, interview_id, since, limit):
             'lines': lines[since:since + limit],
             'open_question': interview_store.open_question(lines),
             'last_sequence': interview['last_sequence'],
+            'enabled': enabled is True,
+            'may_invite': _holds_invite(service, principal, project_id),
+            'notices': _notices(service, matching[0], enabled, interview, lines)
+            if matching and matching[0]['inviter'] == principal.user_id else [],
         }
 
 
@@ -820,6 +1046,7 @@ def revoke(service, principal, project_id, interview_id, link_id):
             raise conflict(ENDED % state_now)
         _ended(service, record, principal)
         # A narrowing: kept in memory if the save fails, as every revocation is (kittrial-5bb.487).
+        _prune_links(service)
         service._save_narrowing()
         return {'link': link_view(service, record)}
 
@@ -1054,6 +1281,95 @@ PAUSED = 'Interviews are switched off on this installation: this one waits until
 SESSION_LIFE_REFUSAL = ('The guest interview session\'s life must be an idle limit from 1 to 72 hours and an '
                         'absolute limit from 1 to 14 days, the absolute one never shorter than the idle one.')
 
+MISS_COUNT = 30
+MISS_WINDOW = 15 * 60
+MISS_INTERVAL = 10
+VIEW_INTERVAL = 3
+VIEW_SOURCE_LIMIT = 60
+GUEST_READ_INTERVAL = 3
+GUEST_WRITE_INTERVAL = 2
+GUEST_WRITE_LIMIT = 300
+FORGET_INTERVAL = 60
+AUDIT_WINDOW = 3600
+TRAFFIC_KEYS = 4096
+
+
+def _traffic_window(service, key, now, seconds):
+    """Recent timestamps for one budget. Called with the store lock held."""
+    buckets = service.__dict__.setdefault('_interview_traffic', {})
+    entries = buckets.setdefault(key[0], {})
+    identity = key[1:]
+    recent = entries.pop(identity, [])
+    if len(entries) >= TRAFFIC_KEYS:
+        del entries[next(iter(entries))]
+    recent[:] = [stamp for stamp in recent if 0 <= now - stamp < seconds]
+    entries[identity] = recent
+    return recent
+
+
+def _paced(seconds):
+    error = HttpError(429, 'interview_rate_limited', 'Please wait before trying this interview request again.')
+    error.retry_after = max(1, math.ceil(seconds))
+    return error
+
+
+def _take_slots(service, *limits):
+    """Reserve all the request's slots together under the store lock."""
+    now = service._now()
+    slots = []
+    for key, seconds, count in limits:
+        recent = _traffic_window(service, key, now, seconds)
+        if len(recent) >= count:
+            raise _paced(seconds - (now - recent[0]))
+        slots.append(recent)
+    for recent in slots:
+        recent.append(now)
+
+
+def _guest_attempt(service, source):
+    """A separate, soft source budget shared by the anonymous view and bind."""
+    group = address_group(source) if source else 'unknown'
+    now = service._now()
+    misses = _traffic_window(service, ('miss', group), now, MISS_WINDOW)
+    if len(misses) >= MISS_COUNT:
+        last = _traffic_window(service, ('miss-pace', group), now, MISS_INTERVAL)
+        waiting = max(misses[-1], last[-1] if last else misses[-1]) + MISS_INTERVAL - now
+        if waiting > 0:
+            raise _paced(waiting)
+        last.append(now)
+    return group, misses
+
+
+def _guest_miss(service, misses):
+    misses.append(service._now())
+    del misses[:-MISS_COUNT]
+
+
+def _guest_audit(service, record, kind, request_id, *, persist=False):
+    """Coalesce a guest event per interview. Never put request data in the audit."""
+    now = service._now()
+    recent = _traffic_window(service, ('audit', record['project'], record['interview_id'], kind),
+                             now, AUDIT_WINDOW)
+    if recent:
+        return
+    recent.append(now)
+    reason = 'interview=%s link=%s' % (record['interview_id'], record['id'])
+    if persist:
+        _narrowing(service, request_id, 'interviews.' + kind, project_id=record['project'], reason=reason)
+    else:
+        service.audit(request_id, None, 'interviews.' + kind, 'committed',
+                      project_id=record['project'], reason=reason)
+
+
+def _remember_refused_bind(service, record):
+    now = service._now()
+    recent = _traffic_window(service, ('refused-bind', record['id']), now, AUDIT_WINDOW)
+    # Retain the oldest and newest times while counting a bounded number of attempts.
+    if len(recent) < 3600:
+        recent.append(now)
+    else:
+        recent[-1] = now
+
 
 def session_lives(idle=None, absolute=None):
     """The guest session's idle and absolute limits, in seconds: the reviewed defaults when ``None``,
@@ -1175,7 +1491,7 @@ def _by_id(service, link_id):
     raise HttpError(404, 'link_not_found', LINK_UNKNOWN)
 
 
-def public_view(service, token, *, enabled, secure, folder_of):
+def public_view(service, token, *, enabled, secure, folder_of, source=None, request_id=None):
     """What the signed-out interview page shows for a token (1.3 step 2). Nothing is written (G2).
 
     The link id, its state and whether a check code is needed; the inviter's name, the label and the
@@ -1187,20 +1503,33 @@ def public_view(service, token, *, enabled, secure, folder_of):
     if secure is not True:
         raise HttpError(403, 'https_required', HTTPS_REQUIRED)
     with service.store.lock:
-        _digest, record = _by_token(service, token)
+        group, misses = _guest_attempt(service, source)
+        try:
+            _digest, record = _by_token(service, token)
+        except HttpError:
+            _guest_miss(service, misses)
+            raise
         state_now = status(service, record)
         if state_now == 'bound':
+            _take_slots(service, (('view-link', record['id']), VIEW_INTERVAL, 1),
+                        (('view-source', group), AUDIT_WINDOW, VIEW_SOURCE_LIMIT))
             return {'link': record['id'], 'state': 'bound'}
         if state_now != 'pending':
+            _guest_miss(service, misses)
+            if state_now == 'expired':
+                _guest_audit(service, record, 'expired', request_id)
             raise HttpError(410, 'link_ended', LINK_ENDED % (state_now, _ask(service, record)))
         if enabled is not True:
             raise _guest_off()
+        _take_slots(service, (('view-link', record['id']), VIEW_INTERVAL, 1),
+                    (('view-source', group), AUDIT_WINDOW, VIEW_SOURCE_LIMIT))
         shown = {'link': record['id'], 'state': 'pending',
                  'check_code_needed': record['check_code_hash'] is not None}
         if not shown['check_code_needed']:
             interview = _meta(folder_of(record['project']), record['interview_id'])
             shown.update(label=record['label'], inviter=str(_name_of(service, record['inviter']))[:ID_MAX],
                          intro=interview['intro'])
+        _guest_audit(service, record, 'viewed', request_id)
         return shown
 
 
@@ -1299,12 +1628,22 @@ def bind(service, payload, *, folder_of, source, user_agent, enabled, unusable, 
     if enabled is not True:
         raise _guest_off()
     with service.store.lock:
-        digest, record = _by_token(service, token)
+        _group, misses = _guest_attempt(service, source)
+        try:
+            digest, record = _by_token(service, token)
+        except HttpError:
+            _guest_miss(service, misses)
+            raise
         moment = service._expiry_now()
         state_now = status(service, record, moment)
         if state_now == 'bound':
             if _nonce_live(record, nonce, moment):
+                if interview_decision(service, record['project'], record, enabled=enabled, unusable=unusable,
+                                      request_id=request_id) != 'open':
+                    raise HttpError(410, 'link_ended', LINK_ENDED % ('revoked', _ask(service, record)))
                 interview = _meta(folder_of(record['project']), record['interview_id'])
+                if interview['state'] != 'open':
+                    raise HttpError(410, 'interview_closed', INTERVIEW_CLOSED)
                 # The retry's rotation and the nonce's clear are ONE change: remembered before
                 # either is made, so a failed save takes both back together (1.3 step 4).
                 with service._widening() as change:
@@ -1315,8 +1654,14 @@ def bind(service, payload, *, folder_of, source, user_agent, enabled, unusable, 
                     check_record(record)
                     change.save()
                 return _bind_answer(service, record, interview), guest_token
+            _guest_miss(service, misses)
+            _remember_refused_bind(service, record)
+            _guest_audit(service, record, 'bind_refused', request_id, persist=record['bound_session_hash'] is not None)
             raise HttpError(409, 'link_used', LINK_USED % _ask(service, record))
         if state_now != 'pending':
+            _guest_miss(service, misses)
+            if state_now == 'expired':
+                _guest_audit(service, record, 'expired', request_id)
             raise HttpError(410, 'link_ended', LINK_ENDED % (state_now, _ask(service, record)))
         if interview_decision(service, record['project'], record, enabled=enabled, unusable=unusable,
                               request_id=request_id) != 'open':
@@ -1325,12 +1670,14 @@ def bind(service, payload, *, folder_of, source, user_agent, enabled, unusable, 
             if code is not None:
                 raise invalid(CODE_NOT_NEEDED)
         elif code is None or not verify_password(record['check_code_hash'], code):
+            _guest_miss(service, misses)
             record['check_code_misses'] += 1
             misses = record['check_code_misses']
             ended = misses >= CHECK_CODE_MAX_MISSES
             if ended:
                 _end_by(service, record, CHECK_CODE)
             check_record(record)
+            _guest_audit(service, record, 'wrong_code', request_id)
             # Each wrong code is the record's one change; the fifth is the link's end (G13).
             _narrowing(service, request_id, 'interviews.revoked' if ended else None,
                        project_id=record['project'] if ended else None,
@@ -1544,11 +1891,17 @@ def guest_request(service, link_id, cookie_token, action, payload, *, secure, en
         if _session_expired(service, folder, record, service._expiry_now()):
             raise HttpError(410, 'guest_session_expired', SESSION_ENDED % _ask(service, record))
         if action == 'me':
+            _take_slots(service, (('guest-read', link_id, held), GUEST_READ_INTERVAL, 1))
             return 200, _me(record, interview, _lines(folder, record)), False
         if not guest_csrf_ok(csrf, record):
             raise HttpError(403, 'guest_csrf_refused', CSRF_REFUSED)
         lines = _lines(folder, record)
         if action == 'forget':
+            try:
+                interview_store.check_client_operation_id(payload.get('operation_id'))
+            except interview_store.Refusal as error:
+                raise _refused(error) from None
+            _take_slots(service, (('guest-forget', link_id, held), FORGET_INTERVAL, 1))
             # The interview pauses with the guest's leaving (1.5): the line goes to the folder first,
             # as a line does, then the session's hash and CSRF value go from the record.
             if not _paused(lines):
@@ -1567,6 +1920,11 @@ def guest_request(service, link_id, cookie_token, action, payload, *, secure, en
         if action == 'pause' and _paused(lines):
             # Already paused: no line, and the idle limit is not refreshed (G15).
             return 200, {'line': None, 'paused': True, 'replayed': False}, False
+        operation = payload.get('operation_id')
+        if not any(line['operation_id'] == operation for line in lines):
+            if sum(line['kind'] in interview_store.GUEST_KINDS for line in lines) >= GUEST_WRITE_LIMIT:
+                raise conflict('This interview has reached its guest message limit.')
+            _take_slots(service, (('guest-write', link_id, held), GUEST_WRITE_INTERVAL, 1))
         text = payload.get('text', '') if action in ('skip', 'pause') else payload.get('text')
         try:
             line = interview_store.guest_post(

@@ -232,6 +232,7 @@ class ViewTests(GuestCase):
         before = self.state_path.read_text(encoding='utf-8')
         with self.counting() as writes:
             status, shown, headers = self.view(made)
+            self.clock.advance(3)
             self.assertEqual((200, shown), self.view(made)[:2])
         self.assertEqual(0, len(writes))
         self.assertEqual(before, self.state_path.read_text(encoding='utf-8'))
@@ -266,6 +267,7 @@ class ViewTests(GuestCase):
         self.assertEqual(shown, body)
         for header in ('orchestra_session=', 'other=x', 'orchestra_session', 'orchestra_session-x=1'):
             with self.subTest(cookie=header):
+                self.clock.advance(3)
                 self.assertEqual(shown, self.view(made, extra={'Cookie': header})[1])
 
     def test_an_unknown_or_malformed_token_is_one_404_and_never_a_write(self):
@@ -320,6 +322,7 @@ class ViewTests(GuestCase):
         self.backend.interview_links_enabled = False
         with self.counting() as writes:
             message = self.assertRefused(self.view(other), 403, 'interview_links_disabled')
+            self.clock.advance(3)
             self.assertEqual({'link': made['link']['id'], 'state': 'bound'}, self.view(made)[1])
         self.assertEqual(interview_links.PAUSED, message)
         self.assertEqual('Interviews are switched off on this installation: this one waits until they are '
@@ -442,6 +445,7 @@ class BindTests(GuestCase):
         # the retry is spent: "already used" again, and the accepted session still answers
         self.assertRefused(self.guest('POST', '/v1/interview/bind', self.bind_body(made, nonce=nonce)), 409,
                            'link_used')
+        self.clock.advance(3)
         self.assertEqual(200, self.me(made, morsel2.value)[0])
         self.assertEqual(1, len(self.audit('interviews.bound')))
 
@@ -470,6 +474,7 @@ class BindTests(GuestCase):
         self.assertEqual((None, None), (self.record(read)['bind_nonce_hash'], self.record(read)['bind_nonce_until']))
         self.assertRefused(self.guest('POST', '/v1/interview/bind', self.bind_body(read, nonce=nonce)), 409,
                            'link_used')
+        self.clock.advance(3)
         self.assertEqual(200, self.me(read, morsel.value)[0])
 
     def test_a_bind_keeps_its_stamps_the_address_group_the_browser_family_and_the_folders_confirmation(self):
@@ -569,9 +574,11 @@ class BindTests(GuestCase):
         self.assertNotIn('orchestra_session', headers['set-cookie'][0])
         # the guest is answered as the guest, beside a live member cookie or a dead one
         for member in ('orchestra_session=' + self.olive, 'orchestra_session=not-a-live-session'):
+            self.clock.advance(3)
             status, body, _ = self.me(made, morsel.value, cookie=member + '; ' + guest_header(ilid, morsel.value))
             self.assertEqual(200, status, body)
             self.assertEqual(ME_KEYS, set(body))
+            self.clock.advance(3)
             self.assertEqual(self.me(made, morsel.value)[1], body)
         # the member routes read the member's own proof, never the guest cookie
         self.assertEqual(200, self.guest('GET', '/v1/projects/north/interviews',
@@ -880,6 +887,7 @@ class SessionEndTests(GuestCase):
                          (record['state'], record['bound_session_hash'], record['bound_csrf']))
         self.assertEqual('pending', self.record(pending)['state'])
         self.backend.interview_links_enabled = True
+        self.clock.advance(3)
         self.assertEqual(200, self.me(made, morsel.value)[0])
 
     def test_g7_an_archived_project_ends_the_session_with_the_re_check_stored(self):
@@ -1256,11 +1264,13 @@ class WritesTests(GuestCase):
         with self.counting() as writes:
             # 1,000 reads of the bound link and 1,000 page loads of a link nobody has bound
             for _ in range(1000):
+                self.clock.advance(60)
                 self.assertEqual(200, self.me(made, morsel.value)[0])
                 self.assertEqual('pending', self.view(pending)[1]['state'])
             # 1,000 refused guest requests of every kind: no cookie, a bad cookie, a Bearer header, a bad
             # CSRF value; and 250 page loads of a token this site never made
             for _ in range(250):
+                self.clock.advance(31)
                 self.assertRefused(self.me(made, morsel.value, cookie=None), 403, 'guest_session_refused')
                 self.assertRefused(self.me(made, morsel.value, cookie=guest_header(ilid, 'x' * 43)), 403,
                                    'guest_session_refused')
@@ -1326,6 +1336,7 @@ class HandRunTests(GuestCase):
                                 'intro': INTRO, 'paused': False, 'progress': None, 'open_question': None,
                                 'messages': [], 'summary': None}), (status, body))
         question = self.question(made, 'What did the desk get wrong?', 'op-q1')
+        self.clock.advance(3)
         status, body, _headers = self.me(made, morsel.value)
         self.assertEqual((question['text'], ['question']),
                          (body['open_question']['text'], [line['kind'] for line in body['messages']]))
@@ -1339,11 +1350,13 @@ class HandRunTests(GuestCase):
         self.assertEqual({'id': 'guest:' + ilid, 'name': GUEST_NAME, 'role': 'guest'}, line['author'])
         self.assertEqual((ilid, 'answer', 'The rates.', 2, 'op-a1'),
                          (line['link_id'], line['kind'], line['text'], line['sequence'], line['operation_id']))
+        self.clock.advance(3)
         self.assertIsNone(self.me(made, morsel.value)[1]['open_question'])
         # nothing is open: a skip is refused, and a pause is a line
         self.assertRefused(self.write(made, morsel.value, 'skip', {'operation_id': 'op-s'}, csrf=answer['csrf']),
                            409, 'no_open_question')
         self.question(made, 'And the hand-over?', 'op-q2')
+        self.clock.advance(2)
         status, skipped, _headers = self.write(made, morsel.value, 'skip', {'operation_id': 'op-s2'},
                                                csrf=answer['csrf'])
         self.assertEqual((200, 'skip', '', False), (status, skipped['line']['kind'], skipped['line']['text'],
@@ -1353,6 +1366,7 @@ class HandRunTests(GuestCase):
             status, replay, _headers = self.write(made, morsel.value, 'answer',
                                                   {'text': 'The rates.', 'operation_id': 'op-a1'}, csrf=answer['csrf'])
         self.assertEqual((0, 200, True, 2), (len(writes), status, replay['replayed'], replay['line']['sequence']))
+        self.clock.advance(2)
         status, paused, _headers = self.write(made, morsel.value, 'pause', {'operation_id': 'op-p'},
                                               csrf=answer['csrf'])
         self.assertEqual((200, True, False, 'pause'), (status, paused['paused'], paused['replayed'],

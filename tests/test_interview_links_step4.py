@@ -1,0 +1,214 @@
+"""Tests for the interview notices, traffic budgets and stopped-state recovery."""
+import copy
+import json
+import os
+import unittest
+from unittest.mock import patch
+
+import admin
+import interview_links
+import record_json
+from test_interview_links_guest import GuestCase
+
+
+class StepFourTests(GuestCase):
+    def test_q4_consenting_owner_reads_only_their_interview(self):
+        chosen = self.create()
+        other = self.create(label='Other interview')
+        with self.store.lock:
+            self.record(chosen)['consenting_owner'] = self.ids['carl']
+        chosen_path = '/v1/projects/north/interviews/' + chosen['interview']['id']
+        other_path = '/v1/projects/north/interviews/' + other['interview']['id']
+
+        self.assertEqual(200, self.call('GET', chosen_path, token=self.carl)[0])
+        self.assertEqual(403, self.call('GET', other_path, token=self.carl)[0])
+        self.assertEqual(403, self.call('GET', chosen_path, token=self.vera)[0])
+        self.assertIn(self.call('GET', chosen_path, token=self.nora)[0], (403, 404))
+
+    def test_miss_budget_is_soft_and_separate_from_member_sign_in(self):
+        for _ in range(30):
+            self.assertEqual(404, self.guest('POST', '/v1/interview/view', {'token': 'unknown'})[0])
+        limited = self.guest('POST', '/v1/interview/view', {'token': 'unknown'})
+        self.assertEqual(429, limited[0])
+        self.assertEqual(['10'], limited[2]['retry-after'])
+        self.assertEqual(404, self.guest('POST', '/v1/interview/view', {'token': 'unknown'},
+                                        source='203.0.114.5')[0])
+        self.session('cora', 'cora-password-1', source='203.0.113.5')
+        self.clock.advance(10)
+        self.assertEqual(404, self.guest('POST', '/v1/interview/view', {'token': 'unknown'})[0])
+        self.assertEqual(429, self.guest('POST', '/v1/interview/view', {'token': 'unknown'})[0])
+
+    def test_valid_view_is_paced_and_never_binds(self):
+        made = self.create()
+        original = copy.deepcopy(self.record(made))
+        with self.counting() as writes:
+            self.assertEqual(200, self.view(made)[0])
+            limited = self.view(made)
+            self.assertEqual(429, limited[0])
+            self.assertEqual(['3'], limited[2]['retry-after'])
+            self.clock.advance(3)
+            self.assertEqual(200, self.view(made)[0])
+        self.assertEqual([], writes)
+        self.assertEqual(original, self.record(made))
+
+    def test_guest_read_budget_belongs_to_the_session_and_saves_nothing(self):
+        first = self.create()
+        second = self.create(label='Other link')
+        _, first_cookie, _ = self.start(first)
+        _, second_cookie, _ = self.start(second)
+        self.assertEqual(200, self.me(first, first_cookie.value)[0])
+        self.assertEqual(200, self.me(second, second_cookie.value)[0])
+
+        with self.counting() as writes:
+            limited = self.me(first, first_cookie.value)
+            self.assertEqual(429, limited[0])
+            self.assertEqual(['3'], limited[2]['retry-after'])
+            self.clock.advance(3)
+            self.assertEqual(200, self.me(first, first_cookie.value)[0])
+        self.assertEqual([], writes)
+
+    def test_second_bind_notice_and_audit_are_coalesced_per_interview(self):
+        made = self.create()
+        self.start(made)
+        with self.counting() as writes:
+            for _ in range(4):
+                answer = self.guest('POST', '/v1/interview/bind', self.bind_body(made))
+                self.assertRefused(answer, 409, 'link_used')
+        self.assertEqual([1], writes)
+        events = self.audit('interviews.bind_refused')
+        self.assertEqual(1, len(events))
+        self.assertNotIn(made['token'], json.dumps(events))
+        self.assertNotIn(made['check_code'], json.dumps(events))
+
+        path = '/v1/projects/north/interviews/' + made['interview']['id']
+        status, answer = self.call('GET', path, token=self.cora)
+        self.assertEqual(200, status, answer)
+        refused = [notice for notice in answer['notices'] if notice['kind'] == 'refused_bind']
+        self.assertEqual([4], [notice['count'] for notice in refused])
+        self.assertEqual(403, self.call('GET', path, token=self.vera)[0])
+
+    def test_restore_ends_unfinished_links_and_clears_guest_material(self):
+        pending = self.create()
+        bound = self.create(label='Bound interview')
+        self.start(bound)
+        document = copy.deepcopy(self.service.state)
+        original = {key: copy.deepcopy(document[key]) for key in ('users', 'credentials', 'sessions')}
+
+        result = interview_links.revoke_unfinished(document, now=self.clock())
+        self.assertEqual({pending['link']['id'], bound['link']['id']}, set(result['links']))
+        for record in document['interview_links'].values():
+            self.assertEqual(('revoked', '(restore)'), (record['state'], record['revoked_by']))
+            self.assertIsNone(record['bound_session_hash'])
+            self.assertIsNone(record['bound_csrf'])
+            self.assertIsNone(record['bind_nonce_hash'])
+        self.assertEqual(original, {key: document[key] for key in original})
+
+    def test_restore_sweeps_interview_credentials_by_type_and_keeps_other_scopes(self):
+        made = self.create()
+        finished = self.create(label='Completed interview')
+        self.start(finished)
+        record = self.record(finished)
+        record.update(state='finished', finished_at=record['bound_at'], bound_session_hash=None,
+                      bound_csrf=None, bind_nonce_hash=None, bind_nonce_until=None,
+                      confirmed_summary_sequence=1, confirmed_drafts_digest='0' * 64)
+        assigned, orphan, retained, rooms = ['cred_%016x' % n for n in range(1, 5)]
+        self.record(made)['interviewer_credential_id'] = assigned
+        record['interviewer_credential_id'] = retained
+        document = copy.deepcopy(self.service.state)
+        document['fenced_credentials'] = {
+            assigned: {'scopes': ['interview'], 'interview_id': made['interview']['id'], 'revoked': False},
+            orphan: {'scopes': ['interview'], 'interview_id': finished['interview']['id'], 'revoked': False},
+            retained: {'scopes': ['interview'], 'interview_id': finished['interview']['id'], 'revoked': False},
+            rooms: {'scopes': ['rooms'], 'interview_id': None, 'revoked': False},
+        }
+        kept = copy.deepcopy(document)
+        changes = interview_links.revoke_unfinished(kept, now=self.clock())
+        self.assertEqual({assigned, orphan}, set(changes['credentials']))
+        self.assertFalse(kept['fenced_credentials'][retained]['revoked'])
+        self.assertFalse(kept['fenced_credentials'][rooms]['revoked'])
+        changes = interview_links.revoke_unfinished(document, now=self.clock(), revoke_credentials=True)
+        self.assertEqual({assigned, orphan, retained, rooms}, set(changes['credentials']))
+
+    def test_rollback_cleans_flagged_agents_only_and_clears_grants_on_reupgrade(self):
+        flagged, ordinary = 'agent_' + '1' * 16, 'agent_' + '2' * 16
+        stray, regular = 'cred_' + '1' * 16, 'cred_' + '2' * 16
+        document = {'agents': {flagged: {'interviews': True, 'enabled': True, 'projects': ['north']},
+                               ordinary: {'enabled': True, 'projects': ['south']}},
+                    'credentials': {stray: {'agent_id': flagged}, regular: {'agent_id': ordinary}},
+                    'coordinator_grants': {'north': {flagged: {}, ordinary: {}}},
+                    'release_grants': {'south': {flagged: {}}}}
+        downgraded = copy.deepcopy(document)
+        changes = interview_links.prepare_downgrade(downgraded)
+        self.assertEqual([stray], changes['credentials'])
+        self.assertEqual([flagged], changes['agents'])
+        self.assertFalse(downgraded['agents'][flagged]['enabled'])
+        self.assertEqual(['north'], downgraded['agents'][flagged]['projects'])
+        changes = interview_links.revoke_unfinished(document, now=self.clock(), reason=interview_links.ROLLBACK)
+        self.assertEqual([stray], changes['credentials'])
+        self.assertEqual([], document['agents'][flagged]['projects'])
+        self.assertTrue(document['agents'][ordinary]['enabled'])
+        self.assertFalse(document['credentials'][regular].get('revoked', False))
+        self.assertEqual({'north': {ordinary: {}}}, document['coordinator_grants'])
+        self.assertEqual({}, document['release_grants'])
+
+    def test_pruning_caps_ended_records_and_preserves_an_unfinished_receipt(self):
+        from http_auth import now_iso
+
+        old = self.create(label='Old link')
+        self.act('revoke', old)
+        receipt = self.create(label='Incomplete receipt')
+        self.start(receipt)
+        record = self.record(receipt)
+        record.update(state='finished', finished_at=record['bound_at'], bound_session_hash=None,
+                      bound_csrf=None, bind_nonce_hash=None, bind_nonce_until=None)
+        self.record(old)['revoked_at'] = now_iso(self.clock() - 91 * 86400)
+        self.create(label='Triggers link retention')
+        self.assertNotIn(old['link']['id'], {row['id'] for row in self.service.state['interview_links'].values()})
+        self.assertEqual('finished', self.record(receipt)['state'])
+
+    def test_restore_web_state_reports_link_and_notifies_the_inviter_after_reload(self):
+        made = self.create()
+        self.start(made)
+        directory = self.tmp / 'backups'
+        directory.mkdir()
+        (directory / admin.HTTP_STATE_JSON).write_bytes(self.state_path.read_bytes())
+        with patch.object(admin, 'http_service_processes', return_value=[]):
+            result = admin.restore_http_state(self.tmp, named=str(self.state_path), now=self.clock())
+        self.assertIn(made['link']['id'], result)
+        restored = record_json.loads(self.state_path.read_text(encoding='utf-8'))
+        record = next(iter(restored['interview_links'].values()))
+        self.assertIsNone(record['bound_csrf'])
+        self.assertEqual('(restore)', record['revoked_by'])
+        with self.store.lock:
+            self.service.state['interview_links'] = restored['interview_links']
+        status, work = self.call('GET', '/v1/me/work', token=self.cora)
+        self.assertEqual(200, status, work)
+        self.assertEqual(['restore'], [notice['kind'] for notice in work['interview_notices']])
+        self.assertNotIn(made['token'], json.dumps(work))
+        self.assertEqual([], self.call('GET', '/v1/me/work', token=self.cody)[1]['interview_notices'])
+
+    @unittest.skipIf(os.name == 'nt', 'The stopped-office lock is a POSIX operation')
+    def test_rollback_commands_hold_stopped_office_guard_and_report_revocations(self):
+        made = self.create()
+        self.start(made)
+        before = self.state_path.read_bytes()
+        with patch.object(admin, 'http_service_processes', return_value=[1234]):
+            with self.assertRaisesRegex(ValueError, 'Stop the service first'):
+                admin.interview_link_maintenance(self.tmp, str(self.state_path), 'prepare-downgrade')
+        self.assertEqual(before, self.state_path.read_bytes())
+
+        with patch.object(admin, 'http_service_processes', return_value=[]):
+            prepared = admin.interview_link_maintenance(self.tmp, str(self.state_path), 'prepare-downgrade')
+            self.assertEqual([], prepared['links'])
+            self.assertEqual(before, self.state_path.read_bytes())
+            result = admin.interview_link_maintenance(self.tmp, str(self.state_path), 'revoke-unfinished',
+                                                      reason='upgrade after rollback', now=self.clock())
+        self.assertEqual([made['link']['id']], result['links'])
+        record = next(iter(record_json.loads(self.state_path.read_text(encoding='utf-8'))['interview_links'].values()))
+        self.assertIsNone(record['bound_session_hash'])
+        self.assertEqual('(upgrade after rollback)', record['revoked_by'])
+        self.assertEqual(0o600, self.state_path.stat().st_mode & 0o777)
+
+
+if __name__ == '__main__':
+    unittest.main()

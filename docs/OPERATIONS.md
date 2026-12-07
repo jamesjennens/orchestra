@@ -415,6 +415,31 @@ with the capable kit and restore procedure. Older readers ignore marks, so they
 cannot recognize marked integrations as acceptable later bases. Perform recovery
 with the mark-capable kit and honor the renamed-destination warning above.
 
+### Interview links and web-state rollback
+
+Stop the office service before changing versions. On the interview-capable kit,
+run `python3 admin.py --root ROOT interview-links prepare-downgrade` before
+starting the older kit. It disables flagged interviewer agents and revokes any
+ordinary credentials they hold. The command reports the affected ids. The older
+kit cannot find fenced interviewer credentials in its ordinary credential table.
+Skipping preparation leaves any stray ordinary credentials and agent settings
+as they were.
+
+After running a kit older than interview links, keep the service stopped and run
+`python3 admin.py --root ROOT interview-links revoke-unfinished --reason "upgrade after rollback"`
+with the upgraded kit before starting it. If the rollback was because of
+interviews, set `interview_links_enabled` to `false` before upgrading. The command
+ends unfinished guest sessions, revokes their links and unpaired fenced interview
+credentials, and clears any project access and grants on flagged interviewer
+agents. It reports the changes. Inviters see the ended links in My work and on
+the interview page, where they can re-issue them if needed.
+
+When `restore-new --restore-http-state` restores a backed-up web state, it revokes
+unfinished interview links before publishing the state. It also revokes their
+fenced interview credentials and any without a matching finished link, even
+with `--credentials keep`. The restore report lists the affected links and
+credentials. Inviters see a restore notice in Orchestra when the service returns.
+
 ### Assignee hand-backs: restore and rollback
 
 `admin.py backup` collects `<project>/.assignee-followons/` with the rest of the

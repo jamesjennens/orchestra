@@ -10300,7 +10300,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         folder = self._interviews_project(ctx)
         since, limit = self._interviews_query()
         return 200, interview_links.read(self.service, ctx.principal, ctx.params['pid'], folder,
-                                         ctx.params['ivid'], since, limit)
+                                         ctx.params['ivid'], since, limit,
+                                         enabled=self._interview_links_enabled())
 
     @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/interviews/(?P<ivid>' + ID + r')/revoke')
     def interviews_revoke(self, ctx):
@@ -10469,7 +10470,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             refuse_unknown_fields(ctx.payload, interview_links.VIEW_FIELDS, 'An interview link view')
             shown = interview_links.public_view(self.service, ctx.payload.get('token'),
                                                 enabled=self._interview_links_enabled(), secure=ctx.secure,
-                                                folder_of=self._interviews_folder)
+                                                folder_of=self._interviews_folder, source=self._source(),
+                                                request_id=ctx.request_id)
             if self._member_cookie():
                 shown['member_cookie'] = True
             return 200, shown
@@ -18597,6 +18599,9 @@ class ApiHandler(BaseHTTPRequestHandler):
                      'to_review_note': (self.ME_WORK_PARTY_NOTE
                                         if self.service.approval_by_another_party else None),
                      'waiting_on_you': waiting_on_you,
+                     'interview_notices': interview_links.notices_for(
+                         self.service, principal, self._interviews_folder,
+                         enabled=self._interview_links_enabled(), limit=MAX_PAGE),
                      'agents': agents, 'agent_prompts': prompts,
                      'truncated': truncated, 'unavailable': unavailable,
                      'generated_at': generated_at}

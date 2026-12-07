@@ -6906,6 +6906,8 @@ def prepare_http_state_restore(root,credentials):
         if not isinstance(value,dict) or not all(isinstance(item,dict) for item in value.values()):
             raise ValueError('The HTTP state in %s cannot be restored: its %s are not a map of records; '
                              'nothing was changed'%(source_json,key))
+    import interview_links
+    interview_links.validate_maintenance(document)
     return document
 
 def restore_http_state(root, named=None, credentials='keep', now=None):
@@ -6934,6 +6936,7 @@ def _restore_http_state(root, named=None, credentials='keep', now=None):
     (test_agent_self_check, test_coordinator_notes, test_handover_note); the command line has no
     default and refuses to run without a choice (``restore-new``'s own check, before anything is made).
     """
+    import interview_links
     backups=root/'backups'
     document=prepare_http_state_restore(root,credentials)
     when,how,disagreement=http_state_backup_time(root)
@@ -6954,6 +6957,7 @@ def _restore_http_state(root, named=None, credentials='keep', now=None):
     revoked_before=sum(1 for record in stored.values() if record.get('revoked'))
     if credentials=='revoke':
         for record in stored.values():record['revoked']=True
+    interviews=interview_links.revoke_unfinished(document,now=now,revoke_credentials=credentials=='revoke')
     live,origin=resolve_http_state_path(root,named)
     if live is None:
         # The disaster this restores from is exactly the live file being GONE, so the
@@ -6975,7 +6979,8 @@ def _restore_http_state(root, named=None, credentials='keep', now=None):
     aside=keep_live_http_state(live,records_live)
     try:
         return _write_restored_http_state(root,live,records,records_live,document,aside,changes,degraded,
-                                          when,how,disagreement,now,sessions,stored,revoked_before,unused,credentials)
+                                          when,how,disagreement,now,sessions,stored,revoked_before,unused,credentials,
+                                          interviews)
     except BaseException as error:
         # The notice of restore-new names the copies kept and what was written (r3, review N4, N5).
         error.http_state_kept=aside
@@ -6992,7 +6997,7 @@ def http_state_recorded_degraded(root):
     return None
 
 def _write_restored_http_state(root,live,records,records_live,document,aside,changes,degraded,
-                               when,how,disagreement,now,sessions,stored,revoked_before,unused,credentials):
+                               when,how,disagreement,now,sessions,stored,revoked_before,unused,credentials,interviews):
     import shutil
     import tempfile
     handle,temp=tempfile.mkstemp(dir=str(live.parent),prefix='.http-state-restore-')
@@ -7047,12 +7052,46 @@ def _write_restored_http_state(root,live,records,records_live,document,aside,cha
                      'revoked in the backup and stay revoked); credentials issued after that time are not in it.'
                      %(stamp,revoked_before,len(stored)))
     if unused:lines.append('Unused password-reset values in it were revoked (%d).'%len(unused))
+    if interviews['links']:
+        lines.append('Unfinished interview links revoked: %s.'%', '.join(interviews['links']))
+    if interviews['credentials']:
+        lines.append('Fenced credentials revoked: %s.'%', '.join(interviews['credentials']))
     lines.append('Passwords changed since %s UTC are back to their values at that time.'%stamp)
     lines.extend(changes)
     if aside:
         lines.append('The live HTTP state it replaced was kept as %s (mode 0600). These copies hold password and '
                      'credential hashes: delete them once the restore is verified.'%', '.join(map(str,aside)))
     return '\n'.join(lines)
+
+def interview_link_maintenance(root,named,action,*,reason=None,now=None):
+    """Perform an interview state migration under the stopped office's lock."""
+    import interview_links
+    from http_auth import SCHEMA_VERSION
+    if action=='revoke-unfinished' and reason!='upgrade after rollback':
+        raise ValueError('revoke-unfinished requires --reason "upgrade after rollback"')
+    if action not in ('prepare-downgrade','revoke-unfinished') or (action=='prepare-downgrade' and reason is not None):
+        raise ValueError('Choose prepare-downgrade or revoke-unfinished with its rollback reason')
+    with signal_termination_guard():
+        lock=office_service_lock(root)
+        try:
+            live,_origin=resolve_http_state_path(root,named,strict=True)
+            if live is None or not live.is_file() or live.is_symlink():
+                raise ValueError('An existing regular HTTP state file is required. Nothing was changed.')
+            refuse_running_http_service(root,live,again='')
+            document=record_json.loads(read_regular_text(live))
+            if not isinstance(document,dict) or document.get('schema_version')!=SCHEMA_VERSION:
+                raise ValueError('The file is not a supported HTTP state document. Nothing was changed.')
+            if action=='prepare-downgrade':
+                result=interview_links.prepare_downgrade(document)
+            else:
+                result=interview_links.revoke_unfinished(document,now=time.time() if now is None else now,
+                                                          reason=interview_links.ROLLBACK)
+            if any(result.values()):
+                refuse_running_http_service(root,live,again='')
+                atomic_private_write(live,json.dumps(document,ensure_ascii=False,indent=2)+'\n')
+            return result
+        finally:
+            os.close(lock)
 
 def http_state_changes(live,document):
     """Sentences naming what the restore changes in the live state (kittrial-5bb.500 r2, review R3, R4).
@@ -11810,6 +11849,10 @@ def _main():
                    help='the namespace the web service was started with (its --actor-namespace): a credential named '
                         'under it is listed as refused too. Without it only http is judged')
     a.add_argument('--state',required=True,help='the web service state document (the --state of http_service.py)')
+    a=sub.add_parser('interview-links',allow_abbrev=False,help='prepare interview web state for a stopped-office rollback or re-upgrade')
+    a.add_argument('action',choices=('prepare-downgrade','revoke-unfinished'))
+    a.add_argument('--http-state')
+    a.add_argument('--reason')
     a=sub.add_parser('record-store')
     a.add_argument('--state',required=True,
                    help='the HTTP service state document (its --state); the record store is '
@@ -11863,7 +11906,9 @@ def _main():
             try:refuse_http_actor(value,False)
             except ValueError as error:raise ValueError('Invalid operator identity: %s'%error) from None
     root=root_path(args.root)
-    if args.command=='install':install(root,args.port,args.unit)
+    if args.command=='interview-links':
+        print(json.dumps(interview_link_maintenance(root,args.http_state,args.action,reason=args.reason),sort_keys=True))
+    elif args.command=='install':install(root,args.port,args.unit)
     elif args.command=='add-project':add_project(root,args.project)
     elif args.command=='finish-project':
         import project_creation
