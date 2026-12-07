@@ -218,45 +218,91 @@ project, whatever task it was posted on.
 
 **The command, once per pass, before picking the next task:** `waiting --on-me --json`
 (run with the project bound, like every client read). It lists what waits on the actor
-asking. A program manager who is not that actor reads the same project-wide set
-addressed to the coordinator role with `waiting --role coordinator --json`. Both are
-plain reads; neither writes.
+asking - and, since kittrial-5bb.644, exactly what is addressed to that actor. A
+question addressed to the coordinator role reaches whoever may answer it (an SSH
+operator, a membership coordinator). A question addressed to the reviewer or the user
+role reaches only that role's addressees: a named pending reviewer; for a question
+waiting on the user, the owner of the lane that waits (the `lane_owners` entry of the
+escalation config, an HTTP project owner, or the owner of an owned agent) - not an
+operator or a membership coordinator as such; on SSH a lane with no `lane_owners` entry
+has no user addressee at all, so map every lane. **A coordinator who holds several roles
+reads `waiting --all --json`** for every open wait in the project (the broad authority
+reading), or `waiting --role reviewer --json` or `--role user --json` for one role;
+`--on-me` is the narrow list of what is yours. A program manager who is not that actor
+reads the project-wide set addressed to the coordinator role with `waiting --role
+coordinator --json`. All of these are plain reads; none writes.
+
+**What opens a wait.** A holder checkpoint question (`source` `checkpoint`), a
+declared wait (`lane-state-v1`), a delivered contribution
+(`delivery-awaiting-review`), a named review ask (`review-request`), approved work
+(`delivery-awaiting-integration`) - and, since kittrial-5bb.644, **a question asked
+only in a free-text comment** (`question-comment`): a holder comment whose first line
+is a question marker. The marker is `Question`, `Questions` or `Q`, then `for` or
+`to` and the addressee, then a colon - `Question for the coordinator:`, `Questions to
+the reviewer:`, `Q to user:`, `Question to session-…:` - or the bare `Question:`,
+`Questions:` or `Q:`, which addresses the coordinator; the match ignores case.
+`Question about …`, `Questionnaire:` and `Q&A:` are prose, a marker below the first
+line is prose, and a coordinator's own `Question:` is not a holder question. No
+checkpoint is needed; `origin_id` names the comment. Ask lanes to carry questions in
+their checkpoint's `open_items` still, because that is what `brief` and the lanes board
+read; a plain question is no longer a miss, though only `waiting` lists it.
 
 Each item's columns: `task` (the id - open it with `brief TASK`), `waiting_on` (the
-role or actor the question is addressed to; `waiting_on_name` spells a person),
+role or actor the question is addressed to; `waiting_on_name` spells a person;
+`named_reviewers` names the pending reviewers of a delivery or a review ask),
 `started_at` (the **since**: when the question was posted - there is no separately
 named `since` key; `age_seconds` is the same moment as an age), `expect_by` (when an
 answer was promised; 4 h after the question unless the checkpoint declared one,
-capped at 72 h), `overdue` (past `expect_by`), `source` (`checkpoint` a holder
-checkpoint question, `lane-state-v1` a declared wait, `delivery-awaiting-review` a
-delivered contribution, `review-request` a named review ask,
-`delivery-awaiting-integration` approved work), `lane` (the holder's lane), and
-`latest_checkpoint` (the checkpoint to read). Questions the coordinator acknowledged
-with a plain "Received" stay listed until a verdict-led comment (VERIFIED, APPROVE,
-REQUEST CHANGES, REVISE, DECLINED, PARKED) clears them; a worker re-posting the same
-question does not reset `started_at`, so the age is from the first time it was asked.
-The read shows 50 items by default - a busy project already reaches that - so pass
-`--limit 200` or follow `next_offset` for another page. The `--role coordinator` form
-lists what the role is addressed with; it omits waits addressed to a named actor
-directly, and it does not carry the quiet lanes that `--on-me` adds.
+capped at 72 h), `overdue` (past `expect_by`), `source`, `lane` (the holder's lane),
+`latest_checkpoint` (the checkpoint to read) and `warnings`. Questions the
+coordinator acknowledged with a plain "Received" stay listed until a verdict-led
+comment (VERIFIED, APPROVE, REQUEST CHANGES, REVISE, DECLINED, PARKED, ANSWER)
+clears them. A worker re-posting the same question continues the same wait, so
+`started_at` and the age are from the first time it was asked; a question asked after
+a verdict opens a new one. The read shows 50 items by default - a busy project
+already reaches that - so pass `--limit 200` or follow `next_offset` for another
+page. The `--role coordinator` form lists what the role is addressed with; it omits
+waits addressed to a named actor directly, and it does not carry the quiet lanes that
+`--on-me` adds.
 
-Limits of the sweep, pinned in `tests/test_waiting_lane_questions.py`. **A question
-asked only in a free-text comment, with no checkpoint, is not listed** - the list is
-built from checkpoints, lane states and review records, and nothing scans plain
-comments; ask lanes to carry questions in their checkpoint's `open_items`. **Role
-addressing over-includes for whoever holds several roles:** a listed
-operator-coordinator also sees questions addressed to the reviewer and user roles,
-and a membership coordinator also sees reviewer-addressed ones (the coordinator
-membership carries approval); only the user role stays out of a membership
-coordinator's `--on-me`. Over-inclusion, not a miss - the list is noisier than the
-addressing implies. **A closed task drops out** of the list even if its question was
-never answered, while a question on a task idle for weeks stays listed - there is no
-age-out - and so does one on a "files only" carrier task. **A damaged timestamp does
-not become a null-`since` row:** a checkpoint comment whose timestamp cannot be
-parsed fails the whole read, and a delivery record with one is dropped from the list
-entirely. When a row does list with `started_at` null it carries
-`timestamp_unparseable` true - flagged, not silent; treat any of these as data to
-repair, not as quiet.
+**What ends a wait.** A task in a terminal status - `closed`, `done`, `deferred`,
+`cancelled` or `tombstone` (the escalation config's `terminal_statuses` may add
+statuses; `closed` is always one) - has no open wait and no quiet lane; its
+unanswered question counts in `waiting --metrics` as closed unanswered and the list
+shows nothing, so close finished work. A passed integration ends a wait declared
+before it (nobody has to answer a question about work that is done); a wait declared
+again after it stays, with its first since. The exact label `no-wait` on a task opts
+it out of open waits and of the quiet lane: a coordinator sets it on a task whose
+waiting should page nobody (a carrier, or a question answered out of band), its
+trailing wait ends `superseded` in the metrics, and the reads count it in
+`no_wait_count` (`no_wait_tasks` with `--json`). Near-misses such as `no wait`,
+`No-Wait` or `no-waiting` do not count.
+
+**Age.** The list itself has no age-out; only `expect_by` is capped. A wait older
+than 14 days, or one whose start does not parse, leaves `items` for the `stale` group.
+That group is still served, oldest first (a start that does not parse first), with its
+own page (`stale_count`, `stale_next_offset` and `--stale-offset N`). `total` counts
+the fresh list only. `--max-age HOURS` (1 to 8760) drops waits older than the bound from both
+groups and counts them in `aged_out_count`; the escalation config's
+`waiting_max_age_hours` sets that bound by default, and `max_age_hours` in the reply
+names the bound in effect (null when none).
+
+**A damaged timestamp is flagged, never dropped, and never fails the read**
+(kittrial-5bb.644). A task whose history does not parse strictly - a comment whose
+`created_at` is blank or malformed, a comment without an `id` - is read tolerantly
+and listed: its wait or quiet-lane record carries `waits-unreadable` in `warnings`
+with `waits_unreadable_reason` (the same reason the lanes board shows), and the read
+reports the task in `unreadable_tasks` (`task`, `lane`, `actor`, `reason`;
+`unreadable_tasks_count`). No verdict is matched over a damaged history, so read such
+a wait as possibly answered already. A wait whose start does not parse is listed with
+`started_at` null and `timestamp_unparseable` true, in the `stale` group. A delivered
+contribution whose review record carries a blank native stamp keeps a
+fail-visible wait on the reviewer flagged `review_history_damaged`; operator
+reconciliation (`admin.py void-record`) is the remedy. Only a task that cannot be
+read even tolerantly is dropped, and then it is reported in `unreadable`
+(kittrial-5bb.613). Treat any of these as data to repair, not as quiet.
+
+The rules of the sweep are pinned in `tests/test_waiting_lane_questions.py`.
 
 ## How to reach a worker
 

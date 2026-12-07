@@ -425,6 +425,36 @@ class WaitingWebPageNodeTests(unittest.TestCase):
         self.assertIn('Partial', obs['homeUnreadablePanelText'])
         self.assertNotIn('Snooze history', obs['homeUnreadablePanelText'])
 
+        # kittrial-5bb.644 DOM checks (block 10): stale group + pager, flagged-task advisory, damage chips,
+        # no-wait ids, age-bound banner; My work lists the stale wait with stale and flagged chips.
+        self.assertEqual(1, obs['staleSectionCount'])
+        self.assertEqual('2 stale', obs['staleChipText'])
+        self.assertEqual(['alpha-9'], obs['staleRowTasks'])
+        self.assertIn('1 of 2', obs['stalePagerText'])
+        self.assertEqual(1, obs['staleCursorSent'])
+        self.assertEqual(['alpha-1', 'alpha-2'], obs['flaggedPageOpenRowTasks'])
+        self.assertIn('does not parse', obs['unreadableHistoryBannerText'])
+        self.assertIn('no verdict was scanned', obs['unreadableHistoryBannerText'])
+        self.assertEqual(1, obs['unreadableHistorySectionCount'])
+        self.assertEqual(['alpha-1'], obs['unreadableHistoryTaskIds'])
+        self.assertEqual(['#/p/alpha/t/alpha-1'], obs['unreadableHistoryLinks'])
+        self.assertIn('Lane A', obs['unreadableHistoryText'])
+        self.assertIn('created_at is not ISO-8601', obs['unreadableHistoryText'])
+        self.assertEqual(1, obs['flaggedChipCount'])
+        self.assertEqual(1, obs['damagedChipCount'])
+        self.assertEqual('alpha-1 comment c-1: created_at is not ISO-8601', obs['reasonNodeText'])
+        self.assertEqual('1 flagged', obs['unreadableTasksChipText'])
+        self.assertEqual(1, obs['noWaitSectionCount'])
+        self.assertEqual(2, obs['noWaitChipCount'])  # the summary chip and the fold's count
+        self.assertEqual(['alpha-n1', 'alpha-n2'], obs['noWaitLinks'])
+        self.assertIn('older than 2400 h', obs['maxAgeBannerText'])
+        self.assertIn('3 wait(s)', obs['maxAgeBannerText'])
+        self.assertTrue(obs['homeStaleHasPanel'])
+        self.assertEqual('1 stale', obs['homeStaleChipText'])
+        self.assertEqual('1 flagged', obs['homeFlaggedChipText'])
+        self.assertEqual(['alpha-9'], obs['homeStaleRowTasks'])
+        self.assertIn('no verdict was scanned', obs['homeStaleText'])
+
 
 class Slice2R8HttpCounterexampleTests(_WaitingHttpBase):
     """Counterexamples for items 1 (fail-visible summaries), 2 (one-lock authorize+write),
@@ -915,26 +945,39 @@ class Slice2R10HttpCounterexampleTests(_WaitingHttpBase):
 
     def test_r12_must1_http_metrics_drops_per_task_unreadable_records_and_keeps_count(self):
         """codexrev r11 MUST 1 (http-metrics-schema): GET /waiting/metrics projects an explicit
-        aggregate schema carrying unreadable_count and zero per-task unreadable details."""
+        aggregate schema carrying unreadable_count and zero per-task unreadable details.
+
+        kittrial-5bb.644 H2a: a task whose history does not parse strictly is no longer dropped;
+        it is read tolerantly and counted in ``unreadable_tasks_count`` (``unreadable_count``
+        stays the count of rows dropped even tolerantly, here 0). The metrics carry neither
+        per-task list."""
         bad_tid = self._seed_only_unreadable_task()
         met = self.request('GET', f'/v1/projects/{self.project}/waiting/metrics?days=14', token=self.carl)
         self.assertEqual(200, met.status, met.data)
-        self.assertEqual(1, met.data.get('unreadable_count'), met.data)
+        self.assertEqual(0, met.data.get('unreadable_count'), met.data)
+        self.assertEqual(1, met.data.get('unreadable_tasks_count'), met.data)
         self.assertNotIn('unreadable', met.data, 'HTTP metrics must not expose per-task unreadable records')
+        self.assertNotIn('unreadable_tasks', met.data, 'HTTP metrics must not expose per-task tolerantly-read records')
         self.assertEqual(
             {'schema_version', 'scope', 'days', 'computed_at', 'by_target', 'by_actor',
-             'by_target_omitted', 'by_actor_omitted', 'truncated', 'unreadable_count'},
+             'by_target_omitted', 'by_actor_omitted', 'truncated', 'unreadable_count',
+             'unreadable_tasks_count'},
             set(met.data.keys()),
         )
         blob = json.dumps(met.data)
         for forbidden in (bad_tid, 'SECRET_UNREADABLE_TITLE_598R12', 'waits_unreadable_reason', 'created_at is not ISO-8601'):
             self.assertNotIn(forbidden, blob)
 
-        # Scoped waiting list still surfaces the unreadable task to authorized callers
+        # Scoped waiting list still surfaces the damaged task to authorized callers: LISTED
+        # (its start does not parse, so in the stale group) and flagged, with the read-level
+        # advisory naming it; nothing is dropped.
         lst = self.request('GET', f'/v1/projects/{self.project}/waiting', token=self.cora)
         self.assertEqual(200, lst.status, lst.data)
-        self.assertEqual(1, lst.data.get('unreadable_count'))
-        self.assertEqual([bad_tid], [u['task'] for u in lst.data.get('unreadable', [])])
+        self.assertEqual((lst.data.get('unreadable_count'), lst.data.get('unreadable_tasks_count')), (0, 1))
+        self.assertEqual([], lst.data.get('unreadable', []))
+        self.assertEqual([bad_tid], [u['task'] for u in lst.data.get('unreadable_tasks', [])])
+        self.assertEqual([bad_tid], [w['task'] for w in lst.data.get('stale', [])])
+        self.assertEqual(['waits-unreadable'], lst.data['stale'][0].get('warnings'))
 
     def test_r12_must2_project_and_me_work_summaries_carry_unreadable_count_and_partial(self):
         """codexrev r11 MUST 2 (partial-coverage-in-ui): project overdue_escalations and /me/work
@@ -957,13 +1000,16 @@ class Slice2R10HttpCounterexampleTests(_WaitingHttpBase):
         self.assertEqual(0, woy_clean['unreadable_count'])
         self.assertFalse(woy_clean['partial'])
 
-        # Case B: 1 unreadable task and 0 known waits -> unreadable_count=1, partial=True, no snooze journal error
+        # Case B (kittrial-5bb.644 H2a): 1 damaged task and 0 known waits -> the task is read
+        # tolerantly and LISTED (unreadable_count=0, unreadable_tasks_count=1, its wait in the
+        # stale group because the start does not parse), partial=True, no snooze journal error.
         self._seed_only_unreadable_task()
         proj_bad = self.request('GET', f'/v1/projects/{self.project}', token=self.cora)
         self.assertEqual(200, proj_bad.status, proj_bad.data)
         oe_bad = proj_bad.data['overdue_escalations']
         self.assertEqual(0, oe_bad['total'])
-        self.assertEqual(1, oe_bad['unreadable_count'])
+        self.assertEqual((oe_bad['unreadable_count'], oe_bad['unreadable_tasks_count']), (0, 1))
+        self.assertEqual(1, oe_bad['stale_count'])
         self.assertTrue(oe_bad['partial'])
         self.assertNotIn('snooze_journal_incomplete', oe_bad)
         self.assertNotIn('snooze_journal_damaged_count', oe_bad)
@@ -972,7 +1018,9 @@ class Slice2R10HttpCounterexampleTests(_WaitingHttpBase):
         self.assertEqual(200, me_bad.status, me_bad.data)
         woy_bad = me_bad.data['waiting_on_you']
         self.assertEqual(0, woy_bad['total'])
-        self.assertEqual(1, woy_bad['unreadable_count'])
+        self.assertEqual((woy_bad['unreadable_count'], woy_bad['unreadable_tasks_count']), (0, 1))
+        self.assertEqual(1, woy_bad['stale_waits_count'])
+        self.assertEqual([f'{self.project}-bad-r12'], [w['task'] for w in woy_bad['stale']])
         self.assertTrue(woy_bad['partial'])
         self.assertNotIn('snooze_journal_incomplete', woy_bad)
         self.assertNotIn('snooze_journal_damaged_count', woy_bad)

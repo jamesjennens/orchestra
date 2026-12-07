@@ -216,6 +216,7 @@ VALUE_OPTIONS = {'--owner', '--state', '--limit', '--offset', '--handoff-limit',
                  '--since', '--cursor', '--body-budget', '--ref-limit', '--ref-offset',
                  '--proposal-limit', '--proposal-offset', '--capability-limit', '--capability-offset',
                  '--recent', '--last', '--kind', '--role', '--silent-hours', '--silent-limit', '--silent-offset', '--days',
+                 '--stale-offset', '--max-age',
                  '--until', '--reason', '--episode', '--request-id'}
 
 #: At most this many request ids are named per work item (a review record holds at most 20 items).
@@ -545,7 +546,7 @@ def help_payload(action='work'):
                    '[--since-checkpoint | --since-my-checkpoint] [--kind comment|event] [--cursor TOKEN] '
                    '[--body-budget BYTES]',
         'checkpoint': 'checkpoint TASK --file checkpoint.json [--json] | checkpoint TASK --provenance | checkpoint TASK --verify | checkpoint TASK --latest [--provenance] | checkpoint TASK --directions [--offset N] [--limit N]',
-        'waiting': 'waiting [--on-me | --all | --role ROLE] [--silent-hours N] [--limit N] [--offset N] [--silent-limit N] [--silent-offset N] [--json] | waiting --metrics [--days N] [--json] | waiting snooze TASK --until ISO8601 --reason TEXT [--episode ID] [--request-id ID] [--json]',
+        'waiting': 'waiting [--on-me | --all | --role ROLE] [--silent-hours N] [--limit N] [--offset N] [--silent-limit N] [--silent-offset N] [--stale-offset N] [--max-age N] [--json] | waiting --metrics [--days N] [--json] | waiting snooze TASK --until ISO8601 --reason TEXT [--episode ID] [--request-id ID] [--json]',
     }
     payload = {'schema_version': 1, 'contract': CONTRACT_VERSION, 'command': action,
                'usage': usage.get(action, action),
@@ -820,7 +821,7 @@ def help_options(action):
         ]
     if action == 'waiting':
         return [
-            {'flag': '--on-me', 'description': 'show waits addressed to your actor or any live role you hold (plus silent lanes if you coordinate or own them)'},
+            {'flag': '--on-me', 'description': 'show the waits addressed to you exactly (your actor, a reviewer name on a pending request, or a live role you hold) (plus silent lanes if you coordinate or own them); --role or --all for the broader authority view'},
             {'flag': '--all', 'description': 'show all open waits and silent lanes in scope (oldest first)'},
             {'flag': '--role ROLE', 'description': 'filter waits by waited-on role or actor id'},
             {'flag': '--silent-hours N', 'description': 'silent-lane inactivity threshold in hours 1..168 (default 4)'},
@@ -830,6 +831,8 @@ def help_options(action):
             {'flag': '--offset N', 'description': 'waits page offset >= 0 (default 0)'},
             {'flag': '--silent-limit N', 'description': 'silent lanes per page 1..200 (defaults to --limit)'},
             {'flag': '--silent-offset N', 'description': 'silent lanes page offset >= 0 (default 0)'},
+            {'flag': '--stale-offset N', 'description': 'stale waits page offset >= 0 (default 0): a wait older than 14 days, or without a readable start, is listed under stale, oldest first, not in items'},
+            {'flag': '--max-age N', 'description': 'list only waits at most N hours old (1..8760); older waits are dropped and counted in aged_out_count. Default: the waiting_max_age_hours config value, else no bound'},
             {'flag': '--request-id ID', 'description': 'idempotency key for waiting snooze retries (requires a principal-bound SSH key)'},
             *common,
         ]
