@@ -12197,8 +12197,11 @@ class ApiHandler(BaseHTTPRequestHandler):
         #: /v1/agents/me/next use, so an empty wait under 'assigned' carries the
         #: sentence saying who hands work out instead of looking idle.
         claiming_modes = {}
+        # kittrial-5bb.207 (MUST-2): the projects this pass's decision phase found readable, archived ones excluded:
+        # the one eligible set every reader of the pass uses, never a fresh check of its own.
+        readable = self._wait_eligible(CAP_READ)
         for project_id in agent.get('projects') or []:
-            if not self._agent_may_read(ctx.principal, project_id):
+            if project_id not in readable:
                 continue
             claiming_modes[project_id] = self._claiming_mode(project_id)
             # The guidance acknowledgement is a move row too (kittrial-5bb.325), so a web
@@ -12288,7 +12291,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                 project_rows))
         if warnings:
             view['warnings'] = warnings
-        self._fold_notes(view, self._notes_waking(ctx.principal), since)
+        self._fold_notes(view, self._notes_waking(ctx.principal, projects=self._wait_notes()), since)
         view['agent'] = agent.get('id')
         view['generated_at'] = now_iso(self.service._now())
         view['manual_cadence'] = ('Read this route again to see a change; it never blocks, '
@@ -12464,17 +12467,12 @@ class ApiHandler(BaseHTTPRequestHandler):
                 pass
 
     def _coordinator_pass(self, ctx, agent, idle_minutes, comments, since):
-        """One read of the coordinator wait: the grant is judged afresh for every project."""
+        """One read of the coordinator wait: the grant is judged afresh for every pass, by the pass's decision phase.
+
+        kittrial-5bb.207 (MUST-2): the projects are the phase's eligible set with the coordinate capability (archived
+        ones excluded), the same set the binding records, never a separate check."""
         import waiting
-        projects = []
-        for project_id in sorted(set(agent.get('projects') or [])):
-            try:
-                self.service.check_authority(ctx.principal, project_id, CAP_COORDINATE)
-            except HttpError as error:
-                if error.status not in (403, 404):
-                    raise
-                continue
-            projects.append(project_id)
+        projects = sorted(self._wait_eligible(CAP_COORDINATE))
         if not projects:
             raise forbidden('A current project coordinator grant is required for coordinator wait')
         if not hasattr(self.backend, 'coordinator_wait'):
@@ -12502,7 +12500,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         view['projects'] = projects
         view['agent'] = agent.get('id')
         view['generated_at'] = now_iso(self.service._now())
-        self._fold_notes(view, self._notes_waking(ctx.principal), since)
+        self._fold_notes(view, self._notes_waking(ctx.principal, projects=self._wait_notes()), since)
         if since is not None:
             view['changed'] = since != view['fingerprint']
         view['manual_cadence'] = ('Read this route again with form=coordinator and since=FINGERPRINT; '
@@ -12511,12 +12509,27 @@ class ApiHandler(BaseHTTPRequestHandler):
         return view
 
     # -- coordinator notes (kittrial-5bb.447) ---------------------------------------------------------------------
-    def _notes_waking(self, principal, moment=None):
-        """The unsettled notes to the projects where this agent's coordinator grant has effect (none for a person)."""
+    def _notes_waking(self, principal, moment=None, projects=None):
+        """The unsettled notes to the projects where this agent's coordinator grant has effect (none for a person).
+
+        ``projects`` (kittrial-5bb.207, MUST-2): the wait's note set N from its decision phase, used as it is."""
         if principal is None or principal.via != 'credential' or not principal.agent_id:
             return []
-        projects, _more = self.service.note_projects(principal, moment=moment)
-        return self.service.unsettled_notes_to(projects)
+        if projects is None:
+            projects, _more = self.service.note_projects(principal, moment=moment)
+        return self.service.unsettled_notes_to(list(projects))
+
+    def _wait_eligible(self, capability):
+        """The projects of this pass's decision phase holding ``capability`` (kittrial-5bb.207, MUST-2)."""
+        scope = self._wait_scope_at_read
+        if scope is None:
+            return set()
+        return {project for project, rights in scope[2] if any(held == capability for held, _role in rights)}
+
+    def _wait_notes(self):
+        """This pass's note set N (kittrial-5bb.207, MUST-2), empty without a decision phase."""
+        scope = self._wait_scope_at_read
+        return () if scope is None else scope[5]
 
     @staticmethod
     def _notes_marker(notes):
