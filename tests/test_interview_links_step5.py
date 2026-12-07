@@ -1,0 +1,45 @@
+"""The member's hand-run interview through HTTP."""
+from unittest.mock import patch
+
+import interview_links
+from test_interview_links_guest import GuestCase
+
+
+class HandInterviewTests(GuestCase):
+    def test_g21_a_member_question_reaches_the_guest_and_uses_the_members_own_identity(self):
+        made = self.create()
+        answer, cookie, _headers = self.start(made)
+        path = '/v1/projects/north/interviews/' + made['interview']['id'] + '/posts'
+        body = {'kind': 'question', 'text': 'What should change?'}
+        self.assertEqual(403, self.call('POST', path, body, self.carl, key='web-hand-denied')[0])
+        code, posted = self.call('POST', path, body, self.cora, key='web-hand-first')
+        self.assertEqual(201, code, posted)
+        self.assertEqual(self.ids['cora'], posted['line']['author']['id'])
+        self.assertEqual(200, self.call('POST', path, body, self.cora, key='web-hand-first')[0])
+        self.assertEqual(409, self.call('POST', path, body, self.cora, key='web-hand-second')[0])
+        self.assertEqual(body['text'], self.me(made, cookie.value)[1]['open_question']['text'])
+        status, written, _ = self.write(made, cookie.value, 'answer', {'text': 'The handover.',
+                                        'operation_id': 'guest-answer'}, csrf=answer['csrf'])
+        self.assertEqual(200, status, written)
+        self.assertEqual('The handover.', written['line']['text'])
+        self.assertEqual('guest', written['line']['author']['role'])
+
+    def test_a_hand_question_respects_the_switch_and_refuses_other_kinds(self):
+        made = self.create()
+        path = '/v1/projects/north/interviews/' + made['interview']['id'] + '/posts'
+        self.assertEqual(422, self.call('POST', path, {'kind': 'answer', 'text': 'Question?'},
+                                        self.cora, key='not-a-question')[0])
+        self.backend.interview_links_enabled = False
+        self.assertEqual(403, self.call('POST', path, {'kind': 'question', 'text': 'Question?'},
+                                        self.cora, key='interviews-off')[0])
+
+    def test_guest_post_takes_the_outer_lock_after_its_cookie_and_csrf_checks(self):
+        made = self.create()
+        answer, cookie, _ = self.start(made)
+        with patch.object(interview_links, 'interview_lock', wraps=interview_links.interview_lock) as lock:
+            self.assertEqual(403, self.write(made, cookie.value, 'pause', {'operation_id': 'op-lock-check'},
+                                            csrf='different')[0])
+            lock.assert_not_called()
+            self.assertEqual(200, self.write(made, cookie.value, 'pause', {'operation_id': 'op-lock-check'},
+                                            csrf=answer['csrf'])[0])
+            self.assertEqual(1, lock.call_count)

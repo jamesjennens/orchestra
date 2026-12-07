@@ -51,6 +51,67 @@ class StepFourTests(GuestCase):
         self.assertEqual([], writes)
         self.assertEqual(original, self.record(made))
 
+    def test_installation_view_interval_uses_the_checked_setting(self):
+        settings = {'interview_rate_limits': {'view_interval_seconds': 7}}
+        self.backend.get_interview_rate_limits = lambda: admin.interview_rate_limits(self.tmp, doc=settings)
+        made = self.create(check_code=False)
+        self.assertEqual(200, self.view(made)[0])
+        limited = self.view(made)
+        self.assertEqual(429, limited[0])
+        self.assertEqual(['7'], limited[2]['retry-after'])
+        warnings = []
+        settings['interview_rate_limits']['view_interval_seconds'] = False
+        self.assertEqual({}, admin.interview_rate_limits(self.tmp, doc=settings, warnings=warnings))
+        self.assertEqual(1, len(warnings))
+
+    def test_a_day_old_pause_is_noticed_without_exposing_any_answer(self):
+        made = self.create()
+        answer, cookie, _ = self.start(made)
+        self.assertEqual(200, self.write(made, cookie.value, 'pause', {'operation_id': 'op-pause-day'},
+                                        csrf=answer['csrf'])[0])
+        path = '/v1/projects/north/interviews/' + made['interview']['id']
+        near = self.call('GET', path, token=self.cora)[1]
+        self.assertNotIn('paused', [item['kind'] for item in near['notices']])
+        self.clock.advance(86401)
+        inviter = self.session('cora', 'cora-password-1')
+        status, later = self.call('GET', path, token=inviter)
+        self.assertEqual(200, status, later)
+        self.assertIn('paused', [item['kind'] for item in later['notices']])
+
+    def test_view_address_budget_counts_valid_views_without_spending_another_address_slot(self):
+        made = self.create(check_code=False)
+        for _ in range(60):
+            self.assertEqual(200, self.view(made)[0])
+            self.clock.advance(3)
+        limited = self.view(made)
+        self.assertEqual(429, limited[0])
+        self.assertEqual(['3420'], limited[2]['retry-after'])
+        self.assertEqual(200, self.view(made, source='203.0.114.5')[0])
+
+    def test_answer_and_skip_share_a_write_budget_and_pause_counts_towards_the_cap(self):
+        made = self.create(check_code=False)
+        answer, cookie, _ = self.start(made)
+        csrf = answer['csrf']
+        self.question(made, 'First question?', 'op-question-one')
+        body = {'text': 'The handover.', 'operation_id': 'op-answer-one'}
+        self.assertEqual(200, self.write(made, cookie.value, 'answer', body, csrf=csrf)[0])
+        self.question(made, 'Second question?', 'op-question-two')
+        skip = {'operation_id': 'op-second-skip'}
+        limited = self.write(made, cookie.value, 'skip', skip, csrf=csrf)
+        self.assertEqual(429, limited[0])
+        self.assertEqual(['2'], limited[2]['retry-after'])
+        self.assertTrue(self.write(made, cookie.value, 'answer', body, csrf=csrf)[1]['replayed'])
+        with patch.object(interview_links, 'GUEST_WRITE_LIMIT', 3):
+            self.clock.advance(2)
+            self.assertEqual(200, self.write(made, cookie.value, 'skip', skip, csrf=csrf)[0])
+            self.clock.advance(2)
+            self.assertEqual(200, self.write(made, cookie.value, 'pause', {'operation_id': 'op-pause'}, csrf=csrf)[0])
+            self.question(made, 'Third question?', 'op-question-three')
+            self.clock.advance(2)
+            self.assertEqual(409, self.write(made, cookie.value, 'skip', {'operation_id': 'op-third-skip'}, csrf=csrf)[0])
+        self.assertEqual(['question', 'answer', 'question', 'skip', 'pause', 'question'],
+                         [line['kind'] for line in self.lines(made)])
+
     def test_guest_read_budget_belongs_to_the_session_and_saves_nothing(self):
         first = self.create()
         second = self.create(label='Other link')
@@ -86,6 +147,26 @@ class StepFourTests(GuestCase):
         refused = [notice for notice in answer['notices'] if notice['kind'] == 'refused_bind']
         self.assertEqual([4], [notice['count'] for notice in refused])
         self.assertEqual(403, self.call('GET', path, token=self.vera)[0])
+
+    def test_a1_coalesces_a_thousand_guest_events_and_saves_once_per_hour(self):
+        made = self.create()
+        self.start(made)
+        record = self.record(made)
+        with self.counting() as writes, self.store.lock:
+            for kind in ('bind_refused', 'wrong_code'):
+                for _ in range(1000):
+                    interview_links._guest_audit(self.service, record, kind, 'test-request', persist=True)
+            self.assertEqual([1, 1], writes)
+            self.clock.advance(3600)
+            for kind in ('bind_refused', 'wrong_code'):
+                interview_links._guest_audit(self.service, record, kind, 'test-request', persist=True)
+        self.assertEqual([1, 1, 1, 1], writes)
+        for kind in ('bind_refused', 'wrong_code'):
+            events = self.audit('interviews.' + kind)
+            self.assertEqual(2, len(events))
+            self.assertEqual([999, 0], [event['repeats_omitted'] for event in events])
+            self.assertNotIn(made['token'], json.dumps(events))
+            self.assertNotIn(made['check_code'], json.dumps(events))
 
     def test_restore_ends_unfinished_links_and_clears_guest_material(self):
         pending = self.create()

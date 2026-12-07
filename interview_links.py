@@ -34,6 +34,7 @@ import math
 import re
 import secrets
 import shutil
+from contextlib import contextmanager
 from datetime import datetime
 
 import interview_store
@@ -436,7 +437,7 @@ def interview_lock(folder, interview_id):
     from http_authority import file_lock
 
     try:
-        path = interview_store.interview_dir(folder, interview_id) / '.item-decisions.lock'
+        path = interview_store.interview_dir(folder, interview_id) / interview_store.LOCK
     except interview_store.Refusal as error:
         raise _refused(error) from None
     if path.is_symlink():
@@ -965,6 +966,7 @@ def _notices(service, record, enabled, interview=None, lines=()):
     if lines and _paused(lines) and interview is not None:
         paused_at = datetime.fromisoformat(lines[-1]['created_at'].replace('Z', '+00:00')).timestamp()
         if service._now() - paused_at >= 24 * AUDIT_WINDOW:
+            _guest_audit(service, record, 'paused_day', None)
             output.append(notice('paused', '%s has not answered for a day.' % label))
     return output
 
@@ -1294,6 +1296,25 @@ AUDIT_WINDOW = 3600
 TRAFFIC_KEYS = 4096
 
 
+def traffic_limits(overrides=None):
+    """The S1 traffic budget defaults and the installation's optional overrides."""
+    defaults = {
+        'misses': MISS_COUNT, 'miss_window_seconds': MISS_WINDOW, 'miss_interval_seconds': MISS_INTERVAL,
+        'view_interval_seconds': VIEW_INTERVAL, 'views_per_hour': VIEW_SOURCE_LIMIT,
+        'read_interval_seconds': GUEST_READ_INTERVAL, 'write_interval_seconds': GUEST_WRITE_INTERVAL,
+        'writes_per_interview': GUEST_WRITE_LIMIT, 'forget_interval_seconds': FORGET_INTERVAL,
+    }
+    if overrides is None:
+        return defaults
+    if not isinstance(overrides, dict) or overrides.keys() - defaults.keys():
+        raise ValueError('interview_rate_limits must be an object with known limit names.')
+    for key, value in overrides.items():
+        if type(value) is not int or not 1 <= value <= 3600:
+            raise ValueError('Each interview_rate_limits value must be a whole number from 1 to 3600.')
+        defaults[key] = value
+    return defaults
+
+
 def _traffic_window(service, key, now, seconds):
     """Recent timestamps for one budget. Called with the store lock held."""
     buckets = service.__dict__.setdefault('_interview_traffic', {})
@@ -1326,39 +1347,49 @@ def _take_slots(service, *limits):
         recent.append(now)
 
 
-def _guest_attempt(service, source):
+def _guest_attempt(service, source, limits):
     """A separate, soft source budget shared by the anonymous view and bind."""
     group = address_group(source) if source else 'unknown'
     now = service._now()
-    misses = _traffic_window(service, ('miss', group), now, MISS_WINDOW)
-    if len(misses) >= MISS_COUNT:
-        last = _traffic_window(service, ('miss-pace', group), now, MISS_INTERVAL)
-        waiting = max(misses[-1], last[-1] if last else misses[-1]) + MISS_INTERVAL - now
+    misses = _traffic_window(service, ('miss', group), now, limits['miss_window_seconds'])
+    if len(misses) >= limits['misses']:
+        interval = limits['miss_interval_seconds']
+        last = _traffic_window(service, ('miss-pace', group), now, interval)
+        waiting = max(misses[-1], last[-1] if last else misses[-1]) + interval - now
         if waiting > 0:
             raise _paced(waiting)
         last.append(now)
     return group, misses
 
 
-def _guest_miss(service, misses):
+def _guest_miss(service, misses, limits):
     misses.append(service._now())
-    del misses[:-MISS_COUNT]
+    del misses[:-limits['misses']]
 
 
 def _guest_audit(service, record, kind, request_id, *, persist=False):
     """Coalesce a guest event per interview. Never put request data in the audit."""
     now = service._now()
-    recent = _traffic_window(service, ('audit', record['project'], record['interview_id'], kind),
-                             now, AUDIT_WINDOW)
-    if recent:
+    window = math.inf if kind in ('viewed', 'paused_day') else AUDIT_WINDOW
+    events = service.__dict__.setdefault('_interview_guest_audit', {})
+    key = (record['project'], record['interview_id'], kind)
+    existing = events.pop(key, None)
+    if existing is not None and 0 <= now - existing[0] < window:
+        existing[1]['repeats_omitted'] += 1
+        events[key] = existing
         return
-    recent.append(now)
+    if len(events) >= TRAFFIC_KEYS:
+        del events[next(iter(events))]
     reason = 'interview=%s link=%s' % (record['interview_id'], record['id'])
+    event = service.audit(request_id, None, 'interviews.' + kind, 'committed',
+                          project_id=record['project'], reason=reason)
+    event['repeats_omitted'] = 0
+    events[key] = (now, event)
     if persist:
-        _narrowing(service, request_id, 'interviews.' + kind, project_id=record['project'], reason=reason)
-    else:
-        service.audit(request_id, None, 'interviews.' + kind, 'committed',
-                      project_id=record['project'], reason=reason)
+        try:
+            service._save_narrowing()
+        except Exception:
+            event['outcome'] = 'committed-unsaved'
 
 
 def _remember_refused_bind(service, record):
@@ -1369,6 +1400,28 @@ def _remember_refused_bind(service, record):
         recent.append(now)
     else:
         recent[-1] = now
+
+
+def _audit_bound(service, record, request_id, change):
+    """Record the first bind of an interview per hour in the bind's own transaction."""
+    prefix = 'interview=%s ' % record['interview_id']
+    now = service._now()
+    for event in reversed(service.state['audit']):
+        if (not isinstance(event, dict) or event.get('action') != 'interviews.bound'
+                or event.get('project_id') != record['project'] or not _iso(event.get('time'))):
+            continue
+        reason = event.get('reason')
+        if not isinstance(reason, str) or not reason.startswith(prefix):
+            continue
+        when = datetime.fromisoformat(event['time'].replace('Z', '+00:00')).timestamp()
+        if 0 <= now - when < AUDIT_WINDOW:
+            repeats = event.get('repeats_omitted')
+            change.remember(event, 'repeats_omitted')
+            event['repeats_omitted'] = repeats + 1 if type(repeats) is int else 1
+            return
+    service.audit(request_id, None, 'interviews.bound', 'committed', project_id=record['project'],
+                  reason='%slink=%s from=%s/%s' % (prefix, record['id'], record['bound_from']['address_group'],
+                                                    record['bound_from']['browser_family']))
 
 
 def session_lives(idle=None, absolute=None):
@@ -1491,7 +1544,7 @@ def _by_id(service, link_id):
     raise HttpError(404, 'link_not_found', LINK_UNKNOWN)
 
 
-def public_view(service, token, *, enabled, secure, folder_of, source=None, request_id=None):
+def public_view(service, token, *, enabled, secure, folder_of, source=None, request_id=None, limits=None):
     """What the signed-out interview page shows for a token (1.3 step 2). Nothing is written (G2).
 
     The link id, its state and whether a check code is needed; the inviter's name, the label and the
@@ -1502,27 +1555,28 @@ def public_view(service, token, *, enabled, secure, folder_of, source=None, requ
     """
     if secure is not True:
         raise HttpError(403, 'https_required', HTTPS_REQUIRED)
+    limits = traffic_limits(limits)
     with service.store.lock:
-        group, misses = _guest_attempt(service, source)
+        group, misses = _guest_attempt(service, source, limits)
         try:
             _digest, record = _by_token(service, token)
         except HttpError:
-            _guest_miss(service, misses)
+            _guest_miss(service, misses, limits)
             raise
         state_now = status(service, record)
         if state_now == 'bound':
-            _take_slots(service, (('view-link', record['id']), VIEW_INTERVAL, 1),
-                        (('view-source', group), AUDIT_WINDOW, VIEW_SOURCE_LIMIT))
+            _take_slots(service, (('view-link', record['id']), limits['view_interval_seconds'], 1),
+                        (('view-source', group), AUDIT_WINDOW, limits['views_per_hour']))
             return {'link': record['id'], 'state': 'bound'}
         if state_now != 'pending':
-            _guest_miss(service, misses)
+            _guest_miss(service, misses, limits)
             if state_now == 'expired':
                 _guest_audit(service, record, 'expired', request_id)
             raise HttpError(410, 'link_ended', LINK_ENDED % (state_now, _ask(service, record)))
         if enabled is not True:
             raise _guest_off()
-        _take_slots(service, (('view-link', record['id']), VIEW_INTERVAL, 1),
-                    (('view-source', group), AUDIT_WINDOW, VIEW_SOURCE_LIMIT))
+        _take_slots(service, (('view-link', record['id']), limits['view_interval_seconds'], 1),
+                    (('view-source', group), AUDIT_WINDOW, limits['views_per_hour']))
         shown = {'link': record['id'], 'state': 'pending',
                  'check_code_needed': record['check_code_hash'] is not None}
         if not shown['check_code_needed']:
@@ -1606,7 +1660,7 @@ def _bind_answer(service, record, interview):
             'label': record['label'], 'inviter': str(_name_of(service, record['inviter']))[:ID_MAX]}
 
 
-def bind(service, payload, *, folder_of, source, user_agent, enabled, unusable, request_id):
+def bind(service, payload, *, folder_of, source, user_agent, enabled, unusable, request_id, limits=None):
     """Start the interview: the one change that makes a pending link bound (1.3 step 3, G4).
 
     Called after ``check_transport``. Under ``store.lock``, in order: the record by the token's hash
@@ -1627,12 +1681,13 @@ def bind(service, payload, *, folder_of, source, user_agent, enabled, unusable, 
         raise invalid('The check code is six digits.')
     if enabled is not True:
         raise _guest_off()
+    limits = traffic_limits(limits)
     with service.store.lock:
-        _group, misses = _guest_attempt(service, source)
+        _group, misses = _guest_attempt(service, source, limits)
         try:
             digest, record = _by_token(service, token)
         except HttpError:
-            _guest_miss(service, misses)
+            _guest_miss(service, misses, limits)
             raise
         moment = service._expiry_now()
         state_now = status(service, record, moment)
@@ -1654,12 +1709,12 @@ def bind(service, payload, *, folder_of, source, user_agent, enabled, unusable, 
                     check_record(record)
                     change.save()
                 return _bind_answer(service, record, interview), guest_token
-            _guest_miss(service, misses)
+            _guest_miss(service, misses, limits)
             _remember_refused_bind(service, record)
             _guest_audit(service, record, 'bind_refused', request_id, persist=record['bound_session_hash'] is not None)
             raise HttpError(409, 'link_used', LINK_USED % _ask(service, record))
         if state_now != 'pending':
-            _guest_miss(service, misses)
+            _guest_miss(service, misses, limits)
             if state_now == 'expired':
                 _guest_audit(service, record, 'expired', request_id)
             raise HttpError(410, 'link_ended', LINK_ENDED % (state_now, _ask(service, record)))
@@ -1670,7 +1725,7 @@ def bind(service, payload, *, folder_of, source, user_agent, enabled, unusable, 
             if code is not None:
                 raise invalid(CODE_NOT_NEEDED)
         elif code is None or not verify_password(record['check_code_hash'], code):
-            _guest_miss(service, misses)
+            _guest_miss(service, misses, limits)
             record['check_code_misses'] += 1
             misses = record['check_code_misses']
             ended = misses >= CHECK_CODE_MAX_MISSES
@@ -1718,10 +1773,7 @@ def bind(service, payload, *, folder_of, source, user_agent, enabled, unusable, 
                             folder, record['interview_id'], record['inviter'], record['bound_at'], 'check code')
                     except interview_store.Refusal as error:
                         raise _refused(error) from None
-                service.audit(request_id, None, 'interviews.bound', 'committed', project_id=record['project'],
-                              reason='interview=%s link=%s from=%s/%s' % (
-                                  record['interview_id'], record['id'], record['bound_from']['address_group'],
-                                  record['bound_from']['browser_family']))
+                _audit_bound(service, record, request_id, change)
                 change.save()
         except BaseException:
             if prior is not None:
@@ -1828,8 +1880,42 @@ def _me(record, interview, lines):
             'summary': None}
 
 
+def _bound_guest(service, link_id, cookie_token):
+    record = _by_id(service, link_id)
+    if not isinstance(cookie_token, str) or not cookie_token:
+        raise HttpError(403, 'guest_session_refused', SESSION_REFUSED)
+    if status(service, record) not in ('pending', 'bound'):
+        raise HttpError(410, 'interview_closed', INTERVIEW_CLOSED)
+    held = record['bound_session_hash']
+    if held is None or not secrets.compare_digest(held, token_hash(cookie_token)):
+        raise HttpError(403, 'guest_session_refused', SESSION_REFUSED)
+    return record, held
+
+
+@contextmanager
+def _guest_post_lock(service, link_id, cookie_token, action, enabled, csrf, folder_of):
+    if action == 'me' or enabled is not True:
+        yield
+        return
+    with service.store.lock:
+        record, _held = _bound_guest(service, link_id, cookie_token)
+        project = service.state.get('projects', {}).get(record['project'])
+        if (not guest_csrf_ok(csrf, record) or not isinstance(project, dict) or project.get('archived')
+                or not _inviter_holds(service, record)):
+            # The regular decision supplies a refusal, and can narrow web state without opening the folder.
+            yield
+            return
+        folder = folder_of(record['project'])
+        interview_id = record['interview_id']
+        if _meta(folder, interview_id)['state'] != 'open':
+            yield
+            return
+    with interview_lock(folder, interview_id):
+        yield
+
+
 def guest_request(service, link_id, cookie_token, action, payload, *, secure, enabled, folder_of, unusable,
-                  bearer, csrf, request_id=None):
+                  bearer, csrf, request_id=None, limits=None):
     """The guest route family's ONE entry point (design 1.5). ``action`` is one of GUEST_ACTIONS;
     ``cookie_token`` is what the handler read of the link's own cookie (False when the header carries
     it twice); ``bearer`` says the request carried an Authorization header; ``csrf`` is its
@@ -1857,20 +1943,9 @@ def guest_request(service, link_id, cookie_token, action, payload, *, secure, en
         raise HttpError(403, 'authorization_refused', BEARER_REFUSED)
     if action not in GUEST_ACTIONS:
         raise not_found('No such operation')
-    with service.store.lock:
-        record = _by_id(service, link_id)
-        if cookie_token is False or not isinstance(cookie_token, str) or not cookie_token:
-            raise HttpError(403, 'guest_session_refused', SESSION_REFUSED)
-        state_now = status(service, record)
-        if state_now not in ('pending', 'bound'):
-            # Ended (revoked, expired, finished): "closed" at once, whatever cookie came, so a guest
-            # whose link was ended while they were away hears it on their next read (G7), the same
-            # answer a request that finds the cause itself gives. The answer tells a holder of the
-            # link id alone no more than that the id names an ended link.
-            raise HttpError(410, 'interview_closed', INTERVIEW_CLOSED)
-        held = record['bound_session_hash']
-        if held is None or not secrets.compare_digest(held, token_hash(cookie_token)):
-            raise HttpError(403, 'guest_session_refused', SESSION_REFUSED)
+    limits = traffic_limits(limits)
+    with _guest_post_lock(service, link_id, cookie_token, action, enabled, csrf, folder_of), service.store.lock:
+        record, held = _bound_guest(service, link_id, cookie_token)
         # The nonce is used up by the first request the session's token authenticates (1.3): one
         # narrowing, and none after it.
         if record['bind_nonce_hash'] is not None:
@@ -1891,7 +1966,7 @@ def guest_request(service, link_id, cookie_token, action, payload, *, secure, en
         if _session_expired(service, folder, record, service._expiry_now()):
             raise HttpError(410, 'guest_session_expired', SESSION_ENDED % _ask(service, record))
         if action == 'me':
-            _take_slots(service, (('guest-read', link_id, held), GUEST_READ_INTERVAL, 1))
+            _take_slots(service, (('guest-read', link_id, held), limits['read_interval_seconds'], 1))
             return 200, _me(record, interview, _lines(folder, record)), False
         if not guest_csrf_ok(csrf, record):
             raise HttpError(403, 'guest_csrf_refused', CSRF_REFUSED)
@@ -1901,13 +1976,13 @@ def guest_request(service, link_id, cookie_token, action, payload, *, secure, en
                 interview_store.check_client_operation_id(payload.get('operation_id'))
             except interview_store.Refusal as error:
                 raise _refused(error) from None
-            _take_slots(service, (('guest-forget', link_id, held), FORGET_INTERVAL, 1))
+            _take_slots(service, (('guest-forget', link_id, held), limits['forget_interval_seconds'], 1))
             # The interview pauses with the guest's leaving (1.5): the line goes to the folder first,
             # as a line does, then the session's hash and CSRF value go from the record.
             if not _paused(lines):
                 try:
                     interview_store.guest_post(folder, record['interview_id'], 'pause', '', payload.get('operation_id'),
-                                               record['id'], guest_name(service, record))
+                                               record['id'], guest_name(service, record), now=service._now())
                 except interview_store.Refusal as error:
                     raise _refused(error) from None
             record['bound_session_hash'] = None
@@ -1922,14 +1997,14 @@ def guest_request(service, link_id, cookie_token, action, payload, *, secure, en
             return 200, {'line': None, 'paused': True, 'replayed': False}, False
         operation = payload.get('operation_id')
         if not any(line['operation_id'] == operation for line in lines):
-            if sum(line['kind'] in interview_store.GUEST_KINDS for line in lines) >= GUEST_WRITE_LIMIT:
+            if sum(line['kind'] in interview_store.GUEST_KINDS for line in lines) >= limits['writes_per_interview']:
                 raise conflict('This interview has reached its guest message limit.')
-            _take_slots(service, (('guest-write', link_id, held), GUEST_WRITE_INTERVAL, 1))
+            _take_slots(service, (('guest-write', link_id, held), limits['write_interval_seconds'], 1))
         text = payload.get('text', '') if action in ('skip', 'pause') else payload.get('text')
         try:
             line = interview_store.guest_post(
                 folder, record['interview_id'], action, text, payload.get('operation_id'), record['id'],
-                guest_name(service, record))
+                guest_name(service, record), now=service._now())
         except interview_store.Refusal as error:
             raise _refused(error) from None
         if not line['replayed']:

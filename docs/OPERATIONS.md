@@ -417,6 +417,16 @@ with the mark-capable kit and honor the renamed-destination warning above.
 
 ### Interview links and web-state rollback
 
+Interview links are off unless `interview_links_enabled` is `true` in
+`deployment.private.json`. An optional `interview_rate_limits` object changes
+the guest traffic budgets. Its keys and defaults are `misses` (30),
+`miss_window_seconds` (900), `miss_interval_seconds` (10),
+`view_interval_seconds` (3), `views_per_hour` (60), `read_interval_seconds`
+(3), `write_interval_seconds` (2), `writes_per_interview` (300), and
+`forget_interval_seconds` (60). Values are whole numbers from 1 to 3600.
+Invalid settings use the defaults and are reported to the service log. The
+check code still permits five wrong attempts per link.
+
 Stop the office service before changing versions. On the interview-capable kit,
 run `python3 admin.py --root ROOT interview-links prepare-downgrade` before
 starting the older kit. It disables flagged interviewer agents and revokes any

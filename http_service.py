@@ -5291,6 +5291,14 @@ class EndpointBackend:
             print('configuration: ' + ascii(line[:300]), file=sys.stderr, flush=True)
         return value is True
 
+    def get_interview_rate_limits(self):
+        from admin import interview_rate_limits
+        warnings = []
+        values = self._read_deployment_setting(lambda root: interview_rate_limits(root, warnings=warnings))
+        for line in warnings[:1]:
+            print('configuration: ' + ascii(line[:300]), file=sys.stderr, flush=True)
+        return values
+
     def get_interview_links_enabled(self):
         """kittrial-5bb.672: ``interview_links_enabled`` from this installation's deployment.private.json,
         read on every interview request (absent or not true: off; unreadable: the usual 503)."""
@@ -10226,6 +10234,10 @@ class ApiHandler(BaseHTTPRequestHandler):
         read = getattr(self.backend, 'get_interview_links_enabled', None)
         return read is not None and read() is True
 
+    def _interview_rate_limits(self):
+        read = getattr(self.backend, 'get_interview_rate_limits', None)
+        return read() if read is not None else None
+
     def _interviews_key(self, ctx):
         """Refuse a client key in the interview's own namespace (``service-``) on every write route,
         before anything is read: no client key can occupy a line's identity (step 5)."""
@@ -10302,6 +10314,52 @@ class ApiHandler(BaseHTTPRequestHandler):
         return 200, interview_links.read(self.service, ctx.principal, ctx.params['pid'], folder,
                                          ctx.params['ivid'], since, limit,
                                          enabled=self._interview_links_enabled())
+
+    @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/interviews/(?P<ivid>' + ID + r')/posts')
+    def interviews_post(self, ctx):
+        """A member asks the interview's next question using the member's own authority."""
+        interview_links._person(self.service, ctx.principal)
+        self._interviews_key(ctx)
+        pid, iid = ctx.params['pid'], ctx.params['ivid']
+        self._project(ctx, CAP_INTERVIEWS_INVITE)
+        interview_links.require_enabled(self._interview_links_enabled())
+        payload = ctx.payload or {}
+        refuse_unknown_fields(payload, {'kind', 'text'}, 'An interview question')
+        if payload.get('kind') != 'question':
+            raise invalid('A hand-run interview post must be a question.')
+        folder = self._interviews_project(ctx)
+
+        def authorize():
+            interview_links.require_enabled(self._interview_links_enabled())
+            project, role = self.service._check_authority_locked(ctx.principal, pid, CAP_INTERVIEWS_INVITE)
+            interview_links._check_open_project(project)
+            interview = interview_links._meta(folder, iid)
+            if not interview_links.can_read_interview(self.service, ctx.principal, pid, interview):
+                raise forbidden(interview_links.NOT_A_READER)
+            return role
+
+        def post():
+            with self.service.store.lock:
+                authorize()
+            with interview_links.interview_lock(folder, iid):
+                with self.service.store.lock:
+                    role = authorize()
+                    actor = self._rooms_actor(ctx, role)
+                    try:
+                        line = interview_store.post_question(folder, iid, payload.get('text'),
+                                                             ctx.idempotency_key, actor)
+                    except interview_store.Refusal as error:
+                        raise interview_links._refused(error) from None
+            result = {'line': line}
+            return result, result
+
+        def replay():
+            with self.service.store.lock:
+                authorize()
+
+        return self._mutate(ctx, 'interviews.post', pid, post, capability=CAP_INTERVIEWS_INVITE,
+                            serialize=False, status=201, replay_status=200, replay_check=replay,
+                            reason='interview=' + iid[:40])
 
     @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/interviews/(?P<ivid>' + ID + r')/revoke')
     def interviews_revoke(self, ctx):
@@ -10471,7 +10529,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             shown = interview_links.public_view(self.service, ctx.payload.get('token'),
                                                 enabled=self._interview_links_enabled(), secure=ctx.secure,
                                                 folder_of=self._interviews_folder, source=self._source(),
-                                                request_id=ctx.request_id)
+                                                request_id=ctx.request_id, limits=self._interview_rate_limits())
             if self._member_cookie():
                 shown['member_cookie'] = True
             return 200, shown
@@ -10494,7 +10552,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             answer, guest_token = interview_links.bind(
                 self.service, ctx.payload, folder_of=self._interviews_folder, source=self._source(),
                 user_agent=self.headers.get('User-Agent'), enabled=self._interview_links_enabled(),
-                unusable=self._unusable, request_id=ctx.request_id)
+                unusable=self._unusable, request_id=ctx.request_id, limits=self._interview_rate_limits())
             self._guest_cookie = interview_links.guest_cookie(answer['link'], guest_token)
             return 200, answer
         except HttpError:
@@ -10543,7 +10601,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                 self.service, ctx.params['ilid'], self._link_cookie(ctx.params['ilid']), action, payload,
                 secure=ctx.secure, enabled=self._interview_links_enabled(), folder_of=self._interviews_folder,
                 unusable=self._unusable, bearer=self.headers.get('Authorization') is not None,
-                csrf=self.headers.get('X-CSRF-Token'), request_id=ctx.request_id)
+                csrf=self.headers.get('X-CSRF-Token'), request_id=ctx.request_id, limits=self._interview_rate_limits())
             if forget:
                 self._guest_cookie = interview_links.guest_cookie(body['link'])
             return status, body

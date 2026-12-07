@@ -22,6 +22,7 @@ from pathlib import Path
 
 import record_json
 from admin import read_regular_text
+from http_auth import now_iso as epoch_iso
 from rooms import (OPERATION_ID, Refusal, _atomic_json, _atomic_write, _parse_lines, _plain_text,
                    _quarantine, _refuse_symlink, _timestamp, now_iso)
 
@@ -758,7 +759,7 @@ def post_question(project, interview_id, text, operation_id, author, limits_valu
     return dict(line, replayed=False)
 
 
-def guest_post(project, interview_id, kind, text, operation_id, link_id, name, limits_values=None):
+def guest_post(project, interview_id, kind, text, operation_id, link_id, name, limits_values=None, *, now=None):
     """A guest's line under its link: an answer or a skip closes the open question (there must be
     one), a pause interrupts nothing and carries no text."""
     if kind not in GUEST_KINDS:
@@ -777,7 +778,7 @@ def guest_post(project, interview_id, kind, text, operation_id, link_id, name, l
         raise Refusal(409, 'no_open_question', 'No question is open; wait for the next one.')
     line = {'schema_version': SCHEMA_VERSION, 'sequence': (lines[-1]['sequence'] + 1) if lines else 1,
             'operation_id': operation_id, 'kind': kind, 'author': author, 'link_id': link_id,
-            'created_at': now_iso(), 'text': text}
+            'created_at': now_iso() if now is None else epoch_iso(now), 'text': text}
     _append(project, interview_id, line, _limits(limits_values))
     return dict(line, replayed=False)
 
@@ -902,10 +903,19 @@ def validate_backup(record):
             raise ValueError('Invalid interviews backup content') from None
         if len(content) != item['bytes'] or hashlib.sha256(content).hexdigest() != item['sha256']:
             raise ValueError('Interviews backup content does not match its digest (%s)' % name)
+        if name.endswith('/' + RECORD):
+            _backup_metadata(record['project'], name, content)
     return record
 
 
-def restore_files(project, record):
+def _backup_metadata(project_id, name, content):
+    metadata = _check_record(record_json.loads(content), name.split('/', 1)[0])
+    if metadata['project'] != project_id:
+        raise ValueError('An interview backup record belongs to another project')
+    return metadata
+
+
+def restore_files(project, record, *, project_id=None):
     """Write a validated interviews backup into a fresh destination's ``.interviews/``.
 
     All files are verified by :func:`validate_backup` first; this function only writes. The
@@ -920,10 +930,17 @@ def restore_files(project, record):
             raise ValueError('Restore destination has a non-folder interviews path')
         if any(root.iterdir()):
             raise ValueError('Restore destination already has interview files; refusing to overwrite them')
-    root.mkdir(parents=True, exist_ok=True)
     items = sorted(record['files'].items(), key=lambda pair: (pair[0] == INDEX, pair[0]))
+    restored = []
     for name, item in items:
         content = base64.b64decode(item['base64'], validate=True)
+        if project_id is not None and name.endswith('/' + RECORD):
+            metadata = _backup_metadata(record['project'], name, content)
+            metadata['project'] = project_id
+            content = (json.dumps(metadata, ensure_ascii=False, sort_keys=True) + '\n').encode('utf-8')
+        restored.append((name, content))
+    root.mkdir(parents=True, exist_ok=True)
+    for name, content in restored:
         _atomic_write(root / name, content)
     return len(items)
 

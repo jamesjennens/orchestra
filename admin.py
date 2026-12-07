@@ -80,6 +80,8 @@ LAST_COMPLETE_SUFFIX='.coordination.last-complete.json'
 #: its restore still works, without rooms. The schema is the rooms module's; this kit validates
 #: every digest before it writes one byte.
 ROOMS_SUFFIX='.rooms.json'
+INTERVIEWS_SUFFIX='.interviews.json'
+INTERVIEWS_LAST_COMPLETE_SUFFIX='.interviews.last-complete.json'
 ROOMS_LAST_COMPLETE_SUFFIX='.rooms.last-complete.json'
 STANDARDS_SUFFIX='.standards.json'
 STANDARDS_LAST_COMPLETE_SUFFIX='.standards.last-complete.json'
@@ -940,6 +942,23 @@ def interview_links_enabled(root, doc=None, warnings=None):
         % (audit_field(json.dumps(value)), type(value).__name__),
     )
     return False
+
+
+def interview_rate_limits(root, doc=None, warnings=None):
+    """Optional guest traffic limits from the runtime's private deployment settings."""
+    import interview_links
+    if doc is None:
+        marker = Path(root) / 'deployment.private.json'
+        if not marker.is_file():
+            return {}
+        doc = deployment_document(marker)
+    value = doc.get('interview_rate_limits') if isinstance(doc, dict) else None
+    try:
+        interview_links.traffic_limits(value)
+    except ValueError as error:
+        _warn_deployment_setting(warnings, str(error) + ' Using the defaults.')
+        return {}
+    return value if value is not None else {}
 
 
 def serving_repos(root, doc=None, warnings=None):
@@ -5290,6 +5309,12 @@ def backup_project(root,name):
                 rooms_record=rooms.backup_record(path)
                 if rooms_record is not None:
                     atomic(root/'backups'/(name+ROOMS_SUFFIX),rooms_record)
+                import interview_store
+                interviews_record=interview_store.backup_record(path)
+                if interviews_record is not None:
+                    interview_store.validate_backup(interviews_record)
+                    atomic_private_write(root/'backups'/(name+INTERVIEWS_SUFFIX),
+                                         json.dumps(interviews_record,ensure_ascii=False,sort_keys=True)+'\n')
                 import review_standards
                 standards_record=review_standards.backup_record(path)
                 if standards_record is not None:
@@ -5310,6 +5335,8 @@ def backup_project(root,name):
                 _atomic_copy(bundle,last_complete)
                 if rooms_record is not None:
                     _atomic_copy(root/'backups'/(name+ROOMS_SUFFIX),last_complete_rooms_path(root,name))
+                if interviews_record is not None:
+                    _atomic_copy(root/'backups'/(name+INTERVIEWS_SUFFIX),root/'backups'/(name+INTERVIEWS_LAST_COMPLETE_SUFFIX))
                 if standards_record is not None:
                     _atomic_copy(root/'backups'/(name+STANDARDS_SUFFIX),last_complete_standards_path(root,name))
             finally:
@@ -6431,7 +6458,7 @@ def backup_copy(root,destination,require_clean=False,all_or_nothing=False):
     staging=destination/('.backup-copy-staging-'+secrets.token_hex(8))
     if staging.exists():shutil.rmtree(staging)
     staging.mkdir()
-    staged=[];journals=0;copied=[];copied_meta=[];staged_task_files={}
+    staged=[];journals=0;copied=[];copied_meta=[];staged_task_files={};staged_interviews={}
     try:
         # Stage every selected project first, each under its locks, so a copy error touches
         # nothing in the destination.
@@ -6511,6 +6538,15 @@ def backup_copy(root,destination,require_clean=False,all_or_nothing=False):
                     if rooms_last.is_file():
                         staged_rooms_last=staging/(name+ROOMS_LAST_COMPLETE_SUFFIX)
                         _atomic_copy(rooms_last,staged_rooms_last)
+                    interview_copies=[]
+                    for suffix in (INTERVIEWS_SUFFIX,INTERVIEWS_LAST_COMPLETE_SUFFIX):
+                        member=backups/(name+suffix)
+                        if member.is_symlink() or (member.exists() and not member.is_file()):
+                            raise ValueError('The interviews backup %s must be a regular file or absent'%member.name)
+                        if member.is_file():
+                            _atomic_copy(member,staging/member.name)
+                            interview_copies.append(staging/member.name)
+                    staged_interviews[name]=interview_copies
                     staged_standards=staged_standards_last=None
                     if standards_file.is_file():
                         staged_standards=staging/(name+STANDARDS_SUFFIX)
@@ -6563,6 +6599,8 @@ def backup_copy(root,destination,require_clean=False,all_or_nothing=False):
                 print('Copied %s rooms last-complete: %s -> %s'%(
                     name,backups/(name+ROOMS_LAST_COMPLETE_SUFFIX),
                     destination/(name+ROOMS_LAST_COMPLETE_SUFFIX)))
+            for interview_copy in staged_interviews[name]:
+                _replace_with(interview_copy,destination/interview_copy.name)
             if std_staged is not None:
                 _replace_with(std_staged,destination/(name+STANDARDS_SUFFIX))
                 print('Copied %s standards: %s -> %s'%(name,backups/(name+STANDARDS_SUFFIX),
@@ -7802,6 +7840,37 @@ def restore_rooms(root,source,destination,without_rooms=False):
         raise ValueError('Cannot restore the rooms backup %s: %s'
                          %(path.relative_to(root).as_posix(),error)) from None
     return ('Restored %d rooms files from %s.'%(count,path.relative_to(root).as_posix()))
+
+def interview_backup_data(root,source):
+    """A verified interview snapshot and its path, preferring the canonical copy."""
+    import interview_store
+    validate_name(source)
+    problems=[]
+    for suffix in (INTERVIEWS_SUFFIX,INTERVIEWS_LAST_COMPLETE_SUFFIX):
+        path=root/'backups'/(source+suffix)
+        if not path.exists() and not path.is_symlink():
+            continue
+        try:
+            record=record_json.loads(read_regular_text(path))
+            interview_store.validate_backup(record)
+            if record['project']!=source:
+                raise ValueError('the file is for a different project')
+        except (OSError,ValueError) as error:
+            problems.append('%s (%s)'%(path.name,error))
+        else:
+            return record,path
+    if problems:
+        raise ValueError('The interviews backup cannot be restored: %s.'%', '.join(problems))
+    return None,None
+
+def restore_interviews(root,source,destination):
+    """Restore the project interview files without touching web-state links."""
+    import interview_store
+    record,path=interview_backup_data(root,source)
+    if record is None:
+        return None
+    count=interview_store.restore_files(project_dir(root,destination),record,project_id=destination)
+    return 'Restored %d interview files from %s.'%(count,path.relative_to(root).as_posix())
 
 def last_complete_standards_path(root,name):
     validate_name(name)
@@ -13204,6 +13273,7 @@ def _main():
                 raise ValueError(unusable_rooms_message(root,args.project,rooms_problem))
             if args.without_rooms and rooms_outcome=='answer':
                 args.rooms_skipped=rooms_path
+            interview_backup_data(root,args.project)
             standards_outcome,standards_path,standards_data,standards_problem=standards_backup_outcome(root,args.project)
             if standards_outcome=='refuse' and not getattr(args,'without_standards',False):
                 raise ValueError(unusable_standards_message(root,args.project,standards_problem))
@@ -13479,6 +13549,8 @@ def finish_restore(root,args,snapshot,step=None):
     rooms_line=restore_rooms(root,args.project,args.destination,
                              without_rooms=getattr(args,'without_rooms',False))
     if rooms_line:print(rooms_line)
+    interviews_line=restore_interviews(root,args.project,args.destination)
+    if interviews_line:print(interviews_line)
     standards_line=restore_standards(root,args.project,args.destination,
                                      without_standards=getattr(args,'without_standards',False))
     if standards_line:print(standards_line)
