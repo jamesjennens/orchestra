@@ -23,7 +23,7 @@ import admin
 import agent_prompts
 import http_service
 import program_isolation
-from http_auth import Service, Store
+from http_auth import Service, Store, now_iso
 from test_coordinator_agent_md import BUNDLE, node_json
 from test_program_links import LinkCase, item, statement
 import program_links as pl
@@ -79,6 +79,127 @@ class NoteCase(LinkCase):
 
 
 class SendTests(NoteCase):
+
+    def test_program_attention_drops_an_area_that_loses_read_authority(self):
+        pat = self.tokens['pat']
+        membership = '/v1/projects/north/members/' + self.ids['pat']
+        self.assertEqual(200, self.request('PUT', membership, {'role': 'viewer'}, token=self.admin).status)
+        item = {'task': 'north-demo', 'due_at': now_iso(self.clock[0] - 1),
+                'reasons': ['move-overdue'], 'role': 'assignee', 'recipient': 'owner'}
+        path = '/v1/projects/prog/attention?scope=program'
+        reader = self.backend.deadline_snapshot
+
+        def snapshot(project, now, principal):
+            return {'items': [item], 'complete': True} if project == 'north' else reader(project, now, principal)
+
+        with patch.object(self.backend, 'deadline_snapshot', side_effect=snapshot):
+            visible = self.request('GET', path, token=pat)
+        self.assertEqual(200, visible.status)
+        self.assertEqual([item['task']], [row['task'] for row in visible.data['items']])
+
+        def revoke_during_read(project, now, principal):
+            if project == 'north':
+                self.assertEqual(200, self.request('DELETE', membership, token=self.admin).status)
+            return snapshot(project, now, principal)
+
+        with patch.object(self.backend, 'deadline_snapshot', side_effect=revoke_during_read):
+            lost = self.request('GET', path, token=pat)
+        self.assertEqual(200, lost.status)
+        self.assertEqual((lost.data['items'], lost.data['total'], lost.data['next_cursor']), ([], 0, None))
+
+    def test_coordinator_triage_disappears_when_the_agents_grant_ends(self):
+        token = self.tokens['kite']
+        agent = self.service.authenticate(token)
+        path = '/v1/projects/north/attention'
+        item = {'task': 'north-triage', 'role': 'assignee', 'recipient': self.ids['nora'],
+                'source': 'review', 'due_at': None, 'reasons': ['verdict-metadata-missing']}
+        with patch.object(self.backend, 'deadline_snapshot',
+                          return_value={'items': [item], 'complete': True}):
+            before = self.request('GET', path, token=token)
+            self.assertEqual(200, before.status, before.data)
+            self.assertEqual([item['task']], [row['task'] for row in before.data['items']])
+            ended = self.request('DELETE', '/v1/projects/north/agents/%s/coordinator' % agent.agent_id,
+                                 token=self.tokens['nora'])
+            self.assertEqual(200, ended.status, ended.data)
+            after = self.request('GET', path, token=token)
+            self.assertEqual(200, after.status, after.data)
+            self.assertEqual([], after.data['items'])
+
+    def test_http_attention_keeps_the_holders_deferral_with_a_space_in_not_before(self):
+        from datetime import datetime, timezone
+        from test_http_review_fixes import CONTRIBUTION
+
+        holder, reviewer = self.tokens['nick'], self.tokens['nora']
+        task = self.create_task(holder, 'north', 'Deferral attention').data['id']
+        path = '/v1/projects/north/tasks/' + task
+        claimed = self.request('POST', path + '/claim', {}, token=holder)
+        self.assertEqual(200, claimed.status, claimed.data)
+        sent = self.request('POST', path + '/reviews', dict(CONTRIBUTION, operation='contribute', previous=None),
+                            token=holder)
+        self.assertEqual(201, sent.status, sent.data)
+        contribution = sent.data['contribution']['id']
+        self.backend.review_workflow_writes = True
+        due = now_iso(self.clock[0] - 10)
+        changes = self.request('POST', path + '/reviews',
+                               {'operation': 'request-changes', 'contribution': contribution,
+                                'items': [{'id': 'fix', 'text': 'Fix.'}],
+                                'next_actor_id': claimed.data['assignee'], 'due_at': due}, token=reviewer)
+        self.assertEqual(201, changes.status, changes.data)
+        self.backend.lane_state_defer_writes = True
+        until = datetime.fromtimestamp(self.clock[0] + 600, timezone.utc).isoformat(sep=' ', timespec='seconds')
+        saved = self.request('POST', path + '/checkpoints', {
+            'previous': None, 'summary': 'Awaiting the build window.',
+            'lane_state': {'schema_version': 1, 'task': task, 'state': 'working',
+                           'not_before': until, 'defer_reason': 'Build window.'},
+        }, token=holder)
+        self.assertEqual(201, saved.status, saved.data)
+        attention = self.request('GET', '/v1/projects/north/attention', token=holder)
+        self.assertEqual(200, attention.status, attention.data)
+        [item] = attention.data['items']
+        self.assertEqual((item['task'], item['due_at']), (task, due))
+        self.assertEqual(item['deferral'], {'until': until, 'reason': 'Build window.'})
+
+    def test_overdue_note_attention_is_limited_to_live_addressees(self):
+        path = '/v1/projects/north/attention'
+        due_at = now_iso(self.clock[0] + 300)
+        made = self.request('POST', '/v1/projects/prog/notes',
+                            {'to_project': 'north', 'text': TEXT, 'due_at': due_at},
+                            token=self.tokens['cleo'], key='due-attention-note')
+        self.assertEqual(201, made.status, made.data)
+
+        def notes(token):
+            found = self.request('GET', path, token=token)
+            self.assertEqual(200, found.status, found.data)
+            return [item['note'] for item in found.data['items'] if 'note' in item]
+
+        self.assertEqual([], notes(self.tokens['nora']))
+        self.clock[0] += 301
+        self.assertEqual([made.data['id']], notes(self.tokens['nora']))
+        self.assertEqual([], notes(self.tokens['vera']))
+        self.assertEqual(200, self.request('POST', '/v1/projects/north/notes/%s/noted' % made.data['id'], {},
+                                          token=self.tokens['nora'], key='attention-note-settled').status)
+        self.assertEqual([], notes(self.tokens['nora']))
+
+    def test_due_note_keeps_its_deadline_through_read_retry_and_settlement(self):
+        due_at = now_iso(self.clock[0] + 300)
+        payload = {'to_project': 'north', 'text': TEXT, 'due_at': due_at}
+        path = '/v1/projects/prog/notes'
+        sender = self.tokens['cleo']
+        key = 'due-note-1'
+        first = self.request('POST', path, payload, token=sender, key=key)
+        self.assertEqual(201, first.status, first.data)
+        self.assertEqual(due_at, first.data['due_at'])
+        retry = self.request('POST', path, payload, token=sender, key=key)
+        self.assertEqual(first.data['id'], retry.data['id'])
+        self.assertEqual(due_at, self.box(self.tokens['nora'])['items'][0]['due_at'])
+        changed = self.request('POST', path, dict(payload, due_at=now_iso(self.clock[0] + 301)),
+                               token=sender, key=key)
+        self.assertEqual(409, changed.status, changed.data)
+        noted = self.request('POST', '/v1/projects/north/notes/%s/noted' % first.data['id'], {},
+                             token=self.tokens['nora'], key='note-done-1')
+        self.assertEqual(200, noted.status, noted.data)
+        stored = self.box(self.tokens['nora'])['items'][0]
+        self.assertEqual((stored['due_at'], stored['settled']['how']), (due_at, 'noted'))
 
     def test_a_coordinator_writes_to_a_linked_project_both_ways_and_needs_no_right_there(self):
         # cleo and Rook are in nothing of north's; nora is in nothing of prog's.
@@ -545,6 +666,25 @@ class PageAndAgentMdTests(unittest.TestCase):
         self.assertIn(member, got['coordinator']['text'])
         self.assertIn(member, agent_prompts.MEMBER_NOTE_NOT_AN_INSTRUCTION)
         self.assertIn('A member of your project may also write to its coordinators', got['coordinator']['text'])
+
+    def test_woken_externally_notes_is_separate_and_pinned_both_sides(self):
+        got = node_json(
+            self,
+            ("const p = m.secretlessPayload(%s, 'https://office.example:7443');"
+             "console.log(JSON.stringify({"
+             "guide: m.agentGuide(p, {bridge: false, wokenExternally: true}),"
+             "orig: m.COORDINATOR_NOTES,"
+             "ext: m.COORDINATOR_NOTES_WOKEN_EXTERNALLY}))")
+            % (BUNDLE % "[{ project: 'prog', effective: true }]"),
+        )
+        self.assertEqual(agent_prompts.COORDINATOR_NOTES, got['orig'])
+        self.assertEqual(agent_prompts.COORDINATOR_NOTES_WOKEN_EXTERNALLY, got['ext'])
+        self.assertNotEqual(agent_prompts.COORDINATOR_NOTES, agent_prompts.COORDINATOR_NOTES_WOKEN_EXTERNALLY)
+        self.assertNotIn('every 2 minutes', agent_prompts.COORDINATOR_NOTES_WOKEN_EXTERNALLY)
+        self.assertNotIn('#orchestra', agent_prompts.COORDINATOR_NOTES_WOKEN_EXTERNALLY)
+        lines = got['guide'].split('\n')
+        self.assertEqual(lines[lines.index('## Notes between coordinators') + 2],
+                         agent_prompts.COORDINATOR_NOTES_WOKEN_EXTERNALLY)
 
     def test_the_page_shows_text_as_text_and_offers_only_linked_projects(self):
         import shutil

@@ -949,9 +949,9 @@ class EndpointAttentionTests(fixes.EndpointCase):
                 ('revoked key', 'owner', {'revoked': True}, {}, {}, (False, True, False)),
                 ('expired key', 'owner', {'expires_at': moment}, {}, {}, (False, True, False)),
                 ('raw-expired key', 'owner', {'agent_raw_expires_at': service._raw_now()}, {}, {},
-                 (True, True, False)),
+                 (False, True, False)),
                 ('key too old', 'owner', {'agent_written_raw': 0}, {}, {},
-                 (True, True, False)),
+                 (False, True, False)),
                 ('read-only scope', 'owner', {'scopes': ['read']}, {}, {}, (False, True, True)),
                 ('carrier-only scope', 'owner', {'scopes': ['nudges']}, {}, {}, (False, True, False)),
                 ('disabled owner', 'owner', {}, {'disabled': True}, {}, (False, False, False)),
@@ -959,7 +959,7 @@ class EndpointAttentionTests(fixes.EndpointCase):
                 ('superuser owner', 'viewer', {}, {'superuser': True}, {}, (True, True, True)),
                 ('disabled agent', 'owner', {}, {}, {'enabled': False}, (False, False, False)),
                 ('removed project', 'owner', {}, {}, {'projects': []}, (False, False, False)),
-                ('key from another owner', 'owner', {'user_id': grant_issuer}, {}, {}, (True, True, False)),
+                ('key from another owner', 'owner', {'user_id': grant_issuer}, {}, {}, (False, True, False)),
             )
             with patch.dict(service.state, {'coordinator_grants': grant}):
                 for label, role, change_key, change_owner, change_agent, expected in cases:

@@ -600,12 +600,14 @@ class NothingGrantedTests(Grants):
         state = self.service.state
         credential = next(c for c in state['credentials'].values() if c.get('agent_id') == self.agent_id)
         issuer = state['users'][self.ids['cora']]
-        caps = http_authority.credential_capabilities(state, credential, issuer, self.project)
+        clocks = dict(now=self.service._expiry_now(), raw_now=self.service._raw_now())
+        caps = http_authority.credential_capabilities(state, credential, issuer, self.project, **clocks)
         self.assertEqual(caps, {'read', 'tasks.write', 'checkpoints.write', 'reviews.write', 'feedback.write'})
         self.assertEqual(200, self.grant().status)
-        self.assertEqual(http_authority.credential_capabilities(state, credential, issuer, self.project) - caps,
+        self.assertEqual(http_authority.credential_capabilities(state, credential, issuer, self.project, **clocks) - caps,
                          {'records', 'reviews.approve', 'coordinate'})
-        self.assertEqual(http_authority.credential_capabilities(state, credential, dict(issuer, superuser=True), self.project) - caps,
+        self.assertEqual(http_authority.credential_capabilities(
+            state, credential, dict(issuer, superuser=True), self.project, **clocks) - caps,
                          {'records', 'reviews.approve', 'coordinate'})
 
 

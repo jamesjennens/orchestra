@@ -37,7 +37,8 @@ per-installation setting ``review_workflow_writes`` in the deployment
 configuration (``deployment.private.json``, read by
 ``admin.review_workflow_writes`` and supplied by the endpoint) is on; it is OFF by
 default. ``withdraw``, ``resolve-item``, ``request-review``, ``decline-review``,
-an item ``severity`` and a request-changes ``summary`` are all new record shapes
+an item ``severity``, a request-changes ``summary``, and the verdict fields
+``next_actor_id`` and ``due_at`` are all new record shapes
 an older kit fails closed on, so a deployment that may still be rolled back to
 one must not write them. The coordinator turns the switch on
 (``admin.py review-writes on``) once the rollback target is a kit that reads
@@ -114,9 +115,10 @@ EXTRA = {
 }
 #: Fields an operation accepts in addition to ``EXTRA``; each is optional and
 #: additive to the operation's exact legacy field set.
+MOVE_FIELDS = ('next_actor_id', 'due_at')
 OPTIONAL = {
     'contribute': {'follows'},
-    'request-changes': {'summary'},
+    'request-changes': {'summary', *MOVE_FIELDS},
     'request-review': {'summary'},
     'withdraw': {'disposition'},
     'resolve-item': {'disposition'},
@@ -125,8 +127,31 @@ OPTIONAL = {
     # never invents a digest (kittrial-5bb.10).
     'attest': {'sha256', 'bytes'},
     # The server-recorded basis of an approval (kittrial-5bb.515); see ``APPROVAL_BASIS``.
-    'approve': {'approval_basis'},
+    'approve': {'approval_basis', *MOVE_FIELDS},
 }
+
+
+def verdict_move_fields(payload):
+    """The optional operational fields of a verdict, validated on read and write."""
+    fields = {key: payload[key] for key in MOVE_FIELDS if key in payload}
+    if 'next_actor_id' in fields:
+        actor = fields['next_actor_id']
+        if not isinstance(actor, str) or not REVIEWER.fullmatch(actor):
+            raise ValueError('Invalid next_actor_id identity')
+    if 'due_at' in fields:
+        from lane_state import due_moment
+        due_moment(fields['due_at'])
+    return fields
+
+
+def check_verdict_recipient(operation, fields, assignee, coordinator_allowed):
+    recipient = fields.get('next_actor_id')
+    if recipient is None:
+        return
+    if operation == 'request-changes' and recipient != assignee:
+        raise ValueError('next_actor_id must be the current task assignee')
+    if operation == 'approve' and not coordinator_allowed(recipient):
+        raise ValueError('next_actor_id must be an active coordinator for this project')
 #: The operation values that write a NEW record shape (kittrial-5bb.94 item 3,
 #: extended by kittrial-5bb.10). Every one is refused unless the per-installation
 #: ``review_workflow_writes`` setting is on; the readers understand them either way.
@@ -410,16 +435,14 @@ def new_write_field(payload):
         delivery = payload.get('delivery')
         if isinstance(delivery, dict) and delivery.get('kind') == 'bundle' and 'attachment' in delivery:
             return 'contribute delivery attachment'
+    named = [field for field in MOVE_FIELDS if field in payload] if op in ('approve', 'request-changes') else []
     if op == 'request-changes':
-        named = []
         if 'summary' in payload:
             named.append('summary')
         if any(isinstance(item, dict) and item.get('severity') is not None
                for item in payload.get('items') or []):
             named.append('item severity')
-        if named:
-            return 'request-changes ' + ' and '.join(named)
-    return None
+    return op + ' ' + ' and '.join(named) if named else None
 
 
 def new_write_requested(payload):
@@ -443,13 +466,31 @@ def new_write_refusal(payload):
         boundary = 'kittrial-5bb.10 (verifier attestations and integration holds)'
     else:
         boundary = 'kittrial-5bb.94'
-    return ('Review workflow ' + (field or str(operation)) +
-            ' writes a new record shape that a kit built before ' + boundary + ' cannot read. '
-            'This installation has review_workflow_writes off (the default); the readers here '
-            'understand the new operations and fields already, so this is a write switch, not a '
+    names = field or str(operation)
+    setting_off = 'This installation has review_workflow_writes off (the default)'
+    if operation in ('approve', 'request-changes') and any(field in payload for field in MOVE_FIELDS):
+        # The HTTP adapter clips canonical details. Keep the remedy and field names
+        # within that boundary, including when the verdict also carries a summary.
+        lead = setting_off + '. Review workflow ' + names + ' requires that switch for named verdicts. '
+    else:
+        lead = ('Review workflow ' + names + ' writes a new record shape that a kit built before ' +
+                boundary + ' cannot read. ' + setting_off + '. ')
+    return (lead + 'The readers here understand the new operations and fields already, '
+            'so this is a write switch, not a '
             'read limit. An operator turns it on with `admin.py review-writes on --actor OPERATOR` '
             'on the coordination host, once the rollback target is a kit that reads the new shapes. '
-            'A legacy request-changes item without severity and without a summary is unaffected.')
+            'Legacy verdicts without move fields and legacy request-changes items without severity or summary '
+            'are unaffected.')
+
+
+def settle_review_invitations(invitations, operation, contribution, actor):
+    """An approval settles all invitations. A change request settles its author's invitation."""
+    if operation == 'approve':
+        invitations.clear()
+    elif operation == 'request-changes':
+        for key, request in list(invitations.items()):
+            if request['contribution'] == contribution and author_key(request['reviewer']) == author_key(actor):
+                del invitations[key]
 
 
 def author_key(value):
@@ -731,6 +772,8 @@ def validate(p, task):
     if p['previous'] is not None:
         identity(p['previous'])
     op = p['operation']
+    if op in ('request-changes', 'approve'):
+        verdict_move_fields(p)
     if op == 'contribute':
         limited(p['repository'], 'repository'); limited(p['summary'], 'summary')
         for key in ('commit', 'base_commit'):
@@ -2485,7 +2528,7 @@ def projection(ordered, voids=None, invalid=None, refused=None, positions=None, 
                                  # The reviewer's additive request summary travels with
                                  # each item, so `review TASK` returns it in structured
                                  # form instead of only in raw history (item 4).
-                                 summary=p.get('summary'))
+                                 summary=p.get('summary'), **verdict_move_fields(p))
                     # Only a blocking item holds up approval; a note is recorded and
                     # stays visible, but never blocks (kittrial-5bb.94 item 2).
                     (notes if severity == 'note' else pending)[(cid, item['id'])] = entry
@@ -2493,7 +2536,7 @@ def projection(ordered, voids=None, invalid=None, refused=None, positions=None, 
                     raise ValueError('At most 20 unresolved review items are allowed')
                 approved = False
             elif op == 'respond':
-                last_response = dict(metadata)
+                last_response = dict(metadata, contribution=current)
                 for item in p['resolutions']:
                     key = (item['request'], item['item'])
                     if key in pending:
@@ -2601,17 +2644,7 @@ def projection(ordered, voids=None, invalid=None, refused=None, positions=None, 
                 if pending:
                     raise ValueError(unresolved_changes_approval_refusal(assignee))
                 approved = True; approved_id = cid; approving = (p, c)
-            if op == 'approve':
-                # An approval settles the contribution: no review request for it
-                # stays open, whoever recorded the approval (item 4).
-                reviews.clear()
-            elif op == 'request-changes':
-                # A named reviewer closes their own request by requesting changes on
-                # the same contribution.
-                for key, request in list(reviews.items()):
-                    if (request['contribution'] == p['contribution']
-                            and author_key(request['reviewer']) == author_key(c['author'])):
-                        del reviews[key]
+            settle_review_invitations(reviews, op, p['contribution'], c['author'])
         latest = cid
     if closed:
         # A closed task has no open review request: closure settles them, so
@@ -2751,6 +2784,8 @@ def projection(ordered, voids=None, invalid=None, refused=None, positions=None, 
     # let it through, taken from the record's own field and never read out of the summary. An approval written
     # before the field existed carries no such key, and the sentence in its summary is then plain text.
     basis = approving[0].get(APPROVAL_BASIS) if approved and approving else None
+    if approved and approving:
+        answer['approval_move'] = dict(source=str(approving[1]['id']), **verdict_move_fields(approving[0]))
     if isinstance(basis, str) and basis in APPROVAL_BASES:
         answer['approval_basis'] = {'basis': basis, 'text': APPROVAL_BASES[basis],
                                     'comment_id': str(approving[1]['id']), 'author': approving[1]['author'],
@@ -3233,7 +3268,7 @@ def open_review_requests_by(rows, actor, operators=None, journal=None):
 
 def execute(rows, task, actor, payload, run, operators=None, journal=None, review_writes=None,
             independent_approval=False, coordinator_writes=False, owners=None, verified_web_authority=False,
-            verifiers=None, identity_names=None):
+            verifiers=None, identity_names=None, move_coordinator=None):
     """Validate, CAS and append once; return receipt and projected review state.
 
     ``journal`` is the project directory holding the host-issued
@@ -3327,6 +3362,12 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, revie
                 shown='%s (%s)' % (name,assigned)
         raise ValueError('Only the current assigned owner may contribute/respond%s; resume or '
                          'handoff first' % ('; this task is assigned to '+shown if shown else ''))
+    if payload['operation'] in ('request-changes', 'approve'):
+        check_verdict_recipient(
+            payload['operation'], verdict_move_fields(payload), issue.get('assignee'),
+            move_coordinator or (lambda recipient: (verified_web_authority and recipient == actor)
+                                 or listed_operator_actor(recipient, operators, load_party_owners(owners)[0])),
+        )
     if payload['operation'] in ('request-changes', 'request-review', 'decline-review') and closed:
         raise ValueError('Reopen the closed task explicitly before requesting changes or a review')
     if payload['operation'] == 'withdraw':

@@ -123,6 +123,12 @@ export async function home(ctx) {
       key: workKey(ctx, data, incomplete, revisions, assigned), actions: workNext(ctx, data, revisions, assigned) }),
     incomplete ? h('div', { class: 'banner' }, 'Some projects could not be read just now, or there is more work than one page shows. Open a project to see all of its tasks.') : null,
     waitingOnYouPanel(ctx, data.waiting_on_you),
+    (data.agent_credential_warnings || []).length ? panel('Agent credentials expiring', data.agent_credential_warnings.length,
+      h('div', { class: 'panel-body stack' },
+        h('ul', null, data.agent_credential_warnings.map((warning) => h('li', { 'data-expiry-warning': warning.expiry_warning },
+          h('strong', null, warning.agent_name), ' expires ', time(warning.expires_at),
+          warning.expiry_warning === 'urgent' ? h('span', { class: 'chip crit' }, 'Urgent') : null))),
+        h('a', { href: ctx.href('/agents') }, 'Open My agents'))) : null,
     agentPromptPanel(ctx, data),
     contributions,
     agentsPanel,
@@ -175,7 +181,7 @@ export async function welcome(ctx) {
         h('p', { class: 'muted' }, start[0]), create ? h('div', null, create) : null),
       h('section', { class: 'step' }, h('h2', { class: 'small' }, 'Join an existing project'),
         h('p', { class: 'muted' }, 'Projects are private. Ask a project owner to add you — tell them your username:'),
-        h('p', null, h('code', null, '@' + (ctx.me.username || ctx.me.id)))),
+        h('p', null, h('code', null, (ctx.me.username || ctx.me.id)))),
       h('section', { class: 'step' }, h('h2', { class: 'small' }, 'How work flows'),
         h('p', { class: 'muted' }, 'Define a task → someone claims it → they deliver a contribution → an owner reviews it, requesting changes or approving → it is integrated and deployed. Each of the six completion facts is recorded separately.'))));
 }
@@ -314,7 +320,7 @@ export async function directory(ctx) {
     const drawReview = async () => {
       const found = mode === 'register' ? await ctx.api.unconfirmedProjects().catch(() => null) : null;
       const items = (found && found.items) || [];
-      const who = (u) => '@' + (u.username || u.id);
+      const who = (u) => (u.username || u.id);
       review.replaceChildren(items.length ? h('section', { class: 'panel' },
         h('div', { class: 'panel-head' }, h('h2', { class: 'small' }, 'Projects to confirm or archive ', h('span', { class: 'nav-count' }, items.length))),
         h('div', { class: 'panel-body stack' },

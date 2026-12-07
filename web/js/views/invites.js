@@ -141,7 +141,7 @@ export function invitePanel(ctx, project) {
       let result;
       try { result = await act(node.querySelector('button[type=submit]'), () => ctx.api.createInvite(body), { success: 'Invite made' }); } catch { return; }
       if (result && result.token) {
-        secretDialog({ title: `Invite link for ${forExisting ? '@' + body.username : body.display_name}`, body: result.note || LINK_WARNING, secret: inviteLink(result, location.origin) });
+        secretDialog({ title: `Invite link for ${forExisting ? body.username : body.display_name}`, body: result.note || LINK_WARNING, secret: inviteLink(result, location.origin) });
       }
       draw();
     });
@@ -153,11 +153,11 @@ export function invitePanel(ctx, project) {
   function person(item) {
     const agentBadge = item.agent_id ? h('div', { class: 'sub' }, idBadge(item.agent_id, { what: 'Agent ID' })) : null;
     if (item.person === 'existing') {
-      return h('td', null, h('div', { class: 'title' }, '@' + item.username + ' (existing account)'),
+      return h('td', null, h('div', { class: 'title' }, item.username + ' (existing account)'),
         h('div', { class: 'sub' }, item.role ? 'as ' + item.role : '', item.agent ? `${item.role ? ' · ' : ''}agent ${item.agent.name} in ${item.agent.project}` : ''),
         agentBadge);
     }
-    return h('td', null, h('div', { class: 'title' }, item.display_name), h('div', { class: 'sub' }, '@' + item.username,
+    return h('td', null, h('div', { class: 'title' }, item.display_name), h('div', { class: 'sub' }, item.username,
       item.agent ? ` · agent ${item.agent.name} in ${item.agent.project}` : ''),
       agentBadge);
   }
@@ -176,7 +176,7 @@ export function invitePanel(ctx, project) {
           item.status === 'revoked' ? [' · withdrawn ', time(item.revoked_at), ' by ', item.revoked_by_name || item.revoked_by] :
             [' · expires ', time(item.expires_at)]),
       h('td', null, item.status === 'pending' ? h('button', { type: 'button', class: 'danger', onclick: async (e) => {
-        const who = item.person === 'existing' ? '@' + item.username : item.display_name;
+        const who = item.person === 'existing' ? item.username : item.display_name;
         if (!(await confirmDialog({ title: `Withdraw the invite for ${who}?`, body: 'The link stops working at once.', confirmLabel: 'Withdraw', danger: true }))) return;
         try { await act(e.currentTarget, () => ctx.api.revokeInvite(item.id), { success: 'Invite withdrawn' }); } catch { /* shown */ }
         draw();
@@ -289,7 +289,7 @@ export function invitePage(ctx, token) {
       });
       const parts = [];
       if (message) parts.push(h('p', { class: 'small' }, message));
-      parts.push(h('p', { class: 'small' }, `Sign in as @${named} to accept.`), form);
+      parts.push(h('p', { class: 'small' }, `Sign in as ${named} to accept.`), form);
       slot.replaceChildren(...parts);
       setTimeout(() => focusFirstEmpty(form));
     }
@@ -303,7 +303,7 @@ export function invitePage(ctx, token) {
         return undefined;
       }
       slot.replaceChildren(
-        h('p', { 'data-invite-other': 'true' }, `This invite is for @${named}. Sign out and sign in as @${named} to accept it.`),
+        h('p', { 'data-invite-other': 'true' }, `This invite is for ${named}. Sign out and sign in as ${named} to accept it.`),
         h('button', { type: 'button', 'data-action': 'invite-sign-out', onclick: async () => {
           try { await ctx.api.logout(); } catch { /* the session is gone either way */ }
           ctx.me = null; ctx.projects = [];
@@ -350,7 +350,7 @@ export function invitePage(ctx, token) {
     }
 
     body.replaceChildren(
-      h('p', { 'data-invite-intro': 'true' }, `${invite.invited_by_name} invites @${named} to ${projectNames}`,
+      h('p', { 'data-invite-intro': 'true' }, `${invite.invited_by_name} invites ${named} to ${projectNames}`,
         agent ? ` and adds a ${agent.role || 'worker'} agent “${agent.name}” for you` : '', '.'),
       h('p', { class: 'small muted' }, 'This link works once and expires ', time(invite.expires_at), '.'),
       slot);
@@ -381,7 +381,7 @@ export function invitePage(ctx, token) {
       // The link is spent: it leaves the address bar, and the secret below lives in this page only.
       try { history.replaceState(null, '', '#/'); } catch { /* ignore */ }
       title.textContent = 'Your account is ready';
-      const parts = [h('p', null, `You are @${done.user.username}, a contributor in ${(done.projects || []).map((p) => p.name).join(', ')}. Sign in with your username and the password you just chose.`)];
+      const parts = [h('p', null, `You are ${done.user.username}, a contributor in ${(done.projects || []).map((p) => p.name).join(', ')}. Sign in with your username and the password you just chose.`)];
       if (done.agent && done.credential && done.credential.secret) {
         try { parts.push(await inviteSetupBlock(ctx, done, done.credential.secret)); } catch (error) {
           parts.push(h('p', { class: 'small error-text' }, 'The agent was made, but its files could not be shown: ', describe(error), '. Sign in and use “Set up folder” on the agent’s card to issue a new secret.'));
@@ -391,7 +391,7 @@ export function invitePage(ctx, token) {
       body.replaceChildren(...parts);
     });
     body.replaceChildren(
-      h('p', null, `${invite.invited_by_name} invites ${invite.display_name} to Orchestra, with the username @${invite.username}.`),
+      h('p', null, `${invite.invited_by_name} invites ${invite.display_name} to Orchestra, with the username ${invite.username}.`),
       h('p', { class: 'small' }, 'Projects (as a contributor): ', (invite.projects || []).map((p) => p.name).join(', ')),
       agent ? h('p', { class: 'small', 'data-invite-agent': 'true' }, `A ${agent.role || 'worker'} agent, “${agent.name}”, is made for you in ${projectName(agent.project)} (claim limit ${agent.claim_limit}), with its credential. Its secret is shown once, on the next screen.`) : '',
       h('p', { class: 'small muted' }, 'This link works once and expires ', time(invite.expires_at), '.'),

@@ -2,6 +2,61 @@ import { h, time, confirmDialog, secretDialog, initials } from '../dom.js';
 import { pageHead, empty, field, setFieldError, formValues, act, errorState, focusFirstEmpty,
          passwordHint, passwordAdvice, passwordTooShort, PASSWORD_MISMATCH } from '../ui.js';
 
+function agentCredentialPolicyPanel(ctx) {
+  if (typeof ctx.api.agentCredentialPolicy !== 'function') return null;
+  const body = h('div', { class: 'panel-body stack' });
+  const panel = h('section', { class: 'panel', hidden: true, 'aria-labelledby': 'agent-policy-heading' },
+    h('div', { class: 'panel-head' }, h('h2', { class: 'small', id: 'agent-policy-heading' }, 'Agent credential policy')), body);
+  const dayFields = [
+    ['agent_credential_days', 'Lifetime in days', 1],
+    ['agent_credential_warning_days', 'Warning days before expiry', 0],
+    ['agent_credential_urgent_days', 'Urgent days before expiry', 0],
+  ];
+  const boolFields = [
+    ['agent_credential_extend_all', 'Allow Extend all'],
+    ['revoke_agent_credentials_on_account_change', 'Revoke agent credentials by default on account changes'],
+  ];
+
+  function draw(policy) {
+    const profile = field({ id: 'agent-policy-profile', label: 'Profile', type: 'select', value: policy.profile,
+      options: [['office', 'Office'], ['home', 'Home']], hint: 'Changing the profile applies its defaults.' });
+    const custom = h('fieldset', { class: 'stack' }, h('legend', null, 'Effective settings'),
+      h('div', { class: 'form-row' }, dayFields.map(([name, label, min]) => h('label', { class: 'field' }, label,
+        h('input', { name, type: 'number', min, max: 366, step: 1, required: true, value: String(policy[name]) })))),
+      boolFields.map(([name, label]) => h('label', { class: 'toolbar' }, h('input', { name, type: 'checkbox', checked: policy[name] }), label)));
+    const button = h('button', { type: 'submit', class: 'primary' }, 'Save agent credential policy');
+    const form = h('form', { class: 'form' }, profile, custom,
+      field({ id: 'agent-policy-reason', label: 'Reason', required: true, maxlength: 200 }), button);
+    const source = { stored: 'Saved policy', profile: 'Profile defaults', 'legacy-launch': 'Legacy launch lifetime and profile defaults' };
+    const selector = form.querySelector('#agent-policy-profile');
+    selector.addEventListener('change', () => { custom.disabled = selector.value !== policy.profile; });
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const values = formValues(form);
+      const changes = { profile: values['agent-policy-profile'], reason: values['agent-policy-reason'] };
+      if (changes.profile === policy.profile) {
+        for (const [name] of dayFields) changes[name] = Number(values[name]);
+        for (const [name] of boolFields) changes[name] = values[name] === 'on';
+      }
+      const answer = await act(button, () => ctx.api.updateAgentCredentialPolicy(changes), { success: 'Policy saved' }).catch(() => null);
+      if (answer) draw(answer.policy);
+    });
+    panel.hidden = false;
+    body.replaceChildren(h('p', { class: 'small muted' }, source[policy.source], '. Zero turns off a warning band.'), form);
+  }
+
+  async function load() {
+    try { draw((await ctx.api.agentCredentialPolicy()).policy); }
+    catch (error) {
+      if (error.status === 404) return;
+      panel.hidden = false;
+      body.replaceChildren(errorState(error, load));
+    }
+  }
+  load();
+  return panel;
+}
+
 export async function users(ctx) {
   if (!ctx.me.superuser) {
     return h('div', { class: 'stack' }, pageHead({ title: 'People & access' }), h('div', { class: 'banner crit', role: 'alert' }, 'Only a superuser can manage accounts.'));
@@ -20,7 +75,7 @@ export async function users(ctx) {
     host.replaceChildren(rows.length ? h('div', { class: 'table-wrap' }, h('table', null,
       h('thead', null, h('tr', null, h('th', { scope: 'col' }, 'Person'), h('th', { scope: 'col' }, 'Access'), h('th', { scope: 'col', class: 'hide-narrow' }, 'Created'), h('th', { scope: 'col' }, h('span', { class: 'visually-hidden' }, 'Actions')))),
       h('tbody', null, rows.map((u) => h('tr', null,
-        h('td', null, h('div', { class: 'toolbar' }, h('span', { class: 'avatar', 'aria-hidden': 'true' }, initials(u.display_name)), h('div', null, h('div', { class: 'title' }, u.display_name), h('div', { class: 'sub' }, '@' + u.username, ' · ', h('code', null, u.id))))),
+        h('td', null, h('div', { class: 'toolbar' }, h('span', { class: 'avatar', 'aria-hidden': 'true' }, initials(u.display_name)), h('div', null, h('div', { class: 'title' }, u.display_name), h('div', { class: 'sub' }, u.username, ' · ', h('code', null, u.id))))),
         h('td', null, u.disabled ? h('span', { class: 'chip crit' }, 'Disabled') : u.superuser ? h('span', { class: 'chip plain' }, 'Superuser') : h('span', { class: 'chip ok' }, 'Active')),
         h('td', { class: 'hide-narrow muted' }, time(u.created_at)),
         h('td', null, u.disabled ? null : h('div', { class: 'actions' },
@@ -46,7 +101,7 @@ export async function users(ctx) {
     const others = people.filter((u) => !u.project_grant);
     const limitForm = (u) => {
       const form = h('form', { class: 'toolbar', novalidate: true, 'data-grant': u.id },
-        h('span', null, h('strong', null, u.display_name), ` (@${u.username}): ${u.projects_created + ((u.projects_held || []).length)} of ${u.project_grant.limit} in use`, (u.projects_held || []).length ? ` (${u.projects_held.length} not finished or not registered: ${u.projects_held.join(', ')})` : ''),
+        h('span', null, h('strong', null, u.display_name), ` (${u.username}): ${u.projects_created + ((u.projects_held || []).length)} of ${u.project_grant.limit} in use`, (u.projects_held || []).length ? ` (${u.projects_held.length} not finished or not registered: ${u.projects_held.join(', ')})` : ''),
         h('label', { class: 'visually-hidden', for: 'limit-' + u.id }, 'Limit for ' + u.display_name),
         h('input', { id: 'limit-' + u.id, name: 'limit', type: 'number', min: 1, max: 100, value: String(u.project_grant.limit) }),
         h('button', { type: 'submit' }, 'Change limit'),
@@ -66,7 +121,7 @@ export async function users(ctx) {
     };
     const add = others.length ? h('form', { class: 'form', novalidate: true, id: 'grant-add' },
       h('div', { class: 'form-row' },
-        field({ id: 'g-account', label: 'Account', type: 'select', value: others[0].id, options: others.map((u) => [u.id, `${u.display_name} (@${u.username})`]) }),
+        field({ id: 'g-account', label: 'Account', type: 'select', value: others[0].id, options: others.map((u) => [u.id, `${u.display_name} (${u.username})`]) }),
         field({ id: 'g-limit', label: 'Projects at one time', type: 'number', value: '5', hint: 'From 1 to 100. Archived projects do not count.' })),
       h('div', null, h('button', { type: 'submit', class: 'primary' }, 'Allow creating projects'))) : null;
     if (add) add.addEventListener('submit', async (event) => {
@@ -111,7 +166,8 @@ export async function users(ctx) {
     h('div', { class: 'toolbar' }, filter),
     host,
     h('section', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', { class: 'small' }, 'New account')), h('div', { class: 'panel-body' }, form)),
-    h('section', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', { class: 'small' }, 'Who may create projects')), grants));
+    h('section', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', { class: 'small' }, 'Who may create projects')), grants),
+    agentCredentialPolicyPanel(ctx));
 }
 
 export async function account(ctx) {
@@ -138,6 +194,6 @@ export async function account(ctx) {
   // Once the form is in the page (kittrial-5bb.503).
   setTimeout(() => focusFirstEmpty(form));
   return h('div', { class: 'stack' },
-    pageHead({ title: 'Account', lede: `Signed in as @${ctx.me.username || ctx.me.id}${ctx.me.superuser ? ' · superuser' : ''}.` }),
+    pageHead({ title: 'Account', lede: `Signed in as ${ctx.me.username || ctx.me.id}${ctx.me.superuser ? ' · superuser' : ''}.` }),
     h('section', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', { class: 'small' }, 'Change password')), h('div', { class: 'panel-body' }, form)));
 }

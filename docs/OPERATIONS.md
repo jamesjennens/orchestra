@@ -2128,6 +2128,26 @@ the sentence is ordinary text. Then `_contains_same_person_approval` and its use
 `SAME_PERSON_APPROVAL` constant in the writer (it must stay as the fallback for an older endpoint until then).
 It needs its own release after B; it is filed as a task, not built here.
 
+### Named verdicts and lane deferrals
+
+Named `approve` and `request-changes` writes use the review-workflow write
+switch above. Installations that already have `review_workflow_writes` enabled
+must turn it off before upgrading if the rollback target still has the earlier,
+exact verdict field set.
+
+For a checkpoint lane state, `lane_state_defer_writes` in
+`deployment.private.json` independently allows a new `defer_reason` paired
+with `not_before`. It defaults off. Only the JSON boolean `true` enables it.
+An operator can enable it through deployment configuration after the rollback
+target accepts the new field. This setting leaves ordinary `not_before` writes
+available. Exact retries of existing lane records reconcile while the switch
+is off. Completing a missing lane record after a partial checkpoint still
+requires the switch if the lane record carries `defer_reason`.
+
+Both settings govern new writes. Stored records still carry the added fields
+after disabling their switch, so use a compatible reader when rolling back
+after an opt-in write.
+
 ### Checkpoint provenance write switch
 
 kittrial-5bb.1 lets a checkpoint record which activity it incorporated (per-entry
