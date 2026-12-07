@@ -27,6 +27,8 @@ PINS = {
     #: Version 4 (kittrial-5bb.588 r3, on .598's version 3): the coordinator's nudge rule names waiting-on-own-job
     #: among the declared waits.
     4: '06ed4196fc735e5cd800df34ffb0b471bdb20fb628556b2b4ad090690fa8fd7a',
+    #: Version 5 (kittrial-5bb.650.2): both worker and coordinator AGENT.md add the "Search before asking" section.
+    5: 'd183f60174cdea9a7bb5b7d7909b7f93ff03db497833b1c81f491c003da542c9',
 }
 
 
@@ -40,7 +42,7 @@ class VersionTests(md.CoordinatorGuideTests):
     def test_the_first_line_is_the_version_line_and_the_server_knows_the_same_version(self):
         for text in self.texts():
             first = text.split('\n', 1)[0]
-            self.assertEqual('AGENT.md version 4 (kittrial-5bb.588)', first)
+            self.assertEqual('AGENT.md version 5 (kittrial-5bb.650)', first)
             self.assertTrue(text.split('\n')[1].startswith('# '))
             found = int(re.fullmatch(r'AGENT\.md version (\d+) \(kittrial-5bb\.\d+\)', first).group(1))
             self.assertEqual(http_service.ApiHandler.AGENT_MD_VERSION, found)
