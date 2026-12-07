@@ -227,7 +227,7 @@ class NoUnguardedParseTests(unittest.TestCase):
     GUARDED_ONLY = ('artifacts.py', 'capability_records.py', 'capability_verification.py', 'context_find.py', 'feedback.py', 'guidance.py',
                     'keyed_entries.py', 'project_creation.py', 'recovery.py', 'requirement_baseline_records.py',
                     'requirement_baselines.py', 'reserved_comments.py', 'review_standards.py', 'rooms.py', 'task_assignment.py',
-                    'decision_attest.py', 'delegations.py', 'host_notes.py', 'owner_ledger.py', 'work.py')
+                    'decision_attest.py', 'delegations.py', 'host_notes.py', 'lookup.py', 'owner_ledger.py', 'work.py')
 
     def bare(self, path):
         return len(re.findall(r'(?<![A-Za-z_.])json\.loads\(', path.read_text(encoding='utf-8')))
@@ -334,6 +334,7 @@ class NoUnguardedParseTests(unittest.TestCase):
             # and listener.socket (stale Unix socket cleanup) through the guard.
             'office_dolt.py': 1,
             'owner_ledger.py': 1,  # durable routing lists and operation outcomes
+            'lookup.py': 2,  # signed lookup cursor and transported CLI query file
             'task_files.py': 9,
             'artifacts.py': 1, 'briefing.py': 4, 'coordination.py': 4, 'endpoint.py': 17,
             'export_requirements.py': 1, 'feedback.py': 3, 'guidance.py': 3,

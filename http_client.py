@@ -99,7 +99,10 @@ def _lifecycle_body_file(path):
         raw = stream.read(1024 * 1024 + 1)
     if len(raw) > 1024 * 1024:
         raise ValueError('Lifecycle request file exceeds 1 MiB')
-    text = raw.decode('utf-8-sig')
+    return _lifecycle_body_text(raw.decode('utf-8-sig'))
+
+
+def _lifecycle_body_text(text):
     depth = 0
     quoted = escaped = False
     for char in text:
@@ -1387,11 +1390,9 @@ def main(argv=None):
                 if len(raw_in.encode('utf-8')) > 65536:
                     parser.error('lookup stdin body exceeds 64 KiB')
                 try:
-                    body = json.loads(raw_in)
-                except ValueError:
-                    parser.error('lookup stdin is not valid JSON')
-                if not isinstance(body, dict):
-                    parser.error('lookup stdin must be a JSON object')
+                    body = _lifecycle_body_text(raw_in)
+                except ValueError as exc:
+                    parser.error(str(exc))
             else:
                 body = {}
                 if args.q is not None:
