@@ -157,9 +157,11 @@ class BoundEndpointTests(unittest.TestCase):
         # `delegation` (kittrial-5bb.407) records a person owner's delegation from their own web
         # session; an operator uses the confined `coordinator delegation-record` instead.
         # `decision-attest` (kittrial-5bb.454 r2) likewise, the author's own session or agent; an operator uses admin.py.
+        # `lookup-sources` (kittrial-5bb.650.2) is the HTTP service's native decision/requirement lookup read under CAP_READ;
+        # a bound SSH key uses the confined `lookup` action instead and may never name `lookup-sources`.
         self.assertEqual(sorted(endpoint.SERVICE_ONLY_ACTIONS), ['assignee-followon', 'assignment-roster', 'create-project', 'creation-standing', 'decision-attest',
                                                                  'delegation', 'host-coordination',
-                                                                 'host-projects', 'project-creations', 'room-decision', 'task-assign', 'task-file', 'task-release',
+                                                                 'host-projects', 'lookup-sources', 'project-creations', 'room-decision', 'task-assign', 'task-file', 'task-release',
                                                                  # kittrial-5bb.598 Slice 2: web wait-snooze action (CAP_COORDINATE).
                                                                  'wait-snooze',
                                                                  'web-guidance',
@@ -173,7 +175,7 @@ class BoundEndpointTests(unittest.TestCase):
                                                                  # by the HTTP route under CAP_COORDINATE only.
                                                                  'web-switches'])
         for action in ('create-project', 'project-creations', 'creation-standing', 'web-merge-slot',
-                       'host-coordination', 'host-projects', 'web-guidance', 'web-lifecycle', 'assignment-roster', 'task-assign', 'task-release',
+                       'host-coordination', 'host-projects', 'lookup-sources', 'web-guidance', 'web-lifecycle', 'assignment-roster', 'task-assign', 'task-release',
                        'assignee-followon', 'task-file', 'room-decision', 'wait-snooze', 'web-release', 'web-standards', 'web-switches'):
             for project in ('alpha', 'beta', 'Not A Name', None):
                 with self.subTest(action=action, project=project):

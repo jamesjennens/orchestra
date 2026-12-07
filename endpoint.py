@@ -1843,26 +1843,6 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         except host_notes.Refusal as error:
             message = HOST_UNAVAILABLE if error.status == 403 else str(error)
             return {'returncode': 2, 'stdout': '', 'stderr': message + '\n', 'owner_facts_status': error.status}
-    if request.get('action') == 'lookup':
-        import host_notes
-        import lookup as lookup_mod
-        try:
-            if authority_config is not None or key_principal is None or key_projects is None:
-                raise host_notes.Refusal(403, host_notes.LOOKUP_FORBIDDEN)
-            if set(request) - {'project', 'actor', 'action', 'args', 'attachments'}:
-                raise host_notes.Refusal(422, 'Host lookup identity comes from the confined launcher')
-            args = request.get('args', [])
-            if not isinstance(args, list):
-                raise host_notes.Refusal(422, 'Invalid host lookup arguments')
-            payload = lookup_mod.parse_host_args(args, request.get('attachments', {}))
-            forwarded = dict(project=request.get('project'), actor=request.get('actor'), principal=key_principal,
-                             projects=sorted(key_projects), scope=host_notes.LOOKUP_SCOPE, payload=payload)
-            host_notes.authorize(root, forwarded, scope=host_notes.LOOKUP_SCOPE)
-            result = host_notes.call(root, forwarded)
-            return {'returncode': 0, 'stdout': json.dumps(result, ensure_ascii=False) + '\n', 'stderr': ''}
-        except host_notes.Refusal as error:
-            message = host_notes.LOOKUP_FORBIDDEN if error.status == 403 else str(error)
-            return {'returncode': 2, 'stdout': '', 'stderr': message + '\n', 'lookup_status': error.status}
     # Host notes repeat registry ownership at the private service before any read/effect.
     # Slot requests bind the block before project, tracker, or authority reads.
     # The shared table is the sole endpoint action/operation capability mapping.
@@ -1908,6 +1888,26 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
     # project, and the capability it names is the one this action needs. Before any action.
     denied=block_mismatch_denial(request,authority_config)
     if denied is not None:return denied
+    if request.get('action') == 'lookup':
+        import host_notes
+        import lookup as lookup_mod
+        try:
+            if authority_config is not None or key_principal is None or key_projects is None:
+                raise host_notes.Refusal(403, host_notes.LOOKUP_FORBIDDEN)
+            if set(request) - {'project', 'actor', 'action', 'args', 'attachments'}:
+                raise host_notes.Refusal(422, 'Host lookup identity comes from the confined launcher')
+            args = request.get('args', [])
+            if not isinstance(args, list):
+                raise host_notes.Refusal(422, 'Invalid host lookup arguments')
+            payload = lookup_mod.parse_host_args(args, request.get('attachments', {}))
+            forwarded = dict(project=name, actor=actor, principal=key_principal,
+                             projects=sorted(key_projects), scope=host_notes.LOOKUP_SCOPE, payload=payload)
+            host_notes.authorize(root, forwarded, scope=host_notes.LOOKUP_SCOPE)
+            result = host_notes.call(root, forwarded)
+            return {'returncode': 0, 'stdout': json.dumps(result, ensure_ascii=False) + '\n', 'stderr': ''}
+        except host_notes.Refusal as error:
+            message = host_notes.LOOKUP_FORBIDDEN if error.status == 403 else str(error)
+            return {'returncode': 2, 'stdout': '', 'stderr': message + '\n', 'lookup_status': error.status}
     if request.get('action')=='session':
         from sessions import execute as session_execute
         args=request.get('args',[])
@@ -4265,6 +4265,8 @@ CONTRIBUTOR_COMMANDS = (
     ('waiting ...', 'open waits, silent lanes and wait metrics, oldest first (--on-me, --all, --role, --metrics)'),
     ('find PHRASE [--kind KIND] [--task TASK] [--state open|all] [--limit N] [--cursor TOKEN] [--json]',
      'bounded, permission-first topic search in this project'),
+    ('lookup [--file FILE | --stdin | --q TEXT | --id ID] [--kind KIND] [--limit N] [--cursor TOKEN] [--json]',
+     'search project decisions, requirements and available owner facts before asking a person'),
     ('ready', 'the tasks nobody holds that you may claim'),
     ('files list|get|put ...', "a task's files over SSH: list them, get one by its sha256 into a folder, put one"),
     ('session register|resume|end', 'the actor session the endpoint keeps for you'),
@@ -4323,7 +4325,7 @@ NEAREST_COMMANDS = {'briefing': 'brief TASK', 'workerguide': 'docs worker-guide'
 #: endpoint. The dispatch in main() is written in terms of this tuple, and a test holds every one of
 #: its names to a line of the table, so the help cannot fall behind the commands (kittrial-5bb.283).
 CLIENT_ACTIONS = ('brief','history','checkpoint','onboard','docs','session','handoff','review','delivery','work',
-                  'wait','waiting','find','feedback','requirement','requirements','ref','capability','interface','proposal','guidance',
+                  'wait','waiting','find','lookup','feedback','requirement','requirements','ref','capability','interface','proposal','guidance',
                   'standards','coordinator')
 
 
