@@ -1776,6 +1776,23 @@ def _scores_coordinators(operators, authority_state, project_name, authority_clo
     return coords
 
 
+def lazy_owners(owners):
+    """``owners`` as a zero-argument reader that calls a callable once, on first use and not before.
+
+    A score's same-party check needs the project's actor -> principal map; a write that carries no
+    score must not read the session registry at all (kittrial-5bb.650.4 r9, review item 1). With
+    ``coordinator_writes`` or ``independent_approval`` on and a damaged registry, an eager read
+    refused every review write, where main refuses only the writes whose own rule needs the map:
+    a listed operator's approval is written without a registry read.
+    """
+    cache=[]
+    def read():
+        if not cache:
+            cache.append(owners() if callable(owners) else (owners or {}))
+        return cache[0]
+    return read
+
+
 def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None,review_writes=None,
             independent_approval=False,coordinator_writes=False,owners=None,verified_web_authority=False,
             lanes_scope='all',provenance_writes=True,identity_names=None,comment_authority=None,
@@ -1973,18 +1990,18 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
         from lifecycle import read_event_rows, host_snapshot
         rows=host_snapshot(read_event_rows(run), run=run, project=path)
         if scores_sub=='assess':
-            owners_map=owners() if callable(owners) else (owners or {})
+            score_owners=lazy_owners(owners)
             std_ctx=standards_context or {}
             extra_same_party=std_ctx.get('score_same_party_with_actor') or std_ctx.get('same_party_with_actor')
             from review_workflow import same_party as _rw_same_party
             def _independent_pair(left, right):
-                if _rw_same_party(left, right, owners_map):
+                if _rw_same_party(left, right, score_owners()):
                     return False
                 if callable(extra_same_party) and extra_same_party(right):
                     return False
                 return True
             return agent_scores.execute_assessment(
-                rows, task, actor, payload, run, independent_check=_independent_pair, owners=owners_map)
+                rows, task, actor, payload, run, independent_check=_independent_pair, owners=score_owners())
         # A void by a caller who is not the assessor is written only when the LIVE caller holds
         # ``coordinate`` (Slice 1 r5 review, item 1): the host's operators, and the actor the
         # endpoint decided the request's descriptor may stand as (``coordinate_holder``: the
@@ -2009,12 +2026,13 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
     op=cleaned_payload.get('operation')
     matches=[row for row in rows if row.get('id')==task and row.get('issue_type')!='event']
     issue_row=matches[0] if len(matches)==1 else None
-    owners_map=owners() if callable(owners) else (owners or {})
+    # The owners are read when a score's same-party check first needs them, not here (lazy_owners).
+    score_owners=lazy_owners(owners)
     std_ctx=standards_context or {}
     extra_score_same_party=std_ctx.get('score_same_party_with_actor') or std_ctx.get('same_party_with_actor')
     from review_workflow import same_party as _rw_same_party_score
     def _score_independent(left, right):
-        if _rw_same_party_score(left, right, owners_map):
+        if _rw_same_party_score(left, right, score_owners()):
             return False
         if callable(extra_score_same_party) and extra_score_same_party(right):
             return False
@@ -2059,7 +2077,7 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
         if piggyback_assess is not None:
             res['score_assessment']=agent_scores.execute_assessment(
                 rows, task, actor, piggyback_assess, run,
-                independent_check=_score_independent, owners=owners_map)
+                independent_check=_score_independent, owners=score_owners())
         return res
     if reg_status=='none':
         if cleaned_payload.get('operation')=='recommend':
