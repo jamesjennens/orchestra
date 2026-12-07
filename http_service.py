@@ -12283,6 +12283,9 @@ class ApiHandler(BaseHTTPRequestHandler):
         Persistent scope churn is unavailable, never an old authorized payload.
         """
         for _attempt in range(3):
+            # kittrial-5bb.207 addendum 2 (P3): each attempt is a fresh pass clock, primed outside the store lock by
+            # agent_wait_authority, so the final validation judges expiry now, not at the request's first reading.
+            self.service.begin_request_clock()
             _agent, scope = self.service.agent_wait_authority(ctx.principal)
             if scope == self._wait_scope_at_read:
                 return status, response

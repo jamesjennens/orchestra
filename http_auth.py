@@ -6679,11 +6679,15 @@ class Service:
         return self._agent(principal.agent_id)
 
     def agent_wait_authority(self, principal):
-        """Read the small wait identity and scope from one live authority view."""
+        """Read the small wait identity and scope from one live authority view.
+
+        kittrial-5bb.207 addendum 2 (section 1, P0/P1): the pass's expiry moment is read BEFORE ``store.lock`` (a SQLite
+        commit when the clock moved, never under the lock), and serves the entry check. Inside the one lock hold there
+        are reads only. The decisions and the exit still CALL _expiry_now, as the ordinary predicates do (addendum
+        f82490bb); with the pass clock open they reuse that reading."""
+        moment = self._expiry_now()
         with self.store.lock:
-            # Each step reads its own expiry clock, as the ordinary predicates do (addendum f82490bb: the
-            # per-capability decision-clock reads are kept): entry, each decision, exit.
-            agent = self._credential_agent(principal)
+            agent = self._credential_agent(principal, moment=moment)
             identity = {'id': agent['id'], 'actor': self.agent_actor(agent),
                         'projects': list(agent.get('projects') or []),
                         'role': agent.get('role')}
