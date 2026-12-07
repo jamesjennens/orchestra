@@ -94,6 +94,15 @@ class CreationTests(InterviewerCase):
         self.assertEqual(422, answer.status, answer.data)
         self.assertNotIn('interviews', self.service.state['agents'][agent_id])
 
+    def test_a_replayed_creation_still_has_no_credential(self):
+        body = {'name': 'Asker', 'interviews': True}
+        first = self.request('POST', '/v1/agents', body, token=self.tokens['carl'], key='make-asker-674')
+        again = self.request('POST', '/v1/agents', body, token=self.tokens['carl'], key='make-asker-674')
+        self.assertEqual(201, first.status, first.data)
+        self.assertEqual(200, again.status, again.data)
+        self.assertIsNone(again.data['credential'])
+        self.assertIs(False, again.data['secret_available'])
+
     def test_a_credential_cannot_make_one(self):
         secret, _agent = self.carrier('carl', 'Worker', scopes=('read', 'tasks'))
         answer = self.request('POST', '/v1/agents', {'name': 'Asker', 'interviews': True}, token=secret)
@@ -177,6 +186,14 @@ class FenceTests(InterviewerCase):
             with self.subTest(route=name):
                 answer = self.request(verb, carrier.fill(pattern), {} if verb != 'GET' else None, token=secret)
                 self.assertIn(answer.status, (401, 403), (name, answer.status))
+
+    def test_two_fenced_scopes_on_one_record_hold_nothing(self):
+        _secret, agent_id = self.carrier('carl', 'Worker', scopes=('read', 'tasks'))
+        _secret2, credential_id = self.plant(agent_id, ['rooms', INTERVIEW], interview_id='int_0000000000000001')
+        state = self.service.state
+        credential = state['credentials'][credential_id]
+        self.assertEqual(frozenset(), http_authority.credential_capabilities(
+            state, credential, state['users'][credential['user_id']], self.project))
 
     def test_the_rooms_and_interview_route_sets_never_overlap(self):
         routes = http_service.FENCED_ROUTES_BY_SCOPE
