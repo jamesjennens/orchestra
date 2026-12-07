@@ -382,6 +382,31 @@ def page(db, query, *, projects, after):
                       + ' ORDER BY stated_on DESC, id DESC LIMIT ?', (*params, query['limit'] + 1)).fetchall()
 
 
+def lookup_rows(db, *, id_filter=None, subject_id=None, history=False, stated_after=None, stated_before=None,
+                max_rows=20000):
+    """Single indexed read for project lookup; drafts are never returned."""
+    if db is None:
+        return [], False
+    conditions = ["status<>'draft'"] if history else ["status='current'"]
+    params = []
+    if id_filter is not None:
+        conditions.append('id=?')
+        params.append(id_filter)
+    if subject_id is not None:
+        conditions.append('subject=?')
+        params.append(subject_id)
+    if stated_after is not None:
+        conditions.append('stated_on>=?')
+        params.append(stated_after[:10])
+    if stated_before is not None:
+        conditions.append('stated_on<=?')
+        params.append(stated_before[:10])
+    rows = db.execute('SELECT * FROM owner_statements WHERE ' + ' AND '.join(conditions)
+                      + ' ORDER BY stated_on DESC, id DESC LIMIT ?', (*params, max_rows + 1)).fetchall()
+    truncated = len(rows) > max_rows
+    return rows[:max_rows], truncated
+
+
 def manifest(project, raw):
     fields(raw, required=('schema_version', 'source_task', 'subject_id', 'rows'))
     if type(raw['schema_version']) is not int or raw['schema_version'] != 1:

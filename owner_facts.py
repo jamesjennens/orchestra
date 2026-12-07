@@ -322,6 +322,48 @@ class OwnerFacts:
             caller = HostCaller('host:' + principal)
             return self._read(caller, caller.user_id, project, filters, None, lambda pid: pid == project)
 
+    def lookup_read(self, principal, project, *, id_filter=None, subject_id=None, history=False,
+                    stated_after=None, stated_before=None, max_rows=20000):
+        """Verified Phase A read contract for lookup: one local SQLite transaction, live coordination auth, redacted links."""
+        with self.store.lock:
+            moment = self.service._expiry_now()
+            self.member(principal, project, CAP_COORDINATE, moment=moment)
+            link_reader = self.link_reader(principal, moment)
+            with ledger.transaction(self.store) as db:
+                version = ledger.generation(db, 'public')
+                rows, truncated = ledger.lookup_rows(
+                    db, id_filter=id_filter, subject_id=subject_id, history=history,
+                    stated_after=stated_after, stated_before=stated_before, max_rows=max_rows)
+            items = [self.dto(row, link_reader) for row in rows]
+            self.member(principal, project, CAP_COORDINATE)
+            return {
+                'schema': SCHEMA,
+                'status': 'partial' if truncated else 'complete',
+                'issues': ['owner-row-limit'] if truncated else [],
+                'generation': 'public:%d' % version,
+                'items': items,
+            }
+
+    def host_lookup_read(self, project, principal, *, id_filter=None, subject_id=None, history=False,
+                         stated_after=None, stated_before=None, max_rows=20000):
+        """Verified Phase A host-adapter read contract for confined lookup; links stay within the enrolled project."""
+        with self.store.lock:
+            if not self.active(project):
+                raise not_found()
+            with ledger.transaction(self.store) as db:
+                version = ledger.generation(db, 'public')
+                rows, truncated = ledger.lookup_rows(
+                    db, id_filter=id_filter, subject_id=subject_id, history=history,
+                    stated_after=stated_after, stated_before=stated_before, max_rows=max_rows)
+            items = [self.dto(row, lambda pid: pid == project) for row in rows]
+            return {
+                'schema': SCHEMA,
+                'status': 'partial' if truncated else 'complete',
+                'issues': ['owner-row-limit'] if truncated else [],
+                'generation': 'public:%d' % version,
+                'items': items,
+            }
+
     def _read(self, principal, actor, project, filters, projects, link_reader):
         from http_service import make_cursor, read_cursor
 
