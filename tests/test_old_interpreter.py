@@ -25,6 +25,7 @@ OWN = 'Run it with Python 3.10 or newer.'
 ADVICE = {'endpoint.py': 'Set "python" in the client configuration to an interpreter of 3.10 or newer on the server',
           'client.py': 'Run the client with Python 3.10 or newer',
           'admin.py': SERVER, 'office_service.py': SERVER, 'http_service.py': SERVER, 'tools/office_verify.py': SERVER,
+          'interview_links.py': OWN, 'interview_store.py': OWN,
           'capabilities.py': OWN, 'http_client.py': OWN, 'lifecycle.py': OWN, 'coordination.py': OWN,
           'requirement_records.py': OWN, 'setup_assistant.py': OWN, 'worker.py': OWN, 'worker_gate.py': OWN,
           'tools/http_rev3_probe.py': OWN, 'tools/http_rev4_probe.py': OWN, 'tools/http_rev5_probe.py': OWN,
@@ -57,7 +58,6 @@ MODULES = ('actor_names.py', 'agent_prompts.py', 'artifacts.py', 'assignee_names
            'host_reads.py', 'host_notes.py', 'http_auth.py', 'http_authority.py', 'interface_lock.py', 'interface_records.py',
            'interface_compatibility.py', 'interface_schema_source.py', 'interface_verification.py',
            'invites.py',  # kittrial-5bb.578: library-only; imported by http_service
-           'interview_links.py', 'interview_store.py',  # kittrial-5bb.672: libraries imported by the web service and admin
            'keyed_entries.py', 'keyed_records.py', 'lane_state.py', 'lanes.py', 'lifecycle_audit.py', 'nudges.py', 'lifecycle_voids.py', 'native.py', 'nudge_messages.py',
            'office_dolt.py',  # kittrial-5bb.520: library-only (no __main__ block); imported by office_service and admin
            'onboarding.py', 'open_items.py', 'owner_facts.py', 'owner_ledger.py',

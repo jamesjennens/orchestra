@@ -294,7 +294,11 @@ class NoUnguardedParseTests(unittest.TestCase):
             # message line through the guard: a room post is text a person wrote, and a
             # nested or lookalike file must be a refusal, never a RecursionError.
             'rooms.py': 4,
-            'interview_store.py': 5,  # Interview folders, guest stamps and restored interview metadata.
+            # The guard parses the trailing interview line before recovery can retain it, validates the
+            # index cache before reuse, bounds the interview metadata read, bounds the guest activity
+            # stamp before evaluating idle time, and validates metadata from a backup before restore.
+            # Complete segment lines share rooms._parse_lines and its guarded parse.
+            'interview_store.py': 5,
             # kittrial-5bb.339: read_cache parses the kit's own cached export rows
             # through the guard (corrupt = a miss and a fresh export). The second
             # (kittrial-5bb.346 r2/r4) is the cache file's HEADER line, read by both
