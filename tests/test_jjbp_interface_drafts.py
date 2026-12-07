@@ -1,6 +1,7 @@
 """Route-bound proposal and acceptance checks with isolated deployment state."""
 import copy
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import io
 import json
 import os
@@ -11,7 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from test_interfaces import payload
 from test_reference_records import OPERATOR, RefNative, acceptance
@@ -148,6 +149,12 @@ class JJBPInterfaceDrafts(unittest.TestCase):
     def draft(self, **changes):
         return payload(**{'owner_project': AREA, **changes})
 
+    def proposal_request(self):
+        body = {key: value for key, value in self.draft().items() if key != 'operation'}
+        return {'project': PROGRAM, 'actor': ACTOR, 'action': 'interface',
+                'args': ['propose', '@attachment:p'],
+                'attachments': {'p': {'flag': '--file', 'text': json.dumps(body)}}}
+
     def success(self, *args, **kwargs):
         response = self.request(*args, **kwargs)
         self.assertEqual(0, response['returncode'], response)
@@ -225,10 +232,7 @@ class JJBPInterfaceDrafts(unittest.TestCase):
     def test_canonical_main_ignores_request_wrapper_identity(self):
         argv = ['endpoint.py', '--root', str(self.root), '--key-project', PROGRAM,
                 '--key-project', AREA, '--key-principal', PRINCIPAL]
-        body = {key: value for key, value in self.draft().items() if key != 'operation'}
-        request = {'project': PROGRAM, 'actor': ACTOR, 'action': 'interface',
-                   'args': ['propose', '@attachment:p'],
-                   'attachments': {'p': {'flag': '--file', 'text': json.dumps(body)}}}
+        request = self.proposal_request()
         before = self.snapshot()
         for field in ('jjbp_wrapper', '_jjbp_wrapper'):
             with self.subTest(field=field), tempfile.TemporaryFile(mode='w+', encoding='utf-8') as stream:
@@ -241,6 +245,85 @@ class JJBPInterfaceDrafts(unittest.TestCase):
                 self.assertEqual((2, 403), (response['returncode'], response.get('records_status')), response)
                 self.assertIn('Interface writes need authenticated web authority', response['stderr'])
                 self.assertEqual(before, self.snapshot())
+
+    def test_canonical_main_does_not_route_a_staging_hint_to_the_writer(self):
+        argv = ['endpoint.py', '--root', str(self.root), '--key-project', PROGRAM,
+                '--key-project', AREA, '--key-principal', PRINCIPAL]
+        request = {'project': PROGRAM, 'actor': ACTOR, 'action': 'interface',
+                   'args': ['propose'], 'staging_wrapper': str(self.wrapper)}
+        before = self.snapshot()
+        with tempfile.TemporaryFile(mode='w+', encoding='utf-8') as stream:
+            stream.write(json.dumps(request))
+            stream.seek(0)
+            output = io.StringIO()
+            with patch.object(sys.modules['__main__'], '__file__', self.endpoint.__file__, create=True), \
+                 patch.object(sys, 'argv', argv), patch.object(sys, 'stdin', stream), \
+                 patch.object(sys, 'stdout', output), \
+                 patch.object(self.endpoint, '_write_jjbp_interface', return_value={'returncode': 0}) as write:
+                self.endpoint.main()
+                write.assert_not_called()
+        response = json.loads(output.getvalue())
+        self.assertEqual((2, 403), (response['returncode'], response.get('records_status')), response)
+        self.assertEqual(before, self.snapshot())
+
+    def test_admitted_checks_the_process_file_against_the_configured_wrapper(self):
+        from jjbp_interface_drafts import admitted
+
+        for program in (self.endpoint.__file__, str(self.other_wrapper), None, str(self.root / 'missing.py')):
+            with self.subTest(program=program), \
+                 patch.object(sys.modules['__main__'], '__file__', program, create=True), \
+                 patch.object(sys, 'argv', [str(self.wrapper)]):
+                self.assertIsNone(admitted(self.root, self.project_path, self.wrapper, PROGRAM, ACTOR,
+                                           PRINCIPAL, frozenset((PROGRAM, AREA))))
+
+    def test_private_dispatch_checks_the_running_wrapper_before_writer_dispatch(self):
+        request = {'project': PROGRAM, 'actor': ACTOR, 'action': 'interface', 'args': ['propose']}
+        before = self.snapshot()
+        with patch.object(sys.modules['__main__'], '__file__', self.endpoint.__file__, create=True), \
+             patch.object(self.endpoint, '_write_jjbp_interface', return_value={'returncode': 0}) as write:
+            response = self.endpoint._execute(
+                self.root, request, key_projects=frozenset((PROGRAM, AREA)), key_principal=PRINCIPAL,
+                jjbp_wrapper=self.wrapper,
+            )
+            write.assert_not_called()
+        self.assertEqual((2, 403), (response['returncode'], response.get('records_status')), response)
+        self.assertEqual(before, self.snapshot())
+
+    def test_staging_writer_checks_running_wrapper_before_opening_authority(self):
+        request = self.proposal_request()
+        before = self.snapshot()
+        with patch.object(sys.modules['__main__'], '__file__', self.endpoint.__file__, create=True), \
+             patch('admin.resolve_http_state_path', side_effect=ValueError('Stopped at authority read')) as read:
+            run = Mock()
+            response = self.endpoint._write_jjbp_interface(
+                self.root, self.project_path, request, request['args'], run, [], self.wrapper,
+                PROGRAM, ACTOR, frozenset((PROGRAM, AREA)), PRINCIPAL,
+                lambda name: self.root / 'projects' / name,
+            )
+            read.assert_not_called()
+            run.assert_not_called()
+        self.assertEqual((2, 403), (response['returncode'], response.get('records_status')), response)
+        self.assertEqual(before, self.snapshot())
+
+    def test_staging_admission_is_checked_again_under_the_write_lock(self):
+        lock = self.endpoint.held_coordination_lock
+
+        @contextmanager
+        def changed_identity(path, *, shared=False):
+            with lock(path, shared=shared):
+                if shared:
+                    yield
+                else:
+                    with patch.object(sys.modules['__main__'], '__file__', self.endpoint.__file__, create=True):
+                        yield
+
+        before = self.snapshot()
+        with patch.object(self.endpoint, 'held_coordination_lock', side_effect=changed_identity), \
+             patch.object(self.endpoint, 'guarded_write', return_value={'returncode': 0}) as write:
+            response = self.request('propose', self.draft())
+            write.assert_not_called()
+        self.assertEqual((2, 403), (response['returncode'], response.get('records_status')), response)
+        self.assertEqual(before, self.snapshot())
 
     def test_adapter_refuses_another_project_even_with_a_bound_actor_there(self):
         other = 'other-area'
