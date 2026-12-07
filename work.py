@@ -2000,8 +2000,12 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                 if callable(extra_same_party) and extra_same_party(right):
                     return False
                 return True
+            # The registry is read by _independent_pair when the same-party check runs, and not
+            # before: execute_assessment never reads ``owners`` when ``independent_check`` is
+            # given, and its earlier refusals (a malformed payload, the assessor scoring their own
+            # work) need none (kittrial-5bb.650.4 r10, review item assess-still-eager).
             return agent_scores.execute_assessment(
-                rows, task, actor, payload, run, independent_check=_independent_pair, owners=score_owners())
+                rows, task, actor, payload, run, independent_check=_independent_pair, owners=None)
         # A void by a caller who is not the assessor is written only when the LIVE caller holds
         # ``coordinate`` (Slice 1 r5 review, item 1): the host's operators, and the actor the
         # endpoint decided the request's descriptor may stand as (``coordinate_holder``: the

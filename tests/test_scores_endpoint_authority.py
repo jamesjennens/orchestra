@@ -29,7 +29,11 @@ In process, with a stub tracker in place of bd, on the harness of tests/test_end
   agent granted in another project alone has no standing in this one;
 * the request's ``authority`` block is read on the web route alone, where the launch vouches
   for it (Opus's r6 review, r8): on the host route it names no void holder and carries no
-  clock, so a caller's own block changes neither the write nor the fold.
+  clock, so a caller's own block changes neither the write nor the fold;
+* a score ASSESS reads the session registry only where its same-party rule needs it (r10,
+  review item assess-still-eager): with a damaged registry the self rule still refuses an
+  assessor's own delivery for that rule, and an assess of another lane's delivery is stopped
+  by the registry, nothing written either way.
 
 ``endpoint.py`` imports fcntl, so the module is skipped where that import fails (Windows).
 """
@@ -338,6 +342,33 @@ class ScoreWriteAuthorityTests(ScoresEndpointHarness):
                              session_block(COORDINATOR, 'read'), COORDINATOR)
         self.assertEqual((126, 403), (refused.get('returncode'), refused.get('authority_status')), refused)
         self.assertIn('needs (%s)' % SCORE_WRITE_STANDINGS, refused['stderr'])
+
+    def test_an_assess_the_self_rule_refuses_is_refused_for_that_rule_with_a_damaged_registry(self):
+        # kittrial-5bb.650.4 r10 (review item assess-still-eager): the scores-assess path handed
+        # execute_assessment owners=score_owners(), so the registry was read before the refusals
+        # that need none of it, and r9's lazy reader made no difference on this path. With a
+        # damaged registry a coordinator's assess of their own delivery is refused for that rule,
+        # not for the registry, and nothing is written; an assess that does need the registry (of
+        # another lane's delivery) is stopped by it, nothing written; with the registry readable
+        # again it is written. With the eager call restored (M1) the registry error comes first
+        # and this pin fails.
+        registry = self.root / 'projects' / PROJECT
+        write_registry(registry, damaged='{ this is not JSON')
+        own = dict(schema_version=1, operation='record-claim-check', operation_id='assess-own', task='task-1',
+                   subject_actor=COORDINATOR, subject_comment_id='task-1-delivery', subject_role='builder',
+                   claims_held=0, claims_refuted=2)
+        with self.assertRaises(agent_scores.ScorePermissionError) as refused:
+            self.write('assess', own, session_block(COORDINATOR, http_authority.CAP_REVIEWS), COORDINATOR)
+        self.assertIn('Nobody scores their own work', str(refused.exception))
+        self.assertEqual(0, self.tracker.written)
+        with self.assertRaises(ValueError) as stopped:
+            self.assess()
+        self.assertIn('session registry cannot be read', str(stopped.exception))
+        self.assertEqual(0, self.tracker.written)
+        write_registry(registry)
+        self.assess()
+        self.assertEqual([(COORDINATOR, 'task-0')],
+                         [(actor, command[2]) for actor, command in self.tracker.calls if command[:2] == ['comments', 'add']])
 
 
 def without_inherited_tests(cls):
