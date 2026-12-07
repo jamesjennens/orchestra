@@ -252,31 +252,31 @@ class LookupHttpTests(ServerHarness):
             'subject_id': self.james, 'type': 'decision', 'stated_on': '2026-12-03',
             'statement': 'Synthetic Tuesday venue briefing is mandatory.',
             'links': [self.visible_link, self.hidden_link],
-        }, token=self.steward, key='of-cur'))
+        }, token=self.steward, key='lookup-of-cur'))
         self.fact_current = self.expect(200, self.request(
             'POST', f"/v1/projects/{self.source}/owner-facts/{d1['id']}/publish",
             {'expected_revision': d1['revision'], 'safety_confirmed': True},
-            token=self.steward, key='of-cur-pub'))
+            token=self.steward, key='lookup-of-cur-pub'))
 
         # Draft only (must NEVER appear in lookup)
         self.fact_draft = self.expect(201, self.request('POST', f'/v1/projects/{self.source}/owner-facts', {
             'subject_id': self.james, 'type': 'fact', 'stated_on': '2026-12-04',
             'statement': 'Private unpublished venue draft canary.',
-        }, token=self.steward, key='of-draft'))
+        }, token=self.steward, key='lookup-of-draft'))
 
         # Withdrawn published fact (must NEVER show old text; tombstone ONLY on history=True)
         d_w = self.expect(201, self.request('POST', f'/v1/projects/{self.source}/owner-facts', {
             'subject_id': self.james, 'type': 'fact', 'stated_on': '2026-12-02',
             'statement': 'Retracted legacy venue remark canary.',
-        }, token=self.steward, key='of-wd'))
+        }, token=self.steward, key='lookup-of-wd'))
         pub_w = self.expect(200, self.request(
             'POST', f"/v1/projects/{self.source}/owner-facts/{d_w['id']}/publish",
             {'expected_revision': d_w['revision'], 'safety_confirmed': True},
-            token=self.steward, key='of-wd-pub'))
+            token=self.steward, key='lookup-of-wd-pub'))
         self.fact_withdrawn = self.expect(200, self.request(
             'POST', f"/v1/projects/{self.source}/owner-facts/{pub_w['id']}/withdraw",
             {'expected_revision': pub_w['revision'], 'reason': 'Withdrawn synthetic remark.'},
-            token=self.steward, key='of-wd-go'))
+            token=self.steward, key='lookup-of-wd-go'))
 
         # Configure synthetic decision/requirement sources on the in-process backend
         self.native_calls = []
@@ -330,6 +330,12 @@ class LookupHttpTests(ServerHarness):
 
     def lookup(self, project, body, *, token=None, headers=None):
         return self.request('POST', f'/v1/projects/{project}/lookup', body, token=token, headers=headers)
+
+    def issue_credential(self, token, project, **body):
+        response = self.request('POST', f'/v1/projects/{project}/worker-credentials',
+                                body or {'label': 'worker'}, token=token)
+        self.assertEqual(201, response.status, response.data)
+        return response.data['credential']
 
     def test_coordinator_searches_all_three_sources_and_redacts_unreadable_links(self):
         # Alex coordinates Research (area) ONLY; has NO access to Program (source)
@@ -443,13 +449,15 @@ class LookupHttpTests(ServerHarness):
     def test_csrf_enforced_for_cookie_post_and_raw_query_kept_out_of_audit_and_errors(self):
         canary = 'confidential-lookup-probe-999'
         # Cookie POST without CSRF token is refused 403
-        cookie_token, csrf = self.login('alex', 'alex-lookup-pass')
-        no_csrf = self.request('POST', f'/v1/projects/{self.area}/lookup', {'q': canary},
-                               cookie=cookie_token)
+        sess = self.request('POST', '/v1/sessions', {'username': 'alex', 'password': 'alex-lookup-pass'})
+        self.assertEqual(201, sess.status, sess.data)
+        cookie = sess.set_cookies()[0].split(';')[0]
+        csrf = sess.data['session']['csrf_token']
+        no_csrf = self.request('POST', f'/v1/projects/{self.area}/lookup', {'q': canary}, cookie=cookie)
         self.assertEqual(403, no_csrf.status)
         with_csrf = self.request('POST', f'/v1/projects/{self.area}/lookup', {'q': canary},
-                                 cookie=cookie_token, headers={'X-CSRF-Token': csrf})
-        self.assertEqual(200, with_csrf.status)
+                                 cookie=cookie, csrf=csrf)
+        self.assertEqual(200, with_csrf.status, with_csrf.data)
         # Raw query text must NEVER appear in audit log or error replies
         self.assertNotIn(canary, json.dumps(self.service.state.get('audit', [])))
         bad = self.lookup(self.area, {'q': canary, 'limit': 999}, token=self.coordinator)
@@ -461,12 +469,12 @@ class LookupHttpTests(ServerHarness):
         with TemporaryDirectory(dir=os.environ.get('TMPDIR')) as td:
             qfile = Path(td) / 'query.json'
             qfile.write_text(json.dumps({'q': 'venue', 'limit': 5}), encoding='utf-8')
-            cfg = Path(td) / 'http.json'
-            cfg.write_text(json.dumps({'server_url': self.base_url}), encoding='utf-8')
+            base_url = f'http://127.0.0.1:{self.port}'
             stdout = io.StringIO()
-            with patch.dict(os.environ, {'ORCHESTRA_TOKEN': self.coordinator}), \
+            with patch.dict(os.environ, {'ORCHESTRA_HTTP_TOKEN': self.coordinator}), \
                     patch.object(sys, 'stdout', stdout):
-                rc = http_client.main(['--config', str(cfg), 'lookup', self.area, '--file', str(qfile)])
+                rc = http_client.main(['--base-url', base_url, '--token', self.coordinator,
+                                       'lookup', self.area, '--file', str(qfile)])
             self.assertEqual(0, rc)
             parsed = json.loads(stdout.getvalue())
             self.assertEqual('lookup-v1', parsed['schema'])
@@ -474,10 +482,10 @@ class LookupHttpTests(ServerHarness):
 
             # --stdin keeps query text out of argv
             stdout2 = io.StringIO()
-            with patch.dict(os.environ, {'ORCHESTRA_TOKEN': self.coordinator}), \
-                    patch.object(sys, 'stdin', io.StringIO(json.dumps({'q': 'venue'}))), \
+            with patch.object(sys, 'stdin', io.StringIO(json.dumps({'q': 'venue'}))), \
                     patch.object(sys, 'stdout', stdout2):
-                rc2 = http_client.main(['--config', str(cfg), 'lookup', self.area, '--stdin'])
+                rc2 = http_client.main(['--base-url', base_url, '--token', self.coordinator,
+                                        'lookup', self.area, '--stdin'])
             self.assertEqual(0, rc2)
             self.assertEqual('lookup-v1', json.loads(stdout2.getvalue())['schema'])
 
@@ -493,7 +501,8 @@ class LookupHttpTests(ServerHarness):
             self.assertEqual('lookup-v1', example_res['schema'])
 
     def test_task_brief_carries_compact_lookup_hint_without_answer_text(self):
-        task_id = self.create_task(self.coordinator, self.area, 'Brief hint fixture')
+        created = self.expect(201, self.create_task(self.coordinator, self.area, 'Brief hint fixture'))
+        task_id = created['task']['id'] if 'task' in created else created['id']
         b_coord = self.expect(200, self.request('GET', f'/v1/projects/{self.area}/tasks/{task_id}/brief',
                                                 token=self.coordinator))
         self.assertIn('lookup', b_coord)
