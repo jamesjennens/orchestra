@@ -29,6 +29,9 @@ class WaitAuthorityPhaseTests(unittest.TestCase):
                       'coordinator_grants': {'first': {'agent': {'granted_by': 'owner'}}}}
         self.service = http_auth.Service(SimpleNamespace(
             state=self.state, lock=threading.RLock(), now=lambda: self.raw,
+            # The store's own authority refresh (on main since .592's base, d44f0757): this in-memory state has no
+            # file behind it, so there is nothing newer to adopt.
+            refresh_authority=lambda **_kwargs: None,
             records=SimpleNamespace(monotonic_now=lambda: self.monotone)))
         self.principal = http_auth.Principal('worker', 'Worker', False, 'credential', 'agent',
                                              credential_id='key', agent_id='agent')

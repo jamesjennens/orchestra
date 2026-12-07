@@ -7207,8 +7207,9 @@ class Service:
     def agent_wait_authority(self, principal):
         """Read the small wait identity and scope from one live authority view."""
         with self.store.lock:
-            moment = self._expiry_now()
-            agent = self._credential_agent(principal, moment=moment)
+            # Each step reads its own expiry clock, as the ordinary predicates do (addendum f82490bb: the
+            # per-capability decision-clock reads are kept): entry, each decision, exit.
+            agent = self._credential_agent(principal)
             identity = {'id': agent['id'], 'actor': self.agent_actor(agent),
                         'projects': list(agent.get('projects') or []),
                         'role': agent.get('role')}
@@ -7217,8 +7218,7 @@ class Service:
                 rights = []
                 for capability in (CAP_READ, CAP_COORDINATE):
                     try:
-                        _project, role = self._decide_authority_locked(principal, project, capability,
-                                                                       moment=moment)
+                        _project, role = self._decide_authority_locked(principal, project, capability)
                     except HttpError as error:
                         if error.status not in (403, 404):
                             raise
