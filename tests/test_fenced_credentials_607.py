@@ -139,7 +139,9 @@ class ScopeRuleTests(FencedCase):
         issuer = self.service.state['users'][credential['user_id']]
         caps = http_authority.credential_capabilities(self.service.state, credential, issuer, self.project)
         self.assertNotIn(http_authority.CAP_READ, caps)
-        self.assertEqual({'rooms'}, set(http_authority.FENCED_SCOPES))
+        # kittrial-5bb.674 (Q2) adds the fenced scope 'interview': no project capability, never ordinarily issued.
+        self.assertEqual({'rooms', 'interview'}, set(http_authority.FENCED_SCOPES))
+        self.assertNotIn('interview', http_authority.SCOPE_CAPABILITIES)
         self.assertEqual(frozenset({http_authority.CAP_ROOMS_POST}), http_authority.SCOPE_CAPABILITIES['rooms'])
 
     def test_every_route_but_the_rooms_posts_refuses_it(self):
