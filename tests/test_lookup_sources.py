@@ -259,6 +259,158 @@ class LookupSourceTests(unittest.TestCase):
                         operators=decisions.OPS, kinds=('owner-statement',))
         self.assertEqual([], self.calls)
 
+    # -- r2 additions (S1 M-A, M-D; S2 aggregate byte & time caps; S3 lock-free endpoint export) --
+
+    def test_malformed_native_row_is_excluded_from_hits_not_only_flagged_partial(self):
+        # S1 / M-A: a malformed decision row with a valid ID must NOT appear in hits.
+        self.module()
+        self.decision('north-good', title='Healthy Decision')
+        malformed_row = {
+            'id': 'north-malformed-dec',
+            'title': 'Malformed Secret Leak',
+            'description': 'Should never appear in lookup hits.',
+            'status': 'open',
+            'issue_type': 'decision',
+            'labels': ['decision'],
+            'comments': [],
+            'created_at': '2026-12-03T00:00:00Z',
+            'malformed': True,
+        }
+        self.extra = json.dumps(malformed_row)
+        result = self.read(('decision',))['decision']
+        self.assertEqual('partial', result['status'])
+        self.assertIn('unreadable-native-row', result['issues'])
+        self.assertEqual(['north-good'], [item['id'] for item in result['items']])
+        self.assertNotIn('Malformed Secret Leak', json.dumps(result))
+        self.assertNotIn('north-malformed-dec', json.dumps(result))
+
+    def test_requirement_receipt_2048_cap_enforced_with_real_constant(self):
+        # S1 / M-D: pin the real 2048-entry cap without monkey-patching MAX_REQUIREMENT_RECEIPTS.
+        import requirement_terminal
+        module = self.module()
+        self.assertEqual(2048, module.MAX_REQUIREMENT_RECEIPTS)
+        self.requirement()
+        journal = self.path / requirement_terminal.JOURNAL
+        journal.mkdir(parents=True, exist_ok=True)
+        for index in range(2049):
+            (journal / f'pad-{index:04d}.json').write_text('{}', encoding='utf-8')
+        result = self.read()
+        self.assertEqual(('unavailable', []), (result['requirement']['status'], result['requirement']['items']))
+        self.assertIn('requirement-proof-limit', result['requirement']['issues'])
+        self.assertEqual('complete', result['decision']['status'])
+
+    def test_requirement_receipt_scan_aggregate_byte_budget_and_deadline(self):
+        # S2: aggregate byte budget and monotonic deadline across the requirement receipt scan.
+        import requirement_terminal
+        module = self.module()
+        self.assertTrue(hasattr(module, 'MAX_REQUIREMENT_SCAN_BYTES'))
+        self.assertTrue(hasattr(module, 'MAX_REQUIREMENT_SCAN_SECONDS'))
+        self.assertGreater(module.MAX_REQUIREMENT_SCAN_BYTES, 0)
+        self.assertGreater(module.MAX_REQUIREMENT_SCAN_SECONDS, 0)
+        self.requirement()
+        journal = self.path / requirement_terminal.JOURNAL
+        journal.mkdir(parents=True, exist_ok=True)
+        # Three receipts well below per-file 64 KiB cap, exceeding a patched 4 KiB aggregate byte budget.
+        for index in range(3):
+            (journal / f'bulk-{index}.json').write_text(json.dumps({'pad': 'x' * 2000}), encoding='utf-8')
+        with patch.object(module, 'MAX_REQUIREMENT_SCAN_BYTES', 4096):
+            res_bytes = self.read()
+        self.assertEqual(('unavailable', []), (res_bytes['requirement']['status'], res_bytes['requirement']['items']))
+        self.assertIn('requirement-proof-limit', res_bytes['requirement']['issues'])
+        self.assertEqual('complete', res_bytes['decision']['status'])
+
+        # Deadline exceeded mid-scan via deterministic stepping monotonic clock.
+        ticks = iter([0.0, 0.1, 100.0, 200.0])
+        with patch.object(requirement_terminal.time, 'monotonic', side_effect=lambda: next(ticks, 200.0)):
+            res_time = self.read()
+        self.assertEqual(('unavailable', []), (res_time['requirement']['status'], res_time['requirement']['items']))
+        self.assertIn('requirement-proof-limit', res_time['requirement']['issues'])
+        self.assertEqual('complete', res_time['decision']['status'])
+
+    def test_endpoint_lookup_sources_runs_outside_coordination_lock_and_rechecks_authority(self):
+        # S3: export + scan must not hold the shared coordination lock, and must re-check authority post-read.
+        import threading
+        try:
+            import endpoint
+        except ModuleNotFoundError:
+            self.skipTest('endpoint requires POSIX fcntl')
+        import native
+        from http_authority import AuthorityConfig
+
+        scratch = TemporaryDirectory(prefix='s3-lock-')
+        self.addCleanup(scratch.cleanup)
+        root = Path(scratch.name)
+        proj = root / 'projects' / 'north'
+        (proj / '.beads').mkdir(parents=True)
+        (proj / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
+        (root / 'deployment.private.json').write_text('{"operators":["operator"]}', encoding='utf-8')
+        store_path = root / 'http-state.json'
+        lock_path = root / 'http-state.json.lock'
+        store_path.write_text(json.dumps({
+            'schema_version': 8,
+            'users': {'u-coord': {'id': 'u-coord', 'username': 'coord', 'display_name': 'Coord',
+                                  'superuser': False, 'disabled': False}},
+            'projects': {'north': {'id': 'north', 'archived': False}},
+            'memberships': {'north': {'u-coord': 'coordinator'}},
+            'sessions': {'s-hash': {'user_id': 'u-coord', 'revoked': False,
+                                    'idle_expires': 9999999999, 'absolute_expires': 9999999999}},
+            'credentials': {}, 'credential_tokens': {}, 'agents': {},
+        }), encoding='utf-8')
+        auth_cfg = AuthorityConfig(str(store_path), str(lock_path))
+        req = {
+            'project': 'north', 'actor': 'u-coord', 'action': 'lookup-sources',
+            'args': ['decision'],
+            'authority': {'via': 'session', 'session_hash': 's-hash', 'user_id': 'u-coord',
+                          'project': 'north', 'capability': 'read'},
+        }
+
+        export_entered = threading.Event()
+        release_export = threading.Event()
+
+        def slow_export(argv, env, max_bytes, timeout=10):
+            export_entered.set()
+            release_export.wait(timeout=5.0)
+            return subprocess.CompletedProcess(argv, 0, '', ''), False
+
+        result_holder = {}
+
+        def run_lookup():
+            with patch.object(native, 'run_bounded', side_effect=slow_export):
+                result_holder['ans'] = endpoint.execute(root, req, authority_config=auth_cfg,
+                                                        require_authority=True)
+
+        worker = threading.Thread(target=run_lookup)
+        worker.start()
+        self.assertTrue(export_entered.wait(timeout=3.0), 'slow export never started')
+        # Acquire EXCLUSIVE coordination lock while lookup-sources export is in flight!
+        import fcntl
+        lock_file = (proj / '.coordination.lock').open('a')
+        try:
+            try:
+                fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired_exclusive = True
+                fcntl.flock(lock_file, fcntl.LOCK_UN)
+            except BlockingIOError:
+                acquired_exclusive = False
+        finally:
+            lock_file.close()
+            release_export.set()
+            worker.join(timeout=5.0)
+
+        self.assertTrue(acquired_exclusive, 'exclusive writer was blocked by lookup-sources during export')
+        self.assertEqual(0, result_holder['ans']['returncode'], result_holder['ans'])
+
+        # Post-read re-check: revoking membership while export is in flight refuses the answer (403).
+        def revoking_export(argv, env, max_bytes, timeout=10):
+            state = json.loads(store_path.read_text(encoding='utf-8'))
+            state['memberships']['north'].pop('u-coord', None)
+            store_path.write_text(json.dumps(state), encoding='utf-8')
+            return subprocess.CompletedProcess(argv, 0, '', ''), False
+
+        with patch.object(native, 'run_bounded', side_effect=revoking_export):
+            refused = endpoint.execute(root, req, authority_config=auth_cfg, require_authority=True)
+        self.assertEqual(403, refused.get('lookup_status'), refused)
+
 
 if __name__ == '__main__':
     unittest.main()

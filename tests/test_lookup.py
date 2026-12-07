@@ -503,18 +503,176 @@ class LookupHttpTests(ServerHarness):
     def test_task_brief_carries_compact_lookup_hint_without_answer_text(self):
         created = self.expect(201, self.create_task(self.coordinator, self.area, 'Brief hint fixture'))
         task_id = created['task']['id'] if 'task' in created else created['id']
-        b_coord = self.expect(200, self.request('GET', f'/v1/projects/{self.area}/tasks/{task_id}/brief',
-                                                token=self.coordinator))
+        # S6: default unflagged GET /brief must NOT carry the lookup key (preserves default body & fingerprints).
+        b_default = self.expect(200, self.request('GET', f'/v1/projects/{self.area}/tasks/{task_id}/brief',
+                                                  token=self.coordinator))
+        self.assertNotIn('lookup', b_default)
+
+        b_coord = self.expect(200, self.request(
+            'GET', f'/v1/projects/{self.area}/tasks/{task_id}/brief?include_lookup_hint=1',
+            token=self.coordinator))
         self.assertIn('lookup', b_coord)
+        self.assertEqual(b_default['activity_cursor'], b_coord['activity_cursor'])
         self.assertEqual(f'/v1/projects/{self.area}/lookup', b_coord['lookup']['route'])
         self.assertEqual(self.area, b_coord['lookup']['project'])
         self.assertTrue(b_coord['lookup']['owner_facts_available'])
         self.assertNotIn('Synthetic Tuesday venue briefing', json.dumps(b_coord['lookup']))
 
-        b_worker = self.expect(200, self.request('GET', f'/v1/projects/{self.area}/tasks/{task_id}/brief',
-                                                 token=self.worker))
+        b_worker = self.expect(200, self.request(
+            'GET', f'/v1/projects/{self.area}/tasks/{task_id}/brief?include_lookup_hint=1',
+            token=self.worker))
         self.assertFalse(b_worker['lookup']['owner_facts_available'])
         self.assertEqual(['decision', 'requirement'], b_worker['lookup']['sources'])
+
+        # Reject bogus include_lookup_hint value
+        bad = self.request('GET', f'/v1/projects/{self.area}/tasks/{task_id}/brief?include_lookup_hint=maybe',
+                           token=self.coordinator)
+        self.assertEqual(422, bad.status)
+
+    def test_inprocess_backend_without_provider_reports_unavailable_not_complete_empty(self):
+        # S4: in-process backend without a lookup_sources_provider must return unavailable, never complete empty.
+        self.backend.lookup_sources_provider = None
+        res = self.expect(200, self.lookup(self.area, {'q': 'venue', 'kinds': ['decision', 'requirement']},
+                                           token=self.coordinator))
+        self.assertEqual('unavailable', res['coverage'])
+        self.assertEqual('unavailable', res['sources']['decision']['status'])
+        self.assertEqual('unavailable', res['sources']['requirement']['status'])
+        self.assertIn('snapshot-unavailable', res['sources']['decision']['issues'])
+        self.assertIn('snapshot-unavailable', res['sources']['requirement']['issues'])
+        self.assertEqual([], res['items'])
+
+    def test_owner_facts_lookup_reader_caps_audience_and_local_install_only(self):
+        # S5 & Q1: pin named lookup reader constants (row, byte, wall-time caps), audience/draft rules, and local-only path.
+        import owner_facts
+        self.assertEqual(20000, owner_ledger.MAX_LOOKUP_ROWS)
+        self.assertGreater(owner_ledger.MAX_LOOKUP_BYTES, 0)
+        self.assertGreater(owner_ledger.MAX_LOOKUP_SECONDS, 0)
+
+        # Seed 3 current statements + 1 draft in the local ledger
+        for i in range(3):
+            with self.service.store.lock, owner_ledger.transaction(self.service.store, write=True) as db:
+                owner_ledger.insert(db, (self.source, self.james), {
+                    'type': 'fact', 'stated_on': f'2026-12-0{i + 1}',
+                    'statement': f'Cap test statement {i} ' + ('z' * 80),
+                    'links': [{'project_id': self.area, 'task_id': f'{self.area}-1'},
+                              {'project_id': self.other, 'task_id': f'{self.other}-9'}],
+                }, (self.pm, 'pm'), f'2026-12-0{i + 1}T00:00:00Z', status='current')
+        with self.service.store.lock, owner_ledger.transaction(self.service.store, write=True) as db:
+            owner_ledger.insert(db, (self.source, self.james), {
+                'type': 'fact', 'stated_on': '2026-12-05',
+                'statement': 'Secret unpublished draft cap fixture.',
+                'links': [],
+            }, (self.pm, 'pm'), '2026-12-05T00:00:00Z', status='draft')
+
+        coord_principal = self.service.authenticate(self.coordinator)
+        reader = owner_facts.OwnerFacts(self.service)
+
+        # Row cap -> partial with owner-row-limit, drafts excluded, foreign links redacted
+        r_row = reader.lookup_read(coord_principal, self.area, history=True, max_rows=2)
+        self.assertEqual('partial', r_row['status'])
+        self.assertIn('owner-row-limit', r_row['issues'])
+        self.assertEqual(2, len(r_row['items']))
+        self.assertNotIn('Secret unpublished draft', json.dumps(r_row))
+        self.assertNotIn(self.other, json.dumps(r_row))
+
+        # Byte cap -> partial with owner-byte-limit
+        r_byte = reader.lookup_read(coord_principal, self.area, history=True, max_bytes=350)
+        self.assertEqual('partial', r_byte['status'])
+        self.assertIn('owner-byte-limit', r_byte['issues'])
+        self.assertLess(len(r_byte['items']), 4)
+
+        # Wall-time cap -> partial with owner-time-limit
+        ticks = iter([0.0, 0.1, 100.0, 200.0])
+        r_time = reader.lookup_read(coord_principal, self.area, history=True, max_seconds=1.0,
+                                    monotonic=lambda: next(ticks, 200.0))
+        self.assertEqual('partial', r_time['status'])
+        self.assertIn('owner-time-limit', r_time['issues'])
+
+        # Audience rule: viewer cannot call lookup_read
+        viewer_principal = self.service.authenticate(self.viewer)
+        with self.assertRaises(http_service.HttpError) as err:
+            reader.lookup_read(viewer_principal, self.area)
+        self.assertEqual(403, err.exception.status)
+
+        # Q1: owner-facts lookup refuses a sidecar symlink pointing outside the install root
+        outside = TemporaryDirectory(prefix='other-install-', dir=os.environ.get('TMPDIR'))
+        self.addCleanup(outside.cleanup)
+        foreign_db = Path(outside.name) / 'other-install.sqlite3'
+        sidecar = Path(self.service.store.records.path)
+        shutil.copy2(str(sidecar), str(foreign_db))
+        backup_sidecar = sidecar.with_suffix('.bak')
+        shutil.move(str(sidecar), str(backup_sidecar))
+        try:
+            os.symlink(str(foreign_db), str(sidecar))
+            with self.assertRaises(http_service.HttpError) as sym_err:
+                reader.lookup_read(coord_principal, self.area)
+            self.assertEqual(503, sym_err.exception.status)
+        finally:
+            if sidecar.is_symlink():
+                sidecar.unlink()
+            shutil.move(str(backup_sidecar), str(sidecar))
+
+        # S5 & Q1 docs pin in docs/OWNER_FACTS.md
+        doc = (KIT / 'docs' / 'OWNER_FACTS.md').read_text(encoding='utf-8')
+        self.assertIn('50 records and 64 KiB', doc)
+        self.assertIn('MAX_LOOKUP_ROWS', doc)
+        self.assertIn('MAX_LOOKUP_BYTES', doc)
+        self.assertIn('MAX_LOOKUP_SECONDS', doc)
+        self.assertIn('local-install-only', doc.lower())
+
+    def test_owner_statements_viewer_and_expired_credential_cases(self):
+        # N1: viewer gets decision+requirement only (403 on explicit owner-statement); expired coord credential -> 401.
+        res_viewer = self.expect(200, self.lookup(self.area, {'q': 'venue'}, token=self.viewer))
+        self.assertEqual({'decision', 'requirement'}, set(res_viewer['sources']))
+        self.assertNotIn('Synthetic Tuesday venue briefing', json.dumps(res_viewer))
+        denied_viewer = self.lookup(self.area, {'q': 'venue', 'kinds': ['owner-statement']}, token=self.viewer)
+        self.assertEqual(403, denied_viewer.status)
+
+        # Expired coordinator credential -> 401, zero owner-statement leak
+        issued = self.expect(201, self.request('POST', f'/v1/projects/{self.area}/credentials', {
+            'label': 'expiring-coord', 'scopes': ['read', 'tasks'], 'actor': 'exp-coord-1',
+        }, token=self.coordinator, key='exp-coord-cred'))
+        cred_token = issued['token']
+        cred_id = issued['credential']['id']
+        with self.service.store.lock:
+            self.service.state['credentials'][cred_id]['expires_at'] = 1.0
+            self.service.store.save()
+        expired = self.lookup(self.area, {'q': 'venue', 'kinds': ['owner-statement']}, token=cred_token)
+        self.assertEqual(401, expired.status)
+        self.assertNotIn('Synthetic Tuesday venue briefing', json.dumps(expired.data))
+
+    def test_served_guidance_carries_exact_lookup_guidance_line(self):
+        # Q2: GET /v1/projects/P/guidance serves the exact single-line LOOKUP_GUIDANCE_LINE without altering text/version.
+        import lookup as lookup_mod
+        self.assertTrue(hasattr(lookup_mod, 'LOOKUP_GUIDANCE_LINE'))
+        self.assertNotIn('\n', lookup_mod.LOOKUP_GUIDANCE_LINE)
+        stub_result = {
+            'schema_version': 1, 'present': True, 'version': 'a' * 64,
+            'set_at': '2026-12-07T00:00:00Z', 'set_by': 'ops', 'set_via': 'host',
+            'text': 'Standing project note.', 'changed': False, 'since': None,
+            'since_known': True, 'previous_version': None, 'previous_text': None,
+            'acknowledged': False, 'attention': True, 'unreadable': False,
+        }
+        self.backend.guidance_command = lambda principal, pid, op, **kw: dict(stub_result)
+        got = self.expect(200, self.request('GET', f'/v1/projects/{self.area}/guidance', token=self.coordinator))
+        self.assertEqual(lookup_mod.LOOKUP_GUIDANCE_LINE, got.get('lookup_guidance'))
+        self.assertEqual('Standing project note.', got['text'])
+        self.assertEqual('a' * 64, got['version'])
+
+        # Same exact line in templates/*.md and AGENT.md v5
+        worker_prompt = (KIT / 'templates/WORKER_PROMPT.md').read_text(encoding='utf-8')
+        coord_prompt = (KIT / 'templates/COORDINATOR_PROMPT.md').read_text(encoding='utf-8')
+        self.assertIn(lookup_mod.LOOKUP_GUIDANCE_LINE, worker_prompt)
+        self.assertIn(lookup_mod.LOOKUP_GUIDANCE_LINE, coord_prompt)
+        node = shutil.which('node')
+        if node:
+            script = (
+                "const m = await import(process.argv[1]);"
+                "console.log(m.agentGuide(m.secretlessPayload({agent:{id:'a1',name:'w',owner_display_name:'O',projects:['alpha'],coordinates:[]},setup:{}}, 'https://office.example:7443')));"
+            )
+            out = run_node_module(self, node, script, SETUP_JS.as_uri())
+            self.assertEqual(0, out.returncode, out.stderr)
+            self.assertIn(lookup_mod.LOOKUP_GUIDANCE_LINE, out.stdout)
 
 
 @unittest.skipUnless(endpoint is not None and os.name == 'posix' and hasattr(socket, 'AF_UNIX'),
@@ -747,6 +905,193 @@ class RepeatMetricsTests(unittest.TestCase):
         # Legitimate escalations (needed-clarification) NEVER count as repeats
         self.assertEqual(0, comp['rollout'][0]['report']['repeated_already_answerable'])
         self.assertEqual(2, comp['rollout'][0]['report']['outcomes']['needed-clarification'])
+
+    # -- r2 additions: M1 durable CLI (restart, damaged file, concurrency), S1 M-B (3 draft layers), N4 --
+
+    def test_m1_durable_cli_record_persists_across_restart_and_reports_week(self):
+        mod = self.mod()
+        scratch = TemporaryDirectory(prefix='lookup-metrics-', dir=os.environ.get('TMPDIR'))
+        self.addCleanup(scratch.cleanup)
+        root = Path(scratch.name)
+        proj = root / 'projects' / 'alpha'
+        (proj / '.beads').mkdir(parents=True)
+        (proj / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
+
+        vetted = {'kind': 'owner-statement', 'id': 'of-' + 'b' * 32, 'generation': 'public:1',
+                  'current': True, 'readable_by_role': True}
+        rec1 = root / 'rec1.json'
+        rec1.write_text(json.dumps({
+            'request_id': 'cli-w50-1', 'week': '2026-W50', 'cohort': 'pilot', 'actor_role': 'coordinator',
+            'topic': 'venue-schedule', 'outcome': 'repeated-already-answerable', 'prior_lookup': False,
+            'answer_record': vetted, 'recorded_at': '2026-12-07T10:00:00Z',
+        }), encoding='utf-8')
+        rec2 = root / 'rec2.json'
+        rec2.write_text(json.dumps({
+            'request_id': 'cli-w50-2', 'week': '2026-W50', 'cohort': 'pilot', 'actor_role': 'lane',
+            'topic': 'release-window', 'outcome': 'first-question', 'prior_lookup': True,
+            'recorded_at': '2026-12-08T10:00:00Z',
+        }), encoding='utf-8')
+
+        # Record via admin.py lookup-metrics record in separate subprocesses (real restart boundary!)
+        for fpath in (rec1, rec2):
+            p = subprocess.run(
+                [sys.executable, str(KIT / 'admin.py'), '--root', str(root),
+                 'lookup-metrics', 'record', 'alpha', '--file', str(fpath)],
+                capture_output=True, text=True, timeout=30)
+            self.assertEqual(0, p.returncode, p.stderr + p.stdout)
+
+        metrics_file = proj / mod.METRICS_FILENAME
+        self.assertTrue(metrics_file.is_file())
+        raw_doc = json.loads(metrics_file.read_text(encoding='utf-8'))
+        self.assertEqual(mod.SCHEMA_VERSION, raw_doc['schema_version'])
+
+        # Fresh subprocess report after restart
+        rep = subprocess.run(
+            [sys.executable, str(KIT / 'admin.py'), '--root', str(root),
+             'lookup-metrics', 'report', 'alpha', '--week', '2026-W50', '--cohort', 'pilot'],
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(0, rep.returncode, rep.stderr + rep.stdout)
+        body = json.loads(rep.stdout)
+        self.assertEqual(2, body['total_observed'])
+        self.assertEqual(1, body['repeated_already_answerable'])
+        self.assertEqual(50.0, body['repeats_per_100'])
+        self.assertEqual(0.5, body['prior_lookup_fraction'])
+
+        # Direct lookup_metrics.py CLI also works cleanly
+        rep_direct = subprocess.run(
+            [sys.executable, str(KIT / 'lookup_metrics.py'),
+             'report', '--project-dir', str(proj), '--week', '2026-W50', '--cohort', 'pilot'],
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(0, rep_direct.returncode, rep_direct.stderr + rep_direct.stdout)
+        self.assertEqual(body, json.loads(rep_direct.stdout))
+
+    def test_m1_damaged_metrics_file_is_reported_and_never_silently_reset(self):
+        mod = self.mod()
+        scratch = TemporaryDirectory(prefix='lookup-metrics-dmg-', dir=os.environ.get('TMPDIR'))
+        self.addCleanup(scratch.cleanup)
+        proj = Path(scratch.name) / 'projects' / 'alpha'
+        proj.mkdir(parents=True)
+        metrics_file = proj / mod.METRICS_FILENAME
+
+        for label, payload in (
+            ('corrupt-json', b'{not valid json'),
+            ('wrong-schema', b'{"schema_version": 99, "records": []}'),
+            ('deeply-nested', b'{"schema_version": 1, "x": ' + b'[' * 200 + b']' * 200 + b'}'),
+        ):
+            with self.subTest(label=label):
+                metrics_file.write_bytes(payload)
+                with self.assertRaises(mod.MetricsDamagedError):
+                    mod.report_durable(proj, '2026-W50', cohort='pilot')
+                with self.assertRaises(mod.MetricsDamagedError):
+                    mod.record_durable(
+                        proj, request_id='r-after-dmg', week='2026-W50', cohort='pilot',
+                        actor_role='coordinator', topic='venue-schedule', outcome='first-question',
+                        prior_lookup=True, recorded_at='2026-12-07T10:00:00Z')
+                # Damaged file is NEVER silently overwritten or reset!
+                self.assertEqual(payload, metrics_file.read_bytes())
+
+    def test_m1_concurrent_records_do_not_lose_entries(self):
+        import threading
+        mod = self.mod()
+        scratch = TemporaryDirectory(prefix='lookup-metrics-conc-', dir=os.environ.get('TMPDIR'))
+        self.addCleanup(scratch.cleanup)
+        proj = Path(scratch.name) / 'projects' / 'alpha'
+        proj.mkdir(parents=True)
+
+        barrier = threading.Barrier(8)
+        errors = []
+
+        def worker(idx):
+            try:
+                barrier.wait(timeout=5.0)
+                mod.record_durable(
+                    proj, request_id=f'conc-{idx}', week='2026-W50', cohort='pilot',
+                    actor_role='lane', topic=f'topic-{idx}', outcome='first-question',
+                    prior_lookup=(idx % 2 == 0), recorded_at=f'2026-12-07T10:00:0{idx}Z')
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=15.0)
+        self.assertEqual([], errors)
+        report = mod.report_durable(proj, '2026-W50', cohort='pilot')
+        self.assertEqual(8, report['total_observed'])
+
+
+class DraftExclusionLayerTests(unittest.TestCase):
+    """S1 / M-B: verify each of the three owner-statement draft exclusions independently under history=true."""
+
+    def test_m_b1_owner_ledger_lookup_rows_excludes_drafts_under_history(self):
+        scratch = TemporaryDirectory(prefix='mb1-ledger-', dir=os.environ.get('TMPDIR'))
+        self.addCleanup(scratch.cleanup)
+        store = Store(Path(scratch.name) / 'state.json')
+        with store.lock, owner_ledger.transaction(store, write=True, initialize=True) as db:
+            cur = owner_ledger.insert(db, ('prog', 'acct-owner'), {
+                'type': 'fact', 'stated_on': '2026-12-03', 'statement': 'Published venue rule.', 'links': [],
+            }, ('acct-pm', 'pm'), '2026-12-03T00:00:00Z', status='current')
+            draft = owner_ledger.insert(db, ('prog', 'acct-owner'), {
+                'type': 'fact', 'stated_on': '2026-12-04', 'statement': 'Draft secret venue note.', 'links': [],
+            }, ('acct-pm', 'pm'), '2026-12-04T00:00:00Z', status='draft')
+            rows, _ = owner_ledger.lookup_rows(db, history=True)
+        ids = [row['id'] for row in rows]
+        self.assertIn(cur['id'], ids)
+        self.assertNotIn(draft['id'], ids)
+
+    def test_m_b2_owner_facts_to_source_excludes_drafts_under_history(self):
+        import lookup as lookup_mod
+        raw = {
+            'status': 'complete', 'issues': [], 'generation': 'public:2',
+            'items': [
+                {'id': 'of-' + '1' * 32, 'status': 'current', 'type': 'fact', 'stated_on': '2026-12-03',
+                 'statement': 'Published venue rule.', 'revision': 1, 'subject_id': 'acct-owner', 'links': []},
+                {'id': 'of-' + '2' * 32, 'status': 'draft', 'type': 'fact', 'stated_on': '2026-12-04',
+                 'statement': 'Draft secret venue note.', 'revision': 1, 'subject_id': 'acct-owner', 'links': []},
+            ],
+        }
+        src = lookup_mod.owner_facts_to_source('prog', raw, history=True)
+        self.assertEqual(['of-' + '1' * 32], [item['id'] for item in src['items']])
+        self.assertNotIn('Draft secret venue note', json.dumps(src))
+
+    def test_m_b3_search_sources_excludes_owner_drafts_under_history(self):
+        import lookup as lookup_mod
+        query = lookup_mod.validate_query({'q': 'venue', 'history': True, 'kinds': ['owner-statement']})
+        sources = {
+            'owner-statement': _source([
+                _doc('owner-statement', 'of-' + '1' * 32, 'Owner fact', 'Published venue rule.',
+                     status='current', authority='published-owner-statement', current=True),
+                _doc('owner-statement', 'of-' + '2' * 32, 'Owner draft', 'Draft secret venue note.',
+                     status='draft', authority='draft', current=False),
+            ]),
+        }
+        res = lookup_mod.search_sources('prog', query, sources, principal_key='user:u1', cursor_key='k' * 32)
+        self.assertEqual(['of-' + '1' * 32], [item['id'] for item in res['items']])
+        self.assertNotIn('Draft secret venue note', json.dumps(res))
+
+
+class HostLookupResilienceTests(unittest.TestCase):
+    """N4: concurrent live state dict mutation during host decision reading must not crash lookup."""
+
+    def test_n4_decision_source_catches_runtime_error_from_concurrent_mutation(self):
+        import decision_attest
+        import lookup_sources
+        scratch = TemporaryDirectory(prefix='n4-host-', dir=os.environ.get('TMPDIR'))
+        self.addCleanup(scratch.cleanup)
+        proj = Path(scratch.name) / 'north'
+        proj.mkdir()
+        row = {
+            'id': 'north-dec-1', 'title': 'Venue', 'description': 'Desc', 'status': 'open',
+            'issue_type': 'decision', 'labels': ['decision'], 'comments': [],
+            'created_at': '2026-12-03T00:00:00Z',
+        }
+        with patch.object(decision_attest, '_standing',
+                          side_effect=RuntimeError('dictionary changed size during iteration')):
+            res = lookup_sources.decision_source(proj, 'north', [row], {}, ['operator'], set())
+        self.assertEqual('partial', res['status'])
+        self.assertIn('unverifiable-decision', res['issues'])
+        self.assertEqual([], res['items'])
 
 
 if __name__ == '__main__':
