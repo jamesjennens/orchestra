@@ -2,6 +2,7 @@
 import datetime
 import json
 import os
+import shlex
 import subprocess
 import sys
 import unittest
@@ -57,21 +58,42 @@ class NativeJJBPInterfaceDrafts(fixture.NativeLinkTests):
         program = self.root / 'projects' / 'pp'
         atomic(program / '.sessions.json', {'schema_version': 1, 'records': {}, 'owners': {actor: principal}})
         wrapper = self.root / 'staging_endpoint.py'
-        wrapper.touch()
+        kit = Path(__file__).resolve().parents[1]
+        wrapper.write_text(
+            'import argparse, json, sys\n'
+            'from pathlib import Path\n'
+            f'sys.path.insert(0, {str(kit)!r})\n'
+            'from endpoint import execute_jjbp_staging\n'
+            'parser = argparse.ArgumentParser(allow_abbrev=False)\n'
+            'parser.add_argument("--root", required=True)\n'
+            'parser.add_argument("--key-project", action="append", required=True)\n'
+            'parser.add_argument("--key-principal", required=True)\n'
+            'args = parser.parse_args()\n'
+            'print(json.dumps(execute_jjbp_staging(Path(args.root), json.load(sys.stdin),\n'
+            '    wrapper=Path(__file__).resolve(), key_projects=frozenset(args.key_project),\n'
+            '    key_principal=args.key_principal)))\n',
+            encoding='utf-8',
+        )
+        launch_path = self.root / 'staging-launch.py'
+        launch_path.symlink_to(wrapper.name)
         marker = self.root / 'deployment.private.json'
         marker.chmod(0o600)
         configure(self.root, 'ops', {'enabled': True, 'wrapper': str(wrapper), 'program': 'pp',
                                     'principal': principal, 'coordinator': actor})
+        command = [sys.executable, str(kit / 'ssh_forced_command.py'), '--root', str(self.root),
+                   '--endpoint', str(launch_path), '--python', str(Path(sys.executable).resolve()),
+                   '--project', 'pp', '--project', 'jjbp', '--principal', principal]
+        env = dict(os.environ, SSH_ORIGINAL_COMMAND=shlex.quote(str(launch_path)))
 
         def staging_request(verb, body):
             clean = {key: value for key, value in body.items() if key != 'operation'}
             request = {'project': 'pp', 'actor': actor, 'action': 'interface',
                        'args': [verb, '@attachment:request'],
                        'attachments': {'request': {'flag': '--file', 'text': json.dumps(clean)}}}
-            return native_fixture.endpoint.execute_jjbp_staging(
-                self.root, request, wrapper=wrapper, key_projects=frozenset({'pp', 'jjbp'}),
-                key_principal=principal,
-            )
+            result = subprocess.run(command, env=env, input=json.dumps(request), capture_output=True,
+                                    text=True, encoding='utf-8', timeout=180)
+            self.assertEqual(0, result.returncode, result.stderr)
+            return json.loads(result.stdout)
 
         first = staging_request('propose', payload(owner_project='jjbp'))
         self.assertEqual(0, first['returncode'], first)

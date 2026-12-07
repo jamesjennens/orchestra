@@ -128,10 +128,11 @@ class JJBPInterfaceDrafts(unittest.TestCase):
                     return self.endpoint.execute(self.root, request, authority_config=self.web_config,
                                                  require_authority=True)
             if route == 'stage' and hasattr(self.endpoint, 'execute_jjbp_staging'):
-                return self.endpoint.execute_jjbp_staging(
-                    self.root, request, wrapper=wrapper or self.wrapper,
-                    key_projects=projects, key_principal=principal,
-                )
+                launch_file = wrapper or self.wrapper
+                with patch.object(sys.modules['__main__'], '__file__', str(launch_file), create=True):
+                    return self.endpoint.execute_jjbp_staging(
+                        self.root, request, wrapper=launch_file, key_projects=projects, key_principal=principal,
+                    )
             # Released reference path: the actual wrapper calls execute in process.
             return self.endpoint.execute(self.root, request, key_projects=projects,
                                          key_principal=principal)
@@ -203,6 +204,23 @@ class JJBPInterfaceDrafts(unittest.TestCase):
         self.refused('propose', self.draft(), route='ordinary')
         self.refused('propose', self.draft(), wrapper=self.other_wrapper)
         self.assertEqual(1, self.proposed()['revision'])
+
+    def test_staging_context_requires_the_running_wrapper_before_dispatch(self):
+        request = {'project': PROGRAM, 'actor': ACTOR, 'action': 'interface', 'args': ['list']}
+        before = self.snapshot()
+        for program in (self.endpoint.__file__, str(self.other_wrapper), None, str(self.root / 'missing.py')):
+            with self.subTest(program=program), \
+                 patch.object(sys.modules['__main__'], '__file__', program, create=True), \
+                 patch.object(sys, 'argv', [str(self.wrapper)]), \
+                 patch.object(self.endpoint, '_execute', return_value={'returncode': 0}) as dispatch:
+                response = self.endpoint.execute_jjbp_staging(
+                    self.root, request, wrapper=self.wrapper,
+                    key_projects=frozenset((PROGRAM, AREA)), key_principal=PRINCIPAL,
+                )
+                dispatch.assert_not_called()
+                self.assertEqual((2, 403), (response['returncode'], response['records_status']))
+                self.assertIn('running staging wrapper', response['stderr'])
+                self.assertEqual(before, self.snapshot())
 
     def test_canonical_main_ignores_request_wrapper_identity(self):
         argv = ['endpoint.py', '--root', str(self.root), '--key-project', PROGRAM,
@@ -308,6 +326,27 @@ class JJBPInterfaceDrafts(unittest.TestCase):
         self.assertEqual(staged['sha256'], read['proposed']['sha256'])
         accepted = self.accept_body(record, key=ordinary['key'], operation_id='operator-draft-web-accept')
         self.assertEqual(2, self.success('accept', accepted, route='web')['revision'])
+
+    def test_missing_staging_setting_preserves_removed_operator_wording(self):
+        import interface_records
+
+        self.proposed()  # An unrelated staging binding exists in the same program.
+        ordinary = self.draft(key='iface.former-operator.v1', operation_id='ordinary-draft')
+        record = interface_records.entry_record(ordinary, 1, 'draft')
+        kind = interface_records.KIND
+        native = self.natives[PROGRAM]
+        native.seed('ordinary-interface', labels=['interface', 'interface:draft', kind.key_label(record['key'])],
+                    status='closed')
+        native.add_comment('ordinary-interface', kind.entry_comment(record), OPERATOR)
+        del self.config[CONFIG]
+        self.config['operators'] = ['replacement-operator']
+        self.write_config()
+
+        response = self.refused('accept', self.accept_body(record, key=ordinary['key']), route='web')
+        self.assertEqual('The stored draft proposer no longer coordinates its defining area',
+                         response['stderr'].strip())
+        read = self.success('get', ordinary['key'], route='web')
+        self.assertEqual(record['sha256'], read['proposed']['sha256'])
 
     def test_disabled_staging_with_missing_provenance_refuses_web_accept(self):
         from jjbp_interface_drafts import configure
