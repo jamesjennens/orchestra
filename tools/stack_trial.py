@@ -504,6 +504,7 @@ def render(report):
         lines.append('result: CLEAN')
     else:
         lines.append('result: CONFLICT (%d unresolved)' % report['unresolved'])
+    lines.append('proof scope: ' + report['resolution_scope'])
     if report['compare']:
         cmp_ = report['compare']
         if cmp_['equal']:
