@@ -1,0 +1,744 @@
+"""End-to-end pins for kittrial-5bb.650.2: look-it-up-first project search,
+authorization, owner-facts contract, CLI/HTTP parity, guidance, and repeat metrics.
+"""
+import importlib
+import importlib.util
+import io
+import json
+import os
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+import unittest
+from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+KIT = Path(__file__).resolve().parents[1]
+if str(KIT) not in sys.path:
+    sys.path.insert(0, str(KIT))
+if str(KIT / 'tests') not in sys.path:
+    sys.path.insert(0, str(KIT / 'tests'))
+
+import briefing
+import client
+import host_notes
+import http_client
+import http_service
+import owner_ledger
+from http_auth import Service, Store
+from test_http_service import ServerHarness
+from test_vscode_setup import SETUP_JS, run_node_module
+
+try:
+    import endpoint
+except ModuleNotFoundError as error:
+    if error.name != 'fcntl':
+        raise
+    endpoint = None
+
+
+def _doc(kind, rid, title, text, *, status='open', authority='counts', current=True,
+         date='2026-12-03T12:00:00Z', date_source='attestation', digest='a' * 64, **extra):
+    row = dict(kind=kind, id=rid, title=title, text=text, status=status, authority=authority,
+               current=current, date=date, date_source=date_source, digest=digest)
+    row.update(extra)
+    return row
+
+
+def _source(items=(), *, status='complete', issues=(), generation=None):
+    if generation is None and status != 'unavailable':
+        import hashlib
+        blob = json.dumps({'status': status, 'issues': sorted(issues), 'items': list(items)},
+                          sort_keys=True, separators=(',', ':')).encode('utf-8')
+        generation = hashlib.sha256(blob).hexdigest()
+    return {'status': status, 'issues': list(issues), 'items': list(items), 'generation': generation}
+
+
+class LookupEngineTests(unittest.TestCase):
+    """Query validation, literal normalization, ranking, ties, escaping, and page bounds."""
+
+    def mod(self):
+        self.assertIsNotNone(importlib.util.find_spec('lookup'), 'lookup module is not implemented yet')
+        return importlib.import_module('lookup')
+
+    def test_query_validation_rejects_bad_inputs_without_echoing_query_text(self):
+        mod = self.mod()
+        canary = 'secret-canary-phrase-xyz'
+        for bad in (
+            {},  # neither q nor id
+            {'q': ''},
+            {'q': '   '},
+            {'q': 'a' * 161},
+            {'q': 'one two three four five six seven eight nine'},  # >8 terms
+            {'q': 'bad\nline ' + canary},
+            {'q': 'ok', 'project': 'alpha'},
+            {'q': 'ok', 'projects': ['alpha']},
+            {'q': 'ok', 'path': '/etc/passwd'},
+            {'q': 'ok', 'kinds': []},
+            {'q': 'ok', 'kinds': ['decision', 'decision']},
+            {'q': 'ok', 'kinds': ['unknown']},
+            {'q': 'ok', 'kinds': ['decision'], 'subject_id': 'acct_1'},
+            {'q': 'ok', 'kinds': ['decision'], 'status': ['bogus-status']},
+            {'q': 'ok', 'kinds': ['decision'], 'status': ['open', 'open']},
+            {'q': 'ok', 'stated_after': '2026-12-10', 'stated_before': '2026-12-01'},
+            {'q': 'ok', 'stated_after': 'not-a-date'},
+            {'q': 'ok', 'limit': 0},
+            {'q': 'ok', 'limit': 51},
+            {'q': 'ok', 'limit': True},
+            {'q': 'ok', 'history': 'yes'},
+            {'q': 'ok', 'extra_field': 1},
+            {'id': '../escape'},
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(Exception) as caught:
+                    mod.validate_query(bad)
+                self.assertNotIn(canary, str(caught.exception))
+
+        # Explicit ID without q is valid; wildcards are literal characters, never glob/regex.
+        ok_id = mod.validate_query({'id': 'north-dec-1'})
+        self.assertEqual('north-dec-1', ok_id['id'])
+        self.assertIsNone(ok_id['q'])
+        ok_lit = mod.validate_query({'q': 'alpha.* beta?'})
+        self.assertEqual(['alpha.*', 'beta?'], ok_lit['terms'])
+
+    def test_ranking_bands_title_priority_current_status_utc_ties_and_unicode(self):
+        mod = self.mod()
+        # Exact ID/key beats exact phrase beats all-tokens; within band: title > current > date DESC > kind ASC > id ASC.
+        items_dec = [
+            _doc('decision', 'north-dec-exact', 'Unrelated title', 'General body text',
+                 status='open', authority='counts', current=True, date='2026-12-01T00:00:00Z'),
+            _doc('decision', 'north-dec-phrase-body', 'Other heading', 'Use the Café Schedule every Tuesday',
+                 status='open', authority='counts', current=True, date='2026-12-05T00:00:00Z'),
+            _doc('decision', 'north-dec-phrase-title-stale', 'Café Schedule policy', 'Old text',
+                 status='open', authority='attestation-stale', current=False, date='2026-12-06T00:00:00Z'),
+            _doc('decision', 'north-dec-phrase-title-cur-a', 'Café Schedule policy', 'Active text A',
+                 status='open', authority='counts', current=True, date='2026-12-04T00:00:00Z'),
+            _doc('decision', 'north-dec-phrase-title-cur-b', 'Café Schedule policy', 'Active text B',
+                 status='open', authority='counts', current=True, date='2026-12-04T00:00:00Z'),
+            _doc('decision', 'north-dec-tokens', 'Schedule notes', 'Approved at the cafe desk',
+                 status='open', authority='counts', current=True, date='2026-12-07T00:00:00Z'),
+        ]
+        items_req = [
+            _doc('requirement', 'north-req-1', 'Café Schedule policy', 'Requirement body',
+                 status='accepted', authority='validated-acceptance', current=True,
+                 date='2026-12-04T00:00:00Z', date_source='acceptance', key='REQ-CAFE', revision=2,
+                 record_kind='requirement'),
+        ]
+        sources = {
+            'decision': _source(items_dec),
+            'requirement': _source(items_req),
+        }
+        # Exact ID query matches exact ID first
+        by_id = mod.search_sources('north', mod.validate_query({'id': 'north-dec-exact'}), sources,
+                                   principal_key='u:1', cursor_key='k' * 64)
+        self.assertEqual(['north-dec-exact'], [h['id'] for h in by_id['items']])
+
+        # Exact key query matches requirement key
+        by_key = mod.search_sources('north', mod.validate_query({'id': 'REQ-CAFE'}), sources,
+                                    principal_key='u:1', cursor_key='k' * 64)
+        self.assertEqual(['north-req-1'], [h['id'] for h in by_key['items']])
+
+        # Accent-insensitive and case-insensitive phrase/token matching preserves original display text
+        found = mod.search_sources('north', mod.validate_query({'q': 'cafe schedule'}), sources,
+                                   principal_key='u:1', cursor_key='k' * 64)
+        ids = [h['id'] for h in found['items']]
+        # Band 1 (phrase in title, current, date 2026-12-04): decision before requirement, then id ASC
+        # Then Band 1 (phrase in title, stale), then phrase in body, then all tokens split across title+body
+        self.assertEqual([
+            'north-dec-phrase-title-cur-a',
+            'north-dec-phrase-title-cur-b',
+            'north-req-1',
+            'north-dec-phrase-title-stale',
+            'north-dec-phrase-body',
+            'north-dec-tokens',
+        ], ids)
+        # Original display text (accented Café) preserved; never collapsed distinct records with identical text
+        self.assertEqual('Café Schedule policy', found['items'][0]['title'])
+        self.assertEqual(2, sum(1 for h in found['items']
+                                if h['id'] in ('north-dec-phrase-title-cur-a', 'north-dec-phrase-title-cur-b')))
+
+    def test_hit_shape_line_escaping_180_cap_and_dedup_by_source_and_id(self):
+        mod = self.mod()
+        long_text = 'Venue\tpolicy\nline2\u202e\x1b ' + 'word ' * 60
+        dup_a = _doc('decision', 'north-dup', 'Venue\tTitle', long_text, revision=1)
+        dup_b = _doc('decision', 'north-dup', 'Venue\tTitle', long_text, revision=1)
+        sources = {'decision': _source([dup_a, dup_b])}
+        ans = mod.search_sources('north', mod.validate_query({'q': 'venue policy'}), sources,
+                                 principal_key='u:1', cursor_key='k' * 64)
+        self.assertEqual(1, len(ans['items']))
+        hit = ans['items'][0]
+        self.assertEqual('decision', hit['kind'])
+        self.assertEqual('north-dup', hit['id'])
+        self.assertEqual('2026-12-03T12:00:00Z', hit['date'])
+        self.assertEqual('attestation', hit['date_source'])
+        self.assertEqual('open', hit['status'])
+        self.assertEqual('counts', hit['authority'])
+        self.assertTrue(hit['current'])
+        self.assertLessEqual(len(hit['line']), 180)
+        self.assertNotRegex(hit['line'], r'[\n\r\t\x1b\u202e]')
+        self.assertEqual('/v1/projects/north/decisions/north-dup/attestation', hit['link'])
+        self.assertEqual('data', hit['framing'])
+        self.assertEqual('a' * 64, hit['digest'])
+
+    def test_pagination_64k_cap_signed_cursor_and_generation_restart(self):
+        mod = self.mod()
+        items = [_doc('decision', f'north-d-{i:03d}', f'Venue item {i}', 'Shared venue token ' + 'x' * 150,
+                      date=f'2026-12-{(i % 28) + 1:02d}T00:00:00Z') for i in range(60)]
+        sources = {'decision': _source(items)}
+        q = mod.validate_query({'q': 'venue', 'limit': 10})
+        page1 = mod.search_sources('north', q, sources, principal_key='u:1', cursor_key='k' * 64)
+        self.assertEqual(10, len(page1['items']))
+        self.assertIsNotNone(page1['next_cursor'])
+        q2 = mod.validate_query({'q': 'venue', 'limit': 10, 'cursor': page1['next_cursor']})
+        page2 = mod.search_sources('north', q2, sources, principal_key='u:1', cursor_key='k' * 64)
+        self.assertEqual(10, len(page2['items']))
+        self.assertTrue(set(h['id'] for h in page1['items']).isdisjoint(h['id'] for h in page2['items']))
+
+        # Cursor bound to caller, project, query, and generation
+        with self.assertRaises(Exception):
+            mod.search_sources('north', q2, sources, principal_key='u:other', cursor_key='k' * 64)
+        with self.assertRaises(Exception):
+            mod.search_sources('south', q2, sources, principal_key='u:1', cursor_key='k' * 64)
+        with self.assertRaises(Exception):
+            mod.search_sources('north', mod.validate_query({'q': 'other', 'limit': 10, 'cursor': page1['next_cursor']}),
+                               sources, principal_key='u:1', cursor_key='k' * 64)
+        # Generation change -> restart advice (conflict)
+        changed = {'decision': _source(items + [_doc('decision', 'north-d-999', 'Venue new', 'venue')])}
+        with self.assertRaises(Exception) as restart:
+            mod.search_sources('north', q2, changed, principal_key='u:1', cursor_key='k' * 64)
+        self.assertIn('restart', str(restart.exception).lower())
+
+        # Response page bounded to 64 KiB even when limit=50
+        big_items = [_doc('decision', f'north-big-{i:03d}', 'Venue ' + 'T' * 200, 'venue ' + 'B' * 200)
+                     for i in range(50)]
+        with patch.object(mod, 'MAX_RESPONSE_BYTES', 4096):
+            capped = mod.search_sources('north', mod.validate_query({'q': 'venue', 'limit': 50}),
+                                        {'decision': _source(big_items)}, principal_key='u:1', cursor_key='k' * 64)
+        self.assertLessEqual(len(json.dumps(capped, ensure_ascii=False).encode('utf-8')), 4096)
+        self.assertGreater(len(capped['items']), 0)
+        self.assertLess(len(capped['items']), 50)
+        self.assertIsNotNone(capped['next_cursor'])
+
+
+class LookupHttpTests(ServerHarness):
+    """HTTP route POST /v1/projects/P/lookup, Phase A owner-facts contract, auth, CSRF, cold I/O races, and CLI."""
+
+    def setUp(self):
+        super().setUp()
+        self.admin = self.admin_token()
+        self.james, self.owner = self.person('james')
+        self.pm, self.steward = self.person('pm')
+        self.alex, self.coordinator = self.person('alex')
+        self.dana, self.worker = self.person('dana')
+        self.source = self.create_project(self.owner, 'Program')
+        self.area = self.create_project(self.coordinator, 'Research')
+        self.member(self.source, self.pm, 'coordinator', self.owner)
+        self.member(self.area, self.dana, 'contributor', self.coordinator)
+        self.member(self.source, self.dana, 'viewer', self.owner)
+
+        # Provision PM as steward for James on Program and publish one current + one superseded + one withdrawn + one draft
+        self.expect(200, self.request('PUT', '/v1/admin/owner-stewards', {
+            'project_id': self.source, 'subject_id': self.james,
+            'steward_id': self.pm, 'enabled': True,
+        }, token=self.admin))
+        self.visible_link = {'project_id': self.area, 'task_id': self.area + '-1'}
+        self.hidden_link = {'project_id': self.source, 'task_id': self.source + '-9'}
+
+        d1 = self.expect(201, self.request('POST', f'/v1/projects/{self.source}/owner-facts', {
+            'subject_id': self.james, 'type': 'decision', 'stated_on': '2026-12-03',
+            'statement': 'Synthetic Tuesday venue briefing is mandatory.',
+            'links': [self.visible_link, self.hidden_link],
+        }, token=self.steward, key='of-cur'))
+        self.fact_current = self.expect(200, self.request(
+            'POST', f"/v1/projects/{self.source}/owner-facts/{d1['id']}/publish",
+            {'expected_revision': d1['revision'], 'safety_confirmed': True},
+            token=self.steward, key='of-cur-pub'))
+
+        # Draft only (must NEVER appear in lookup)
+        self.fact_draft = self.expect(201, self.request('POST', f'/v1/projects/{self.source}/owner-facts', {
+            'subject_id': self.james, 'type': 'fact', 'stated_on': '2026-12-04',
+            'statement': 'Private unpublished venue draft canary.',
+        }, token=self.steward, key='of-draft'))
+
+        # Withdrawn published fact (must NEVER show old text; tombstone ONLY on history=True)
+        d_w = self.expect(201, self.request('POST', f'/v1/projects/{self.source}/owner-facts', {
+            'subject_id': self.james, 'type': 'fact', 'stated_on': '2026-12-02',
+            'statement': 'Retracted legacy venue remark canary.',
+        }, token=self.steward, key='of-wd'))
+        pub_w = self.expect(200, self.request(
+            'POST', f"/v1/projects/{self.source}/owner-facts/{d_w['id']}/publish",
+            {'expected_revision': d_w['revision'], 'safety_confirmed': True},
+            token=self.steward, key='of-wd-pub'))
+        self.fact_withdrawn = self.expect(200, self.request(
+            'POST', f"/v1/projects/{self.source}/owner-facts/{pub_w['id']}/withdraw",
+            {'expected_revision': pub_w['revision'], 'reason': 'Withdrawn synthetic remark.'},
+            token=self.steward, key='of-wd-go'))
+
+        # Configure synthetic decision/requirement sources on the in-process backend
+        self.native_calls = []
+        self.native_hook = None
+        self.project_sources = {
+            self.area: {
+                'decision': _source([
+                    _doc('decision', f'{self.area}-dec-1', 'Tuesday venue briefing decision',
+                         'Confirmed synthetic Tuesday venue cadence.',
+                         status='open', authority='counts', current=True, date='2026-12-04T03:00:00Z'),
+                ]),
+                'requirement': _source([
+                    _doc('requirement', f'{self.area}-req-1', 'Venue schedule requirement',
+                         'Publish the synthetic venue timetable.',
+                         status='accepted', authority='validated-acceptance', current=True,
+                         date='2026-12-03T10:00:00Z', date_source='acceptance', key='REQ-VENUE', revision=1,
+                         record_kind='requirement'),
+                ]),
+            },
+            self.source: {
+                'decision': _source([
+                    _doc('decision', f'{self.source}-dec-1', 'Program venue decision',
+                         'Program-only venue policy.',
+                         status='open', authority='counts', current=True, date='2026-12-04T04:00:00Z'),
+                ]),
+                'requirement': _source([]),
+            },
+        }
+        self.backend.lookup_sources_provider = self._provide_sources
+
+    def _provide_sources(self, project_id, principal, kinds):
+        self.native_calls.append((project_id, tuple(kinds)))
+        if self.native_hook is not None:
+            hook = self.native_hook
+            self.native_hook = None
+            hook()
+        by_project = self.project_sources.get(project_id, {})
+        return {k: by_project.get(k, _source([])) for k in kinds}
+
+    def person(self, name):
+        password = name + '-lookup-pass'
+        return self.create_account(self.admin, name, password), self.login(name, password)[0]
+
+    def member(self, project, person, role, token):
+        self.expect(200, self.request('PUT', f'/v1/projects/{project}/members/{person}',
+                                      {'role': role}, token=token))
+
+    def expect(self, status, response):
+        self.assertEqual(status, response.status, response.data)
+        return response.data
+
+    def lookup(self, project, body, *, token=None, headers=None):
+        return self.request('POST', f'/v1/projects/{project}/lookup', body, token=token, headers=headers)
+
+    def test_coordinator_searches_all_three_sources_and_redacts_unreadable_links(self):
+        # Alex coordinates Research (area) ONLY; has NO access to Program (source)
+        res = self.expect(200, self.lookup(self.area, {'q': 'venue'}, token=self.coordinator))
+        self.assertEqual('lookup-v1', res['schema'])
+        self.assertEqual(self.area, res['project'])
+        self.assertEqual({'decision', 'requirement', 'owner-statement'}, set(res['sources']))
+        self.assertEqual({'decision', 'requirement', 'owner-statement'}, {h['kind'] for h in res['items']})
+        self.assertEqual('complete', res['coverage'])
+        # Draft and withdrawn old text NEVER leak
+        serialized = json.dumps(res)
+        self.assertNotIn('Private unpublished venue draft canary', serialized)
+        self.assertNotIn('Retracted legacy venue remark canary', serialized)
+        self.assertNotIn(self.source + '-9', serialized)
+        # Owner statement carries only independently readable link (area-1)
+        of_hit = next(h for h in res['items'] if h['kind'] == 'owner-statement')
+        self.assertEqual(self.fact_current['id'], of_hit['id'])
+        self.assertEqual([self.visible_link], of_hit['links'])
+        # One native call for both decision and requirement
+        self.assertEqual([(self.area, ('decision', 'requirement'))], self.native_calls)
+
+    def test_owner_facts_only_query_makes_zero_native_calls_and_handles_tombstone_history(self):
+        res = self.expect(200, self.lookup(self.area, {
+            'id': self.fact_withdrawn['id'], 'kinds': ['owner-statement'], 'history': False,
+        }, token=self.coordinator))
+        self.assertEqual([], self.native_calls)
+        self.assertEqual([], res['items'])
+        hist = self.expect(200, self.lookup(self.area, {
+            'id': self.fact_withdrawn['id'], 'kinds': ['owner-statement'], 'history': True,
+        }, token=self.coordinator))
+        self.assertEqual([], self.native_calls)
+        self.assertEqual(1, len(hist['items']))
+        tomb = hist['items'][0]
+        self.assertEqual('withdrawn', tomb['status'])
+        self.assertFalse(tomb['current'])
+        self.assertEqual('', tomb['line'])
+        self.assertNotIn('Retracted legacy venue remark canary', json.dumps(hist))
+
+    def test_mixed_authorization_omits_owner_facts_completely_for_worker_lane(self):
+        # Dana is contributor on area (CAP_READ only, no CAP_COORDINATE)
+        res = self.expect(200, self.lookup(self.area, {'q': 'venue'}, token=self.worker))
+        self.assertEqual({'decision', 'requirement'}, set(res['sources']))
+        self.assertNotIn('owner-statement', res['sources'])
+        self.assertNotIn('owner-statement', json.dumps(res))
+        self.assertNotIn(self.fact_current['id'], json.dumps(res))
+        # Requesting ONLY owner-statement is refused 403
+        self.expect(403, self.lookup(self.area, {'q': 'venue', 'kinds': ['owner-statement']}, token=self.worker))
+        # Worker credential (CAP_READ) behaves identically
+        wcred = self.issue_credential(self.coordinator, self.area, label='worker', scopes=['read', 'tasks'])['secret']
+        res_cred = self.expect(200, self.lookup(self.area, {'q': 'venue'}, token=wcred))
+        self.assertEqual({'decision', 'requirement'}, set(res_cred['sources']))
+        self.expect(403, self.lookup(self.area, {'q': 'venue', 'kinds': ['owner-statement']}, token=wcred))
+
+    def test_distinct_project_scopes_and_no_cross_project_leakage(self):
+        # Dana is member of both area (contributor) and source (viewer)
+        r_area = self.expect(200, self.lookup(self.area, {'q': 'venue'}, token=self.worker))
+        r_src = self.expect(200, self.lookup(self.source, {'q': 'venue'}, token=self.worker))
+        self.assertNotIn(f'{self.source}-dec-1', json.dumps(r_area))
+        self.assertNotIn(f'{self.area}-dec-1', json.dumps(r_src))
+        # Non-member cannot search
+        self.expect(404, self.lookup(self.source, {'q': 'venue'}, token=self.coordinator))
+
+    def test_live_recheck_after_native_read_catches_demotion_removal_disable_and_archival(self):
+        # 1. Demotion from coordinator -> contributor during cold native I/O drops owner-statement cleanly
+        def demote():
+            self.service.state['memberships'][self.area][self.alex] = 'contributor'
+            self.service.store.save()
+        self.native_hook = demote
+        res = self.expect(200, self.lookup(self.area, {'q': 'venue'}, token=self.coordinator))
+        self.assertEqual({'decision', 'requirement'}, set(res['sources']))
+        self.assertNotIn(self.fact_current['id'], json.dumps(res))
+
+        # Restore role, then test membership removal during native I/O -> 404/403
+        self.service.state['memberships'][self.area][self.alex] = 'coordinator'
+        self.service.store.save()
+        def remove():
+            self.service.state['memberships'][self.area].pop(self.alex, None)
+            self.service.store.save()
+        self.native_hook = remove
+        dropped = self.lookup(self.area, {'q': 'venue'}, token=self.coordinator)
+        self.assertIn(dropped.status, (403, 404))
+        self.assertNotIn(f'{self.area}-dec-1', json.dumps(dropped.data))
+
+        # Restore, then test user disable during native I/O -> 401/403
+        self.service.state['memberships'][self.area][self.alex] = 'coordinator'
+        self.service.store.save()
+        def disable():
+            self.service.state['users'][self.alex]['disabled'] = True
+            self.service.store.save()
+        self.native_hook = disable
+        disabled = self.lookup(self.area, {'q': 'venue'}, token=self.coordinator)
+        self.assertIn(disabled.status, (401, 403))
+
+        # Restore, then test project archival during native I/O -> 404
+        self.service.state['users'][self.alex]['disabled'] = False
+        self.service.store.save()
+        def archive():
+            self.service.state['projects'][self.area]['archived'] = True
+            self.service.store.save()
+        self.native_hook = archive
+        archived = self.lookup(self.area, {'q': 'venue'}, token=self.coordinator)
+        self.assertIn(archived.status, (403, 404))
+
+    def test_unavailable_owner_ledger_reports_unavailable_never_fake_empty(self):
+        with patch.object(owner_ledger, 'transaction', side_effect=owner_ledger.unavailable()):
+            res = self.expect(200, self.lookup(self.area, {'q': 'venue'}, token=self.coordinator))
+        self.assertEqual('unavailable', res['sources']['owner-statement']['status'])
+        self.assertEqual('partial', res['coverage'])
+        self.assertEqual('complete', res['sources']['decision']['status'])
+
+    def test_csrf_enforced_for_cookie_post_and_raw_query_kept_out_of_audit_and_errors(self):
+        canary = 'confidential-lookup-probe-999'
+        # Cookie POST without CSRF token is refused 403
+        cookie_token, csrf = self.login('alex', 'alex-lookup-pass')
+        no_csrf = self.request('POST', f'/v1/projects/{self.area}/lookup', {'q': canary},
+                               cookie=cookie_token)
+        self.assertEqual(403, no_csrf.status)
+        with_csrf = self.request('POST', f'/v1/projects/{self.area}/lookup', {'q': canary},
+                                 cookie=cookie_token, headers={'X-CSRF-Token': csrf})
+        self.assertEqual(200, with_csrf.status)
+        # Raw query text must NEVER appear in audit log or error replies
+        self.assertNotIn(canary, json.dumps(self.service.state.get('audit', [])))
+        bad = self.lookup(self.area, {'q': canary, 'limit': 999}, token=self.coordinator)
+        self.assertEqual(422, bad.status)
+        self.assertNotIn(canary, json.dumps(bad.data))
+
+    def test_http_client_lookup_file_and_stdin_and_agent_md_example(self):
+        # 1. http_client.py lookup --file and --stdin
+        with TemporaryDirectory(dir=os.environ.get('TMPDIR')) as td:
+            qfile = Path(td) / 'query.json'
+            qfile.write_text(json.dumps({'q': 'venue', 'limit': 5}), encoding='utf-8')
+            cfg = Path(td) / 'http.json'
+            cfg.write_text(json.dumps({'server_url': self.base_url}), encoding='utf-8')
+            stdout = io.StringIO()
+            with patch.dict(os.environ, {'ORCHESTRA_TOKEN': self.coordinator}), \
+                    patch.object(sys, 'stdout', stdout):
+                rc = http_client.main(['--config', str(cfg), 'lookup', self.area, '--file', str(qfile)])
+            self.assertEqual(0, rc)
+            parsed = json.loads(stdout.getvalue())
+            self.assertEqual('lookup-v1', parsed['schema'])
+            self.assertGreaterEqual(len(parsed['items']), 1)
+
+            # --stdin keeps query text out of argv
+            stdout2 = io.StringIO()
+            with patch.dict(os.environ, {'ORCHESTRA_TOKEN': self.coordinator}), \
+                    patch.object(sys, 'stdin', io.StringIO(json.dumps({'q': 'venue'}))), \
+                    patch.object(sys, 'stdout', stdout2):
+                rc2 = http_client.main(['--config', str(cfg), 'lookup', self.area, '--stdin'])
+            self.assertEqual(0, rc2)
+            self.assertEqual('lookup-v1', json.loads(stdout2.getvalue())['schema'])
+
+        # 2. Worked example body exported by web/js/agentSetup.js runs against the real route
+        node = shutil.which('node')
+        if node:
+            out = run_node_module(self, node,
+                                  "const m = await import(process.argv[1]); console.log(m.LOOKUP_EXAMPLE_BODY);",
+                                  SETUP_JS.as_uri())
+            self.assertEqual(0, out.returncode, out.stderr)
+            example_body = json.loads(out.stdout.strip())
+            example_res = self.expect(200, self.lookup(self.area, example_body, token=self.coordinator))
+            self.assertEqual('lookup-v1', example_res['schema'])
+
+    def test_task_brief_carries_compact_lookup_hint_without_answer_text(self):
+        task_id = self.create_task(self.coordinator, self.area, 'Brief hint fixture')
+        b_coord = self.expect(200, self.request('GET', f'/v1/projects/{self.area}/tasks/{task_id}/brief',
+                                                token=self.coordinator))
+        self.assertIn('lookup', b_coord)
+        self.assertEqual(f'/v1/projects/{self.area}/lookup', b_coord['lookup']['route'])
+        self.assertEqual(self.area, b_coord['lookup']['project'])
+        self.assertTrue(b_coord['lookup']['owner_facts_available'])
+        self.assertNotIn('Synthetic Tuesday venue briefing', json.dumps(b_coord['lookup']))
+
+        b_worker = self.expect(200, self.request('GET', f'/v1/projects/{self.area}/tasks/{task_id}/brief',
+                                                 token=self.worker))
+        self.assertFalse(b_worker['lookup']['owner_facts_available'])
+        self.assertEqual(['decision', 'requirement'], b_worker['lookup']['sources'])
+
+
+@unittest.skipUnless(endpoint is not None and os.name == 'posix' and hasattr(socket, 'AF_UNIX'),
+                     'Private host adapter requires fcntl and Unix sockets')
+class ConfinedHostLookupTests(unittest.TestCase):
+    """Confined CLI client.py lookup -> endpoint.py -> host_notes.py enrollment and parity."""
+
+    def setUp(self):
+        scratch = TemporaryDirectory(prefix='lookup-host-', dir=os.environ.get('TMPDIR'))
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        (self.root / 'deployment.private.json').write_text('{"operators":["operator"]}')
+        for project in ('north', 'south'):
+            path = self.root / 'projects' / project
+            (path / '.beads').mkdir(parents=True)
+            (path / '.beads' / 'metadata.json').write_text('{}')
+            (path / '.sessions.json').write_text(json.dumps(dict(
+                schema_version=1, records={}, owners={'worker-' + project: 'lane:' + project})))
+        self.service = Service(Store(self.root / 'state.json'))
+        self.service.state['projects']['north'] = {'id': 'north', 'archived': False}
+        self.service.store.save()
+        # Enroll notes ONLY initially — must NOT authorize lookup!
+        self.enroll(scope='notes')
+        # Seed one current owner statement
+        with self.service.store.lock, owner_ledger.transaction(self.service.store, write=True, initialize=True) as db:
+            owner_ledger.insert(db, ('north', 'fixture-subject'), {
+                'type': 'fact', 'stated_on': '2026-12-03',
+                'statement': 'Confined host lookup venue rule.',
+                'links': [{'project_id': 'north', 'task_id': 'north-1'},
+                          {'project_id': 'south', 'task_id': 'south-1'}],
+            }, ('fixture-recorder', 'Fixture recorder'), '2026-12-03T00:00:00Z', status='current')
+        self.running = host_notes.start(self.root, self.service, lambda *_: False)
+        self.addCleanup(self.running.close)
+        # Inject controlled native lookup source on the manager
+        self.service.host_notes_manager.lookup_sources_provider = lambda project, actor, kinds: {
+            k: _source([_doc('decision', f'{project}-dec-host', 'Host venue decision', 'Host venue body')]
+                       if k == 'decision' else [])
+            for k in kinds
+        }
+
+    def enroll(self, *, scope='lookup', revoke=False):
+        return host_notes.enroll(self.root, 'north', 'lane:north', 'operator',
+                                 approved_by='person:owner', approval='decision:reviewed',
+                                 scope=scope, revoke=revoke)
+
+    def call_endpoint(self, args, *, attachments=None, project='north', actor='worker-north',
+                      principal='lane:north', scope=('north',), **extra):
+        req = {'project': project, 'actor': actor, 'action': 'lookup', 'args': list(args),
+               'attachments': attachments or {}, **extra}
+        return endpoint.execute(self.root, req, key_projects=scope, key_principal=principal)
+
+    def test_lookup_requires_independent_enrollment_and_respects_owner_facts_scope(self):
+        # Notes grant alone does NOT authorize lookup
+        att = {'0': {'flag': '--file', 'text': json.dumps({'q': 'venue'})}}
+        denied = self.call_endpoint(['--file', '@attachment:0'], attachments=att)
+        self.assertEqual(403, denied.get('lookup_status'))
+
+        # Enroll lookup ONLY (without owner-facts): decision+requirement returned, owner-statement omitted
+        self.enroll(scope='lookup')
+        res1 = self.call_endpoint(['--file', '@attachment:0'], attachments=att)
+        self.assertEqual(0, res1['returncode'], res1['stderr'])
+        body1 = json.loads(res1['stdout'])
+        self.assertEqual({'decision', 'requirement'}, set(body1['sources']))
+        self.assertNotIn('owner-statement', json.dumps(body1))
+        # Explicitly asking ONLY for owner-statement without owner-facts enrollment -> 403
+        att_of = {'0': {'flag': '--file', 'text': json.dumps({'q': 'venue', 'kinds': ['owner-statement']})}}
+        self.assertEqual(403, self.call_endpoint(['--file', '@attachment:0'], attachments=att_of).get('lookup_status'))
+
+        # Enroll owner-facts too -> all 3 sources available, foreign links filtered to north only
+        self.enroll(scope='owner-facts')
+        res2 = self.call_endpoint(['--file', '@attachment:0'], attachments=att)
+        self.assertEqual(0, res2['returncode'], res2['stderr'])
+        body2 = json.loads(res2['stdout'])
+        self.assertEqual({'decision', 'requirement', 'owner-statement'}, set(body2['sources']))
+        of_hit = next(h for h in body2['items'] if h['kind'] == 'owner-statement')
+        self.assertEqual([{'project_id': 'north', 'task_id': 'north-1'}], of_hit['links'])
+        self.assertNotIn('south-1', json.dumps(body2))
+
+        # Unbound actor / missing principal / wrong principal / extra fields all refused
+        for bad_kw in (dict(principal=None), dict(scope=None), dict(actor='worker-south'), dict(principal='lane:south')):
+            self.assertEqual(403, self.call_endpoint(['--file', '@attachment:0'], attachments=att, **bad_kw).get('lookup_status'))
+        self.assertEqual(422, self.call_endpoint(['--file', '@attachment:0'], attachments=att, extra_key=1).get('lookup_status'))
+
+        # Revoke lookup enrollment -> refused
+        self.enroll(scope='lookup', revoke=True)
+        self.assertEqual(403, self.call_endpoint(['--file', '@attachment:0'], attachments=att).get('lookup_status'))
+
+    def test_client_lookup_accepts_stdin_without_shell_arg_query_text(self):
+        self.assertIn('lookup', client.contributor_command_names())
+        with patch.object(sys, 'stdin', io.StringIO(json.dumps({'q': 'venue'}))):
+            wire = client._wire('north', 'worker-north', ['--stdin'], 'lookup', None)
+        self.assertEqual('lookup', wire['action'])
+        self.assertTrue(any(v.get('flag') == '--file' and 'venue' in v.get('text', '')
+                            for v in wire.get('attachments', {}).values()))
+        self.assertNotIn('venue', ' '.join(wire['args']))
+
+
+class GuidanceAndFingerprintTests(unittest.TestCase):
+    """Guidance updates across WORKER_PROMPT, COORDINATOR_PROMPT, AGENT.md (v5) and unflagged brief preservation."""
+
+    def test_prompts_and_agent_md_instruct_search_before_asking(self):
+        worker_prompt = (KIT / 'templates/WORKER_PROMPT.md').read_text(encoding='utf-8')
+        coord_prompt = (KIT / 'templates/COORDINATOR_PROMPT.md').read_text(encoding='utf-8')
+        self.assertIn('lookup', worker_prompt.lower())
+        self.assertIn('before asking', worker_prompt.lower())
+        self.assertIn('lookup', coord_prompt.lower())
+        self.assertIn('before asking', coord_prompt.lower())
+        self.assertEqual(5, http_service.ApiHandler.AGENT_MD_VERSION)
+
+        node = shutil.which('node')
+        if node:
+            script = (
+                "const m = await import(process.argv[1]);"
+                "const w = m.agentGuide(m.secretlessPayload({agent:{id:'a1',name:'w',owner_display_name:'O',projects:['alpha'],coordinates:[]},setup:{}}, 'https://office.example:7443'));"
+                "const c = m.agentGuide(m.secretlessPayload({agent:{id:'a2',name:'c',owner_display_name:'O',projects:['alpha'],coordinates:[{project:'alpha',effective:true}]},setup:{}}, 'https://office.example:7443'));"
+                "console.log(JSON.stringify({version: m.AGENT_MD_VERSION_LINE, w, c}));"
+            )
+            out = run_node_module(self, node, script, SETUP_JS.as_uri())
+            self.assertEqual(0, out.returncode, out.stderr)
+            got = json.loads(out.stdout)
+            self.assertTrue(got['version'].startswith('AGENT.md version 5 '))
+            for text in (got['w'], got['c']):
+                self.assertIn('/v1/projects/PROJECT/lookup', text)
+                self.assertIn('before asking', text.lower())
+
+    def test_unflagged_briefing_preserves_exact_fields_and_activity_cursor(self):
+        rows = [{
+            'id': 'alpha-1', 'title': 'Task one', 'description': 'Body', 'acceptance_criteria': 'Done',
+            'status': 'open', 'issue_type': 'task', 'assignee': 'worker-1', 'labels': [],
+            'dependencies': [], 'comments': [], 'created_at': '2026-12-03T00:00:00Z',
+            'updated_at': '2026-12-03T00:00:00Z',
+        }]
+        plain = briefing.brief(rows, 'alpha', 'alpha-1')
+        self.assertNotIn('lookup', plain)
+        hinted = briefing.brief(rows, 'alpha', 'alpha-1', include_lookup_hint=True)
+        self.assertEqual(plain['activity_cursor'], hinted['activity_cursor'])
+        self.assertIn('lookup', hinted)
+        self.assertEqual('/v1/projects/alpha/lookup', hinted['lookup']['route'])
+
+
+class RepeatMetricsTests(unittest.TestCase):
+    """Weekly repeated-question measurement: validation, idempotency, out-of-kit coverage, cohort comparison."""
+
+    def mod(self):
+        self.assertIsNotNone(importlib.util.find_spec('lookup_metrics'), 'lookup_metrics module not implemented yet')
+        return importlib.import_module('lookup_metrics')
+
+    def test_measurement_idempotency_validation_coverage_and_weekly_comparison(self):
+        mod = self.mod()
+        ledger = mod.RepeatMetricsLedger()
+        # Reject excluded content / raw question / office codes in topic
+        for bad_topic in ('office_code_1234', 'client-data-leak', 'http://example.org/x', 'Did James say yes?'):
+            with self.assertRaises(ValueError):
+                ledger.record_question(
+                    request_id='req-bad', week='2026-W50', cohort='pilot', actor_role='coordinator',
+                    topic=bad_topic, outcome='first-question', prior_lookup=True, recorded_at='2026-12-07T10:00:00Z')
+
+        # repeated-already-answerable REQUIRES a current readable vetted record
+        with self.assertRaises(ValueError):
+            ledger.record_question(
+                request_id='req-no-rec', week='2026-W50', cohort='pilot', actor_role='coordinator',
+                topic='venue-schedule', outcome='repeated-already-answerable', prior_lookup=False,
+                recorded_at='2026-12-07T10:00:00Z')
+        with self.assertRaises(ValueError):
+            ledger.record_question(
+                request_id='req-stale-rec', week='2026-W50', cohort='pilot', actor_role='coordinator',
+                topic='venue-schedule', outcome='repeated-already-answerable', prior_lookup=False,
+                answer_record={'kind': 'decision', 'id': 'north-1', 'generation': 'a' * 64,
+                               'current': False, 'readable_by_role': True},
+                recorded_at='2026-12-07T10:00:00Z')
+
+        vetted = {'kind': 'owner-statement', 'id': 'of-' + 'a' * 32, 'generation': 'public:1',
+                  'current': True, 'readable_by_role': True}
+        # Baseline week 2026-W50: 2 repeated (with 1 duplicate retry), 1 needed-clarification, 1 first-question
+        ledger.record_question(
+            request_id='w50-1', week='2026-W50', cohort='pilot', actor_role='coordinator',
+            topic='venue-schedule', outcome='repeated-already-answerable', prior_lookup=False,
+            answer_record=vetted, recorded_at='2026-12-07T10:00:00Z')
+        # Exact retry with same request_id counted ONCE
+        ledger.record_question(
+            request_id='w50-1', week='2026-W50', cohort='pilot', actor_role='coordinator',
+            topic='venue-schedule', outcome='repeated-already-answerable', prior_lookup=False,
+            answer_record=vetted, recorded_at='2026-12-07T10:05:00Z')
+        # Conflicting payload with same request_id refused
+        with self.assertRaises(ValueError):
+            ledger.record_question(
+                request_id='w50-1', week='2026-W50', cohort='pilot', actor_role='coordinator',
+                topic='other-topic', outcome='first-question', prior_lookup=False,
+                recorded_at='2026-12-07T10:06:00Z')
+        ledger.record_question(
+            request_id='w50-2', week='2026-W50', cohort='pilot', actor_role='coordinator',
+            topic='venue-schedule', outcome='repeated-already-answerable', prior_lookup=True,
+            answer_record=vetted, recorded_at='2026-12-08T10:00:00Z')
+        ledger.record_question(
+            request_id='w50-3', week='2026-W50', cohort='pilot', actor_role='lane',
+            topic='release-window', outcome='needed-clarification', prior_lookup=True,
+            recorded_at='2026-12-09T10:00:00Z')
+        ledger.record_question(
+            request_id='w50-4', week='2026-W50', cohort='pilot', actor_role='lane',
+            topic='new-scope', outcome='first-question', prior_lookup=False,
+            recorded_at='2026-12-10T10:00:00Z')
+        ledger.set_week_context(week='2026-W50', cohort='pilot', eligible_actors=4, complete_observation=True)
+        ledger.record_out_of_kit(
+            week='2026-W50', cohort='pilot',
+            counts={'first-question': 1, 'repeated-already-answerable': 1, 'needed-clarification': 0, 'unknown': 0},
+            coverage='partial', note='chat tally only')
+
+        # Rollout week 2026-W51: 0 repeated, 2 needed-clarification, 2 first-question (all with prior_lookup)
+        for i, outcome in enumerate(('first-question', 'first-question', 'needed-clarification', 'needed-clarification'), 1):
+            ledger.record_question(
+                request_id=f'w51-{i}', week='2026-W51', cohort='pilot', actor_role='coordinator',
+                topic=f'topic-{i}', outcome=outcome, prior_lookup=True,
+                recorded_at=f'2026-12-1{i}T10:00:00Z')
+        ledger.set_week_context(week='2026-W51', cohort='pilot', eligible_actors=4, complete_observation=False,
+                                incomplete_reason='one lane offline')
+
+        w50 = ledger.weekly_report('2026-W50', cohort='pilot')
+        self.assertEqual(4, w50['total_observed'])
+        self.assertEqual(2, w50['repeated_already_answerable'])
+        self.assertEqual(50.0, w50['repeats_per_100'])
+        self.assertEqual(0.5, w50['prior_lookup_fraction'])
+        self.assertEqual(4, w50['eligible_actors'])
+        self.assertEqual(1, w50['out_of_kit']['counts']['repeated-already-answerable'])
+        self.assertEqual('partial', w50['out_of_kit']['coverage'])
+
+        comp = ledger.compare_weeks('2026-W50', ['2026-W51'], cohort='pilot')
+        self.assertEqual(-2, comp['rollout'][0]['delta_repeated'])
+        self.assertEqual(-50.0, comp['rollout'][0]['delta_repeats_per_100'])
+        self.assertTrue(comp['incomplete_observation'])
+        # Legitimate escalations (needed-clarification) NEVER count as repeats
+        self.assertEqual(0, comp['rollout'][0]['report']['repeated_already_answerable'])
+        self.assertEqual(2, comp['rollout'][0]['report']['outcomes']['needed-clarification'])
+
+
+if __name__ == '__main__':
+    unittest.main()
