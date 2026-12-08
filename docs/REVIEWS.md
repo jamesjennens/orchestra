@@ -960,7 +960,8 @@ Verdicts (`approve` and `request-changes`) accept an optional client-attested `c
 - Absent `.ci-gate.json` defaults to `mode: "off"`. Damaged, symlinked, oversized (`>16 KiB`), duplicate-key, unknown-key, or empty-`required_jobs` configs **fail closed** and refuse `approve`.
 - `admin.py ci-gate PROJECT set --mode required` **refuses** (does not merely warn) if `review_workflow_writes` is OFF.
 - `ci` remains **optional on `request-changes`** so broken or unsafe deliveries can be rejected immediately without waiting for CI.
-- **In-process backend (`http_service.py --backend inprocess`):** Intended for disposable local validation; enforces `.ci-gate.json` when `ci_gate_root` (or `files_root` containing `<project>/.ci-gate.json`) is configured.
+- **In-process backend (`http_service.py --backend inprocess`):** Intended only for disposable local validation; as constructed by `http_service.py` / `build_backend`, it **does not enforce** `.ci-gate.json` (in-process projects have no host project directory). Production deployments must use `--backend endpoint`.
+- **CLI vs HTTP `ci: null` contract (approved legacy exception):** Raw CLI attachments (`client.py review --file` / `review_workflow.check_write_fields`) refuse an explicit `"ci": null` in **both** `off` and `required` modes (`approve/request-changes ci must be an object or absent, not null`). Over HTTP (`POST /v1/projects/{pid}/tasks/{tid}/reviews`), null optional fields are stripped before dispatch, so `ci: null` acts as absent (allowed in `off` mode, refused as missing `ci` in `required` mode).
 
 ### Rollback boundary and runbook
 - **One-way kit floor:** `review-writes on` (any gate mode) followed by one ci-bearing write sets the one-way kit floor at `.680+` for every task holding an unvoided `ci`-bearing record (pre-`.680` `validate()` rejects unknown field `ci` and fails replay as `Malformed contribution-review history`).
@@ -968,8 +969,9 @@ Verdicts (`approve` and `request-changes`) accept an optional client-attested `c
   1. `python3 admin.py --root /PATH/runtime ci-gate PROJECT set --mode off --actor OPERATOR`
   2. `python3 admin.py --root /PATH/runtime review-writes off --actor OPERATOR`
   Existing `ci`-bearing records continue replaying cleanly because `review_workflow_writes` is a write switch, not a read limit.
-- **Emergency downgrade below `.680` (exact order required):**
+- **Emergency downgrade below `.680` (exact order required — ONE-WAY):**
   On a `.680+` kit, `admin.py void-record` **refuses** to void a still-valid `ci`-bearing record (`effective()` keeps it, `protected()` lists it, and `check_void()` raises). The `Malformed` error's pointer to `void-record` works **only on the pre-`.680` binary**. If downgrading binaries below `.680` is unavoidable:
   1. Downgrade to the pre-`.680` binary first;
   2. Void each affected `ci`-bearing comment (and any downstream review-chain comments whose `previous` references it) with the pre-`.680` `admin.py void-record`;
   3. Replay.
+  - **One-way warning:** For any task whose voided `ci`-bearing record `.680` still links into the chain, this emergency runbook is **one-way**. Upgrading back to `.680` later re-evaluates `check_void()` on every read and **restores every voided `ci`-bearing record** that `.680` still links (emitting `"Operator void record(s) refused and ignored ..."`), while `.680`'s `void-record` refuses to re-void it. An operator who uses the emergency downgrade must either **stay on the old binary** or **let a new review record written on the old binary fork the chain first** (which un-protects the old record so its void stays applied) before upgrading back to `.680`.

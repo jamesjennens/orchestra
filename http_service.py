@@ -1808,6 +1808,7 @@ class InProcessBackend:
                     and (named is None or stored.get('contribution_id') == named)
                     and stored.get('summary') == summary
                     and stored_move == move_fields
+                    and stored.get('ci') == payload.get('ci')
                 ):
                     ans = {'review': stored, 'task_version': task['version']}
                     if reg_status == 'none':
@@ -1856,7 +1857,8 @@ class InProcessBackend:
                     if stored.get('kind') == 'request-changes' and stored.get('actor') == actor \
                             and stored.get('contribution_id') == current[-1]['id'] \
                             and stored.get('summary') == summary and stored.get('items') == items \
-                            and read_move_fields(stored) == move_fields:
+                            and read_move_fields(stored) == move_fields \
+                            and stored.get('ci') == payload.get('ci'):
                         return {'review': stored, 'task_version': task['version']}
                     raise invalid('Operation ID already used with different payload or actor')
             if (move_fields or (payload.get('ci') is not None)) and not self.review_workflow_writes:
@@ -1945,12 +1947,9 @@ class InProcessBackend:
         if operation in ('approve', 'request-changes'):
             import admin as _admin
             from review_workflow import check_ci_gate as _check_ci_gate
-            if self.ci_gate_root is not None:
-                _ci_gate = _admin.ci_gate_config(Path(self.ci_gate_root) / project_id)
-            elif self.files_root is not None:
-                _cand = Path(self.files_root) / project_id / _admin.CI_GATE_FILE
-                _ci_gate = (_admin.ci_gate_config(Path(self.files_root) / project_id)
-                            if (_cand.exists() or _cand.is_symlink()) else {'mode': 'off'})
+            _gate_root = self.ci_gate_root if self.ci_gate_root is not None else self.files_root
+            if _gate_root is not None:
+                _ci_gate = _admin.ci_gate_config(Path(_gate_root) / project_id)
             else:
                 _ci_gate = {'mode': 'off'}
             _contrib_view = {
@@ -4153,6 +4152,8 @@ class EndpointBackend:
     #: A refusal by one of the coordinator rules is handed on whole too (kittrial-5bb.197 review
     #: request 01a12894, item 2): it must name the setting and the way to turn it off.
     RULE_REFUSAL_LIMIT = 1500
+    #: CI gate and review-writes refusals (kittrial-5bb.680 r2, s4): handed on whole so none is cut at 200 chars.
+    CI_GATE_REFUSAL_LIMIT = 800
 
     @classmethod
     def _detail_limit(cls, action, said, refused=None):
@@ -4161,15 +4162,29 @@ class EndpointBackend:
         The larger limit is for the kit's own sentence only, never for a caller's text echoed
         back at length: the line must BE the follow-on base refusal, whole, as
         ``review_workflow.BASE_REFUSAL`` describes it (the kit's words, hexadecimal commit
-        ids, a recorder name of a constrained shape), or the endpoint marks it as a
-        coordinator-rule refusal. Those are fixed kit text naming the setting. Anything else keeps the limit
-        it had.
+        ids, a recorder name of a constrained shape), a CI-gate / review-writes refusal, or the
+        endpoint marks it as a coordinator-rule refusal. Those are fixed kit text naming the
+        setting. Anything else keeps the limit it had.
         """
         if action == 'review' and cls.base_refusal(said) is not None:
             return cls.BASE_REFUSAL_LIMIT            # the longest form of the sentence is well below it
+        if action == 'review' and cls.ci_gate_refusal(said):
+            return cls.CI_GATE_REFUSAL_LIMIT
         if refused == 'coordinator-rule':
             return cls.RULE_REFUSAL_LIMIT
         return cls.DETAIL_LIMITS.get(action, cls.DETAIL_LIMIT)
+
+    @staticmethod
+    def ci_gate_refusal(said):
+        """True when ``said`` is a fixed-prefix CI-gate or review-writes refusal line (kittrial-5bb.680 r2, s4)."""
+        if not isinstance(said, str) or not said.startswith('ValueError: '):
+            return False
+        text = said[len('ValueError: '):]
+        return text.startswith((
+            'approve refused: ',
+            'request-changes refused: ',
+            'Review workflow ',
+        ))
 
     @staticmethod
     def base_refusal(said):
@@ -7769,7 +7784,10 @@ class ApiHandler(BaseHTTPRequestHandler):
                 # Closed record schemas apply to every key before digesting the request.
                 owner_write = route_name in {'owner_steward_provision', 'owner_facts_draft',
                                              'owner_facts_change', 'owner_facts_import'}
-                if owner_write or re.fullmatch(r'/v1/projects/[^/]+/requirements(?:/.*)?', urlsplit(self.path).path):
+                req_path = urlsplit(self.path).path
+                if (owner_write
+                        or re.fullmatch(r'/v1/projects/[^/]+/requirements(?:/.*)?', req_path)
+                        or re.fullmatch(r'/v1/projects/[^/]+/tasks/[^/]+/reviews', req_path)):
                     from export_requirements import _unique
                     payload = record_json.loads(body, object_pairs_hook=_unique)
                 else:
@@ -20202,7 +20220,7 @@ def main(argv=None):
     parser.add_argument('--trust-proxy', action='store_true',
                         help='legacy alias: trust forwarded headers from loopback only')
     parser.add_argument('--backend', choices=('endpoint', 'inprocess'), default='endpoint',
-                        help='canonical binding (default: endpoint)')
+                        help='canonical binding (default: endpoint; inprocess is disposable and does not enforce .ci-gate.json)')
     parser.add_argument('--endpoint-python', default='python3',
                         help='interpreter that runs the canonical endpoint')
     parser.add_argument('--endpoint', help='path to canonical endpoint.py')

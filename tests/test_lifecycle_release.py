@@ -168,7 +168,7 @@ def add_review_chain(store, task, approve=True, hold=False, hold_actor=OPERATOR,
     def send(body, actor):
         holder['actor'] = actor
         return rw.execute(store.rows, task, actor, body, run, operators=[OPERATOR],
-                          verifiers=[VERIFIER], review_writes=True)
+                          verifiers=[VERIFIER], review_writes=True, ci_gate={'mode': 'off'})
 
     delivery = dict(kind='bundle', path='reviewer:/deliveries/revision.bundle', sha256='c' * 64)
     contribution = send(chain_payload('contribute', repository='ssh://git.example/project',

@@ -1868,7 +1868,8 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
     if len(args)!=2 or not args[1].startswith('@attachment:'):raise ValueError('A JSON file attachment is required')
     item=attachments.get(args[1].partition(':')[2],{})
     if not isinstance(item,dict) or item.get('flag') not in ('--file','-f') or not isinstance(item.get('text'),str):raise ValueError('Invalid attachment')
-    payload=record_json.loads(item['text'])
+    from export_requirements import _unique
+    payload=record_json.loads(item['text'],object_pairs_hook=_unique)
     if not isinstance(payload,dict) or payload.get('task')!=task:raise ValueError('Payload task mismatch')
     if action=='handoff':
         from handoff import execute as handoff

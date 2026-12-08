@@ -132,7 +132,6 @@ CI_URL_MAX = 240
 CI_SLUG_RE = re.compile(r'^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$')
 CI_URL_RE = re.compile(r'^https://github\.com/([A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100})/actions/runs/([1-9][0-9]*)$')
 CI_ATTESTED_LABEL = 'client-attested CI (unverified by server)'
-_UNSET_CI_GATE = object()
 
 OPTIONAL = {
     'contribute': {'follows'},
@@ -424,20 +423,58 @@ def _valid_slug(slug):
     return owner not in ('.', '..') and repo not in ('.', '..')
 
 
+_GITHUB_REMOTE_PREFIXES = (
+    'https://github.com/',
+    'http://github.com/',
+    'ssh://git@github.com:22/',
+    'ssh://git@github.com/',
+    'git@github.com:',
+    'git://github.com/',
+)
+
+
+def _classify_contribution_repo(repo):
+    """Classify a contribution's repository field (kittrial-5bb.680 r2, m2).
+
+    Returns:
+      - ``('slug', 'owner/repo')`` for recognized GitHub slug/remote URL forms (https/http/ssh/git@/git://,
+        case-insensitive host/scheme, optional single trailing slash and/or ``.git``);
+      - ``('local', label)`` for a bare local project label (no ``/``, ``:``, or ``@``);
+      - ``('ambiguous', raw)`` for a remote-shaped string that does not parse as a canonical GitHub slug.
+    """
+    if not isinstance(repo, str):
+        return ('local', '')
+    s = repo.strip()
+    if not s:
+        return ('local', '')
+    if '/' not in s and ':' not in s and '@' not in s:
+        return ('local', s)
+    candidate = s
+    low = candidate.lower()
+    matched_prefix = False
+    for prefix in _GITHUB_REMOTE_PREFIXES:
+        if low.startswith(prefix):
+            candidate = candidate[len(prefix):]
+            matched_prefix = True
+            break
+    # Strip at most one trailing slash and optional .git suffix (either order: .git/ or .git)
+    if candidate.endswith('/'):
+        candidate = candidate[:-1]
+    if candidate.lower().endswith('.git'):
+        candidate = candidate[:-4]
+    if candidate.endswith('/'):
+        candidate = candidate[:-1]
+    if _valid_slug(candidate):
+        # Accept bare owner/repo (no scheme/colon/at) OR any explicitly matched GitHub remote prefix.
+        if matched_prefix or (':' not in s and '@' not in s and '://' not in s):
+            return ('slug', candidate)
+    return ('ambiguous', s)
+
+
 def _github_slug_from_repo(repo):
     """Extract canonical ``owner/repo`` if ``repo`` is a GitHub slug or URL; else ``None``."""
-    if not isinstance(repo, str):
-        return None
-    s = repo.strip()
-    if not s or '/' not in s:
-        return None
-    for prefix in ('https://github.com/', 'http://github.com/', 'git@github.com:'):
-        if s.lower().startswith(prefix):
-            s = s[len(prefix):]
-            break
-    if s.endswith('.git'):
-        s = s[:-4]
-    return s if _valid_slug(s) else None
+    kind, val = _classify_contribution_repo(repo)
+    return val if kind == 'slug' else None
 
 
 def _validate_write_ci(ci, *, stored=False):
@@ -523,7 +560,12 @@ def check_ci_gate(operation, payload, contribution, ci_gate):
 
     if has_ci:
         _validate_write_ci(ci)
-        if contrib_commit and ci['head_sha'].lower() != contrib_commit.lower():
+        if not contrib_commit or not COMMIT_TEXT.fullmatch(contrib_commit):
+            raise ValueError(
+                f'{operation} refused: contribution {contrib_id or "<unknown>"} has no valid commit SHA '
+                f'to bind ci.head_sha ({ci["head_sha"]}).'
+            )
+        if ci['head_sha'].lower() != contrib_commit.lower():
             raise ValueError(
                 f'{operation} refused: ci.head_sha ({ci["head_sha"]}) does not match '
                 f'contribution {contrib_id} commit ({contrib_commit}); run CI on the exact delivered head.'
@@ -585,11 +627,16 @@ def check_ci_gate(operation, payload, contribution, ci_gate):
             f'approve refused: CI run {ci["run_id"]} repository ({got_repo}) '
             f'does not match project CI gate repository ({gate_repo}).'
         )
-    contrib_slug = _github_slug_from_repo(contrib_repo)
-    if contrib_slug is not None and contrib_slug.lower() != gate_repo.lower():
+    repo_kind, repo_val = _classify_contribution_repo(contrib_repo)
+    if repo_kind == 'slug' and repo_val.lower() != gate_repo.lower():
         raise ValueError(
-            f'approve refused: CI run {ci["run_id"]} repository ({contrib_slug}) '
+            f'approve refused: contribution repository ({repo_val}) '
             f'does not match project CI gate repository ({gate_repo}).'
+        )
+    if repo_kind == 'ambiguous':
+        raise ValueError(
+            f'approve refused: contribution repository ({repo_val}) is remote-shaped '
+            f'and does not match project CI gate repository ({gate_repo}).'
         )
 
     got_wf = ci.get('workflow')
@@ -3507,7 +3554,7 @@ def open_review_requests_by(rows, actor, operators=None, journal=None):
 
 def execute(rows, task, actor, payload, run, operators=None, journal=None, review_writes=None,
             independent_approval=False, coordinator_writes=False, owners=None, verified_web_authority=False,
-            verifiers=None, identity_names=None, move_coordinator=None, ci_gate=_UNSET_CI_GATE):
+            verifiers=None, identity_names=None, move_coordinator=None, ci_gate=None):
     """Validate, CAS and append once; return receipt and projected review state.
 
     ``journal`` is the project directory holding the host-issued
@@ -3725,17 +3772,11 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, revie
     preview = projection(ordered + [(payload, {'id': 'pending-write', 'author': actor, 'created_at': 'pending'})],
                          voids, invalid, refused, preview_positions, reverts, invalid_reverts, closed=closed,
                          assignee=issue.get('assignee'))
-    # kittrial-5bb.680: enforce CI gate on approve and ci-bearing request-changes before the sole native write.
+    # kittrial-5bb.680 (r2 m6): enforce CI gate on approve and ci-bearing request-changes before the
+    # sole native write. Omitted/None ci_gate fails closed on approve; only the project-aware loader
+    # converts a positively observed absent .ci-gate.json into {'mode': 'off'}.
     if payload['operation'] in ('approve', 'request-changes'):
-        if ci_gate is _UNSET_CI_GATE:
-            gate_path = (Path(journal) / '.ci-gate.json') if journal is not None else None
-            if payload['operation'] == 'approve' and gate_path is not None and (gate_path.exists() or gate_path.is_symlink()):
-                effective_gate = None
-            else:
-                effective_gate = {'mode': 'off'}
-        else:
-            effective_gate = ci_gate
-        check_ci_gate(payload['operation'], payload, state.get('contribution') or {}, effective_gate)
+        check_ci_gate(payload['operation'], payload, state.get('contribution') or {}, ci_gate)
     if payload['operation'] == 'contribute' and state.get('contribution') is not None:
         if payload['commit'].lower() == state['contribution']['commit'].lower():
             blocking_review, review_answered = active_changes_requested_review(ordered, state, voids, positions)

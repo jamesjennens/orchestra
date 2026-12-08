@@ -93,7 +93,7 @@ class Base(unittest.TestCase):
     def send(self, p, actor='worker', operators=None, review_writes=True):
         self.actor = actor
         return w.execute(self.rows, 'task-1', actor, p, self.run_native, operators=operators,
-                         review_writes=review_writes)
+                         review_writes=review_writes, ci_gate={'mode': 'off'})
 
     def review_count(self):
         return len([c for c in self.issue['comments'] if c['text'].startswith(w.PREFIX)])

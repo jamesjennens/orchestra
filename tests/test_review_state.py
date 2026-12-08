@@ -249,7 +249,7 @@ class ProjectionEdgeCaseTests(unittest.TestCase):
                      created_at='2026-09-16T00:00:00Z'))
             return json.dumps({'id': 'approval'})
 
-        receipt = rw.execute(store.rows, TASK, 'reviewer', approve(), native)
+        receipt = rw.execute(store.rows, TASK, 'reviewer', approve(), native, ci_gate={'mode': 'off'})
         review, brief, item = surfaces(store)
         self.assertEqual(receipt['review_state'], 'integrated')
         self.assertEqual(receipt['review_state'], review['review_state'])

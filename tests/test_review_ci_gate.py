@@ -1426,11 +1426,13 @@ class TestReviewCiGateR2Posix(unittest.TestCase):
                 )
                 try:
                     time.sleep(0.35)
-                    self.assertIsNone(
-                        proc.poll(),
-                        f'ci-gate set completed while .coordination.lock was exclusively held! '
-                        f'rc={proc.returncode} out={proc.stdout.read()} err={proc.stderr.read()}',
-                    )
+                    rc_now = proc.poll()
+                    if rc_now is not None:
+                        out_early, err_early = proc.communicate(timeout=5)
+                        self.fail(
+                            f'ci-gate set completed while .coordination.lock was exclusively held! '
+                            f'rc={rc_now} out={out_early} err={err_early}'
+                        )
                 finally:
                     fcntl.flock(lock_file, fcntl.LOCK_UN)
                 out, err = proc.communicate(timeout=15)
@@ -1466,10 +1468,10 @@ class TestReviewCiGateR2Posix(unittest.TestCase):
                 def fake_native_run(argv, env):
                     # argv has native prefix; inspect subcommand tail
                     if 'export' in argv and '--all' in argv:
-                        return json.dumps(issue) + '\n'
+                        return subprocess.CompletedProcess(argv, 0, json.dumps(issue) + '\n', '')
                     if 'comments' in argv and 'add' in argv:
                         writes.append(list(argv))
-                        return json.dumps({'id': '2'}) + '\n'
+                        return subprocess.CompletedProcess(argv, 0, json.dumps({'id': '2'}) + '\n', '')
                     raise AssertionError(f'Unexpected native argv: {argv}')
 
                 att = {'0': {'flag': '--file', 'text': json.dumps(payload)}}
@@ -1486,16 +1488,16 @@ class TestReviewCiGateR2Posix(unittest.TestCase):
                     res = endpoint.execute(root, req)
                 return res, writes
 
-            # 1) Required gate, approve WITHOUT ci -> refused, 0 writes (kills K6!)
+            # 1) Required gate, approve WITHOUT ci -> refused (ValueError), 0 writes (kills K6!)
             with self.assertRaisesRegex(ValueError, r'requires a green CI record'):
                 run_endpoint_approve(approve_payload())
 
             # 2) Required gate, approve WITH green ci -> succeeds, 1 write
             res, writes = run_endpoint_approve(approve_payload(ci=green_ci()))
-            self.assertEqual(res['returncode'], 0)
+            self.assertEqual(res['returncode'], 0, res)
             self.assertEqual(len(writes), 1)
 
-            # 3) Damaged .ci-gate.json, approve WITH green ci -> refused, 0 writes (kills K6!)
+            # 3) Damaged .ci-gate.json, approve WITH green ci -> refused (ValueError), 0 writes (kills K6!)
             (projs['proj'] / admin.CI_GATE_FILE).write_text('{not json', encoding='utf-8')
             with self.assertRaisesRegex(ValueError, r'unreadable or invalid'):
                 run_endpoint_approve(approve_payload(ci=green_ci()))
