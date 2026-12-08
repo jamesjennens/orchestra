@@ -40,6 +40,11 @@ except ModuleNotFoundError as error:
         raise
     endpoint = None
 
+#: kittrial-5bb.650.2 r5: the pin this run was started with, read before the discovery below may
+#: set ORCHESTRA_BD_BIN for the other native tests. Only a pin runs the composed real-bd case;
+#: unpinned, it skips with its reason; pinned, a missing piece FAILS it (never a silent skip).
+PINNED_BD_BIN = os.environ.get('ORCHESTRA_BD_BIN')
+
 if not os.environ.get('ORCHESTRA_BD_BIN'):
     for _candidate in ('/opt/orchestra-bd/bin/bd', str(KIT.parent / '.tmp' / 'runtime' / 'bin' / 'bd')):
         if Path(_candidate).is_file():
@@ -1205,13 +1210,36 @@ def _only_its_own_tests(cls):
 
 
 @unittest.skipIf(rb.endpoint is None, 'endpoint imports fcntl (POSIX-only)')
-@unittest.skipIf(rb.BD is None, 'no real bd binary (set ORCHESTRA_BD_BIN or put bd on PATH)')
 @_only_its_own_tests
 class RealStackLookupComposedTests(held.RealStackTests):
     """kittrial-5bb.650.2 r4 (s2 / Opus N5): real composed path without stubbed providers.
 
     HTTP -> EndpointBackend.lookup_sources -> endpoint lookup-sources -> bd export --all -> lookup_sources.read.
+
+    kittrial-5bb.650.2 r5: the skip is decided by the pin alone. The two base classes freeze their
+    own skip flag when test_bd_label_aliases is imported (before this module may resolve the
+    binary), and an inherited flag cannot be cleared by a decorator here. So this class sets its
+    flag from PINNED_BD_BIN itself: unpinned it skips with the reason below; pinned it runs and
+    setUpClass FAILS on any missing binary or native prerequisite.
     """
+
+    __unittest_skip__ = not PINNED_BD_BIN
+    __unittest_skip_why__ = 'requires pinned ORCHESTRA_BD_BIN'
+
+    @classmethod
+    def setUpClass(cls):
+        # Strict: the pinned file must exist, and the fixture must have resolved exactly it (the
+        # shared resolver falls back to a bd on PATH, which a pin must never silently use).
+        if not Path(PINNED_BD_BIN).is_file():
+            raise AssertionError('ORCHESTRA_BD_BIN=%r is pinned but is not a file' % PINNED_BD_BIN)
+        if rb.BD is None or Path(rb.BD) != Path(PINNED_BD_BIN):
+            raise AssertionError('ORCHESTRA_BD_BIN=%r is pinned but the native fixture resolved %r'
+                                 % (PINNED_BD_BIN, str(rb.BD)))
+        try:
+            super().setUpClass()
+        except unittest.SkipTest as skip:
+            raise AssertionError('ORCHESTRA_BD_BIN is pinned, so the composed real-bd case must '
+                                 'run; the native fixture did not provide it: %s' % skip) from skip
 
     def _bd_create(self, title, *, issue_type='task', labels='decision', description=''):
         proc = self.bd('create', title, '--type', issue_type, '--labels', labels,
