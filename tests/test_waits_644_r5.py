@@ -15,6 +15,7 @@ import unittest
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 from unittest.mock import Mock
 
 import lanes
@@ -64,6 +65,19 @@ class DamagedTaskTests(unittest.TestCase):
                 wakes = [i['task'] for i in backend.wake_snapshot('pp', t.BASE_NOW)['items']]
                 self.assertIn('pp-ok', deadlines)
                 self.assertIn('pp-ok', wakes)
+                self.assertIn('pp-bad', wakes)                 # recovered tolerantly (H2a), not dropped
+
+    def test_a_task_whose_tolerant_read_raises_too_takes_nothing_else_down(self):
+        real = waits._task_episodes_and_waits
+
+        def unreadable(row, *args, **kwargs):
+            if row['id'] == 'pp-bad':
+                raise ValueError('unreadable even tolerantly')
+            return real(row, *args, **kwargs)
+        backend = self.backend([self.plan('pp-ok'), self.plan('pp-bad')])
+        with mock.patch.object(waits, '_task_episodes_and_waits', unreadable):
+            self.assertIn('pp-ok', [i['task'] for i in backend.deadline_snapshot('pp', t.BASE_NOW)['items']])
+            self.assertIn('pp-ok', [i['task'] for i in backend.wake_snapshot('pp', t.BASE_NOW)['items']])
 
 
 class TerminalOverrideTests(unittest.TestCase):
