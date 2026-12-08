@@ -67,6 +67,19 @@ class DamagedTaskTests(unittest.TestCase):
                 self.assertIn('pp-ok', wakes)
                 self.assertIn('pp-bad', wakes)                 # recovered tolerantly (H2a), not dropped
 
+    def test_the_damaged_tasks_own_wait_is_recovered_not_dropped(self):
+        # H2a's shape (a question, then a later comment whose stamp does not parse): the tolerant walk keeps the wait,
+        # so the coordinator still owes it, in the deadlines and in the wakes, beside the healthy task.
+        damaged = q.question_row('pp-bad', t.BASE_NOW - timedelta(hours=5))
+        damaged['comments'].append(t.make_comment('c-late', 'Ran the bench.', t.LANE_A, t.BASE_NOW - timedelta(hours=1)))
+        damaged['comments'][-1]['created_at'] = 'not-a-time'
+        backend = self.backend([self.plan('pp-ok'), damaged])
+        deadlines = {i['task']: sorted(i['reasons']) for i in backend.deadline_snapshot('pp', t.BASE_NOW)['items']}
+        self.assertEqual(['move-overdue', 'wait-overdue'], deadlines.get('pp-bad'))
+        self.assertEqual(['move-overdue', 'wait-overdue'], deadlines.get('pp-ok'))
+        wakes = {i['task']: i['role'] for i in backend.wake_snapshot('pp', t.BASE_NOW)['items']}
+        self.assertEqual({'pp-ok': 'coordinator', 'pp-bad': 'coordinator'}, wakes)
+
     def test_a_task_whose_tolerant_read_raises_too_takes_nothing_else_down(self):
         real = waits._task_episodes_and_waits
 
