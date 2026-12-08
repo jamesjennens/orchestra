@@ -30,7 +30,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from admin import ConfigurationUnreadable,deployment_document,deployment_password,environment,project_dir,root_path,operators as configured_operators,verifiers as configured_verifiers,review_workflow_writes as configured_review_writes,coordinator_rules as configured_coordinator_rules
+from admin import ConfigurationUnreadable,deployment_document,deployment_password,environment,project_dir,root_path,operators as configured_operators,verifiers as configured_verifiers,review_workflow_writes as configured_review_writes,coordinator_rules as configured_coordinator_rules,ci_gate_config as configured_ci_gate
 import bd_refusals
 import native
 import raw_lifecycle
@@ -2042,6 +2042,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                     pass
             if git_obs is not None:
                 read_context['git_observation']=git_obs
+            ci_gate=configured_ci_gate(path) if action=='review' else None
             result=work_execute(path,actor,action,args,request.get('attachments',{}),runner,
                                 operators=operators,
                                 verifiers=configured_verifiers(root),
@@ -2053,6 +2054,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                                 verified_web_authority=verified_web_authority(request,authority_config,CAP_APPROVE,name),
                                 lanes_scope=lanes_scope,
                                 identity_names=assignee_display_names(root,path,authority_config,state=authority_state),
+                                ci_gate=ci_gate,
                                 # Only the direct read passes rows: every other read's call is as it was.
                                 **({'rows':rows} if rows is not None else {}),
                                 **read_context)

@@ -715,6 +715,141 @@ def review_workflow_writes(root, strict=False, warnings=None):
                 print('WARNING: ' + message,file=sys.stderr)
     return enabled
 
+
+CI_GATE_FILE = '.ci-gate.json'
+CI_GATE_MAX_BYTES = 16384
+CI_GATE_KEYS = frozenset({'schema_version', 'mode', 'repository', 'workflow', 'required_jobs', 'set_by', 'set_at'})
+CI_GATE_MODES = ('off', 'required')
+
+
+def _validate_ci_gate_doc(doc):
+    """Validate strict closed schema of ``<project>/.ci-gate.json`` (kittrial-5bb.680)."""
+    import review_workflow
+    if not isinstance(doc, dict) or set(doc) != CI_GATE_KEYS:
+        raise ValueError('expected exact keys: ' + ', '.join(sorted(CI_GATE_KEYS)))
+    if type(doc['schema_version']) is not int or doc['schema_version'] != 1:
+        raise ValueError('schema_version must be 1')
+    mode = doc['mode']
+    if mode not in CI_GATE_MODES:
+        raise ValueError('mode must be off or required')
+    for field in ('set_by', 'set_at'):
+        val = doc[field]
+        if not isinstance(val, str) or not val.strip() or len(val) > 200:
+            raise ValueError(f'{field} must be a non-empty string')
+        review_workflow.plain_text(val, field)
+    jobs = doc['required_jobs']
+    if not isinstance(jobs, list) or len(jobs) > review_workflow.CI_JOBS_MAX:
+        raise ValueError(f'required_jobs must be a list of at most {review_workflow.CI_JOBS_MAX} entries')
+    seen = set()
+    for job in jobs:
+        if not isinstance(job, str) or not job.strip() or len(job) > review_workflow.CI_JOB_NAME_MAX:
+            raise ValueError('required_jobs entries must be 1..120 non-empty chars')
+        review_workflow.plain_text(job, 'required_job')
+        if job in seen:
+            raise ValueError(f'duplicate required_job: {job!r}')
+        seen.add(job)
+    repo = doc['repository']
+    wf = doc['workflow']
+    if mode == 'required':
+        if not jobs:
+            raise ValueError('required_jobs must be non-empty when mode is required')
+        if not review_workflow._valid_slug(repo):
+            raise ValueError('repository must be OWNER/REPO when mode is required')
+        if not isinstance(wf, str) or not wf.strip() or len(wf) > review_workflow.CI_WORKFLOW_MAX:
+            raise ValueError('workflow must be 1..80 non-empty chars when mode is required')
+        review_workflow.plain_text(wf, 'workflow')
+    else:
+        if repo != '' and not review_workflow._valid_slug(repo):
+            raise ValueError('repository must be empty or OWNER/REPO')
+        if wf != '':
+            if not isinstance(wf, str) or not wf.strip() or len(wf) > review_workflow.CI_WORKFLOW_MAX:
+                raise ValueError('workflow must be empty or 1..80 non-empty chars')
+            review_workflow.plain_text(wf, 'workflow')
+    return {
+        'schema_version': 1,
+        'mode': mode,
+        'repository': repo,
+        'workflow': wf,
+        'required_jobs': list(jobs),
+        'set_by': doc['set_by'],
+        'set_at': doc['set_at'],
+    }
+
+
+def ci_gate_config(project_path):
+    """Read ``<project>/.ci-gate.json`` fail-closed (kittrial-5bb.680).
+
+    Checks symlink, regular-file and 16 KiB size bound only (``regular_file.read_regular_text``),
+    without private-mode/owner bits (condition I4(c)), and parses with ``record_json.loads`` +
+    ``object_pairs_hook=_unique_object`` to reject duplicate keys and deep nesting.
+    Absent file returns ``{'mode': 'off'}``; any damage returns ``{'mode': 'damaged', 'error': ...}``.
+    """
+    import regular_file
+    from requirements import _unique_object
+    pdir = Path(project_path)
+    try:
+        if pdir.is_symlink():
+            return {'mode': 'damaged', 'error': 'project directory is a symlink'}
+        path = pdir / CI_GATE_FILE
+        if path.is_symlink():
+            return {'mode': 'damaged', 'error': '.ci-gate.json is a symlink'}
+        if not path.exists():
+            return {'mode': 'off'}
+        text = regular_file.read_regular_text(path, limit=CI_GATE_MAX_BYTES)
+        doc = record_json.loads(text, object_pairs_hook=_unique_object)
+        return _validate_ci_gate_doc(doc)
+    except (OSError, ValueError, TypeError, record_json.NestingError) as exc:
+        return {'mode': 'damaged', 'error': str(exc)[:200]}
+
+
+def ci_gate_set(root, project, mode, actor, *, repository='', workflow='', required_jobs=None):
+    """Operator-gated CLI setter for ``<project>/.ci-gate.json`` (kittrial-5bb.680, Q2, I4(a))."""
+    from recovery import identity
+    root = Path(root)
+    marker = root / 'deployment.private.json'
+    if not marker.is_file():
+        raise ValueError('Deployment is not installed; run install first')
+    actor = identity(actor, 'Invalid actor identity')
+    if actor not in operators(root, strict=True):
+        raise ValueError('ci-gate requires an actor on the deployment operator allowlist')
+    if mode not in CI_GATE_MODES:
+        raise ValueError('ci-gate --mode must be off or required')
+    if mode == 'required' and not review_workflow_writes(root):
+        raise ValueError('ci-gate set --mode required refused: review_workflow_writes is off; '
+                         'enable it first with `admin.py review-writes on --actor OPERATOR`')
+    pdir = project_dir(root, project)
+    if pdir.is_symlink() or not pdir.is_dir():
+        raise ValueError(f'Project directory is missing or a symlink: {project}')
+    gate_path = pdir / CI_GATE_FILE
+    if gate_path.is_symlink():
+        raise ValueError(f'{CI_GATE_FILE} is a symlink; refusing to overwrite')
+    jobs = list(required_jobs or [])
+    doc = _validate_ci_gate_doc({
+        'schema_version': 1,
+        'mode': mode,
+        'repository': repository or '',
+        'workflow': workflow or '',
+        'required_jobs': jobs,
+        'set_by': actor,
+        'set_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+    })
+    encoded = json.dumps(doc, indent=2, sort_keys=True) + '\n'
+    fd, tmp_name = tempfile.mkstemp(prefix='.ci-gate.', suffix='.tmp', dir=str(pdir))
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+            handle.write(encoded)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, gate_path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return doc
+
+
 INTERFACE_BREAKING_WRITES = 'interface_breaking_writes'
 
 
@@ -11697,6 +11832,14 @@ def _main():
     a=sub.add_parser('review-writes',help='read or set the per-installation switch that allows WRITING the new review-workflow record shapes (readers understand them either way; OFF by default)')
     a.add_argument('action',choices=['status','on','off'])
     a.add_argument('--actor',required=True,help='an actor on the deployment operator allowlist')
+    a=sub.add_parser('ci-gate',help='show or set a project\'s per-project .ci-gate.json CI gate (kittrial-5bb.680; CLI-only, operator allowlist)')
+    a.add_argument('project')
+    a.add_argument('action',choices=['show','set'])
+    a.add_argument('--mode',choices=list(CI_GATE_MODES),default=None)
+    a.add_argument('--repository',default='')
+    a.add_argument('--workflow',default='')
+    a.add_argument('--required-job',dest='required_jobs',action='append',default=[])
+    a.add_argument('--actor',default=None,help='required for set: an actor on the deployment operator allowlist')
     a=sub.add_parser('interface-breaking-writes',help='status or set breaking-by-decision writes for this installation (off by default)')
     a.add_argument('action',choices=['status','on','off'])
     a.add_argument('--actor',required=True,help='an actor on the deployment operator allowlist')
@@ -13044,6 +13187,15 @@ def _main():
         result,warnings=review_writes_command(root,args.actor,args.action)
         for line in warnings:print(line,file=sys.stderr)
         print(json.dumps(result))
+    elif args.command=='ci-gate':
+        if args.action=='show':
+            print(json.dumps(ci_gate_config(project_dir(root,args.project))))
+        else:
+            if not args.actor:raise ValueError('ci-gate set requires --actor')
+            if not args.mode:raise ValueError('ci-gate set requires --mode (off or required)')
+            print(json.dumps(ci_gate_set(root,args.project,args.mode,args.actor,
+                                         repository=args.repository,workflow=args.workflow,
+                                         required_jobs=args.required_jobs)))
     elif args.command=='interface-breaking-writes':
         print(json.dumps(interface_breaking_writes_command(root,args.actor,args.action)))
     elif args.command=='coordinator-rules':

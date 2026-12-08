@@ -422,6 +422,10 @@ def integration_check(task, actor, run, project, *, target=None, project_name=No
     else:
         approval.update(allowed=True, contribution_id=approved['id'], commit=approved['commit'],
                         author=approved['author'], approver=approved['approver'], party=party)
+    if isinstance((review or {}).get('ci'), dict):
+        approval['ci'] = review['ci']
+    elif (review or {}).get('ci_malformed'):
+        approval['ci_malformed'] = True
     checks.append(approval)
 
     source = dict(check='source_commit', allowed=False, reason=None,

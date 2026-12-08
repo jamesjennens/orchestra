@@ -3013,6 +3013,13 @@ def format_brief(result):
     server_line=None
     if isinstance(basis,dict) and isinstance(basis.get('text'),str):
         server_line=len(lines);lines.append('Approval basis: '+continued(basis['text']))
+    ci=result['review'].get('ci')
+    if isinstance(ci,dict):
+        lines.append('CI (%s): run %s on %s' % (
+            continued(ci.get('attested_label') or 'client-attested CI (unverified by server)'),
+            continued(ci.get('run_id')),
+            continued(ci.get('head_sha')),
+        ))
     lines+=[
            'Intent: '+continued(excerpt(result['intent'])),'Acceptance: '+continued(excerpt(result['acceptance'])),
            'Current position: '+continued(result['current_position']),'Next: '+continued(result['next_action'])]

@@ -941,3 +941,35 @@ Projects can adopt an explicit, versioned **review standards register** (`.stand
 - **Single-delivery waivers:** Granted only by a person session (rule owner or coordinator/owner, strictly outside the delivery author's and task assignee's party) via `POST /v1/projects/{pid}/tasks/{tid}/waivers` or `admin.py standards waive`. Every waiver binds `(task_id, contribution_id, commit)` (`this-delivery`, optionally bounded by `--until YYYY-MM-DD` UTC) and **dies immediately** if a new contribution changes `contribution_id` or `commit`. If `.standards/waivers/` cannot be read (`0o300`/`0o600` or damaged), `GET /v1/projects/{pid}/tasks/{tid}/waivers`, `brief`, and `block`-mode approvals answer transient `503` (path-free reason class, retryable), whereas `warn`-mode approvals still land (including for coordinator agents and with `approval_by_another_party` enabled) and record `unreadable_waivers: <reason>` in `would_have_refused`.
 - **Context-pinned sign-offs:** Every approval in a project with a register pins the contribution's register version (`pins/<contribution_id>.json`) and writes an append-only durable sign-off keyed by `(contribution_id, operation_id)` (`signoffs/<contribution_id>.committed.<operation_id>.json`, or `<prefix>.committed._sha256-<digest>.json` when either id contains `.` or exceeds inline filename length; staged before the native `approve` comment and crash-recovered by `operation_id`), preserving every approver's sign-off and `must` `not_applicable` tally and returning each approval's own sign-off on exact retry. The latest sign-off (with `earlier_sign_offs` listing prior approvals on the same delivery) is rendered rule-by-rule (with results, evidence, and waivers) on the task page, `GET /v1/projects/{pid}/tasks/{tid}/sign-off`, `GET /v1/projects/{pid}/tasks/{tid}/sign-off.md`, and `standards sign-off <TASK> [--format text|json|markdown]`. Sign-offs always state **"Checked against standards register v\<N\>"** (never "certified" or "guaranteed") and note if a newer register version has been published since the contribution was pinned.
 
+
+
+## Review-head CI gate (`kittrial-5bb.680`)
+
+Verdicts (`approve` and `request-changes`) accept an optional client-attested `ci` object (`{run_id, head_sha, workflow, url, jobs}`) recording the CI run for the delivered contribution head.
+
+### Trust model (Option a — client-attested)
+- The coordination server holds no GitHub credentials and makes no outbound network calls.
+- When `ci` is supplied, the server mechanically validates its shape, exact `head_sha == contribution.commit`, repository/workflow binding, and required-job conclusions.
+- **Limit:** A dishonest authorized approver can fabricate a syntactically valid `ci` object; detecting fabrication requires checking the `run_id` externally (e.g. `gh run view <run_id>`). Every reader (`review_workflow.projection`, `briefing.brief`, `briefing.format_brief`, `web_lifecycle.integration_check`) labels stored `ci` explicitly as **`client-attested CI (unverified by server)`** (`attested: "client"`).
+
+### Per-project configuration (CLI-only, operator allowlist)
+- Configured per project in `<project>/.ci-gate.json` via `admin.py ci-gate`:
+  - `python3 admin.py --root /PATH/runtime ci-gate PROJECT show`
+  - `python3 admin.py --root /PATH/runtime ci-gate PROJECT set --mode required --repository OWNER/REPO --workflow Tests --required-job "..." --actor OPERATOR`
+  - `python3 admin.py --root /PATH/runtime ci-gate PROJECT set --mode off --actor OPERATOR`
+- Absent `.ci-gate.json` defaults to `mode: "off"`. Damaged, symlinked, oversized (`>16 KiB`), duplicate-key, unknown-key, or empty-`required_jobs` configs **fail closed** and refuse `approve`.
+- `admin.py ci-gate PROJECT set --mode required` **refuses** (does not merely warn) if `review_workflow_writes` is OFF.
+- `ci` remains **optional on `request-changes`** so broken or unsafe deliveries can be rejected immediately without waiting for CI.
+- **In-process backend (`http_service.py --backend inprocess`):** Intended for disposable local validation; enforces `.ci-gate.json` when `ci_gate_root` (or `files_root` containing `<project>/.ci-gate.json`) is configured.
+
+### Rollback boundary and runbook
+- **One-way kit floor:** `review-writes on` (any gate mode) followed by one ci-bearing write sets the one-way kit floor at `.680+` for every task holding an unvoided `ci`-bearing record (pre-`.680` `validate()` rejects unknown field `ci` and fails replay as `Malformed contribution-review history`).
+- **Preferred rollback (keep `.680+` binaries):**
+  1. `python3 admin.py --root /PATH/runtime ci-gate PROJECT set --mode off --actor OPERATOR`
+  2. `python3 admin.py --root /PATH/runtime review-writes off --actor OPERATOR`
+  Existing `ci`-bearing records continue replaying cleanly because `review_workflow_writes` is a write switch, not a read limit.
+- **Emergency downgrade below `.680` (exact order required):**
+  On a `.680+` kit, `admin.py void-record` **refuses** to void a still-valid `ci`-bearing record (`effective()` keeps it, `protected()` lists it, and `check_void()` raises). The `Malformed` error's pointer to `void-record` works **only on the pre-`.680` binary**. If downgrading binaries below `.680` is unavoidable:
+  1. Downgrade to the pre-`.680` binary first;
+  2. Void each affected `ci`-bearing comment (and any downstream review-chain comments whose `previous` references it) with the pre-`.680` `admin.py void-record`;
+  3. Replay.

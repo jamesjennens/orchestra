@@ -696,6 +696,10 @@ class InProcessBackend:
     # Disposable local installations use the same opt-in write semantics.
     review_workflow_writes = False
     lane_state_defer_writes = False
+    #: Optional project-directory root holding per-project ``.ci-gate.json`` files for
+    #: ``--backend inprocess`` (kittrial-5bb.680 G1). Without a configured root, the
+    #: disposable in-process backend has no host project directory and reads ``mode: off``.
+    ci_gate_root = None
 
     def __init__(self, service, actor_namespace=None, *, delivery_roots=(), delivery_serve_max_bytes=None,
                  serving_repos=None, serving_target_ref=None):
@@ -1833,7 +1837,7 @@ class InProcessBackend:
                             ]
                     return ans
                 raise invalid('Operation ID already used with different payload or actor')
-        if operation == 'approve' and move_fields and not self.review_workflow_writes:
+        if operation == 'approve' and (move_fields or (payload.get('ci') is not None)) and not self.review_workflow_writes:
             raise invalid(new_write_refusal(payload))
         # A review names the revision it judges (canonical ``contribution``); a stale
         # reviewer who read an older revision is refused instead of judging new work.
@@ -1855,7 +1859,7 @@ class InProcessBackend:
                             and read_move_fields(stored) == move_fields:
                         return {'review': stored, 'task_version': task['version']}
                     raise invalid('Operation ID already used with different payload or actor')
-            if move_fields and not self.review_workflow_writes:
+            if (move_fields or (payload.get('ci') is not None)) and not self.review_workflow_writes:
                 raise invalid(new_write_refusal(payload))
             if move_fields.get('next_actor_id') is not None and move_fields['next_actor_id'] != task.get('assignee'):
                 raise invalid('next_actor_id must be the current task assignee')
@@ -1938,6 +1942,26 @@ class InProcessBackend:
         elif operation == 'approve' and self._requests(contributions, True):
             from review_workflow import unresolved_changes_approval_refusal
             raise conflict(unresolved_changes_approval_refusal(task.get('assignee')))
+        if operation in ('approve', 'request-changes'):
+            import admin as _admin
+            from review_workflow import check_ci_gate as _check_ci_gate
+            if self.ci_gate_root is not None:
+                _ci_gate = _admin.ci_gate_config(Path(self.ci_gate_root) / project_id)
+            elif self.files_root is not None:
+                _cand = Path(self.files_root) / project_id / _admin.CI_GATE_FILE
+                _ci_gate = (_admin.ci_gate_config(Path(self.files_root) / project_id)
+                            if (_cand.exists() or _cand.is_symlink()) else {'mode': 'off'})
+            else:
+                _ci_gate = {'mode': 'off'}
+            _contrib_view = {
+                'id': current[-1].get('id', ''),
+                'commit': current[-1].get('commit', ''),
+                'repository': current[-1].get('repository', ''),
+            }
+            try:
+                _check_ci_gate(operation, payload, _contrib_view, _ci_gate)
+            except ValueError as _ci_err:
+                raise invalid(str(_ci_err)) from None
         if operation == 'approve' and reg_status != 'none':
             try:
                 std_w = self._standards_store(project_id, writable=True)
@@ -2006,6 +2030,8 @@ class InProcessBackend:
                   'items': items,
                   'actor': actor,
                   'created_at': now_iso(self.service._now()), **move_fields}
+        if operation in ('approve', 'request-changes') and payload.get('ci') is not None:
+            record['ci'] = payload['ci']
         if operation == 'approve' and payload.get(SERVER_APPROVAL_BASIS) is not None:
             # kittrial-5bb.515: the server's own statement, from the route (never a caller's key); the canonical
             # vocabulary.
@@ -4575,8 +4601,8 @@ class EndpointBackend:
     #: of additive field (kittrial-5bb.94 items 3 and 5).
     REVIEW_OPTIONAL_FIELDS = {
         'contribute': ('follows', 'declared_tool', 'declared_model'),
-        'request-changes': ('summary', 'checks', 'declared_tool', 'declared_model', 'next_actor_id', 'due_at'),
-        'approve': ('checks', 'adopt_recommendation', 'declared_tool', 'declared_model', 'next_actor_id', 'due_at'),
+        'request-changes': ('summary', 'ci', 'checks', 'declared_tool', 'declared_model', 'next_actor_id', 'due_at'),
+        'approve': ('ci', 'checks', 'adopt_recommendation', 'declared_tool', 'declared_model', 'next_actor_id', 'due_at'),
         'recommend': ('checks', 'declared_tool', 'declared_model'),
         'request-review': ('summary',),
         'withdraw': ('disposition',),

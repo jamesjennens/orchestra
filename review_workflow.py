@@ -116,9 +116,27 @@ EXTRA = {
 #: Fields an operation accepts in addition to ``EXTRA``; each is optional and
 #: additive to the operation's exact legacy field set.
 MOVE_FIELDS = ('next_actor_id', 'due_at')
+CI_FIELD = 'ci'
+CI_CONCLUSIONS = (
+    'success', 'failure', 'cancelled', 'skipped', 'timed_out',
+    'action_required', 'neutral', 'stale', 'startup_failure',
+)
+CI_EXTRA_ALLOWED = ('success', 'skipped', 'neutral')
+CI_REQUIRED_KEYS = frozenset({'run_id', 'head_sha', 'jobs'})
+CI_ALLOWED_KEYS = frozenset({'run_id', 'head_sha', 'jobs', 'workflow', 'url'})
+CI_RUN_ID_MAX = (1 << 63) - 1
+CI_JOBS_MAX = 32
+CI_JOB_NAME_MAX = 120
+CI_WORKFLOW_MAX = 80
+CI_URL_MAX = 240
+CI_SLUG_RE = re.compile(r'^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$')
+CI_URL_RE = re.compile(r'^https://github\.com/([A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100})/actions/runs/([1-9][0-9]*)$')
+CI_ATTESTED_LABEL = 'client-attested CI (unverified by server)'
+_UNSET_CI_GATE = object()
+
 OPTIONAL = {
     'contribute': {'follows'},
-    'request-changes': {'summary', *MOVE_FIELDS},
+    'request-changes': {'summary', CI_FIELD, *MOVE_FIELDS},
     'request-review': {'summary'},
     'withdraw': {'disposition'},
     'resolve-item': {'disposition'},
@@ -127,7 +145,8 @@ OPTIONAL = {
     # never invents a digest (kittrial-5bb.10).
     'attest': {'sha256', 'bytes'},
     # The server-recorded basis of an approval (kittrial-5bb.515); see ``APPROVAL_BASIS``.
-    'approve': {'approval_basis', *MOVE_FIELDS},
+    # ``ci`` (kittrial-5bb.680) carries the client-attested review-head CI summary.
+    'approve': {'approval_basis', CI_FIELD, *MOVE_FIELDS},
 }
 
 
@@ -398,6 +417,206 @@ def help_optional_fields():
     return {op: sorted(names) for op, names in sorted(OPTIONAL.items())}
 
 
+def _valid_slug(slug):
+    if not isinstance(slug, str) or not CI_SLUG_RE.fullmatch(slug):
+        return False
+    owner, repo = slug.split('/', 1)
+    return owner not in ('.', '..') and repo not in ('.', '..')
+
+
+def _github_slug_from_repo(repo):
+    """Extract canonical ``owner/repo`` if ``repo`` is a GitHub slug or URL; else ``None``."""
+    if not isinstance(repo, str):
+        return None
+    s = repo.strip()
+    if not s or '/' not in s:
+        return None
+    for prefix in ('https://github.com/', 'http://github.com/', 'git@github.com:'):
+        if s.lower().startswith(prefix):
+            s = s[len(prefix):]
+            break
+    if s.endswith('.git'):
+        s = s[:-4]
+    return s if _valid_slug(s) else None
+
+
+def _validate_write_ci(ci, *, stored=False):
+    """Validate the write-time ``ci`` object shape (kittrial-5bb.680)."""
+    if not isinstance(ci, dict):
+        raise ValueError('Invalid review ci field: ci must be a JSON object')
+    keys = set(ci)
+    unknown = sorted(str(k) for k in keys - CI_ALLOWED_KEYS)
+    if unknown:
+        raise ValueError('Invalid review ci field: unknown key(s): ' + ', '.join(unknown))
+    missing = sorted(CI_REQUIRED_KEYS - keys)
+    if missing:
+        raise ValueError('Invalid review ci field: missing required key(s): ' + ', '.join(missing))
+    for k, v in ci.items():
+        if v is None:
+            raise ValueError(f'Invalid review ci field: {k} must not be null')
+    run_id = ci['run_id']
+    if type(run_id) is not int or not (1 <= run_id <= CI_RUN_ID_MAX):
+        raise ValueError('Invalid review ci field: run_id must be a positive 64-bit integer')
+    head_sha = ci['head_sha']
+    if not isinstance(head_sha, str) or not COMMIT_TEXT.fullmatch(head_sha):
+        raise ValueError('Invalid review ci field: head_sha must be a 40- or 64-character hex commit SHA')
+    jobs = ci['jobs']
+    if not isinstance(jobs, dict) or not (1 <= len(jobs) <= CI_JOBS_MAX):
+        raise ValueError(f'Invalid review ci field: jobs must be an object with 1..{CI_JOBS_MAX} entries')
+    for job_name, conclusion in jobs.items():
+        if not isinstance(job_name, str) or not job_name.strip() or len(job_name) > CI_JOB_NAME_MAX:
+            raise ValueError(f'Invalid review ci field: job name must be 1..{CI_JOB_NAME_MAX} non-empty chars')
+        plain_text(job_name, 'ci job name', stored=stored)
+        if not isinstance(conclusion, str) or conclusion not in CI_CONCLUSIONS:
+            raise ValueError(f'Invalid review ci field: job {job_name!r} has invalid conclusion {conclusion!r}')
+    if 'workflow' in ci:
+        wf = ci['workflow']
+        if not isinstance(wf, str) or not wf.strip() or len(wf) > CI_WORKFLOW_MAX:
+            raise ValueError(f'Invalid review ci field: workflow must be 1..{CI_WORKFLOW_MAX} non-empty chars')
+        plain_text(wf, 'ci workflow', stored=stored)
+    if 'url' in ci:
+        url = ci['url']
+        if not isinstance(url, str) or not url.strip() or len(url) > CI_URL_MAX:
+            raise ValueError(f'Invalid review ci field: url must be 1..{CI_URL_MAX} chars')
+        plain_text(url, 'ci url', stored=stored)
+        m = CI_URL_RE.fullmatch(url)
+        if not m or not _valid_slug(m.group(1)):
+            raise ValueError('Invalid review ci field: url must match https://github.com/<owner>/<repo>/actions/runs/<run_id>')
+        if m.group(2) != str(run_id):
+            raise ValueError('Invalid review ci field: url run id does not match ci.run_id')
+
+
+def _read_stored_ci(raw):
+    """Tolerant reader for a stored ``ci`` field (kittrial-5bb.680 M2): never raises."""
+    try:
+        _validate_write_ci(raw, stored=True)
+    except (ValueError, TypeError):
+        return None, True
+    summary = {
+        'run_id': raw['run_id'],
+        'head_sha': raw['head_sha'],
+        'jobs': dict(raw['jobs']),
+        'attested': 'client',
+        'attested_label': CI_ATTESTED_LABEL,
+    }
+    if 'workflow' in raw:
+        summary['workflow'] = raw['workflow']
+    if 'url' in raw:
+        summary['url'] = raw['url']
+    return summary, False
+
+
+def check_ci_gate(operation, payload, contribution, ci_gate):
+    """Enforce kittrial-5bb.680 CI rules on ``approve`` and ``request-changes`` (write-time).
+
+    Shared by ``review_workflow.execute`` and ``http_service.InProcessBackend._review_add``.
+    Fails closed when ``operation == 'approve'`` and ``ci_gate`` is missing, None, or damaged.
+    """
+    if operation not in ('approve', 'request-changes'):
+        return
+    ci = payload.get(CI_FIELD)
+    has_ci = CI_FIELD in payload and ci is not None
+    contrib = contribution if isinstance(contribution, dict) else {}
+    contrib_commit = str(contrib.get('commit') or '')
+    contrib_id = str(contrib.get('comment_id') or contrib.get('id') or '')
+    contrib_repo = str(contrib.get('repository') or '')
+
+    if has_ci:
+        _validate_write_ci(ci)
+        if contrib_commit and ci['head_sha'].lower() != contrib_commit.lower():
+            raise ValueError(
+                f'{operation} refused: ci.head_sha ({ci["head_sha"]}) does not match '
+                f'contribution {contrib_id} commit ({contrib_commit}); run CI on the exact delivered head.'
+            )
+
+    gate_mode = ci_gate.get('mode') if isinstance(ci_gate, dict) else None
+    if operation == 'request-changes':
+        if has_ci and gate_mode == 'required':
+            gate_repo = ci_gate.get('repository')
+            gate_wf = ci_gate.get('workflow')
+            if 'url' in ci and isinstance(gate_repo, str) and gate_repo:
+                m = CI_URL_RE.fullmatch(ci['url'])
+                if m and m.group(1).lower() != gate_repo.lower():
+                    raise ValueError(
+                        f'request-changes refused: CI run {ci["run_id"]} repository ({m.group(1)}) '
+                        f'does not match project CI gate repository ({gate_repo}).'
+                    )
+            if 'workflow' in ci and isinstance(gate_wf, str) and gate_wf and ci['workflow'] != gate_wf:
+                raise ValueError(
+                    f'request-changes refused: CI run {ci["run_id"]} workflow ({ci["workflow"]}) '
+                    f'does not match required workflow ({gate_wf}).'
+                )
+        return
+
+    # operation == 'approve' — G2 fail closed on missing/None/damaged gate
+    if not isinstance(ci_gate, dict) or gate_mode not in ('off', 'required'):
+        raise ValueError(
+            'approve refused: project CI gate configuration is unreadable or invalid; '
+            'an operator must repair it before approvals can proceed.'
+        )
+    if gate_mode == 'off':
+        return
+
+    # mode == 'required': verify gate config fields defensively (M3, M4)
+    req_jobs = ci_gate.get('required_jobs')
+    gate_repo = ci_gate.get('repository')
+    gate_wf = ci_gate.get('workflow')
+    if (not isinstance(req_jobs, list) or not (1 <= len(req_jobs) <= CI_JOBS_MAX)
+            or any(not isinstance(j, str) or not j.strip() or len(j) > CI_JOB_NAME_MAX for j in req_jobs)
+            or not _valid_slug(gate_repo)
+            or not isinstance(gate_wf, str) or not gate_wf.strip() or len(gate_wf) > CI_WORKFLOW_MAX):
+        raise ValueError(
+            'approve refused: project CI gate configuration is unreadable or invalid; '
+            'an operator must repair it before approvals can proceed.'
+        )
+
+    if not has_ci:
+        raise ValueError(
+            f'approve refused: this project requires a green CI record '
+            f'(ci: {{run_id, head_sha, workflow, url, jobs}}) on delivered commit {contrib_commit}; '
+            f'update your client or payload to include the completed CI run.'
+        )
+
+    url = ci.get('url')
+    m = CI_URL_RE.fullmatch(url) if isinstance(url, str) else None
+    got_repo = m.group(1) if m else '<missing>'
+    if not m or got_repo.lower() != gate_repo.lower():
+        raise ValueError(
+            f'approve refused: CI run {ci["run_id"]} repository ({got_repo}) '
+            f'does not match project CI gate repository ({gate_repo}).'
+        )
+    contrib_slug = _github_slug_from_repo(contrib_repo)
+    if contrib_slug is not None and contrib_slug.lower() != gate_repo.lower():
+        raise ValueError(
+            f'approve refused: CI run {ci["run_id"]} repository ({contrib_slug}) '
+            f'does not match project CI gate repository ({gate_repo}).'
+        )
+
+    got_wf = ci.get('workflow')
+    if not isinstance(got_wf, str) or got_wf != gate_wf:
+        raise ValueError(
+            f'approve refused: CI run {ci["run_id"]} workflow ({got_wf or "<missing>"}) '
+            f'does not match required workflow ({gate_wf}).'
+        )
+
+    jobs = ci['jobs']
+    missing = sorted(j for j in req_jobs if j not in jobs)
+    if missing:
+        raise ValueError(
+            f'approve refused: CI run {ci["run_id"]} is missing required job(s): '
+            f'{", ".join(missing)}; all required jobs must succeed before approval.'
+        )
+    req_set = set(req_jobs)
+    bad = [(j, jobs[j]) for j in sorted(req_set) if jobs[j] != 'success']
+    bad.extend((j, c) for j, c in sorted(jobs.items()) if j not in req_set and c not in CI_EXTRA_ALLOWED)
+    if bad:
+        detail = ', '.join(f'{j}={c}' for j, c in bad)
+        raise ValueError(
+            f'approve refused: CI run {ci["run_id"]} is not green on {ci["head_sha"]} ({detail}); '
+            f'approve requires all required jobs to succeed and no failing jobs.'
+        )
+
+
 def check_write_fields(payload, by_service=False):
     """Refuse an explicitly null OPTIONAL field on the WRITE path (kittrial-5bb.110 item 2).
 
@@ -413,6 +632,10 @@ def check_write_fields(payload, by_service=False):
     if APPROVAL_BASIS in payload and not by_service:
         # The basis is the server's statement about an approval; nobody else writes it (kittrial-5bb.515).
         raise ValueError('approval_basis is set by the web service and cannot be written here')
+    if op in ('approve', 'request-changes') and CI_FIELD in payload:
+        if payload[CI_FIELD] is None:
+            raise ValueError('%s ci must be an object or absent, not null' % op)
+        _validate_write_ci(payload[CI_FIELD])
     if op not in ('withdraw', 'resolve-item') or 'disposition' not in payload:
         return
     if payload['disposition'] is None:
@@ -436,6 +659,8 @@ def new_write_field(payload):
         if isinstance(delivery, dict) and delivery.get('kind') == 'bundle' and 'attachment' in delivery:
             return 'contribute delivery attachment'
     named = [field for field in MOVE_FIELDS if field in payload] if op in ('approve', 'request-changes') else []
+    if op in ('approve', 'request-changes') and CI_FIELD in payload:
+        named.append(CI_FIELD)
     if op == 'request-changes':
         if 'summary' in payload:
             named.append('summary')
@@ -449,9 +674,9 @@ def new_write_requested(payload):
     """Whether a validated payload writes a new-shaped record (item 3).
 
     ``withdraw``, ``resolve-item``, ``request-review`` and ``decline-review`` are
-    new operation values; a request-changes ``summary``, an item ``severity`` and a
-    bundle task-file ``attachment`` are additive fields. A legacy ``{id, text}``
-    request-changes item or path bundle is an OLD shape and is not gated.
+    new operation values; a request-changes ``summary``, an item ``severity``, a
+    verdict ``ci`` summary and a bundle task-file ``attachment`` are additive fields.
+    A legacy ``{id, text}`` request-changes item or path bundle is an OLD shape and is not gated.
     """
     return new_write_field(payload) is not None
 
@@ -462,6 +687,8 @@ def new_write_refusal(payload):
     field = new_write_field(payload)
     if field == 'contribute delivery attachment':
         boundary = 'kittrial-5bb.610 (bundle task-file attachments)'
+    elif operation in ('approve', 'request-changes') and CI_FIELD in payload:
+        boundary = 'kittrial-5bb.680 (CI-attested verdicts)'
     elif operation in ('attest', 'hold', 'release-hold'):
         boundary = 'kittrial-5bb.10 (verifier attestations and integration holds)'
     else:
@@ -2790,6 +3017,18 @@ def projection(ordered, voids=None, invalid=None, refused=None, positions=None, 
         answer['approval_basis'] = {'basis': basis, 'text': APPROVAL_BASES[basis],
                                     'comment_id': str(approving[1]['id']), 'author': approving[1]['author'],
                                     'timestamp': approving[1]['created_at']}
+    # Additive (kittrial-5bb.680): client-attested CI summary on the standing approval, read tolerantly so a
+    # corrupted stored ci value never breaks replay.
+    if approved and approving and CI_FIELD in approving[0]:
+        ci_summary, ci_bad = _read_stored_ci(approving[0][CI_FIELD])
+        if ci_bad:
+            answer['ci'] = None
+            answer['ci_malformed'] = True
+            warnings.append('Approval comment ' + str(approving[1]['id']) +
+                            ' carries a malformed ci record; approval stands without CI summary')
+        elif ci_summary is not None:
+            answer['ci'] = dict(ci_summary, comment_id=str(approving[1]['id']),
+                                author=approving[1]['author'], timestamp=approving[1]['created_at'])
     if attestations:
         answer['attestations'] = attestations[-ATTEST_LIMIT:]
     if open_holds:
@@ -3268,7 +3507,7 @@ def open_review_requests_by(rows, actor, operators=None, journal=None):
 
 def execute(rows, task, actor, payload, run, operators=None, journal=None, review_writes=None,
             independent_approval=False, coordinator_writes=False, owners=None, verified_web_authority=False,
-            verifiers=None, identity_names=None, move_coordinator=None):
+            verifiers=None, identity_names=None, move_coordinator=None, ci_gate=_UNSET_CI_GATE):
     """Validate, CAS and append once; return receipt and projected review state.
 
     ``journal`` is the project directory holding the host-issued
@@ -3486,6 +3725,17 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, revie
     preview = projection(ordered + [(payload, {'id': 'pending-write', 'author': actor, 'created_at': 'pending'})],
                          voids, invalid, refused, preview_positions, reverts, invalid_reverts, closed=closed,
                          assignee=issue.get('assignee'))
+    # kittrial-5bb.680: enforce CI gate on approve and ci-bearing request-changes before the sole native write.
+    if payload['operation'] in ('approve', 'request-changes'):
+        if ci_gate is _UNSET_CI_GATE:
+            gate_path = (Path(journal) / '.ci-gate.json') if journal is not None else None
+            if payload['operation'] == 'approve' and gate_path is not None and (gate_path.exists() or gate_path.is_symlink()):
+                effective_gate = None
+            else:
+                effective_gate = {'mode': 'off'}
+        else:
+            effective_gate = ci_gate
+        check_ci_gate(payload['operation'], payload, state.get('contribution') or {}, effective_gate)
     if payload['operation'] == 'contribute' and state.get('contribution') is not None:
         if payload['commit'].lower() == state['contribution']['commit'].lower():
             blocking_review, review_answered = active_changes_requested_review(ordered, state, voids, positions)
