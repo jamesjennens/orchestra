@@ -40,7 +40,7 @@ class WizardTests(part1.InterviewerCase):
                 self.assertEqual([], self.view(agent_id))
                 refused = self.request('PUT', '/v1/projects/%s/agents/%s/coordinator' % (self.project, agent_id),
                                        {}, token=self.tokens['olive'])
-                self.assertNotEqual(200, refused.status, refused.data)                # what the write side says
+                self.assertEqual(409, refused.status, refused.data)                   # what the write side says
         self.assertEqual([self.project], self.view(control))
 
 
