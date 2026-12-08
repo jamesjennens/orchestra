@@ -86,6 +86,7 @@ class StaleGrantTests(part1.InterviewerCase):
                 agent_id = self.stored_grants(before_flag)
                 state = self.service.state
                 self.assertIsNotNone(state['coordinator_grants'][self.project].get(agent_id))     # it IS stored
+                self.assertIsNotNone(state['release_grants'][self.project].get(agent_id))         # so is this (r3 n1)
                 self.assertIsNone(http_authority.coordinator_grant(state, self.project, agent_id))
                 self.assertIsNone(http_authority.release_grant(state, self.project, agent_id))
                 requested_by = {'kind': 'agent', 'user_id': self.ids['olive'], 'agent_id': agent_id}
@@ -94,6 +95,10 @@ class StaleGrantTests(part1.InterviewerCase):
                 self.assertFalse(covered[agent_id]['grant_in_effect'])
                 secret, credential_id = self.plant(agent_id, ['read', 'tasks'])
                 credential = state['credentials'][credential_id]
+                with self.assertRaises(http_authority.AuthorityDenied) as editor:              # r3 n1
+                    http_authority.requirement_editor(state, self.project, {
+                        'via': 'credential', 'user_id': credential['user_id'], 'credential_id': credential_id})
+                self.assertEqual(403, editor.exception.status)
                 clocks = {}                       # the .651 clock arguments, where this base has them
                 if 'now' in inspect.signature(http_authority.credential_capabilities).parameters:
                     clocks = {'now': self.service._expiry_now(), 'raw_now': self.service._raw_now()}
