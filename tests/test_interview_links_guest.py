@@ -35,6 +35,7 @@ import http.client
 import http.cookies
 import io
 import json
+import os
 import secrets
 import sys
 import unittest
@@ -47,7 +48,6 @@ sys.path.insert(0, str(KIT / 'tests'))
 import http_service
 import interview_links
 import interview_store
-import office_service
 import server_address
 from http_auth import HttpError, Service, now_iso, token_hash
 from test_interview_links_member import MemberInterviewCase, SaveFails
@@ -1569,15 +1569,19 @@ class ServiceSettingsTests(GuestCase):
         self.assertIn('Origin header', help_text)
 
 
+@unittest.skipUnless(os.name == 'posix', 'The office supervisor imports POSIX fcntl')
 class OfficeSettingsTests(GuestCase):
     def settings_of(self, **more):
+        from office_service import service_config
+
         config = self.tmp / 'office.json'
         config.write_text(json.dumps(dict({'schema_version': 1}, **more)), encoding='utf-8')
-        return office_service.service_config(config)
+        return service_config(config)
 
     def command_of(self, settings):
-        return office_service.web_command(settings, Path('/tmp/root'), 8443, '/usr/bin/python3',
-                                          Path('/tmp/http_service.py'))
+        from office_service import web_command
+
+        return web_command(settings, Path('/tmp/root'), 8443, '/usr/bin/python3', Path('/tmp/http_service.py'))
 
     def test_the_office_configuration_reads_and_forwards_the_public_origin_and_the_session_life(self):
         settings = self.settings_of(public_origin='HTTPS://Kit.Example:443', interview_session_idle_minutes=120,

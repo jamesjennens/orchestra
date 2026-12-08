@@ -359,7 +359,7 @@ class StepFourTests(GuestCase):
         self.assertNotIn(made['token'], json.dumps(work))
         self.assertEqual([], self.call('GET', '/v1/me/work', token=self.cody)[1]['interview_notices'])
 
-    @unittest.skipIf(os.name == 'nt', 'The stopped-office lock is a POSIX operation')
+    @unittest.skipUnless(os.name == 'posix', 'The stopped-office lock needs POSIX fcntl')
     def test_rollback_commands_hold_stopped_office_guard_and_report_revocations(self):
         made = self.create()
         self.start(made)
