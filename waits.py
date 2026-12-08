@@ -1727,6 +1727,43 @@ def _terminal_statuses(value):
     return tuple(dict.fromkeys(('closed',) + tuple(cleaned)))
 
 
+def project_event_times(rows):
+    """G2: one tolerant pass over the event rows gives every integration record its time
+    (``event row id -> moment``). The waiting read and every other path that computes waits use it
+    (kittrial-5bb.644 r5)."""
+    event_times = {}
+    for row in rows:
+        if isinstance(row, dict) and row.get('issue_type') == 'event' and row.get('id') is not None:
+            event_times[str(row['id'])] = _parse_moment(row.get('created_at'))
+    return event_times
+
+
+def project_terminal_statuses(journal):
+    """G1's terminal statuses of the project at ``journal``: its override, else the default
+    (kittrial-5bb.644 r5: every path reads the one the waiting read reads)."""
+    return _terminal_statuses(load_escalation_config(journal).get('terminal_statuses'))
+
+
+def task_waits_recovering(row, project, now, resolver, **options):
+    """``(open_waits, episodes, reason)`` for one task, with H2a's per-task recovery: a row whose
+    history does not parse strictly is recomputed tolerantly, its waits flagged 'waits-unreadable'
+    with ``reason``; ``reason`` is None for a strict read. Raises ValueError only when the tolerant
+    walk raises too. kittrial-5bb.644 r5: the HTTP deadline and wake snapshots use it, so one damaged
+    task no longer takes the project's other tasks down with it."""
+    from lanes import WAITS_UNREADABLE
+    try:
+        open_waits, episodes = _task_episodes_and_waits(row, project, now, resolver, **options)
+        return open_waits, episodes, None
+    except ValueError:
+        reason = unreadable_wait_reason(row, str(row['id']))
+    open_waits, episodes = _task_episodes_and_waits(row, project, now, resolver, tolerate_history_errors=True,
+                                                    **options)
+    for item in open_waits:
+        item['warnings'] = list(item.get('warnings') or []) + [WAITS_UNREADABLE]
+        item['waits_unreadable_reason'] = reason
+    return open_waits, episodes, reason
+
+
 def _max_age_hours(value):
     """A ``--max-age`` / ``waiting_max_age_hours`` value within MAX_AGE_HOURS_MIN..MAX_AGE_HOURS_MAX, else None."""
     if isinstance(value, bool) or not isinstance(value, int):
@@ -1760,11 +1797,7 @@ def compute_waits(rows, *, now=None, project=None, registry=None, operators=None
     if lane_owners is None:
         lane_owners = cfg.get('lane_owners') if isinstance(cfg.get('lane_owners'), dict) else {}
     terminal_statuses = _terminal_statuses(cfg.get('terminal_statuses'))
-    # G2: one tolerant pass over the event rows gives every integration record its time.
-    event_times = {}
-    for row in rows_list:
-        if isinstance(row, dict) and row.get('issue_type') == 'event' and row.get('id') is not None:
-            event_times[str(row['id'])] = _parse_moment(row.get('created_at'))
+    event_times = project_event_times(rows_list)
     if ledger is None:
         ledger = load_frozen_ledger(journal)
     if snooze_status is not None and isinstance(snooze_status, dict):
@@ -1942,8 +1975,9 @@ def compute_waits(rows, *, now=None, project=None, registry=None, operators=None
 
 
 def task_wait_summary(row, task, actor, now, review=None, operators=None, owners=None,
-                      authority_state=None, project=None, journal=None, ledger=None):
-    """Single-task wait projection used by ``lanes.held_task`` so there is ONE implementation."""
+                      authority_state=None, project=None, journal=None, ledger=None, event_times=None):
+    """Single-task wait projection used by ``lanes.held_task`` so there is ONE implementation.
+    kittrial-5bb.644 r5: it reads the project's terminal statuses as the waiting read does."""
     cfg = load_escalation_config(journal) if journal is not None else {}
     lane_owners = cfg.get('lane_owners') if isinstance(cfg.get('lane_owners'), dict) else {}
     resolver = _AuthorityResolver(
@@ -1955,6 +1989,7 @@ def task_wait_summary(row, task, actor, now, review=None, operators=None, owners
     )
     open_waits, _eps = _task_episodes_and_waits(
         row, resolver.project, now, resolver, review=review, ledger=ledger or {},
+        terminal_statuses=_terminal_statuses(cfg.get('terminal_statuses')), event_times=event_times,
     )
     return open_waits
 

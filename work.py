@@ -1159,7 +1159,8 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
     checkpoint_states={}
     attention_snapshots={}
     attention_selections={}
-    from waits import _AuthorityResolver, _http_project_role_members, _task_episodes_and_waits, load_frozen_ledger
+    from waits import (_AuthorityResolver, _http_project_role_members, _task_episodes_and_waits, load_frozen_ledger,
+                       project_event_times, project_terminal_statuses)
     project = project_id or (journal.name if journal is not None else '')
     authority = _AuthorityResolver(project, operators, owners, authority_state)
     coordinators = set(authority.operators) | _http_project_role_members(
@@ -1169,6 +1170,9 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
     coordinator_allowed = comment_authority or (lambda who: authority.matches(who, 'coordinator'))
     now = now if now is not None else datetime.now(timezone.utc)
     wait_ledger = None
+    # kittrial-5bb.644 r5: the waiting read's G1 terminal statuses and G2 event times, on this path too.
+    wait_terminal_statuses = project_terminal_statuses(journal)
+    wait_event_times = None
     deadlines = []
     candidates = []
     wake_complete = True
@@ -1449,10 +1453,13 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
                 (state == 'none' and checkpoint_data and checkpoint_data.get('history'))):
             if wait_ledger is None:
                 wait_ledger = load_frozen_ledger(journal)
+            if wait_event_times is None:
+                wait_event_times = project_event_times(rows)
             try:
                 open_waits, episodes = _task_episodes_and_waits(
                     row, project, now, authority, review=review, ledger=wait_ledger,
                     checkpoint_data=checkpoint_data, snapshot=full,
+                    terminal_statuses=wait_terminal_statuses, event_times=wait_event_times,
                 )
             except (ValueError, TypeError, KeyError):
                 wait_read = False

@@ -3315,7 +3315,7 @@ class InProcessBackend:
     def deadline_snapshot(self, project_id, now, principal=None, *, waking=False, include_wakes=False):
         from review_state import next_actor
         from review_workflow import verdict_move_fields
-        from waits import _AuthorityResolver, _http_project_role_members, _task_episodes_and_waits
+        from waits import _AuthorityResolver, _http_project_role_members, task_waits_recovering
         from work import coordinator_plan_wait, deadline_attention, deadline_order, named_move
         from wake_delivery import task_move
         with self.service.store.lock:
@@ -3356,8 +3356,14 @@ class InProcessBackend:
                     row, checkpoint_data = self._attention_checkpoints(row)
                 except (ValueError, TypeError, KeyError):
                     checkpoint_data = {'current': None, 'invalid': True, 'history': []}
-                waits, episodes = _task_episodes_and_waits(row, project_id, now, authority, review=review,
-                                                    checkpoint_data=checkpoint_data)
+                # kittrial-5bb.644 r5: H2a's per-task recovery. A damaged task is read tolerantly, its waits
+                # flagged 'waits-unreadable'; if even that raises it has no waits here. Either way the other
+                # tasks of the project keep their deadlines and wakes.
+                try:
+                    waits, episodes, _damaged = task_waits_recovering(row, project_id, now, authority, review=review,
+                                                                      checkpoint_data=checkpoint_data)
+                except ValueError:
+                    waits, episodes = [], []
                 plan = coordinator_plan_wait(waits, coordinator_allowed) if state == 'none' else None
                 if plan is not None:
                     role = 'coordinator'
