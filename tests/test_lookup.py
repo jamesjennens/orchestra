@@ -40,6 +40,18 @@ except ModuleNotFoundError as error:
         raise
     endpoint = None
 
+if not os.environ.get('ORCHESTRA_BD_BIN'):
+    for _candidate in ('/opt/orchestra-bd/bin/bd', str(KIT.parent / '.tmp' / 'runtime' / 'bin' / 'bd')):
+        if Path(_candidate).is_file():
+            os.environ['ORCHESTRA_BD_BIN'] = _candidate
+            break
+
+import test_bd_label_aliases as rb
+import test_claim_held as held
+
+if rb.BD is None and os.environ.get('ORCHESTRA_BD_BIN'):
+    rb.BD = Path(os.environ['ORCHESTRA_BD_BIN'])
+
 
 def _doc(kind, rid, title, text, *, status='open', authority='counts', current=True,
          date='2026-12-03T12:00:00Z', date_source='attestation', digest='a' * 64, **extra):
@@ -754,8 +766,9 @@ class ConfinedHostLookupTests(unittest.TestCase):
         for bad_kw in (dict(principal=None), dict(scope=None)):
             self.assertEqual(403, self.call_endpoint(['--file', '@attachment:0'], attachments=att, **bad_kw).get('lookup_status'))
         for bad_kw in (dict(actor='worker-south'), dict(principal='lane:south')):
-            with self.assertRaises(ValueError):
+            with self.assertRaises(ValueError) as caught:
                 self.call_endpoint(['--file', '@attachment:0'], attachments=att, **bad_kw)
+            self.assertIn('bound to principal', str(caught.exception))
         self.assertEqual(422, self.call_endpoint(['--file', '@attachment:0'], attachments=att, extra_key=1).get('lookup_status'))
 
         # Revoke lookup enrollment -> refused
@@ -959,41 +972,35 @@ class RepeatMetricsTests(unittest.TestCase):
         self.assertEqual(50.0, body['repeats_per_100'])
         self.assertEqual(0.5, body['prior_lookup_fraction'])
 
-        # Also verify admin.py lookup-metrics record + report end-to-end (subprocess on POSIX;
-        # admin.root_path requires a POSIX absolute path, so Windows uses the same in-process
-        # root_path patch used by test_authority_changes / test_backup).
+        # Verify full-body parity between admin.py report and lookup_metrics.py report BEFORE rec3
+        # is recorded (subprocess on POSIX; admin.root_path requires a POSIX absolute path, so
+        # Windows uses the same in-process root_path patch used by test_authority_changes / test_backup).
+        def run_admin(*argv):
+            if os.name == 'posix':
+                proc = subprocess.run(
+                    [sys.executable, str(KIT / 'admin.py'), '--root', str(root), *argv],
+                    capture_output=True, text=True, timeout=30)
+                self.assertEqual(0, proc.returncode, proc.stderr + proc.stdout)
+                return proc.stdout
+            import admin as admin_mod
+            with patch.object(admin_mod, 'root_path', return_value=root), \
+                    patch.object(sys, 'argv', ['admin.py', '--root', str(root), *argv]), \
+                    patch('sys.stdout', new_callable=io.StringIO) as out_buf:
+                admin_mod.main()
+            return out_buf.getvalue()
+
+        adm_before = json.loads(run_admin('lookup-metrics', 'report', 'alpha', '--week', '2026-W50', '--cohort', 'pilot'))
+        self.assertEqual(body, adm_before)
+
+        # Also verify admin.py lookup-metrics record + report end-to-end with a third record.
         rec3 = root / 'rec3.json'
         rec3.write_text(json.dumps({
             'request_id': 'cli-w50-3', 'week': '2026-W50', 'cohort': 'pilot', 'actor_role': 'lane',
             'topic': 'cadence-check', 'outcome': 'first-question', 'prior_lookup': True,
             'recorded_at': '2026-12-09T10:00:00Z',
         }), encoding='utf-8')
-        if os.name == 'posix':
-            p_adm = subprocess.run(
-                [sys.executable, str(KIT / 'admin.py'), '--root', str(root),
-                 'lookup-metrics', 'record', 'alpha', '--file', str(rec3)],
-                capture_output=True, text=True, timeout=30)
-            self.assertEqual(0, p_adm.returncode, p_adm.stderr + p_adm.stdout)
-            rep = subprocess.run(
-                [sys.executable, str(KIT / 'admin.py'), '--root', str(root),
-                 'lookup-metrics', 'report', 'alpha', '--week', '2026-W50', '--cohort', 'pilot'],
-                capture_output=True, text=True, timeout=30)
-            self.assertEqual(0, rep.returncode, rep.stderr + rep.stdout)
-            adm_body = json.loads(rep.stdout)
-        else:
-            import admin as admin_mod
-            with patch.object(admin_mod, 'root_path', return_value=root), \
-                    patch.object(sys, 'argv', ['admin.py', '--root', str(root),
-                                               'lookup-metrics', 'record', 'alpha', '--file', str(rec3)]), \
-                    patch('sys.stdout', new_callable=io.StringIO):
-                admin_mod.main()
-            with patch.object(admin_mod, 'root_path', return_value=root), \
-                    patch.object(sys, 'argv', ['admin.py', '--root', str(root),
-                                               'lookup-metrics', 'report', 'alpha',
-                                               '--week', '2026-W50', '--cohort', 'pilot']), \
-                    patch('sys.stdout', new_callable=io.StringIO) as out_buf:
-                admin_mod.main()
-            adm_body = json.loads(out_buf.getvalue())
+        run_admin('lookup-metrics', 'record', 'alpha', '--file', str(rec3))
+        adm_body = json.loads(run_admin('lookup-metrics', 'report', 'alpha', '--week', '2026-W50', '--cohort', 'pilot'))
         self.assertEqual(3, adm_body['total_observed'])
         self.assertEqual(1, adm_body['repeated_already_answerable'])
 
@@ -1186,6 +1193,85 @@ class LookupEndpointGateTests(unittest.TestCase):
                                                  'action': 'lookup-sources', 'args': ['decision']},
                                      key_projects=frozenset({'alpha'}))
                 self.assertEqual('lookup-sources is available only to the web service', str(caught.exception))
+
+
+def _only_its_own_tests(cls):
+    """Borrow held.RealStackTests runtime without re-running inherited tests."""
+    for base in (rb.RealBdLabelAliasTests, held.RealStackTests):
+        for name in dir(base):
+            if name.startswith('test_') and name not in cls.__dict__:
+                setattr(cls, name, None)
+    return cls
+
+
+@unittest.skipIf(rb.endpoint is None, 'endpoint imports fcntl (POSIX-only)')
+@unittest.skipIf(rb.BD is None, 'no real bd binary (set ORCHESTRA_BD_BIN or put bd on PATH)')
+@_only_its_own_tests
+class RealStackLookupComposedTests(held.RealStackTests):
+    """kittrial-5bb.650.2 r4 (s2 / Opus N5): real composed path without stubbed providers.
+
+    HTTP -> EndpointBackend.lookup_sources -> endpoint lookup-sources -> bd export --all -> lookup_sources.read.
+    """
+
+    def _bd_create(self, title, *, issue_type='task', labels='decision', description=''):
+        proc = self.bd('create', title, '--type', issue_type, '--labels', labels,
+                       '--description', description, '--json')
+        self.assertEqual(0, proc.returncode, proc.stderr + proc.stdout)
+        created = json.loads(proc.stdout)
+        row = created[0] if isinstance(created, list) else created
+        return row['id']
+
+    def test_http_lookup_real_bd_filters_record_anchor_and_not_work_rows(self):
+        # 1. Ordinary decision (attested so it is current and appears in both default and history queries).
+        ordinary_id = self._bd_create(
+            'Ordinary composed venue decision',
+            issue_type='task',
+            labels='decision',
+            description='Ordinary composed venue policy body.',
+        )
+        read_att = self.request('GET', f'/v1/projects/pp/decisions/{ordinary_id}/attestation',
+                                token=self.tokens['alex'])
+        self.assertEqual(200, read_att.status, read_att.data)
+        attested = self.request('POST', f'/v1/projects/pp/decisions/{ordinary_id}/attest',
+                                {'digest': read_att.data['digest']},
+                                token=self.tokens['alex'], key='attest-composed-real-bd-1')
+        self.assertEqual(201, attested.status, attested.data)
+
+        # 2. Record-anchor decision (exact record label + matching reserved record comment).
+        anchor_id = self._bd_create(
+            'Anchor composed venue secret',
+            issue_type='task',
+            labels='decision,reference',
+            description='Anchor composed venue canary body.',
+        )
+        added = self.bd('comments', 'add', anchor_id, 'Kind: reference-entry-v1\n{}')
+        self.assertEqual(0, added.returncode, added.stderr + added.stdout)
+
+        # 3. Not-work (event-typed) row carrying the decision label.
+        event_id = self._bd_create(
+            'Event composed venue secret',
+            issue_type='event',
+            labels='decision',
+            description='Event composed venue canary body.',
+        )
+
+        # Query over real HTTP -> EndpointBackend -> endpoint.py lookup-sources -> real bd export --all.
+        for history in (False, True):
+            with self.subTest(history=history):
+                resp = self.request('POST', '/v1/projects/pp/lookup',
+                                    {'q': 'venue', 'kinds': ['decision'], 'history': history},
+                                    token=self.tokens['alex'])
+                self.assertEqual(200, resp.status, resp.data)
+                body = resp.data
+                self.assertEqual('complete', body['coverage'])
+                self.assertEqual('complete', body['sources']['decision']['status'])
+                hit_ids = [item['id'] for item in body['items']]
+                self.assertIn(ordinary_id, hit_ids)
+                self.assertNotIn(anchor_id, hit_ids)
+                self.assertNotIn(event_id, hit_ids)
+                raw = json.dumps(body)
+                self.assertNotIn('Anchor composed venue', raw)
+                self.assertNotIn('Event composed venue', raw)
 
 
 if __name__ == '__main__':
