@@ -92,9 +92,10 @@ def service_config(path):
     if config.get('schema_version') != 1:
         raise ValueError('Office service configuration must have schema_version 1')
     allowed = {'schema_version', 'http_host', 'http_state', 'cert', 'key',
-               'trusted_proxies', 'public_url', 'endpoint_timeout', 'connections_per_address', 'logins_per_address',
-               'approval_by_another_party', 'agent_credential_days', 'password_min_length',
-               'session_idle_minutes', 'session_absolute_hours', PLAINTEXT_SETTING, HSTS_SETTING}
+               'trusted_proxies', 'public_url', 'public_origin', 'endpoint_timeout', 'connections_per_address',
+               'logins_per_address', 'approval_by_another_party', 'agent_credential_days', 'password_min_length',
+               'session_idle_minutes', 'session_absolute_hours', 'interview_session_idle_minutes',
+               'interview_session_absolute_hours', PLAINTEXT_SETTING, HSTS_SETTING}
     if set(config) - allowed:
         raise ValueError('Unknown office service setting: ' + ', '.join(sorted(set(config)-allowed)))
     for setting in ('cert', 'key'):
@@ -118,6 +119,14 @@ def service_config(path):
         problem = public_url_problem(public_url, 'the office configuration (%s)' % os.path.basename(str(path)))
         if problem:
             raise ValueError(problem)
+    if config.get('public_origin') is not None:
+        # kittrial-5bb.672: the origin a browser sends for this site, which an interview link's bind
+        # compares the request's Origin header with; https only. One rule (server_address.py).
+        from server_address import public_origin_problem
+        problem = public_origin_problem(config['public_origin'],
+                                        'the office configuration (%s)' % os.path.basename(str(path)))
+        if problem:
+            raise ValueError(problem)
     if not isinstance(config.get('approval_by_another_party', False), bool):
         raise ValueError('approval_by_another_party must be true or false')
     if 'agent_credential_days' in config:
@@ -130,6 +139,14 @@ def service_config(path):
     # The session idle and absolute limits (kittrial-5bb.330), refused by the same helper and
     # the same one sentence as the web service's own flags. An omitted key keeps 30 min / 12 h.
     session_limit_seconds(config.get('session_idle_minutes'), config.get('session_absolute_hours'))
+    # The guest interview session's life (kittrial-5bb.672), refused as the web service's own flags
+    # refuse it. An omitted key keeps 24 h / 7 days.
+    import interview_links
+    interview_links.session_lives(
+        None if config.get('interview_session_idle_minutes') is None
+        else config['interview_session_idle_minutes'] * 60,
+        None if config.get('interview_session_absolute_hours') is None
+        else config['interview_session_absolute_hours'] * 3600)
     plain = config.get(PLAINTEXT_SETTING, False)
     if not isinstance(plain, bool):
         raise ValueError(PLAINTEXT_SETTING + ' must be true or false')
@@ -583,6 +600,20 @@ def web_command(settings, root, port, release_python, release_script):
         idle, absolute = session_limit_seconds(settings.get('session_idle_minutes'),
                                                settings.get('session_absolute_hours'))
         command.extend(['--session-idle-minutes', idle // 60, '--session-absolute-hours', absolute // 3600])
+    if settings.get('public_origin'):
+        # kittrial-5bb.672: the one form both sides of a bind's comparison take.
+        from server_address import origin_form
+        command.extend(['--public-origin', origin_form(settings['public_origin'])])
+    if 'interview_session_idle_minutes' in settings or 'interview_session_absolute_hours' in settings:
+        # Validated once as a pair, as the member session's limits are.
+        import interview_links
+        idle, absolute = interview_links.session_lives(
+            None if settings.get('interview_session_idle_minutes') is None
+            else settings['interview_session_idle_minutes'] * 60,
+            None if settings.get('interview_session_absolute_hours') is None
+            else settings['interview_session_absolute_hours'] * 3600)
+        command.extend(['--interview-session-idle-minutes', idle // 60,
+                        '--interview-session-absolute-hours', absolute // 3600])
     if settings.get('approval_by_another_party') is True:
         command.append('--approval-by-another-party')
     if settings.get(HSTS_SETTING) is True:

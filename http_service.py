@@ -77,6 +77,7 @@ from http_auth import (Principal, AGENT_ROLES, AGENT_SECRET_ENV, agent_secret_fi
                        CAP_STANDARDS_VERIFY, VERIFY_SCOPE,
                        CAP_APPROVE,
                        CAP_CHECKPOINTS, CAP_FEEDBACK, CAP_PROPOSALS, CAP_ROOMS_POST, CAP_COORDINATE,
+                       CAP_INTERVIEWS_INVITE,
                        CAP_RELEASE,
                        CAP_PROJECT_ADMIN, CAP_PROJECT_CREATE, CAP_PROJECT_HOST_CREATE, CAP_READ,
                        CAP_RECORDS, CAP_REVIEWS,
@@ -87,6 +88,8 @@ from http_auth import (Principal, AGENT_ROLES, AGENT_SECRET_ENV, agent_secret_fi
                        validate_claim_limit, validate_password_min_length)
 from version import report as version_report
 import invites
+import interview_links
+import interview_store
 import program_links
 #: kittrial-5bb.449: a requirement key with `/` is kept, and said how it is cited (PROGRAM_DESIGN §3.1).
 QUALIFY_KEY_WARNING = ('The key %(key)s contains "/": cite it as req:%(project)s/%(key)s, even in this project, '
@@ -691,6 +694,9 @@ class InProcessBackend:
     #: The installation switch for invite links (kittrial-5bb.578): OFF. This service-local backend has
     #: no deployment configuration, so a test or a local trial sets it; nothing else does.
     invites_enabled = False
+    #: The installation switch for interview links (kittrial-5bb.672): OFF, and separate from
+    #: ``invites_enabled``: an interview link is a way into a project for a person outside it.
+    interview_links_enabled = False
     agent_credential_extend_all = False   # kittrial-5bb.630: tests turn it on
 
     def __init__(self, service, actor_namespace=None, *, delivery_roots=(), delivery_serve_max_bytes=None,
@@ -749,6 +755,9 @@ class InProcessBackend:
 
     def get_invites_enabled(self):
         return self.invites_enabled is True
+
+    def get_interview_links_enabled(self):
+        return self.interview_links_enabled is True
 
     def get_agent_credential_extend_all(self):
         return self.agent_credential_extend_all is True
@@ -5282,6 +5291,24 @@ class EndpointBackend:
             print('configuration: ' + ascii(line[:300]), file=sys.stderr, flush=True)
         return value is True
 
+    def get_interview_rate_limits(self):
+        from admin import interview_rate_limits
+        warnings = []
+        values = self._read_deployment_setting(lambda root: interview_rate_limits(root, warnings=warnings))
+        for line in warnings[:1]:
+            print('configuration: ' + ascii(line[:300]), file=sys.stderr, flush=True)
+        return values
+
+    def get_interview_links_enabled(self):
+        """kittrial-5bb.672: ``interview_links_enabled`` from this installation's deployment.private.json,
+        read on every interview request (absent or not true: off; unreadable: the usual 503)."""
+        from admin import interview_links_enabled
+        warnings = []
+        value = self._read_deployment_setting(lambda root: interview_links_enabled(root, warnings=warnings))
+        for line in warnings[:1]:
+            print('configuration: ' + ascii(line[:300]), file=sys.stderr, flush=True)
+        return value is True
+
     def get_agent_credential_extend_all(self):
         """kittrial-5bb.630: ``agent_credential_extend_all`` from this installation's deployment.private.json, read on
         every paged agents list (absent or not true: off; unreadable: the usual 503)."""
@@ -7621,6 +7648,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             raise invalid('The request holds text that is not valid Unicode (half of a surrogate pair)') from None
         self._principal = None
         self._set_cookie_token = None
+        self._guest_cookie = None            # kittrial-5bb.672: the interview page's own cookie (a bind, a forget)
         auth_source = None
         if not anonymous:
             self._principal, auth_source = self._authenticate()
@@ -7761,6 +7789,11 @@ class ApiHandler(BaseHTTPRequestHandler):
             self._say_close = False
         if getattr(self, '_set_cookie_token', None):
             self._send_cookie(self._set_cookie_token)
+        if getattr(self, '_guest_cookie', None):
+            # kittrial-5bb.672: the interview page's own cookie, named for its link (a bind sets it, a
+            # forget ends it); its attributes are made by ``interview_links.guest_cookie``.
+            self.send_header('Set-Cookie', self._guest_cookie)
+            self._guest_cookie = None
         self.end_headers()
         if payload and self.command != 'HEAD':
             self.wfile.write(payload)
@@ -10394,6 +10427,394 @@ class ApiHandler(BaseHTTPRequestHandler):
                 raise
         return self._mutate(ctx, 'invites.accept', None, accept, status=201, capability=CAP_AGENTS,
                             replay_status=200)
+
+    # -- interview links (kittrial-5bb.672, slice 1; interview_links.py, interview_store.py) ------------
+    #
+    # A member's routes: the person's session only (``interview_links._person``), under
+    # ``interviews.invite`` to make or re-issue a link and under ``read`` to list, read, revoke or
+    # refuse a binding. The guest's own routes (view, bind, the interview page) follow in step 3.
+
+    INTERVIEWS_UNAVAILABLE = 'Interviews are not available on this server.'
+
+    def _interview_links_enabled(self):
+        read = getattr(self.backend, 'get_interview_links_enabled', None)
+        return read is not None and read() is True
+
+    def _interview_rate_limits(self):
+        read = getattr(self.backend, 'get_interview_rate_limits', None)
+        return read() if read is not None else None
+
+    def _interviews_key(self, ctx):
+        """Refuse a client key in the interview's own namespace (``service-``) on every write route,
+        before anything is read: no client key can occupy a line's identity (step 5)."""
+        key = getattr(ctx, 'idempotency_key', None)
+        if self.command == 'POST' and isinstance(key, str) and key.startswith(interview_store.RESERVED_KEY_PREFIXES):
+            raise invalid('An Idempotency-Key may not start with %s: those names belong to the '
+                          'interview itself.' % ' or '.join(interview_store.RESERVED_KEY_PREFIXES))
+
+    def _interviews_project(self, ctx):
+        """The project's folder, where ``.interviews/`` lives; a backend without one answers 501.
+        Called only after the caller is authorised on ``ctx.params['pid']``."""
+        place = getattr(self.backend, 'files_project', None)
+        project = place(ctx.params['pid']) if place is not None else None
+        if project is None:
+            raise not_implemented(self.INTERVIEWS_UNAVAILABLE)
+        return project
+
+    def _interviews_query(self):
+        """``(since, limit)`` of a read: whole numbers, as a room's message read takes them."""
+        pairs = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+        if set(pairs) - {'since', 'limit'} or any(len(values) != 1 for values in pairs.values()):
+            raise invalid('Use only one since and limit')
+        try:
+            since = int(pairs.get('since', ['0'])[0])
+            limit = int(pairs.get('limit', ['100'])[0])
+        except (ValueError, TypeError):
+            raise invalid('Use an integer since and limit') from None
+        if since < 0 or not 1 <= limit <= 500:
+            raise invalid('since is 0 or more and limit is from 1 to 500')
+        return since, limit
+
+    @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/interviews')
+    def interviews_list(self, ctx):
+        """The project's interviews the caller may read, newest first, with their links' states; whether
+        the switch is on; the caps and the check-code default. A person's session only."""
+        interview_links._person(self.service, ctx.principal)
+        self._project(ctx, CAP_READ)
+        folder = self._interviews_project(ctx)
+        return 200, interview_links.list_for(self.service, ctx.principal, ctx.params['pid'], folder,
+                                             enabled=self._interview_links_enabled())
+
+    @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/interviews')
+    def interviews_create(self, ctx):
+        """Make an interview and its one link. The token and the check code are in this answer only;
+        an exact retry answers 200 without them."""
+        self._interviews_key(ctx)
+        payload = dict(ctx.payload or {})
+        metadata = {}
+
+        def create():
+            interview_links._person(self.service, ctx.principal)
+            enabled = self._interview_links_enabled()
+            interview_links.require_enabled(enabled)
+            refuse_unknown_fields(payload, interview_links.CREATE_FIELDS, 'An interview link')
+            folder = self._interviews_project(ctx)
+            public, stored = interview_links.create(self.service, ctx.principal, ctx.params['pid'], folder,
+                                                    payload, enabled=enabled, usable=self._require_usable)
+            # The committed event names the interview and the link (never the label), so a create can
+            # be linked to its later events from the audit alone.
+            metadata.update(reason='interview=%s link=%s' % (public['interview']['id'], public['link']['id']),
+                            interview_id=public['interview']['id'], link_id=public['link']['id'])
+            return public, stored
+        return self._mutate(ctx, 'interviews.create', ctx.params['pid'], create, status=201,
+                            capability=CAP_INTERVIEWS_INVITE, replay_status=200, audit_metadata=metadata)
+
+    @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/interviews/(?P<ivid>' + ID + r')')
+    def interviews_read(self, ctx):
+        """One interview: its record, a page of its lines (``since``, ``limit``), the open question.
+        The inviter, a coordinator or an owner; anyone else who may read the project gets 403."""
+        interview_links._person(self.service, ctx.principal)
+        self._project(ctx, CAP_READ)
+        folder = self._interviews_project(ctx)
+        since, limit = self._interviews_query()
+        return 200, interview_links.read(self.service, ctx.principal, ctx.params['pid'], folder,
+                                         ctx.params['ivid'], since, limit,
+                                         enabled=self._interview_links_enabled())
+
+    @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/interviews/(?P<ivid>' + ID + r')/posts')
+    def interviews_post(self, ctx):
+        """A member asks the interview's next question using the member's own authority."""
+        interview_links._person(self.service, ctx.principal)
+        self._interviews_key(ctx)
+        pid, iid = ctx.params['pid'], ctx.params['ivid']
+        self._project(ctx, CAP_INTERVIEWS_INVITE)
+        interview_links.require_enabled(self._interview_links_enabled())
+        payload = ctx.payload or {}
+        refuse_unknown_fields(payload, {'kind', 'text'}, 'An interview question')
+        if payload.get('kind') != 'question':
+            raise invalid('A hand-run interview post must be a question.')
+        folder = self._interviews_project(ctx)
+
+        def authorize():
+            interview_links.require_enabled(self._interview_links_enabled())
+            project, role = self.service._check_authority_locked(ctx.principal, pid, CAP_INTERVIEWS_INVITE)
+            interview_links._check_open_project(project)
+            interview = interview_links._meta(folder, iid)
+            if not interview_links.can_read_interview(self.service, ctx.principal, pid, interview):
+                raise forbidden(interview_links.NOT_A_READER)
+            return role
+
+        def post():
+            with self.service.store.lock:
+                authorize()
+            with interview_links.interview_lock(folder, iid):
+                with self.service.store.lock:
+                    role = authorize()
+                    actor = self._rooms_actor(ctx, role)
+                    try:
+                        line = interview_store.post_question(folder, iid, payload.get('text'),
+                                                             ctx.idempotency_key, actor)
+                    except interview_store.Refusal as error:
+                        raise interview_links._refused(error) from None
+            result = {'line': line}
+            return result, result
+
+        def replay():
+            with self.service.store.lock:
+                authorize()
+
+        return self._mutate(ctx, 'interviews.post', pid, post, capability=CAP_INTERVIEWS_INVITE,
+                            serialize=False, status=201, replay_status=200, replay_check=replay,
+                            reason='interview=' + iid[:40])
+
+    @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/interviews/(?P<ivid>' + ID + r')/revoke')
+    def interviews_revoke(self, ctx):
+        """End a link: its inviter, or a coordinator or owner. Open while the switch is off; the
+        interview's folder is not read, so a link can be ended even when its folder cannot."""
+        self._interviews_key(ctx)
+        payload = ctx.payload if ctx.payload is not None else {}
+        metadata = {}
+
+        def revoke():
+            interview_links._person(self.service, ctx.principal)
+            refuse_unknown_fields(payload, interview_links.LINK_FIELDS, 'Revoking an interview link')
+            result = interview_links.revoke(self.service, ctx.principal, ctx.params['pid'],
+                                            ctx.params['ivid'], payload.get('link_id'))
+            metadata.update(reason='interview=%s link=%s' % (ctx.params['ivid'], result['link']['id']),
+                            interview_id=ctx.params['ivid'], link_id=result['link']['id'])
+            return result, result
+        return self._mutate(ctx, 'interviews.revoke', ctx.params['pid'], revoke, capability=CAP_READ,
+                            reason='interview=%s' % ctx.params['ivid'][:40], audit_metadata=metadata)
+
+    @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/interviews/(?P<ivid>' + ID + r')/not-them')
+    def interviews_not_them(self, ctx):
+        """"Not them: revoke": the interview is closed for good first, and the link is revoked."""
+        self._interviews_key(ctx)
+        payload = ctx.payload if ctx.payload is not None else {}
+        metadata = {}
+
+        def refuse():
+            interview_links._person(self.service, ctx.principal)
+            refuse_unknown_fields(payload, interview_links.LINK_FIELDS, 'Refusing a binding')
+            folder = self._interviews_project(ctx)
+            result = interview_links.not_them(self.service, ctx.principal, ctx.params['pid'], folder,
+                                              ctx.params['ivid'], payload.get('link_id'))
+            metadata.update(reason='interview=%s link=%s' % (ctx.params['ivid'], result['link']['id']),
+                            interview_id=ctx.params['ivid'], link_id=result['link']['id'])
+            return result, result
+        return self._mutate(ctx, 'interviews.not_them', ctx.params['pid'], refuse, capability=CAP_READ,
+                            reason='interview=%s' % ctx.params['ivid'][:40], audit_metadata=metadata)
+
+    @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/interviews/(?P<ivid>' + ID + r')/reissue')
+    def interviews_reissue(self, ctx):
+        """A new link for the interview; the old one is revoked. The token and the check code (always
+        needed) are in this answer only; an exact retry answers 200 without them."""
+        self._interviews_key(ctx)
+        payload = dict(ctx.payload or {})
+        metadata = {}
+
+        def reissue():
+            interview_links._person(self.service, ctx.principal)
+            enabled = self._interview_links_enabled()
+            interview_links.require_enabled(enabled)
+            refuse_unknown_fields(payload, interview_links.REISSUE_FIELDS, 'Re-issuing an interview link')
+            folder = self._interviews_project(ctx)
+            public, stored = interview_links.reissue(self.service, ctx.principal, ctx.params['pid'], folder,
+                                                     ctx.params['ivid'], payload, enabled=enabled,
+                                                     usable=self._require_usable)
+            metadata.update(reason='interview=%s link=%s' % (ctx.params['ivid'], public['link']['id']),
+                            interview_id=ctx.params['ivid'], link_id=public['link']['id'])
+            return public, stored
+        return self._mutate(ctx, 'interviews.reissue', ctx.params['pid'], reissue, status=201,
+                            capability=CAP_INTERVIEWS_INVITE, replay_status=200, audit_metadata=metadata)
+
+    @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/interviews/(?P<ivid>' + ID + r')/start-again')
+    def interviews_start_again(self, ctx):
+        """"Start again for LABEL": a new interview with a closed one's label and intro, and a new link
+        that needs a check code. The token and the code are in this answer only; a retry answers 200."""
+        self._interviews_key(ctx)
+        payload = dict(ctx.payload or {})
+        metadata = {}
+
+        def again():
+            interview_links._person(self.service, ctx.principal)
+            enabled = self._interview_links_enabled()
+            interview_links.require_enabled(enabled)
+            refuse_unknown_fields(payload, interview_links.START_AGAIN_FIELDS, 'Starting an interview again')
+            folder = self._interviews_project(ctx)
+            public, stored = interview_links.start_again(self.service, ctx.principal, ctx.params['pid'], folder,
+                                                         ctx.params['ivid'], payload, enabled=enabled,
+                                                         usable=self._require_usable)
+            metadata.update(reason='interview=%s link=%s' % (public['interview']['id'], public['link']['id']),
+                            interview_id=public['interview']['id'], link_id=public['link']['id'])
+            return public, stored
+        return self._mutate(ctx, 'interviews.start_again', ctx.params['pid'], again, status=201,
+                            capability=CAP_INTERVIEWS_INVITE, replay_status=200, audit_metadata=metadata)
+
+    @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/interviews/(?P<ivid>' + ID + r')/confirm-binding')
+    def interviews_confirm_binding(self, ctx):
+        """"That was them": the inviter confirms who bound the link. The interview's folder and the
+        link record are written back to back, and back together on a failed save."""
+        self._interviews_key(ctx)
+        payload = ctx.payload if ctx.payload is not None else {}
+        metadata = {}
+
+        def confirm():
+            interview_links._person(self.service, ctx.principal)
+            interview_links.require_enabled(self._interview_links_enabled())
+            refuse_unknown_fields(payload, interview_links.LINK_FIELDS, 'Confirming a binding')
+            folder = self._interviews_project(ctx)
+            result = interview_links.confirm_binding(self.service, ctx.principal, ctx.params['pid'], folder,
+                                                     ctx.params['ivid'], payload.get('link_id'),
+                                                     enabled=self._interview_links_enabled)
+            metadata.update(reason='interview=%s link=%s' % (ctx.params['ivid'], result['link']['id']),
+                            interview_id=ctx.params['ivid'], link_id=result['link']['id'])
+            return result, result
+        return self._mutate(ctx, 'interviews.confirm_binding', ctx.params['pid'], confirm,
+                            capability=CAP_INTERVIEWS_INVITE, serialize=False,
+                            reason='interview=%s' % ctx.params['ivid'][:40],
+                            audit_metadata=metadata)
+
+    # -- the guest's routes (kittrial-5bb.672, slice 1, step 3) -------------------------------------------
+    #
+    # Anonymous to the dispatcher, as the invites' routes are: nobody is authenticated, so the built
+    # CSRF comparison never runs and ``orchestra_session`` is never resolved. What these routes read
+    # of a request is listed here and in ``interview_links.guest_request``, and nothing else: TLS
+    # (``ctx.secure``); for the bind, the Origin header (or ``Sec-Fetch-Site`` when it is absent)
+    # against the configured public origin; the body, whose fields each route names; for the guest
+    # route family, the link's OWN cookie (``_link_cookie``), an Authorization header (refused) and
+    # the X-CSRF-Token the page holds. Every refusal is marked ``_audited_refusal`` before it is
+    # raised, so the default denial audit neither audits nor saves (a guest's refusal is counted in
+    # the interview links' own bucket, step 4): a view, a guest read and a refusal that changes
+    # nothing write nothing (G19, W1).
+
+    def _link_cookie(self, link_id):
+        """What the request's Cookie header carries for THIS link alone: the token, None when the
+        cookie is absent or empty, False when the header carries it twice (refused). No other cookie
+        of the header is read, and no route but the guest routes calls this (1.5)."""
+        header = self.headers.get('Cookie')
+        if not isinstance(header, str):
+            return None
+        name = interview_links.GUEST_COOKIE_PREFIX + link_id + '='
+        found = [part.strip()[len(name):] for part in header.split(';') if part.strip().startswith(name)]
+        if not found:
+            return None
+        return False if len(found) > 1 else (found[0] or None)
+
+    def _member_cookie(self):
+        """Whether the request carries a member's session cookie at all (never resolved): what the
+        view tells its page, so a member is warned before pressing Start (1.3 step 2)."""
+        header = self.headers.get('Cookie')
+        if not isinstance(header, str):
+            return False
+        return any(part.strip().partition('=')[0] == 'orchestra_session' and part.strip().partition('=')[2]
+                   for part in header.split(';'))
+
+    def _interviews_folder(self, project_id):
+        """The project's interviews folder by project id, for the guest's paths (their URLs name no
+        project); 501 on a backend without one."""
+        place = getattr(self.backend, 'files_project', None)
+        project = place(project_id) if place is not None else None
+        if project is None:
+            raise not_implemented(self.INTERVIEWS_UNAVAILABLE)
+        return project
+
+    def _interview_no_query(self):
+        """A guest's route takes no query string at all: the token and the check code travel in the
+        body only (1.3)."""
+        if '?' in self.path:
+            raise HttpError(400, 'invalid_request', 'This request takes nothing in its query string.')
+
+    @route('POST', r'/v1/interview/view', anonymous=True, csrf=False)
+    def interview_view(self, ctx):
+        """What the signed-out interview page shows for a link's token (1.3 step 2): the link id, its
+        state and whether a check code is needed; the inviter's name, the label and the intro when no
+        code is needed. Nothing is written (G2). TLS is required, as it is for a bind."""
+        try:
+            self._interview_no_query()
+            refuse_unknown_fields(ctx.payload, interview_links.VIEW_FIELDS, 'An interview link view')
+            shown = interview_links.public_view(self.service, ctx.payload.get('token'),
+                                                enabled=self._interview_links_enabled(), secure=ctx.secure,
+                                                folder_of=self._interviews_folder, source=self._source(),
+                                                request_id=ctx.request_id, limits=self._interview_rate_limits())
+            if self._member_cookie():
+                shown['member_cookie'] = True
+            return 200, shown
+        except HttpError:
+            self._audited_refusal = True
+            raise
+
+    @route('POST', r'/v1/interview/bind', anonymous=True, csrf=False)
+    def interview_bind(self, ctx):
+        """Start the interview: the one change that makes a pending link bound (1.3 step 3, G4),
+        answered with the link's own cookie, the CSRF value and the intro. Requires TLS and the
+        configured public origin; takes the token, the check code and the page's nonce from the body
+        only. A same-nonce retry within two minutes is the page's own (a fresh token and value)."""
+        try:
+            self._interview_no_query()
+            refuse_unknown_fields(ctx.payload, interview_links.BIND_BODY, 'An interview bind')
+            interview_links.check_transport(ctx.secure, self.headers.get('Origin'),
+                                            self.headers.get('Sec-Fetch-Site'),
+                                            interview_links.expected_public_origin(self.service))
+            answer, guest_token = interview_links.bind(
+                self.service, ctx.payload, folder_of=self._interviews_folder, source=self._source(),
+                user_agent=self.headers.get('User-Agent'), enabled=self._interview_links_enabled(),
+                unusable=self._unusable, request_id=ctx.request_id, limits=self._interview_rate_limits())
+            self._guest_cookie = interview_links.guest_cookie(answer['link'], guest_token)
+            return 200, answer
+        except HttpError:
+            self._audited_refusal = True
+            raise
+
+    @route('GET', r'/v1/interview/(?P<ilid>' + ID + r')/me', anonymous=True, csrf=False)
+    def interview_me(self, ctx):
+        """The guest's page (1.5): the intro, the label, whether the interview is paused, the open
+        question, this session's lines and the CSRF value. To the link's own cookie, while the link
+        is bound, the interview is open and the session lives; a refusal carries none of them."""
+        return self._guest_route(ctx, 'me')
+
+    @route('POST', r'/v1/interview/(?P<ilid>' + ID + r')/answer', anonymous=True, csrf=False)
+    def interview_answer(self, ctx):
+        """The guest's answer to the open question: a line in the interview's folder, behind the
+        session's CSRF value."""
+        return self._guest_route(ctx, 'answer')
+
+    @route('POST', r'/v1/interview/(?P<ilid>' + ID + r')/skip', anonymous=True, csrf=False)
+    def interview_skip(self, ctx):
+        """The guest skips the open question."""
+        return self._guest_route(ctx, 'skip')
+
+    @route('POST', r'/v1/interview/(?P<ilid>' + ID + r')/pause', anonymous=True, csrf=False)
+    def interview_pause(self, ctx):
+        """The guest pauses the interview (a pause while paused writes no line and refreshes nothing)."""
+        return self._guest_route(ctx, 'pause')
+
+    @route('POST', r'/v1/interview/(?P<ilid>' + ID + r')/forget', anonymous=True, csrf=False)
+    def interview_forget(self, ctx):
+        """"Forget this browser" (1.5): the session's token hash and CSRF value go, the interview pauses
+        and the link's cookie ends. To go on, the inviter re-issues the link (1.6): a link that is
+        bound binds no more."""
+        return self._guest_route(ctx, 'forget')
+
+    def _guest_route(self, ctx, action):
+        """The guest route family's one way in (1.5): the fields the action takes, then
+        ``interview_links.guest_request``, which reads the link's own cookie and nothing else of the
+        browser; a forget ends that cookie."""
+        try:
+            self._interview_no_query()
+            payload = ctx.payload if ctx.payload is not None else {}
+            refuse_unknown_fields(payload, interview_links.GUEST_FIELDS[action], 'An interview %s' % action)
+            status, body, forget = interview_links.guest_request(
+                self.service, ctx.params['ilid'], self._link_cookie(ctx.params['ilid']), action, payload,
+                secure=ctx.secure, enabled=self._interview_links_enabled(), folder_of=self._interviews_folder,
+                unusable=self._unusable, bearer=self.headers.get('Authorization') is not None,
+                csrf=self.headers.get('X-CSRF-Token'), request_id=ctx.request_id, limits=self._interview_rate_limits())
+            if forget:
+                self._guest_cookie = interview_links.guest_cookie(body['link'])
+            return status, body
+        except HttpError:
+            self._audited_refusal = True
+            raise
 
     @route('POST', r'/v1/accounts/(?P<uid>' + ID + r')/disable')
     def account_disable(self, ctx):
@@ -18510,11 +18931,17 @@ class ApiHandler(BaseHTTPRequestHandler):
             waiting_on_you['snooze_journal_damaged_count'] = waiting_totals['journal_damaged_count']
         if waiting_warnings:
             waiting_on_you['snooze_journal_warnings'] = waiting_warnings
+        interview_notices = []
+        if getattr(self.backend, 'files_project', None) is not None:
+            interview_notices = interview_links.notices_for(
+                self.service, principal, self._interviews_folder,
+                enabled=self._interview_links_enabled(), limit=MAX_PAGE)
         return 200, {'assigned': self._task_views(assigned[:MAX_PAGE]),
                      'to_review': self._task_views(to_review[:MAX_PAGE]),
                      'to_review_note': (self.ME_WORK_PARTY_NOTE
                                         if self.service.approval_by_another_party else None),
                      'waiting_on_you': waiting_on_you,
+                     'interview_notices': interview_notices,
                      'agents': agents, 'agent_prompts': prompts,
                      'truncated': truncated, 'unavailable': unavailable,
                      'generated_at': generated_at}
@@ -19705,6 +20132,12 @@ def main(argv=None):
     parser.add_argument('--session-absolute-hours', type=int, default=None, metavar='HOURS',
                         help='session absolute limit: 1 to 168 whole hours (default 12), never shorter than '
                              '--session-idle-minutes. No use extends it')
+    parser.add_argument('--interview-session-idle-minutes', type=int, default=None, metavar='MINUTES',
+                        help='guest interview session idle limit: 60 to 4320 whole minutes (default 1440), '
+                             'refreshed only by an answer, a skip or a pause that really pauses (kittrial-5bb.672)')
+    parser.add_argument('--interview-session-absolute-hours', type=int, default=None, metavar='HOURS',
+                        help='guest interview session absolute limit: 24 to 336 whole hours (default 168), never '
+                             'shorter than --interview-session-idle-minutes. No use extends it')
     parser.add_argument('--approval-by-another-party', action='store_true',
                         help='nobody approves (or recommends) work of their own party: an account, its agents '
                              'and the worker credentials it issued. Off unless given')
@@ -19714,6 +20147,11 @@ def main(argv=None):
     parser.add_argument('--public-url',
                         help='canonical base URL of this service, used only to render '
                              'copyable agent setup/resume snippets (e.g. https://host)')
+    parser.add_argument('--public-origin',
+                        help='the origin a browser sends for this site, https only with a host and an '
+                             'optional port (e.g. https://host or https://host:port): an interview link\'s bind '
+                             'compares the request\'s Origin header with it. Without it no interview link binds '
+                             '(kittrial-5bb.672)')
     parser.add_argument('--password-min-length', type=int, default=DEFAULT_PASSWORD_MIN, metavar='N',
                         help='the installation password minimum: 1 to 1024 characters (default '
                              + str(DEFAULT_PASSWORD_MIN) + '). A password already set keeps working '
@@ -19746,6 +20184,12 @@ def main(argv=None):
         # never a clamped value (kittrial-5bb.330). An omitted flag keeps 30 min / 12 h.
         session_idle, session_absolute = session_limit_seconds(args.session_idle_minutes,
                                                                args.session_absolute_hours)
+        # The guest interview session's life (kittrial-5bb.672), refused the same way: one sentence
+        # and a non-zero exit before the state is opened. An omitted flag keeps 24 h / 7 days.
+        interview_session = interview_links.session_lives(
+            None if args.interview_session_idle_minutes is None else args.interview_session_idle_minutes * 60,
+            None if args.interview_session_absolute_hours is None
+            else args.interview_session_absolute_hours * 3600)
     except ValueError as error:
         parser.error(str(error))
 
@@ -19841,6 +20285,12 @@ def main(argv=None):
         problem = public_url_problem(args.public_url, 'the service start (--public-url)')
         if problem:
             parser.error(problem)
+    if args.public_origin:
+        # kittrial-5bb.672: one sentence, before the state is opened or a port is bound.
+        from server_address import public_origin_problem
+        problem = public_origin_problem(args.public_origin, 'the service start (--public-origin)')
+        if problem:
+            parser.error(problem)
     store = Store(args.state)
     if args.backend == 'endpoint' and (not args.endpoint or not args.root):
         parser.error('--backend endpoint requires --endpoint and --root '
@@ -19848,10 +20298,13 @@ def main(argv=None):
     trusted = list(args.trusted_proxy)
     if args.trust_proxy and 'localhost' not in trusted:
         trusted.append('localhost')
-    service = Service(store, public_url=args.public_url, approval_by_another_party=args.approval_by_another_party,
+    service = Service(store, public_url=args.public_url, public_origin=args.public_origin,
+                      approval_by_another_party=args.approval_by_another_party,
                       agent_credential_days=args.agent_credential_days,
                       password_min_length=password_min_length,
-                      session_idle=session_idle, session_absolute=session_absolute)
+                      session_idle=session_idle, session_absolute=session_absolute,
+                      interview_session_idle=interview_session[0],
+                      interview_session_absolute=interview_session[1])
     service.LOGINS_PER_ADDRESS = args.logins_per_address
     backend = build_backend(service, args)
     for line in operator_allowlist_warnings(args.root if args.backend == 'endpoint' else None):

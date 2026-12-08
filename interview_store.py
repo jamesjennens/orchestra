@@ -10,6 +10,14 @@ folder, and the rooms readers never see it.
 Nothing here takes a lock. The service holds the interview's own lock around every write (the
 outer lock of the design's lock order), as a room's routes hold the project's room lock.
 """
+import sys
+if sys.version_info < (3, 10):
+    # Before every other import, and in syntax Python 3.6 reads: an older interpreter failed in
+    # an import further down, with a traceback that hid the cause (kittrial-5bb.191).
+    sys.stderr.write('interview_store.py needs Python 3.10 or newer and was started with Python %d.%d.%d (%s). '
+                     'Nothing was carried out. Run it with Python 3.10 or newer.\n'
+                     % (sys.version_info[0], sys.version_info[1], sys.version_info[2], sys.executable))
+    sys.exit(2)
 import base64
 import hashlib
 import json
@@ -22,6 +30,7 @@ from pathlib import Path
 
 import record_json
 from admin import read_regular_text
+from http_auth import now_iso as epoch_iso
 from rooms import (OPERATION_ID, Refusal, _atomic_json, _atomic_write, _parse_lines, _plain_text,
                    _quarantine, _refuse_symlink, _timestamp, now_iso)
 
@@ -571,17 +580,22 @@ def write_interview(project, record):
     _atomic_json(interview_dir(project, record['id']) / RECORD, record)
 
 
-def create(project, actor, label, intro, *, reissued_from=None):
+def create(project, actor, label, intro, *, reissued_from=None, created_at=None):
     """A new, open interview of a project: its folder, its record and its index entry.
 
-    ``reissued_from`` names the interview a "Start again" follows, if any. The caller holds the
-    project's coordination lock, as a room's create does, and has already compared the label
-    with the names it knows (``interview_links``).
+    ``reissued_from`` names the interview a "Start again" follows, if any. The caller serializes
+    writes to the project's interviews folder (the service holds ``store.lock``; interviews are
+    outside the task tracker and never take the project's coordination lock) and has already
+    compared the label with the names it knows (``interview_links``).
     """
     label = check_label_form(label)
     intro = check_text(intro.strip() if isinstance(intro, str) else intro, INTRO_MAX, 'An intro')
     if reissued_from is not None:
         check_interview_id(reissued_from)
+    if created_at is None:
+        created_at = now_iso()
+    else:
+        _timestamp(created_at, 'interview time')
     root = interviews_root(project)
     root.mkdir(parents=True, exist_ok=True)
     interview_id = new_interview_id(project)
@@ -589,7 +603,7 @@ def create(project, actor, label, intro, *, reissued_from=None):
         'schema_version': SCHEMA_VERSION,
         'id': interview_id,
         'project': Path(project).name,
-        'created_at': now_iso(),
+        'created_at': created_at,
         'created_by': actor['id'],
         'inviter_name': actor['name'],
         'label': label,
@@ -625,6 +639,34 @@ def close(project, interview_id):
     record['state'] = 'closed'
     write_interview(project, record)
     return record
+
+
+def confirm_binding(project, interview_id, who, confirmed_at, how='button'):
+    """Record on the interview folder who confirmed the binding, when, and how.
+
+    Returns ``(prior_copy, updated)``; when the folder is already confirmed, returns ``(None, record)``
+    without overwriting it. The caller keeps ``prior_copy`` to restore the folder if the companion
+    web-state save fails.
+    """
+    if how not in BINDING_HOW:
+        raise Refusal(422, 'invalid', 'Invalid binding confirmation method')
+    if not isinstance(who, str) or not who.strip() or len(who) > 200:
+        raise Refusal(422, 'invalid', 'Invalid confirmer')
+    _plain_text(who, 'A confirmer')
+    try:
+        _timestamp(confirmed_at, 'interview binding time')
+    except ValueError as error:
+        raise Refusal(422, 'invalid', str(error)) from None
+    record = read_interview(project, interview_id)
+    if record['binding_confirmed_at'] is not None:
+        return None, record
+    prior = dict(record)
+    record['binding_confirmed_by'] = who
+    record['binding_confirmed_at'] = confirmed_at
+    record['binding_confirmed_how'] = how
+    _check_record(record, interview_id)
+    write_interview(project, record)
+    return prior, record
 
 
 # -- lines ----------------------------------------------------------------------------------------
@@ -725,7 +767,7 @@ def post_question(project, interview_id, text, operation_id, author, limits_valu
     return dict(line, replayed=False)
 
 
-def guest_post(project, interview_id, kind, text, operation_id, link_id, name, limits_values=None):
+def guest_post(project, interview_id, kind, text, operation_id, link_id, name, limits_values=None, *, now=None):
     """A guest's line under its link: an answer or a skip closes the open question (there must be
     one), a pause interrupts nothing and carries no text."""
     if kind not in GUEST_KINDS:
@@ -744,7 +786,7 @@ def guest_post(project, interview_id, kind, text, operation_id, link_id, name, l
         raise Refusal(409, 'no_open_question', 'No question is open; wait for the next one.')
     line = {'schema_version': SCHEMA_VERSION, 'sequence': (lines[-1]['sequence'] + 1) if lines else 1,
             'operation_id': operation_id, 'kind': kind, 'author': author, 'link_id': link_id,
-            'created_at': now_iso(), 'text': text}
+            'created_at': now_iso() if now is None else epoch_iso(now), 'text': text}
     _append(project, interview_id, line, _limits(limits_values))
     return dict(line, replayed=False)
 
@@ -869,10 +911,19 @@ def validate_backup(record):
             raise ValueError('Invalid interviews backup content') from None
         if len(content) != item['bytes'] or hashlib.sha256(content).hexdigest() != item['sha256']:
             raise ValueError('Interviews backup content does not match its digest (%s)' % name)
+        if name.endswith('/' + RECORD):
+            _backup_metadata(record['project'], name, content)
     return record
 
 
-def restore_files(project, record):
+def _backup_metadata(project_id, name, content):
+    metadata = _check_record(record_json.loads(content), name.split('/', 1)[0])
+    if metadata['project'] != project_id:
+        raise ValueError('An interview backup record belongs to another project')
+    return metadata
+
+
+def restore_files(project, record, *, project_id=None):
     """Write a validated interviews backup into a fresh destination's ``.interviews/``.
 
     All files are verified by :func:`validate_backup` first; this function only writes. The
@@ -887,10 +938,17 @@ def restore_files(project, record):
             raise ValueError('Restore destination has a non-folder interviews path')
         if any(root.iterdir()):
             raise ValueError('Restore destination already has interview files; refusing to overwrite them')
-    root.mkdir(parents=True, exist_ok=True)
     items = sorted(record['files'].items(), key=lambda pair: (pair[0] == INDEX, pair[0]))
+    restored = []
     for name, item in items:
         content = base64.b64decode(item['base64'], validate=True)
+        if project_id is not None and name.endswith('/' + RECORD):
+            metadata = _backup_metadata(record['project'], name, content)
+            metadata['project'] = project_id
+            content = (json.dumps(metadata, ensure_ascii=False, sort_keys=True) + '\n').encode('utf-8')
+        restored.append((name, content))
+    root.mkdir(parents=True, exist_ok=True)
+    for name, content in restored:
         _atomic_write(root / name, content)
     return len(items)
 

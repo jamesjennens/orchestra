@@ -21,6 +21,8 @@ export const ROUTE_PATTERNS = [
   ['feedback', '/p/{pid}/feedback'],
   ['rooms', '/p/{pid}/rooms'],
   ['room', '/p/{pid}/rooms/{rid}'],
+  ['interviews', '/p/{pid}/interviews'],
+  ['interview', '/p/{pid}/interviews/{iid}'],
   ['lanes', '/p/{pid}/lanes'],
   ['waiting', '/p/{pid}/waiting'],
   ['people', '/p/{pid}/people'],
@@ -83,11 +85,11 @@ export const RECORD_ROUTES = new Set(['requirements', 'requirement', 'decisions'
 
 // What each record page is called and which list of the same project it belongs to (kittrial-5bb.522 slice 1,
 // r2): a room page switches to the target's Rooms, a requirement page to its Requirements, and so on.
-const LIST_OF_RECORD = { room: ['rooms', 'room'], requirement: ['requirements', 'requirement'], decision: ['decisions', 'decision'],
+const LIST_OF_RECORD = { room: ['rooms', 'room'], interview: ['interviews', 'interview'], requirement: ['requirements', 'requirement'], decision: ['decisions', 'decision'],
   record: ['records', 'record'], referenceRecord: ['records', 'record'], capabilityRecord: ['records', 'record'] };
 // The name of each section, for the toast when the page the person left does not show it in the rail.
 export const SECTION_LABELS = { reviews: 'Reviews', standards: 'Standards', releases: 'Releases', requirements: 'Requirements', records: 'Records',
-  ownerfacts: 'Owner facts', decisions: 'Decisions', rooms: 'Rooms', lanes: 'Lanes', waiting: 'Waiting', program: 'Program', feedback: 'Orchestra feedback',
+  ownerfacts: 'Owner facts', decisions: 'Decisions', rooms: 'Rooms', interviews: 'Interviews', lanes: 'Lanes', waiting: 'Waiting', program: 'Program', feedback: 'Orchestra feedback',
   people: 'People', agents: 'Agents', settings: 'Settings', setup: 'Set up', how: 'How work is found', handover: 'Handover', notes: 'Notes' };
 
 // Where the project switcher sends the current page. A project page keeps its section when the target project

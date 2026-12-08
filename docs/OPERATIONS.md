@@ -433,6 +433,41 @@ with the capable kit and restore procedure. Older readers ignore marks, so they
 cannot recognize marked integrations as acceptable later bases. Perform recovery
 with the mark-capable kit and honor the renamed-destination warning above.
 
+### Interview links and web-state rollback
+
+Interview links are off unless `interview_links_enabled` is `true` in
+`deployment.private.json`. An optional `interview_rate_limits` object changes
+the guest traffic budgets. Its keys and defaults are `misses` (30),
+`miss_window_seconds` (900), `miss_interval_seconds` (10),
+`view_interval_seconds` (3), `views_per_hour` (60), `read_interval_seconds`
+(3), `write_interval_seconds` (2), `writes_per_interview` (300), and
+`forget_interval_seconds` (60). Values are whole numbers from 1 to 3600.
+Invalid settings use the defaults and are reported to the service log. The
+check code still permits five wrong attempts per link.
+
+Stop the office service before changing versions. On the interview-capable kit,
+run `python3 admin.py --root ROOT interview-links prepare-downgrade` before
+starting the older kit. It disables flagged interviewer agents and revokes any
+ordinary credentials they hold. The command reports the affected ids. The older
+kit cannot find fenced interviewer credentials in its ordinary credential table.
+Skipping preparation leaves any stray ordinary credentials and agent settings
+as they were.
+
+After running a kit older than interview links, keep the service stopped and run
+`python3 admin.py --root ROOT interview-links revoke-unfinished --reason "upgrade after rollback"`
+with the upgraded kit before starting it. If the rollback was because of
+interviews, set `interview_links_enabled` to `false` before upgrading. The command
+ends unfinished guest sessions, revokes their links and unpaired fenced interview
+credentials, and clears any project access and grants on flagged interviewer
+agents. It reports the changes. Inviters see the ended links in My work and on
+the interview page, where they can re-issue them if needed.
+
+When `restore-new --restore-http-state` restores a backed-up web state, it revokes
+unfinished interview links before publishing the state. It also revokes their
+fenced interview credentials and any without a matching finished link, even
+with `--credentials keep`. The restore report lists the affected links and
+credentials. Inviters see a restore notice in Orchestra when the service returns.
+
 ### Assignee hand-backs: restore and rollback
 
 `admin.py backup` collects `<project>/.assignee-followons/` with the rest of the

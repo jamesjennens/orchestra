@@ -80,6 +80,8 @@ LAST_COMPLETE_SUFFIX='.coordination.last-complete.json'
 #: its restore still works, without rooms. The schema is the rooms module's; this kit validates
 #: every digest before it writes one byte.
 ROOMS_SUFFIX='.rooms.json'
+INTERVIEWS_SUFFIX='.interviews.json'
+INTERVIEWS_LAST_COMPLETE_SUFFIX='.interviews.last-complete.json'
 ROOMS_LAST_COMPLETE_SUFFIX='.rooms.last-complete.json'
 STANDARDS_SUFFIX='.standards.json'
 STANDARDS_LAST_COMPLETE_SUFFIX='.standards.last-complete.json'
@@ -910,6 +912,53 @@ def agent_credential_extend_all(root, doc=None, warnings=None):
         % (audit_field(json.dumps(value)), type(value).__name__),
     )
     return False
+
+
+def interview_links_enabled(root, doc=None, warnings=None):
+    """The installation switch ``interview_links_enabled`` from `deployment.private.json` (kittrial-5bb.672).
+
+    Its own switch, read as ``invites_enabled`` reads theirs, and separate from it on purpose: the two carry
+    different risks, and an office may want only one. Absent or false means OFF, so an installation that sets
+    nothing makes no interview links; while it is off every guest route and bind is refused, and listing and
+    revoking stay open. A value that is neither true nor false is read as OFF with a warning naming it. The web
+    service reads it on every interview request, so turning it on or off needs no restart.
+    """
+    if doc is None:
+        marker = Path(root) / 'deployment.private.json'
+        if not marker.is_file():
+            return False
+        doc = deployment_document(marker)
+    if not isinstance(doc, dict):
+        return False
+    value = doc.get('interview_links_enabled')
+    if value is None or value is False:
+        return False
+    if value is True:
+        return True
+    _warn_deployment_setting(
+        warnings,
+        'deployment interview_links_enabled is %s (%s), not the JSON value true or false; '
+        'reading it as off (no interview links)'
+        % (audit_field(json.dumps(value)), type(value).__name__),
+    )
+    return False
+
+
+def interview_rate_limits(root, doc=None, warnings=None):
+    """Optional guest traffic limits from the runtime's private deployment settings."""
+    import interview_links
+    if doc is None:
+        marker = Path(root) / 'deployment.private.json'
+        if not marker.is_file():
+            return {}
+        doc = deployment_document(marker)
+    value = doc.get('interview_rate_limits') if isinstance(doc, dict) else None
+    try:
+        interview_links.traffic_limits(value)
+    except ValueError as error:
+        _warn_deployment_setting(warnings, str(error) + ' Using the defaults.')
+        return {}
+    return value if value is not None else {}
 
 
 def serving_repos(root, doc=None, warnings=None):
@@ -5260,6 +5309,12 @@ def backup_project(root,name):
                 rooms_record=rooms.backup_record(path)
                 if rooms_record is not None:
                     atomic(root/'backups'/(name+ROOMS_SUFFIX),rooms_record)
+                import interview_store
+                interviews_record=interview_store.backup_record(path)
+                if interviews_record is not None:
+                    interview_store.validate_backup(interviews_record)
+                    atomic_private_write(root/'backups'/(name+INTERVIEWS_SUFFIX),
+                                         json.dumps(interviews_record,ensure_ascii=False,sort_keys=True)+'\n')
                 import review_standards
                 standards_record=review_standards.backup_record(path)
                 if standards_record is not None:
@@ -5280,6 +5335,8 @@ def backup_project(root,name):
                 _atomic_copy(bundle,last_complete)
                 if rooms_record is not None:
                     _atomic_copy(root/'backups'/(name+ROOMS_SUFFIX),last_complete_rooms_path(root,name))
+                if interviews_record is not None:
+                    _atomic_copy(root/'backups'/(name+INTERVIEWS_SUFFIX),root/'backups'/(name+INTERVIEWS_LAST_COMPLETE_SUFFIX))
                 if standards_record is not None:
                     _atomic_copy(root/'backups'/(name+STANDARDS_SUFFIX),last_complete_standards_path(root,name))
             finally:
@@ -6401,7 +6458,7 @@ def backup_copy(root,destination,require_clean=False,all_or_nothing=False):
     staging=destination/('.backup-copy-staging-'+secrets.token_hex(8))
     if staging.exists():shutil.rmtree(staging)
     staging.mkdir()
-    staged=[];journals=0;copied=[];copied_meta=[];staged_task_files={}
+    staged=[];journals=0;copied=[];copied_meta=[];staged_task_files={};staged_interviews={}
     try:
         # Stage every selected project first, each under its locks, so a copy error touches
         # nothing in the destination.
@@ -6481,6 +6538,15 @@ def backup_copy(root,destination,require_clean=False,all_or_nothing=False):
                     if rooms_last.is_file():
                         staged_rooms_last=staging/(name+ROOMS_LAST_COMPLETE_SUFFIX)
                         _atomic_copy(rooms_last,staged_rooms_last)
+                    interview_copies=[]
+                    for suffix in (INTERVIEWS_SUFFIX,INTERVIEWS_LAST_COMPLETE_SUFFIX):
+                        member=backups/(name+suffix)
+                        if member.is_symlink() or (member.exists() and not member.is_file()):
+                            raise ValueError('The interviews backup %s must be a regular file or absent'%member.name)
+                        if member.is_file():
+                            _atomic_copy(member,staging/member.name)
+                            interview_copies.append(staging/member.name)
+                    staged_interviews[name]=interview_copies
                     staged_standards=staged_standards_last=None
                     if standards_file.is_file():
                         staged_standards=staging/(name+STANDARDS_SUFFIX)
@@ -6533,6 +6599,8 @@ def backup_copy(root,destination,require_clean=False,all_or_nothing=False):
                 print('Copied %s rooms last-complete: %s -> %s'%(
                     name,backups/(name+ROOMS_LAST_COMPLETE_SUFFIX),
                     destination/(name+ROOMS_LAST_COMPLETE_SUFFIX)))
+            for interview_copy in staged_interviews[name]:
+                _replace_with(interview_copy,destination/interview_copy.name)
             if std_staged is not None:
                 _replace_with(std_staged,destination/(name+STANDARDS_SUFFIX))
                 print('Copied %s standards: %s -> %s'%(name,backups/(name+STANDARDS_SUFFIX),
@@ -6885,6 +6953,8 @@ def prepare_http_state_restore(root,credentials):
     if fenced_restore_fault:
         raise ValueError('The HTTP state in %s cannot be restored: %s; nothing was changed'
                          %(source_json,fenced_restore_fault))
+    import interview_links
+    interview_links.validate_maintenance(document)
     return document
 
 def restore_fenced_fault(document):
@@ -6941,6 +7011,7 @@ def _restore_http_state(root, named=None, credentials='keep', now=None):
     (test_agent_self_check, test_coordinator_notes, test_handover_note); the command line has no
     default and refuses to run without a choice (``restore-new``'s own check, before anything is made).
     """
+    import interview_links
     backups=root/'backups'
     document=prepare_http_state_restore(root,credentials)
     when,how,disagreement=http_state_backup_time(root)
@@ -6963,6 +7034,7 @@ def _restore_http_state(root, named=None, credentials='keep', now=None):
         for record in stored.values():record['revoked']=True
         # kittrial-5bb.607 condition 1: the fenced credentials too, which an older kit's restore cannot see.
         for record in (document.get('fenced_credentials') or {}).values():record['revoked']=True
+    interviews=interview_links.revoke_unfinished(document,now=now,revoke_credentials=credentials=='revoke')
     live,origin=resolve_http_state_path(root,named)
     if live is None:
         # The disaster this restores from is exactly the live file being GONE, so the
@@ -6984,7 +7056,8 @@ def _restore_http_state(root, named=None, credentials='keep', now=None):
     aside=keep_live_http_state(live,records_live)
     try:
         return _write_restored_http_state(root,live,records,records_live,document,aside,changes,degraded,
-                                          when,how,disagreement,now,sessions,stored,revoked_before,unused,credentials)
+                                          when,how,disagreement,now,sessions,stored,revoked_before,unused,credentials,
+                                          interviews)
     except BaseException as error:
         # The notice of restore-new names the copies kept and what was written (r3, review N4, N5).
         error.http_state_kept=aside
@@ -7001,7 +7074,7 @@ def http_state_recorded_degraded(root):
     return None
 
 def _write_restored_http_state(root,live,records,records_live,document,aside,changes,degraded,
-                               when,how,disagreement,now,sessions,stored,revoked_before,unused,credentials):
+                               when,how,disagreement,now,sessions,stored,revoked_before,unused,credentials,interviews):
     import shutil
     import tempfile
     from http_auth import write_state_bytes
@@ -7071,12 +7144,46 @@ def _write_restored_http_state(root,live,records,records_live,document,aside,cha
                          'the restored file, so they are not suspended.'
                          %(len(fenced),sum(1 for record in fenced.values() if record.get('revoked'))))
     if unused:lines.append('Unused password-reset values in it were revoked (%d).'%len(unused))
+    if interviews['links']:
+        lines.append('Unfinished interview links revoked: %s.'%', '.join(interviews['links']))
+    if interviews['credentials']:
+        lines.append('Fenced credentials revoked: %s.'%', '.join(interviews['credentials']))
     lines.append('Passwords changed since %s UTC are back to their values at that time.'%stamp)
     lines.extend(changes)
     if aside:
         lines.append('The live HTTP state it replaced was kept as %s (mode 0600). These copies hold password and '
                      'credential hashes: delete them once the restore is verified.'%', '.join(map(str,aside)))
     return '\n'.join(lines)
+
+def interview_link_maintenance(root,named,action,*,reason=None,now=None):
+    """Perform an interview state migration under the stopped office's lock."""
+    import interview_links
+    from http_auth import SCHEMA_VERSION
+    if action=='revoke-unfinished' and reason!='upgrade after rollback':
+        raise ValueError('revoke-unfinished requires --reason "upgrade after rollback"')
+    if action not in ('prepare-downgrade','revoke-unfinished') or (action=='prepare-downgrade' and reason is not None):
+        raise ValueError('Choose prepare-downgrade or revoke-unfinished with its rollback reason')
+    with signal_termination_guard():
+        lock=office_service_lock(root)
+        try:
+            live,_origin=resolve_http_state_path(root,named,strict=True)
+            if live is None or not live.is_file() or live.is_symlink():
+                raise ValueError('An existing regular HTTP state file is required. Nothing was changed.')
+            refuse_running_http_service(root,live,again='')
+            document=record_json.loads(read_regular_text(live))
+            if not isinstance(document,dict) or document.get('schema_version')!=SCHEMA_VERSION:
+                raise ValueError('The file is not a supported HTTP state document. Nothing was changed.')
+            if action=='prepare-downgrade':
+                result=interview_links.prepare_downgrade(document)
+            else:
+                result=interview_links.revoke_unfinished(document,now=time.time() if now is None else now,
+                                                          reason=interview_links.ROLLBACK)
+            if any(result.values()):
+                refuse_running_http_service(root,live,again='')
+                atomic_private_write(live,json.dumps(document,ensure_ascii=False,indent=2)+'\n')
+            return result
+        finally:
+            os.close(lock)
 
 def http_state_changes(live,document):
     """Sentences naming what the restore changes in the live state (kittrial-5bb.500 r2, review R3, R4).
@@ -7819,6 +7926,37 @@ def restore_rooms(root,source,destination,without_rooms=False):
         raise ValueError('Cannot restore the rooms backup %s: %s'
                          %(path.relative_to(root).as_posix(),error)) from None
     return ('Restored %d rooms files from %s.'%(count,path.relative_to(root).as_posix()))
+
+def interview_backup_data(root,source):
+    """A verified interview snapshot and its path, preferring the canonical copy."""
+    import interview_store
+    validate_name(source)
+    problems=[]
+    for suffix in (INTERVIEWS_SUFFIX,INTERVIEWS_LAST_COMPLETE_SUFFIX):
+        path=root/'backups'/(source+suffix)
+        if not path.exists() and not path.is_symlink():
+            continue
+        try:
+            record=record_json.loads(read_regular_text(path))
+            interview_store.validate_backup(record)
+            if record['project']!=source:
+                raise ValueError('the file is for a different project')
+        except (OSError,ValueError) as error:
+            problems.append('%s (%s)'%(path.name,error))
+        else:
+            return record,path
+    if problems:
+        raise ValueError('The interviews backup cannot be restored: %s.'%', '.join(problems))
+    return None,None
+
+def restore_interviews(root,source,destination):
+    """Restore the project interview files without touching web-state links."""
+    import interview_store
+    record,path=interview_backup_data(root,source)
+    if record is None:
+        return None
+    count=interview_store.restore_files(project_dir(root,destination),record,project_id=destination)
+    return 'Restored %d interview files from %s.'%(count,path.relative_to(root).as_posix())
 
 def last_complete_standards_path(root,name):
     validate_name(name)
@@ -11869,6 +12007,10 @@ def _main():
                    help='the namespace the web service was started with (its --actor-namespace): a credential named '
                         'under it is listed as refused too. Without it only http is judged')
     a.add_argument('--state',required=True,help='the web service state document (the --state of http_service.py)')
+    a=sub.add_parser('interview-links',allow_abbrev=False,help='prepare interview web state for a stopped-office rollback or re-upgrade')
+    a.add_argument('action',choices=('prepare-downgrade','revoke-unfinished'))
+    a.add_argument('--http-state')
+    a.add_argument('--reason')
     a=sub.add_parser('record-store')
     a.add_argument('--state',required=True,
                    help='the HTTP service state document (its --state); the record store is '
@@ -11922,7 +12064,9 @@ def _main():
             try:refuse_http_actor(value,False)
             except ValueError as error:raise ValueError('Invalid operator identity: %s'%error) from None
     root=root_path(args.root)
-    if args.command=='install':install(root,args.port,args.unit)
+    if args.command=='interview-links':
+        print(json.dumps(interview_link_maintenance(root,args.http_state,args.action,reason=args.reason),sort_keys=True))
+    elif args.command=='install':install(root,args.port,args.unit)
     elif args.command=='add-project':add_project(root,args.project)
     elif args.command=='fenced-credentials':
         live,_origin=resolve_http_state_path(root,args.state)
@@ -13228,6 +13372,7 @@ def _main():
                 raise ValueError(unusable_rooms_message(root,args.project,rooms_problem))
             if args.without_rooms and rooms_outcome=='answer':
                 args.rooms_skipped=rooms_path
+            interview_backup_data(root,args.project)
             standards_outcome,standards_path,standards_data,standards_problem=standards_backup_outcome(root,args.project)
             if standards_outcome=='refuse' and not getattr(args,'without_standards',False):
                 raise ValueError(unusable_standards_message(root,args.project,standards_problem))
@@ -13503,6 +13648,8 @@ def finish_restore(root,args,snapshot,step=None):
     rooms_line=restore_rooms(root,args.project,args.destination,
                              without_rooms=getattr(args,'without_rooms',False))
     if rooms_line:print(rooms_line)
+    interviews_line=restore_interviews(root,args.project,args.destination)
+    if interviews_line:print(interviews_line)
     standards_line=restore_standards(root,args.project,args.destination,
                                      without_standards=getattr(args,'without_standards',False))
     if standards_line:print(standards_line)

@@ -101,6 +101,22 @@ class BackupTests(unittest.TestCase):
         aside = admin.last_complete_sidecar_path(self.root, 'source')
         self.assertEqual(json.loads(aside.read_text(encoding='utf-8'))['status'], 'complete')
 
+    def test_interview_file_is_backed_up_separately_and_restored_under_destination_project(self):
+        import interview_store
+        actor = {'id': 'usr_' + '1' * 16, 'name': 'Coordinator'}
+        interview = interview_store.create(self.source, actor, 'Opening session', 'What can improve?')
+        with patch.object(admin, 'run_bd', return_value='native synced'):
+            self.assertEqual('native synced', admin.backup_project(self.root, 'source'))
+        saved = self.root / 'backups' / 'source.interviews.json'
+        self.assertTrue(saved.is_file())
+        if os.name != 'nt':
+            self.assertEqual(0o600, saved.stat().st_mode & 0o777)
+        self.assertIn('Restored', admin.restore_interviews(self.root, 'source', 'destination'))
+        copied = interview_store.read_interview(self.destination, interview['id'])
+        self.assertEqual('destination', copied['project'])
+        self.assertEqual(interview['intro'], copied['intro'])
+        self.assertEqual('source', interview_store.read_interview(self.source, interview['id'])['project'])
+
     def test_onboarding_is_captured_in_backup_and_restored_as_text(self):
         (self.source/'ONBOARDING.md').write_text('Private project instructions 漢',encoding='utf-8')
         with patch.object(admin,'run_bd',return_value='synced'):

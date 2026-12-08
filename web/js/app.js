@@ -22,6 +22,8 @@ import * as releases from './views/releases.js';
 import * as designs from './views/designs.js';
 import * as trace from './views/trace.js';
 import * as invites from './views/invites.js';
+import { guestPage, isGuestRoute } from './views/interview-guest.js';
+import * as interviews from './views/interviews.js';
 import * as standards from './views/standards.js';
 import * as waitingView from './views/waiting.js';
 
@@ -36,6 +38,7 @@ const VIEWS = {
   records: records.page, referenceRecord: records.referencePage, capabilityRecord: records.capabilityPage,
   designPage: designs.page, tracePage: trace.page,
   rooms: rooms.list, room: rooms.detail,
+  interviews: interviews.list, interview: interviews.detail,
   ownerFacts: ownerFacts.page, projectOwnerFacts: ownerFacts.page,
   users: admin.users, account: admin.account,
 };
@@ -51,6 +54,17 @@ function whoBox(me) {
 
 export async function start(root, options = {}) {
   const transport = options.transport || fetchTransport;
+  const initialRoute = (typeof location !== 'undefined' && location.hash || '').slice(1);
+  if (isGuestRoute(initialRoute)) {
+    // The guest's first request goes straight to their interview and does not resolve member cookies.
+    window.addEventListener('hashchange', () => {
+      const route = location.hash.slice(1);
+      if (isGuestRoute(route)) return guestPage(root, route, transport);
+      location.reload();
+    });
+    await guestPage(root, initialRoute, transport);
+    return;
+  }
   const api = createApi(transport);
   // Direct owner requirements are served by slice A. Other record pages remain
   // prototype-only until their own backend routes are released.
@@ -77,7 +91,7 @@ export async function start(root, options = {}) {
   try {
     if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
       document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState !== 'visible' || upgradeBanner) return;
+        if (document.visibilityState !== 'visible' || upgradeBanner || isGuestRoute(currentRoute())) return;
         const now = Date.now();
         if (now - lastHealth < HEALTH_EVERY_MS) return;
         lastHealth = now;
@@ -201,6 +215,7 @@ export async function start(root, options = {}) {
       ['owner', 'coordinator'].includes(proj.role) && ['ownerfacts', 'Owner facts'],
       ctx.features.records && ['decisions', 'Decisions'],
       ['rooms', 'Rooms'],
+      ['interviews', 'Interviews'],
       ['lanes', 'Lanes'],
       ['waiting', 'Waiting'],
       // kittrial-5bb.453: only on a project with an accepted program.area side (the server's cached flag).
@@ -283,9 +298,15 @@ export async function start(root, options = {}) {
   }
 
   async function render() {
+    const route = currentRoute();
+    if (isGuestRoute(route)) {
+      token += 1;
+      agents.closeSetupWizard();
+      rendered = null;
+      return guestPage(root, route, transport);
+    }
     if (showInvite()) return;
     if (!ctx.me) return showLogin();
-    const route = currentRoute();
     rendered = route;
     const mine = ++token;
     agents.closeSetupWizard();
