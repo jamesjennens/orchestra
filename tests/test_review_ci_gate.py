@@ -977,11 +977,17 @@ class TestReviewCiGateR2(unittest.TestCase):
             '"unit (ubuntu-latest, 3.13)":"success","unit (windows-latest, 3.10)":"success",'
             '"unit (windows-latest, 3.13)":"success"}}}'
         )
+        from export_requirements import _unique
+        import record_json
         with tempfile.TemporaryDirectory() as td:
             proj = Path(td) / 'proj'
             proj.mkdir()
             for label, raw_text in (('dup-top-ci', dup_top), ('dup-nested-job', dup_job)):
                 with self.subTest(transport='cli', case=label):
+                    # Must be syntactically valid JSON under an ordinary decoder, then rejected by _unique (r7)
+                    self.assertIsInstance(json.loads(raw_text), dict)
+                    with self.assertRaisesRegex(ValueError, r'duplicate'):
+                        record_json.loads(raw_text, object_pairs_hook=_unique)
                     issue = ready_issue()
                     native = FakeNative(issue)
                     att = {'0': {'flag': '--file', 'text': raw_text}}
@@ -1026,10 +1032,14 @@ class TestReviewCiGateR2(unittest.TestCase):
                         f'{{"operation":"approve","contribution":"c-1","summary":"ok",'
                         f'"operation_id":"op-hdup-2","ci":{{"run_id":{RUN_ID},"head_sha":"{COMMIT_A}",'
                         f'"workflow":"Tests","url":"https://github.com/{REPO_SLUG}/actions/runs/{RUN_ID}",'
-                        '"jobs":{"unit (ubuntu-latest, 3.10)":"failure","unit (ubuntu-latest, 3.10)":"success"}}}}'
+                        '"jobs":{"unit (ubuntu-latest, 3.10)":"failure","unit (ubuntu-latest, 3.10)":"success"}}}'
                     )),
                 )):
                     with self.subTest(transport='http', case=label):
+                        # r7: prove syntax is valid under ordinary json.loads before asserting duplicate refusal
+                        self.assertIsInstance(json.loads(raw_body), dict)
+                        with self.assertRaisesRegex(ValueError, r'duplicate'):
+                            record_json.loads(raw_body, object_pairs_hook=_unique)
                         conn = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
                         conn.request(
                             'POST', f'/v1/projects/proj/tasks/{TASK}/reviews',
@@ -1044,6 +1054,7 @@ class TestReviewCiGateR2(unittest.TestCase):
                         body_out = resp.read().decode('utf-8')
                         conn.close()
                         self.assertEqual(resp.status, 422, body_out)
+                        self.assertIn('duplicate', body_out.lower(), body_out)
             finally:
                 httpd.shutdown()
                 httpd.server_close()
@@ -1090,10 +1101,107 @@ class TestReviewCiGateR2(unittest.TestCase):
             history_after_del = admin.ci_gate_audit_history(root, project='proj')
             self.assertEqual(len(history_after_del), 2)
 
+    @staticmethod
+    def _scan_review_execute_omissions(sources):
+        """Scan ``[(rel_path, source_text), ...]`` for direct ``review_workflow.execute`` calls
+        that omit literal ``ci_gate=``.
+
+        Static backstop only (opusrev NOTE 1): ``functools.partial(...)`` and local variable
+        aliases are not resolved here; runtime fail-closed enforcement is guaranteed because both
+        ``review_workflow.execute`` and ``work.execute`` default ``ci_gate=None`` (which refuses
+        ``approve``).
+
+        The two reviewed call sites exempted here are narrowed by exact enclosing function,
+        enclosing command/context, callee, and keyword set, and every exemption must match
+        exactly once (r7).
+        """
+        REVIEWED_SITES = {
+            ('admin.py', 'main', 'attest-delivery', 'review_execute',
+             frozenset({'operators', 'journal', 'review_writes', 'verifiers', 'owners'})),
+            ('tools/demonstrate_review_targeting.py', 'send', None, 'w.execute', frozenset()),
+        }
+        exemption_hits = {site: 0 for site in REVIEWED_SITES}
+        violations = []
+        found_work_calls = 0
+
+        def _is_command_branch(test_node, cmd_name):
+            return (
+                isinstance(test_node, ast.Compare)
+                and len(test_node.ops) == 1 and isinstance(test_node.ops[0], ast.Eq)
+                and isinstance(test_node.left, ast.Attribute)
+                and test_node.left.attr == 'command'
+                and len(test_node.comparators) == 1
+                and isinstance(test_node.comparators[0], ast.Constant)
+                and test_node.comparators[0].value == cmd_name
+            )
+
+        for rel, src in sources:
+            tree = ast.parse(src, filename=rel)
+            direct_names = set()
+            mod_aliases = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for a in node.names:
+                        if a.name == 'review_workflow':
+                            mod_aliases.add(a.asname or a.name)
+                elif isinstance(node, ast.ImportFrom) and node.module == 'review_workflow':
+                    for a in node.names:
+                        if a.name == 'execute':
+                            direct_names.add(a.asname or a.name)
+            if not direct_names and not mod_aliases:
+                continue
+
+            def walk(node, func_name=None, cmd_branch=None):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    func_name = node.name
+                if isinstance(node, ast.If):
+                    this_cmd = cmd_branch
+                    if _is_command_branch(node.test, 'attest-delivery'):
+                        this_cmd = 'attest-delivery'
+                    walk(node.test, func_name, cmd_branch)
+                    for stmt in node.body:
+                        walk(stmt, func_name, this_cmd)
+                    for stmt in node.orelse:
+                        walk(stmt, func_name, cmd_branch)
+                    return
+                if isinstance(node, ast.Call):
+                    callee = None
+                    if isinstance(node.func, ast.Name) and node.func.id in direct_names:
+                        callee = node.func.id
+                    elif (isinstance(node.func, ast.Attribute) and node.func.attr == 'execute'
+                          and isinstance(node.func.value, ast.Name) and node.func.value.id in mod_aliases):
+                        callee = f'{node.func.value.id}.execute'
+                    if callee is not None:
+                        if rel == 'work.py':
+                            nonlocal found_work_calls
+                            found_work_calls += 1
+                        kws = frozenset(kw.arg for kw in node.keywords if kw.arg is not None)
+                        if 'ci_gate' not in kws:
+                            site = (rel, func_name, cmd_branch, callee, kws)
+                            if site in REVIEWED_SITES:
+                                exemption_hits[site] += 1
+                            else:
+                                violations.append(
+                                    f'{rel}:{node.lineno} ({func_name}/{cmd_branch}) {callee}(...) omits ci_gate='
+                                )
+                for child in ast.iter_child_nodes(node):
+                    walk(child, func_name, cmd_branch)
+
+            walk(tree)
+        return violations, exemption_hits, found_work_calls
+
     def test_m6_omitted_ci_gate_fails_closed_and_repo_wide_ast_pin(self):
-        """m6: omitting ci_gate on review_workflow.execute refuses approve (even with journal=None);
-        repo-wide AST pin verifies EVERY production review_workflow.execute call passes ci_gate=
-        except the two reviewed exceptions (admin.py attest-delivery and tools/demonstrate_review_targeting.py)."""
+        """m6 (narrowed in r7): omitting ci_gate on review_workflow.execute refuses approve (even
+        with journal=None); repo-wide AST pin verifies EVERY production review_workflow.execute
+        call passes ci_gate= except the two exact reviewed call sites (admin.py main()
+        attest-delivery branch and tools/demonstrate_review_targeting.py send()), each matching
+        exactly once.
+
+        Note (opusrev NOTE 1): this AST check is a static backstop for direct calls omitting the
+        ``ci_gate=`` keyword; it does not resolve ``functools.partial()`` or local variable
+        aliases, which remain fail-closed at runtime because both ``review_workflow.execute`` and
+        ``work.execute`` default ``ci_gate=None``.
+        """
         # 1) Behavioral: omitted ci_gate with journal=None REFUSES approve (kills K5)
         issue = ready_issue()
         native = FakeNative(issue)
@@ -1115,49 +1223,18 @@ class TestReviewCiGateR2(unittest.TestCase):
                 )
             self.assertEqual(native.writes, [])
 
-        # 2) Repo-wide AST pin over ALL non-test Python files (kills K10)
-        REVIEWED_EXCEPTIONS = {
-            ('admin.py', 'review_execute'),
-            ('tools/demonstrate_review_targeting.py', 'w.execute'),
-        }
-        violations = []
-        found_work_calls = 0
+        # 2) Repo-wide AST pin over ALL non-test Python files (kills K10; r7 narrowed exemptions)
+        sources = []
         for py in sorted(ROOT.rglob('*.py')):
             rel = py.relative_to(ROOT).as_posix()
             if rel.startswith('tests/') or any(part.startswith('.') for part in py.relative_to(ROOT).parts):
                 continue
-            tree = ast.parse(py.read_text(encoding='utf-8'), filename=rel)
-            direct_names = set()
-            mod_aliases = set()
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Import):
-                    for a in node.names:
-                        if a.name == 'review_workflow':
-                            mod_aliases.add(a.asname or a.name)
-                elif isinstance(node, ast.ImportFrom) and node.module == 'review_workflow':
-                    for a in node.names:
-                        if a.name == 'execute':
-                            direct_names.add(a.asname or a.name)
-            if not direct_names and not mod_aliases:
-                continue
-            for node in ast.walk(tree):
-                if not isinstance(node, ast.Call):
-                    continue
-                callee = None
-                if isinstance(node.func, ast.Name) and node.func.id in direct_names:
-                    callee = node.func.id
-                elif (isinstance(node.func, ast.Attribute) and node.func.attr == 'execute'
-                      and isinstance(node.func.value, ast.Name) and node.func.value.id in mod_aliases):
-                    callee = f'{node.func.value.id}.execute'
-                if callee is None:
-                    continue
-                if rel == 'work.py':
-                    found_work_calls += 1
-                kws = {kw.arg for kw in node.keywords}
-                if 'ci_gate' not in kws and (rel, callee) not in REVIEWED_EXCEPTIONS:
-                    violations.append(f'{rel}:{node.lineno} {callee}(...) omits ci_gate=')
+            sources.append((rel, py.read_text(encoding='utf-8')))
+        violations, exemption_hits, found_work_calls = self._scan_review_execute_omissions(sources)
         self.assertGreaterEqual(found_work_calls, 5)
         self.assertEqual(violations, [], 'Unreviewed review_workflow.execute call(s) omit ci_gate=: ' + '; '.join(violations))
+        for site, hits in exemption_hits.items():
+            self.assertEqual(hits, 1, f'Reviewed exemption {site} matched {hits} time(s), expected exactly 1')
 
     def test_s1_runbook_documents_one_way_emergency_downgrade(self):
         """s1: docs/REVIEWS.md states the emergency downgrade+void+replay runbook is one-way,
@@ -1406,40 +1483,164 @@ class TestReviewCiGateR2Posix(unittest.TestCase):
     """POSIX-only r2 tests requiring endpoint.py and fcntl coordination locks (m1, m5)."""
 
     def test_m1_ci_gate_set_waits_for_held_project_coordination_lock(self):
-        """m1: admin.py ci-gate set takes the project's .coordination.lock and waits while a
-        verdict write holds it, then later reads see the committed policy."""
+        """m1 / r4: positively prove mutual exclusion on .coordination.lock in BOTH directions:
+        (A) writer holds .coordination.lock -> admin.ci_gate_set blocks with .ci-gate.json and
+            audit unchanged until release (compared against a fast unlocked control);
+        (B) setter holds .coordination.lock -> endpoint.execute approve without ci blocks until
+            setter releases, then reads 'required' and refuses with 0 writes.
+        Deterministically kills lock mutants O1 (.ci-gate.lock) and O2 (no flock)."""
         import fcntl
+        import threading
         import time
+        from unittest.mock import patch
+        import native as native_mod
+
         with tempfile.TemporaryDirectory() as td:
             root, projs = init_deployment(td, review_writes=True, projects=('proj',))
-            lock_path = projs['proj'] / '.coordination.lock'
+            pdir = projs['proj']
+            dep_path = root / 'deployment.private.json'
+            dep_cfg = json.loads(dep_path.read_text(encoding='utf-8'))
+            dep_cfg['password'] = 'test-password'
+            dep_path.write_text(json.dumps(dep_cfg), encoding='utf-8')
+            os.chmod(dep_path, 0o600)
+            (pdir / '.beads').mkdir(exist_ok=True)
+            (pdir / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
+
+            # Fast unlocked control: in-process ci_gate_set completes well under 0.5 s
+            t0 = time.monotonic()
+            admin.ci_gate_set(root, 'proj', 'off', OPERATOR)
+            control_elapsed = time.monotonic() - t0
+            self.assertLess(control_elapsed, 0.5, f'unlocked control took {control_elapsed:.3f}s')
+            self.assertEqual(admin.ci_gate_config(pdir)['mode'], 'off')
+            audit_before = admin.ci_gate_audit_history(root, project='proj')
+
+            # Direction A: writer holds .coordination.lock -> setter MUST wait (file & audit unchanged)
+            lock_path = pdir / '.coordination.lock'
+            started = threading.Event()
+            finished = threading.Event()
+            setter_err = []
+
+            def run_setter():
+                started.set()
+                try:
+                    admin.ci_gate_set(
+                        root, 'proj', 'required', OPERATOR,
+                        repository=REPO_SLUG, workflow='Tests', required_jobs=[REQUIRED_JOBS[0]],
+                    )
+                except BaseException as exc:  # noqa: BLE001
+                    setter_err.append(exc)
+                finally:
+                    finished.set()
+
             with lock_path.open('a') as lock_file:
                 fcntl.flock(lock_file, fcntl.LOCK_EX)
-                proc = subprocess.Popen(
-                    [
-                        sys.executable, str(ROOT / 'admin.py'), '--root', str(root),
-                        'ci-gate', 'proj', 'set', '--mode', 'required',
-                        '--repository', REPO_SLUG, '--workflow', 'Tests',
-                        '--required-job', REQUIRED_JOBS[0], '--actor', OPERATOR,
-                    ],
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                )
+                th = threading.Thread(target=run_setter, daemon=True)
+                th.start()
+                self.assertTrue(started.wait(timeout=5))
                 try:
-                    time.sleep(0.35)
-                    rc_now = proc.poll()
-                    if rc_now is not None:
-                        out_early, err_early = proc.communicate(timeout=5)
-                        self.fail(
-                            f'ci-gate set completed while .coordination.lock was exclusively held! '
-                            f'rc={rc_now} out={out_early} err={err_early}'
-                        )
+                    # Wait well past unlocked control time (0.5 s vs ~0.005 s control)
+                    self.assertFalse(
+                        finished.wait(timeout=0.5),
+                        f'ci_gate_set completed while .coordination.lock was held! err={setter_err}',
+                    )
+                    self.assertTrue(th.is_alive())
+                    self.assertEqual(
+                        admin.ci_gate_config(pdir)['mode'], 'off',
+                        '.ci-gate.json changed while .coordination.lock was held!',
+                    )
+                    self.assertEqual(
+                        len(admin.ci_gate_audit_history(root, project='proj')), len(audit_before),
+                        'audit changed while .coordination.lock was held!',
+                    )
                 finally:
                     fcntl.flock(lock_file, fcntl.LOCK_UN)
-                out, err = proc.communicate(timeout=15)
-                self.assertEqual(proc.returncode, 0, out + err)
-            got = admin.ci_gate_config(projs['proj'])
+                self.assertTrue(finished.wait(timeout=10), 'ci_gate_set did not finish after lock release')
+                th.join(timeout=5)
+            self.assertEqual(setter_err, [])
+            got = admin.ci_gate_config(pdir)
             self.assertEqual(got['mode'], 'required')
             self.assertEqual(got['required_jobs'], [REQUIRED_JOBS[0]])
+
+            # Direction B: setter holds .coordination.lock -> endpoint approve without ci MUST wait,
+            # then read 'required' and refuse with 0 writes.
+            admin.ci_gate_set(root, 'proj', 'off', OPERATOR)
+            setter_in_lock = threading.Event()
+            release_setter = threading.Event()
+            real_cfg = admin.ci_gate_config
+
+            def paused_cfg(path):
+                res = real_cfg(path)
+                setter_in_lock.set()
+                release_setter.wait(timeout=10)
+                return res
+
+            setter_b_err = []
+            setter_b_done = threading.Event()
+
+            def run_setter_b():
+                try:
+                    admin.ci_gate_set(
+                        root, 'proj', 'required', OPERATOR,
+                        repository=REPO_SLUG, workflow='Tests', required_jobs=[REQUIRED_JOBS[0]],
+                    )
+                except BaseException as exc:  # noqa: BLE001
+                    setter_b_err.append(exc)
+                finally:
+                    setter_b_done.set()
+
+            writes = []
+            writer_done = threading.Event()
+            writer_outcome = {}
+
+            def run_writer_b():
+                issue = ready_issue()
+
+                def fake_native_run(argv, env):
+                    if 'export' in argv and '--all' in argv:
+                        return subprocess.CompletedProcess(argv, 0, json.dumps(issue) + '\n', '')
+                    if 'comments' in argv and 'add' in argv:
+                        writes.append(list(argv))
+                        return subprocess.CompletedProcess(argv, 0, json.dumps({'id': '2'}) + '\n', '')
+                    raise AssertionError(f'Unexpected native argv: {argv}')
+
+                att = {'0': {'flag': '--file', 'text': json.dumps(approve_payload())}}
+                req = {
+                    'project': 'proj', 'actor': REVIEWER, 'action': 'review',
+                    'args': [TASK, '@attachment:0'], 'attachments': att,
+                }
+                try:
+                    with patch.object(native_mod, 'run', side_effect=fake_native_run), \
+                            patch.object(native_mod, 'argv', side_effect=lambda r, p, a, sub: ['bd'] + list(sub)), \
+                            patch.object(endpoint, 'environment', return_value={}):
+                        writer_outcome['res'] = endpoint.execute(root, req)
+                except BaseException as exc:  # noqa: BLE001
+                    writer_outcome['exc'] = exc
+                finally:
+                    writer_done.set()
+
+            with patch.object(admin, 'ci_gate_config', side_effect=paused_cfg):
+                ts = threading.Thread(target=run_setter_b, daemon=True)
+                ts.start()
+                self.assertTrue(setter_in_lock.wait(timeout=5))
+                tw = threading.Thread(target=run_writer_b, daemon=True)
+                tw.start()
+                try:
+                    self.assertFalse(
+                        writer_done.wait(timeout=0.45),
+                        f'endpoint.execute did not wait while setter held .coordination.lock! outcome={writer_outcome}',
+                    )
+                    self.assertEqual(writes, [], 'verdict wrote while setter held .coordination.lock!')
+                finally:
+                    release_setter.set()
+                self.assertTrue(setter_b_done.wait(timeout=10))
+                self.assertTrue(writer_done.wait(timeout=10))
+                ts.join(timeout=5)
+                tw.join(timeout=5)
+
+            self.assertEqual(setter_b_err, [])
+            self.assertEqual(writes, [], f'approve without ci must not write after setter committed required: {writer_outcome}')
+            self.assertIsInstance(writer_outcome.get('exc'), ValueError, writer_outcome)
+            self.assertRegex(str(writer_outcome['exc']), r'requires a green CI record')
 
     def test_m5_endpoint_execute_reads_ci_gate_and_fails_closed(self):
         """m5: exercise endpoint.execute (endpoint.py:2045) for approve against a required
@@ -1501,6 +1702,572 @@ class TestReviewCiGateR2Posix(unittest.TestCase):
             (projs['proj'] / admin.CI_GATE_FILE).write_text('{not json', encoding='utf-8')
             with self.assertRaisesRegex(ValueError, r'unreadable or invalid'):
                 run_endpoint_approve(approve_payload(ci=green_ci()))
+
+
+class TestReviewCiGateR3(unittest.TestCase):
+    """Cross-platform r3 regressions for kittrial-5bb.680 (r1, r2, r5, r6, r7, r9, n-runbook)."""
+
+    def test_r1_interruption_between_audit_and_policy_reconciles_to_one_transition(self):
+        """r1-audit-before-policy: interruption before OR after policy replace leaves no unaudited
+        change and recovers/retries to exactly one transition with the true predecessor."""
+        from unittest.mock import patch
+
+        # (a) Interruption before .ci-gate.json replacement (os.replace fails): policy unchanged,
+        # clean ValueError (no raw OSError), retry leaves exactly one required -> off transition.
+        with tempfile.TemporaryDirectory() as td:
+            root, projs = init_deployment(td, review_writes=True, projects=('proj',))
+            admin.ci_gate_set(
+                root, 'proj', 'required', OPERATOR,
+                repository=REPO_SLUG, workflow='Tests', required_jobs=REQUIRED_JOBS,
+            )
+            real_replace = os.replace
+            gate_path_str = str(projs['proj'] / admin.CI_GATE_FILE)
+
+            def fail_gate_replace(src, dst):
+                if str(dst) == gate_path_str:
+                    raise OSError('simulated crash before policy replace')
+                return real_replace(src, dst)
+
+            with patch.object(os, 'replace', side_effect=fail_gate_replace):
+                with self.assertRaises(ValueError):
+                    admin.ci_gate_set(root, 'proj', 'off', OPERATOR)
+
+            # Policy must STILL be required and audit must not claim off
+            self.assertEqual(admin.ci_gate_config(projs['proj'])['mode'], 'required')
+            hist_mid = admin.ci_gate_audit_history(root, project='proj')
+            self.assertEqual(len(hist_mid), 1)
+            self.assertEqual(hist_mid[-1]['mode'], 'required')
+
+            # Retry succeeds and records exactly one required -> off transition
+            admin.ci_gate_set(root, 'proj', 'off', OPERATOR)
+            self.assertEqual(admin.ci_gate_config(projs['proj'])['mode'], 'off')
+            hist_after = admin.ci_gate_audit_history(root, project='proj')
+            self.assertEqual(len(hist_after), 2)
+            self.assertEqual(hist_after[-1]['previous_mode'], 'required')
+            self.assertEqual(hist_after[-1]['mode'], 'off')
+
+        # (b) Interruption AFTER .ci-gate.json replacement, BEFORE audit finalize:
+        # audit intent was persisted BEFORE policy replace, so show/history already see the
+        # required -> off transition, and retrying the same set reconciles to EXACTLY ONE
+        # required -> off transition (never an off -> off wrong predecessor or duplicate).
+        with tempfile.TemporaryDirectory() as td:
+            root, projs = init_deployment(td, review_writes=True, projects=('proj',))
+            admin.ci_gate_set(
+                root, 'proj', 'required', OPERATOR,
+                repository=REPO_SLUG, workflow='Tests', required_jobs=REQUIRED_JOBS,
+            )
+            real_apw = admin.atomic_private_write
+            calls = {'n': 0}
+
+            def fail_second_audit_write(path, text):
+                calls['n'] += 1
+                if calls['n'] == 2:
+                    raise OSError('simulated crash after policy replace before finalize')
+                return real_apw(path, text)
+
+            with patch.object(admin, 'atomic_private_write', side_effect=fail_second_audit_write):
+                with self.assertRaises(ValueError):
+                    admin.ci_gate_set(root, 'proj', 'off', OPERATOR)
+
+            # Two writes must have been attempted (intent persisted BEFORE policy replace, then finalize)
+            self.assertGreaterEqual(calls['n'], 2, 'audit intent was not persisted before policy replace!')
+            self.assertEqual(admin.ci_gate_config(projs['proj'])['mode'], 'off')
+            shown_mid = admin.ci_gate_show(root, 'proj')
+            self.assertEqual(shown_mid['mode'], 'off')
+            self.assertEqual(shown_mid['audit_records'], 2)
+            self.assertEqual(shown_mid['audit']['previous_mode'], 'required')
+            self.assertEqual(shown_mid['audit']['mode'], 'off')
+
+            # Retry after restart reconciles to EXACTLY ONE required -> off transition
+            admin.ci_gate_set(root, 'proj', 'off', OPERATOR)
+            hist_reconciled = admin.ci_gate_audit_history(root, project='proj')
+            self.assertEqual(len(hist_reconciled), 2, hist_reconciled)
+            self.assertEqual(hist_reconciled[0]['mode'], 'required')
+            self.assertEqual(hist_reconciled[1]['previous_mode'], 'required')
+            self.assertEqual(hist_reconciled[1]['mode'], 'off')
+
+    def test_r2_audit_retention_boundary_keeps_deployment_under_ssh_limit(self):
+        """r2-audit-size: 205 max-size ci-gate transitions keep deployment.private.json well below
+        the 1 MiB limit enforced by both admin.bound_keys_only (admin.py:1815) and
+        ssh_forced_command.bound_keys_only (ssh_forced_command.py:280), while the separate
+        bounded audit store stays readable at and over the 200-entry retention boundary."""
+        import ssh_forced_command
+
+        with tempfile.TemporaryDirectory() as td:
+            root, projs = init_deployment(td, review_writes=True, projects=('proj',))
+            # 24 valid 120-char plain-text jobs (with escaped UTF-8/quotes so 200 entries > 1.23 MiB in JSON)
+            max_jobs = [f'job-{i:02d}-' + ('é' * 35) + ('x' * 78) for i in range(24)]
+            max_wf = 'W' * review_workflow.CI_WORKFLOW_MAX
+            max_repo = ('o' * 50) + '/' + ('r' * 50)
+            for idx in range(205):
+                admin.ci_gate_set(
+                    root, 'proj', 'required', OPERATOR,
+                    repository=max_repo, workflow=f'{max_wf[:72]}-{idx:03d}', required_jobs=max_jobs,
+                )
+
+            dep_path = root / 'deployment.private.json'
+            self.assertLess(
+                dep_path.stat().st_size, admin.BOUND_KEYS_ONLY_MAX_BYTES,
+                f'deployment.private.json grew to {dep_path.stat().st_size} bytes (>1 MiB)!',
+            )
+            self.assertLess(dep_path.stat().st_size, ssh_forced_command.SETTINGS_MAX_BYTES)
+            # Both the admin reader AND the SSH forced command reader succeed!
+            self.assertFalse(admin.bound_keys_only(root))
+            self.assertFalse(ssh_forced_command.bound_keys_only(str(root)))
+
+            # Separate bounded audit store stays readable and capped at CI_GATE_AUDIT_MAX (200)
+            audit_path = root / admin.CI_GATE_AUDIT_FILE
+            self.assertTrue(audit_path.is_file(), 'expected separate bounded ci-gate audit file')
+            self.assertLessEqual(audit_path.stat().st_size, admin.CI_GATE_AUDIT_MAX_BYTES)
+            shown = admin.ci_gate_show(root, 'proj')
+            self.assertTrue(shown['audit_readable'])
+            self.assertEqual(shown['audit_records'], admin.CI_GATE_AUDIT_MAX)
+            hist = admin.ci_gate_audit_history(root, project='proj')
+            self.assertEqual(len(hist), admin.CI_GATE_AUDIT_MAX)
+            self.assertEqual(hist[-1]['mode'], 'required')
+
+            # Oversized audit file (> CI_GATE_AUDIT_MAX_BYTES) degrades cleanly to unreadable
+            audit_path.write_text(' ' * (admin.CI_GATE_AUDIT_MAX_BYTES + 64), encoding='utf-8')
+            shown_over = admin.ci_gate_show(root, 'proj')
+            self.assertFalse(shown_over['audit_readable'])
+            self.assertEqual(shown_over['audit_records'], 0)
+
+    def test_r5_repository_positive_classification_and_malformed_refusal(self):
+        """r5-repo-fallback: positively recognise bare local label, canonical slug, or supported
+        GitHub remote; validate ORIGINAL value without str coercion; refuse empty, absent,
+        non-string, backslash paths, and double trailing separators in required mode."""
+        gate = required_gate()
+
+        # Positive valid local labels -> accepted in required mode (run URL still binds gate repo)
+        for local_label in ('origin', 'kittrial', 'my_project-1.2'):
+            with self.subTest(valid_local=local_label):
+                review_workflow.check_ci_gate(
+                    'approve', approve_payload(ci=green_ci()),
+                    {'id': '1', 'commit': COMMIT_A, 'repository': local_label}, gate,
+                )
+
+        # Positive canonical slug and supported GitHub remotes (at most one trailing / or .git)
+        for valid_remote in (
+            REPO_SLUG,
+            REPO_SLUG + '/',
+            REPO_SLUG + '.git',
+            f'https://github.com/{REPO_SLUG}',
+            f'https://github.com/{REPO_SLUG}/',
+            f'https://github.com/{REPO_SLUG}.git',
+            f'https://github.com/{REPO_SLUG}.git/',
+            f'git@github.com:{REPO_SLUG}.git',
+        ):
+            with self.subTest(valid_remote=valid_remote):
+                review_workflow.check_ci_gate(
+                    'approve', approve_payload(ci=green_ci()),
+                    {'id': '1', 'commit': COMMIT_A, 'repository': valid_remote}, gate,
+                )
+
+        # Every malformed, empty, absent, wrong-type, backslash, or double-suffix value MUST refuse
+        bad_cases = [
+            ('absent-key', {'id': '1', 'commit': COMMIT_A}),
+            ('none', {'id': '1', 'commit': COMMIT_A, 'repository': None}),
+            ('empty', {'id': '1', 'commit': COMMIT_A, 'repository': ''}),
+            ('spaces', {'id': '1', 'commit': COMMIT_A, 'repository': '   '}),
+            ('int', {'id': '1', 'commit': COMMIT_A, 'repository': 12345}),
+            ('bool', {'id': '1', 'commit': COMMIT_A, 'repository': True}),
+            ('list', {'id': '1', 'commit': COMMIT_A, 'repository': [REPO_SLUG]}),
+            ('dict', {'id': '1', 'commit': COMMIT_A, 'repository': {'slug': REPO_SLUG}}),
+            ('win-drive-backslash', {'id': '1', 'commit': COMMIT_A, 'repository': r'C:\repos\kittrial'}),
+            ('rel-backslash', {'id': '1', 'commit': COMMIT_A, 'repository': r'owner-org\kittrial-repo'}),
+            ('unc-backslash', {'id': '1', 'commit': COMMIT_A, 'repository': r'\\server\share\repo'}),
+            ('slash-dot-git', {'id': '1', 'commit': COMMIT_A, 'repository': f'https://github.com/{REPO_SLUG}/.git'}),
+            ('slash-dot-git-slash', {'id': '1', 'commit': COMMIT_A, 'repository': f'https://github.com/{REPO_SLUG}/.git/'}),
+            ('double-slash', {'id': '1', 'commit': COMMIT_A, 'repository': f'https://github.com/{REPO_SLUG}//'}),
+            ('double-dot-git', {'id': '1', 'commit': COMMIT_A, 'repository': f'https://github.com/{REPO_SLUG}.git.git'}),
+            ('dotdot', {'id': '1', 'commit': COMMIT_A, 'repository': '..'}),
+            ('spaces-inside', {'id': '1', 'commit': COMMIT_A, 'repository': 'my local repo'}),
+        ]
+        for label, contrib in bad_cases:
+            with self.subTest(refused=label):
+                with self.assertRaisesRegex(ValueError, r'repository'):
+                    review_workflow.check_ci_gate('approve', approve_payload(ci=green_ci()), contrib, gate)
+
+    def test_r6_bounded_refusals_max_jobs_long_repo_and_unrelated_limit(self):
+        """r6-refusal-bound: maximum-size (24 and 32) job lists and long (919-char) repositories
+        produce bounded CiGateRefusal messages <= 800 chars preserving count, gate repository,
+        and remedy unclipped through HTTP EndpointBackend._checked; unrelated review diagnostics
+        keep the default 200-char DETAIL_LIMIT."""
+        # (a) 24-job and 32-job (max CI_JOBS_MAX) policies missing all jobs
+        for count in (24, review_workflow.CI_JOBS_MAX):
+            with self.subTest(missing_jobs=count):
+                big_jobs = [f'matrix-job-{i:02d}-' + ('j' * 105) for i in range(count)]
+                gate = required_gate(jobs=big_jobs)
+                ci_one = dict(green_ci(), jobs={'unrelated-pass': 'success'})
+                with self.assertRaises(ValueError) as ctx:
+                    review_workflow.check_ci_gate(
+                        'approve', approve_payload(ci=ci_one),
+                        {'id': '1', 'commit': COMMIT_A, 'repository': REPO_SLUG}, gate,
+                    )
+                self.assertIsInstance(ctx.exception, getattr(review_workflow, 'CiGateRefusal', type(None)))
+                line = f'ValueError: {ctx.exception}'
+                self.assertLessEqual(len(line), http_service.EndpointBackend.CI_GATE_REFUSAL_LIMIT, line)
+                self.assertIn(str(count), line)
+                self.assertIn('all required jobs must succeed', line)
+                with self.assertRaises(http_service.HttpError) as hctx:
+                    http_service.EndpointBackend._checked(
+                        {'returncode': 2, 'stdout': '', 'stderr': line + '\n', 'refused': 'ci-gate'},
+                        action='review',
+                    )
+                self.assertEqual(hctx.exception.detail, line)
+
+        # (b) 32-job failing-jobs refusal stays <= 800 chars with remedy preserved
+        fail_jobs = [f'fail-job-{i:02d}-' + ('f' * 107) for i in range(review_workflow.CI_JOBS_MAX)]
+        gate_fail = required_gate(jobs=fail_jobs)
+        ci_fail = dict(green_ci(), jobs={j: 'failure' for j in fail_jobs})
+        with self.assertRaises(ValueError) as ctx:
+            review_workflow.check_ci_gate(
+                'approve', approve_payload(ci=ci_fail),
+                {'id': '1', 'commit': COMMIT_A, 'repository': REPO_SLUG}, gate_fail,
+            )
+        self.assertIsInstance(ctx.exception, getattr(review_workflow, 'CiGateRefusal', type(None)))
+        fail_line = f'ValueError: {ctx.exception}'
+        self.assertLessEqual(len(fail_line), http_service.EndpointBackend.CI_GATE_REFUSAL_LIMIT, fail_line)
+        self.assertIn('no failing jobs', fail_line)
+
+        # (c) 919-char remote-shaped repository: <= 800 chars, gate_repo named BEFORE echoed repo, echoed repo bounded
+        long_remote = 'https://evil.example.invalid/' + ('a' * 890)
+        self.assertEqual(len(long_remote), 919)
+        with self.assertRaises(ValueError) as ctx:
+            review_workflow.check_ci_gate(
+                'approve', approve_payload(ci=green_ci()),
+                {'id': '1', 'commit': COMMIT_A, 'repository': long_remote}, required_gate(),
+            )
+        self.assertIsInstance(ctx.exception, getattr(review_workflow, 'CiGateRefusal', type(None)))
+        repo_line = f'ValueError: {ctx.exception}'
+        self.assertLessEqual(len(repo_line), http_service.EndpointBackend.CI_GATE_REFUSAL_LIMIT, repo_line)
+        self.assertIn(REPO_SLUG, repo_line)
+        self.assertLess(repo_line.index(REPO_SLUG), repo_line.index('https://evil.example.invalid/'))
+        self.assertNotIn('a' * 150, repo_line)
+        with self.assertRaises(http_service.HttpError) as hctx:
+            http_service.EndpointBackend._checked(
+                {'returncode': 2, 'stdout': '', 'stderr': repo_line + '\n', 'refused': 'ci-gate'},
+                action='review',
+            )
+        self.assertEqual(hctx.exception.detail, repo_line)
+
+        # (d) Unrelated review diagnostic that happens to start with broad words keeps DETAIL_LIMIT (200)
+        for unrelated in (
+            'ValueError: approve refused: caller-echoed diagnostic ' + ('x' * 500),
+            'ValueError: Review workflow diagnostic echoed caller text: ' + ('y' * 500),
+        ):
+            with self.subTest(unrelated=unrelated[:45]):
+                with self.assertRaises(http_service.HttpError) as hctx:
+                    http_service.EndpointBackend._checked(
+                        {'returncode': 2, 'stdout': '', 'stderr': unrelated + '\n'},
+                        action='review',
+                    )
+                self.assertEqual(
+                    len(hctx.exception.detail),
+                    http_service.EndpointBackend.DETAIL_LIMIT,
+                    f'unrelated diagnostic was not kept at 200 chars: len={len(hctx.exception.detail)}',
+                )
+
+    def test_r7_m6_ast_pin_rejects_second_admin_review_execute_call(self):
+        """r7-vacuous-tests: narrowed AST pin rejects a second omitted review_execute() call in
+        admin.py even when it reuses the same alias."""
+        synthetic_admin = (
+            'from review_workflow import execute as review_execute\n'
+            'def main(args):\n'
+            '    if args.command == "attest-delivery":\n'
+            '        review_execute(rows, task, actor, payload, run, operators=authority,\n'
+            '                       journal=path, review_writes=rw, verifiers=vs, owners=ow)\n'
+            '    elif args.command == "rogue-approve":\n'
+            '        review_execute(rows, task, actor, payload, run, operators=authority)\n'
+        )
+        violations, hits, _ = TestReviewCiGateR2._scan_review_execute_omissions([
+            ('admin.py', synthetic_admin),
+            ('tools/demonstrate_review_targeting.py',
+             (ROOT / 'tools' / 'demonstrate_review_targeting.py').read_text(encoding='utf-8')),
+        ])
+        self.assertEqual(len(violations), 1, violations)
+        self.assertIn('rogue-approve', violations[0] + synthetic_admin)
+        self.assertIn('admin.py:', violations[0])
+        for site, count in hits.items():
+            self.assertEqual(count, 1, site)
+
+    def test_r9_n1_ci_free_request_changes_and_n2_non_string_head_refused(self):
+        """r9-n1-n2: (n1) docs/REVIEWS.md qualifies refused-as-missing to approve only and HTTP
+        ci:null request-changes succeeds in required mode while CLI explicit ci:null is refused;
+        (n2) non-string 40- or 64-digit contribution commit is refused before shape match."""
+        # (n1) Doc qualification + contract test for ci-free request-changes in required mode
+        doc = (ROOT / 'docs' / 'REVIEWS.md').read_text(encoding='utf-8').lower()
+        self.assertRegex(doc, r'refused as missing.*approve|on approve.*required mode')
+        self.assertRegex(doc, r'request-changes.*both off and required|allowed on request-changes')
+
+        # HTTP strips ci:null -> request-changes succeeds in required mode
+        eb = object.__new__(http_service.EndpointBackend)
+        _, _, _, att = eb._command(
+            'reviews.add', None, 'proj',
+            {'schema_version': 1, 'task_id': TASK, 'operation': 'request-changes', 'contribution': '1',
+             'summary': 'fix', 'items': [{'id': 'i1', 'text': 'fix it'}], 'previous': '1',
+             'ci': None, 'operation_id': 'op-r9-rc-http'},
+            'op-r9-rc-http',
+        )
+        built = json.loads(att['0']['text'])
+        self.assertNotIn('ci', built)
+        issue = ready_issue()
+        native = FakeNative(issue)
+        res = review_workflow.execute(
+            [issue], TASK, REVIEWER, built, native,
+            operators=[OPERATOR], review_writes=True, ci_gate=required_gate(),
+        )
+        self.assertEqual(res['review_state'], 'changes-requested')
+
+        # CLI raw explicit ci:null on request-changes -> refused in required mode
+        with tempfile.TemporaryDirectory() as td:
+            proj = Path(td) / 'proj'
+            proj.mkdir()
+            raw_rc_null = json.dumps(rc_payload(ci=None, include_ci_key=True))
+            issue_cli = ready_issue()
+            native_cli = FakeNative(issue_cli)
+            with self.assertRaisesRegex(ValueError, r'must be an object or absent, not null'):
+                work.execute(
+                    proj, REVIEWER, 'review', [TASK, '@attachment:0'],
+                    {'0': {'flag': '--file', 'text': raw_rc_null}}, native_cli,
+                    operators=[OPERATOR], review_writes=True, ci_gate=required_gate(),
+                )
+            self.assertEqual(native_cli.writes, [])
+
+        # (n2) Non-string 40-digit and 64-digit numeric commits MUST be refused even if str(n) == head_sha
+        sha40 = '1' * 40
+        sha64 = '2' * 64
+        for op, pl_fn in (('approve', approve_payload), ('request-changes', rc_payload)):
+            for label, bad_head, ci_head in (
+                ('int-40', int(sha40), sha40),
+                ('int-64', int(sha64), sha64),
+                ('none', None, COMMIT_A),
+                ('list', [COMMIT_A], COMMIT_A),
+            ):
+                with self.subTest(op=op, head=label):
+                    with self.assertRaisesRegex(ValueError, r'no valid commit SHA'):
+                        review_workflow.check_ci_gate(
+                            op, pl_fn(ci=green_ci(head_sha=ci_head)),
+                            {'id': '1', 'commit': bad_head, 'repository': REPO_SLUG}, off_gate(),
+                        )
+
+    def test_n_runbook_notes_ungated_fork_and_voided_downstream_responses(self):
+        """n-runbook: docs/REVIEWS.md notes that a forking record on the old binary is never gated
+        and that downstream non-ci responses stay voided while the ci record they answered returns."""
+        doc = (ROOT / 'docs' / 'REVIEWS.md').read_text(encoding='utf-8').lower()
+        self.assertRegex(doc, r'never gated|not gated')
+        self.assertRegex(doc, r'downstream.*non-`?ci`?.*stay voided|downstream.*remain voided')
+
+
+@unittest.skipUnless(os.name == 'posix' and endpoint is not None, 'endpoint and fcntl locks require POSIX')
+class TestReviewCiGateR3Posix(unittest.TestCase):
+    """POSIX-only r3 regressions (r1 non-writable root, r3 authz revocation + lock timeout, r8 SSH envelope)."""
+
+    def test_r1_nonwritable_root_fails_cleanly_without_changing_policy(self):
+        """r1-audit-before-policy (opusrev AUD2): chmod 0555 runtime root fails cleanly with NO
+        traceback, leaves .ci-gate.json at 'required', and approve without ci remains refused."""
+        import stat as stat_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root, projs = init_deployment(td, review_writes=True, projects=('proj',))
+            pdir = projs['proj']
+            first = subprocess.run(
+                [
+                    sys.executable, str(ROOT / 'admin.py'), '--root', str(root),
+                    'ci-gate', 'proj', 'set', '--mode', 'required',
+                    '--repository', REPO_SLUG, '--workflow', 'Tests',
+                    *sum((['--required-job', j] for j in REQUIRED_JOBS), []),
+                    '--actor', OPERATOR,
+                ],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(first.returncode, 0)
+            mode_before = root.stat().st_mode
+            os.chmod(root, stat_mod.S_IRUSR | stat_mod.S_IXUSR | stat_mod.S_IRGRP | stat_mod.S_IXGRP
+                     | stat_mod.S_IROTH | stat_mod.S_IXOTH)
+            try:
+                second = subprocess.run(
+                    [
+                        sys.executable, str(ROOT / 'admin.py'), '--root', str(root),
+                        'ci-gate', 'proj', 'set', '--mode', 'off', '--actor', OPERATOR,
+                    ],
+                    capture_output=True, text=True,
+                )
+            finally:
+                os.chmod(root, mode_before)
+
+            self.assertNotEqual(second.returncode, 0, second.stdout + second.stderr)
+            self.assertNotIn('Traceback', second.stderr)
+            self.assertIn('ValueError:', second.stderr)
+            # Gate MUST still be required, audit MUST still have 1 entry ('required')
+            gate = admin.ci_gate_config(pdir)
+            self.assertEqual(gate['mode'], 'required')
+            hist = admin.ci_gate_audit_history(root, project='proj')
+            self.assertEqual(len(hist), 1)
+            self.assertEqual(hist[0]['mode'], 'required')
+            # Approve without ci MUST still be refused!
+            issue = ready_issue()
+            native = FakeNative(issue)
+            with self.assertRaisesRegex(ValueError, r'requires a green CI record'):
+                review_workflow.execute(
+                    [issue], TASK, REVIEWER, approve_payload(), native,
+                    operators=[OPERATOR], review_writes=True, ci_gate=gate,
+                )
+            self.assertEqual(native.writes, [])
+
+    def test_r3_operator_revocation_while_queued_and_project_lock_timeout(self):
+        """r3-setter-authz-deadline: (a) operator removed from allowlist while setter waits on
+        deployment lock is refused under the lock with neither file changed; (b) busy project
+        .coordination.lock times out cleanly with neither file changed."""
+        import fcntl
+        import threading
+        import time
+        from unittest.mock import patch
+
+        # (a) Revocation while queued on review_writes_lock
+        with tempfile.TemporaryDirectory() as td:
+            root, projs = init_deployment(td, review_writes=True, projects=('proj',))
+            op2 = 'operator-revoked'
+            dep_path = root / 'deployment.private.json'
+            cfg = json.loads(dep_path.read_text(encoding='utf-8'))
+            cfg['operators'] = [OPERATOR, op2]
+            dep_path.write_text(json.dumps(cfg), encoding='utf-8')
+            admin.ci_gate_set(root, 'proj', 'off', OPERATOR)
+            audit_before = admin.ci_gate_audit_history(root, project='proj')
+            gate_before = (projs['proj'] / admin.CI_GATE_FILE).read_text(encoding='utf-8')
+
+            lock_path = root / admin.REVIEW_WRITES_LOCK
+            started = threading.Event()
+            done = threading.Event()
+            err = []
+
+            def queued_setter():
+                started.set()
+                try:
+                    admin.ci_gate_set(
+                        root, 'proj', 'required', op2,
+                        repository=REPO_SLUG, workflow='Tests', required_jobs=[REQUIRED_JOBS[0]],
+                    )
+                except BaseException as exc:  # noqa: BLE001
+                    err.append(exc)
+                finally:
+                    done.set()
+
+            with lock_path.open('a') as lock_file:
+                fcntl.flock(lock_file, fcntl.LOCK_EX)
+                th = threading.Thread(target=queued_setter, daemon=True)
+                th.start()
+                self.assertTrue(started.wait(timeout=5))
+                # Let setter pass pre-lock checks and block on deployment lock
+                self.assertFalse(done.wait(timeout=0.35), f'setter did not queue on deployment lock: {err}')
+                # Revoke op2 while holding deployment lock
+                cfg2 = json.loads(dep_path.read_text(encoding='utf-8'))
+                cfg2['operators'] = [OPERATOR]
+                dep_path.write_text(json.dumps(cfg2), encoding='utf-8')
+                fcntl.flock(lock_file, fcntl.LOCK_UN)
+                self.assertTrue(done.wait(timeout=10))
+                th.join(timeout=5)
+
+            self.assertEqual(len(err), 1, f'revoked operator committed! err={err}')
+            self.assertIsInstance(err[0], ValueError)
+            self.assertRegex(str(err[0]), r'operator allowlist')
+            self.assertEqual((projs['proj'] / admin.CI_GATE_FILE).read_text(encoding='utf-8'), gate_before)
+            self.assertEqual(admin.ci_gate_audit_history(root, project='proj'), audit_before)
+
+        # (b) Project .coordination.lock timeout -> clean ValueError, neither file changed
+        with tempfile.TemporaryDirectory() as td:
+            root, projs = init_deployment(td, review_writes=True, projects=('proj',))
+            admin.ci_gate_set(root, 'proj', 'off', OPERATOR)
+            audit_before = admin.ci_gate_audit_history(root, project='proj')
+            gate_before = (projs['proj'] / admin.CI_GATE_FILE).read_text(encoding='utf-8')
+
+            lock_path = projs['proj'] / '.coordination.lock'
+            t_done = threading.Event()
+            t_err = []
+
+            def run_timeout_setter():
+                try:
+                    admin.ci_gate_set(
+                        root, 'proj', 'required', OPERATOR,
+                        repository=REPO_SLUG, workflow='Tests', required_jobs=[REQUIRED_JOBS[0]],
+                    )
+                except BaseException as exc:  # noqa: BLE001
+                    t_err.append(exc)
+                finally:
+                    t_done.set()
+
+            with lock_path.open('a') as lock_file:
+                fcntl.flock(lock_file, fcntl.LOCK_EX)
+                t0 = time.monotonic()
+                try:
+                    with patch.object(admin, 'DEPLOYMENT_LOCK_WAIT_SECONDS', 0.25):
+                        th = threading.Thread(target=run_timeout_setter, daemon=True)
+                        th.start()
+                        finished_in_time = t_done.wait(timeout=2.5)
+                finally:
+                    fcntl.flock(lock_file, fcntl.LOCK_UN)
+                elapsed = time.monotonic() - t0
+                t_done.wait(timeout=5)
+                th.join(timeout=5)
+            self.assertTrue(finished_in_time, f'project lock wait did not time out within 2.5s ({elapsed:.2f}s)')
+            self.assertEqual(len(t_err), 1, f'expected timeout ValueError, got err={t_err}')
+            self.assertIsInstance(t_err[0], ValueError)
+            self.assertRegex(str(t_err[0]), r'\.coordination\.lock|Nothing was changed')
+            self.assertEqual((projs['proj'] / admin.CI_GATE_FILE).read_text(encoding='utf-8'), gate_before)
+            self.assertEqual(admin.ci_gate_audit_history(root, project='proj'), audit_before)
+
+    def test_r8_ssh_stdin_envelope_and_framed_header_reject_duplicate_keys(self):
+        """r8-ssh-envelope-dups (opusrev S2): endpoint.py rejects duplicate JSON keys in both
+        the regular stdin envelope (doubled attachment '0' or doubled 'text') and framed headers."""
+        with tempfile.TemporaryDirectory() as td:
+            root, projs = init_deployment(td, review_writes=True, projects=('proj',))
+            good_text = json.dumps(approve_payload(ci=green_ci(), op_id='op-env-good'))
+            bad_text = json.dumps(approve_payload(ci=green_ci(extra_jobs={'lint': 'failure'}), op_id='op-env-bad'))
+
+            # 1) Doubled attachment "0" (failing first, green second) -> refused by endpoint.py subprocess
+            env_dup_att = (
+                '{"project":"proj","actor":"' + REVIEWER + '","action":"review",'
+                '"args":["' + TASK + '","@attachment:0"],"attachments":{'
+                '"0":{"flag":"--file","text":' + json.dumps(bad_text) + '},'
+                '"0":{"flag":"--file","text":' + json.dumps(good_text) + '}}}'
+            )
+            # 2) Doubled "text" inside attachment "0" -> refused by endpoint.py subprocess
+            env_dup_text = (
+                '{"project":"proj","actor":"' + REVIEWER + '","action":"review",'
+                '"args":["' + TASK + '","@attachment:0"],"attachments":{'
+                '"0":{"flag":"--file","text":' + json.dumps(good_text) + ',"text":' + json.dumps(bad_text) + '}}}'
+            )
+            for label, raw_env in (('dup-attachment-0', env_dup_att), ('dup-text', env_dup_text)):
+                with self.subTest(envelope=label):
+                    # Syntactically valid JSON under ordinary decoder
+                    self.assertIsInstance(json.loads(raw_env), dict)
+                    proc = subprocess.run(
+                        [sys.executable, str(ROOT / 'endpoint.py'), '--root', str(root)],
+                        input=raw_env, capture_output=True, text=True, timeout=30,
+                    )
+                    lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
+                    self.assertTrue(lines, proc.stderr)
+                    ans = json.loads(lines[-1])
+                    self.assertEqual(ans.get('returncode'), 2, ans)
+                    self.assertIn('duplicate', (ans.get('stderr') or '').lower(), ans)
+
+            # 3) Framed header (file-put) with duplicate key + binary body -> read_request raises ValueError
+            framed_dup = (
+                b'{"project":"proj","actor":"' + REVIEWER.encode('utf-8')
+                + b'","action":"file-put","action":"file-put","task":"' + TASK.encode('utf-8')
+                + b'","name":"a.bin","size":4}\n\x00\x01\x02\x03'
+            )
+            r_fd, w_fd = os.pipe()
+            try:
+                os.write(w_fd, framed_dup)
+                os.close(w_fd)
+                w_fd = -1
+                with self.assertRaisesRegex(ValueError, r'duplicate'):
+                    endpoint.read_request(r_fd)
+            finally:
+                os.close(r_fd)
+                if w_fd != -1:
+                    os.close(w_fd)
 
 
 if __name__ == '__main__':
