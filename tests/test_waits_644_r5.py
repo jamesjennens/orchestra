@@ -93,6 +93,78 @@ class DamagedTaskTests(unittest.TestCase):
             self.assertIn('pp-ok', [i['task'] for i in backend.wake_snapshot('pp', t.BASE_NOW)['items']])
 
 
+class UnreadableTaskOfferTests(DamagedTaskTests):
+    """kittrial-5bb.644 r6 (request-changes 01a25469, codexjj r5 delta): when even the TOLERANT re-read fails, the
+    task gets no inferred move or wake, it is reported (id and reason), and the deadline snapshot and both wake
+    snapshots are INCOMPLETE, so reconciliation withdraws none of its pending coordinator offers."""
+
+    def question(self):
+        return q.question_row('pp-bad', t.BASE_NOW - timedelta(hours=5))
+
+    def unreadable(self):
+        real = waits._task_episodes_and_waits
+
+        def raising(row, *args, **kwargs):
+            if row['id'] == 'pp-bad':
+                raise ValueError('unreadable even tolerantly')
+            return real(row, *args, **kwargs)
+        return mock.patch.object(waits, '_task_episodes_and_waits', raising)
+
+    def observe(self, queue, snapshot):
+        import wake_delivery
+        return queue.observe('pp', {t.COORD, t.LANE_A}, snapshot['items'], allowed={t.COORD, t.LANE_A},
+                             complete=snapshot.get('complete') is True)
+
+    def clock(self, step):
+        return t.BASE_NOW.timestamp() + step
+
+    def offers(self, state, task):
+        return sorted((row['recipient'] == t.COORD, row['reason'], row['state'])
+                      for row in state['wake_requests'].values() if row.get('task') == task)
+
+    def test_the_unreadable_task_is_reported_and_every_snapshot_is_incomplete(self):
+        backend = self.backend([self.plan('pp-ok'), self.question()])
+        with self.unreadable():
+            deadline = backend.deadline_snapshot('pp', t.BASE_NOW, include_wakes=True)
+            wake = backend.wake_snapshot('pp', t.BASE_NOW)
+        for snapshot in (deadline, deadline['wake_candidates'], wake):
+            self.assertIs(False, snapshot['complete'])
+            self.assertEqual(['pp-bad'], [row['task'] for row in snapshot['unreadable_tasks']])
+            self.assertTrue(all(row['reason'] for row in snapshot['unreadable_tasks']))
+            self.assertNotIn('pp-bad', [item['task'] for item in snapshot['items']])   # no inferred move or wake
+            self.assertIn('pp-ok', [item['task'] for item in snapshot['items']])       # healthy rows still computed
+
+    def test_pending_coordinator_offers_survive_the_failure_and_the_recovery(self):
+        import wake_delivery
+        backend = self.backend([self.plan('pp-ok'), self.question()])
+        state = {}
+        self.observe(wake_delivery.Queue(state, self.clock(0)), backend.wake_snapshot('pp', t.BASE_NOW))
+        before = self.offers(state, 'pp-bad')
+        self.assertTrue(before and all(coordinator and phase == 'pending' for coordinator, _r, phase in before))
+        with self.unreadable():
+            self.observe(wake_delivery.Queue(state, self.clock(1)), backend.wake_snapshot('pp', t.BASE_NOW))
+        self.assertEqual(before, self.offers(state, 'pp-bad'))            # not withdrawn; no assignee offer added
+        self.observe(wake_delivery.Queue(state, self.clock(2)), backend.wake_snapshot('pp', t.BASE_NOW))
+        self.assertEqual(before, self.offers(state, 'pp-bad'))            # the recovery finds them still pending
+
+    def test_partial_read_control_keeps_every_offer_pending(self):
+        import wake_delivery
+        damaged = self.question()
+        damaged['comments'].append(t.make_comment('c-late', 'Ran the bench.', t.LANE_A, t.BASE_NOW - timedelta(hours=1)))
+        backend = self.backend([self.plan('pp-ok'), self.question()])
+        state = {}
+        self.observe(wake_delivery.Queue(state, self.clock(0)), backend.wake_snapshot('pp', t.BASE_NOW))
+        damaged['comments'][-1]['created_at'] = 'not-a-time'                 # read tolerantly from here on
+        backend._project_rows = Mock(return_value=[self.plan('pp-ok'), damaged])
+        before = sorted(state['wake_requests'])
+        self.assertGreaterEqual(len(before), 3)               # both tasks' coordinator offers, overdue ones too
+        snapshot = backend.wake_snapshot('pp', t.BASE_NOW)
+        self.assertIs(True, snapshot['complete'])
+        self.observe(wake_delivery.Queue(state, self.clock(1)), snapshot)
+        self.assertEqual(before, sorted(state['wake_requests']))
+        self.assertEqual({'pending'}, {row['state'] for row in state['wake_requests'].values()})
+
+
 class TerminalOverrideTests(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
