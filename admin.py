@@ -7166,7 +7166,7 @@ def keep_live_http_state(live,records_live):
             if os.path.exists(temp):os.unlink(temp)
     return kept
 
-def office_service_lock(root, *, command='--restore-http-state', again='run restore-new again'):
+def office_service_lock(root, *, command='--restore-http-state', again=None):
     # ``again`` (kittrial-5bb.607): the way out a caller names; main's messages for another command need none.
     """The office lock ``<root>/office-service.lock``, held exclusively and without waiting; the fd.
 
@@ -7187,6 +7187,12 @@ def office_service_lock(root, *, command='--restore-http-state', again='run rest
         fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
     except OSError:
         os.close(fd)
+        if command != '--restore-http-state' and again is not None:
+            # kittrial-5bb.607 r6: a caller that names its way out (fenced-credentials) keeps r4's whole instruction.
+            raise ValueError('Refusing %s: a web service is running for this runtime (it holds %s). '
+                             'Stop the service first, then %s: a running service keeps the state in '
+                             'memory and writes it back over the file, so the change would be silently undone. '
+                             'Nothing was changed.' % (command, root / 'office-service.lock', again)) from None
         if command != '--restore-http-state':
             raise ValueError('Refusing %s: the runtime lock is held. Stop the service first. Nothing was changed.'
                              % command) from None
@@ -7333,6 +7339,11 @@ def _agent_credential_bulk_plan(service, moment, raw, days):
         row['agent_name'] = agent['name']
         if key.get('revoked'):
             refused.append(dict(row, reason='revoked'))
+            continue
+        if key.get('suspended'):
+            # kittrial-5bb.607 r6 (a semantic resolution of the merge): r4's suspended state is not live, but it is not
+            # expired either; main's generic not-live branch below would call it 'expired'.
+            refused.append(dict(row, reason='suspended'))
             continue
         try:
             live = service._credential_live(key, moment)
