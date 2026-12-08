@@ -82,10 +82,12 @@ class TerminalOverrideTests(unittest.TestCase):
         return waits.read([row], q.COORD, q.default_reg(), ['--on-me', '--json'], now=q.BASE_NOW,
                           project=q.PROJECT, operators=[q.COORD], journal=self.jdir)['total']
 
+    def attention(self, row):
+        return work.queue([row], q.COORD, ['--attention'], operators=[q.COORD], now=q.BASE_NOW,
+                          journal=self.jdir)['deadline_attention']['items']
+
     def attention_reasons(self, row):
-        result = work.queue([row], q.COORD, ['--attention'], operators=[q.COORD], now=q.BASE_NOW,
-                            journal=self.jdir)['deadline_attention']['items']
-        return sorted(reason for item in result for reason in item.get('reasons') or ())
+        return sorted(reason for item in self.attention(row) for reason in item.get('reasons') or ())
 
     def held(self, row):
         return lanes.held_task(row, row['id'], q.LANE_A, q.BASE_NOW, 900, operators=[q.COORD],
@@ -94,7 +96,7 @@ class TerminalOverrideTests(unittest.TestCase):
     def test_archived_is_terminal_on_every_path(self):
         row = self.row('archived')
         self.assertEqual(0, self.waiting_total(row))                     # the waiting read (already right)
-        self.assertNotIn('wait-overdue', self.attention_reasons(row))
+        self.assertEqual([], self.attention(row))                  # no wait-overdue, no move-overdue, nobody named
         self.assertEqual([], waits.task_wait_summary(row, row['id'], q.LANE_A, q.BASE_NOW, operators=[q.COORD],
                                                      project=q.PROJECT, journal=self.jdir))
         self.assertNotIn('waiting_too_long', self.held(row)['flags'])
@@ -102,7 +104,8 @@ class TerminalOverrideTests(unittest.TestCase):
     def test_deferred_is_not_terminal_on_every_path(self):
         row = self.row('deferred')
         self.assertEqual(1, self.waiting_total(row))
-        self.assertIn('wait-overdue', self.attention_reasons(row))
+        [item] = self.attention(row)
+        self.assertEqual((['move-overdue', 'wait-overdue'], q.COORD), (sorted(item['reasons']), item['recipient']))
         self.assertEqual(1, len(waits.task_wait_summary(row, row['id'], q.LANE_A, q.BASE_NOW, operators=[q.COORD],
                                                         project=q.PROJECT, journal=self.jdir)))
         self.assertIn('waiting_too_long', self.held(row)['flags'])
