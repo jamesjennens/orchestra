@@ -1535,11 +1535,12 @@ class TestReviewCiGateR2Posix(unittest.TestCase):
             (pdir / '.beads').mkdir(exist_ok=True)
             (pdir / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
 
-            # Fast unlocked control: in-process ci_gate_set completes well under 0.5 s
+            # Unlocked control (o-notes N3: relative / slow-disk-tolerant ceiling rather than fixed 0.5s)
             t0 = time.monotonic()
             admin.ci_gate_set(root, 'proj', 'off', OPERATOR)
             control_elapsed = time.monotonic() - t0
-            self.assertLess(control_elapsed, 0.5, f'unlocked control took {control_elapsed:.3f}s')
+            self.assertLess(control_elapsed, 10.0, f'unlocked control took {control_elapsed:.3f}s')
+            hold_wait = max(0.5, min(2.0, control_elapsed * 4.0 + 0.35))
             self.assertEqual(admin.ci_gate_config(pdir)['mode'], 'off')
             audit_before = admin.ci_gate_audit_history(root, project='proj')
 
@@ -1567,9 +1568,9 @@ class TestReviewCiGateR2Posix(unittest.TestCase):
                 th.start()
                 self.assertTrue(started.wait(timeout=5))
                 try:
-                    # Wait well past unlocked control time (0.5 s vs ~0.005 s control)
+                    # Wait well past the measured unlocked control time (relative bound, N3)
                     self.assertFalse(
-                        finished.wait(timeout=0.5),
+                        finished.wait(timeout=hold_wait),
                         f'ci_gate_set completed while .coordination.lock was held! err={setter_err}',
                     )
                     self.assertTrue(th.is_alive())
@@ -2297,6 +2298,609 @@ class TestReviewCiGateR3Posix(unittest.TestCase):
                 os.close(r_fd)
                 if w_fd != -1:
                     os.close(w_fd)
+
+
+class TestReviewCiGateR4(unittest.TestCase):
+    """Cross-platform r4 invariant tests for kittrial-5bb.680 (inv-c migration, inv-d bounds, X09, X12)."""
+
+    @staticmethod
+    def _build_r2_upgraded_fixture(td, count=200):
+        """Create a real r2-format deployment.private.json with ``count`` in-deployment audit entries
+        exceeding 1 MiB (reproducing codexrev Finding 2 / inv-c-migration)."""
+        root, projs = init_deployment(td, review_writes=True, projects=('proj',))
+        # 24 valid 120-char plain-text jobs with non-ASCII -> ~6.2 KiB per entry, >1.23 MiB at 200 entries
+        max_jobs = [f'job-{i:02d}-' + ('é' * 30) + ('x' * 83) for i in range(24)]
+        max_repo = ('o' * 50) + '/' + ('r' * 50)
+        entries = []
+        for idx in range(count):
+            entries.append({
+                'at': f'2026-12-07T12:{idx // 60:02d}:{idx % 60:02d}Z',
+                'actor': OPERATOR,
+                'project': 'proj',
+                'previous_mode': 'off' if idx == 0 else 'required',
+                'mode': 'required',
+                'repository': max_repo,
+                'workflow': f'Tests-{idx:03d}',
+                'required_jobs': list(max_jobs),
+            })
+        dep_path = root / 'deployment.private.json'
+        cfg = json.loads(dep_path.read_text(encoding='utf-8'))
+        cfg[admin.CI_GATE_AUDIT_KEY] = entries
+        dep_path.write_text(json.dumps(cfg), encoding='utf-8')
+        # Also write matching live .ci-gate.json as r2 left it
+        live_doc = {
+            'schema_version': 1,
+            'mode': 'required',
+            'repository': max_repo,
+            'workflow': f'Tests-{count - 1:03d}',
+            'required_jobs': list(max_jobs),
+            'set_by': OPERATOR,
+            'set_at': entries[-1]['at'],
+        }
+        (projs['proj'] / admin.CI_GATE_FILE).write_text(
+            json.dumps(live_doc, indent=2, sort_keys=True) + '\n', encoding='utf-8',
+        )
+        return root, projs, entries
+
+    def test_inv_c_r2_migration_idempotent_and_under_1mib(self):
+        """inv-c-migration / c2-migration: one-time idempotent migration moves 200 real r2 entries
+        from deployment.private.json into ci-gate.audit.json under the deployment lock (new store
+        durable BEFORE old key shrinks); interrupted migration + retry preserves every entry
+        exactly once; after migration BOTH admin.bound_keys_only and ssh_forced_command.bound_keys_only
+        accept deployment.private.json under 1 MiB."""
+        import ssh_forced_command
+        from unittest.mock import patch
+
+        # (1) Interrupted migration (crash AFTER ci-gate.audit.json written, BEFORE deployment.private.json shrunk)
+        with tempfile.TemporaryDirectory() as td:
+            root, projs, legacy_entries = self._build_r2_upgraded_fixture(td, count=200)
+            dep_path = root / 'deployment.private.json'
+            self.assertGreater(dep_path.stat().st_size, admin.BOUND_KEYS_ONLY_MAX_BYTES)
+            # Before migration, BOTH readers refuse the >1 MiB deployment.private.json
+            with self.assertRaises(admin.ConfigurationUnreadable):
+                admin.bound_keys_only(root)
+            with self.assertRaises(ValueError):
+                ssh_forced_command.bound_keys_only(str(root))
+
+            # Even BEFORE migration runs, read views see all 200 legacy transitions (never 0!)
+            shown_pre = admin.ci_gate_show(root, 'proj')
+            self.assertTrue(shown_pre['audit_readable'])
+            self.assertEqual(shown_pre['audit_records'], 200)
+            self.assertEqual(len(admin.ci_gate_audit_history(root, project='proj')), 200)
+
+            # Fail the second atomic_private_write (shrinking deployment.private.json) AFTER new store is durable
+            real_apw = admin.atomic_private_write
+            write_targets = []
+
+            def fail_marker_shrink(path, text):
+                name = Path(path).name
+                write_targets.append(name)
+                if name == 'deployment.private.json':
+                    raise OSError('simulated crash before shrinking deployment.private.json')
+                return real_apw(path, text)
+
+            with patch.object(admin, 'atomic_private_write', side_effect=fail_marker_shrink):
+                with self.assertRaises(ValueError):
+                    admin.ci_gate_migrate_audit(root)
+
+            # New store MUST have been written BEFORE attempting to shrink deployment.private.json
+            self.assertEqual(write_targets, [admin.CI_GATE_AUDIT_FILE, 'deployment.private.json'])
+            self.assertTrue((root / admin.CI_GATE_AUDIT_FILE).is_file())
+            # Retry migration: idempotent -> preserves each of the 200 transitions EXACTLY ONCE
+            admin.ci_gate_migrate_audit(root)
+            self.assertLess(dep_path.stat().st_size, admin.BOUND_KEYS_ONLY_MAX_BYTES)
+            self.assertNotIn(admin.CI_GATE_AUDIT_KEY, json.loads(dep_path.read_text(encoding='utf-8')))
+            self.assertFalse(admin.bound_keys_only(root))
+            self.assertFalse(ssh_forced_command.bound_keys_only(str(root)))
+            hist = admin.ci_gate_audit_history(root, project='proj')
+            self.assertEqual(len(hist), 200)
+            self.assertEqual([e['workflow'] for e in hist], [e['workflow'] for e in legacy_entries])
+
+        # (2) Automatic migration during a normal r4 ci_gate_set on an upgraded r2 fixture
+        with tempfile.TemporaryDirectory() as td:
+            root, projs, legacy_entries = self._build_r2_upgraded_fixture(td, count=200)
+            dep_path = root / 'deployment.private.json'
+            self.assertGreater(dep_path.stat().st_size, admin.BOUND_KEYS_ONLY_MAX_BYTES)
+            admin.ci_gate_set(root, 'proj', 'off', OPERATOR)
+            self.assertLess(dep_path.stat().st_size, admin.BOUND_KEYS_ONLY_MAX_BYTES)
+            self.assertNotIn(admin.CI_GATE_AUDIT_KEY, json.loads(dep_path.read_text(encoding='utf-8')))
+            self.assertFalse(admin.bound_keys_only(root))
+            self.assertFalse(ssh_forced_command.bound_keys_only(str(root)))
+            hist = admin.ci_gate_audit_history(root, project='proj')
+            self.assertEqual(len(hist), 200)
+            # Oldest 1 dropped by 200-cap; entries[0..198] are legacy[1..199], entries[199] is the new off transition
+            self.assertEqual(hist[0]['workflow'], legacy_entries[1]['workflow'])
+            self.assertEqual(hist[-2]['workflow'], legacy_entries[-1]['workflow'])
+            self.assertEqual(hist[-1]['previous_mode'], 'required')
+            self.assertEqual(hist[-1]['mode'], 'off')
+
+    def test_inv_d_serialized_policy_cap_and_store_read_invariants(self):
+        """inv-d-bounds / c4-invariants-on-read / c5-setter-readback / o-n-pins (X09, X12):
+        (1) 32 x 120-char Unicode jobs (~23 KiB serialized) refused BEFORE writing any intent or file;
+        (2) accepted near-16 KiB policy reads back cleanly via ci_gate_config (never damaged);
+        (3) cross-field mismatches and out-of-bound entries rejected on read (never credited to wrong project);
+        (4) byte cap enforced even at 0-1 entries AND pinned against near-16 KiB entries (kills X09);
+        (5) damaged store is kept aside as .damaged-<stamp> with original bytes (kills X12)."""
+        with tempfile.TemporaryDirectory() as td:
+            root, projs = init_deployment(td, review_writes=True, projects=('proj', 'other'))
+            audit_path = root / admin.CI_GATE_AUDIT_FILE
+
+            # (1) c5-setter-readback: 32 x 120-char Unicode jobs serialize to ~23 KiB > 16 KiB -> refused BEFORE any write
+            unicode_jobs_32 = [f'j{i:02d}-' + ('é' * 116) for i in range(32)]
+            with self.assertRaisesRegex(ValueError, r'16384|byte'):
+                admin.ci_gate_set(
+                    root, 'proj', 'required', OPERATOR,
+                    repository=REPO_SLUG, workflow='Tests', required_jobs=unicode_jobs_32,
+                )
+            self.assertFalse((projs['proj'] / admin.CI_GATE_FILE).exists(), 'oversized policy was written!')
+            self.assertFalse(audit_path.exists(), 'intent/audit was written for oversized policy!')
+
+            # (2) Valid near-16 KiB policy (accepted by setter AND reads back cleanly via ci_gate_config)
+            # 20 x 120-char jobs with 40 Unicode chars each -> ~6.9 KiB serialized ASCII, ~3.4 KiB UTF-8
+            ok_jobs = [f'ok{i:02d}-' + ('é' * 40) + ('x' * 75) for i in range(20)]
+            written_doc = admin.ci_gate_set(
+                root, 'proj', 'required', OPERATOR,
+                repository=REPO_SLUG, workflow='Tests', required_jobs=ok_jobs,
+            )
+            readback = admin.ci_gate_config(projs['proj'])
+            self.assertEqual(readback, written_doc)
+            self.assertEqual(readback['mode'], 'required')
+
+            # (3) c4-invariants-on-read: cross-field mismatch & oversized fields rejected on read
+            good_entry = {
+                'at': '2026-12-08T00:00:00Z',
+                'actor': OPERATOR,
+                'project': 'proj',
+                'previous_mode': 'off',
+                'mode': 'required',
+                'repository': REPO_SLUG,
+                'workflow': 'Tests',
+                'required_jobs': list(REQUIRED_JOBS),
+            }
+            good_doc = {
+                'schema_version': 1,
+                'mode': 'required',
+                'repository': REPO_SLUG,
+                'workflow': 'Tests',
+                'required_jobs': list(REQUIRED_JOBS),
+                'set_by': OPERATOR,
+                'set_at': '2026-12-08T00:00:00Z',
+            }
+            # Also publish matching live doc on proj so a buggy reader WOULD credit it if not rejected!
+            (projs['proj'] / admin.CI_GATE_FILE).write_text(json.dumps(good_doc), encoding='utf-8')
+
+            bad_stores = {
+                'pending-entry-wrong-project': {
+                    'schema_version': 1, 'entries': [],
+                    'pending': {'proj': {'project': 'proj', 'proposed_doc': good_doc,
+                                         'entry': dict(good_entry, project='other')}},
+                },
+                'pending-key-mismatch': {
+                    'schema_version': 1, 'entries': [],
+                    'pending': {'other': {'project': 'proj', 'proposed_doc': good_doc, 'entry': good_entry}},
+                },
+                'pending-actor-mismatch': {
+                    'schema_version': 1, 'entries': [],
+                    'pending': {'proj': {'project': 'proj', 'proposed_doc': good_doc,
+                                         'entry': dict(good_entry, actor='impostor')}},
+                },
+                'pending-mode-mismatch': {
+                    'schema_version': 1, 'entries': [],
+                    'pending': {'proj': {'project': 'proj', 'proposed_doc': good_doc,
+                                         'entry': dict(good_entry, mode='off')}},
+                },
+                'pending-workflow-mismatch': {
+                    'schema_version': 1, 'entries': [],
+                    'pending': {'proj': {'project': 'proj', 'proposed_doc': good_doc,
+                                         'entry': dict(good_entry, workflow='OtherWF')}},
+                },
+                'entry-count-over-max': {
+                    'schema_version': 1, 'entries': [good_entry] * (admin.CI_GATE_AUDIT_MAX + 1),
+                    'pending': {},
+                },
+                'entry-actor-over-200': {
+                    'schema_version': 1, 'entries': [dict(good_entry, actor='a' * 201)],
+                    'pending': {},
+                },
+            }
+            for label, bad_payload in bad_stores.items():
+                with self.subTest(bad_store=label):
+                    audit_path.write_text(json.dumps(bad_payload), encoding='utf-8')
+                    shown_other = admin.ci_gate_show(root, 'other')
+                    self.assertFalse(shown_other['audit_readable'], f'{label} was accepted as readable!')
+                    self.assertEqual(shown_other['audit_records'], 0)
+                    self.assertEqual(admin.ci_gate_audit_history(root, project='other'), [])
+
+            # (4a) c4: encoder enforces 2 MiB byte cap even at 0-1 entries
+            huge_entry = dict(good_entry, actor='x' * (admin.CI_GATE_AUDIT_MAX_BYTES - 200))
+            pending_one = {'proj': {'project': 'proj', 'proposed_doc': good_doc, 'entry': good_entry}}
+            encoded_trimmed = admin._encode_ci_gate_audit_store([huge_entry], pending=pending_one)
+            self.assertLessEqual(len(encoded_trimmed.encode('utf-8')), admin.CI_GATE_AUDIT_MAX_BYTES)
+            self.assertEqual(json.loads(encoded_trimmed)['entries'], [])
+            # Even 0 entries + impossible pending > 2 MiB raises ValueError instead of exceeding limit
+            impossible_pending = {'proj': {'project': 'proj', 'proposed_doc': good_doc,
+                                           'entry': dict(good_entry, actor='y' * (admin.CI_GATE_AUDIT_MAX_BYTES + 100))}}
+            with self.assertRaisesRegex(ValueError, r'byte|limit'):
+                admin._encode_ci_gate_audit_store([], pending=impossible_pending)
+
+            # (4b) o-n-pins (X09): pin 2 MiB store budget with near-16 KiB entries (>2 MiB total for 200 entries)
+            # 32 x 120-char 4-byte Unicode jobs would exceed 16 KiB in ASCII; 32 x 120-char 3-byte UTF-8 CJK/symbol
+            # or 32 x 120-char UTF-8 entries (~11.6 KiB each in UTF-8 JSON -> 200 * 11.6 KiB = ~2.32 MiB > 2 MiB!)
+            # Use valid 3-byte plain-text letter '\u0905' (Devanagari A, 3 UTF-8 bytes) x 116 chars -> 348 B/job * 32 = 11,400 B/entry
+            big_utf8_jobs = [f'j{i:02d}-' + ('\u0905' * 116) for i in range(32)]
+            big_entries = [
+                {
+                    'at': f'2026-12-08T01:{i // 60:02d}:{i % 60:02d}Z',
+                    'actor': OPERATOR,
+                    'project': 'proj',
+                    'previous_mode': 'required',
+                    'mode': 'required',
+                    'repository': REPO_SLUG,
+                    'workflow': f'WF-{i:03d}',
+                    'required_jobs': list(big_utf8_jobs),
+                }
+                for i in range(200)
+            ]
+            raw_untrimmed = json.dumps({'schema_version': 1, 'entries': big_entries, 'pending': {}}, ensure_ascii=False)
+            self.assertGreater(len(raw_untrimmed.encode('utf-8')), admin.CI_GATE_AUDIT_MAX_BYTES)
+            encoded_budget = admin._encode_ci_gate_audit_store(big_entries, pending={})
+            self.assertLessEqual(len(encoded_budget.encode('utf-8')), admin.CI_GATE_AUDIT_MAX_BYTES)
+            audit_path.write_text(encoded_budget, encoding='utf-8')
+            shown_budget = admin.ci_gate_show(root, 'proj')
+            self.assertTrue(shown_budget['audit_readable'])
+            self.assertLess(shown_budget['audit_records'], 200)
+            self.assertGreater(shown_budget['audit_records'], 100)
+
+            # (5) o-n-pins (X12): damaged store is kept aside as .damaged-<stamp> preserving original bytes
+            corrupt_text = '{"schema_version": 1, "entries": "broken-for-x12"}'
+            audit_path.write_text(corrupt_text, encoding='utf-8')
+            self.assertFalse(admin.ci_gate_show(root, 'proj')['audit_readable'])
+            before_damaged = {p.name for p in root.iterdir() if '.damaged-' in p.name}
+            admin.ci_gate_set(root, 'proj', 'off', OPERATOR)
+            after_damaged = sorted({p.name for p in root.iterdir() if '.damaged-' in p.name} - before_damaged)
+            self.assertEqual(len(after_damaged), 1, f'expected 1 .damaged- copy, got {after_damaged}')
+            self.assertEqual((root / after_damaged[0]).read_text(encoding='utf-8'), corrupt_text)
+
+
+@unittest.skipUnless(os.name == 'posix' and endpoint is not None, 'endpoint, SIGKILL and fcntl locks require POSIX')
+class TestReviewCiGateR4Posix(unittest.TestCase):
+    """POSIX-only r4 invariant tests (inv-a write order + dir fsync + SIGKILL X02, inv-b cross-project + lock order, X07/X08)."""
+
+    _KILLER_SCRIPT = (
+        'import os, signal\n'
+        '_real = os.replace\n'
+        '_n = {"audit": 0}\n'
+        '_point = os.environ.get("KILL_AT", "")\n'
+        'def _replace(src, dst, *a, **k):\n'
+        '    _real(src, dst, *a, **k)\n'
+        '    name = os.path.basename(os.fspath(dst))\n'
+        '    if name == "ci-gate.audit.json":\n'
+        '        _n["audit"] += 1\n'
+        '        if (_point == "after-phase1" and _n["audit"] == 1) or (_point == "after-phase3" and _n["audit"] == 2):\n'
+        '            os.kill(os.getpid(), signal.SIGKILL)\n'
+        '    if name == ".ci-gate.json" and _point == "after-phase2":\n'
+        '        os.kill(os.getpid(), signal.SIGKILL)\n'
+        'os.replace = _replace\n'
+    )
+
+    def _run_admin_with_kill(self, root, killer_dir, kill_at, *args):
+        env = dict(os.environ, PYTHONPATH=str(killer_dir) if kill_at else '')
+        if kill_at:
+            env['KILL_AT'] = kill_at
+        return subprocess.run(
+            [sys.executable, str(ROOT / 'admin.py'), '--root', str(root), *args],
+            capture_output=True, text=True, timeout=60, cwd=str(ROOT), env=env,
+        )
+
+    def test_inv_a_write_order_and_project_dir_fsync(self):
+        """inv-a-write-order / c3-dir-fsync / o-s1-phase1-pin (X02):
+        (1) exact write order: audit intent durable -> policy replaced -> project dir fsynced -> audit finalized;
+        (2) project dir fsync failure keeps pending intact and fails cleanly, then retry reconciles to 1 transition;
+        (3) real SIGKILL after phase 1 + same-policy retry by another operator changes the gate and records
+            ONLY the retrier's entry (kills X02), and real SIGKILL after phase 2 reconciles to 1 transition."""
+        from unittest.mock import patch
+
+        # (1) Observe exact write order including project-directory fsync
+        with tempfile.TemporaryDirectory() as td:
+            root, projs = init_deployment(td, review_writes=True, projects=('proj',))
+            pdir = projs['proj']
+            events = []
+            real_apw = admin.atomic_private_write
+            real_replace = os.replace
+            real_fsync_dir = getattr(admin, '_fsync_dir', None)
+            self.assertIsNotNone(real_fsync_dir, 'admin._fsync_dir is missing (c3-dir-fsync)!')
+
+            def trace_apw(path, text):
+                if Path(path).name == admin.CI_GATE_AUDIT_FILE:
+                    doc = json.loads(text)
+                    pend = doc.get('pending')
+                    events.append('audit-intent' if pend else 'audit-finalize')
+                return real_apw(path, text)
+
+            def trace_replace(src, dst):
+                if Path(dst) == pdir / admin.CI_GATE_FILE:
+                    events.append('policy-replace')
+                return real_replace(src, dst)
+
+            def trace_fsync_dir(d):
+                if Path(d).resolve() == pdir.resolve():
+                    events.append('project-dir-fsync')
+                return real_fsync_dir(d)
+
+            with patch.object(admin, 'atomic_private_write', side_effect=trace_apw), \
+                    patch.object(os, 'replace', side_effect=trace_replace), \
+                    patch.object(admin, '_fsync_dir', side_effect=trace_fsync_dir):
+                admin.ci_gate_set(
+                    root, 'proj', 'required', OPERATOR,
+                    repository=REPO_SLUG, workflow='Tests', required_jobs=[REQUIRED_JOBS[0]],
+                )
+            self.assertEqual(events, ['audit-intent', 'policy-replace', 'project-dir-fsync', 'audit-finalize'])
+
+            # (2) c3-dir-fsync failure: pending MUST remain intact (NOT cleared!) and call fails cleanly
+            def fail_pdir_fsync(d):
+                if Path(d).resolve() == pdir.resolve():
+                    raise OSError('simulated EIO on project dir fsync')
+                return real_fsync_dir(d)
+
+            with patch.object(admin, '_fsync_dir', side_effect=fail_pdir_fsync):
+                with self.assertRaises(ValueError):
+                    admin.ci_gate_set(root, 'proj', 'off', OPERATOR)
+
+            raw_store = json.loads((root / admin.CI_GATE_AUDIT_FILE).read_text(encoding='utf-8'))
+            self.assertIn('proj', raw_store.get('pending') or {}, 'pending cleared after project dir fsync failure!')
+            self.assertEqual(admin.ci_gate_config(pdir)['mode'], 'off')
+            # Retry reconciles to exactly one required -> off transition
+            admin.ci_gate_set(root, 'proj', 'off', OPERATOR)
+            hist = admin.ci_gate_audit_history(root, project='proj')
+            self.assertEqual([(e['previous_mode'], e['mode']) for e in hist], [('off', 'required'), ('required', 'off')])
+
+        # (3) Real SIGKILL after phase 1 + same-policy retry by op2 (o-s1-phase1-pin, kills X02!)
+        with tempfile.TemporaryDirectory() as td:
+            root, projs = init_deployment(td, review_writes=True, projects=('proj',))
+            op2 = 'operator-two'
+            dep_path = root / 'deployment.private.json'
+            cfg = json.loads(dep_path.read_text(encoding='utf-8'))
+            cfg['operators'] = [OPERATOR, op2]
+            dep_path.write_text(json.dumps(cfg), encoding='utf-8')
+            killer = Path(td) / 'killer'
+            killer.mkdir()
+            (killer / 'sitecustomize.py').write_text(self._KILLER_SCRIPT, encoding='utf-8')
+
+            admin.ci_gate_set(
+                root, 'proj', 'required', OPERATOR,
+                repository=REPO_SLUG, workflow='Tests', required_jobs=[REQUIRED_JOBS[0]],
+            )
+            killed1 = self._run_admin_with_kill(root, killer, 'after-phase1', 'ci-gate', 'proj', 'set',
+                                                '--mode', 'off', '--actor', OPERATOR)
+            self.assertLess(killed1.returncode, 0, 'child was not killed by SIGKILL after phase 1')
+            # Gate is STILL required after phase-1 kill
+            self.assertEqual(admin.ci_gate_config(projs['proj'])['mode'], 'required')
+            # Same-policy retry by op2 MUST actually change gate to off and attribute transition to op2!
+            retry = self._run_admin_with_kill(root, killer, None, 'ci-gate', 'proj', 'set',
+                                              '--mode', 'off', '--actor', op2)
+            self.assertEqual(retry.returncode, 0, retry.stderr)
+            self.assertEqual(admin.ci_gate_config(projs['proj'])['mode'], 'off',
+                             'X02 bug: same-policy retry after phase-1 kill returned early without changing gate!')
+            hist = admin.ci_gate_audit_history(root, project='proj')
+            self.assertEqual([(e['actor'], e['previous_mode'], e['mode']) for e in hist],
+                             [(OPERATOR, 'off', 'required'), (op2, 'required', 'off')])
+
+            # Real SIGKILL after phase 2 + same-policy retry by op2 -> keeps OPERATOR's live transition once
+            admin.ci_gate_set(
+                root, 'proj', 'required', OPERATOR,
+                repository=REPO_SLUG, workflow='Tests', required_jobs=[REQUIRED_JOBS[0]],
+            )
+            killed2 = self._run_admin_with_kill(root, killer, 'after-phase2', 'ci-gate', 'proj', 'set',
+                                                '--mode', 'off', '--actor', OPERATOR)
+            self.assertLess(killed2.returncode, 0)
+            self.assertEqual(admin.ci_gate_config(projs['proj'])['mode'], 'off')
+            retry2 = self._run_admin_with_kill(root, killer, None, 'ci-gate', 'proj', 'set',
+                                               '--mode', 'off', '--actor', op2)
+            self.assertEqual(retry2.returncode, 0, retry2.stderr)
+            hist2 = admin.ci_gate_audit_history(root, project='proj')
+            self.assertEqual([(e['actor'], e['previous_mode'], e['mode']) for e in hist2[-2:]],
+                             [(OPERATOR, 'off', 'required'), (OPERATOR, 'required', 'off')])
+
+    def test_inv_b_indeterminate_per_project_pending_and_lock_order(self):
+        """inv-b-indeterminate / c1-cross-project / o-notes N1:
+        (1) CrossProject with other's .coordination.lock held (opusrev M1 / codexrev 1): other's live
+            pending transition is NOT discarded when proj is set; proj succeeds without taking other's lock;
+        (2) CrossProject with other Phase-1 pending: setting proj NEVER clears other's pending slot;
+        (3) CrossProject with other unreadable/damaged: setting proj fails retryably with
+            'nothing was changed: project other has an unreconciled ci-gate transition' and preserves intent;
+        (4) Same-project damaged policy while pending: fails retryably and preserves intent;
+        (5) ONE lock order (N1): ci_gate_set acquires project lock BEFORE deployment lock (matching
+            endpoint.py:2688), avoiding the 10 s inversion stall."""
+        import fcntl
+        import stat as stat_mod
+        import threading
+        import time
+
+        # (1) CrossProject with other's .coordination.lock held after real SIGKILL at phase 2
+        with tempfile.TemporaryDirectory() as td:
+            root, projs = init_deployment(td, review_writes=True, projects=('proj', 'other'))
+            op2 = 'operator-two'
+            dep_path = root / 'deployment.private.json'
+            cfg = json.loads(dep_path.read_text(encoding='utf-8'))
+            cfg['operators'] = [OPERATOR, op2]
+            dep_path.write_text(json.dumps(cfg), encoding='utf-8')
+            killer = Path(td) / 'killer'
+            killer.mkdir()
+            (killer / 'sitecustomize.py').write_text(self._KILLER_SCRIPT, encoding='utf-8')
+
+            admin.ci_gate_set(
+                root, 'other', 'required', OPERATOR,
+                repository=REPO_SLUG, workflow='Tests', required_jobs=[REQUIRED_JOBS[0]],
+            )
+            killed = self._run_admin_with_kill(root, killer, 'after-phase2', 'ci-gate', 'other', 'set',
+                                               '--mode', 'off', '--actor', OPERATOR)
+            self.assertLess(killed.returncode, 0)
+            self.assertEqual(admin.ci_gate_config(projs['other'])['mode'], 'off')
+
+            # Hold other's .coordination.lock exclusively while setting proj
+            with (projs['other'] / '.coordination.lock').open('a') as other_lock:
+                fcntl.flock(other_lock, fcntl.LOCK_EX)
+                t0 = time.monotonic()
+                try:
+                    admin.ci_gate_set(
+                        root, 'proj', 'required', op2,
+                        repository=REPO_SLUG, workflow='Tests', required_jobs=[REQUIRED_JOBS[0]],
+                    )
+                finally:
+                    fcntl.flock(other_lock, fcntl.LOCK_UN)
+                elapsed = time.monotonic() - t0
+
+            self.assertLess(elapsed, 5.0, f'proj set stalled waiting on other project lock ({elapsed:.2f}s)!')
+            self.assertEqual(admin.ci_gate_config(projs['proj'])['mode'], 'required')
+            # other's required -> off transition MUST NOT be discarded!
+            other_hist = admin.ci_gate_audit_history(root, project='other')
+            self.assertEqual([(e['actor'], e['previous_mode'], e['mode']) for e in other_hist],
+                             [(OPERATOR, 'off', 'required'), (OPERATOR, 'required', 'off')])
+            shown_other = admin.ci_gate_show(root, 'other')
+            self.assertEqual(shown_other['mode'], 'off')
+            self.assertEqual(shown_other['audit']['previous_mode'], 'required')
+            self.assertEqual(shown_other['audit']['mode'], 'off')
+
+        # (2) CrossProject with other Phase-1 pending -> proj set NEVER clears other's pending slot
+        with tempfile.TemporaryDirectory() as td:
+            root, projs = init_deployment(td, review_writes=True, projects=('proj', 'other'))
+            killer = Path(td) / 'killer'
+            killer.mkdir()
+            (killer / 'sitecustomize.py').write_text(self._KILLER_SCRIPT, encoding='utf-8')
+            admin.ci_gate_set(
+                root, 'other', 'required', OPERATOR,
+                repository=REPO_SLUG, workflow='Tests', required_jobs=[REQUIRED_JOBS[0]],
+            )
+            killed = self._run_admin_with_kill(root, killer, 'after-phase1', 'ci-gate', 'other', 'set',
+                                               '--mode', 'off', '--actor', OPERATOR)
+            self.assertLess(killed.returncode, 0)
+            admin.ci_gate_set(
+                root, 'proj', 'required', OPERATOR,
+                repository=REPO_SLUG, workflow='Tests', required_jobs=[REQUIRED_JOBS[0]],
+            )
+            raw_store = json.loads((root / admin.CI_GATE_AUDIT_FILE).read_text(encoding='utf-8'))
+            self.assertIsInstance(raw_store.get('pending'), dict)
+            self.assertIn('other', raw_store['pending'], 'proj set cleared other project pending slot!')
+            self.assertNotIn('proj', raw_store['pending'])
+
+        # (3) CrossProject with other unreadable (0000) or damaged -> proj set fails retryably & preserves other's pending
+        with tempfile.TemporaryDirectory() as td:
+            root, projs = init_deployment(td, review_writes=True, projects=('proj', 'other'))
+            killer = Path(td) / 'killer'
+            killer.mkdir()
+            (killer / 'sitecustomize.py').write_text(self._KILLER_SCRIPT, encoding='utf-8')
+            admin.ci_gate_set(
+                root, 'other', 'required', OPERATOR,
+                repository=REPO_SLUG, workflow='Tests', required_jobs=[REQUIRED_JOBS[0]],
+            )
+            killed = self._run_admin_with_kill(root, killer, 'after-phase2', 'ci-gate', 'other', 'set',
+                                               '--mode', 'off', '--actor', OPERATOR)
+            self.assertLess(killed.returncode, 0)
+            mode_before = projs['other'].stat().st_mode
+            os.chmod(projs['other'], 0)
+            try:
+                with self.assertRaisesRegex(ValueError, r'nothing was changed: project other has an unreconciled ci-gate transition'):
+                    admin.ci_gate_set(
+                        root, 'proj', 'required', OPERATOR,
+                        repository=REPO_SLUG, workflow='Tests', required_jobs=[REQUIRED_JOBS[0]],
+                    )
+            finally:
+                os.chmod(projs['other'], mode_before)
+            self.assertEqual(admin.ci_gate_config(projs['proj'])['mode'], 'off', 'proj changed despite indeterminate other!')
+            raw_store = json.loads((root / admin.CI_GATE_AUDIT_FILE).read_text(encoding='utf-8'))
+            self.assertIn('other', raw_store.get('pending') or {}, 'other pending was discarded on unreadable dir!')
+
+        # (4) Same-project damaged policy while pending -> indeterminate, fails retryably & preserves pending
+        with tempfile.TemporaryDirectory() as td:
+            root, projs = init_deployment(td, review_writes=True, projects=('proj',))
+            killer = Path(td) / 'killer'
+            killer.mkdir()
+            (killer / 'sitecustomize.py').write_text(self._KILLER_SCRIPT, encoding='utf-8')
+            admin.ci_gate_set(
+                root, 'proj', 'required', OPERATOR,
+                repository=REPO_SLUG, workflow='Tests', required_jobs=[REQUIRED_JOBS[0]],
+            )
+            killed = self._run_admin_with_kill(root, killer, 'after-phase2', 'ci-gate', 'proj', 'set',
+                                               '--mode', 'off', '--actor', OPERATOR)
+            self.assertLess(killed.returncode, 0)
+            (projs['proj'] / admin.CI_GATE_FILE).write_text('{damaged', encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, r'nothing was changed: project proj has an unreconciled ci-gate transition'):
+                admin.ci_gate_set(root, 'proj', 'off', OPERATOR)
+            raw_store = json.loads((root / admin.CI_GATE_AUDIT_FILE).read_text(encoding='utf-8'))
+            self.assertIn('proj', raw_store.get('pending') or {})
+
+        # (5) ONE lock order (o-notes N1): project lock -> deployment lock (no 10 s inversion stall with interface-like holder)
+        with tempfile.TemporaryDirectory() as td:
+            root, projs = init_deployment(td, review_writes=True, projects=('proj',))
+            admin.ci_gate_set(
+                root, 'proj', 'required', OPERATOR,
+                repository=REPO_SLUG, workflow='Tests', required_jobs=[REQUIRED_JOBS[0]],
+            )
+            have_project = threading.Event()
+            holder_out = {}
+
+            def interface_like_holder():
+                with (projs['proj'] / '.coordination.lock').open('a') as h:
+                    fcntl.flock(h, fcntl.LOCK_EX)
+                    have_project.set()
+                    time.sleep(0.35)
+                    with admin.deployment_config_lock(root):
+                        holder_out['ok'] = True
+
+            th = threading.Thread(target=interface_like_holder, daemon=True)
+            th.start()
+            self.assertTrue(have_project.wait(timeout=5))
+            t0 = time.monotonic()
+            admin.ci_gate_set(root, 'proj', 'off', OPERATOR)
+            elapsed = time.monotonic() - t0
+            th.join(timeout=10)
+            self.assertTrue(holder_out.get('ok'))
+            self.assertLess(elapsed, 4.0, f'lock-order inversion stall observed ({elapsed:.2f}s)!')
+            self.assertEqual(admin.ci_gate_config(projs['proj'])['mode'], 'off')
+
+    def test_o_s2_envelope_multiline_and_textstream_reject_duplicates(self):
+        """o-s2-envelope-pins (X07, X08): duplicate JSON keys are rejected on BOTH the multi-line
+        whole-text pipe decoder (endpoint.py:4589, kills X07) AND the in-process non-descriptor
+        text-stream decoder in endpoint.main() (endpoint.py:4649, kills X08)."""
+        import contextlib
+        import io
+        from unittest.mock import patch
+
+        dup_cases = [
+            ('top-level', '{"project": "proj", "project": "proj", "actor": "a-1", "action": "show", "args": ["x"]}'),
+            ('nested-att', '{"project": "proj", "actor": "a-1", "action": "review", "args": ["x", "@attachment:0"], '
+                           '"attachments": {"0": {"flag": "--file", "text": "{}"}, "0": {"flag": "--file", "text": "{}"}}}'),
+            ('after-decode', '{"project": "proj", "\\u0070roject": "proj", "actor": "a-1", "action": "show", "args": ["x"]}'),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            root, _ = init_deployment(td, review_writes=True, projects=('proj',))
+            for label, single in dup_cases:
+                self.assertIsInstance(json.loads(single), dict)
+                # (1) Multi-line pipe envelope (line 1 is incomplete JSON -> forces whole-text parse, kills X07)
+                multiline = single.replace(', "', ',\n "') + '\n'
+                with self.subTest(boundary='multiline-pipe', case=label):
+                    proc = subprocess.run(
+                        [sys.executable, str(ROOT / 'endpoint.py'), '--root', str(root)],
+                        input=multiline, capture_output=True, text=True, timeout=30,
+                    )
+                    lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
+                    self.assertTrue(lines, proc.stderr)
+                    ans = json.loads(lines[-1])
+                    self.assertEqual(ans.get('returncode'), 2, ans)
+                    self.assertIn('duplicate', (ans.get('stderr') or '').lower(), ans)
+
+                # (2) In-process endpoint.main() with io.StringIO stdin (no fileno -> forces text-stream parse, kills X08)
+                with self.subTest(boundary='text-stream', case=label):
+                    out = io.StringIO()
+                    with patch.object(sys, 'argv', ['endpoint.py', '--root', str(root)]), \
+                            patch.object(sys, 'stdin', io.StringIO(single)), \
+                            contextlib.redirect_stdout(out):
+                        endpoint.main()
+                    lines = [ln for ln in out.getvalue().splitlines() if ln.strip()]
+                    self.assertTrue(lines, out.getvalue())
+                    ans = json.loads(lines[-1])
+                    self.assertEqual(ans.get('returncode'), 2, ans)
+                    self.assertIn('duplicate', (ans.get('stderr') or '').lower(), ans)
 
 
 if __name__ == '__main__':
