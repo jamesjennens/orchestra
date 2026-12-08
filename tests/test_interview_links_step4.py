@@ -158,6 +158,19 @@ class StepFourTests(GuestCase):
         self.assertEqual(200, status, later)
         self.assertIn('paused', [item['kind'] for item in later['notices']])
 
+    def test_my_work_includes_suspended_notices_only_with_interview_storage(self):
+        made = self.create(check_code=False)
+        self.start(made)
+        self.backend.interview_links_enabled = False
+        status, work = self.call('GET', '/v1/me/work', token=self.cora)
+        self.assertEqual(200, status, work)
+        self.assertEqual(['suspended'], [notice['kind'] for notice in work['interview_notices']])
+
+        with patch.object(self.backend, 'files_project', None):
+            status, work = self.call('GET', '/v1/me/work', token=self.cora)
+        self.assertEqual(200, status, work)
+        self.assertEqual([], work['interview_notices'])
+
     def test_view_address_budget_counts_valid_views_without_spending_another_address_slot(self):
         made = self.create(check_code=False)
         for _ in range(60):

@@ -18653,14 +18653,17 @@ class ApiHandler(BaseHTTPRequestHandler):
             waiting_on_you['snooze_journal_damaged_count'] = waiting_totals['journal_damaged_count']
         if waiting_warnings:
             waiting_on_you['snooze_journal_warnings'] = waiting_warnings
+        interview_notices = []
+        if getattr(self.backend, 'files_project', None) is not None:
+            interview_notices = interview_links.notices_for(
+                self.service, principal, self._interviews_folder,
+                enabled=self._interview_links_enabled(), limit=MAX_PAGE)
         return 200, {'assigned': self._task_views(assigned[:MAX_PAGE]),
                      'to_review': self._task_views(to_review[:MAX_PAGE]),
                      'to_review_note': (self.ME_WORK_PARTY_NOTE
                                         if self.service.approval_by_another_party else None),
                      'waiting_on_you': waiting_on_you,
-                     'interview_notices': interview_links.notices_for(
-                         self.service, principal, self._interviews_folder,
-                         enabled=self._interview_links_enabled(), limit=MAX_PAGE),
+                     'interview_notices': interview_notices,
                      'agents': agents, 'agent_prompts': prompts,
                      'truncated': truncated, 'unavailable': unavailable,
                      'generated_at': generated_at}
