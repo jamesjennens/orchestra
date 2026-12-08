@@ -6176,7 +6176,8 @@ class Service:
         """The enabled agent behind a carrier credential, for the caller who holds ``store.lock``."""
         self._refresh_authority(principal)
         agent = self.state['agents'].get(principal.agent_id) if principal.agent_id else None
-        if list(principal.scopes) != [NUDGES_SCOPE] or not isinstance(agent, dict) or not agent.get('enabled'):
+        if list(principal.scopes) != [NUDGES_SCOPE] or not isinstance(agent, dict) or not agent.get('enabled') \
+                or http_authority.is_interviewer_agent(agent):   # the live flag (kittrial-5bb.674 r2)
             raise forbidden('A carrier credential is required')
         return agent
 

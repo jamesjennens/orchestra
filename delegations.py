@@ -521,14 +521,15 @@ def coverage(state, project, items):
     """Each agent with a coordinator grant on record here: whether that grant is in effect (its
     issuer may still give it, kittrial-5bb.410) and which delegations in force cover it. An agent
     is ``covered`` only when both hold, since an acceptance needs both."""
-    from http_authority import grant_issuer_holds
+    from http_authority import _agent_is_interviewer, grant_issuer_holds
     grants = state.get('coordinator_grants') if isinstance(state, dict) else None
     grants = grants.get(project) if isinstance(grants, dict) else None
     grants = grants if isinstance(grants, dict) else {}
     in_force = [item['delegation'] for item in items if item.get('in_force') and item.get('delegation')]
     out = []
     for agent in sorted(grants):
-        effective = isinstance(grants[agent], dict) and grant_issuer_holds(state, project, grants[agent])
+        effective = isinstance(grants[agent], dict) and not _agent_is_interviewer(state, agent) \
+            and grant_issuer_holds(state, project, grants[agent])          # kittrial-5bb.674 r2: the live flag
         by = [d['decision'] for d in in_force
               if d['right'] == 'record-acceptance' and d['grantee'] in (agent, 'coordinator-grant')]
         out.append({'agent': agent, 'grant_in_effect': bool(effective), 'covered': bool(effective and by), 'by': by})

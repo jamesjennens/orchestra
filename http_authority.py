@@ -939,14 +939,27 @@ def credential_capabilities(state, credential, issuer, project_id):
                      | release_grant_capabilities(state, credential, project_id, held))
 
 
+def is_interviewer_agent(agent):
+    """Whether an agent record is live-flagged as an interviewer (kittrial-5bb.674)."""
+    return isinstance(agent, dict) and agent.get('interviews') is True
+
+
+def _agent_is_interviewer(state, agent_id):
+    agents = state.get('agents') if isinstance(state, dict) else None
+    return is_interviewer_agent(agents.get(agent_id) if isinstance(agents, dict) and agent_id else None)
+
+
 def coordinator_grant(state, project_id, agent_id):
     """The coordinator grant of one agent in one project, or None.
 
     Kept with the PROJECT, not on any credential (an agent's scopes sit on its credential,
     one list for all its projects, set by its own account): ``coordinator_grants[project]
     [agent] = {'granted_by', 'granted_at'}``, written by an owner of that project or a
-    superuser. A record of any other shape is no grant: the check fails closed.
+    superuser. A record of any other shape is no grant: the check fails closed. A stored grant of
+    an agent live-flagged as an interviewer is no grant either (kittrial-5bb.674 r2).
     """
+    if _agent_is_interviewer(state, agent_id):
+        return None
     grants = state.get('coordinator_grants')
     grant = (grants.get(project_id) or {}).get(agent_id) if isinstance(grants, dict) and \
         isinstance(grants.get(project_id), dict) else None
@@ -1036,8 +1049,11 @@ def release_grant(state, project_id, agent_id):
     Stored with the PROJECT beside ``coordinator_grants``:
     ``release_grants[project][agent] = {'granted_by', 'granted_at'}``. Only an owner
     (or a superuser) writes it, and a record of any other shape is no grant: the check
-    fails closed. It is not a credential scope and never appears on a worker credential.
+    fails closed. It is not a credential scope and never appears on a worker credential. A stored
+    grant of an agent live-flagged as an interviewer is no grant (kittrial-5bb.674 r2).
     """
+    if _agent_is_interviewer(state, agent_id):
+        return None
     grants = state.get('release_grants')
     grant = (grants.get(project_id) or {}).get(agent_id) if isinstance(grants, dict) and \
         isinstance(grants.get(project_id), dict) else None
@@ -1285,6 +1301,9 @@ def decide(state, request, *, now=None, allow_self_user=None):
             # whose scopes are EXACTLY ``nudges`` (kittrial-5bb.415); the lane and project checks
             # are the service's, on each record.
             agent = state.get('agents', {}).get(credential.get('agent_id')) if credential.get('agent_id') else None
+            if is_interviewer_agent(agent):
+                # kittrial-5bb.674 r2: the LIVE interviewer flag first, as for every other capability.
+                raise deny(403, 'forbidden', 'An interviewer agent carries no nudges')
             if list(credential.get('scopes') or []) != [NUDGES_SCOPE]:
                 raise deny(403, 'forbidden', 'A carrier credential holds exactly the nudges scope')
             if not isinstance(agent, dict) or not agent.get('enabled'):
@@ -1472,8 +1491,7 @@ SUSPEND_REASON = 'written or restored by another kit'
 def is_interviewer_credential(state, credential):
     """Whether ``credential`` belongs to a flagged interviewer agent (kittrial-5bb.674), read from the live state."""
     agent_id = credential.get('agent_id') if isinstance(credential, dict) else None
-    agent = (state.get('agents') or {}).get(agent_id) if agent_id else None
-    return isinstance(agent, dict) and agent.get('interviews') is True
+    return _agent_is_interviewer(state, agent_id)
 
 
 def is_fenced(credential):
