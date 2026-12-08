@@ -353,6 +353,9 @@ class StepFourTests(GuestCase):
         self.assertEqual('(restore)', record['revoked_by'])
         with self.store.lock:
             self.service.state['interview_links'] = restored['interview_links']
+        # Stacked on .592/.607 (kittrial-5bb.674 r2): the running service picks up the restored file as a new
+        # generation, and the restore revoked every session in it, so both people sign in again first.
+        self.cora, self.cody = self.session('cora', 'cora-password-1'), self.session('cody', 'cody-password-1')
         status, work = self.call('GET', '/v1/me/work', token=self.cora)
         self.assertEqual(200, status, work)
         self.assertEqual(['restore'], [notice['kind'] for notice in work['interview_notices']])
