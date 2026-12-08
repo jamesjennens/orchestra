@@ -822,3 +822,110 @@ print(json.dumps(admin.coordination_backup(root, project)))
         self.assertEqual(0, revised['returncode'], revised)
         self.assertNotEqual(0, accepted['returncode'], accepted)
         self.assertEqual(2, self.success('get', self.draft()['key'])['proposed']['revision'])
+
+    def _run_interface_apply(self, actor, body):
+        import admin
+        import contextlib
+
+        payload_file = self.root / f'apply-{body["operation_id"]}.json'
+        payload_file.write_text(json.dumps(body), encoding='utf-8')
+        out = io.StringIO()
+        argv = ['admin.py', '--root', str(self.root), 'interface-apply', PROGRAM,
+                '--actor', actor, '--file', str(payload_file)]
+        def fake_run_bd(root, project, args):
+            native = self.natives[project]
+            if args[:1] == ['--actor']:
+                native.actor, args = args[1], args[2:]
+            return native(args)
+
+        with patch.object(sys, 'argv', argv), \
+             patch.object(admin, 'run_bd', side_effect=fake_run_bd), \
+             contextlib.redirect_stdout(out):
+            admin.main()
+        return json.loads(out.getvalue())
+
+    def _seed_post_rollback_lineage(self):
+        rev1 = self.proposed()
+        del self.config[CONFIG]
+        self.write_config()
+
+        rev2_payload = self.draft(
+            operation='revise', operation_id='op-case-b-rev2', revision=2,
+            expected_sha256=rev1['sha256'],
+            compatibility={'rule': 'additive-within-major', 'change': 'initial'},
+            meaning='Operator superseding draft after staging removal',
+        )
+        rev2_payload.pop('acceptance_state', None)
+        rev2 = self._run_interface_apply(OPERATOR, rev2_payload)
+        self.assertEqual(2, rev2['revision'])
+
+        # Promote the staging coordinator to a configured operator so target-only would admit rev 2.
+        self.config['operators'].append(ACTOR)
+        self.write_config()
+        return rev2
+
+    def test_absent_setting_refuses_web_accept_across_lineage_case_b(self):
+        # Case B: rev 1 staged by staging coordinator; setting removed; rev 2 authored through
+        # operator route; staging coordinator later promoted; web accept of rev 2 is REFUSED.
+        rev2 = self._seed_post_rollback_lineage()
+        self.refused('accept', self.accept_body(rev2, operation_id='web-accept-case-b'),
+                     route='web', message='provenance')
+        read = self.success('get', rev2['key'], route='web')
+        self.assertEqual(2, read['proposed']['revision'])
+        self.assertEqual(rev2['sha256'], read['proposed']['sha256'])
+        self.assertIsNone(read['record'])
+
+    def test_absent_setting_case_c_refuses_web_accept_and_allows_interface_apply_escape_hatch(self):
+        # Case C: on the same lineage, web accept is REFUSED, while admin.py interface-apply
+        # by a configured operator ACCEPTS (the audited escape hatch).
+        rev2 = self._seed_post_rollback_lineage()
+        self.refused('accept', self.accept_body(rev2, operation_id='web-accept-case-c'),
+                     route='web', message='provenance')
+        accepted = self._run_interface_apply(OPERATOR, {
+            'schema_version': 1, 'operation': 'accept', 'operation_id': 'host-accept-case-c',
+            'key': rev2['key'], 'revision': rev2['revision'], 'record_sha256': rev2['sha256'],
+            'acceptance_state': 'accepted', 'acceptance': acceptance(),
+        })
+        self.assertEqual('accepted', accepted['state'])
+        self.assertEqual(3, accepted['revision'])
+        read = self.success('get', rev2['key'], route='web')
+        self.assertEqual('accepted', read['lifecycle'])
+        self.assertEqual(3, read['record']['revision'])
+        self.assertEqual(accepted['sha256'], read['record']['sha256'])
+        self.assertIsNone(read['proposed'])
+
+    def test_absent_setting_refuses_bound_target_and_unreadable_lineage_while_allowing_unrelated_lineage(self):
+        import interface_records
+
+        # 1) Bound target revision (rev 1) refused even after setting removed & coordinator promoted
+        staged = self.proposed()
+        del self.config[CONFIG]
+        self.config['operators'].append(ACTOR)
+        self.write_config()
+        self.refused('accept', self.accept_body(staged, operation_id='web-accept-bound-target'),
+                     route='web', message='provenance')
+
+        # 2) Unrelated lineage with no binding takes the ordinary web rule and succeeds
+        unrelated = self.draft(key='iface.unrelated.v1', operation_id='unrelated-op-draft')
+        record = interface_records.entry_record(unrelated, 1, 'draft')
+        kind = interface_records.KIND
+        native = self.natives[PROGRAM]
+        native.seed('unrelated-interface', labels=['interface', 'interface:draft', kind.key_label(record['key'])],
+                    status='closed')
+        native.add_comment('unrelated-interface', kind.entry_comment(record), OPERATOR)
+
+        # 3) Unreadable provenance directory fails closed even on the unrelated lineage
+        prov_dir = self.project_path / '.interface-ssh-provenance'
+        prov_dir.chmod(0o000)
+        try:
+            self.refused('accept', self.accept_body(record, key=unrelated['key'], operation_id='web-accept-unreadable'),
+                         route='web', message='provenance')
+        finally:
+            prov_dir.chmod(0o700)
+
+        # With provenance directory readable again, the unrelated lineage accepts normally via web
+        accepted = self.success(
+            'accept', self.accept_body(record, key=unrelated['key'], operation_id='web-accept-unrelated'),
+            route='web',
+        )
+        self.assertEqual(2, accepted['revision'])
