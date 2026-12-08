@@ -214,6 +214,42 @@ def init_deployment(tmp_dir, *, review_writes=False, projects=('proj',)):
     return root, proj_dirs
 
 
+def run_admin_cli(root, *argv, force_inprocess=False):
+    """Run ``admin.py --root <root> ...`` via subprocess on POSIX or in-process on Windows.
+
+    ``admin.root_path`` requires an absolute POSIX path, so Windows uses the same in-process
+    ``admin.root_path`` patch used by ``test_authority_changes`` / ``test_backup`` (r3 Windows CI addendum).
+    """
+    if os.name == 'posix' and not force_inprocess:
+        return subprocess.run(
+            [sys.executable, str(ROOT / 'admin.py'), '--root', str(root), *argv],
+            capture_output=True, text=True,
+        )
+    import contextlib
+    import io
+    from unittest.mock import patch
+    out, err = io.StringIO(), io.StringIO()
+    rc = 0
+    with patch.object(sys, 'argv', ['admin.py', '--root', str(root), *argv]), \
+            patch.object(admin, 'root_path', return_value=Path(root)), \
+            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        try:
+            admin.main()
+        except SystemExit as exc:
+            code = exc.code
+            if code in (None, 0):
+                rc = 0
+            elif isinstance(code, int):
+                rc = code
+            else:
+                err.write(str(code) + '\n')
+                rc = 1
+        except ValueError as exc:
+            err.write(f'ValueError: {exc}\n')
+            rc = 1
+    return subprocess.CompletedProcess(['admin.py', '--root', str(root), *argv], rc, out.getvalue(), err.getvalue())
+
+
 class TestReviewCiGateCore(unittest.TestCase):
     """Plan tests 1-6: head match, missing/non-green jobs, skipped release, request-changes, repo/workflow."""
 
@@ -622,23 +658,17 @@ class TestGateConfigConditionsAndParity(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, r'operator allowlist'):
                 admin.ci_gate_set(root, 'proja', 'required', 'random-worker',
                                   repository=REPO_SLUG, workflow='Tests', required_jobs=REQUIRED_JOBS)
-            # Valid set succeeds (via admin.py CLI subprocess too)
-            cli_set = subprocess.run(
-                [
-                    sys.executable, str(ROOT / 'admin.py'), '--root', str(root),
-                    'ci-gate', 'proja', 'set', '--mode', 'required',
-                    '--repository', REPO_SLUG, '--workflow', 'Tests',
-                    '--actor', OPERATOR,
-                ] + [arg for j in REQUIRED_JOBS for arg in ('--required-job', j)],
-                capture_output=True, text=True,
+            # Valid set succeeds (via admin.py CLI subprocess on POSIX, in-process root_path patch on Windows)
+            cli_set = run_admin_cli(
+                root, 'ci-gate', 'proja', 'set', '--mode', 'required',
+                '--repository', REPO_SLUG, '--workflow', 'Tests',
+                '--actor', OPERATOR,
+                *[arg for j in REQUIRED_JOBS for arg in ('--required-job', j)],
             )
             self.assertEqual(cli_set.returncode, 0, cli_set.stderr)
             written = json.loads(cli_set.stdout)
             self.assertEqual(written['mode'], 'required')
-            cli_show = subprocess.run(
-                [sys.executable, str(ROOT / 'admin.py'), '--root', str(root), 'ci-gate', 'proja', 'show'],
-                capture_output=True, text=True,
-            )
+            cli_show = run_admin_cli(root, 'ci-gate', 'proja', 'show')
             self.assertEqual(cli_show.returncode, 0, cli_show.stderr)
             self.assertEqual(json.loads(cli_show.stdout)['mode'], 'required')
             self.assertEqual(admin.ci_gate_config(projs['proja'])['mode'], 'required')
@@ -1075,11 +1105,10 @@ class TestReviewCiGateR2(unittest.TestCase):
             )
             admin.ci_gate_set(root, 'proj', 'off', op2)
 
-            # Simulate restart / fresh read from disk via subprocess `admin.py ci-gate proj show`
-            proc = subprocess.run(
-                [sys.executable, str(ROOT / 'admin.py'), '--root', str(root), 'ci-gate', 'proj', 'show'],
-                capture_output=True, text=True, check=True,
-            )
+            # Simulate restart / fresh read from disk via `admin.py ci-gate proj show`
+            # (subprocess on POSIX, in-process root_path patch on Windows)
+            proc = run_admin_cli(root, 'ci-gate', 'proj', 'show')
+            self.assertEqual(proc.returncode, 0, proc.stderr)
             shown = json.loads(proc.stdout)
             self.assertEqual(shown['mode'], 'off')
             self.assertEqual(shown['audit_records'], 2)
