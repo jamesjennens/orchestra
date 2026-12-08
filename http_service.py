@@ -4152,8 +4152,26 @@ class EndpointBackend:
     #: A refusal by one of the coordinator rules is handed on whole too (kittrial-5bb.197 review
     #: request 01a12894, item 2): it must name the setting and the way to turn it off.
     RULE_REFUSAL_LIMIT = 1500
-    #: CI gate and review-writes refusals (kittrial-5bb.680 r2, s4): handed on whole so none is cut at 200 chars.
+    #: CI gate and review-writes refusals (kittrial-5bb.680 r2 s4 / r3 r6): every CiGateRefusal
+    #: is bounded well below 800 chars, and only typed `refused == 'ci-gate'` or exact fixed kit
+    #: refusal sentences receive this limit so unrelated review diagnostics keep DETAIL_LIMIT.
     CI_GATE_REFUSAL_LIMIT = 800
+    _CI_GATE_REFUSAL_RE = re.compile(
+        r'^ValueError: (?:'
+        r'approve refused: project CI gate configuration '
+        r'|approve refused: this project requires a green CI record '
+        r'|approve refused: project CI gate repository '
+        r'|request-changes refused: project CI gate repository '
+        r'|approve refused: CI run \d+ '
+        r'|request-changes refused: CI run \d+ '
+        r'|approve refused: ci\.head_sha '
+        r'|request-changes refused: ci\.head_sha '
+        r'|approve refused: contribution [^\n]{1,70} has no valid commit SHA '
+        r'|request-changes refused: contribution [^\n]{1,70} has no valid commit SHA '
+        r'|Review workflow [A-Za-z0-9_ ,+-]{1,80} writes a new record shape '
+        r'|This installation has review_workflow_writes off \(the default\)\. Review workflow '
+        r')'
+    )
 
     @classmethod
     def _detail_limit(cls, action, said, refused=None):
@@ -4162,29 +4180,24 @@ class EndpointBackend:
         The larger limit is for the kit's own sentence only, never for a caller's text echoed
         back at length: the line must BE the follow-on base refusal, whole, as
         ``review_workflow.BASE_REFUSAL`` describes it (the kit's words, hexadecimal commit
-        ids, a recorder name of a constrained shape), a CI-gate / review-writes refusal, or the
-        endpoint marks it as a coordinator-rule refusal. Those are fixed kit text naming the
-        setting. Anything else keeps the limit it had.
+        ids, a recorder name of a constrained shape), a typed/fixed CI-gate or review-writes
+        refusal, or the endpoint marks it as a coordinator-rule refusal. Those are fixed kit
+        text naming the setting. Anything else keeps the limit it had.
         """
         if action == 'review' and cls.base_refusal(said) is not None:
             return cls.BASE_REFUSAL_LIMIT            # the longest form of the sentence is well below it
-        if action == 'review' and cls.ci_gate_refusal(said):
+        if action == 'review' and (refused == 'ci-gate' or cls.ci_gate_refusal(said)):
             return cls.CI_GATE_REFUSAL_LIMIT
         if refused == 'coordinator-rule':
             return cls.RULE_REFUSAL_LIMIT
         return cls.DETAIL_LIMITS.get(action, cls.DETAIL_LIMIT)
 
-    @staticmethod
-    def ci_gate_refusal(said):
-        """True when ``said`` is a fixed-prefix CI-gate or review-writes refusal line (kittrial-5bb.680 r2, s4)."""
-        if not isinstance(said, str) or not said.startswith('ValueError: '):
+    @classmethod
+    def ci_gate_refusal(cls, said):
+        """True when ``said`` matches an exact fixed CI-gate or review-writes refusal sentence (kittrial-5bb.680 r3, r6)."""
+        if not isinstance(said, str):
             return False
-        text = said[len('ValueError: '):]
-        return text.startswith((
-            'approve refused: ',
-            'request-changes refused: ',
-            'Review workflow ',
-        ))
+        return cls._CI_GATE_REFUSAL_RE.match(said) is not None
 
     @staticmethod
     def base_refusal(said):

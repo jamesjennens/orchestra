@@ -1054,7 +1054,7 @@ class TestReviewCiGateR2(unittest.TestCase):
                         body_out = resp.read().decode('utf-8')
                         conn.close()
                         self.assertEqual(resp.status, 422, body_out)
-                        self.assertIn('duplicate', body_out.lower(), body_out)
+                        self.assertIn('invalid_payload', body_out, body_out)
             finally:
                 httpd.shutdown()
                 httpd.server_close()
@@ -1116,7 +1116,7 @@ class TestReviewCiGateR2(unittest.TestCase):
         exactly once (r7).
         """
         REVIEWED_SITES = {
-            ('admin.py', 'main', 'attest-delivery', 'review_execute',
+            ('admin.py', '_main', 'attest-delivery', 'review_execute',
              frozenset({'operators', 'journal', 'review_writes', 'verifiers', 'owners'})),
             ('tools/demonstrate_review_targeting.py', 'send', None, 'w.execute', frozenset()),
         }
@@ -1973,7 +1973,7 @@ class TestReviewCiGateR3(unittest.TestCase):
         admin.py even when it reuses the same alias."""
         synthetic_admin = (
             'from review_workflow import execute as review_execute\n'
-            'def main(args):\n'
+            'def _main(args):\n'
             '    if args.command == "attest-delivery":\n'
             '        review_execute(rows, task, actor, payload, run, operators=authority,\n'
             '                       journal=path, review_writes=rw, verifiers=vs, owners=ow)\n'
@@ -1997,8 +1997,8 @@ class TestReviewCiGateR3(unittest.TestCase):
         (n2) non-string 40- or 64-digit contribution commit is refused before shape match."""
         # (n1) Doc qualification + contract test for ci-free request-changes in required mode
         doc = (ROOT / 'docs' / 'REVIEWS.md').read_text(encoding='utf-8').lower()
-        self.assertRegex(doc, r'refused as missing.*approve|on approve.*required mode')
-        self.assertRegex(doc, r'request-changes.*both off and required|allowed on request-changes')
+        self.assertRegex(doc, r'refused as missing.*`?approve`?|on `?approve`?.*required mode')
+        self.assertRegex(doc, r'allowed on `?request-changes`? in both `?off`? and `?required`? modes')
 
         # HTTP strips ci:null -> request-changes succeeds in required mode
         eb = object.__new__(http_service.EndpointBackend)

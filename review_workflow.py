@@ -423,6 +423,12 @@ def _valid_slug(slug):
     return owner not in ('.', '..') and repo not in ('.', '..')
 
 
+class CiGateRefusal(ValueError):
+    """Bounded canonical refusal from the per-project CI gate (kittrial-5bb.680 r3, r6)."""
+
+
+_LOCAL_REPO_LABEL_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$')
+
 _GITHUB_REMOTE_PREFIXES = (
     'https://github.com/',
     'http://github.com/',
@@ -433,21 +439,54 @@ _GITHUB_REMOTE_PREFIXES = (
 )
 
 
+def _clip_refusal_echo(value, limit=100):
+    """Bound any caller-controlled text echoed inside a CI-gate refusal (kittrial-5bb.680 r3, r6)."""
+    s = str(value)
+    return s if len(s) <= limit else s[:limit] + '...'
+
+
+def _summarize_ci_items(items, *, budget=260, item_limit=80):
+    """Format a bounded canonical list of CI job names / failures within ``budget`` chars."""
+    if not items:
+        return ''
+    full = ', '.join(items)
+    if len(full) <= budget:
+        return full
+    shown = []
+    used = 0
+    for item in items:
+        clipped = _clip_refusal_echo(item, item_limit)
+        sep = 2 if shown else 0
+        if shown and used + sep + len(clipped) > budget:
+            break
+        shown.append(clipped)
+        used += sep + len(clipped)
+    remaining = len(items) - len(shown)
+    if remaining > 0:
+        return f'{", ".join(shown)} (+{remaining} more)'
+    return ', '.join(shown)
+
+
 def _classify_contribution_repo(repo):
-    """Classify a contribution's repository field (kittrial-5bb.680 r2, m2).
+    """Positively classify a contribution's original repository value (kittrial-5bb.680 r3, r5).
 
     Returns:
-      - ``('slug', 'owner/repo')`` for recognized GitHub slug/remote URL forms (https/http/ssh/git@/git://,
-        case-insensitive host/scheme, optional single trailing slash and/or ``.git``);
-      - ``('local', label)`` for a bare local project label (no ``/``, ``:``, or ``@``);
-      - ``('ambiguous', raw)`` for a remote-shaped string that does not parse as a canonical GitHub slug.
+      - ``('slug', 'owner/repo')`` for canonical ``owner/repo`` slugs or recognized GitHub remote URLs
+        (https/http/ssh/git@/git://, case-insensitive host/scheme, at most one trailing ``/`` and/or
+        one ``.git`` suffix — never stripping a second trailing separator);
+      - ``('local', label)`` ONLY for a positively matched bare local project label (alphanumeric start,
+        ``[A-Za-z0-9._-]`` only, no ``..``, no slashes/backslashes/colons/at-signs/spaces);
+      - ``('ambiguous', display)`` for everything else (absent, empty, non-string, backslash paths,
+        malformed suffixes, or unrecognized remotes), which ``required`` mode refuses.
     """
     if not isinstance(repo, str):
-        return ('local', '')
+        return ('ambiguous', '<missing>' if repo is None else f'<{type(repo).__name__}>')
     s = repo.strip()
     if not s:
-        return ('local', '')
-    if '/' not in s and ':' not in s and '@' not in s:
+        return ('ambiguous', '<empty>')
+    if '\\' in s:
+        return ('ambiguous', s)
+    if _LOCAL_REPO_LABEL_RE.fullmatch(s) and '..' not in s:
         return ('local', s)
     candidate = s
     low = candidate.lower()
@@ -457,14 +496,12 @@ def _classify_contribution_repo(repo):
             candidate = candidate[len(prefix):]
             matched_prefix = True
             break
-    # Strip at most one trailing slash and optional .git suffix (either order: .git/ or .git)
+    # Strip at most one trailing slash, then at most one .git suffix (never a second slash or second .git)
     if candidate.endswith('/'):
         candidate = candidate[:-1]
     if candidate.lower().endswith('.git'):
         candidate = candidate[:-4]
-    if candidate.endswith('/'):
-        candidate = candidate[:-1]
-    if _valid_slug(candidate):
+    if not candidate.lower().endswith('.git') and _valid_slug(candidate):
         # Accept bare owner/repo (no scheme/colon/at) OR any explicitly matched GitHub remote prefix.
         if matched_prefix or (':' not in s and '@' not in s and '://' not in s):
             return ('slug', candidate)
@@ -548,25 +585,29 @@ def check_ci_gate(operation, payload, contribution, ci_gate):
 
     Shared by ``review_workflow.execute`` and ``http_service.InProcessBackend._review_add``.
     Fails closed when ``operation == 'approve'`` and ``ci_gate`` is missing, None, or damaged.
+    Every gate refusal raises ``CiGateRefusal`` (a ``ValueError`` subclass) with a provably
+    bounded message (<= 800 chars including ``ValueError: ``) that keeps the remedy and names
+    the gate repository before any bounded caller echo (r3, r5/r6/r9).
     """
     if operation not in ('approve', 'request-changes'):
         return
     ci = payload.get(CI_FIELD)
     has_ci = CI_FIELD in payload and ci is not None
     contrib = contribution if isinstance(contribution, dict) else {}
-    contrib_commit = str(contrib.get('commit') or '')
-    contrib_id = str(contrib.get('comment_id') or contrib.get('id') or '')
-    contrib_repo = str(contrib.get('repository') or '')
+    raw_commit = contrib.get('commit')
+    contrib_commit = raw_commit if isinstance(raw_commit, str) else ''
+    contrib_id = _clip_refusal_echo(contrib.get('comment_id') or contrib.get('id') or '', 64)
+    raw_repo = contrib.get('repository')
 
     if has_ci:
         _validate_write_ci(ci)
-        if not contrib_commit or not COMMIT_TEXT.fullmatch(contrib_commit):
-            raise ValueError(
+        if not isinstance(raw_commit, str) or not COMMIT_TEXT.fullmatch(raw_commit):
+            raise CiGateRefusal(
                 f'{operation} refused: contribution {contrib_id or "<unknown>"} has no valid commit SHA '
                 f'to bind ci.head_sha ({ci["head_sha"]}).'
             )
         if ci['head_sha'].lower() != contrib_commit.lower():
-            raise ValueError(
+            raise CiGateRefusal(
                 f'{operation} refused: ci.head_sha ({ci["head_sha"]}) does not match '
                 f'contribution {contrib_id} commit ({contrib_commit}); run CI on the exact delivered head.'
             )
@@ -579,12 +620,12 @@ def check_ci_gate(operation, payload, contribution, ci_gate):
             if 'url' in ci and isinstance(gate_repo, str) and gate_repo:
                 m = CI_URL_RE.fullmatch(ci['url'])
                 if m and m.group(1).lower() != gate_repo.lower():
-                    raise ValueError(
-                        f'request-changes refused: CI run {ci["run_id"]} repository ({m.group(1)}) '
-                        f'does not match project CI gate repository ({gate_repo}).'
+                    raise CiGateRefusal(
+                        f'request-changes refused: project CI gate repository ({gate_repo}) does not match '
+                        f'CI run {ci["run_id"]} repository ({_clip_refusal_echo(m.group(1), 100)}).'
                     )
             if 'workflow' in ci and isinstance(gate_wf, str) and gate_wf and ci['workflow'] != gate_wf:
-                raise ValueError(
+                raise CiGateRefusal(
                     f'request-changes refused: CI run {ci["run_id"]} workflow ({ci["workflow"]}) '
                     f'does not match required workflow ({gate_wf}).'
                 )
@@ -592,7 +633,7 @@ def check_ci_gate(operation, payload, contribution, ci_gate):
 
     # operation == 'approve' — G2 fail closed on missing/None/damaged gate
     if not isinstance(ci_gate, dict) or gate_mode not in ('off', 'required'):
-        raise ValueError(
+        raise CiGateRefusal(
             'approve refused: project CI gate configuration is unreadable or invalid; '
             'an operator must repair it before approvals can proceed.'
         )
@@ -607,15 +648,16 @@ def check_ci_gate(operation, payload, contribution, ci_gate):
             or any(not isinstance(j, str) or not j.strip() or len(j) > CI_JOB_NAME_MAX for j in req_jobs)
             or not _valid_slug(gate_repo)
             or not isinstance(gate_wf, str) or not gate_wf.strip() or len(gate_wf) > CI_WORKFLOW_MAX):
-        raise ValueError(
+        raise CiGateRefusal(
             'approve refused: project CI gate configuration is unreadable or invalid; '
             'an operator must repair it before approvals can proceed.'
         )
 
     if not has_ci:
-        raise ValueError(
+        shown_commit = _clip_refusal_echo(contrib_commit, 64) if contrib_commit else '<unknown>'
+        raise CiGateRefusal(
             f'approve refused: this project requires a green CI record '
-            f'(ci: {{run_id, head_sha, workflow, url, jobs}}) on delivered commit {contrib_commit}; '
+            f'(ci: {{run_id, head_sha, workflow, url, jobs}}) on delivered commit {shown_commit}; '
             f'update your client or payload to include the completed CI run.'
         )
 
@@ -623,25 +665,25 @@ def check_ci_gate(operation, payload, contribution, ci_gate):
     m = CI_URL_RE.fullmatch(url) if isinstance(url, str) else None
     got_repo = m.group(1) if m else '<missing>'
     if not m or got_repo.lower() != gate_repo.lower():
-        raise ValueError(
-            f'approve refused: CI run {ci["run_id"]} repository ({got_repo}) '
-            f'does not match project CI gate repository ({gate_repo}).'
+        raise CiGateRefusal(
+            f'approve refused: project CI gate repository ({gate_repo}) does not match '
+            f'CI run {ci["run_id"]} repository ({_clip_refusal_echo(got_repo, 100)}).'
         )
-    repo_kind, repo_val = _classify_contribution_repo(contrib_repo)
+    repo_kind, repo_val = _classify_contribution_repo(raw_repo)
     if repo_kind == 'slug' and repo_val.lower() != gate_repo.lower():
-        raise ValueError(
-            f'approve refused: contribution repository ({repo_val}) '
-            f'does not match project CI gate repository ({gate_repo}).'
+        raise CiGateRefusal(
+            f'approve refused: project CI gate repository ({gate_repo}) does not match '
+            f'contribution repository ({_clip_refusal_echo(repo_val, 100)}).'
         )
     if repo_kind == 'ambiguous':
-        raise ValueError(
-            f'approve refused: contribution repository ({repo_val}) is remote-shaped '
-            f'and does not match project CI gate repository ({gate_repo}).'
+        raise CiGateRefusal(
+            f'approve refused: project CI gate repository ({gate_repo}) does not match '
+            f'unsupported or missing contribution repository ({_clip_refusal_echo(repo_val, 100)}).'
         )
 
     got_wf = ci.get('workflow')
     if not isinstance(got_wf, str) or got_wf != gate_wf:
-        raise ValueError(
+        raise CiGateRefusal(
             f'approve refused: CI run {ci["run_id"]} workflow ({got_wf or "<missing>"}) '
             f'does not match required workflow ({gate_wf}).'
         )
@@ -649,18 +691,19 @@ def check_ci_gate(operation, payload, contribution, ci_gate):
     jobs = ci['jobs']
     missing = sorted(j for j in req_jobs if j not in jobs)
     if missing:
-        raise ValueError(
-            f'approve refused: CI run {ci["run_id"]} is missing required job(s): '
-            f'{", ".join(missing)}; all required jobs must succeed before approval.'
+        summary = _summarize_ci_items(missing, budget=260, item_limit=80)
+        raise CiGateRefusal(
+            f'approve refused: CI run {ci["run_id"]} is missing required job(s) ({len(missing)}): '
+            f'{summary}; all required jobs must succeed before approval.'
         )
     req_set = set(req_jobs)
     bad = [(j, jobs[j]) for j in sorted(req_set) if jobs[j] != 'success']
     bad.extend((j, c) for j, c in sorted(jobs.items()) if j not in req_set and c not in CI_EXTRA_ALLOWED)
     if bad:
-        detail = ', '.join(f'{j}={c}' for j, c in bad)
-        raise ValueError(
-            f'approve refused: CI run {ci["run_id"]} is not green on {ci["head_sha"]} ({detail}); '
-            f'approve requires all required jobs to succeed and no failing jobs.'
+        detail = _summarize_ci_items([f'{j}={c}' for j, c in bad], budget=260, item_limit=80)
+        raise CiGateRefusal(
+            f'approve refused: CI run {ci["run_id"]} is not green on {ci["head_sha"]} '
+            f'({len(bad)}: {detail}); approve requires all required jobs to succeed and no failing jobs.'
         )
 
 
