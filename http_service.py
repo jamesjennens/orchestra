@@ -3315,7 +3315,7 @@ class InProcessBackend:
     def deadline_snapshot(self, project_id, now, principal=None, *, waking=False, include_wakes=False):
         from review_state import next_actor
         from review_workflow import verdict_move_fields
-        from waits import _AuthorityResolver, _http_project_role_members, task_waits_recovering
+        from waits import _AuthorityResolver, _http_project_role_members, task_waits_recovering, unreadable_wait_reason
         from work import coordinator_plan_wait, deadline_attention, deadline_order, named_move
         from wake_delivery import task_move
         with self.service.store.lock:
@@ -3328,6 +3328,7 @@ class InProcessBackend:
 
             found = []
             candidates = []
+            unreadable = []
             for row in self._project_rows(project_id):
                 if row.get('status') == 'closed':
                     continue
@@ -3357,13 +3358,15 @@ class InProcessBackend:
                 except (ValueError, TypeError, KeyError):
                     checkpoint_data = {'current': None, 'invalid': True, 'history': []}
                 # kittrial-5bb.644 r5: H2a's per-task recovery. A damaged task is read tolerantly, its waits
-                # flagged 'waits-unreadable'; if even that raises it has no waits here. Either way the other
-                # tasks of the project keep their deadlines and wakes.
+                # flagged 'waits-unreadable', and the other tasks of the project keep their deadlines and wakes.
+                # r6: if even the tolerant read raises, the task gets NO inferred move, wake or deadline; it is
+                # reported, and every snapshot below is incomplete, so no pending offer of it is withdrawn.
                 try:
                     waits, episodes, _damaged = task_waits_recovering(row, project_id, now, authority, review=review,
                                                                       checkpoint_data=checkpoint_data)
                 except ValueError:
-                    waits, episodes = [], []
+                    unreadable.append({'task': str(row['id']), 'reason': unreadable_wait_reason(row, str(row['id']))})
+                    continue
                 plan = coordinator_plan_wait(waits, coordinator_allowed) if state == 'none' else None
                 if plan is not None:
                     role = 'coordinator'
@@ -3376,10 +3379,12 @@ class InProcessBackend:
                     item = deadline_attention(row, review, role, named, waits, authority, now, checkpoint_data)
                     if item:
                         found.append(item)
-            wake = {'items': candidates[:1000], 'complete': len(candidates) <= 1000}
+            reported = {'unreadable_tasks': unreadable} if unreadable else {}
+            wake = {'items': candidates[:1000], 'complete': len(candidates) <= 1000 and not unreadable, **reported}
             if waking:
                 return wake
-            return {'items': sorted(found, key=deadline_order)[:1000], 'complete': len(found) <= 1000,
+            return {'items': sorted(found, key=deadline_order)[:1000],
+                    'complete': len(found) <= 1000 and not unreadable, **reported,
                     **({'wake_candidates': wake} if include_wakes else {})}
 
     def wake_snapshot(self, project_id, now):
