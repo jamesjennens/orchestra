@@ -24,7 +24,12 @@ if str(ROOT) not in sys.path:
 
 import admin
 import briefing
-import endpoint
+try:
+    import endpoint
+except ModuleNotFoundError as _err:
+    if _err.name != 'fcntl':
+        raise
+    endpoint = None
 import http_service
 import recovery
 import review_workflow
@@ -819,6 +824,13 @@ class TestGateConfigConditionsAndParity(unittest.TestCase):
         """Condition G1 (preferred): InProcessBackend._review_add enforces .ci-gate.json."""
         with tempfile.TemporaryDirectory() as td:
             root, projs = init_deployment(td, review_writes=True, projects=('proj',))
+            dep_path = root / 'deployment.private.json'
+            dep_cfg = json.loads(dep_path.read_text(encoding='utf-8'))
+            dep_cfg['password'] = 'test-password'
+            dep_path.write_text(json.dumps(dep_cfg), encoding='utf-8')
+            os.chmod(dep_path, 0o600)
+            (projs['proj'] / '.beads').mkdir(exist_ok=True)
+            (projs['proj'] / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
             admin.ci_gate_set(
                 root, 'proj', 'required', OPERATOR,
                 repository=REPO_SLUG, workflow='Tests', required_jobs=REQUIRED_JOBS,
@@ -874,6 +886,619 @@ class TestGateConfigConditionsAndParity(unittest.TestCase):
         self.assertNotEqual(idx_void, -1, 'C1 pre-.680 void-record step missing from docs/REVIEWS.md')
         self.assertGreater(idx_void, idx_down)
         self.assertGreater(idx_replay, idx_void)
+
+
+class TestReviewCiGateR2(unittest.TestCase):
+    """Cross-platform r2 regression tests (ci1, m2, m3, m4, m6, s1, s2, s3, s4, s5, n1, n2)."""
+
+    def test_m2_repo_identity_normalization_and_ambiguous_remote_refusal(self):
+        """m2: normalize GitHub remote forms (https/http/ssh/git@/trailing slash/.git/case);
+        refuse ambiguous remote-shaped names in required mode; keep fallback for bare local names."""
+        gate = required_gate(repo='Owner-Org/Kittrial-Repo')
+        # Valid normalized GitHub forms that match gate repo -> accepted
+        matching_forms = [
+            'owner-org/kittrial-repo',
+            'https://github.com/owner-org/kittrial-repo/',
+            'HTTPS://GITHUB.COM/OWNER-ORG/KITTRIAL-REPO.git',
+            'https://github.com/owner-org/kittrial-repo.git/',
+            'ssh://git@github.com/owner-org/kittrial-repo.git',
+            'ssh://git@github.com/owner-org/kittrial-repo/',
+            'ssh://git@github.com:22/owner-org/kittrial-repo.git',
+            'git@github.com:owner-org/kittrial-repo/',
+            'git@github.com:owner-org/kittrial-repo.git',
+            'kittrial-local',  # bare local project label fallback
+        ]
+        for repo_form in matching_forms:
+            with self.subTest(matching=repo_form):
+                issue = ready_issue(repo=repo_form)
+                native = FakeNative(issue)
+                res = review_workflow.execute(
+                    [issue], TASK, REVIEWER, approve_payload(ci=green_ci(repo='owner-org/kittrial-repo')),
+                    native, operators=[OPERATOR], review_writes=True, ci_gate=gate,
+                )
+                self.assertEqual(res['review_state'], 'awaiting-integration')
+
+        # Mismatched normalized GitHub forms -> refused
+        mismatched_forms = [
+            'https://github.com/other-org/kittrial-repo/',
+            'HTTPS://GITHUB.COM/other-org/kittrial-repo.git',
+            'ssh://git@github.com/other-org/kittrial-repo',
+            'git@github.com:other-org/kittrial-repo/',
+        ]
+        for repo_form in mismatched_forms:
+            with self.subTest(mismatched=repo_form):
+                issue = ready_issue(repo=repo_form)
+                native = FakeNative(issue)
+                with self.assertRaisesRegex(ValueError, r'repository'):
+                    review_workflow.execute(
+                        [issue], TASK, REVIEWER, approve_payload(ci=green_ci(repo='owner-org/kittrial-repo')),
+                        native, operators=[OPERATOR], review_writes=True, ci_gate=gate,
+                    )
+                self.assertEqual(native.writes, [])
+
+        # Ambiguous / non-GitHub remote-shaped forms -> refused in required mode
+        ambiguous_forms = [
+            'https://gitlab.com/owner-org/kittrial-repo',
+            'https://github.com/owner-org/kittrial-repo/extra',
+            'ssh://git@example.com/owner-org/kittrial-repo.git',
+            'owner-org/kittrial-repo/sub',
+        ]
+        for repo_form in ambiguous_forms:
+            with self.subTest(ambiguous=repo_form):
+                issue = ready_issue(repo=repo_form)
+                native = FakeNative(issue)
+                with self.assertRaisesRegex(ValueError, r'repository'):
+                    review_workflow.execute(
+                        [issue], TASK, REVIEWER, approve_payload(ci=green_ci(repo='owner-org/kittrial-repo')),
+                        native, operators=[OPERATOR], review_writes=True, ci_gate=gate,
+                    )
+                self.assertEqual(native.writes, [])
+
+    def test_m3_duplicate_json_keys_refused_on_cli_and_http(self):
+        """m3: duplicate JSON keys in review attachments (work.py) and HTTP review bodies
+        (http_service.py) are rejected at the first JSON boundary before conversion to dict."""
+        import http.client
+        from unittest.mock import patch
+
+        # 1) CLI attachment raw JSON: duplicate top-level 'ci' and duplicate nested job key
+        bad_ci_json = json.dumps(green_ci(extra_jobs={'lint': 'failure'}))
+        good_ci_json = json.dumps(green_ci())
+        dup_top = (
+            '{"schema_version":1,"operation":"approve","operation_id":"op-dup-1",'
+            f'"task":"{TASK}","previous":"1","contribution":"1","summary":"ok",'
+            f'"ci":{bad_ci_json},"ci":{good_ci_json}}}'
+        )
+        dup_job = (
+            '{"schema_version":1,"operation":"approve","operation_id":"op-dup-2",'
+            f'"task":"{TASK}","previous":"1","contribution":"1","summary":"ok",'
+            f'"ci":{{"run_id":{RUN_ID},"head_sha":"{COMMIT_A}","workflow":"Tests",'
+            f'"url":"https://github.com/{REPO_SLUG}/actions/runs/{RUN_ID}",'
+            '"jobs":{"unit (ubuntu-latest, 3.10)":"failure","unit (ubuntu-latest, 3.10)":"success",'
+            '"unit (ubuntu-latest, 3.13)":"success","unit (windows-latest, 3.10)":"success",'
+            '"unit (windows-latest, 3.13)":"success"}}}'
+        )
+        with tempfile.TemporaryDirectory() as td:
+            proj = Path(td) / 'proj'
+            proj.mkdir()
+            for label, raw_text in (('dup-top-ci', dup_top), ('dup-nested-job', dup_job)):
+                with self.subTest(transport='cli', case=label):
+                    issue = ready_issue()
+                    native = FakeNative(issue)
+                    att = {'0': {'flag': '--file', 'text': raw_text}}
+                    with self.assertRaisesRegex(ValueError, r'duplicate'):
+                        work.execute(proj, REVIEWER, 'review', [TASK, '@attachment:0'], att, native,
+                                     operators=[OPERATOR], review_writes=True, ci_gate=required_gate())
+                    self.assertEqual(native.writes, [])
+
+        # 2) HTTP review body raw JSON: duplicate top-level 'ci' and duplicate nested job key -> 422
+        with tempfile.TemporaryDirectory() as td:
+            store = http_service.Store(Path(td) / 'http-state.json')
+            svc = http_service.Service(store)
+            backend = http_service.InProcessBackend(svc)
+            backend.review_workflow_writes = True
+            svc.bootstrap_superuser(store, 'admin', 'admin-password-123')
+            login_res = svc.login('admin', 'admin-password-123')
+            admin_tok = login_res['session_token']
+            admin_p = svc.authenticate(admin_tok)
+            svc.state.setdefault('projects', {})['proj'] = {'id': 'proj', 'name': 'Project', 'status': 'active'}
+            svc.state.setdefault('memberships', {}).setdefault('proj', {})[admin_p.user_id] = 'coordinator'
+            rev_tok = admin_tok
+            backend.state.setdefault('tasks', {})[TASK] = {
+                'id': TASK, 'project_id': 'proj', 'title': 't', 'status': 'open', 'assignee': AUTHOR, 'version': 1,
+            }
+            backend.state.setdefault('contributions', {})[TASK] = [{
+                'id': 'c-1', 'kind': 'contribution', 'task_id': TASK, 'actor': AUTHOR,
+                'commit': COMMIT_A, 'base_commit': BASE_SHA, 'repository': REPO_SLUG,
+                'summary': 'done', 'created_at': '2026-12-07T12:00:00Z',
+            }]
+            httpd = http_service.create_server(svc, backend, host='127.0.0.1', port=0)
+            import threading
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            try:
+                port = httpd.server_address[1]
+                for idx, (label, raw_body) in enumerate((
+                    ('dup-top-ci', (
+                        f'{{"operation":"approve","contribution":"c-1","summary":"ok",'
+                        f'"operation_id":"op-hdup-1","ci":{bad_ci_json},"ci":{good_ci_json}}}'
+                    )),
+                    ('dup-nested-job', (
+                        f'{{"operation":"approve","contribution":"c-1","summary":"ok",'
+                        f'"operation_id":"op-hdup-2","ci":{{"run_id":{RUN_ID},"head_sha":"{COMMIT_A}",'
+                        f'"workflow":"Tests","url":"https://github.com/{REPO_SLUG}/actions/runs/{RUN_ID}",'
+                        '"jobs":{"unit (ubuntu-latest, 3.10)":"failure","unit (ubuntu-latest, 3.10)":"success"}}}}'
+                    )),
+                )):
+                    with self.subTest(transport='http', case=label):
+                        conn = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+                        conn.request(
+                            'POST', f'/v1/projects/proj/tasks/{TASK}/reviews',
+                            body=raw_body.encode('utf-8'),
+                            headers={
+                                'Authorization': f'Bearer {rev_tok}',
+                                'Content-Type': 'application/json',
+                                'Idempotency-Key': f'idem-dup-key-{idx}',
+                            },
+                        )
+                        resp = conn.getresponse()
+                        body_out = resp.read().decode('utf-8')
+                        conn.close()
+                        self.assertEqual(resp.status, 422, body_out)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
+    def test_m4_ci_gate_audit_history_survives_transitions_and_restart(self):
+        """m4: every ci-gate set appends to an operator audit history surviving transitions,
+        switch to off, file deletion, and restart."""
+        with tempfile.TemporaryDirectory() as td:
+            op2 = 'operator-second'
+            root, projs = init_deployment(td, review_writes=True, projects=('proj',))
+            cfg = json.loads((root / 'deployment.private.json').read_text(encoding='utf-8'))
+            cfg['operators'] = [OPERATOR, op2]
+            (root / 'deployment.private.json').write_text(json.dumps(cfg), encoding='utf-8')
+
+            admin.ci_gate_set(
+                root, 'proj', 'required', OPERATOR,
+                repository=REPO_SLUG, workflow='Tests', required_jobs=REQUIRED_JOBS,
+            )
+            admin.ci_gate_set(root, 'proj', 'off', op2)
+
+            # Simulate restart / fresh read from disk via subprocess `admin.py ci-gate proj show`
+            proc = subprocess.run(
+                [sys.executable, str(ROOT / 'admin.py'), '--root', str(root), 'ci-gate', 'proj', 'show'],
+                capture_output=True, text=True, check=True,
+            )
+            shown = json.loads(proc.stdout)
+            self.assertEqual(shown['mode'], 'off')
+            self.assertEqual(shown['audit_records'], 2)
+            self.assertTrue(shown['audit_readable'])
+            history = admin.ci_gate_audit_history(root, project='proj')
+            self.assertEqual(len(history), 2)
+            self.assertEqual(history[0]['actor'], OPERATOR)
+            self.assertEqual(history[0]['previous_mode'], 'off')
+            self.assertEqual(history[0]['mode'], 'required')
+            self.assertEqual(history[0]['repository'], REPO_SLUG)
+            self.assertEqual(history[0]['workflow'], 'Tests')
+            self.assertEqual(history[0]['required_jobs'], REQUIRED_JOBS)
+            self.assertEqual(history[1]['actor'], op2)
+            self.assertEqual(history[1]['previous_mode'], 'required')
+            self.assertEqual(history[1]['mode'], 'off')
+
+            # Even if .ci-gate.json is deleted, the audit history in deployment.private.json survives!
+            (projs['proj'] / admin.CI_GATE_FILE).unlink()
+            history_after_del = admin.ci_gate_audit_history(root, project='proj')
+            self.assertEqual(len(history_after_del), 2)
+
+    def test_m6_omitted_ci_gate_fails_closed_and_repo_wide_ast_pin(self):
+        """m6: omitting ci_gate on review_workflow.execute refuses approve (even with journal=None);
+        repo-wide AST pin verifies EVERY production review_workflow.execute call passes ci_gate=
+        except the two reviewed exceptions (admin.py attest-delivery and tools/demonstrate_review_targeting.py)."""
+        # 1) Behavioral: omitted ci_gate with journal=None REFUSES approve (kills K5)
+        issue = ready_issue()
+        native = FakeNative(issue)
+        with self.assertRaisesRegex(ValueError, r'CI gate configuration is unreadable or invalid'):
+            review_workflow.execute(
+                [issue], TASK, REVIEWER, approve_payload(ci=green_ci()),
+                native, operators=[OPERATOR], review_writes=True,
+            )
+        self.assertEqual(native.writes, [])
+
+        # Also omitted ci_gate with journal=proj (even absent .ci-gate.json) refuses approve
+        with tempfile.TemporaryDirectory() as td:
+            proj = Path(td) / 'proj'
+            proj.mkdir()
+            with self.assertRaisesRegex(ValueError, r'CI gate configuration is unreadable or invalid'):
+                review_workflow.execute(
+                    [issue], TASK, REVIEWER, approve_payload(ci=green_ci()),
+                    native, operators=[OPERATOR], journal=proj, review_writes=True,
+                )
+            self.assertEqual(native.writes, [])
+
+        # 2) Repo-wide AST pin over ALL non-test Python files (kills K10)
+        REVIEWED_EXCEPTIONS = {
+            ('admin.py', 'review_execute'),
+            ('tools/demonstrate_review_targeting.py', 'w.execute'),
+        }
+        violations = []
+        found_work_calls = 0
+        for py in sorted(ROOT.rglob('*.py')):
+            rel = py.relative_to(ROOT).as_posix()
+            if rel.startswith('tests/') or any(part.startswith('.') for part in py.relative_to(ROOT).parts):
+                continue
+            tree = ast.parse(py.read_text(encoding='utf-8'), filename=rel)
+            direct_names = set()
+            mod_aliases = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for a in node.names:
+                        if a.name == 'review_workflow':
+                            mod_aliases.add(a.asname or a.name)
+                elif isinstance(node, ast.ImportFrom) and node.module == 'review_workflow':
+                    for a in node.names:
+                        if a.name == 'execute':
+                            direct_names.add(a.asname or a.name)
+            if not direct_names and not mod_aliases:
+                continue
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                callee = None
+                if isinstance(node.func, ast.Name) and node.func.id in direct_names:
+                    callee = node.func.id
+                elif (isinstance(node.func, ast.Attribute) and node.func.attr == 'execute'
+                      and isinstance(node.func.value, ast.Name) and node.func.value.id in mod_aliases):
+                    callee = f'{node.func.value.id}.execute'
+                if callee is None:
+                    continue
+                if rel == 'work.py':
+                    found_work_calls += 1
+                kws = {kw.arg for kw in node.keywords}
+                if 'ci_gate' not in kws and (rel, callee) not in REVIEWED_EXCEPTIONS:
+                    violations.append(f'{rel}:{node.lineno} {callee}(...) omits ci_gate=')
+        self.assertGreaterEqual(found_work_calls, 5)
+        self.assertEqual(violations, [], 'Unreviewed review_workflow.execute call(s) omit ci_gate=: ' + '; '.join(violations))
+
+    def test_s1_runbook_documents_one_way_emergency_downgrade(self):
+        """s1: docs/REVIEWS.md states the emergency downgrade+void+replay runbook is one-way,
+        what returns on upgrade back to .680, and what the operator must do."""
+        doc = (ROOT / 'docs' / 'REVIEWS.md').read_text(encoding='utf-8').lower()
+        self.assertIn('one-way', doc)
+        self.assertRegex(doc, r'upgrading back.*restores|restores.*voided')
+        self.assertRegex(doc, r'stay on the old binary|fork the chain')
+
+    def test_s2_build_backend_inprocess_non_enforcement_and_guarded_files_root(self):
+        """s2: build_backend(inprocess) does not enforce .ci-gate.json (stated in docs & help),
+        and when files_root IS configured, the guarded loader is always used (no bypass on symlinked dir)."""
+        doc = (ROOT / 'docs' / 'REVIEWS.md').read_text(encoding='utf-8').lower()
+        self.assertIn('does not enforce', doc)
+        hs_src = (ROOT / 'http_service.py').read_text(encoding='utf-8').lower()
+        self.assertIn('does not enforce', hs_src)
+
+        with tempfile.TemporaryDirectory() as td:
+            root, projs = init_deployment(td, review_writes=True, projects=('proj',))
+            dep_path = root / 'deployment.private.json'
+            dep_cfg = json.loads(dep_path.read_text(encoding='utf-8'))
+            dep_cfg['password'] = 'test-password'
+            dep_path.write_text(json.dumps(dep_cfg), encoding='utf-8')
+            os.chmod(dep_path, 0o600)
+            (projs['proj'] / '.beads').mkdir(exist_ok=True)
+            (projs['proj'] / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
+            admin.ci_gate_set(
+                root, 'proj', 'required', OPERATOR,
+                repository=REPO_SLUG, workflow='Tests', required_jobs=REQUIRED_JOBS,
+            )
+            store = http_service.Store(Path(td) / 'http-state.json')
+            svc = http_service.Service(store)
+            args = type('Args', (), {'backend': 'inprocess', 'actor_namespace': None})()
+            backend = http_service.build_backend(svc, args)
+            self.assertIsInstance(backend, http_service.InProcessBackend)
+            self.assertIsNone(backend.ci_gate_root)
+            self.assertIsNone(backend.files_root)
+
+            principal = http_service.Principal('u-rev', 'Reviewer', True, 'web', REVIEWER)
+            svc.state.setdefault('projects', {})['proj'] = {'id': 'proj', 'name': 'proj'}
+            backend.state.setdefault('tasks', {})[TASK] = {
+                'id': TASK, 'project_id': 'proj', 'title': 't', 'status': 'open', 'assignee': AUTHOR, 'version': 1,
+            }
+            backend.state.setdefault('contributions', {})[TASK] = [{
+                'id': 'c-1', 'kind': 'contribution', 'task_id': TASK, 'actor': AUTHOR,
+                'commit': COMMIT_A, 'base_commit': BASE_SHA, 'repository': REPO_SLUG,
+                'summary': 'done', 'created_at': '2026-12-07T12:00:00Z',
+            }]
+            # Exactly as build_backend constructs it: approve without ci is accepted (non-enforcement)
+            ans = backend._review_add(principal, 'proj', {
+                'task_id': TASK, 'operation': 'approve', 'contribution': 'c-1',
+                'summary': 'lgtm', 'operation_id': 'op-inproc-noenforce',
+            })
+            self.assertEqual(ans['review']['kind'], 'approve')
+
+            # When files_root IS configured with a symlinked project directory (no .ci-gate.json inside),
+            # the guarded loader MUST still be invoked and fail closed!
+            if os.name == 'posix':
+                real_dir = Path(td) / 'real-proj'
+                real_dir.mkdir()
+                froot = Path(td) / 'froot'
+                froot.mkdir()
+                (froot / 'proj').symlink_to(real_dir)
+                backend2 = http_service.InProcessBackend(svc)
+                backend2.files_root = froot
+                backend2.state['tasks'][TASK] = dict(backend.state['tasks'][TASK])
+                backend2.state['contributions'][TASK] = [dict(backend.state['contributions'][TASK][0])]
+                with self.assertRaises(http_service.HttpError) as ctx:
+                    backend2._review_add(principal, 'proj', {
+                        'task_id': TASK, 'operation': 'approve', 'contribution': 'c-1',
+                        'summary': 'lgtm', 'operation_id': 'op-inproc-sym',
+                    })
+                self.assertEqual(ctx.exception.status, 422)
+                self.assertIn('unreadable or invalid', str(ctx.exception))
+
+    def test_s3_inprocess_retry_compares_ci_field(self):
+        """s3: InProcessBackend exact-retry shortcut compares ci on approve and request-changes."""
+        with tempfile.TemporaryDirectory() as td:
+            store = http_service.Store(Path(td) / 'http-state.json')
+            svc = http_service.Service(store)
+            backend = http_service.InProcessBackend(svc)
+            backend.review_workflow_writes = True
+            principal = http_service.Principal('u-rev', 'Reviewer', True, 'web', REVIEWER)
+            svc.state.setdefault('projects', {})['proj'] = {'id': 'proj', 'name': 'proj'}
+            backend.state.setdefault('tasks', {})[TASK] = {
+                'id': TASK, 'project_id': 'proj', 'title': 't', 'status': 'open', 'assignee': AUTHOR, 'version': 1,
+            }
+            backend.state.setdefault('contributions', {})[TASK] = [{
+                'id': 'c-1', 'kind': 'contribution', 'task_id': TASK, 'actor': AUTHOR,
+                'commit': COMMIT_A, 'base_commit': BASE_SHA, 'repository': REPO_SLUG,
+                'summary': 'done', 'created_at': '2026-12-07T12:00:00Z',
+            }]
+
+            ci1 = green_ci(run_id=RUN_ID)
+            ci2 = green_ci(run_id=RUN_ID + 1)
+
+            # 1) request-changes with ci1, then exact retry (OK), then retry with ci2 (422)
+            r1 = backend._review_add(principal, 'proj', {
+                'task_id': TASK, 'operation': 'request-changes', 'contribution': 'c-1',
+                'summary': 'fix', 'items': [{'id': 'i1', 'text': 'fix it'}],
+                'operation_id': 'op-rc-retry', 'ci': ci1,
+            })
+            r1_again = backend._review_add(principal, 'proj', {
+                'task_id': TASK, 'operation': 'request-changes', 'contribution': 'c-1',
+                'summary': 'fix', 'items': [{'id': 'i1', 'text': 'fix it'}],
+                'operation_id': 'op-rc-retry', 'ci': ci1,
+            })
+            self.assertEqual(r1['review']['id'], r1_again['review']['id'])
+            with self.assertRaises(http_service.HttpError) as ctx:
+                backend._review_add(principal, 'proj', {
+                    'task_id': TASK, 'operation': 'request-changes', 'contribution': 'c-1',
+                    'summary': 'fix', 'items': [{'id': 'i1', 'text': 'fix it'}],
+                    'operation_id': 'op-rc-retry', 'ci': ci2,
+                })
+            self.assertEqual(ctx.exception.status, 422)
+            self.assertIn('different payload', str(ctx.exception))
+
+            # 2) approve with ci1 (with move_fields so shortcut runs), exact retry OK, different ci -> 422
+            backend.state['contributions'][TASK] = [backend.state['contributions'][TASK][0]]
+            a1 = backend._review_add(principal, 'proj', {
+                'task_id': TASK, 'operation': 'approve', 'contribution': 'c-1',
+                'summary': 'lgtm', 'operation_id': 'op-app-retry', 'ci': ci1,
+                'next_actor_id': AUTHOR,
+            })
+            a1_again = backend._review_add(principal, 'proj', {
+                'task_id': TASK, 'operation': 'approve', 'contribution': 'c-1',
+                'summary': 'lgtm', 'operation_id': 'op-app-retry', 'ci': ci1,
+                'next_actor_id': AUTHOR,
+            })
+            self.assertEqual(a1['review']['id'], a1_again['review']['id'])
+            with self.assertRaises(http_service.HttpError) as ctx:
+                backend._review_add(principal, 'proj', {
+                    'task_id': TASK, 'operation': 'approve', 'contribution': 'c-1',
+                    'summary': 'lgtm', 'operation_id': 'op-app-retry', 'ci': ci2,
+                    'next_actor_id': AUTHOR,
+                })
+            self.assertEqual(ctx.exception.status, 422)
+            self.assertIn('different payload', str(ctx.exception))
+
+    def test_s4_http_gate_refusals_not_truncated_at_200_chars(self):
+        """s4: none of the CI-gate or review-writes refusals are truncated at DETAIL_LIMIT=200."""
+        messages = [
+            (f'ValueError: approve refused: this project requires a green CI record '
+             f'(ci: {{run_id, head_sha, workflow, url, jobs}}) on delivered commit {COMMIT_A}; '
+             f'update your client or payload to include the completed CI run.'),
+            (f'ValueError: approve refused: ci.head_sha ({COMMIT_B}) does not match '
+             f'contribution 01a252fb-aae8-7020-8e2c-cc53deffe31e commit ({COMMIT_A}); '
+             f'run CI on the exact delivered head.'),
+            ('ValueError: approve refused: CI run 90000000001 is missing required job(s): '
+             + ', '.join(REQUIRED_JOBS)
+             + '; all required jobs must succeed before approval.'),
+            ('ValueError: ' + review_workflow.new_write_refusal({'operation': 'approve', 'ci': green_ci()})),
+        ]
+        for msg in messages:
+            with self.subTest(msg=msg[:50]):
+                self.assertGreater(len(msg), 200)
+                with self.assertRaises(http_service.HttpError) as ctx:
+                    http_service.EndpointBackend._checked(
+                        {'returncode': 2, 'stdout': '', 'stderr': msg + '\n'},
+                        action='review',
+                    )
+                self.assertEqual(ctx.exception.status, 422)
+                self.assertEqual(ctx.exception.detail, msg)
+
+    def test_s5_ci_gate_file_vanished_mid_read_returns_damaged(self):
+        """s5: a .ci-gate.json file that exists() at check time and raises FileNotFoundError on read
+        must return damaged, never off (kills K8)."""
+        from unittest.mock import patch
+        import regular_file
+        with tempfile.TemporaryDirectory() as td:
+            root, projs = init_deployment(td, review_writes=True, projects=('proj',))
+            dep_path = root / 'deployment.private.json'
+            dep_cfg = json.loads(dep_path.read_text(encoding='utf-8'))
+            dep_cfg['password'] = 'test-password'
+            dep_path.write_text(json.dumps(dep_cfg), encoding='utf-8')
+            os.chmod(dep_path, 0o600)
+            (projs['proj'] / '.beads').mkdir(exist_ok=True)
+            (projs['proj'] / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
+            admin.ci_gate_set(
+                root, 'proj', 'required', OPERATOR,
+                repository=REPO_SLUG, workflow='Tests', required_jobs=REQUIRED_JOBS,
+            )
+            with patch.object(regular_file, 'read_regular_text', side_effect=FileNotFoundError('vanished')):
+                got = admin.ci_gate_config(projs['proj'])
+            self.assertEqual(got.get('mode'), 'damaged')
+
+    def test_n1_cli_vs_http_ci_null_contract_both_modes(self):
+        """n1: document and verify CLI vs HTTP ci:null contract across off and required modes."""
+        doc = (ROOT / 'docs' / 'REVIEWS.md').read_text(encoding='utf-8').lower()
+        self.assertIn('ci: null', doc)
+        # CLI (work.execute) refuses explicit ci:null in BOTH off and required modes
+        with tempfile.TemporaryDirectory() as td:
+            proj = Path(td) / 'proj'
+            proj.mkdir()
+            raw_null = json.dumps(approve_payload(ci=None, include_ci_key=True))
+            for mode_name, gate in (('off', off_gate()), ('required', required_gate())):
+                with self.subTest(ingress='cli', mode=mode_name):
+                    issue = ready_issue()
+                    native = FakeNative(issue)
+                    att = {'0': {'flag': '--file', 'text': raw_null}}
+                    with self.assertRaisesRegex(ValueError, r'must be an object or absent, not null'):
+                        work.execute(proj, REVIEWER, 'review', [TASK, '@attachment:0'], att, native,
+                                     operators=[OPERATOR], review_writes=True, ci_gate=gate)
+                    self.assertEqual(native.writes, [])
+        # HTTP EndpointBackend._command strips ci:null -> accepted under off, refused under required
+        eb = object.__new__(http_service.EndpointBackend)
+        _, _, _, att = eb._command(
+            'reviews.add', None, 'proj',
+            {'schema_version': 1, 'task_id': TASK, 'operation': 'approve', 'contribution': '1',
+             'summary': 'ok', 'previous': '1', 'ci': None, 'operation_id': 'op-n1-http'},
+            'op-n1-http',
+        )
+        built = json.loads(att['0']['text'])
+        self.assertNotIn('ci', built)
+        # Under off mode -> succeeds
+        issue_off = ready_issue()
+        native_off = FakeNative(issue_off)
+        res = review_workflow.execute(
+            [issue_off], TASK, REVIEWER, built, native_off,
+            operators=[OPERATOR], review_writes=True, ci_gate=off_gate(),
+        )
+        self.assertEqual(res['review_state'], 'awaiting-integration')
+        # Under required mode -> refused as missing ci
+        issue_req = ready_issue()
+        native_req = FakeNative(issue_req)
+        with self.assertRaisesRegex(ValueError, r'requires a green CI record'):
+            review_workflow.execute(
+                [issue_req], TASK, REVIEWER, built, native_req,
+                operators=[OPERATOR], review_writes=True, ci_gate=required_gate(),
+            )
+        self.assertEqual(native_req.writes, [])
+
+    def test_n2_ci_bearing_verdict_requires_valid_contribution_head(self):
+        """n2: any ci-bearing approve or request-changes requires a valid contribution commit SHA."""
+        for op, pl in (('approve', approve_payload(ci=green_ci())), ('request-changes', rc_payload(ci=green_ci()))):
+            for bad_commit in ('', 'not-a-sha', 'abc123'):
+                with self.subTest(op=op, commit=bad_commit):
+                    with self.assertRaisesRegex(ValueError, r'commit|head'):
+                        review_workflow.check_ci_gate(
+                            op, pl, {'id': '1', 'commit': bad_commit, 'repository': REPO_SLUG}, off_gate(),
+                        )
+
+
+@unittest.skipUnless(os.name == 'posix' and endpoint is not None, 'endpoint and fcntl locks require POSIX')
+class TestReviewCiGateR2Posix(unittest.TestCase):
+    """POSIX-only r2 tests requiring endpoint.py and fcntl coordination locks (m1, m5)."""
+
+    def test_m1_ci_gate_set_waits_for_held_project_coordination_lock(self):
+        """m1: admin.py ci-gate set takes the project's .coordination.lock and waits while a
+        verdict write holds it, then later reads see the committed policy."""
+        import fcntl
+        import time
+        with tempfile.TemporaryDirectory() as td:
+            root, projs = init_deployment(td, review_writes=True, projects=('proj',))
+            lock_path = projs['proj'] / '.coordination.lock'
+            with lock_path.open('a') as lock_file:
+                fcntl.flock(lock_file, fcntl.LOCK_EX)
+                proc = subprocess.Popen(
+                    [
+                        sys.executable, str(ROOT / 'admin.py'), '--root', str(root),
+                        'ci-gate', 'proj', 'set', '--mode', 'required',
+                        '--repository', REPO_SLUG, '--workflow', 'Tests',
+                        '--required-job', REQUIRED_JOBS[0], '--actor', OPERATOR,
+                    ],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                )
+                try:
+                    time.sleep(0.35)
+                    self.assertIsNone(
+                        proc.poll(),
+                        f'ci-gate set completed while .coordination.lock was exclusively held! '
+                        f'rc={proc.returncode} out={proc.stdout.read()} err={proc.stderr.read()}',
+                    )
+                finally:
+                    fcntl.flock(lock_file, fcntl.LOCK_UN)
+                out, err = proc.communicate(timeout=15)
+                self.assertEqual(proc.returncode, 0, out + err)
+            got = admin.ci_gate_config(projs['proj'])
+            self.assertEqual(got['mode'], 'required')
+            self.assertEqual(got['required_jobs'], [REQUIRED_JOBS[0]])
+
+    def test_m5_endpoint_execute_reads_ci_gate_and_fails_closed(self):
+        """m5: exercise endpoint.execute (endpoint.py:2045) for approve against a required
+        .ci-gate.json and a damaged .ci-gate.json (kills mutant K6)."""
+        from unittest.mock import patch
+        import native as native_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root, projs = init_deployment(td, review_writes=True, projects=('proj',))
+            dep_path = root / 'deployment.private.json'
+            dep_cfg = json.loads(dep_path.read_text(encoding='utf-8'))
+            dep_cfg['password'] = 'test-password'
+            dep_path.write_text(json.dumps(dep_cfg), encoding='utf-8')
+            os.chmod(dep_path, 0o600)
+            (projs['proj'] / '.beads').mkdir(exist_ok=True)
+            (projs['proj'] / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
+            admin.ci_gate_set(
+                root, 'proj', 'required', OPERATOR,
+                repository=REPO_SLUG, workflow='Tests', required_jobs=REQUIRED_JOBS,
+            )
+
+            def run_endpoint_approve(payload):
+                issue = ready_issue()
+                writes = []
+
+                def fake_native_run(argv, env):
+                    # argv has native prefix; inspect subcommand tail
+                    if 'export' in argv and '--all' in argv:
+                        return json.dumps(issue) + '\n'
+                    if 'comments' in argv and 'add' in argv:
+                        writes.append(list(argv))
+                        return json.dumps({'id': '2'}) + '\n'
+                    raise AssertionError(f'Unexpected native argv: {argv}')
+
+                att = {'0': {'flag': '--file', 'text': json.dumps(payload)}}
+                req = {
+                    'project': 'proj',
+                    'actor': REVIEWER,
+                    'action': 'review',
+                    'args': [TASK, '@attachment:0'],
+                    'attachments': att,
+                }
+                with patch.object(native_mod, 'run', side_effect=fake_native_run), \
+                        patch.object(native_mod, 'argv', side_effect=lambda r, p, a, sub: ['bd'] + list(sub)), \
+                        patch.object(endpoint, 'environment', return_value={}):
+                    res = endpoint.execute(root, req)
+                return res, writes
+
+            # 1) Required gate, approve WITHOUT ci -> refused, 0 writes (kills K6!)
+            with self.assertRaisesRegex(ValueError, r'requires a green CI record'):
+                run_endpoint_approve(approve_payload())
+
+            # 2) Required gate, approve WITH green ci -> succeeds, 1 write
+            res, writes = run_endpoint_approve(approve_payload(ci=green_ci()))
+            self.assertEqual(res['returncode'], 0)
+            self.assertEqual(len(writes), 1)
+
+            # 3) Damaged .ci-gate.json, approve WITH green ci -> refused, 0 writes (kills K6!)
+            (projs['proj'] / admin.CI_GATE_FILE).write_text('{not json', encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, r'unreadable or invalid'):
+                run_endpoint_approve(approve_payload(ci=green_ci()))
 
 
 if __name__ == '__main__':
