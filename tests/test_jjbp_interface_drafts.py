@@ -34,7 +34,7 @@ class JJBPInterfaceDrafts(unittest.TestCase):
 
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name)
+        self.root = Path(directory.name).resolve()
         self.wrapper = self.root / 'staging_endpoint.py'
         self.wrapper.touch()
         self.other_wrapper = self.root / 'other' / self.wrapper.name
@@ -275,6 +275,15 @@ class JJBPInterfaceDrafts(unittest.TestCase):
                  patch.object(sys, 'argv', [str(self.wrapper)]):
                 self.assertIsNone(admitted(self.root, self.project_path, self.wrapper, PROGRAM, ACTOR,
                                            PRINCIPAL, frozenset((PROGRAM, AREA))))
+        symlink_wrapper = self.root / 'staging-launch.py'
+        symlink_wrapper.symlink_to(self.wrapper)
+        with self.subTest(program=str(symlink_wrapper)), \
+             patch.object(sys.modules['__main__'], '__file__', str(symlink_wrapper), create=True), \
+             patch.object(sys, 'argv', [str(symlink_wrapper)]):
+            result = admitted(self.root, self.project_path, self.wrapper, PROGRAM, ACTOR,
+                              PRINCIPAL, frozenset((PROGRAM, AREA)))
+            self.assertIsNotNone(result)
+            self.assertEqual(str(self.wrapper), result['wrapper'])
 
     def test_private_dispatch_checks_the_running_wrapper_before_writer_dispatch(self):
         request = {'project': PROGRAM, 'actor': ACTOR, 'action': 'interface', 'args': ['propose']}
@@ -929,3 +938,21 @@ print(json.dumps(admin.coordination_backup(root, project)))
             route='web',
         )
         self.assertEqual(2, accepted['revision'])
+
+    def test_outer_operation_id_retry_after_sidecar_deletion_is_refused_not_replayed(self):
+        # agyim NOTE 1 (M-A3): outer request['operation_id'] must not bypass effect()/writer.begin()
+        # via guarded_write's replay cache after a provenance sidecar is deleted.
+        outer = {'operation_id': 'outer-op-sidecar-deleted'}
+        draft = self.success('propose', self.draft(), request_fields=outer)
+        self.assertEqual(1, draft['revision'])
+        evidence = self.evidence_file()
+        self.assertTrue(evidence.is_file())
+        evidence.unlink()
+
+        response = self.refused(
+            'propose', self.draft(), request_fields=outer,
+            message='existing draft cannot acquire staging provenance',
+        )
+        self.assertEqual(2, response['returncode'])
+        self.assertFalse(evidence.exists())
+        self.refused('accept', self.accept_body(draft), route='web', message='provenance')

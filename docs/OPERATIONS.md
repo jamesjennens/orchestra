@@ -3763,9 +3763,11 @@ Each draft has a host-private, signed binding under
 author and comment, revision and hash. Staging web acceptance requires an
 enabled route and the complete matching binding. Turning the route off
 blocks staging proposals, revisions and acceptance under the staging authority.
-Existing drafts stay readable. With the setting absent, a retained binding
-blocks staging acceptance. Drafts without a binding use the ordinary author
-standing rule. When the route is configured, incomplete, missing or edited
+Existing drafts stay readable. With the setting absent, a retained binding on
+any revision from 1 to the target in a draft lineage blocks web acceptance for
+that lineage; a configured operator may still accept via `admin.py
+interface-apply` after a rollback. Lineages without a binding use the ordinary
+author standing rule. When the route is configured, incomplete, missing or edited
 evidence blocks this proposer from web acceptance. Retry an
 uncertain staging write using the same operation ID and content. An operator
 must reconcile the lineage when another author has written its current draft
