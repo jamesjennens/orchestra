@@ -80,6 +80,28 @@ _ROLE_RE = re.compile(r'\b(coordinator|reviewer|user)\b', re.IGNORECASE)
 _REVIEW_VERDICT_OPS = frozenset(('approve', 'request-changes', 'decline'))
 _HOLDER_DELIVERY_OPS = frozenset(('contribute', 'respond'))
 
+# kittrial-5bb.644 G1: a task in one of these statuses has no open wait and no silent lane (its
+# trailing episodes end at closed_at or updated_at). The installation may replace the list through
+# ``terminal_statuses`` in .escalation-config.json; 'closed' is always included.
+TERMINAL_STATUSES = ('closed', 'done', 'deferred', 'cancelled', 'tombstone')
+# kittrial-5bb.644 G3: an open wait older than this, or one whose start does not parse, leaves
+# 'items' for the 'stale' group (shown by default, oldest first).
+STALE_DAYS = 14
+MAX_AGE_HOURS_MIN = 1
+MAX_AGE_HOURS_MAX = 8760
+# kittrial-5bb.644 G4: the exact label token that opts a task out of open waits and silent lanes.
+NO_WAIT_LABEL = 'no-wait'
+# kittrial-5bb.644 E: a holder's free-text question marker, on the FIRST line of a comment only.
+# Addressed form: 'Question(s) for/to [the] <role or session id>:'; bare form: 'Question(s):' or 'Q:',
+# which addresses the coordinator. Case-insensitive; the colon is required.
+_QUESTION_ADDRESSED_RE = re.compile(
+    r'^[ \t]*(?:Question|Questions|Q)[ \t]+(?:for|to)[ \t]+(?:the[ \t]+)?'
+    r'(coordinator|reviewer|user|session-[A-Za-z0-9-]{8,})[ \t]*:',
+    re.IGNORECASE,
+)
+_QUESTION_BARE_RE = re.compile(r'^[ \t]*(?:Question|Questions|Q)[ \t]*:', re.IGNORECASE)
+_HISTORICALLY_DAMAGED = 'review_history_damaged'
+
 # Reserved prefixes that are never answers to a wait (even if allow_reserved=True).
 _NON_ANSWER_PREFIXES = (
     'Kind: lane-state-v1',
@@ -131,6 +153,75 @@ def _parse_review_payload(text):
     except ValueError:
         return None
     return payload if isinstance(payload, dict) else None
+
+
+def unreadable_wait_reason(row, task):
+    """``waits_unreadable_reason`` for a task whose waits could not be read strictly (kittrial-5bb.588 r7).
+
+    Moved here from lanes.py (kittrial-5bb.644 H2a) so the waiting list and the lanes board share it;
+    the text is unchanged. '<task> comment <cid>: created_at is not ISO-8601' for the first comment whose
+    ``created_at`` does not parse (as activity.parse_moment reads it), else '<task>: waits could not be
+    read'. One printable line of at most WAITS_UNREADABLE_REASON_LIMIT characters; the task and comment
+    ids are data, so they are made printable and clipped, and the unreadable value itself is never included.
+    """
+    from activity import parse_moment as activity_moment
+    from lanes import WAITS_UNREADABLE_REASON_LIMIT
+
+    def printable(value, limit):
+        return ''.join(ch if ch.isprintable() else '?' for ch in str(value))[:limit]
+    comment_id = None
+    for comment in row.get('comments') or []:
+        if not isinstance(comment, dict):
+            continue
+        try:
+            activity_moment(comment.get('created_at'), 'created_at')
+        except (ValueError, TypeError):
+            comment_id = comment.get('id')
+            break
+    name = printable(task, 96)
+    if comment_id is None:
+        reason = '%s: waits could not be read' % name
+    else:
+        reason = '%s comment %s: created_at is not ISO-8601' % (name, printable(comment_id, 96))
+    return reason[:WAITS_UNREADABLE_REASON_LIMIT]
+
+
+def question_marker_target(text):
+    """The ``waiting_on`` target of a first-line question marker in ``text``, else None (kittrial-5bb.644 E).
+
+    Addressed form 'Question(s) for/to [the] <coordinator|reviewer|user|session-id>:' addresses that
+    role or session; the bare 'Question(s):' / 'Q:' addresses the coordinator. Only the first line is
+    examined, so a marker mentioned in the middle of a body is prose, not a question.
+    """
+    if not isinstance(text, str) or not text.strip():
+        return None
+    first = text.split('\n', 1)[0]
+    found = _QUESTION_ADDRESSED_RE.match(first)
+    if found is None:
+        if _QUESTION_BARE_RE.match(first) is None:
+            return None
+        return 'coordinator'
+    return found.group(1).lower()
+
+
+def _holder_question(comment, holder):
+    """``(target, created_at)`` when ``comment`` is a question marker written by the holder, else None.
+
+    A verdict body is never a question (the verdict grammar wins), and neither is a reserved record.
+    """
+    from briefing import same_activity_actor
+    if not isinstance(comment, dict) or not same_activity_actor(comment.get('author'), holder):
+        return None
+    body = comment.get('text')
+    if not isinstance(body, str):
+        return None
+    target = question_marker_target(body)
+    if target is None or is_verdict_body(body):
+        return None
+    from reserved_comments import reserved_match
+    if reserved_match(body) is not None:
+        return None
+    return target, comment.get('created_at')
 
 
 def is_verdict_body(text):
@@ -404,7 +495,14 @@ class _AuthorityResolver:
         return empty
 
     def caller_roles(self, actor):
-        """Roles ('coordinator', 'reviewer', 'user') currently held by ``actor`` in this project."""
+        """Roles ('coordinator', 'reviewer', 'user') whose AUTHORITY ``actor`` holds in this project.
+
+        This is the broad verdict-authority reading (:meth:`matches`): a listed operator, an
+        approve-capability holder and a membership coordinator all count. kittrial-5bb.644 F2 keeps
+        it for snooze party membership (``wait_snooze.is_waited_on_party``) and for ``scope=own``;
+        the ``--on-me`` visibility of the waiting list must use :meth:`is_addressee` instead, which
+        consults no operator fallback.
+        """
         roles = set()
         if self.matches(actor, 'coordinator'):
             roles.add('coordinator')
@@ -413,6 +511,76 @@ class _AuthorityResolver:
         if self.matches(actor, 'user'):
             roles.add('user')
         return frozenset(roles)
+
+    def _http_reviewer_addressee(self, author):
+        """HTTP reviewer ADDRESSEE set (kittrial-5bb.644 F2): owner members and owner-owned agents.
+
+        Enabled agents whose owner account holds 'owner' in this project are reviewer addressees
+        through that account. Membership coordinators and approve-capability-only holders are NOT
+        reviewer addressees; a named pending reviewer is one through ``pending_reviewers``.
+        """
+        if not isinstance(author, str) or not author.strip():
+            return False
+        users = self.authority_state.get('users') or {}
+        agents = self.authority_state.get('agents') or {}
+        members = (self.authority_state.get('memberships') or {}).get(self.project) or {}
+        user = users.get(author)
+        if isinstance(user, dict):
+            return not user.get('disabled') and members.get(author) == 'owner'
+        agent_id = author.split('/', 1)[0]
+        agent = agents.get(agent_id)
+        if not isinstance(agent, dict) or not agent.get('enabled'):
+            return False
+        if self.project not in (agent.get('projects') or []):
+            return False
+        account = agent.get('owner')
+        owner_user = users.get(account)
+        return isinstance(owner_user, dict) and not owner_user.get('disabled') and members.get(account) == 'owner'
+
+    def is_addressee(self, actor, target, holder=None, pending_reviewers=()):
+        """Exact addressee test for ``--on-me`` visibility (kittrial-5bb.644 F2).
+
+        Unlike :meth:`matches` this consults NO listed-operator fallback and NO approve-capability
+        path: 'coordinator' is current coordinator authority (``comment_author_allowed``);
+        'reviewer' is a named pending reviewer of that task or, on HTTP, the reviewer addressee set
+        (owner members, owner-owned agents); 'user' is the HTTP project owner, the waiting lane's
+        agent-owner, or the SSH ``lane_owners`` principal mapping; any other target is the exact
+        actor. No caller loses verdict authority: :meth:`matches` is unchanged.
+        """
+        from briefing import same_activity_actor, comment_author_allowed
+        from lane_state import ROLES
+        if not isinstance(actor, str) or not actor.strip() or not isinstance(target, str) or not target.strip():
+            return False
+        if target not in ROLES:
+            return same_activity_actor(actor, target)
+        if target == 'coordinator':
+            return comment_author_allowed(actor, self.operators, self.owners, self.authority_state, self.project)
+        if target == 'reviewer':
+            for reviewer in pending_reviewers or ():
+                if same_activity_actor(actor, reviewer):
+                    return True
+            if self.authority_state is not None and self.project:
+                return self._http_reviewer_addressee(actor)
+            return False
+        if target == 'user':
+            if self.authority_state is not None and self.project:
+                users = self.authority_state.get('users') or {}
+                members = (self.authority_state.get('memberships') or {}).get(self.project) or {}
+                user = users.get(actor)
+                if isinstance(user, dict) and not user.get('disabled'):
+                    if members.get(actor) == 'owner':
+                        return True
+                    agent_owner = _http_agent_owner(holder, self.authority_state)
+                    if agent_owner and actor == agent_owner and actor in members:
+                        return True
+            if holder:
+                mapped, fell_back = resolve_ssh_lane_owner(holder, self.owners, self.lane_owners, self.operators)
+                if not fell_back:
+                    author_principal = self.owners.get(actor)
+                    if author_principal and author_principal in mapped:
+                        return True
+            return False
+        return False
 
     def caller_owns_lane(self, caller, holder):
         """True if ``caller`` is the owning human of ``holder`` (HTTP agent owner or SSH lane_owners)."""
@@ -595,7 +763,12 @@ def _find_checkpoint_verdict(full, state, origin_hist_idx, origin_comment, holde
 
     Uses ``briefing.checkpoint_selection`` / ``newer_selection`` + ``qualifying_other_comments``
     so out-of-order native comments AND backdated late arrivals are seen identically to ``whose_move``.
+
+    ``full`` is None in the tolerant walk (kittrial-5bb.644 H2a): no snapshot was built for a row
+    whose history does not parse strictly, so no verdict can be matched and None is returned.
     """
+    if full is None:
+        return None
     from briefing import checkpoint_selection, qualifying_other_comments
     sel_origin = checkpoint_selection(full, state, origin_hist_idx, origin_comment, sel_cache)[2][1]
     if before_hist_idx is not None and before_comment is not None:
@@ -622,6 +795,31 @@ def _find_checkpoint_verdict(full, state, origin_hist_idx, origin_comment, holde
     return matches[0]
 
 
+def _holder_delivery_comments(row, holder):
+    """``[(comment id, created_at)]`` of the holder's own contribution-review-v1 contribute/respond
+    comments (kittrial-waits.py:44-46 parity), in native order; ``created_at`` is None when it does
+    not parse."""
+    from briefing import same_activity_actor
+    out = []
+    for comment in row.get('comments') or []:
+        if not isinstance(comment, dict):
+            continue
+        if not same_activity_actor(comment.get('author'), holder):
+            continue
+        payload = _parse_review_payload(comment.get('text') or '')
+        if payload is not None and payload.get('operation') in _HOLDER_DELIVERY_OPS:
+            cid = str(comment.get('id') or '')
+            if cid:
+                out.append((cid, _parse_moment(comment.get('created_at'))))
+    return out
+
+
+def _holder_delivered(row, holder):
+    """True when the holder authored a contribution-review-v1 contribute or respond record
+    (kittrial-5bb.644 H2b: the guard on the damaged-history wait)."""
+    return bool(_holder_delivery_comments(row, holder))
+
+
 def _holder_delivery_origin(row, holder, review):
     """Anchor for Source 3 ``delivery-awaiting-review``: newest holder contribute/respond timestamp."""
     from briefing import same_activity_actor
@@ -633,17 +831,7 @@ def _holder_delivery_origin(row, holder, review):
     if (isinstance(last_response, dict) and last_response.get('comment_id')
             and same_activity_actor(last_response.get('author'), holder)):
         candidates.append((str(last_response['comment_id']), _parse_moment(last_response.get('timestamp'))))
-    # Also scan holder's own contribution-review-v1 contribute/respond comments (kittrial-waits.py:44-46 parity)
-    for comment in row.get('comments') or []:
-        if not isinstance(comment, dict):
-            continue
-        if not same_activity_actor(comment.get('author'), holder):
-            continue
-        payload = _parse_review_payload(comment.get('text') or '')
-        if payload is not None and payload.get('operation') in _HOLDER_DELIVERY_OPS:
-            cid = str(comment.get('id') or '')
-            if cid:
-                candidates.append((cid, _parse_moment(comment.get('created_at'))))
+    candidates.extend(_holder_delivery_comments(row, holder))
     valid = [(cid, dt) for cid, dt in candidates if dt is not None]
     if valid:
         best_cid, best_dt = max(valid, key=lambda pair: (pair[1], pair[0]))
@@ -776,6 +964,9 @@ def _finalize_wait_record(ep, row, project, holder, lane_name, now, resolver,
         'origin_id': ep.get('origin_id'),
         'waiting_on': target,
         'waiting_on_name': waiting_on_name,
+        # kittrial-5bb.644 F2: the named pending reviewers this wait is addressed to (empty when
+        # unnamed), so --on-me visibility can test the exact addressee without recomputing the review.
+        'named_reviewers': [str(r) for r in pending_reviewers],
         'role_has_no_members': resolver.role_has_no_members(target, holder=holder, pending_reviewers=pending_reviewers),
         'target_switches': ep.get('target_switches', 0),
         'target_churn': bool(ep.get('target_churn', False)),
@@ -800,17 +991,219 @@ def _finalize_wait_record(ep, row, project, holder, lane_name, now, resolver,
     }
 
 
+def _integration_end(review, event_times):
+    """``(record_id, time)`` of the passed integration that ends a trailing wait (kittrial-5bb.644 G2),
+    else None: no workflow result, a state other than integrated or deployed, a fact other than
+    'passed', or an event row whose time cannot be read (the rule then does not fire)."""
+    if not isinstance(review, dict) or not isinstance(event_times, dict):
+        return None
+    if review.get('review_state') not in ('integrated', 'deployed'):
+        return None
+    evidence = review.get('integration')
+    if not isinstance(evidence, dict) or evidence.get('fact') != 'passed':
+        return None
+    record_id = evidence.get('record_id')
+    if record_id is None:
+        return None
+    when = event_times.get(str(record_id))
+    if when is None:
+        return None
+    return str(record_id), when
+
+
+def _episode_declared_at(ep, comments_by_id, paired_ls_map):
+    """Newest declaration time of an open episode (G2): its latest checkpoint's own time or its
+    paired lane-state comment's, whichever is newer; a question episode's newest ask. None when
+    that time does not parse (the rule then does not fire)."""
+    question = ep.get('source') == 'question-comment'
+    cid = ep.get('latest_ask') if question else ep.get('latest_checkpoint')
+    comment = comments_by_id.get(str(cid)) if cid is not None else None
+    if comment is None:
+        return None
+    best = _parse_moment(comment.get('created_at'))
+    if not question:
+        paired = paired_ls_map.get(str(cid))
+        if paired is not None:
+            ls_dt = _parse_moment((paired[0] or {}).get('created_at'))
+            if ls_dt is not None and (best is None or ls_dt > best):
+                best = ls_dt
+    return best
+
+
+def _end_open_episode(ep, row, terminal, integ, declared_at, no_wait):
+    """End an episode left open after its verdict scan (G1, G2, G4), in that order; True when ended.
+
+    G1: a terminal status ends it 'closed_unanswered' at closed_at or updated_at. G2: a passed
+    integration ends it 'closed_unanswered' at the integration time when the episode's latest
+    declaration is not newer than that time (a wait re-declared after integration survives).
+    G4: the 'no-wait' label ends it 'superseded' at the row's updated_at.
+    """
+    if terminal:
+        ep['outcome'] = 'closed_unanswered'
+        ep['ended_at'] = _parse_moment(row.get('closed_at') or row.get('updated_at'))
+        return True
+    if integ is not None and declared_at is not None and declared_at <= integ[1]:
+        ep['outcome'] = 'closed_unanswered'
+        ep['ended_at'] = integ[1]
+        ep['ended_by'] = 'integration'
+        return True
+    if no_wait:
+        ep['outcome'] = 'superseded'
+        ep['ended_at'] = _parse_moment(row.get('updated_at'))
+        return True
+    return False
+
+
+def _question_verdict(entries, holder, target, resolver, pending_reviewers, after, before=None):
+    """Earliest qualifying verdict in ``entries`` strictly after position ``after`` (and before
+    ``before`` when given) that answers a question addressed to ``target`` (same verdict grammar
+    and authority resolver as checkpoint episodes; an acknowledgement does not match)."""
+    from briefing import qualifying_other_comments
+    window = entries[after + 1:] if before is None else entries[after + 1:before]
+    selected = [e for e in window if e.get('kind') == 'comment']
+    if not selected:
+        return None
+    auth_fn = lambda author: resolver.matches(author, target, holder=holder, pending_reviewers=pending_reviewers)
+    matches = qualifying_other_comments(
+        entries, holder, selected=selected, acknowledged=None, authority=auth_fn,
+        predicate=lambda e: is_verdict_body(e.get('body', '')), allow_reserved=True,
+    )
+    return matches[0] if matches else None
+
+
+def _holder_question_episodes(row, task, holder, project, resolver, pending_reviewers, comments_by_id,
+                              ledger_map, snapshot_fn, tolerate_history_errors, terminal, integ, no_wait):
+    """``(open, ended)`` episodes for the holder's first-line question markers (kittrial-5bb.644 E).
+
+    Each target has at most one open episode: a re-ask before any verdict continues it (started_at
+    stays the FIRST question); a qualifying verdict between two asks closes the first and the next
+    ask opens a new one. In the tolerant walk no snapshot is built, so no verdict is matched. The
+    caller runs this before its terminal return, so a question on a task that later closes ends
+    'closed_unanswered' at closed_at and reaches the metrics while the waiting list shows nothing.
+    """
+    from lane_state import ROLES
+    asks = []
+    for comment in row.get('comments') or []:
+        found = _holder_question(comment, holder)
+        if found is not None and comment.get('id') is not None:
+            asks.append((str(comment.get('id')), found[0]))
+    if not asks:
+        return [], []
+    entries = None
+    if tolerate_history_errors:
+        ordered = [(index, cid, target) for index, (cid, target) in enumerate(asks)]
+    else:
+        entries = snapshot_fn()['entries']
+        position = {str(e.get('entry_id')): index for index, e in enumerate(entries)}
+        ordered = []
+        for cid, target in asks:
+            pos = position.get('%s-c%s' % (task, cid))
+            if pos is not None:
+                ordered.append((pos, cid, target))
+        ordered.sort()
+    ended = []
+    open_by_target = {}
+    for pos, cid, target in ordered:
+        when = _parse_moment((comments_by_id.get(cid) or {}).get('created_at'))
+        ep = open_by_target.get(target)
+        if ep is not None and entries is not None:
+            verdict = _question_verdict(entries, holder, target, resolver, pending_reviewers, ep['position'], pos)
+            if verdict is not None:
+                ep['outcome'] = 'answered'
+                ep['ended_at'] = _parse_moment(verdict.get('timestamp'))
+                ep['answered_by'] = verdict.get('author')
+                ended.append(ep)
+                open_by_target[target] = ep = None
+        if ep is None:
+            eff_eb, eb_flags = _compute_expect_by(when, None)
+            ep = {
+                'episode_id': _episode_id(project, task, 'question', cid),
+                'task': task,
+                'actor': holder,
+                'source': 'question-comment',
+                'state': 'waiting-on-' + target if target in ROLES else 'waiting-on-coordinator',
+                'inferred': False,
+                'page_eligible': True,
+                'origin_checkpoint': None,
+                'latest_checkpoint': None,
+                'origin_id': cid,
+                'latest_ask': cid,
+                'position': pos,
+                'waiting_on': target,
+                'started_at': when,
+                'effective_expect_by': eff_eb,
+                'target_switches': 0,
+                'target_churn': False,
+                'outcome': 'open',
+                'ended_at': None,
+                'answered_by': None,
+                'ledger_record': ledger_map.get(_episode_id(project, task, 'question', cid)),
+                **eb_flags,
+            }
+            open_by_target[target] = ep
+        else:
+            # Re-ask before any verdict: the episode continues from its FIRST question.
+            ep['latest_ask'] = cid
+            ep['position'] = pos
+    open_eps = []
+    for ep in open_by_target.values():
+        verdict = None
+        if entries is not None:
+            verdict = _question_verdict(entries, holder, ep['waiting_on'], resolver, pending_reviewers, ep['position'])
+        if verdict is not None:
+            ep['outcome'] = 'answered'
+            ep['ended_at'] = _parse_moment(verdict.get('timestamp'))
+            ep['answered_by'] = verdict.get('author')
+            ended.append(ep)
+        elif _end_open_episode(ep, row, terminal, integ,
+                               _episode_declared_at(ep, comments_by_id, {}), no_wait):
+            ended.append(ep)
+        else:
+            open_eps.append(ep)
+    return open_eps, ended
+
+
+def _row_labels(row):
+    labels = row.get('labels')
+    if isinstance(labels, str):
+        return [token.strip() for token in labels.split(',')]
+    if isinstance(labels, (list, tuple)):
+        return [token for token in labels if isinstance(token, str)]
+    return []
+
+
 def _task_episodes_and_waits(row, project, now, resolver, review=None, ledger=None,
-                             lane_name=None, name_map=None, checkpoint_data=None, snapshot=None):
-    """Compute ``(open_waits, all_episodes)`` for a single task row (closed tasks emit no open waits)."""
-    from briefing import checkpoint_state, checkpoint_snapshot, normalize_provenance, same_activity_actor
+                             lane_name=None, name_map=None, checkpoint_data=None, snapshot=None,
+                             tolerate_history_errors=False, terminal_statuses=TERMINAL_STATUSES, event_times=None):
+    """Compute ``(open_waits, all_episodes)`` for a single task row.
+
+    A task in a terminal status (G1: ``terminal_statuses``, 'closed' always among them) emits no
+    open waits. ``tolerate_history_errors`` (kittrial-5bb.644 H2a) walks a row whose history does
+    not parse strictly: no activity snapshot is built, so no verdict is matched, and every episode
+    is derived from the payload it came from. ``event_times`` (event row id -> time) lets a passed
+    integration end the trailing wait (G2). The exact label 'no-wait' (G4) opts the task out of
+    open waits: its trailing episodes end 'superseded' at the row's updated_at.
+    """
+    from briefing import (checkpoint_state, checkpoint_snapshot, normalize_provenance,
+                          same_activity_actor, qualifying_other_comments, snapshot as briefing_snapshot)
     task = str(row['id'])
     holder = row.get('assignee')
-    closed = row.get('status') == 'closed'
     if not holder:
         return [], []
     lane_label = lane_name or holder
     ledger_map = ledger if isinstance(ledger, dict) else {}
+    terminal_statuses = tuple(terminal_statuses or TERMINAL_STATUSES)
+    terminal = row.get('status') in terminal_statuses
+    no_wait = NO_WAIT_LABEL in _row_labels(row)
+    integ = _integration_end(review, event_times)
+    snapshot_holder = []
+
+    def shared_snapshot():
+        """One comment snapshot per task (kittrial-5bb.644), built at most once and only when a
+        verdict scan needs it: the lane-state fallback or a holder question marker."""
+        if not snapshot_holder:
+            snapshot_holder.append(briefing_snapshot([row], project or 'work-queue', task))
+        return snapshot_holder[0]
 
     pending_review_reqs = (review.get('pending_review_requests') or []) if isinstance(review, dict) else []
     pending_reviewers = tuple(
@@ -865,7 +1258,11 @@ def _task_episodes_and_waits(row, project, now, resolver, review=None, ledger=No
         ]
         if holder_chain:
             has_holder_chain = True
-            full = snapshot if snapshot is not None else checkpoint_snapshot([row], row, state)
+            # kittrial-5bb.644 H2a: the strict snapshot is the site a damaged comment time or
+            # missing id breaks; the tolerant walk builds none and matches no verdict. Otherwise a
+            # caller's prebuilt snapshot (main) stands for the one built here.
+            full = None if tolerate_history_errors else (
+                snapshot if snapshot is not None else checkpoint_snapshot([row], row, state))
             sel_cache = {}
             ep = None
             for hist_idx, cid, payload in holder_chain:
@@ -978,9 +1375,8 @@ def _task_episodes_and_waits(row, project, now, resolver, review=None, ledger=No
                         ep['ended_at'] = _parse_moment(verdict.get('timestamp'))
                         ep['answered_by'] = verdict.get('author')
                         all_episodes.append(ep)
-                    elif closed:
-                        ep['outcome'] = 'closed_unanswered'
-                        ep['ended_at'] = _parse_moment(row.get('closed_at') or row.get('updated_at'))
+                    elif _end_open_episode(ep, row, terminal, integ,
+                                           _episode_declared_at(ep, comments_by_id, paired_ls_map), no_wait):
                         all_episodes.append(ep)
                     else:
                         open_checkpoint_ep = ep
@@ -990,7 +1386,6 @@ def _task_episodes_and_waits(row, project, now, resolver, review=None, ledger=No
     # lane-state-v1 paired with a holder-authored comment on this task (lane_state.newest parity).
     if not has_holder_chain and paired_ls_map:
         from lane_state import WAITING_ON_STATES
-        from briefing import qualifying_other_comments, snapshot as briefing_snapshot
         usable = []
         for cid, (rec_comment, ls_payload) in paired_ls_map.items():
             if ls_payload.get('state') == FAULT_STATE:
@@ -1035,42 +1430,55 @@ def _task_episodes_and_waits(row, project, now, resolver, review=None, ledger=No
                     ep['answered_by'] = frozen.get('answered_by')
                     all_episodes.append(ep)
                 else:
-                    snap = briefing_snapshot([row], project or 'work-queue', task)
-                    anchor_ts = str(anchor.get('created_at') or '')
-                    selected = [
-                        e for e in snap['entries']
-                        if e.get('kind') == 'comment'
-                        and e.get('entry_id') != f'{task}-c{cid}'
-                        and (not anchor_ts or str(e.get('timestamp') or '') > anchor_ts)
-                    ]
-                    auth_fn = lambda author: resolver.matches(
-                        author, ep['waiting_on'], holder=holder, pending_reviewers=pending_reviewers
-                    )
-                    matches = qualifying_other_comments(
-                        snap['entries'], holder, selected=selected, acknowledged=None,
-                        authority=auth_fn, predicate=lambda e: is_verdict_body(e.get('body', '')),
-                        allow_reserved=True,
-                    )
+                    matches = []
+                    if not tolerate_history_errors:
+                        snap = shared_snapshot()
+                        anchor_ts = str(anchor.get('created_at') or '')
+                        selected = [
+                            e for e in snap['entries']
+                            if e.get('kind') == 'comment'
+                            and e.get('entry_id') != f'{task}-c{cid}'
+                            and (not anchor_ts or str(e.get('timestamp') or '') > anchor_ts)
+                        ]
+                        auth_fn = lambda author: resolver.matches(
+                            author, ep['waiting_on'], holder=holder, pending_reviewers=pending_reviewers
+                        )
+                        matches = qualifying_other_comments(
+                            snap['entries'], holder, selected=selected, acknowledged=None,
+                            authority=auth_fn, predicate=lambda e: is_verdict_body(e.get('body', '')),
+                            allow_reserved=True,
+                        )
                     if matches:
                         ep['outcome'] = 'answered'
                         ep['ended_at'] = _parse_moment(matches[0].get('timestamp'))
                         ep['answered_by'] = matches[0].get('author')
                         all_episodes.append(ep)
-                    elif closed:
-                        ep['outcome'] = 'closed_unanswered'
-                        ep['ended_at'] = _parse_moment(row.get('closed_at') or row.get('updated_at'))
+                    elif _end_open_episode(ep, row, terminal, integ,
+                                           _episode_declared_at(ep, comments_by_id, paired_ls_map), no_wait):
                         all_episodes.append(ep)
                     else:
                         open_checkpoint_ep = ep
                         all_episodes.append(ep)
 
-    if closed:
+    # --- Source 4 (kittrial-5bb.644 E): the holder's first-line question markers. Before the terminal
+    # return, so a question on a task that later closes reaches the metrics. ---
+    open_questions, ended_questions = _holder_question_episodes(
+        row, task, holder, project, resolver, pending_reviewers, comments_by_id, ledger_map,
+        shared_snapshot, tolerate_history_errors, terminal, integ, no_wait,
+    )
+    all_episodes.extend(ended_questions)
+    if terminal:
         return [], all_episodes
 
-    # --- Source 3: Pending deliveries and named pending_review_requests (MUST-3, Change 5) ---
+    # --- Source 3: Pending deliveries and named pending review requests (MUST-3, Change 5) ---
     open_eps = []
     merged_cp = False
     rstate = review.get('review_state') if isinstance(review, dict) else None
+    damaged_history = bool(isinstance(review, dict) and review.get('review_history_damaged'))
+    if damaged_history and rstate is None and _holder_delivered(row, holder):
+        # kittrial-5bb.644 H2b: the review history is damaged by a native stamp, so the state is
+        # unknown; a holder who DID deliver keeps a fail-visible wait on the reviewer.
+        rstate = 'awaiting-review'
     if rstate in ('awaiting-review', 'legacy-review-ready'):
         origin_id, started_at = _holder_delivery_origin(row, holder, review)
         target = 'reviewer'
@@ -1100,6 +1508,8 @@ def _task_episodes_and_waits(row, project, now, resolver, review=None, ledger=No
                 'ledger_record': frozen,
                 **eb_flags,
             }
+            if damaged_history:
+                deliv_ep['warnings'] = [_HISTORICALLY_DAMAGED] + list(deliv_ep['warnings'])
             if open_checkpoint_ep is not None and open_checkpoint_ep['waiting_on'] == target:
                 merged_cp = True
                 cp_start = open_checkpoint_ep['started_at']
@@ -1203,6 +1613,24 @@ def _task_episodes_and_waits(row, project, now, resolver, review=None, ledger=No
         all_episodes.append(req_ep)
         open_eps.append(req_ep)
 
+    # Merge rule (kittrial-5bb.644 E): an open checkpoint, lane-state, delivery or review-request
+    # episode with the same waiting_on already carries the row; the question adds no second row,
+    # never slides that episode's started_at and is no separate metrics episode.
+    open_targets = {ep['waiting_on'] for ep in open_eps}
+    for qep in open_questions:
+        if qep['waiting_on'] in open_targets:
+            continue
+        all_episodes.append(qep)
+        open_eps.append(qep)
+
+    if no_wait:
+        # G4: the label opts the task out of open waits; its open episodes end 'superseded' at
+        # the row's updated_at so metrics' open_now excludes them.
+        for ep in open_eps:
+            ep['outcome'] = 'superseded'
+            ep['ended_at'] = _parse_moment(row.get('updated_at'))
+        return [], all_episodes
+
     finalized = [
         _finalize_wait_record(
             ep, row, project, holder, lane_label, now, resolver,
@@ -1224,6 +1652,45 @@ def _iter_task_rows(rows):
         yield row
 
 
+def _review_stamp_damage(row, task, operators):
+    """kittrial-5bb.644 H2b: the id of the first contribution-review-v1 record whose native
+    ``created_at`` fails the check ``review_workflow.records`` applies to it, else None.
+
+    Mirrors ``records()`` record by record, in its order and with its own functions (payload loads,
+    validates, identity, author text, then the timestamp text), over the NON-VOIDED records only
+    (voided = the keys of ``applied_review_voids``). The first record that fails an earlier check is
+    a malformed history ``records()`` refuses for a reason of its own, so None is returned for it:
+    the marker is reserved for a damaged stamp. Any failure of the void scan returns None as well,
+    so the existing swallow in :func:`_review_for_row` applies unchanged.
+    """
+    import review_workflow as rw
+    try:
+        voided = set(rw.applied_review_voids(row, operators)[0])
+        for comment in row.get('comments') or []:
+            if not isinstance(comment, dict):
+                continue
+            body = comment.get('text')
+            if not isinstance(body, str) or not body.startswith(rw.PREFIX):
+                continue
+            cid = str(comment.get('id'))
+            if cid in voided:
+                continue
+            try:
+                payload = record_json.loads(body[len(rw.PREFIX):])
+                rw.validate(payload, task)
+                rw.identity(cid)
+                rw.text(comment.get('author'), 'native author', 300)
+            except (ValueError, KeyError, TypeError):
+                return None
+            try:
+                rw.text(comment.get('created_at'), 'native timestamp', 100)
+            except (ValueError, KeyError, TypeError):
+                return cid
+    except Exception:
+        return None
+    return None
+
+
 def _review_for_row(row, task, evidence, revert_map, revert_problems, operators, journal):
     from work import workflow
     scopes = evidence.get(task, {})
@@ -1233,7 +1700,38 @@ def _review_for_row(row, task, evidence, revert_map, revert_problems, operators,
             journal=journal, invalid_reverts=revert_problems.get(task),
         )
     except ValueError:
-        return {}
+        pass
+    # kittrial-5bb.644 H2b: a blank or oversized native stamp on a review record makes records()
+    # refuse the whole history, and the swallow above used to list nothing for a task that DID
+    # deliver. Exactly that shape (and nothing else, e.g. a duplicate operation id) is reported
+    # to Source 3, which lists the holder's delivery with 'review_history_damaged'.
+    damaged = _review_stamp_damage(row, task, operators)
+    if damaged is not None:
+        return {'review_state': None, 'review_history_damaged': True, 'damaged_record': damaged}
+    return {}
+
+
+def _terminal_statuses(value):
+    """G1's terminal statuses: ``terminal_statuses`` from .escalation-config.json when it is a list
+    of exact printable tokens (each at most 64 characters, stripped), else the default;
+    'closed' is always included."""
+    if not isinstance(value, (list, tuple)):
+        return TERMINAL_STATUSES
+    cleaned = []
+    for item in value:
+        if (isinstance(item, str) and item.strip() and len(item) <= 64 and item.isprintable()
+                and item == item.strip()):
+            cleaned.append(item)
+        else:
+            return TERMINAL_STATUSES
+    return tuple(dict.fromkeys(('closed',) + tuple(cleaned)))
+
+
+def _max_age_hours(value):
+    """A ``--max-age`` / ``waiting_max_age_hours`` value within MAX_AGE_HOURS_MIN..MAX_AGE_HOURS_MAX, else None."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if MAX_AGE_HOURS_MIN <= value <= MAX_AGE_HOURS_MAX else None
 
 
 def compute_waits(rows, *, now=None, project=None, registry=None, operators=None,
@@ -1243,20 +1741,30 @@ def compute_waits(rows, *, now=None, project=None, registry=None, operators=None
                   revert_problems=None, identity_names=None, include_closed_episodes=False):
     """Pure wait + silent-lane computation over one cached export.
 
-    Returns ``{'waits': [...], 'silent': [...], 'episodes': [...], 'by_task': {task: [...]}}``.
+    Returns ``{'waits': [...], 'silent': [...], 'episodes': [...], 'by_task': {task: [...]}}`` plus
+    ``unreadable`` (kittrial-5bb.613: a row whose waits could not be read even tolerantly, dropped),
+    ``unreadable_tasks`` (kittrial-5bb.644 H2a: a row recomputed tolerantly and LISTED with the
+    'waits-unreadable' flag) and ``no_wait`` (G4: the tasks opted out by the 'no-wait' label).
     """
     if now is None:
         now = datetime.now(timezone.utc)
     project_id = project or (Path(journal).name if journal is not None else '')
-    from lanes import WAITS_UNREADABLE, registry_names, unreadable_wait_reason
+    from lanes import WAITS_UNREADABLE, registry_names
     import wait_snooze
+    rows_list = rows if isinstance(rows, list) else list(rows)
     names = dict(registry_names(registry))
     if isinstance(identity_names, dict):
         names.update({k: v for k, v in identity_names.items() if isinstance(k, str) and isinstance(v, str)})
     owners = (registry or {}).get('owners') if isinstance(registry, dict) else {}
+    cfg = load_escalation_config(journal)
     if lane_owners is None:
-        cfg = load_escalation_config(journal)
         lane_owners = cfg.get('lane_owners') if isinstance(cfg.get('lane_owners'), dict) else {}
+    terminal_statuses = _terminal_statuses(cfg.get('terminal_statuses'))
+    # G2: one tolerant pass over the event rows gives every integration record its time.
+    event_times = {}
+    for row in rows_list:
+        if isinstance(row, dict) and row.get('issue_type') == 'event' and row.get('id') is not None:
+            event_times[str(row['id'])] = _parse_moment(row.get('created_at'))
     if ledger is None:
         ledger = load_frozen_ledger(journal)
     if snooze_status is not None and isinstance(snooze_status, dict):
@@ -1275,13 +1783,13 @@ def compute_waits(rows, *, now=None, project=None, registry=None, operators=None
         from lifecycle import integration_evidence
         evidence = {
             item['id']: item['scopes']
-            for item in integration_evidence(rows)
+            for item in integration_evidence(rows_list)
             if isinstance(item, dict) and item.get('id')
         }
     if revert_map is None or revert_problems is None:
         if journal is not None:
             from review_state import reverts_by_task
-            revert_map, revert_problems = reverts_by_task(rows, operators, journal)
+            revert_map, revert_problems = reverts_by_task(rows_list, operators, journal)
         else:
             revert_map, revert_problems = {}, {}
 
@@ -1296,42 +1804,72 @@ def compute_waits(rows, *, now=None, project=None, registry=None, operators=None
     waits_list = []
     silent_list = []
     unreadable_list = []
+    unreadable_tasks_list = []
+    no_wait_rows = []
     all_episodes = []
     by_task = {}
     silent_threshold = timedelta(hours=silent_hours)
 
-    for row in _iter_task_rows(rows):
+    def _flag_damaged(records, reason):
+        for item in records:
+            item['warnings'] = list(item.get('warnings') or []) + [WAITS_UNREADABLE]
+            item['waits_unreadable_reason'] = reason
+
+    for row in _iter_task_rows(rows_list):
         task = str(row['id'])
         holder = row.get('assignee')
         if not holder:
             continue
-        closed = row.get('status') == 'closed'
-        if closed and not include_closed_episodes:
+        terminal = row.get('status') in terminal_statuses
+        if terminal and not include_closed_episodes:
             continue
-        review = {} if closed else _review_for_row(
+        review = {} if terminal else _review_for_row(
             row, task, evidence, revert_map, revert_problems, operators, journal
         )
         lane_name = names.get(holder, holder)
+        damaged_reason = None
         try:
             open_waits, task_eps = _task_episodes_and_waits(
                 row, project_id, now, resolver, review=review, ledger=ledger,
                 lane_name=lane_name, name_map=names,
+                terminal_statuses=terminal_statuses, event_times=event_times,
             )
         except ValueError:
-            # kittrial-5bb.613: one task with an unparseable comment time or missing comment id
-            # must not fail the whole waiting list or metrics read; surface it explicitly with
-            # the same 'waits-unreadable' flag and sanitized reason as lanes.held_task (.588 r7).
-            unreadable_list.append({
+            # kittrial-5bb.644 H2a: a row whose history does not parse strictly is recomputed
+            # tolerantly and LISTED with the 'waits-unreadable' flag; the read-level advisory
+            # goes to 'unreadable_tasks'. The dropped-row entry of kittrial-5bb.613 stays only
+            # for a row whose tolerant walk raises too, with the same sanitized reason as
+            # lanes.held_task (kittrial-5bb.588 r7).
+            reason = unreadable_wait_reason(row, task)
+            try:
+                open_waits, task_eps = _task_episodes_and_waits(
+                    row, project_id, now, resolver, review=review, ledger=ledger,
+                    lane_name=lane_name, name_map=names, tolerate_history_errors=True,
+                    terminal_statuses=terminal_statuses, event_times=event_times,
+                )
+            except ValueError:
+                unreadable_list.append({
+                    'task': task,
+                    'title': str(row.get('title') or '')[:200],
+                    'status': row.get('status'),
+                    'lane': lane_name,
+                    'actor': holder,
+                    'flags': [WAITS_UNREADABLE],
+                    'waits_unreadable_reason': reason,
+                })
+                continue
+            unreadable_tasks_list.append({
                 'task': task,
-                'title': str(row.get('title') or '')[:200],
-                'status': row.get('status'),
                 'lane': lane_name,
                 'actor': holder,
-                'flags': [WAITS_UNREADABLE],
-                'waits_unreadable_reason': unreadable_wait_reason(row, task),
+                'reason': reason,
             })
-            continue
+            damaged_reason = reason
+            _flag_damaged(open_waits, reason)
         all_episodes.extend(task_eps)
+        no_wait = NO_WAIT_LABEL in _row_labels(row)
+        if no_wait:
+            no_wait_rows.append({'task': task, 'lane': lane_name, 'actor': holder})
         if open_waits:
             for item in open_waits:
                 act_sn, sn_cnt = wait_snooze.active_snooze(snooze_map.get(item['episode_id'], ()), now=now)
@@ -1340,7 +1878,8 @@ def compute_waits(rows, *, now=None, project=None, registry=None, operators=None
                 item['snooze'] = act_sn
             by_task[task] = open_waits
             waits_list.extend(open_waits)
-        elif not closed:
+        elif not terminal and not no_wait:
+            # G4: a 'no-wait' task has no silent lane either.
             last_act = holder_activity_timestamp(row, holder, registry=registry, project=project_id)
             if last_act is not None and (now - last_act) >= silent_threshold:
                 age_sec = max(0, int((now - last_act).total_seconds()))
@@ -1349,7 +1888,7 @@ def compute_waits(rows, *, now=None, project=None, registry=None, operators=None
                 ledger_rec = ledger.get(eid) or {}
                 stage = ledger_rec.get('stage') or 'overdue'
                 act_sn, sn_cnt = wait_snooze.active_snooze(snooze_map.get(eid, ()), now=now)
-                silent_list.append({
+                silent = {
                     'kind': 'silent-lane',
                     'silent': True,
                     'episode_id': eid,
@@ -1374,19 +1913,28 @@ def compute_waits(rows, *, now=None, project=None, registry=None, operators=None
                     'snoozed': act_sn is not None,
                     'snooze_count': sn_cnt,
                     'snooze': act_sn,
-                })
+                }
+                if damaged_reason is not None:
+                    silent['warnings'] = [WAITS_UNREADABLE]
+                    silent['waits_unreadable_reason'] = damaged_reason
+                silent_list.append(silent)
 
     # Oldest first by started_at ascending (unparseable/None first so fail-visible), tie-break task, episode_id.
     waits_list.sort(key=lambda w: (w['started_at'] is not None, w['started_at'] or '', w['task'], w['episode_id']))
     silent_list.sort(key=lambda s: (s['started_at'] or '', s['task'], s['episode_id']))
     unreadable_list.sort(key=lambda u: (u['task'], u['actor']))
+    unreadable_tasks_list.sort(key=lambda u: (u['task'], u['actor']))
+    no_wait_rows.sort(key=lambda n: (n['task'], n['actor']))
     return {
         'waits': waits_list,
         'silent': silent_list,
         'unreadable': unreadable_list,
+        'unreadable_tasks': unreadable_tasks_list,
+        'no_wait': no_wait_rows,
         'episodes': all_episodes,
         'by_task': by_task,
         'resolver': resolver,
+        'terminal_statuses': terminal_statuses,
         'snooze_journal_incomplete': bool(snooze_status.get('incomplete')),
         'snooze_journal_damaged': list(snooze_status.get('damaged_files') or ()),
         'snooze_journal_warnings': list(snooze_status.get('warnings') or ()),
@@ -1469,6 +2017,7 @@ def compute_daily_metrics(rows, *, now=None, days=DEFAULT_METRICS_DAYS, project=
 
     episodes = computed['episodes']
     unreadable_list = list(computed['unreadable'])
+    unreadable_tasks_list = list(computed.get('unreadable_tasks') or [])
     if scope == 'own':
         episodes = [
             ep for ep in episodes
@@ -1478,6 +2027,11 @@ def compute_daily_metrics(rows, *, now=None, days=DEFAULT_METRICS_DAYS, project=
         ]
         unreadable_list = [
             u for u in unreadable_list
+            if actor and same_activity_actor(u.get('actor'), actor)
+        ]
+        # The tolerant-row advisory follows the same holder-only rule as 'unreadable'.
+        unreadable_tasks_list = [
+            u for u in unreadable_tasks_list
             if actor and same_activity_actor(u.get('actor'), actor)
         ]
 
@@ -1593,6 +2147,9 @@ def compute_daily_metrics(rows, *, now=None, days=DEFAULT_METRICS_DAYS, project=
         'truncated': bool(by_target_omitted or by_actor_omitted),
         'unreadable_count': len(unreadable_list),
         'unreadable': unreadable_list,
+        # kittrial-5bb.644 H2a: rows recomputed tolerantly (listed with the flag on the waiting list).
+        'unreadable_tasks_count': len(unreadable_tasks_list),
+        'unreadable_tasks': unreadable_tasks_list,
     }
     return out
 
@@ -1619,11 +2176,15 @@ def parse_args(args):
     offset = 0
     silent_limit = None
     silent_offset = 0
+    max_age = None
+    stale_offset = 0
+    json_output = False
     i = 0
     tokens = list(args or ())
     while i < len(tokens):
         tok = tokens[i]
         if tok == '--json':
+            json_output = True
             i += 1
         elif tok == '--on-me':
             on_me = True
@@ -1706,6 +2267,26 @@ def parse_args(args):
                 val = tok.split('=', 1)[1]
                 i += 1
             silent_offset = _bounded_int(val, '--silent-offset', 0, 1000000)
+        elif tok == '--stale-offset' or tok.startswith('--stale-offset='):
+            if tok == '--stale-offset':
+                if i + 1 >= len(tokens):
+                    raise ValueError('--stale-offset requires an integer')
+                val = tokens[i + 1]
+                i += 2
+            else:
+                val = tok.split('=', 1)[1]
+                i += 1
+            stale_offset = _bounded_int(val, '--stale-offset', 0, 1000000)
+        elif tok == '--max-age' or tok.startswith('--max-age='):
+            if tok == '--max-age':
+                if i + 1 >= len(tokens):
+                    raise ValueError('--max-age requires an integer')
+                val = tokens[i + 1]
+                i += 2
+            else:
+                val = tok.split('=', 1)[1]
+                i += 1
+            max_age = _bounded_int(val, '--max-age', MAX_AGE_HOURS_MIN, MAX_AGE_HOURS_MAX)
         else:
             raise ValueError('Unknown waiting option: %r' % tok)
     if on_me and show_all:
@@ -1723,6 +2304,9 @@ def parse_args(args):
         offset=offset,
         silent_limit=silent_limit,
         silent_offset=silent_offset,
+        max_age=max_age,
+        stale_offset=stale_offset,
+        json_output=json_output,
     )
 
 
@@ -1748,15 +2332,22 @@ def read(rows, actor, registry, args, now=None, operators=None, journal=None,
     resolver = computed['resolver']
     waits_list = computed['waits']
     silent_list = computed['silent']
-    unreadable_list = list(computed['unreadable'])
+    # kittrial-5bb.644: the per-task notes (dropped rows, tolerant rows, label opt-outs) share one
+    # scoping rule: scope=own keeps the holder's own; --on-me keeps the coordinator's view, the lane
+    # owner's and the holder's; --role keeps them for the coordinator role only; --all keeps all.
+    notes = {
+        'unreadable': list(computed['unreadable']),
+        'unreadable_tasks': list(computed.get('unreadable_tasks') or []),
+        'no_wait': list(computed.get('no_wait') or []),
+    }
     from briefing import same_activity_actor
 
-    roles = resolver.caller_roles(actor) if (scope == 'own' or parsed.on_me) else frozenset()
+    roles = resolver.caller_roles(actor) if scope == 'own' else frozenset()
 
     if scope == 'own':
         # Non-coordinator bound key narrows to waits authored by or addressed to this actor
         # (or live roles held by this actor, or owned agents), silent rows for this actor
-        # (or owned agents), and unreadable rows for this actor only (.613 holder-only rule).
+        # (or owned agents), and the per-task notes for this actor only (.613 holder-only rule).
         waits_list = [
             w for w in waits_list
             if same_activity_actor(w['actor'], actor)
@@ -1769,24 +2360,33 @@ def read(rows, actor, registry, args, now=None, operators=None, journal=None,
             if same_activity_actor(s['actor'], actor)
             or resolver.caller_owns_lane(actor, s['actor'])
         ]
-        unreadable_list = [u for u in unreadable_list if same_activity_actor(u['actor'], actor)]
+        notes = {key: [n for n in rows_ if same_activity_actor(n['actor'], actor)] for key, rows_ in notes.items()}
 
     if parsed.on_me:
+        # kittrial-5bb.644 F2: the exact addressee. is_addressee consults no listed-operator
+        # fallback and no approve-capability path, so an SSH operator or an HTTP membership
+        # coordinator no longer sees reviewer- or user-addressed waits here; --role, --all,
+        # --metrics and the lanes board keep the broad authority reading (resolver.matches).
+        is_coord = resolver.matches(actor, 'coordinator')
         waits_list = [
             w for w in waits_list
-            if w['waiting_on'] in roles
-            or (w['waiting_on'] == 'user' and resolver.caller_owns_lane(actor, w['actor']))
+            if resolver.is_addressee(
+                actor, w['waiting_on'], holder=w['actor'], pending_reviewers=w.get('named_reviewers') or (),
+            )
             or (w['waiting_on'] and same_activity_actor(w['waiting_on'], actor))
         ]
-        is_coord = 'coordinator' in roles
         silent_list = [
             s for s in silent_list
             if is_coord or resolver.caller_owns_lane(actor, s['actor'])
         ]
-        unreadable_list = [
-            u for u in unreadable_list
-            if is_coord or resolver.caller_owns_lane(actor, u['actor']) or same_activity_actor(u['actor'], actor)
-        ]
+        notes = {
+            key: [
+                n for n in rows_
+                if is_coord or resolver.caller_owns_lane(actor, n['actor'])
+                or same_activity_actor(n['actor'], actor)
+            ]
+            for key, rows_ in notes.items()
+        }
     elif parsed.role is not None:
         want = parsed.role.lower()
         waits_list = [
@@ -1794,19 +2394,34 @@ def read(rows, actor, registry, args, now=None, operators=None, journal=None,
             if w['waiting_on'] and (w['waiting_on'].lower() == want or same_activity_actor(w['waiting_on'], parsed.role))
         ]
         silent_list = []
-        unreadable_list = unreadable_list if want == 'coordinator' else []
+        notes = {key: (rows_ if want == 'coordinator' else []) for key, rows_ in notes.items()}
+
+    unreadable_list = notes['unreadable']
+    unreadable_tasks_list = notes['unreadable_tasks']
+    no_wait_rows = notes['no_wait']
+
+    # kittrial-5bb.644 G3: --max-age (or the configured waiting_max_age_hours) drops waits older
+    # than the bound from both groups and counts them; a wait older than STALE_DAYS, or one whose
+    # start does not parse, leaves 'items' for the 'stale' group (oldest first, its own page).
+    max_age_hours = parsed.max_age
+    if max_age_hours is None:
+        max_age_hours = _max_age_hours(load_escalation_config(journal).get('waiting_max_age_hours'))
+    max_age_seconds = max_age_hours * 3600 if max_age_hours is not None else None
+    fresh, stale, aged_out = [], [], 0
+    for w in waits_list:
+        age = w.get('age_seconds')
+        if max_age_seconds is not None and age is not None and age > max_age_seconds:
+            aged_out += 1
+            continue
+        (stale if (age is None or age > STALE_DAYS * 86400) else fresh).append(w)
+    waits_list = fresh
 
     total_waits = len(waits_list)
     overdue_count = sum(1 for w in waits_list if w['overdue'])
-    snoozed_count = sum(1 for w in waits_list if w.get('snoozed')) + sum(1 for s in silent_list if s.get('snoozed'))
-    unreached_count = (
-        sum(1 for w in waits_list if w.get('escalation_stage') == 'owner-not-reached')
-        + sum(1 for s in silent_list if s.get('escalation_stage') == 'owner-not-reached')
-    )
-    project_visible_count = (
-        sum(1 for w in waits_list if w.get('escalation_stage') == 'project-visible')
-        + sum(1 for s in silent_list if s.get('escalation_stage') == 'project-visible')
-    )
+    counted = waits_list + stale + silent_list
+    snoozed_count = sum(1 for w in counted if w.get('snoozed'))
+    unreached_count = sum(1 for w in counted if w.get('escalation_stage') == 'owner-not-reached')
+    project_visible_count = sum(1 for w in counted if w.get('escalation_stage') == 'project-visible')
     total_silent = len(silent_list)
     page_waits = waits_list[parsed.offset:parsed.offset + parsed.limit]
     next_offset = (
@@ -1820,6 +2435,13 @@ def read(rows, actor, registry, args, now=None, operators=None, journal=None,
     silent_next_offset = (
         s_offset + s_limit
         if s_offset + s_limit < total_silent
+        else None
+    )
+    total_stale = len(stale)
+    page_stale = stale[parsed.stale_offset:parsed.stale_offset + parsed.limit]
+    stale_next_offset = (
+        parsed.stale_offset + parsed.limit
+        if parsed.stale_offset + parsed.limit < total_stale
         else None
     )
     out = {
@@ -1842,7 +2464,19 @@ def read(rows, actor, registry, args, now=None, operators=None, journal=None,
         'unreadable': unreadable_list,
         'next_offset': next_offset,
         'silent_next_offset': silent_next_offset,
+        # kittrial-5bb.644 (all additive): the stale group (G3), the tolerant-row advisory (H2a),
+        # the label opt-out count (G4) and the age bound in effect (G3).
+        'stale': page_stale,
+        'stale_count': total_stale,
+        'stale_next_offset': stale_next_offset,
+        'unreadable_tasks': unreadable_tasks_list,
+        'unreadable_tasks_count': len(unreadable_tasks_list),
+        'no_wait_count': len(no_wait_rows),
+        'max_age_hours': max_age_hours,
+        'aged_out_count': aged_out,
     }
+    if parsed.json_output:
+        out['no_wait_tasks'] = [n['task'] for n in no_wait_rows]
     if computed.get('snooze_journal_incomplete'):
         out['snooze_journal_incomplete'] = True
     all_damaged = list(computed.get('snooze_journal_damaged') or ())

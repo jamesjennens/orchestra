@@ -337,7 +337,8 @@ def cursor_scope(query):
     Hashing the whole query would bind the cursor to itself and make every second
     page fail as stale.
     """
-    return {key: value for key, value in query.items() if key not in ('cursor', 'silent_cursor')}
+    return {key: value for key, value in query.items()
+            if key not in ('cursor', 'silent_cursor', 'stale_cursor')}
 
 
 def cursor_binding(principal, project_id, query):
@@ -11487,6 +11488,9 @@ class ApiHandler(BaseHTTPRequestHandler):
             'total': 0, 'overdue_count': 0, 'unreached_count': 0,
             'project_visible_count': 0, 'silent_count': 0, 'snoozed_count': 0,
             'unreadable_count': 0,
+            # kittrial-5bb.644: the stale group (G3), rows read tolerantly (H2a) and the label
+            # opt-outs (G4) are counts of this summary too.
+            'stale_count': 0, 'unreadable_tasks_count': 0, 'no_wait_count': 0,
             'unavailable': False,
         }
         if not hasattr(self.backend, 'waiting_read'):
@@ -11510,8 +11514,14 @@ class ApiHandler(BaseHTTPRequestHandler):
             read.get('unreadable_count')
             or len(read.get('unreadable') or ())
         )
+        unreadable_tasks_count = int(
+            read.get('unreadable_tasks_count')
+            or len(read.get('unreadable_tasks') or ())
+        )
         warnings = list(read.get('snooze_journal_warnings') or ())
-        partial = bool(incomplete or damaged_count > 0 or warnings or unreadable_count > 0)
+        # A row read tolerantly is listed, but its verdict history was not scanned: partial.
+        partial = bool(incomplete or damaged_count > 0 or warnings or unreadable_count > 0
+                       or unreadable_tasks_count > 0)
         out = {
             'total': int(read.get('total') or 0),
             'overdue_count': int(read.get('overdue_count') or 0),
@@ -11520,6 +11530,9 @@ class ApiHandler(BaseHTTPRequestHandler):
             'silent_count': int(read.get('silent_count') or 0),
             'snoozed_count': int(read.get('snoozed_count') or 0),
             'unreadable_count': unreadable_count,
+            'stale_count': int(read.get('stale_count') or len(read.get('stale') or ())),
+            'unreadable_tasks_count': unreadable_tasks_count,
+            'no_wait_count': int(read.get('no_wait_count') or 0),
             'unavailable': False,
             'partial': partial,
         }
@@ -18104,7 +18117,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         if not isinstance(payload, dict):
             return
         wanted = []
-        for bucket_key in ('items', 'silent'):
+        for bucket_key in ('items', 'silent', 'stale'):
             for row in payload.get(bucket_key) or []:
                 if not isinstance(row, dict):
                     continue
@@ -18124,6 +18137,10 @@ class ApiHandler(BaseHTTPRequestHandler):
         for row in payload.get('by_actor') or []:
             if isinstance(row, dict) and isinstance(row.get('actor'), str):
                 wanted.append(row['actor'])
+        # kittrial-5bb.644 H2a: the tolerant-row advisory names the lane of each listed task.
+        for row in payload.get('unreadable_tasks') or []:
+            if isinstance(row, dict) and isinstance(row.get('actor'), str):
+                wanted.append(row['actor'])
         role_members = {}
         if payload.get('by_target'):
             with self.service.store.lock:
@@ -18141,7 +18158,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             names = self._actor_names(wanted, project_id) if wanted else {}
         except Exception:
             names = {}
-        for bucket_key in ('items', 'silent'):
+        for bucket_key in ('items', 'silent', 'stale'):
             for row in payload.get(bucket_key) or []:
                 if not isinstance(row, dict):
                     continue
@@ -18168,6 +18185,9 @@ class ApiHandler(BaseHTTPRequestHandler):
         for row in payload.get('by_actor') or []:
             if isinstance(row, dict) and isinstance(row.get('actor'), str):
                 row['actor_name'] = names.get(row['actor'], row.get('actor_name') or row['actor'])
+        for row in payload.get('unreadable_tasks') or []:
+            if isinstance(row, dict) and isinstance(row.get('actor'), str):
+                row['display_name'] = names.get(row['actor'], row.get('lane') or row['actor'])
 
     @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/waiting')
     def project_waiting(self, ctx):
@@ -18178,10 +18198,16 @@ class ApiHandler(BaseHTTPRequestHandler):
         """
         from waits import DEFAULT_SILENT_HOURS, SILENT_HOURS_MIN, SILENT_HOURS_MAX
         self._project(ctx, CAP_READ)
-        refuse_ambiguous_query(urlsplit(self.path).query, ('filter', 'role', 'silent_hours', 'silent_cursor'))
+        refuse_ambiguous_query(urlsplit(self.path).query,
+                               ('filter', 'role', 'silent_hours', 'silent_cursor', 'stale_cursor', 'max_age'))
         limit, state = self._page(ctx, ctx.query)
         silent_state = read_cursor(
             ctx.principal, ctx.params['pid'], ctx.query, ctx.query.get('silent_cursor'),
+            key=self.service.cursor_key(),
+        )
+        # kittrial-5bb.644 G3: the stale group pages with its own cursor.
+        stale_state = read_cursor(
+            ctx.principal, ctx.params['pid'], ctx.query, ctx.query.get('stale_cursor'),
             key=self.service.cursor_key(),
         )
         flt = ctx.query.get('filter') or 'all'
@@ -18198,11 +18224,23 @@ class ApiHandler(BaseHTTPRequestHandler):
             ctx.query.get('silent_hours'), 'silent_hours',
             SILENT_HOURS_MIN, SILENT_HOURS_MAX, DEFAULT_SILENT_HOURS,
         )
+        # kittrial-5bb.644 G3: max_age (whole hours, waits.MAX_AGE_HOURS_MIN..MAX) bounds the age of
+        # the waits listed; the read counts what the bound dropped (aged_out_count).
+        from waits import MAX_AGE_HOURS_MAX, MAX_AGE_HOURS_MIN
+        max_age = self._waiting_int_query(
+            ctx.query.get('max_age'), 'max_age',
+            MAX_AGE_HOURS_MIN, MAX_AGE_HOURS_MAX, None,
+        )
         scope, basis, scope_role = self._lanes_scope(ctx.principal, ctx.params['pid'])
         cli_args = (['--on-me'] if flt == 'on-me' else (['--role', role] if role else ['--all'])) + [
             '--silent-hours', str(silent_hours), '--limit', str(limit),
             '--offset', str(state['o']), '--silent-offset', str(silent_state['o']),
+            '--stale-offset', str(stale_state['o']),
+            # kittrial-5bb.644 G4: the page lists the 'no-wait' task ids, so the read carries them.
+            '--json',
         ]
+        if max_age is not None:
+            cli_args += ['--max-age', str(max_age)]
         read = self.backend.waiting_read(
             ctx.params['pid'], ctx.principal, cli_args,
             self._lanes_actor(ctx.principal), scope,
@@ -18222,6 +18260,12 @@ class ApiHandler(BaseHTTPRequestHandler):
             make_cursor(ctx.principal, ctx.params['pid'], ctx.query, silent_continuation,
                         key=self.service.cursor_key())
             if type(silent_continuation) is int and silent_continuation > silent_state['o'] else None
+        )
+        stale_continuation = body.get('stale_next_offset')
+        body['stale_next_cursor'] = (
+            make_cursor(ctx.principal, ctx.params['pid'], ctx.query, stale_continuation,
+                        key=self.service.cursor_key())
+            if type(stale_continuation) is int and stale_continuation > stale_state['o'] else None
         )
         try:
             self.service.check_authority(ctx.principal, ctx.params['pid'], CAP_COORDINATE)
@@ -18295,6 +18339,9 @@ class ApiHandler(BaseHTTPRequestHandler):
             'by_actor_omitted': int(read.get('by_actor_omitted') or 0),
             'truncated': bool(read.get('truncated')),
             'unreadable_count': int(read.get('unreadable_count') or len(read.get('unreadable') or ())),
+            # kittrial-5bb.644 H2a: rows read tolerantly (listed and flagged in the scoped read).
+            'unreadable_tasks_count': int(
+                read.get('unreadable_tasks_count') or len(read.get('unreadable_tasks') or ())),
         }
         self._waiting_display_names(body, ctx.params['pid'])
         return 200, body
@@ -18828,9 +18875,12 @@ class ApiHandler(BaseHTTPRequestHandler):
                     if not p.get('archived') and principal.user_id in (p.get('members') or [])]
         truncated = len(projects) > ME_WORK_MAX_PROJECTS
         assigned, to_review, unavailable, classified = [], [], [], []
-        waiting_items, waiting_silent, waiting_unavailable, waiting_warnings = [], [], [], []
+        waiting_items, waiting_silent, waiting_stale = [], [], []
+        waiting_unavailable, waiting_warnings = [], []
         waiting_totals = {'total': 0, 'overdue_count': 0, 'unreached_count': 0,
-                          'snoozed_count': 0, 'silent_lanes_count': 0, 'unreadable_count': 0}
+                          'snoozed_count': 0, 'silent_lanes_count': 0, 'unreadable_count': 0,
+                          # kittrial-5bb.644: waits older than 14 days (G3) and rows read tolerantly (H2a).
+                          'stale_waits_count': 0, 'unreadable_tasks_count': 0}
         generated_at = now_iso(self.service._now())
         now = agent_prompts.parse_time(generated_at)
         blocked = self._agent_blocked_tasks()
@@ -18877,6 +18927,12 @@ class ApiHandler(BaseHTTPRequestHandler):
                     waiting_totals['unreadable_count'] += int(
                         wbody.get('unreadable_count') or len(wbody.get('unreadable') or ())
                     )
+                    waiting_totals['stale_waits_count'] += int(
+                        wbody.get('stale_count') or len(wbody.get('stale') or ())
+                    )
+                    waiting_totals['unreadable_tasks_count'] += int(
+                        wbody.get('unreadable_tasks_count') or len(wbody.get('unreadable_tasks') or ())
+                    )
                     if wbody.get('snooze_journal_incomplete'):
                         waiting_totals['journal_incomplete'] = True
                     dmg_cnt = int(
@@ -18894,6 +18950,9 @@ class ApiHandler(BaseHTTPRequestHandler):
                     for srow in wbody.get('silent') or []:
                         if isinstance(srow, dict):
                             waiting_silent.append(dict(srow, project=project['id'], project_name=project['name']))
+                    for trow in wbody.get('stale') or []:
+                        if isinstance(trow, dict):
+                            waiting_stale.append(dict(trow, project=project['id'], project_name=project['name']))
         details = self._me_work_details(reads, actor)
         settings = {}                      # each project's agent-approval setting, read at most once a request
         for project, capabilities, read in reads:
@@ -18946,13 +19005,23 @@ class ApiHandler(BaseHTTPRequestHandler):
                                 settings[project['id']], True)
                         to_review.append(row)
         waiting_projects_truncated = len(projects) > ME_WORK_MAX_PROJECTS
+        # Oldest first across the caller's projects (the panel's own words, waiting.js), and the
+        # page cut AFTER that sort: the rows arrive grouped by project, in the order the projects
+        # are listed, so a page cut first would keep an earlier project's newer rows and drop an
+        # older row of a project listed later (kittrial-5bb.644 r2, review MUST-1).
+        waiting_items.sort(key=lambda w: (w.get('started_at') or '', w.get('project') or '', w.get('task') or '', w.get('episode_id') or ''))
+        waiting_silent.sort(key=lambda s: (s.get('started_at') or '', s.get('project') or '', s.get('task') or '', s.get('episode_id') or ''))
+        waiting_stale.sort(key=lambda t: (t.get('started_at') or '', t.get('project') or '', t.get('task') or '', t.get('episode_id') or ''))
         waiting_items_page = waiting_items[:MAX_PAGE]
         waiting_silent_page = waiting_silent[:MAX_PAGE]
+        waiting_stale_page = waiting_stale[:MAX_PAGE]
         waiting_truncated = bool(
             len(waiting_items) > MAX_PAGE
             or len(waiting_silent) > MAX_PAGE
+            or len(waiting_stale) > MAX_PAGE
             or waiting_totals['total'] > len(waiting_items_page)
             or waiting_totals['silent_lanes_count'] > len(waiting_silent_page)
+            or waiting_totals['stale_waits_count'] > len(waiting_stale_page)
             or waiting_projects_truncated
         )
         if len(assigned) > MAX_PAGE or len(to_review) > MAX_PAGE or waiting_truncated:
@@ -18978,13 +19047,12 @@ class ApiHandler(BaseHTTPRequestHandler):
             self._agent_prompt_projects(agent, principal, classified, settings),
             generated_at, server)
             for agent in agents if agent.get('owner') == principal.user_id]
-        waiting_items.sort(key=lambda w: (w.get('started_at') or '', w.get('project') or '', w.get('task') or '', w.get('episode_id') or ''))
-        waiting_silent.sort(key=lambda s: (s.get('started_at') or '', s.get('project') or '', s.get('task') or '', s.get('episode_id') or ''))
         waiting_partial = bool(
             waiting_unavailable
             or waiting_totals.get('journal_incomplete')
             or waiting_totals.get('journal_damaged_count')
             or waiting_totals.get('unreadable_count')
+            or waiting_totals.get('unreadable_tasks_count')
             or waiting_warnings
         )
         waiting_on_you = {
@@ -18994,8 +19062,11 @@ class ApiHandler(BaseHTTPRequestHandler):
             'snoozed_count': waiting_totals['snoozed_count'],
             'silent_lanes_count': waiting_totals['silent_lanes_count'],
             'unreadable_count': waiting_totals['unreadable_count'],
-            'items': waiting_items[:MAX_PAGE],
-            'silent': waiting_silent[:MAX_PAGE],
+            'stale_waits_count': waiting_totals['stale_waits_count'],
+            'unreadable_tasks_count': waiting_totals['unreadable_tasks_count'],
+            'items': waiting_items_page,
+            'silent': waiting_silent_page,
+            'stale': waiting_stale_page,
             'unavailable': waiting_unavailable,
             'partial': waiting_partial,
             'truncated': waiting_truncated,
