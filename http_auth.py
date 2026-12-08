@@ -4829,8 +4829,8 @@ class Service:
             return []
         if not (principal.superuser or principal.user_id == agent.get('owner')):
             return []
-        if not agent.get('enabled'):
-            return []
+        if not agent.get('enabled') or http_authority.is_interviewer_agent(agent):
+            return []                     # kittrial-5bb.674 r3: a live interviewer is never offered a grant
         owner_id = agent.get('owner')
         with self.store.lock:
             moment = self._expiry_now() if moment is None else moment
