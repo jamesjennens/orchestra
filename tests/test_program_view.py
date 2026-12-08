@@ -843,6 +843,27 @@ console.log(JSON.stringify({verified: render(payload.verified), removed: render(
         self.assertNotEqual(rendered['iface.pending.v1'][2], rendered_removed['iface.pending.v1'][2])
         self.assertNotEqual(rendered['iface.accepted.v1'][2], rendered_removed['iface.accepted.v1'][2])
 
+    def test_jjbp_interface_origin_is_rendered_as_text(self):
+        import shutil
+        import test_http_web
+
+        node = shutil.which('node')
+        if not node:
+            self.skipTest('node is not installed')
+        origin = {'route': 'ssh-jjbp-staging', 'actor': 'synthetic-actor', 'principal': 'person:<b>literal</b>'}
+        section = {'state': 'ok', 'items': [{'key': 'iface.jjbp.v1', 'lifecycle': 'draft', 'revision': 1,
+                                            'proposal_origin': origin}]}
+        code = """await import(process.argv[1]);
+const view = await import(process.argv[2]);
+const table = view.interfacesTable(JSON.parse(process.argv[3]));
+console.log(JSON.stringify({text: table.textContent, tags: table.querySelectorAll('b').length}));"""
+        result = test_http_web.run_node_module(self, node, code, (KIT / 'tests/web_dom_shim.mjs').as_uri(),
+                                               (KIT / 'web/js/views/program.js').as_uri(), json.dumps(section))
+        self.assertEqual(0, result.returncode, result.stderr)
+        rendered = json.loads(result.stdout.strip().splitlines()[-1])
+        self.assertIn('SSH via JJBP staging, person:<b>literal</b>', rendered['text'])
+        self.assertEqual(0, rendered['tags'])
+
 
 if __name__ == '__main__':
     unittest.main()

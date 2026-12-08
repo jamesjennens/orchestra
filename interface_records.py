@@ -43,6 +43,10 @@ class Refusal(ValueError):
     status = 409
 
 
+class DraftRefusal(Refusal):
+    status = 403
+
+
 @contextmanager
 def context(value):
     token = _CONTEXT.set(value)
@@ -318,15 +322,21 @@ def view(entry, entries=(), verification=None, operators=None):
                 compatibility=evidence['state'], compatibility_evidence=evidence, trust='data', **extra)
 
 
-def get(rows, key, operators=None, verification=None):
+def get(rows, key, operators=None, verification=None, origin=None):
     entries,_=catalog(rows,operators)
-    return view(KIND.find_entry(rows, key, operators or ()),entries,verification,operators=operators)
+    answer = view(KIND.find_entry(rows, key, operators or ()), entries, verification, operators=operators)
+    if origin is not None:
+        row = next((row for row in rows if row.get('id') == answer.get('native_id')), None)
+        source = origin(row, answer)
+        if source is not None:
+            answer['proposal_origin'] = source
+    return answer
 
 
-def read(args, run, operators=None, verification=None):
+def read(args, run, operators=None, verification=None, origin=None):
     rest = [v for v in args if v != '--json']
     if rest[:1] == ['get'] and len(rest) == 2:
-        return get(KIND.read_rows(run), valid_key(rest[1]), operators, verification)
+        return get(KIND.read_rows(run), valid_key(rest[1]), operators, verification, origin)
     if not rest or rest[0] != 'list':
         raise ValueError('interface get KEY | list [--offset N --limit N] | propose|revise --file FILE')
     opts = {'offset': 0, 'limit': 20}
@@ -410,6 +420,7 @@ class ProgramContext:
         self.cache = {}
         self._anchor_indexes = {}
         self._row_indexes = {}
+        self.web_draft_proof = None
 
     def rows(self, project):
         if self.may_read is not None and not self.may_read(project):return None
@@ -719,7 +730,12 @@ class ProgramContext:
                         raise Refusal('Stored draft attribution does not match its native author and defining area')
                     attributed.append(named_actor)
             authors = KIND.draft_authors_for(row, target_rev, existing)
-            if not authors or any(not self.proposer_holds(a, record['owner_project']) for a in authors):
+            def holds(author):
+                result = self.web_draft_proof(row, existing, author) if self.web_draft_proof is not None else None
+                if result is False:
+                    raise Refusal('Verified JJBP staging provenance and current staging authority are required to accept this draft')
+                return self.proposer_holds(author, record['owner_project']) if result is None else result
+            if not authors or not all(holds(author) for author in authors):
                 raise Refusal('The stored draft proposer no longer coordinates its defining area')
             if any(not _eligible_host_operator(named_actor, self.operators) for named_actor in attributed):
                 raise Refusal('Stored draft attribution requires an eligible configured host operator')
@@ -849,10 +865,12 @@ def flags(record, usage, complete, compatibility='compatibility-unverified'):
     return result
 
 
-def apply_native(payload, actor, run, project, operator=False, operators=None, web_coordinator=False, party_check=None, web_service=False):
+def apply_native(payload, actor, run, project, operator=False, operators=None, web_coordinator=False,
+                 party_check=None, web_service=False, draft_hooks=None):
     # The route supplies context; the core owns all revision/evidence/CAS/replay writes.
     return KIND.apply_native(payload, actor, run, project, operator=operator, operators=operators,
-                             web_coordinator=web_coordinator, party_check=party_check, web_service=web_service)
+                             web_coordinator=web_coordinator, party_check=party_check, web_service=web_service,
+                             draft_hooks=draft_hooks)
 
 
 def validate_transition(plan):
@@ -954,9 +972,11 @@ def resume_transition(path,plan,run,operators):
 _core_apply=apply_native
 
 
-def apply_native(payload,actor,run,project,operator=False,operators=None,web_coordinator=False,party_check=None,web_service=False):
+def apply_native(payload,actor,run,project,operator=False,operators=None,web_coordinator=False,
+                 party_check=None,web_service=False,draft_hooks=None):
     result=_core_apply(payload,actor,run,project,operator=operator,operators=operators,
-                       web_coordinator=web_coordinator,party_check=party_check,web_service=web_service)
+                       web_coordinator=web_coordinator,party_check=party_check,web_service=web_service,
+                       draft_hooks=draft_hooks)
     row=KIND.shown(run,[result['native_id']])[0]
     record=KIND.existing_revisions(KIND.live_row(row,operators or ())[0]).get(result['revision'])
     if record is not None:

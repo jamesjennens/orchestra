@@ -3681,8 +3681,8 @@ translates `RecursionError` on deeply nested JSON payloads to a clean
 `ValueError` before any write across all `admin.py` commands that read JSON
 through it (including `reference-apply` and `capability-apply`, while strict
 duplicate-key decoding remains scoped to `interface-apply`; other routes are
-tracked under `kittrial-5bb.627`). No new web, SSH, or cross-project grant is
-added. Exact retries with the same `operation_id`, actor, and bytes reconcile
+tracked under `kittrial-5bb.627`). This host command does not grant any remote
+authority. Exact retries with the same `operation_id`, actor, and bytes reconcile
 idempotently; fresh `operation_id`s targeting an already-written revision are
 refused without writing a new receipt, **except** for `accept` under
 `kittrial-5bb.424`:
@@ -3703,6 +3703,91 @@ view carry `attribution_verified` / `proposed_attribution_verified` (and
 `[unverified]` in the web table), which reflect whether the already-named
 attribution author is currently on the host operator allowlist without exposing
 the allowlist itself.
+
+#### JJBP staging interface drafts
+
+The route ships off. It is confined to the single JJBP staging wrapper and
+allows the bound JJBP coordinator to propose a new draft or revise that actor's
+own never-accepted draft. The only defining area is `jjbp`. The program
+interface mutex, project lock, current program link and exact revision/hash
+checks also apply to this route. The program coordinator accepts through
+authenticated HTTP after reviewing the exact draft, as a separate actor and
+party. Ordinary endpoints and verification or acceptance over SSH continue to
+refuse writes.
+
+The deployment operator rolls out the route in this order:
+
+1. Install the kit with the switch absent or off. Have the deployment operator
+   inspect the installed wrapper's entire command guard and every branch it
+   admits before changing the wrapper or installing the forced line. Preserve
+   the guard. Parse `key_projects` as a frozen set and `key_principal` from the
+   server's forced-command launch arguments, using the usual endpoint's
+   duplicate-principal validation. In the permitted interface branch, call
+   `endpoint.execute_jjbp_staging` with the server's runtime root, request, the
+   wrapper's own canonical path and both host-parsed bindings. On every other
+   permitted branch, pass both of the same bindings to `endpoint.execute`.
+   Confirm that every branch refuses projects outside the binding and actors
+   outside the principal's registry. The supplied wrapper path must resolve to
+   the running Python main file before the endpoint dispatches the request.
+   Staging admission checks the running file against the configured wrapper,
+   including when it rechecks under the project write lock. Use the staging
+   wrapper as the program started by the forced command and inspect the
+   resolved target of any symlink used to name it.
+2. Inspect the actual forced line with the PM. It must be dedicated to this
+   wrapper, with one named principal and exactly the program project and
+   `jjbp`. Check that the program's session registry binds the one JJBP
+   coordinator actor to that principal. The coordinator actor must stay off
+   the deployment operator list. James installs the dedicated forced line.
+3. Ensure the installation's service account owns a regular
+   `deployment.private.json` at mode 0600 before configuring the route. As that
+   account, use
+   `admin.py --root ROOT jjbp-interface-drafts --actor OPERATOR --file OPTIONS.json`.
+   The options object holds exactly `enabled` (boolean), `wrapper` (absolute
+   path to the installed `staging_endpoint.py`), `program` (project ID),
+   `principal` and `coordinator` (the exact actor). Stage and inspect the
+   configuration with `enabled: false`. Set it true only after the forced
+   path and registry bindings have been checked. The command replaces
+   `deployment.private.json` at mode 0600 and records the acting operator,
+   timestamp and before/after settings in `jjbp_interface_drafts_audit`.
+   For read-back, inspect `jjbp_interface_drafts` and its audit in the private
+   file as the service account. Keep the host-generated `proof_secret` private.
+4. Verify an eligible draft on the dedicated route and refusal of the same
+   operation over the ordinary endpoint. Check the native author and
+   `proposal_origin` in `interface get` and the PM's HTTP detail read. The
+   verified origin appears as text in the program interface table. Confirm
+   that web acceptance names the exact reviewed revision and hash.
+
+Each draft has a host-private, signed binding under
+`<project>/.interface-ssh-provenance/<digest>.json` (directory 0700, file
+0600). The binding ties the route and principal to the program, native anchor,
+author and comment, revision and hash. Staging web acceptance requires an
+enabled route and the complete matching binding. Turning the route off
+blocks staging proposals, revisions and acceptance under the staging authority.
+Existing drafts stay readable. With the setting absent, a retained binding
+blocks staging acceptance. Drafts without a binding use the ordinary author
+standing rule. When the route is configured, incomplete, missing or edited
+evidence blocks this proposer from web acceptance. Retry an
+uncertain staging write using the same operation ID and content. An operator
+must reconcile the lineage when another author has written its current draft
+before the staging coordinator can proceed. The audit
+directory is included in the coordination backup. Restore it alongside the
+original project's native rows and preserve the deployment's private
+configuration. Restoring as a new project does not transfer staging authority.
+
+To roll back, use the same operator command with `enabled: false` before
+changing the wrapper or kit. The 75ecc0a7 and 986aa976 kits read existing
+`interface-entry-v1` drafts and their native author. Preserve the original
+new-kit backup and the private deployment configuration for a later new-kit
+restore. The old coordination validator refuses a sidecar with an
+`.interface-ssh-provenance/<digest>.json` entry with `Invalid coordination
+backup path`. To restore with the older kit, use a separate copy of the
+complete native backup, coordination sidecar and journal snapshot for the
+same generation. In `backups/PROJECT.coordination.json` on that copy, remove
+only the `.interface-ssh-provenance/<digest>.json` entries from `files`. If the
+restore will use `backups/PROJECT.coordination.last-complete.json` on the copy,
+make the same change there. Retain all other file entries and sidecar fields.
+Use the sanitized copy for the older-kit restore. The preserved original
+retains the signed evidence for a future new-kit restore.
 
 ### Interface attribution: one-way format, upgrade and rollback
 

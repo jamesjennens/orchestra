@@ -1457,7 +1457,7 @@ def trace_answer(root,path,name,args,actor,authority_config=None,key_projects=No
                              journal_of=journal_of)
     return result,''.join(run_warnings)
 
-def interface_section(name,operators,readable,state,read_rows_of,rows,offset):
+def interface_section(name,operators,readable,state,read_rows_of,rows,offset,origin=None):
     """The program view's interfaces section (kittrial-5bb.467): the register entries of ``interface list`` and the
     usage the ProgramContext reads, where ``readable`` (None: any project, an operator's unbound key) is the only gate
     on an area, checked before it is read. An area outside it reads None, so the coverage is incomplete and the flags
@@ -1471,6 +1471,12 @@ def interface_section(name,operators,readable,state,read_rows_of,rows,offset):
         memberships=held.get('memberships'),users=held.get('users'),may_read=allowed)
     entries,incomplete=interface_records.catalog(rows,operators)
     views=[interface_records.view(entry,entries,operators=operators) for entry in entries]
+    if origin is not None:
+        by_id = {row.get('id'): row for row in rows}
+        for view in views:
+            source = origin(by_id.get(view.get('native_id')), view)
+            if source is not None:
+                view['proposal_origin'] = source
     usage,coverage=context.usage()
     complete=bool(coverage['complete']) and not incomplete and all(
         entry['state'] not in ('malformed','unsupported','conflicted') for entry in entries)
@@ -1588,7 +1594,8 @@ def program_answer(root,path,name,args,actor,authority_config=None,key_projects=
         if other in read_rows:return read_rows[other]
         loaded=read_area(other)
         return None if loaded is None else loaded[1]
-    interfaces=interface_section(name,operators,readable,state,interface_rows,rows,options['interfaces_offset'])
+    interfaces=interface_section(name,operators,readable,state,interface_rows,rows,options['interfaces_offset'],
+                                 _interface_origin(root,path,name,operators))
     import program_decisions
     states={area:('in' if area in on_page and (facts is None or area in facts) else 'not-checked')
             for area,side in sides.items() if side=='in'}
@@ -1774,23 +1781,141 @@ def find_read(root, path, name, request, key_projects=None, key_principal=None):
         return {'returncode': 0, 'stdout': output, 'stderr': warning_text(warnings)}
 
 
-def execute(root,request,authority_config=None,require_authority=False,key_projects=None,key_principal=None,frame=None,rows=None,authority_state=None):
+def _interface_origin(root, path, project, operators):
+    from jjbp_interface_drafts import current_setting, origin_for_view
+
+    options = current_setting(root)
+    if options is None or options['program'] != project:
+        return None
+    return lambda row, answer: origin_for_view(path, options, row, answer, operators)
+
+
+def _write_jjbp_interface(root, path, request, args, run, warnings, wrapper, project,
+                          actor, key_projects, key_principal, project_path):
+    import interface_lock
+    import interface_records
+    import jjbp_interface_drafts as staging
+    from admin import resolve_http_state_path
+    from http_authority import AuthorityDenied, file_lock, read_state
+
+    denial = {'returncode': 2, 'stdout': '', 'records_status': 403,
+              'stderr': 'Interface writes need authenticated web authority or the operator interface-apply command.\n'}
+
+    def refused(error):
+        return {'returncode': 2, 'stdout': '', 'records_status': error.status, 'stderr': str(error) + '\n'}
+
+    payload = interface_records.KIND.write_payload(args, request.get('attachments', {}),
+                                                   commands=('propose', 'revise'))
+    if args[0] == 'propose' and payload.get('owner_project') != staging.AREA:
+        return refused(interface_records.DraftRefusal('JJBP staging may write only owner_project jjbp'))
+    interface_records.KIND.validate_payload(payload)
+    if payload['state'] != 'accepted' or payload['compatibility']['change'] != 'initial':
+        return refused(interface_records.DraftRefusal('JJBP staging writes only initial interface drafts'))
+    runner = NativeRunner(run, project=path)
+
+    with interface_lock.held(root):
+        options = staging.admitted(root, path, wrapper, project, actor, key_principal, key_projects)
+        if options is None:
+            return denial
+        operators = configured_operators(root)
+        try:
+            store, _ = resolve_http_state_path(root, strict=True)
+            state = read_state(store) if store is not None else {}
+        except (AuthorityDenied, OSError, ValueError, RecursionError):
+            return denial
+
+        def allowed(other):
+            return other in (project, staging.AREA)
+
+        def read_project(other):
+            if not allowed(other):
+                return None
+            other_path = project_path(other)
+            if not (other_path / '.beads/metadata.json').is_file():
+                return None
+            with held_coordination_lock(other_path, shared=True):
+                if store is not None:
+                    with file_lock(str(store) + '.lock', shared=True):
+                        context.set_authority(read_state(store))
+                        return export(other_path)
+                return export(other_path)
+
+        def export(other_path):
+            stdout, notes = native.split(native.run(native.argv(root, other_path, actor, ['export', '--all']),
+                                                     environment(root)))
+            if notes:
+                warnings.append(notes)
+            return [record_json.loads_row(line) for line in stdout.splitlines() if line.strip()]
+
+        context = interface_records.ProgramContext(project, read_project, operators=operators,
+            authority_state=state, memberships=state.get('memberships'), users=state.get('users'),
+            may_propose=lambda other: other == staging.AREA, may_read=allowed)
+        try:
+            context.prepare(payload)
+        except interface_records.Refusal as error:
+            return refused(error)
+        except AuthorityDenied:
+            return denial
+
+        def effect():
+            try:
+                staging.check_lineage(context, path, options, payload, actor)
+                with interface_records.context(context):
+                    result = interface_records.apply_native(payload, actor, runner, path, operators=operators,
+                        draft_hooks=staging.writer(path, options, payload['operation_id']))
+            except interface_records.Refusal as error:
+                return refused(error)
+            return {'returncode': 0, 'stdout': json.dumps(result, ensure_ascii=False) + '\n',
+                    'stderr': ''.join(warnings)}
+
+        with held_coordination_lock(path):
+            if staging.admitted(root, path, wrapper, project, actor, key_principal, key_projects) != options:
+                return denial
+            with file_lock(str(store) + '.lock', shared=True) if store is not None else contextlib.nullcontext():
+                try:
+                    context.set_authority(read_state(store) if store is not None else {})
+                except AuthorityDenied:
+                    return denial
+                # The writer's own operation receipt is reconciled only after these live
+                # checks. An outer replay cannot return before the staging draft check.
+                uncached = dict(request, operation_id=None)
+                return guarded_write(root, uncached, journal_path(path), effect, runner=runner)
+
+
+def execute_jjbp_staging(root, request, *, wrapper, key_projects, key_principal):
+    """The installed staging wrapper passes its own path and forced-command bindings."""
+    return execute(root, request, key_projects=key_projects, key_principal=key_principal,
+                   _jjbp_wrapper=wrapper)
+
+
+def execute(root,request,authority_config=None,require_authority=False,key_projects=None,key_principal=None,frame=None,
+            rows=None,authority_state=None,*,_jjbp_wrapper=None):
     key_project_refusal(request,key_projects)
     # ``rows`` and ``authority_state`` (kittrial-5bb.592 r5, the Agents page's direct read) are Python-only arguments of
     # this one path, after its gate: main's stdin loop never passes them and a request's own fields never become them.
     # kittrial-5bb.454 (the trust boundary): an HTTP-shaped actor, or a look-alike, is refused on every action of a
     # host route before any action is answered, so no native row a host route writes carries one.
     refuse_http_actor(request.get('actor') if isinstance(request,dict) else None,authority_config is not None)
+    if _jjbp_wrapper is not None:
+        # A supplied adapter path cannot make the canonical endpoint the staging process.
+        from jjbp_interface_drafts import running_program_file
+        try:
+            matches = Path(_jjbp_wrapper).resolve(strict=True) == running_program_file()
+        except (OSError, RuntimeError, TypeError, ValueError):
+            matches = False
+        if not matches:
+            return {'returncode': 2, 'stdout': '', 'records_status': 403,
+                    'stderr': 'JJBP staging requires the running staging wrapper.\n'}
     import interface_lock
     try:
         return _execute(root,request,authority_config,require_authority,key_projects,key_principal,frame,
-                        rows=rows,authority_state=authority_state)
+                        rows=rows,authority_state=authority_state,jjbp_wrapper=_jjbp_wrapper)
     except interface_lock.Busy as error:
         return {'returncode':2,'stdout':'','stderr':str(error)+'\n','records_status':503}
 
 
 def _execute(root,request,authority_config=None,require_authority=False,key_projects=None,key_principal=None,frame=None,
-             rows=None,authority_state=None):
+             rows=None,authority_state=None,jjbp_wrapper=None):
     # kittrial-5bb.592 r5: rows the caller holds answer the `work` read only (the Agents page's direct read).
     if rows is not None and not (isinstance(request,dict) and request.get('action')=='work'):
         raise ValueError('Rows are given only to the work read')
@@ -2574,6 +2699,14 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
             return stdout
         writing=args[:1] and args[0] in ('propose','revise','accept','web-verify','report','web-verify-check','report-check')
         if writing and not by_service:
+            if (jjbp_wrapper is not None and authority_config is None and not require_authority
+                    and args[0] in ('propose', 'revise')):
+                from jjbp_interface_drafts import admitted
+                options = admitted(root, path, jjbp_wrapper, name, actor, key_principal, key_projects)
+                if options is not None:
+                    return _write_jjbp_interface(root, path, request, args, run, run_warnings,
+                                                 jjbp_wrapper, name, actor, key_projects, key_principal,
+                                                 lambda other: project_dir(root, other))
             return {'returncode':2,'stdout':'','stderr':'Interface writes need authenticated web authority or the operator interface-apply command.\n','records_status':403}
         def ctx_for(writing):
             from http_authority import read_state,decide,CAP_READ,CAP_COORDINATE
@@ -2620,8 +2753,10 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
             context=ctx_for(False)
             configuration=deployment_document(root/'deployment.private.json') if (root/'deployment.private.json').is_file() else {}
             listed=configured_verifiers(root)
-            result=interface_records.read(args,run,configured_operators(root),verification=lambda entry:
-                context.compatibility(entry,verifiers=listed,config=configuration,journal=path))
+            operators=configured_operators(root)
+            origin=_interface_origin(root,path,name,operators) if args[:1]==['get'] else None
+            result=interface_records.read(args,run,operators,verification=lambda entry:
+                context.compatibility(entry,verifiers=listed,config=configuration,journal=path),origin=origin)
             usage,coverage=context.usage()
             result['program_coverage']=coverage
             for item in result.get('items', [result] if 'record' in result else []):
@@ -2707,6 +2842,12 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         import interface_lock
         with interface_lock.held(root):
             context=ctx_for(True)
+            if coordinator:
+                from jjbp_interface_drafts import web_draft_author
+                context.web_draft_proof = lambda row, revisions, author: web_draft_author(
+                    root, path, context.operators, context.authority_state, payload,
+                    actor, user_id, row, revisions, author,
+                )
             try:context.prepare(payload)
             except interface_records.Refusal as error:
                 return {'returncode':2,'stdout':'','stderr':str(error)+'\n','records_status':error.status}
