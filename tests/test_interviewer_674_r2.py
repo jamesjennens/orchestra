@@ -10,6 +10,7 @@
   forms (a flagged agent's ordinary credential, and the per-interview fenced one), so a 403 from inside a handler can
   never count as the fence.
 """
+import inspect
 import unittest
 from unittest import mock
 
@@ -93,9 +94,11 @@ class StaleGrantTests(part1.InterviewerCase):
                 self.assertFalse(covered[agent_id]['grant_in_effect'])
                 secret, credential_id = self.plant(agent_id, ['read', 'tasks'])
                 credential = state['credentials'][credential_id]
+                clocks = {}                       # the .651 clock arguments, where this base has them
+                if 'now' in inspect.signature(http_authority.credential_capabilities).parameters:
+                    clocks = {'now': self.service._expiry_now(), 'raw_now': self.service._raw_now()}
                 self.assertEqual(frozenset(), http_authority.credential_capabilities(
-                    state, credential, state['users'][credential['user_id']], self.project,
-                    now=self.service._expiry_now(), raw_now=self.service._raw_now()))
+                    state, credential, state['users'][credential['user_id']], self.project, **clocks))
 
 
 class HandlerNeverRanTests(part1.InterviewerCase):
