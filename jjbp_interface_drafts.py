@@ -198,7 +198,7 @@ def _load(path, secret, program):
         return None
     data = record_json.loads(read_regular_text(path, limit=8192), object_pairs_hook=_unique_json_object)
     validate_entry(data, path.name, program)
-    if not hmac.compare_digest(data['mac'], _signature(data, secret)):
+    if secret is not None and not hmac.compare_digest(data['mac'], _signature(data, secret)):
         raise ValueError('JJBP staging provenance authentication failed')
     return data
 
@@ -324,50 +324,105 @@ def check_lineage(context, path, options, payload, actor):
             raise DraftRefusal('The current draft has no verified JJBP staging provenance')
 
 
-def web_draft_author(root, path, operators, state, payload, acceptor, user_id, row, revisions, author):
-    """Decide the staging author's standing, or leave an unrelated author to the web rule."""
-    from http_authority import actor_parties, http_actor_id
+def _journal_present(folder):
+    """Validate the provenance directory itself; False only when genuinely absent."""
+    try:
+        _private(folder, directory=True)
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def _last_verified_staging_acceptance(path, row, revisions, operators, target):
+    """Highest revision < target accepted through the operator route with verified staging provenance."""
+    from interface_records import KIND
+    import keyed_records as core
+
+    journal = Path(path) / KIND.journal
+    try:
+        info = journal.lstat()
+    except OSError:
+        return 0
+    if not stat.S_ISDIR(info.st_mode):
+        return 0
+    live_acceptances = KIND.live_acceptances(row, operators)
+    verified = 0
+    try:
+        entries = list(journal.iterdir())
+    except OSError:
+        return 0
+    for file in entries:
+        if file.suffix != '.json' or not core.SHA256_TEXT.fullmatch(file.stem):
+            continue
+        try:
+            if not stat.S_ISREG(file.lstat().st_mode):
+                continue
+            receipt = core.read_host_json(file)
+            core.validate_receipt(receipt)
+        except (OSError, ValueError, TypeError):
+            continue
+        if (receipt.get('operation') != 'accept' or receipt.get('status') != 'complete'
+                or receipt.get('staging_provenance_verified') is not True
+                or receipt.get('id') != row.get('id')):
+            continue
+        rev = receipt.get('revision')
+        if type(rev) is not int or not (1 <= rev < target):
+            continue
+        rec = revisions.get(rev)
+        if rec is None or rec.get('acceptance_state') not in ('accepted', 'superseded'):
+            continue
+        accepted_sha = (receipt.get('acceptance') or {}).get('record_sha256')
+        evidence = live_acceptances.get(rev)
+        if (accepted_sha == rec['sha256'] and evidence is not None
+                and evidence.get('record_sha256') == rec['sha256'] and rev > verified):
+            verified = rev
+    return verified
+
+
+def _staged_revisions_in_scope(path, row, start_after, target):
+    """Bound revisions in (start_after, target]; raises on invalid or unreadable journal."""
+    program = Path(path)
+    folder = program / JOURNAL
+    if not _journal_present(folder):
+        return []
+    bound = []
+    for rev in range(start_after + 1, target + 1):
+        binding = folder / _file_name(program.name, row['id'], rev)
+        try:
+            binding.lstat()
+        except FileNotFoundError:
+            continue
+        bound.append(rev)
+    return bound
+
+
+def _verify_active_staging(path, options, operators, state, payload, acceptor, user_id, row, revisions, target,
+                           required_revs=()):
+    from http_authority import actor_parties
     from interface_records import DraftRefusal
     from review_workflow import same_party
     from sessions import owners
 
-    if http_actor_id(author) is not None:
+    if options is None or not options['enabled'] or options['program'] != Path(path).name:
         return None
-    options = current_setting(root)
-    if options is None:
-        program = Path(path)
-        target = payload.get('revision')
-        if not isinstance(target, int) or isinstance(target, bool) or target < 1:
-            return False
-        for rev in range(1, target + 1):
-            binding = program / JOURNAL / _file_name(program.name, row['id'], rev)
-            try:
-                binding.lstat()
-            except FileNotFoundError:
-                continue
-            except OSError:
-                # An unreadable binding path does not establish absence.
-                return False
-            return False
+    draft = revisions.get(target)
+    if draft is None or draft['sha256'] != payload.get('record_sha256'):
         return None
-    if options['program'] != Path(path).name or options['coordinator'] != author:
-        return None
-    if not options['enabled']:
-        return False
-    draft = revisions.get(payload['revision'])
-    if draft is None or draft['sha256'] != payload['record_sha256']:
-        return False
     entry = proof(path, options, row, draft)
-    if entry is None or entry['actor'] != author:
-        return False
+    if entry is None:
+        return None
+    for rev in required_revs:
+        if rev != target and proof(path, options, row, revisions.get(rev)) is None:
+            return None
     try:
         if not live_binding(options, path, operators):
-            return False
+            return None
         ownership = owners(path)
     except (OSError, ValueError):
-        return False
+        return None
     if not all(isinstance(state.get(key), dict) for key in ('agents', 'users', 'credentials')):
-        return False
+        return None
+    author = entry['actor']
     callers = set(actor_parties(state, acceptor, options['program']))
     if user_id:
         callers.add(user_id)
@@ -375,7 +430,89 @@ def web_draft_author(root, path, operators, state, payload, acceptor, user_id, r
     if (same_party(acceptor, author, ownership) or callers & proposers or
             any(ownership.get(party) == entry['principal'] for party in callers)):
         raise DraftRefusal('JJBP staging drafts require an independent accepting party')
-    return True
+    return entry
+
+
+def web_draft_lineage(root, path, operators, state, payload, acceptor, user_id, row, revisions):
+    """Target-level lineage decision over (V, target], independent of author type and setting state."""
+    target = payload.get('revision')
+    if not isinstance(target, int) or isinstance(target, bool) or target < 1:
+        return False
+    floor = _last_verified_staging_acceptance(path, row, revisions, operators, target)
+    try:
+        bound_revs = _staged_revisions_in_scope(path, row, floor, target)
+    except (OSError, ValueError):
+        return False
+    if not bound_revs:
+        return None
+    options = current_setting(root)
+    entry = _verify_active_staging(
+        path, options, operators, state, payload, acceptor, user_id, row, revisions, target, bound_revs,
+    )
+    return True if entry is not None else False
+
+
+def web_draft_author(root, path, operators, state, payload, acceptor, user_id, row, revisions, author):
+    """Decide the staging author's standing, or leave an unrelated author to the web rule."""
+    from http_authority import http_actor_id
+
+    if http_actor_id(author) is not None:
+        return None
+    options = current_setting(root)
+    if options is None or options['program'] != Path(path).name or options['coordinator'] != author:
+        return None
+    entry = _verify_active_staging(
+        path, options, operators, state, payload, acceptor, user_id, row, revisions, payload.get('revision'),
+    )
+    return entry is not None and entry['actor'] == author
+
+
+def host_escape_hatch(root, path, operators, row, revisions, target_rev, author):
+    """Authorize a bound staged author when a configured host operator accepts via interface-apply."""
+    from interface_records import KIND
+
+    program = Path(path)
+    folder = program / JOURNAL
+    try:
+        _private(folder, directory=True)
+    except (OSError, ValueError):
+        return None
+    accepted_before = [rev for rev, rec in revisions.items()
+                       if rec.get('acceptance_state') in ('accepted', 'superseded') and rev < target_rev]
+    floor = max(accepted_before) if accepted_before else 0
+    rev_authors = KIND.revision_authors_on(row)
+    authored = [rev for rev in sorted(revisions)
+                if floor < rev <= target_rev
+                and (revisions.get(rev) or {}).get('acceptance_state') == 'draft'
+                and rev_authors.get(rev) == author]
+    if not authored:
+        return None
+    options = current_setting(root)
+    secret = (options['proof_secret']
+              if (options is not None and options['program'] == program.name and options['coordinator'] == author)
+              else None)
+    for rev in authored:
+        draft = revisions[rev]
+        binding_path = folder / _file_name(program.name, row['id'], rev)
+        try:
+            data = _load(binding_path, secret, program.name)
+        except (OSError, ValueError, TypeError, RecursionError):
+            return None
+        if (data is None or data['status'] != 'complete' or data['id'] != row['id']
+                or data['key'] != draft['key'] or data['revision'] != rev
+                or data['record_sha256'] != draft['sha256'] or data['actor'] != author
+                or _comment(row, draft, author) != data['comment_id']):
+            return None
+    verified = False
+    if options is not None and options['enabled'] and options['program'] == program.name:
+        try:
+            if (live_binding(options, path, operators)
+                    and proof(path, options, row, revisions.get(target_rev)) is not None
+                    and all(proof(path, options, row, revisions.get(rev)) is not None for rev in authored)):
+                verified = True
+        except (OSError, ValueError):
+            verified = False
+    return {'bound_revisions': authored, 'verified': verified}
 
 
 def origin_for_view(path, options, row, view, operators):

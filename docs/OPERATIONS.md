@@ -3763,22 +3763,35 @@ Each draft has a host-private, signed binding under
 author and comment, revision and hash. Staging web acceptance requires an
 enabled route and the complete matching binding. Turning the route off
 blocks staging proposals, revisions and acceptance under the staging authority.
-Existing drafts stay readable. With the setting absent, a retained binding on
-any revision from 1 to the target in a draft lineage blocks web acceptance for
-that lineage; a configured operator may still accept via `admin.py
-interface-apply` after a rollback. Lineages without a binding use the ordinary
-author standing rule. When the route is configured, incomplete, missing or edited
-evidence blocks this proposer from web acceptance. Retry an
-uncertain staging write using the same operation ID and content. An operator
-must reconcile the lineage when another author has written its current draft
-before the staging coordinator can proceed. The audit
+Existing drafts stay readable. Whenever the staging setting does not name this
+program and enabled coordinator (absent, disabled, re-pointed coordinator, or
+re-pointed program), the lineage decision is made once per target independently
+of author type over `(V, target]`, where `V` is the most recent revision
+accepted through the operator route with verified staging provenance (or
+revisions `1..target` when no such `V` exists): any retained binding in scope,
+or any invalid or symlinked `.interface-ssh-provenance` directory, blocks web
+acceptance for that target. Once a staged revision has been accepted through the
+operator route with verified staging provenance, later web-only cycles after `V`
+are no longer blocked by the earlier binding. After a rollback or configuration
+change, a configured host operator (listed in `deployment.private.json`'s
+`operators`, without adding the staging coordinator to `operators` and without
+`void-record`) may still accept a bound revision or a superseding draft in its
+cycle via `admin.py interface-apply` (optionally with `--reason`); with no
+configured operator, `interface-apply` refuses. Each such escape-hatch
+acceptance writes an audit record naming the operator, revision, target and
+reason to the acceptance receipt and to a native comment on the anchor. Lineages
+without a binding in scope use the ordinary author standing rule. When the route
+is configured, incomplete, missing or edited evidence blocks this proposer from
+web acceptance. Retry an uncertain staging write using the same operation ID and
+content. An operator must reconcile the lineage when another author has written
+its current draft before the staging coordinator can proceed. The audit
 directory is included in the coordination backup. Restore it alongside the
 original project's native rows and preserve the deployment's private
 configuration. Restoring as a new project does not transfer staging authority.
 
 To roll back, use the same operator command with `enabled: false` before
-changing the wrapper or kit. The 75ecc0a7 and 986aa976 kits read existing
-`interface-entry-v1` drafts and their native author. Preserve the original
+changing the wrapper or kit. The 75ecc0a7, 986aa976 and 5f8c1714 kits read
+existing `interface-entry-v1` drafts and their native author. Preserve the original
 new-kit backup and the private deployment configuration for a later new-kit
 restore. The old coordination validator refuses a sidecar with an
 `.interface-ssh-provenance/<digest>.json` entry with `Invalid coordination

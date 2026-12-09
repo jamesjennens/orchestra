@@ -7,7 +7,7 @@ import contextvars
 import json
 import re
 import time
-from datetime import date
+from datetime import date, datetime, timezone
 from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
@@ -274,6 +274,21 @@ def acceptance_rules(record, acceptance, run):
     ctx.accept(record)
 
 
+def _receipt_metadata(prior):
+    extra = {}
+    if isinstance(prior, dict):
+        for key in ('staging_provenance_verified', 'staging_escape_audit'):
+            if key in prior:
+                extra[key] = prior[key]
+    ctx = _CONTEXT.get()
+    if ctx is not None:
+        if ctx.staging_provenance_verified:
+            extra['staging_provenance_verified'] = True
+        if ctx.staging_escape_audit is not None and 'staging_escape_audit' not in extra:
+            extra['staging_escape_audit'] = dict(ctx.staging_escape_audit)
+    return extra
+
+
 KIND = keyed_entries.AnchoredKind(
     noun='interface', title='Interface', command='interface', type_label='interface',
     state_labels={'draft': 'interface:draft', 'accepted': 'interface:accepted'},
@@ -286,7 +301,8 @@ KIND = keyed_entries.AnchoredKind(
     parse_entry=parse_entry, validate_entry=validate_entry, entry_record=entry_record,
     validate_content=validate_content, content_fields=REVISION_FIELDS,
     write_time_rules=write_time_rules, pre_write=pre_write, acceptance_rules=acceptance_rules,
-    extra_records={'interface-verification':interface_verification.read_record})
+    extra_records={'interface-verification':interface_verification.read_record},
+    receipt_metadata=_receipt_metadata)
 
 
 def catalog(rows, operators=None):
@@ -420,7 +436,12 @@ class ProgramContext:
         self.cache = {}
         self._anchor_indexes = {}
         self._row_indexes = {}
+        self.web_draft_lineage = None
         self.web_draft_proof = None
+        self.host_escape_hatch = None
+        self.escape_reason = None
+        self.staging_provenance_verified = False
+        self.staging_escape_audit = None
 
     def rows(self, project):
         if self.may_read is not None and not self.may_read(project):return None
@@ -717,26 +738,71 @@ class ProgramContext:
             row = next(r for r in self.own() if r.get('id') == selected['native_id'])
             row = KIND.live_row(row, self.operators)[0]
             existing = KIND.existing_revisions(row)
+            self.staging_provenance_verified = False
+            self.staging_escape_audit = None
             target_rev = revision or record['revision']
+            draft_target = (target_rev - 1
+                            if record.get('acceptance_state') == 'accepted' and target_rev > 1
+                            else target_rev)
+            if self.web_draft_lineage is not None:
+                lineage = self.web_draft_lineage(row, existing)
+                if lineage is False:
+                    raise Refusal('Verified JJBP staging provenance and current staging authority are required to accept this draft')
+                if lineage is True:
+                    self.staging_provenance_verified = True
             rev_authors = KIND.revision_authors_on(row)
             accepted_before = [rev for rev, rec in existing.items()
-                               if rec.get('acceptance_state') in ('accepted', 'superseded') and rev < target_rev]
+                               if rec.get('acceptance_state') in ('accepted', 'superseded') and rev < draft_target]
             floor = max(accepted_before) if accepted_before else 0
             attributed = []
             for rev, rec in sorted(existing.items()):
-                if floor < rev <= target_rev and rec.get('acceptance_state') == 'draft' and 'attribution' in rec:
+                if floor < rev <= draft_target and rec.get('acceptance_state') == 'draft' and 'attribution' in rec:
                     named_actor, named_area = parse_attribution(rec['attribution'], rec['owner_project'])
                     if rev_authors.get(rev) != named_actor or named_area != record['owner_project']:
                         raise Refusal('Stored draft attribution does not match its native author and defining area')
                     attributed.append(named_actor)
-            authors = KIND.draft_authors_for(row, target_rev, existing)
+            authors = KIND.draft_authors_for(row, draft_target, existing)
+            escape_bound = set()
+            escape_verified = True
+            used_escape = False
             def holds(author):
+                nonlocal escape_verified, used_escape
                 result = self.web_draft_proof(row, existing, author) if self.web_draft_proof is not None else None
                 if result is False:
                     raise Refusal('Verified JJBP staging provenance and current staging authority are required to accept this draft')
-                return self.proposer_holds(author, record['owner_project']) if result is None else result
+                if result is not None:
+                    if result is True:
+                        self.staging_provenance_verified = True
+                    return result
+                if self.proposer_holds(author, record['owner_project']):
+                    return True
+                if self.host_escape_hatch is not None and _eligible_host_operator(self.host_operator, self.operators):
+                    hatch = self.host_escape_hatch(row, existing, draft_target, author)
+                    if hatch is not None:
+                        used_escape = True
+                        escape_bound.update(hatch['bound_revisions'])
+                        if not hatch['verified']:
+                            escape_verified = False
+                        return True
+                return False
             if not authors or not all(holds(author) for author in authors):
                 raise Refusal('The stored draft proposer no longer coordinates its defining area')
+            if used_escape:
+                if escape_verified:
+                    self.staging_provenance_verified = True
+                reason = self.escape_reason or 'operator escape-hatch acceptance of bound JJBP staging draft'
+                self.staging_escape_audit = {
+                    'operator': self.host_operator,
+                    'at': datetime.now(timezone.utc).isoformat(timespec='seconds'),
+                    'program': self.project,
+                    'key': record['key'],
+                    'target': row['id'],
+                    'target_revision': draft_target,
+                    'revision': draft_target + 1,
+                    'bound_revisions': sorted(escape_bound),
+                    'reason': reason,
+                    'verified_staging_provenance': bool(escape_verified),
+                }
             if any(not _eligible_host_operator(named_actor, self.operators) for named_actor in attributed):
                 raise Refusal('Stored draft attribution requires an eligible configured host operator')
 
@@ -978,6 +1044,16 @@ def apply_native(payload,actor,run,project,operator=False,operators=None,web_coo
                        web_coordinator=web_coordinator,party_check=party_check,web_service=web_service,
                        draft_hooks=draft_hooks)
     row=KIND.shown(run,[result['native_id']])[0]
+    ctx=_CONTEXT.get()
+    if ctx is not None and ctx.staging_escape_audit is not None and payload['operation']=='accept':
+        audit=ctx.staging_escape_audit
+        note=('JJBP staging escape-hatch acceptance by %s: revision %d (target %s %s rev %d, bound %s): %s'
+              % (audit['operator'],audit['revision'],audit['target'],audit['key'],
+                 audit['target_revision'],','.join(str(r) for r in audit['bound_revisions']),
+                 audit['reason']))
+        if not any(c.get('text')==note and c.get('author')==actor for c in row.get('comments',[]) if isinstance(c,dict)):
+            run(['comments','add',result['native_id'],note,'--json'])
+        result['escape_hatch_audit']=dict(audit)
     record=KIND.existing_revisions(KIND.live_row(row,operators or ())[0]).get(result['revision'])
     if record is not None:
         result.update(sha256=record['sha256'],lifecycle=record['state'] if record['acceptance_state']=='accepted' else 'draft',

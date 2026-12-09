@@ -11630,6 +11630,7 @@ def _main():
     a.add_argument('--actor',required=True);a.add_argument('--file',required=True)
     a=sub.add_parser('interface-apply',help='apply an interface draft (rev 1), revise (draft rev N+1 on defining area behalf) or accept (operator allowlist)')
     a.add_argument('project');a.add_argument('--actor',required=True);a.add_argument('--file',required=True);a.add_argument('--state',help='HTTP authority state for live owner-backed program links')
+    a.add_argument('--reason',default=None,help='audit reason when a configured operator accepts a bound JJBP staging draft')
     a=sub.add_parser('reference-apply',help='accept a reference catalog entry, or a batch of them with items (operator allowlist, F3 evidence)')
     a.add_argument('project');a.add_argument('--actor',required=True);a.add_argument('--file',required=True)
     a=sub.add_parser('proposal-review',help='record a coordinator disposition on a requirement proposal (operator allowlist)')
@@ -12538,10 +12539,19 @@ def _main():
             state_path=Path(args.state)
             if state_path.is_symlink() or not state_path.is_file():
                 raise ValueError('Use the existing web service state document')
+        if args.reason is not None and (not args.reason.strip() or len(args.reason.strip())>500
+                or any(ord(ch)<32 or ord(ch)==127 for ch in args.reason)):
+            raise ValueError('--reason must be a single-line nonempty string of at most 500 characters')
         state=read_state(args.state) if args.state else {}
         context=interface_records.ProgramContext(args.project,read_project,operators=authority,
             authority_state=state,memberships=state.get('memberships'),users=state.get('users'),
             host_operator=args.actor,breaking_writes=interface_breaking_writes(root))
+        if payload.get('operation')=='accept':
+            from jjbp_interface_drafts import host_escape_hatch
+            context.escape_reason=args.reason.strip() if args.reason else None
+            context.host_escape_hatch=lambda row,revisions,target_rev,author: host_escape_hatch(
+                root,path,context.operators,row,revisions,target_rev,author
+            )
         with interface_records.context(context):
             interface_records.validate_host_payload(payload)
         context.prepare(payload)

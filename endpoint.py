@@ -2843,7 +2843,11 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         with interface_lock.held(root):
             context=ctx_for(True)
             if coordinator:
-                from jjbp_interface_drafts import web_draft_author
+                from jjbp_interface_drafts import web_draft_author, web_draft_lineage
+                context.web_draft_lineage = lambda row, revisions: web_draft_lineage(
+                    root, path, context.operators, context.authority_state, payload,
+                    actor, user_id, row, revisions,
+                )
                 context.web_draft_proof = lambda row, revisions, author: web_draft_author(
                     root, path, context.operators, context.authority_state, payload,
                     actor, user_id, row, revisions, author,
