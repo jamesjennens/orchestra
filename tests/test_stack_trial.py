@@ -791,6 +791,8 @@ class RealizedPrefix(unittest.TestCase):
     def test_omitted_item_is_not_a_collider_of_a_later_item(self):
         tool = self.tool
         merges = {('BASE', 'A'): tool.Merge(True, 'TA', []),
+                  ('BASE', 'B'): tool.Merge(True, 'TBB', []),
+                  ('A', 'B'): tool.Merge(True, 'TAB', []),
                   ('R1', 'B'): tool.Merge(False, 'TB', ['f']),
                   ('R1', 'C'): tool.Merge(False, 'TC', ['f']),
                   ('A', 'C'): tool.Merge(False, 'TAC', ['f']),
@@ -804,6 +806,8 @@ class RealizedPrefix(unittest.TestCase):
     def test_a_clean_descendant_of_an_omitted_item_names_it(self):
         tool = self.tool
         merges = {('BASE', 'A'): tool.Merge(True, 'TA', []),
+                  ('BASE', 'B'): tool.Merge(True, 'TBB', []),
+                  ('A', 'B'): tool.Merge(True, 'TAB', []),
                   ('R1', 'B'): tool.Merge(False, 'TB', ['f']),
                   ('R1', 'D'): tool.Merge(True, 'TD', [])}
         steps, _ = self.fake_run(merges, commits=[('a', 'A'), ('b', 'B'), ('d', 'D')])
@@ -845,6 +849,7 @@ class ProofIgnoredDifferences(unittest.TestCase):
 
         with mock.patch.object(tool, 'list_tree', side_effect=lambda git, tree: a_entries if tree == 'TA' else r_entries), \
                 mock.patch.object(tool, 'resolve_tree', return_value='TR'), \
+                mock.patch.object(tool, 'pair_stages', return_value=None), \
                 mock.patch.object(tool, 'tree_with_blobs', return_value='NEW'):
             ok, tree, details = tool.apply_resolution(FakeGit(), 'TA', ['f'], 'RES', pair=('CUR', 'ITEM'))
         self.assertTrue(ok, details)
@@ -863,7 +868,8 @@ class RefSpellings(unittest.TestCase):
             base = fixture.commit({'f.txt': BASE_F})
             fixture.ref('kx', base)
             spy = mock.patch.object(tool, 'resolve_commit', wraps=tool.resolve_commit)
-            with mock.patch.object(tool, 'run_trial', return_value=([], base)), spy as counted:
+            version = mock.patch.object(tool, 'check_git_version', return_value='git version 2.38.0')
+            with version, mock.patch.object(tool, 'run_trial', return_value=([], base)), spy as counted:
                 out = io.StringIO()
                 with redirect_stdout(out):
                     tool.main(['--repo', str(fixture.repo), '--base', 'kx', '--json',
@@ -882,13 +888,13 @@ class GitConfigIsPinned(unittest.TestCase):
             base = fixture.commit({'f.txt': BASE_F})
             git(fixture.repo, 'config', 'core.splitIndex', 'true')
             tree = fixture.tree({'f.txt': b'changed\n'})
+            blob = git(fixture.repo, 'hash-object', '-w', '--stdin', data=b'new\n')
             before = snapshot(fixture.repo)
             with tool.Scratch(tool.Git(fixture.repo)) as scratch:
-                tool.tree_with_blobs(scratch.git, base, [('100644', git(fixture.repo, 'hash-object', '-w', '--stdin',
-                                                                         data=b'new\n'), 'f.txt')])
+                tool.tree_with_blobs(scratch.git, base, [('100644', blob, 'f.txt')])
             leftovers = [name for name in snapshot(fixture.repo) if 'sharedindex' in name]
             self.assertEqual(leftovers, [])
-            self.assertIn('core.splitindex', [c.lower() for c in tool.PINNED_CONFIG])
+            self.assertTrue(any(c.lower().startswith('core.splitindex=') for c in tool.PINNED_CONFIG))
             self.assertEqual(snapshot(fixture.repo).keys() - before.keys(), set())
             self.assertIsNotNone(tree)
 

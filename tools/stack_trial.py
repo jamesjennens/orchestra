@@ -1,14 +1,26 @@
 """Cumulative stack trial of a batch order (kittrial-5bb.682).
 
-Merge-trees each ITEM onto the base plus everything before it (commit-tree after each clean or proved
-step), prints clean or conflict per item with the conflicted files and the colliding earlier items, and the
-final tree id. --compare REF checks that a built stack has the trial's final tree.
+Merge-trees each ITEM onto the realized trial prefix (the base plus every earlier item that merged clean or was
+proved), prints clean or conflict per item with the conflicted files and the colliding items, and the final tree id.
+--compare REF checks that a built stack has the trial's final tree.
 
   stack_trial.py --base REF [--repo PATH] [--resolution ITEM=COMMIT]... [--compare REF] [--json] ITEM...
 
 Every REF is resolved to a full SHA once, at the start; the run is pinned to those SHAs. Nothing in the
 repository is written: merge-tree and commit-tree write into a temporary object directory that uses the
-repository's object store as an alternate, deleted at exit.
+repository's object store as an alternate, deleted at exit. Every git command runs with core.splitIndex=false,
+so no split index is written into the repository either.
+
+Collisions are per conflicted path. A pairwise merge against an earlier item of the realized prefix names it
+('own', or 'inherited' from an earlier item that is an ancestor of this one and conflicts with the same collider).
+A path no pairwise merge explains is named by its touched-path carriers among the realized prefix; those are
+CANDIDATE carriers (touching a path does not identify the edit that changed it). Items omitted from the realized
+prefix are reported as omitted, and serve only as inheritance witnesses, never as colliders.
+
+A resolution is taken only where its marker-only proof passes. The proof takes the conflict delimiters from the index
+stages of the pair (base, ours, theirs) by recomputing the merge with git merge-file, so a literal marker block in the
+source is never deleted. Without stages (several merge bases) only a single conflict block is accepted; anything
+ambiguous is refused. Unconflicted differences in a resolution are listed as ignored, and never taken.
 
 Exit codes: 0 clean (conflicts, if any, all resolved by a proved resolution; with --compare, trees equal);
 1 an unresolved conflict, or trees differ; 2 usage error, unknown ref, git older than 2.38, or a git failure;
@@ -19,7 +31,8 @@ Requires git >= 2.38 (merge-tree --write-tree) and Python >= 3.10, standard libr
 """
 import sys
 if sys.version_info < (3, 10):
-    # Before every other import: an older interpreter fails in an import further down with a hidden cause.
+    # Before every other import, and in syntax Python 3.6 reads: an older interpreter failed in
+    # an import further down, with a traceback that hid the cause (kittrial-5bb.191).
     sys.stderr.write('stack_trial.py needs Python 3.10 or newer and was started with Python %d.%d.%d (%s). '
                      'Nothing was carried out. Run it with Python 3.10 or newer.\n'
                      % (sys.version_info[0], sys.version_info[1], sys.version_info[2], sys.executable))
@@ -33,9 +46,12 @@ import shutil
 import stat
 import subprocess
 import tempfile
+from collections import Counter
 
 MIN_GIT = (2, 38)
-PINNED_CONFIG = ('merge.conflictStyle=merge', 'merge.renames=true', 'merge.renormalize=false')
+#: Pinned on every git command. core.splitIndex=false: a split index writes .git/sharedindex.* into the repository.
+PINNED_CONFIG = ('merge.conflictStyle=merge', 'merge.renames=true', 'merge.renormalize=false',
+                 'core.splitIndex=false')
 IDENTITY = {'GIT_AUTHOR_NAME': 'stack-trial', 'GIT_AUTHOR_EMAIL': 'stack-trial@localhost',
             'GIT_COMMITTER_NAME': 'stack-trial', 'GIT_COMMITTER_EMAIL': 'stack-trial@localhost',
             'GIT_AUTHOR_DATE': '@0 +0000', 'GIT_COMMITTER_DATE': '@0 +0000'}
@@ -49,10 +65,8 @@ SCOPE = ('Per conflicted path: the file must be the automatic merge of the CURRE
          'the resolution\'s other paths are not. This does not prove the two sides are right together: the suite '
          'on the stack does that.')
 EXIT_CLEAN, EXIT_CONFLICT, EXIT_USAGE, EXIT_REJECTED = 0, 1, 2, 3
-_START = re.compile(rb'^<<<<<<<( |$)')
-_BASE = re.compile(rb'^\|\|\|\|\|\|\|( |$)')
-_SEP = re.compile(rb'^=======$')
-_END = re.compile(rb'^>>>>>>>( |$)')
+MARKER_WIDTH = 7
+MARKER_CHARS = '<=>|'
 
 
 class ToolError(Exception):
@@ -96,7 +110,8 @@ def check_git_version():
 
 
 class Git:
-    """Git as argument lists, scrubbed environment, pinned merge config, no replace objects, no optional locks."""
+    """Git as argument lists, scrubbed environment, pinned merge and split-index config, no replace objects,
+    no optional locks."""
 
     def __init__(self, repo, extra_env=None):
         self.repo = str(repo)
@@ -160,6 +175,19 @@ def resolve_commit(git, ref):
     return sha
 
 
+class Refs:
+    """Each ref spelling is resolved once per invocation (s4)."""
+
+    def __init__(self, git):
+        self.git = git
+        self.cache = {}
+
+    def commit(self, ref):
+        if ref not in self.cache:
+            self.cache[ref] = resolve_commit(self.git, ref)
+        return self.cache[ref]
+
+
 def resolve_tree(git, commit):
     _, out = git.run(['rev-parse', commit + '^{tree}'])
     return out.decode().strip()
@@ -173,26 +201,37 @@ class Merge:
 
 
 def parse_merge_tree(code, out):
-    """git merge-tree --write-tree --name-only: line 1 the tree; on a conflict, the conflicted paths up to a blank line."""
-    lines = out.decode('utf-8', 'surrogateescape').split('\n')
-    tree = lines[0].strip()
+    """git merge-tree --write-tree -z --name-only: the tree id, then on a conflict the conflicted paths, each
+    NUL-terminated, the list ended by an empty record (s2: the raw names, no quoting). A text with no NUL is the
+    line form (tree id, then one path per line up to a blank line); it is read the same way."""
+    if b'\0' in out:
+        records = out.split(b'\0')
+        tree = records[0].decode('ascii', 'replace').strip()
+        names = []
+        for record in records[1:]:
+            if record == b'':
+                break
+            names.append(record.decode('utf-8', 'surrogateescape'))
+    else:
+        lines = out.decode('utf-8', 'surrogateescape').split('\n')
+        tree = lines[0].strip()
+        names = []
+        for line in lines[1:]:
+            if line in ('', '\r'):
+                break
+            match = CONFLICT_INFO.match(line)
+            names.append(match.group('path') if match else line)
     if not HEX_SHA.match(tree):
         raise ToolError('merge-tree printed no tree id')
     if code == 0:
         return Merge(True, tree, [])
-    paths = []
-    for line in lines[1:]:
-        if line in ('', '\r'):
-            break
-        match = CONFLICT_INFO.match(line)
-        paths.append(match.group('path') if match else line)
-    if not paths:
+    if not names:
         raise ToolError('merge-tree reported a conflict but listed no path')
-    return Merge(False, tree, sorted(set(paths)))
+    return Merge(False, tree, sorted(set(names)))
 
 
 def merge_tree(git, a, b):
-    code, out = git.run(['merge-tree', '--write-tree', '--name-only', a, b], ok=(0, 1))
+    code, out = git.run(['merge-tree', '--write-tree', '-z', '--name-only', a, b], ok=(0, 1))
     return parse_merge_tree(code, out)
 
 
@@ -212,34 +251,49 @@ def commit_tree(git, tree, parent, item, label):
     return out.decode().strip()
 
 
-def _is_marker(core):
-    return any(pattern.match(core) for pattern in (_START, _BASE, _SEP, _END))
+def _marker_kind(core, width):
+    """'start', 'base', 'sep', 'end' for a line that is exactly one of git's markers at this width; else None."""
+    if re.match(rb'^<{%d}( |$)' % width, core):
+        return 'start'
+    if re.match(rb'^\|{%d}( |$)' % width, core):
+        return 'base'
+    if re.match(rb'^={%d}$' % width, core):
+        return 'sep'
+    if re.match(rb'^>{%d}( |$)' % width, core):
+        return 'end'
+    return None
 
 
-def _hunk_marks(data):
-    """Return (hunk count, indices of git's own marker lines); raise Unproved unless every hunk reads exactly."""
+def _is_marker(core, width=MARKER_WIDTH):
+    return _marker_kind(core, width) is not None
+
+
+def _hunk_marks(data, width=MARKER_WIDTH):
+    """Return (hunk count, indices of git's own marker lines at this width); raise Unproved unless every hunk reads
+    exactly."""
     hunks, marks, state = 0, [], None
     for index, line in enumerate(data.splitlines(keepends=True)):
         core = line.rstrip(b'\r\n')
+        kind = _marker_kind(core, width)
         if state is None:
-            if _START.match(core):
+            if kind == 'start':
                 hunks += 1
                 marks.append(index)
                 state = 'ours'
             continue
-        if _END.match(core):
+        if kind == 'end':
             if state != 'theirs':
                 raise Unproved('a hunk end comes before its separator')
             marks.append(index)
             state = None
-        elif _START.match(core):
+        elif kind == 'start':
             raise Unproved('a hunk holds another hunk start')
-        elif _BASE.match(core):
+        elif kind == 'base':
             if state != 'ours':
                 raise Unproved('ambiguous hunk: a second base marker')
             marks.append(index)
             state = 'base'
-        elif _SEP.match(core):
+        elif kind == 'sep':
             if state == 'theirs':
                 raise Unproved('ambiguous hunk: a side holds a separator line')
             marks.append(index)
@@ -260,35 +314,124 @@ def _without_marks(data, marks):
     return b''.join(kept)
 
 
+def _leading_run(line):
+    """The longest run of one marker character at the start of a line (0 for ordinary text)."""
+    best, current, previous = 0, 0, None
+    for char in line:
+        if chr(char) in MARKER_CHARS and char == previous:
+            current += 1
+        elif chr(char) in MARKER_CHARS:
+            current = 1
+        else:
+            break
+        previous = char
+        best = max(best, current)
+    return best
+
+
+def _merge_file(current, base, other, width):
+    """git merge-file's output for three byte strings, at one marker width, run outside any repository."""
+    with tempfile.TemporaryDirectory(prefix='stack-trial-mf-') as folder:
+        paths = []
+        for name, data in (('current', current), ('base', base), ('other', other)):
+            path = os.path.join(folder, name)
+            with open(path, 'wb') as handle:
+                handle.write(data)
+            paths.append(path)
+        done = subprocess.run(['git', '-c', 'merge.conflictStyle=merge', 'merge-file', '-p',
+                               '--marker-size=%d' % width, *paths],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=folder,
+                              env=scrubbed_env(), timeout=GIT_TIMEOUT, check=False)
+    if done.returncode not in (0, 1):
+        raise Unproved('git merge-file failed with exit %d' % done.returncode)
+    return done.stdout
+
+
+def _normalized(data, width):
+    """The lines of data with every marker line replaced by its kind: labels (file names, branch names) are not
+    compared, the text and the marker positions are."""
+    out = []
+    for line in data.splitlines(keepends=True):
+        kind = _marker_kind(line.rstrip(b'\r\n'), width)
+        out.append(b'<%s>\n' % kind.encode() if kind else line)
+    return out
+
+
+def _provenance(stages, a_data):
+    """Conflict delimiters from the index stages: (hunks, marker indices, generated lines, expected bytes).
+
+    The automatic blob must be reproduced from the stages at the default width, apart from marker labels; the
+    delimiters are then the lines that become markers at a width no stage line can imitate (one more than the longest
+    marker-character run in the stages). Anything else is refused."""
+    base, ours, theirs = stages
+    if base is None or ours is None or theirs is None:
+        raise Unproved('no index stage for this path (modify/delete, add/add or rename): no text provenance')
+    if any(b'\0' in data for data in (base, ours, theirs, a_data)):
+        raise Unproved('a binary conflict: no text hunk can be read exactly')
+    longest = max(_leading_run(line) for data in (base, ours, theirs) for line in data.splitlines(keepends=True))
+    width = max(MARKER_WIDTH, longest + 1)
+    default = _merge_file(ours, base, theirs, MARKER_WIDTH)
+    if _normalized(default, MARKER_WIDTH) != _normalized(a_data, MARKER_WIDTH):
+        raise Unproved('the automatic merge is not reproduced from the index stages (another marker width, '
+                       'attributes or configuration)')
+    wide = _merge_file(ours, base, theirs, width)
+    hunks, marks = _hunk_marks(wide, width)
+    automatic_lines = a_data.splitlines(keepends=True)
+    if len(automatic_lines) != len(wide.splitlines(keepends=True)):
+        raise Unproved('the two recomputed merges differ in shape')
+    drop = set(marks)
+    generated = [automatic_lines[index] for index in marks]
+    default_lines = default.splitlines(keepends=True)
+    expected = b''.join(line for index, line in enumerate(default_lines) if index not in drop)
+    return hunks, marks, generated, expected
+
+
 class PathProof:
-    def __init__(self, ok, reason='', hunks=0, marker_lines=0, extra=None):
+    def __init__(self, ok, reason='', hunks=0, marker_lines=0, extra=None, provenance=None):
         self.ok = ok
         self.reason = reason
         self.hunks = hunks
         self.marker_lines = marker_lines
         self.extra = extra or []
+        self.provenance = provenance
 
 
-def prove_path(path, a_data, r_data, a_mode, r_mode):
-    """Marker-only proof for one conflicted path. a_data: the automatic merge's file, markers kept."""
+def prove_path(path, a_data, r_data, a_mode, r_mode, stages=None):
+    """Marker-only proof for one conflicted path. a_data: the automatic merge's file, markers kept.
+    stages: (base, ours, theirs) blobs of the pair, or None (then only a single conflict block can be proved)."""
     try:
-        hunks, marks = _hunk_marks(a_data)
-        expected = _without_marks(a_data, marks)
+        if stages is None:
+            hunks, marks = _hunk_marks(a_data)
+            if hunks != 1:
+                raise Unproved('ambiguous: %d balanced marker blocks, and no index stages to tell the generated '
+                               'one from source text' % hunks)
+            expected = _without_marks(a_data, marks)
+            lines = a_data.splitlines(keepends=True)
+            generated = [lines[index] for index in marks]
+            provenance = 'single-block'
+        else:
+            hunks, marks, generated, expected = _provenance(stages, a_data)
+            provenance = 'stages'
     except Unproved as error:
         return PathProof(False, 'no marker-only proof possible for %s: %s' % (path, error))
     if a_mode != r_mode:
         return PathProof(False, 'mode of %s differs from the automatic merge' % path)
-    if any(_is_marker(line.rstrip(b'\r\n')) for line in r_data.splitlines(keepends=True)):
+    # A delimiter the resolution keeps (more copies than the expected bytes hold) is a leftover marker.
+    r_counts = Counter(r_data.splitlines(keepends=True))
+    expected_counts = Counter(expected.splitlines(keepends=True))
+    leftover = sorted({line for line in generated if r_counts[line] > expected_counts[line]})
+    if leftover:
         return PathProof(False, 'the resolution of %s still contains conflict markers' % path,
-                         extra=['resolution of %s still holds a conflict-marker line' % path])
+                         extra=['resolution of %s still holds a conflict-marker line' % path],
+                         provenance=provenance)
     if r_data != expected:
         diff = difflib.unified_diff(expected.decode('utf-8', 'surrogateescape').splitlines(keepends=True),
                                     r_data.decode('utf-8', 'surrogateescape').splitlines(keepends=True),
                                     fromfile='automatic merge, markers removed: ' + path,
                                     tofile='resolution: ' + path)
         return PathProof(False, 'the resolution of %s is not the automatic merge with its markers removed' % path,
-                         extra=[line.rstrip('\n') for line in diff])
-    return PathProof(True, hunks=hunks, marker_lines=len(marks))
+                         extra=[line.rstrip('\n') for line in diff], provenance=provenance)
+    return PathProof(True, hunks=hunks, marker_lines=len(marks), provenance=provenance)
 
 
 def tree_with_blobs(git, base_tree, replacements):
@@ -300,11 +443,30 @@ def tree_with_blobs(git, base_tree, replacements):
     return out.decode().strip()
 
 
-def apply_resolution(git, a_tree, a_paths, resolution_commit):
+def pair_stages(git, pair):
+    """(base, ours, theirs) entries of the pair's merge, or None when the pair has no single merge base."""
+    current, item = pair
+    code, out = git.run(['merge-base', '--all', current, item], ok=(0, 1))
+    bases = out.decode().split()
+    if code != 0 or len(bases) != 1:
+        return None
+    return (list_tree(git, resolve_tree(git, bases[0])), list_tree(git, resolve_tree(git, current)),
+            list_tree(git, resolve_tree(git, item)))
+
+
+def apply_resolution(git, a_tree, a_paths, resolution_commit, pair=None):
     """Prove each conflicted path; return (ok, trial tree or None, details). Only proved blobs are taken."""
     a_entries = list_tree(git, a_tree)
     r_entries = list_tree(git, resolve_tree(git, resolution_commit))
-    replacements, reasons, extra, hunks, marker_lines = [], [], [], 0, 0
+    stage_entries = pair_stages(git, pair) if pair else None
+
+    def stage_data(entries, path):
+        entry = entries.get(path)
+        if entry is None or entry[1] != 'blob':
+            return None
+        return git.run(['cat-file', 'blob', entry[2]])[1]
+
+    replacements, reasons, extra, hunks, marker_lines, provenance = [], [], [], 0, 0, []
     for path in a_paths:
         a = a_entries.get(path)
         r = r_entries.get(path)
@@ -315,17 +477,28 @@ def apply_resolution(git, a_tree, a_paths, resolution_commit):
         else:
             _, a_data = git.run(['cat-file', 'blob', a[2]])
             _, r_data = git.run(['cat-file', 'blob', r[2]])
-            proof = prove_path(path, a_data, r_data, a[0], r[0])
+            stages = None if stage_entries is None else tuple(stage_data(entries, path) for entries in stage_entries)
+            proof = prove_path(path, a_data, r_data, a[0], r[0], stages=stages)
             if proof.ok:
                 replacements.append((r[0], r[2], path))
+        provenance.append(proof.provenance)
         hunks += proof.hunks
         marker_lines += proof.marker_lines
         if not proof.ok:
             reasons.append(proof.reason)
             extra.extend(proof.extra)
+    # Unconflicted differences are not taken; they are listed so the operator can reconcile them.
+    ignored = []
+    for path in sorted(set(a_entries) | set(r_entries)):
+        if path in a_paths:
+            continue
+        if a_entries.get(path) != r_entries.get(path):
+            ignored.append({'path': path,
+                            'automatic': None if path not in a_entries else '%s %s' % a_entries[path][:2],
+                            'resolution': None if path not in r_entries else '%s %s' % r_entries[path][:2]})
     details = {'commit': resolution_commit, 'used': True, 'marker_only': not reasons,
                'marker_lines': marker_lines, 'hunks': hunks, 'extra_hunks': extra if reasons else [],
-               'reasons': reasons}
+               'reasons': reasons, 'ignored': ignored, 'provenance': provenance}
     if reasons:
         return False, None, details
     return True, tree_with_blobs(git, a_tree, replacements), details
@@ -361,8 +534,11 @@ class Analysis:
                 return 'inherited', label
         return 'own', None
 
-    def collisions(self, base, item, cumulative_paths, colliders):
-        found, named = [], set()
+    def collisions(self, base, item, cumulative_paths, colliders, witnesses=None):
+        """Per conflicted path. colliders: the base and the realized prefix (only these collide). witnesses: every
+        earlier item (realized or omitted) and the base, for the inherited rule."""
+        witnesses = colliders if witnesses is None else witnesses
+        found, explained = [], set()
         for label, sha in colliders:
             if sha == item:
                 continue
@@ -372,29 +548,33 @@ class Analysis:
             shared = sorted(set(pair.paths) & set(cumulative_paths))
             if not shared:
                 continue
-            kind_owner = self.ownership(item, sha, [c for c in colliders if c[1] != sha])
+            kind_owner = self.ownership(item, sha, [w for w in witnesses if w[1] != sha])
             found.append({'item': label, 'sha': sha, 'kind': 'pairwise', 'paths': shared,
                           'ownership': kind_owner[0], 'inherited_from': kind_owner[1]})
-            named.add(sha)
-        if found:
-            return found  # a pairwise collider explains the conflict: clean carriers are not listed
-        for label, sha in colliders[1:]:
-            if sha == item:
-                continue
-            shared = sorted(self.touched(base, sha) & set(cumulative_paths))
-            if shared:
-                found.append({'item': label, 'sha': sha, 'kind': 'cumulative-only', 'paths': shared,
-                              'ownership': 'undetermined', 'inherited_from': None})
+            explained.update(shared)
+        unexplained = [path for path in cumulative_paths if path not in explained]
+        if unexplained:
+            for label, sha in colliders[1:]:
+                if sha == item:
+                    continue
+                shared = sorted(self.touched(base, sha) & set(unexplained))
+                if shared:
+                    found.append({'item': label, 'sha': sha, 'kind': 'cumulative-only', 'paths': shared,
+                                  'ownership': 'undetermined', 'inherited_from': None, 'candidate': True})
         return found
 
 
 def run_trial(git, base, items, resolutions):
     """items: [(ref, sha)] in batch order. resolutions: {item sha: (label, resolution commit sha)}."""
     analysis = Analysis(git)
-    current, steps = base, []
+    current, steps, realized = base, [], []
     for position, (ref, sha) in enumerate(items, 1):
+        earlier = items[:position - 1]
+        prefix = [label for label, _ in realized]
+        omitted = [label for label, known in earlier if (label, known) not in realized]
         step = {'ref': ref, 'commit': sha, 'position': position, 'status': None, 'files': [],
-                'collides': [], 'resolution': None, 'trial_commit': None}
+                'collides': [], 'resolution': None, 'trial_commit': None,
+                'relative_to': prefix, 'realized_prefix': prefix, 'omitted': omitted}
         merged = analysis.merge(current, sha)
         given = resolutions.get(sha)
         tree = None
@@ -402,20 +582,23 @@ def run_trial(git, base, items, resolutions):
             step['status'], tree = 'clean', merged.tree
             if given:
                 step['resolution'] = {'commit': given[1], 'used': False, 'marker_only': None,
-                                      'marker_lines': 0, 'hunks': 0, 'extra_hunks': [], 'reasons': []}
+                                      'marker_lines': 0, 'hunks': 0, 'extra_hunks': [], 'reasons': [],
+                                      'ignored': [], 'provenance': []}
         else:
             step['files'] = merged.paths
-            colliders = [('base', base)] + items[:position - 1]
-            step['collides'] = analysis.collisions(base, sha, merged.paths, colliders)
+            colliders = [('base', base)] + realized
+            witnesses = [('base', base)] + earlier
+            step['collides'] = analysis.collisions(base, sha, merged.paths, colliders, witnesses)
             if given is None:
                 step['status'] = 'conflict'
             else:
-                ok, tree, details = apply_resolution(git, merged.tree, merged.paths, given[1])
+                ok, tree, details = apply_resolution(git, merged.tree, merged.paths, given[1], pair=(current, sha))
                 step['resolution'] = details
                 step['status'] = 'resolved' if ok else 'rejected'
         if tree is not None:
             current = commit_tree(git, tree, current, sha, ref)
             step['trial_commit'] = current
+            realized.append((ref, sha))
         steps.append(step)
     return steps, resolve_tree(git, current)
 
@@ -431,10 +614,11 @@ def exit_code(rejected, unresolved, compare_equal):
 
 def carry_out(args):
     git = Git(args.repo)
-    base = resolve_commit(git, args.base)
+    refs = Refs(git)
+    base = refs.commit(args.base)
     items, seen = [], set()
     for ref in args.items:
-        sha = resolve_commit(git, ref)
+        sha = refs.commit(ref)
         if sha in seen:
             raise ToolError('item %s appears twice in the order' % ref)
         seen.add(sha)
@@ -444,13 +628,13 @@ def carry_out(args):
         item, sep, commit = spec.partition('=')
         if not sep or not item or not commit:
             raise ToolError('--resolution takes ITEM=COMMIT, got %r' % spec)
-        item_sha = resolve_commit(git, item)
+        item_sha = refs.commit(item)
         if item_sha not in seen:
             raise ToolError('--resolution names %s, which is not in the order' % item)
         if item_sha in resolutions:
             raise ToolError('two --resolution values for %s' % item)
-        resolutions[item_sha] = (commit, resolve_commit(git, commit))
-    head = resolve_commit(git, args.compare) if args.compare else None
+        resolutions[item_sha] = (commit, refs.commit(commit))
+    head = refs.commit(args.compare) if args.compare else None
     with Scratch(git) as scratch:
         steps, trial_tree = run_trial(scratch.git, base, items, resolutions)
         compare = None
@@ -483,11 +667,16 @@ def render(report):
             label = {'conflict': 'CONFLICT', 'resolved': 'RESOLVED', 'rejected': 'REJECTED'}[step['status']]
             lines.append(head + '  %s files: %s' % (label, ', '.join(step['files'])))
             for collide in step['collides']:
-                tag = collide['ownership'] if collide['kind'] == 'pairwise' else 'cumulative-only'
+                tag = collide['ownership'] if collide['kind'] == 'pairwise' else 'undetermined'
                 if collide['inherited_from']:
                     tag += ' from %s' % collide['inherited_from']
-                lines.append('      collides: %s (%s) [%s] %s' % (collide['item'], collide['kind'], tag,
+                kind = collide['kind'] + (', candidate carrier' if collide.get('candidate') else '')
+                lines.append('      collides: %s (%s) [%s] %s' % (collide['item'], kind, tag,
                                                               ', '.join(collide['paths'])))
+        lines.append('      relative to realized prefix: %s' % (', '.join(step.get('realized_prefix', [])) or 'none'))
+        if step.get('omitted'):
+            lines.append('      omitted (inheritance witnesses only, not integrated): %s'
+                         % ', '.join(step['omitted']))
         res = step['resolution']
         if res and res['used']:
             if res['marker_only']:
@@ -497,6 +686,9 @@ def render(report):
                 lines.append('      resolution %s marker-only: NO' % res['commit'])
                 lines.extend('      ' + reason for reason in res['reasons'])
                 lines.extend('      ' + line for line in res['extra_hunks'])
+            for entry in res.get('ignored', []):
+                lines.append('      ignored unconflicted difference: %s (automatic %s, resolution %s)'
+                             % (entry['path'], entry['automatic'], entry['resolution']))
         elif res:
             lines.append('      resolution %s not used (this step is clean)' % res['commit'])
     lines.append('trial tree %s' % report['trial_tree'])
