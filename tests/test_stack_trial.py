@@ -41,6 +41,7 @@ GIT = _git_version()
 GIT_TEXT = '.'.join(str(part) for part in GIT)
 NEEDS_MERGE_TREE = unittest.skipUnless(
     GIT >= (2, 38), 'git %s has no merge-tree --write-tree (needs 2.38); these run where git >= 2.38' % GIT_TEXT)
+NEEDS_MERGE_TREE_PROBE = NEEDS_MERGE_TREE
 
 FIXTURE_ENV = dict(GIT_AUTHOR_NAME='fixture', GIT_AUTHOR_EMAIL='fixture@localhost',
                    GIT_COMMITTER_NAME='fixture', GIT_COMMITTER_EMAIL='fixture@localhost',
@@ -53,6 +54,13 @@ def git(repo, *args, data=None):
     env.update(FIXTURE_ENV)
     done = subprocess.run(['git', '-C', str(repo), *args], input=data, capture_output=True, env=env, check=False)
     if done.returncode:
+        # kittrial-5bb.682 r2 (k1): merge-tree --write-tree exits 1 for a conflicting pair, and that is the result
+        # the fixture asks for. Only that: exit 1 from merge-tree --write-tree, with a tree id on line 1 and at least
+        # one conflicted path after it. Any other failure, in any other command, stays fatal.
+        if args[:2] == ('merge-tree', '--write-tree') and done.returncode == 1:
+            lines = done.stdout.decode(errors='replace').split('\n')
+            if re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', lines[0] or '') and len(lines) > 1 and lines[1].strip():
+                return done.stdout.decode().strip()
         raise AssertionError('git %s failed: %s' % (' '.join(args), done.stderr.decode(errors='replace')))
     return done.stdout.decode().strip()
 
@@ -393,6 +401,10 @@ class FixtureTrials(unittest.TestCase):
         ka = self.commit('ka', self.base, f=b'alpha\ntwo\nthree\n')
         kc = self.commit('kc', self.base, f=b'charlie\ntwo\nthree\n')
         tree = git(self.fixture.repo, 'merge-tree', '--write-tree', '--name-only', ka, kc).split('\n')[0]
+        # k1: the tree id is the one the tool computes for this pair, and the pair conflicts.
+        merged = self.tool.merge_tree(self.tool.Git(self.fixture.repo), ka, kc)
+        self.assertFalse(merged.clean)
+        self.assertEqual(merged.tree, tree)
         marked = self.tool.Git(self.fixture.repo).run(['cat-file', 'blob', tree + ':f.txt'])[1]
         if not drop_markers:
             return ka, kc, self.fixture.commit(self.files(f=marked), [ka, kc]), marked
@@ -429,10 +441,13 @@ class FixtureTrials(unittest.TestCase):
     def test_t5_resolution_is_keyed_to_the_pair_not_the_item_name(self):
         # kd changes a neighbouring line before the pair is merged: the recomputed merge of this stack
         # differs from the one the resolution was made on, so the resolution must not be taken on the name.
+        # s5: the realized prefix (kd, ka clean), the pair (current, kc) conflicts, and no resolved status.
         _, _, resolution, _ = self._marker_resolution()
         self.commit('kd', self.base, f=b'one\ntwo-changed\nthree\n')
         code, report, _, _ = self.run_tool(['kd', 'ka', 'kc'], resolutions=['kc=' + resolution])
-        self.assertNotEqual(report['items'][2]['status'], 'resolved')
+        self.assertEqual([step['status'] for step in report['items'][:2]], ['clean', 'clean'])
+        self.assertIn(report['items'][2]['status'], ('conflict', 'rejected'))
+        self.assertTrue(report['items'][2]['files'], 'the pair must conflict')
         self.assertEqual(code, 3 if report['items'][2]['status'] == 'rejected' else 1)
 
     def test_t6_compare_equal_and_different(self):
@@ -447,16 +462,27 @@ class FixtureTrials(unittest.TestCase):
         self.assertEqual(report['compare']['first_difference'], 'f.txt')
 
     def test_t8_read_only_repository(self):
+        # c2: the whole fixture, worktree files included, is byte-identical; the CLI exit is 3 (rejected), not
+        # an early error. kittrial-5bb.682 r2 (c2, s5).
         _, _, resolution, _ = self._marker_resolution()
-        before = snapshot(self.fixture.repo / '.git')
-        self.run_tool(['ka', 'kc'], resolutions=['kc=' + resolution], compare=self.base)
-        self.assertEqual(snapshot(self.fixture.repo / '.git'), before)
+        (self.fixture.repo / 'worktree.txt').write_bytes(b'worktree file\n')
+        before = snapshot(self.fixture.repo)
+        code, report, err, _ = self.run_tool(['ka', 'kc'], resolutions=['kc=' + resolution], compare=self.base)
+        self.assertEqual(err, '')
+        self.assertIsNotNone(report)
+        self.assertIn(code, (1, 3))
+        self.assertEqual(snapshot(self.fixture.repo), before)
 
     def test_t9_same_command_twice_gives_identical_json(self):
         self.commit('ka', self.base, f=b'alpha\ntwo\nthree\n')
         self.commit('kc', self.base, f=b'charlie\ntwo\nthree\n')
-        first = self.run_tool(['ka', 'kc'])[3]
-        second = self.run_tool(['ka', 'kc'])[3]
+        code1, report1, _, first = self.run_tool(['ka', 'kc'])
+        code2, report2, _, second = self.run_tool(['ka', 'kc'])
+        # s5: both runs produced a parsed report with the conflict exit before their bytes are compared.
+        self.assertEqual((code1, code2), (1, 1))
+        self.assertIsNotNone(report1)
+        self.assertIsNotNone(report2)
+        self.assertEqual(report1['result'], 'conflict')
         self.assertEqual(first, second)
 
     def test_t10_unknown_ref_exits_2_with_no_output(self):
@@ -464,6 +490,128 @@ class FixtureTrials(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertEqual(out, '')
         self.assertIn('no-such-item', err)
+
+
+    # --- kittrial-5bb.682 r2: codexrev's PC probes, as tests (git >= 2.38; the coordinator runs them) ----------
+    def mk(self, files, parents=()):
+        return self.fixture.commit(files, list(parents))
+
+    @NEEDS_MERGE_TREE_PROBE
+    def test_actual_merge_preserves_literal_example(self):
+        ex = b'<<<<<<< local\nfirst\n=======\nsecond\n>>>>>>> remote\n'
+        prefix = ex + b'context\n' * 12
+        base = self.mk({'guide': prefix + b'base\n'})
+        self.use_base(base)
+        a = self.mk({'guide': prefix + b'A\n'}, [base])
+        b = self.mk({'guide': prefix + b'B\n'}, [base])
+        bad = self.mk({'guide': b'first\nsecond\n' + b'context\n' * 12 + b'A\nB\n'})
+        code, result, _, _ = self.run_tool([self.ref_of(a), self.ref_of(b)], ['%s=%s' % (self.ref_of(b), bad)])
+        self.assertEqual((code, result['items'][-1]['status']), (3, 'rejected'))
+
+    @NEEDS_MERGE_TREE_PROBE
+    def test_non_content_conflicts_are_never_resolved_by_deletion(self):
+        ex = b'<<<<<<< local\nfirst\n=======\nsecond\n>>>>>>> remote\n'
+        for label, payload in [('modify-delete', ex), ('binary', b'\x00binary\n' + ex)]:
+            with self.subTest(label=label):
+                base = self.mk({'guide': b'x\n'})
+                self.use_base(base)
+                a = self.mk({'guide': payload}, [base])
+                b = self.mk({} if label == 'modify-delete' else {'guide': b'\x00other\n'}, [base])
+                bad = self.mk({'guide': payload.replace(ex, b'first\nsecond\n')})
+                code, result, _, _ = self.run_tool([self.ref_of(a), self.ref_of(b)], ['%s=%s' % (self.ref_of(b), bad)])
+                self.assertEqual((code, result['items'][-1]['status']), (3, 'rejected'))
+
+    @NEEDS_MERGE_TREE_PROBE
+    def test_raw_path_identity_and_only_resolved_path_taken(self):
+        for path in ['space name.txt', 'caf\u00e9.txt', 'a\tb.txt', 'line\nbreak.txt']:
+            with self.subTest(path=path):
+                def files(body, note=b'unchanged\n'):
+                    return {path: body, 'note': note}
+                base = self.mk(files(b'base\n'))
+                self.use_base(base)
+                a = self.mk(files(b'A\n'), [base])
+                b = self.mk(files(b'B\n'), [base])
+                res = self.mk(files(b'A\nB\n', b'unrelated\n'))
+                expected = self.mk(files(b'A\nB\n'))
+                code, report, _, _ = self.run_tool([self.ref_of(a), self.ref_of(b)],
+                                                   ['%s=%s' % (self.ref_of(b), res)], expected)
+                self.assertEqual(report['items'][-1]['files'], [path])
+                self.assertEqual(code, 0)
+                self.assertTrue(report['compare']['equal'])
+
+    @NEEDS_MERGE_TREE_PROBE
+    def test_rename_rename_is_conflict(self):
+        base = self.mk({'old name': b'unchanged\n'})
+        self.use_base(base)
+        a = self.mk({'new left': b'unchanged\n'}, [base])
+        b = self.mk({'new right': b'unchanged\n'}, [base])
+        code, result, _, _ = self.run_tool([self.ref_of(a), self.ref_of(b)])
+        self.assertEqual(code, 1)
+        step = result['items'][-1]
+        self.assertEqual(step['status'], 'conflict')
+        self.assertTrue({'new left', 'new right'} <= set(step['files']), step)
+
+    @NEEDS_MERGE_TREE_PROBE
+    def test_mixed_pairwise_and_cumulative_files(self):
+        f = b'echo\ndelta\necho\ndelta\n'
+        base = self.mk({'sequence': f, 'single': b'base\n'})
+        self.use_base(base)
+        a = self.mk({'sequence': b'delta\n' + f, 'single': b'A\n'}, [base])
+        b = self.mk({'sequence': b'echo\ndelta\ndelta\n', 'single': b'base\n'}, [base])
+        c = self.mk({'sequence': b'echo\nfoxtrot\ndelta\necho\ndelta\n', 'single': b'C\n'}, [base])
+        names = [self.ref_of(x) for x in (a, b, c)]
+        for name, sha in zip(['ma', 'mb', 'mc'], (a, b, c)):
+            self.fixture.ref(name, sha)
+        self.use_base(base)
+        code, result, _, _ = self.run_tool(['ma', 'mb', 'mc'])
+        step = result['items'][-1]
+        self.assertEqual(code, 1)
+        self.assertEqual(set(step['files']), {'single', 'sequence'})
+        rows = {(r['sha'], r['kind'], p) for r in step['collides'] for p in r['paths']}
+        self.assertIn((a, 'pairwise', 'single'), rows)
+        self.assertIn((b, 'cumulative-only', 'sequence'), rows)
+        self.assertEqual(names[0], a)
+
+    @NEEDS_MERGE_TREE_PROBE
+    def test_skipped_candidate_not_a_collider_in_realized_stack(self):
+        base = self.mk({'f': b'base\n'})
+        self.use_base(base)
+        a, b, c = [self.mk({'f': v + b'\n'}, [base]) for v in (b'A', b'B', b'C')]
+        for name, sha in zip(['sa', 'sb', 'sc'], (a, b, c)):
+            self.fixture.ref(name, sha)
+        self.use_base(base)
+        code, report, _, _ = self.run_tool(['sa', 'sb', 'sc'])
+        self.assertEqual(code, 1)
+        self.assertEqual([x['status'] for x in report['items']], ['clean', 'conflict', 'conflict'])
+        self.assertEqual([r['sha'] for r in report['items'][-1]['collides']], [a])
+
+    @NEEDS_MERGE_TREE_PROBE
+    def test_identify_clean_descendant_of_skipped_item(self):
+        base = self.mk({'f': b'0\n'})
+        self.use_base(base)
+        a = self.mk({'f': b'A\n'}, [base])
+        b = self.mk({'f': b'B\n', 'only-in-B': b'carried\n'}, [base])
+        d = self.mk({'f': b'A\n', 'only-in-B': b'carried\n', 'd': b'new\n'}, [b])
+        for name, sha in zip(['ia', 'ib', 'id'], (a, b, d)):
+            self.fixture.ref(name, sha)
+        self.use_base(base)
+        code, report, _, _ = self.run_tool(['ia', 'ib', 'id'], compare=d)
+        self.assertEqual(code, 1)
+        self.assertTrue(report['compare']['equal'])
+        last = report['items'][-1]
+        self.assertTrue(last['status'] != 'clean' or b in json.dumps(last),
+                        'clean descendant carries content from omitted B without naming B')
+
+    def use_base(self, base):
+        """The probe's own base is the stack's base: the tool's --base names it (kmain)."""
+        self.base = base
+        self.fixture.ref('kmain', base)
+
+    def ref_of(self, sha):
+        """A branch name for a commit (fixture refs are named by the test, not by the sha)."""
+        name = 'probe-' + sha[:12]
+        self.fixture.ref(name, sha)
+        return name
 
     @unittest.skipUnless(os.environ.get('STACK1207_BUNDLE'),
                          'set STACK1207_BUNDLE to stack1207-evidence.bundle (the coordinator runs this on git >= 2.38)')
@@ -493,6 +641,256 @@ class FixtureTrials(unittest.TestCase):
             self.assertEqual(report['trial_tree'], '12fec22765b0e889201590c77aa32da37e796c37')
             self.assertTrue(report['items'][5]['resolution']['marker_only'])
             self.assertTrue(report['compare']['equal'])
+
+
+# --- kittrial-5bb.682 r2: tests that run on any git (fakes or plain git; no merge-tree --write-tree) -----------
+
+EX = b'<<<<<<< local\nfirst\n=======\nsecond\n>>>>>>> remote\n'
+CONTEXT = b'context\n' * 12
+
+
+def merge_file(current, base, other, width=7):
+    """git merge-file's own output for three byte strings (the automatic-merge oracle for the stage tests)."""
+    import tempfile as _tf
+    with _tf.TemporaryDirectory() as td:
+        paths = []
+        for name, data in (('current', current), ('base', base), ('other', other)):
+            path = os.path.join(td, name)
+            with open(path, 'wb') as handle:
+                handle.write(data)
+            paths.append(path)
+        env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+        env.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull)
+        done = subprocess.run(['git', 'merge-file', '-p', '--marker-size=%d' % width, *paths],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, check=False)
+        assert done.returncode in (0, 1), done.stderr
+        return done.stdout
+
+
+class StageProvenance(unittest.TestCase):
+    """c1: the marker proof takes the generated delimiters from the index stages, or refuses."""
+
+    def setUp(self):
+        self.tool = _tool()
+
+    def test_stages_keep_a_literal_example_and_take_only_the_hunk(self):
+        base, ours, theirs = EX + CONTEXT + b'base\n', EX + CONTEXT + b'A\n', EX + CONTEXT + b'B\n'
+        automatic = merge_file(ours, base, theirs)
+        self.assertIn(EX, automatic)
+        resolution = EX + CONTEXT + b'A\nB\n'
+        result = self.tool.prove_path('guide', automatic, resolution, '100644', '100644',
+                                      stages=(base, ours, theirs))
+        self.assertTrue(result.ok, result.reason)
+        self.assertEqual((result.hunks, result.marker_lines), (1, 3))
+
+    def test_stages_refuse_removing_the_literal_example_with_the_generated_hunk(self):
+        # The codexrev case: a literal example in the source, a real conflict, and a candidate that removes both
+        # blocks' delimiters. Stage provenance names the real delimiters only, so the example must stay.
+        base, ours, theirs = EX + CONTEXT + b'base\n', EX + CONTEXT + b'A\n', EX + CONTEXT + b'B\n'
+        automatic = merge_file(ours, base, theirs)
+        candidate = b'first\nsecond\n' + CONTEXT + b'A\nB\n'
+        result = self.tool.prove_path('guide', automatic, candidate, '100644', '100644', stages=(base, ours, theirs))
+        self.assertFalse(result.ok)
+
+    def test_stages_refuse_modify_delete_and_binary_conflicts(self):
+        automatic = merge_file(b'x\n', b'x\n', b'x\n')
+        self.assertFalse(self.tool.prove_path('g', EX, b'first\nsecond\n', '100644', '100644',
+                                              stages=(b'x\n', EX, None)).ok)
+        binary = b'\x00binary\n' + EX
+        self.assertFalse(self.tool.prove_path('g', binary, b'\x00binary\nfirst\nsecond\n', '100644', '100644',
+                                              stages=(b'\x00b\n', binary, b'\x00o\n')).ok)
+        self.assertIsNotNone(automatic)
+
+    def test_stages_refuse_a_non_default_marker_width(self):
+        base, ours, theirs = b'base\n', b'A\n', b'B\n'
+        automatic9 = merge_file(ours, base, theirs, width=9)
+        self.assertNotEqual(automatic9, merge_file(ours, base, theirs))
+        result = self.tool.prove_path('g', automatic9, b'A\nB\n', '100644', '100644', stages=(base, ours, theirs))
+        self.assertFalse(result.ok)
+
+    def test_blob_only_two_blocks_are_ambiguous_and_refused(self):
+        # Without stages, one balanced block is all that can be read exactly. A literal block next to the
+        # generated one is ambiguous, and must never be deleted.
+        marked = EX + CONTEXT + b'<<<<<<< left\nA\n=======\nB\n>>>>>>> right\n'
+        candidate = b'first\nsecond\n' + CONTEXT + b'A\nB\n'
+        result = self.tool.prove_path('guide', marked, candidate, '100644', '100644')
+        self.assertFalse(result.ok)
+        self.assertIn('ambiguous', result.reason)
+
+
+class RawNames(unittest.TestCase):
+    """s2: merge-tree's NUL-delimited output keeps every path byte; a quoted presentation name is never the key."""
+
+    def test_nul_delimited_names_keep_their_bytes(self):
+        tool = _tool()
+        out = ('b' * 40).encode() + b'\x00' + 'café.txt'.encode() + b'\x00' + b'a\tb.txt\x00' \
+              + b'space name.txt\x00\x00' + b'Auto-merging x\n'
+        merge = tool.parse_merge_tree(1, out)
+        self.assertFalse(merge.clean)
+        self.assertEqual(merge.paths, sorted(['café.txt', 'a\tb.txt', 'space name.txt']))
+
+    def test_a_quoted_presentation_name_is_not_taken_for_the_tree_key(self):
+        tool = _tool()
+        merge = tool.parse_merge_tree(1, ('b' * 40 + '\n"caf\\303\\251.txt"\n\n').encode())
+        self.assertEqual(merge.paths, ['"caf\\303\\251.txt"'])
+        self.assertNotIn('café.txt', merge.paths)
+
+
+class Attribution(unittest.TestCase):
+    """c3: each conflicting path is accounted for on its own; a pairwise path does not hide another path's carrier."""
+
+    def setUp(self):
+        self.tool = _tool()
+
+    def test_pairwise_and_cumulative_paths_are_accounted_per_path(self):
+        from unittest import mock
+        tool = self.tool
+        merges = {('A', 'C'): tool.Merge(False, 'T1', ['single']),
+                  ('B0', 'C'): tool.Merge(True, 'T2', []),
+                  ('Bx', 'C'): tool.Merge(True, 'T3', [])}
+        touched = {('B0', 'A'): {'sequence', 'single'}, ('B0', 'Bx'): {'sequence'}}
+        analysis = tool.Analysis(None)
+        with mock.patch.object(tool, 'merge_tree', side_effect=lambda git, a, b: merges[(a, b)]), \
+                mock.patch.object(tool.Analysis, 'touched', side_effect=lambda base, item: touched[(base, item)]), \
+                mock.patch.object(tool.Analysis, 'is_ancestor', return_value=False):
+            found = analysis.collisions('B0', 'C', ['sequence', 'single'],
+                                        [('base', 'B0'), ('a', 'A'), ('b', 'Bx')])
+        rows = {(row['item'], row['kind'], tuple(row['paths'])) for row in found}
+        self.assertIn(('a', 'pairwise', ('single',)), rows)
+        self.assertIn(('b', 'cumulative-only', ('sequence',)), rows)
+        carrier = [row for row in found if row['kind'] == 'cumulative-only'][0]
+        self.assertTrue(carrier.get('candidate'), carrier)
+        self.assertEqual(carrier['ownership'], 'undetermined')
+
+
+class RealizedPrefix(unittest.TestCase):
+    """s1: colliders come from the realized prefix only; an omitted item is an inheritance witness, never a collider."""
+
+    def fake_run(self, merges, commits=None):
+        from unittest import mock
+        tool = self.tool
+        counter = {'n': 0}
+
+        def commit_tree(git, tree, parent, item, label):
+            counter['n'] += 1
+            return 'R%d' % counter['n']
+
+        patches = [mock.patch.object(tool, 'merge_tree', side_effect=lambda git, a, b: merges[(a, b)]),
+                   mock.patch.object(tool, 'commit_tree', side_effect=commit_tree),
+                   mock.patch.object(tool, 'resolve_tree', side_effect=lambda git, commit: 'TREE-' + commit),
+                   mock.patch.object(tool.Analysis, 'is_ancestor', return_value=False),
+                   mock.patch.object(tool.Analysis, 'touched', return_value=set())]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        return tool.run_trial(None, 'BASE', commits or [('a', 'A'), ('b', 'B'), ('c', 'C')], {})
+
+    def setUp(self):
+        self.tool = _tool()
+
+    def test_omitted_item_is_not_a_collider_of_a_later_item(self):
+        tool = self.tool
+        merges = {('BASE', 'A'): tool.Merge(True, 'TA', []),
+                  ('R1', 'B'): tool.Merge(False, 'TB', ['f']),
+                  ('R1', 'C'): tool.Merge(False, 'TC', ['f']),
+                  ('A', 'C'): tool.Merge(False, 'TAC', ['f']),
+                  ('B', 'C'): tool.Merge(False, 'TBC', ['f']),
+                  ('BASE', 'C'): tool.Merge(True, 'TBASEC', [])}
+        steps, _ = self.fake_run(merges)
+        self.assertEqual([s['collides'] and [r['sha'] for r in s['collides']] for s in steps][2], ['A'])
+        self.assertEqual(steps[2]['realized_prefix'], ['a'])
+        self.assertEqual(steps[2]['omitted'], ['b'])
+
+    def test_a_clean_descendant_of_an_omitted_item_names_it(self):
+        tool = self.tool
+        merges = {('BASE', 'A'): tool.Merge(True, 'TA', []),
+                  ('R1', 'B'): tool.Merge(False, 'TB', ['f']),
+                  ('R1', 'D'): tool.Merge(True, 'TD', [])}
+        steps, _ = self.fake_run(merges, commits=[('a', 'A'), ('b', 'B'), ('d', 'D')])
+        self.assertEqual(steps[2]['status'], 'clean')
+        self.assertEqual(steps[2]['relative_to'], ['a'])
+        self.assertEqual(steps[2]['omitted'], ['b'])
+
+
+class RenderedAttribution(unittest.TestCase):
+    """s1, s3 in the human output: every step names its realized prefix and what it omitted."""
+
+    def test_render_names_the_realized_prefix_of_a_step(self):
+        tool = _tool()
+        report = {'base': 'B', 'base_ref': 'kmain', 'trial_tree': 'T', 'result': 'conflict', 'unresolved': 1,
+                  'compare': None, 'resolution_scope': 'scope', 'items': [
+                      {'ref': 'c', 'commit': 'C', 'position': 1, 'status': 'clean', 'files': [], 'collides': [],
+                       'resolution': None, 'trial_commit': 'R', 'realized_prefix': [], 'omitted': [],
+                       'relative_to': []}]}
+        self.assertIn('relative to realized prefix', tool.render(report))
+
+
+class ProofIgnoredDifferences(unittest.TestCase):
+    """s3: an unconflicted difference in a resolution is listed, and only the proved blobs are taken."""
+
+    def test_unconflicted_difference_is_listed_not_taken(self):
+        from unittest import mock
+        tool = _tool()
+        a_entries = {'f': ('100644', 'blob', 'fa'), 'g': ('100644', 'blob', 'ga')}
+        r_entries = {'f': ('100644', 'blob', 'fr'), 'g': ('100644', 'blob', 'gr-changed')}
+        blobs = {'fa': EX.replace(b'first', b'first'), 'fr': b'first\nsecond\n'}
+        blobs = {'fa': b'keep\n<<<<<<< ours\nleft\n=======\nright\n>>>>>>> theirs\nend\n',
+                 'fr': b'keep\nleft\nright\nend\n'}
+
+        class FakeGit:
+            def run(self, args, ok=(0,), data=None):
+                if args[0] == 'cat-file':
+                    return 0, blobs[args[2]]
+                raise AssertionError(args)
+
+        with mock.patch.object(tool, 'list_tree', side_effect=lambda git, tree: a_entries if tree == 'TA' else r_entries), \
+                mock.patch.object(tool, 'resolve_tree', return_value='TR'), \
+                mock.patch.object(tool, 'tree_with_blobs', return_value='NEW'):
+            ok, tree, details = tool.apply_resolution(FakeGit(), 'TA', ['f'], 'RES', pair=('CUR', 'ITEM'))
+        self.assertTrue(ok, details)
+        self.assertEqual(tree, 'NEW')
+        self.assertEqual([entry['path'] for entry in details['ignored']], ['g'])
+
+
+class RefSpellings(unittest.TestCase):
+    """s4: each ref spelling is resolved once per invocation."""
+
+    def test_each_spelling_is_resolved_once(self):
+        from unittest import mock
+        tool = _tool()
+        with tempfile.TemporaryDirectory() as root:
+            fixture = Fixture(root)
+            base = fixture.commit({'f.txt': BASE_F})
+            fixture.ref('kx', base)
+            spy = mock.patch.object(tool, 'resolve_commit', wraps=tool.resolve_commit)
+            with mock.patch.object(tool, 'run_trial', return_value=([], base)), spy as counted:
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    tool.main(['--repo', str(fixture.repo), '--base', 'kx', '--json',
+                               '--resolution', 'kx=kx', '--compare', 'kx', 'kx'])
+            spelled = [call.args[1] for call in counted.call_args_list]
+            self.assertEqual(spelled.count('kx'), 1, spelled)
+
+
+class GitConfigIsPinned(unittest.TestCase):
+    """c2: every git command runs with core.splitIndex=false, so no split index is written into the repository."""
+
+    def test_split_index_config_leaves_no_shared_index_in_the_repository(self):
+        tool = _tool()
+        with tempfile.TemporaryDirectory() as root:
+            fixture = Fixture(root)
+            base = fixture.commit({'f.txt': BASE_F})
+            git(fixture.repo, 'config', 'core.splitIndex', 'true')
+            tree = fixture.tree({'f.txt': b'changed\n'})
+            before = snapshot(fixture.repo)
+            with tool.Scratch(tool.Git(fixture.repo)) as scratch:
+                tool.tree_with_blobs(scratch.git, base, [('100644', git(fixture.repo, 'hash-object', '-w', '--stdin',
+                                                                         data=b'new\n'), 'f.txt')])
+            leftovers = [name for name in snapshot(fixture.repo) if 'sharedindex' in name]
+            self.assertEqual(leftovers, [])
+            self.assertIn('core.splitindex', [c.lower() for c in tool.PINNED_CONFIG])
+            self.assertEqual(snapshot(fixture.repo).keys() - before.keys(), set())
+            self.assertIsNotNone(tree)
 
 
 class ExitCodes(unittest.TestCase):
