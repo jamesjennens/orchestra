@@ -2903,5 +2903,876 @@ class TestReviewCiGateR4Posix(unittest.TestCase):
                     self.assertIn('duplicate', (ans.get('stderr') or '').lower(), ans)
 
 
+class TestReviewCiGateR5(unittest.TestCase):
+    """Fail-first tests for kittrial-5bb.680 r5 (cross-platform):
+    c2 (transient read error), c4 (migration retry durability), c5 (r3 singleton upgrade),
+    c6 (exact measured UTF-8 LF bytes / CRLF edge), c8 (field types before membership),
+    o-s2 (migration from every ci-gate entry point + r2 kept-aside damaged audit),
+    o-s3 (killing surviving Y02, Y03, Y04, Y07, Y08, Y16)."""
+
+    @staticmethod
+    def _build_policy_of_exact_size(target_bytes, *, stamp='2026-12-09T12:00:00Z'):
+        e = chr(0xe9)
+        for n_full in range(31, -1, -1):
+            base = ['%02d' % i + e * 118 for i in range(n_full)]
+
+            def size(js):
+                doc = {
+                    'schema_version': 1, 'mode': 'required', 'repository': REPO_SLUG,
+                    'workflow': 'Tests', 'required_jobs': js, 'set_by': OPERATOR, 'set_at': stamp,
+                }
+                return len((json.dumps(doc, indent=2, sort_keys=True) + '\n').encode('utf-8'))
+
+            s0 = size(base + ['f'])
+            if s0 > target_bytes:
+                continue
+            need = target_bytes - s0
+            k = min(need // 6, 119)
+            m = need - 6 * k
+            if 1 + k + m <= 120 and size(base + ['f' + e * k + 'x' * m]) == target_bytes:
+                return base + ['f' + e * k + 'x' * m]
+        raise AssertionError(f'Could not synthesize policy of exact size {target_bytes}')
+
+    @staticmethod
+    def _make_legacy_entries(count, *, project='proj', pad_len=40, jobs_per_entry=12, pad_char='x'):
+        entries = []
+        for idx in range(count):
+            entries.append({
+                'at': f'2026-12-08T10:{idx // 60:02d}:{idx % 60:02d}Z',
+                'actor': OPERATOR,
+                'project': project,
+                'previous_mode': 'off' if idx == 0 else 'required',
+                'mode': 'required',
+                'repository': REPO_SLUG,
+                'workflow': f'Tests-{idx:03d}',
+                'required_jobs': [f'job-{idx:03d}-{j:02d}-' + (pad_char * pad_len) for j in range(jobs_per_entry)],
+            })
+        return entries
+
+    def test_c2_transient_audit_read_error_leaves_store_intact_and_fails_retryably(self):
+        """c2-transient-read-not-damage (inv-b): a transient EIO reading a valid ci-gate.audit.json
+        must NOT archive the store or wipe other projects' history/pending; both ci_gate_set and
+        ci_gate_migrate_audit leave the file in place and fail retryably."""
+        import errno
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td:
+            root, projs = init_deployment(td, review_writes=True, projects=('proj', 'other'))
+            admin.ci_gate_set(
+                root, 'other', 'required', OPERATOR,
+                repository=REPO_SLUG, workflow='Tests', required_jobs=[REQUIRED_JOBS[0]],
+            )
+            audit_path = root / admin.CI_GATE_AUDIT_FILE
+            # Seed a valid pending slot for 'other' as well
+            store = json.loads(audit_path.read_text(encoding='utf-8'))
+            off_doc = {
+                'schema_version': 1, 'mode': 'off', 'repository': '', 'workflow': '',
+                'required_jobs': [], 'set_by': OPERATOR, 'set_at': '2026-12-09T01:00:00Z',
+            }
+            store['pending'] = {
+                'other': {
+                    'project': 'other',
+                    'proposed_doc': off_doc,
+                    'entry': {
+                        'at': off_doc['set_at'], 'actor': OPERATOR, 'project': 'other',
+                        'previous_mode': 'required', 'mode': 'off', 'repository': '',
+                        'workflow': '', 'required_jobs': [],
+                    },
+                },
+            }
+            original_bytes = json.dumps(store).encode('utf-8')
+            audit_path.write_bytes(original_bytes)
+
+            real_read = admin.read_regular_text
+
+            def transient_eio(path, *args, **kwargs):
+                if Path(path).name == admin.CI_GATE_AUDIT_FILE:
+                    raise OSError(errno.EIO, 'temporary read failure')
+                return real_read(path, *args, **kwargs)
+
+            with patch.object(admin, 'read_regular_text', side_effect=transient_eio):
+                with self.assertRaises(ValueError):
+                    admin.ci_gate_set(
+                        root, 'proj', 'required', OPERATOR,
+                        repository=REPO_SLUG, workflow='Tests', required_jobs=[REQUIRED_JOBS[0]],
+                    )
+                with self.assertRaises(ValueError):
+                    admin.ci_gate_migrate_audit(root)
+                # Read views still degrade cleanly without traceback and never turn gate off
+                shown = admin.ci_gate_show(root, 'other')
+                self.assertEqual(shown['mode'], 'required')
+                self.assertFalse(shown['audit_readable'])
+
+            # Store file MUST still be in place untouched, with ZERO .damaged-* archives created
+            self.assertEqual(audit_path.read_bytes(), original_bytes)
+            self.assertEqual(list(root.glob(f'{admin.CI_GATE_AUDIT_FILE}.damaged-*')), [])
+            self.assertEqual(admin.ci_gate_config(projs['proj'])['mode'], 'off')
+            # On next healthy read, 'other' retains its full history AND pending slot
+            hist_other = admin.ci_gate_audit_history(root, project='other')
+            self.assertEqual(len(hist_other), 1)
+            self.assertIn('other', json.loads(audit_path.read_text(encoding='utf-8'))['pending'])
+
+    def test_c4_migration_retry_establishes_store_durability_before_shrinking_marker(self):
+        """c4-migration-durability (inv-c): if the migrated store rename became visible on disk
+        but its root-directory sync failed, a retry with a matching digest MUST still fsync the
+        store file and root directory BEFORE replacing deployment.private.json; if sync still
+        fails on retry, deployment.private.json MUST NOT be shrunk."""
+        import errno
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td:
+            root, projs = init_deployment(td, review_writes=True, projects=('proj',))
+            dep_path = root / 'deployment.private.json'
+            cfg = json.loads(dep_path.read_text(encoding='utf-8'))
+            cfg[admin.CI_GATE_AUDIT_KEY] = self._make_legacy_entries(5, pad_len=10)
+            dep_path.write_text(json.dumps(cfg), encoding='utf-8')
+
+            # Pass 1: let ci-gate.audit.json rename succeed, then fail _fsync_dir(root)
+            real_fsync_dir = admin._fsync_dir
+            calls = {'n': 0}
+
+            def fail_first_root_sync(d):
+                if Path(d).resolve() == root.resolve():
+                    calls['n'] += 1
+                    if calls['n'] == 1:
+                        raise OSError(errno.EIO, 'simulated store root-dir sync failure')
+                return real_fsync_dir(d)
+
+            with patch.object(admin, '_fsync_dir', side_effect=fail_first_root_sync):
+                with self.assertRaises(ValueError):
+                    admin.ci_gate_migrate_audit(root)
+
+            # Store exists with matching migrated_legacy_sha256, and legacy key is still intact
+            self.assertTrue((root / admin.CI_GATE_AUDIT_FILE).is_file())
+            self.assertIn(admin.CI_GATE_AUDIT_KEY, json.loads(dep_path.read_text(encoding='utf-8')))
+
+            # Pass 2 (retry with root sync STILL failing): MUST refuse BEFORE shrinking deployment.private.json!
+            def fail_all_root_sync(d):
+                if Path(d).resolve() == root.resolve():
+                    raise OSError(errno.EIO, 'persistent root-dir sync failure on retry')
+                return real_fsync_dir(d)
+
+            real_apw = admin.atomic_private_write
+            marker_writes = []
+
+            def track_apw(path, text):
+                if Path(path).name == 'deployment.private.json':
+                    marker_writes.append(Path(path).name)
+                return real_apw(path, text)
+
+            with patch.object(admin, '_fsync_dir', side_effect=fail_all_root_sync), \
+                    patch.object(admin, 'atomic_private_write', side_effect=track_apw):
+                with self.assertRaises(ValueError):
+                    admin.ci_gate_migrate_audit(root)
+
+            self.assertEqual(marker_writes, [], 'c4 bug: retry replaced deployment.private.json without durable store sync!')
+            self.assertIn(admin.CI_GATE_AUDIT_KEY, json.loads(dep_path.read_text(encoding='utf-8')))
+
+            # Pass 3 (healthy retry): records store durability barriers BEFORE shrinking deployment.private.json
+            events = []
+            real_fsync_file = getattr(admin, '_fsync_file', None)
+            self.assertIsNotNone(real_fsync_file, 'admin._fsync_file missing for c4!')
+
+            def trace_fsync_file(p):
+                if Path(p).name == admin.CI_GATE_AUDIT_FILE:
+                    events.append('store-file-fsync')
+                return real_fsync_file(p)
+
+            def trace_fsync_dir(d):
+                if Path(d).resolve() == root.resolve():
+                    events.append('root-dir-fsync')
+                return real_fsync_dir(d)
+
+            def trace_apw(path, text):
+                if Path(path).name == 'deployment.private.json':
+                    events.append('marker-replace')
+                return real_apw(path, text)
+
+            with patch.object(admin, '_fsync_file', side_effect=trace_fsync_file), \
+                    patch.object(admin, '_fsync_dir', side_effect=trace_fsync_dir), \
+                    patch.object(admin, 'atomic_private_write', side_effect=trace_apw):
+                admin.ci_gate_migrate_audit(root)
+
+            self.assertIn('marker-replace', events)
+            marker_idx = events.index('marker-replace')
+            self.assertIn('store-file-fsync', events[:marker_idx])
+            self.assertIn('root-dir-fsync', events[:marker_idx])
+            self.assertNotIn(admin.CI_GATE_AUDIT_KEY, json.loads(dep_path.read_text(encoding='utf-8')))
+            self.assertEqual(len(admin.ci_gate_audit_history(root, project='proj')), 5)
+
+    def test_c5_r3_singleton_pending_store_upgrades_cleanly_without_damage(self):
+        """c5-r3-singleton-upgrade (inv-c): a valid r3 schema-1 store with a singleton pending
+        record (committed entry + already-live pending record) MUST NOT read as damaged; read
+        views show both transitions, and a set on another project converts it to a per-project
+        map under the deployment lock and reconciles cleanly with zero .damaged-* archives."""
+        with tempfile.TemporaryDirectory() as td:
+            root, projs = init_deployment(td, review_writes=True, projects=('proj', 'other'))
+            admin.ci_gate_set(
+                root, 'other', 'required', OPERATOR,
+                repository=REPO_SLUG, workflow='Tests', required_jobs=[REQUIRED_JOBS[0]],
+            )
+            audit_path = root / admin.CI_GATE_AUDIT_FILE
+            r4_store = json.loads(audit_path.read_text(encoding='utf-8'))
+            committed_entry = r4_store['entries'][0]
+            # Write live off policy for 'other' and an r3 singleton pending record in ci-gate.audit.json
+            off_doc = {
+                'schema_version': 1, 'mode': 'off', 'repository': '', 'workflow': '',
+                'required_jobs': [], 'set_by': OPERATOR, 'set_at': '2026-12-09T02:00:00Z',
+            }
+            (projs['other'] / admin.CI_GATE_FILE).write_bytes(
+                (json.dumps(off_doc, indent=2, sort_keys=True) + '\n').encode('utf-8')
+            )
+            r3_store = {
+                'schema_version': 1,
+                'entries': [committed_entry],
+                'pending': {
+                    'project': 'other',
+                    'proposed_doc': off_doc,
+                    'entry': {
+                        'at': off_doc['set_at'], 'actor': OPERATOR, 'project': 'other',
+                        'previous_mode': 'required', 'mode': 'off', 'repository': '',
+                        'workflow': '', 'required_jobs': [],
+                    },
+                },
+            }
+            audit_path.write_text(json.dumps(r3_store), encoding='utf-8')
+
+            # Read views MUST read the r3 singleton without damage and include both transitions
+            shown = admin.ci_gate_show(root, 'other')
+            self.assertTrue(shown['audit_readable'], 'c5 bug: r3 singleton pending store read as damaged!')
+            self.assertEqual(shown['audit_records'], 2)
+            hist_before = admin.ci_gate_audit_history(root, project='other')
+            self.assertEqual([(e['previous_mode'], e['mode']) for e in hist_before],
+                             [('off', 'required'), ('required', 'off')])
+
+            # Set on 'proj' upgrades r3 singleton under lock and reconciles 'other' without archiving
+            admin.ci_gate_set(
+                root, 'proj', 'required', OPERATOR,
+                repository=REPO_SLUG, workflow='Tests', required_jobs=[REQUIRED_JOBS[0]],
+            )
+            self.assertEqual(list(root.glob(f'{admin.CI_GATE_AUDIT_FILE}.damaged-*')), [])
+            hist_after = admin.ci_gate_audit_history(root, project='other')
+            self.assertEqual([(e['previous_mode'], e['mode']) for e in hist_after],
+                             [('off', 'required'), ('required', 'off')])
+            upgraded = json.loads(audit_path.read_text(encoding='utf-8'))
+            self.assertEqual(upgraded['pending'], {})
+
+    def test_c6_exact_measured_bytes_no_crlf_expansion_at_16kib_edge(self):
+        """c6 (inv-d): ci_gate_set MUST write the exact UTF-8 LF bytes measured by preflight
+        (binary mode, no text-mode CRLF translation), so a ~16,345-byte policy within one
+        document's newline expansion of 16,384 stays within 16 KiB and reads back required."""
+        from unittest.mock import patch
+
+        jobs = self._build_policy_of_exact_size(16345)
+        with tempfile.TemporaryDirectory() as td:
+            root, projs = init_deployment(td, review_writes=True, projects=('proj',))
+            real_fdopen = os.fdopen
+
+            def crlf_text_fdopen(fd, mode='r', *args, **kwargs):
+                # Emulate Windows default text-mode CRLF translation whenever opened in text mode
+                if 'w' in mode and 'b' not in mode and kwargs.get('newline') is None:
+                    kwargs = dict(kwargs, newline='\r\n')
+                return real_fdopen(fd, mode, *args, **kwargs)
+
+            with patch.object(os, 'fdopen', side_effect=crlf_text_fdopen):
+                admin.ci_gate_set(
+                    root, 'proj', 'required', OPERATOR,
+                    repository=REPO_SLUG, workflow='Tests', required_jobs=jobs,
+                )
+
+            raw_bytes = (projs['proj'] / admin.CI_GATE_FILE).read_bytes()
+            self.assertNotIn(b'\r\n', raw_bytes, 'c6 bug: policy file had CRLF newline translation!')
+            self.assertEqual(len(raw_bytes), 16345)
+            readback = admin.ci_gate_config(projs['proj'])
+            self.assertEqual(readback['mode'], 'required', f'c6 bug: readback was {readback}')
+
+    def test_c8_invalid_audit_field_types_report_damaged_never_raise_typeerror(self):
+        """c8 (inv-d): unhashable or non-string field types (e.g. list/dict in previous_mode or
+        mode) MUST report damaged cleanly in ci_gate_show and ci_gate_audit_history, never raise TypeError."""
+        with tempfile.TemporaryDirectory() as td:
+            root, projs = init_deployment(td, review_writes=True, projects=('proj',))
+            admin.ci_gate_set(
+                root, 'proj', 'required', OPERATOR,
+                repository=REPO_SLUG, workflow='Tests', required_jobs=[REQUIRED_JOBS[0]],
+            )
+            audit_path = root / admin.CI_GATE_AUDIT_FILE
+            good = json.loads(audit_path.read_text(encoding='utf-8'))
+            base_entry = good['entries'][0]
+
+            bad_mutations = [
+                ('previous_mode_list', dict(base_entry, previous_mode=['off'])),
+                ('previous_mode_dict', dict(base_entry, previous_mode={'m': 'off'})),
+                ('mode_list', dict(base_entry, mode=['required'])),
+                ('mode_dict', dict(base_entry, mode={'m': 'required'})),
+                ('mode_int', dict(base_entry, mode=1)),
+                ('repo_list', dict(base_entry, repository=['a/b'])),
+                ('workflow_dict', dict(base_entry, workflow={'w': 'Tests'})),
+            ]
+            for label, bad_entry in bad_mutations:
+                with self.subTest(case=label):
+                    audit_path.write_text(json.dumps(dict(good, entries=[bad_entry])), encoding='utf-8')
+                    shown = admin.ci_gate_show(root, 'proj')
+                    self.assertFalse(shown['audit_readable'])
+                    self.assertEqual(shown['mode'], 'required')
+                    self.assertEqual(admin.ci_gate_audit_history(root, project='proj'), [])
+
+    def test_o_s2_migration_from_every_entry_point_and_r2_damaged_audit_keys(self):
+        """o-s2 (inv-c): migration runs from every ci-gate entry point (show, history,
+        migrate-audit CLI, and set) AND moves r2's kept-aside ci_gate_audit_damaged_* keys out
+        of deployment.private.json durable-first so both admin and SSH readers accept it."""
+        import ssh_forced_command
+
+        def seed_r2_with_damaged_aside(td):
+            root, projs = init_deployment(td, review_writes=True, projects=('proj',))
+            dep_path = root / 'deployment.private.json'
+            cfg = json.loads(dep_path.read_text(encoding='utf-8'))
+            entries = self._make_legacy_entries(200, pad_len=45, jobs_per_entry=28, pad_char='\u00e9')
+            cfg[admin.CI_GATE_AUDIT_KEY] = entries
+            # Exact r2 kept-aside damaged key shape (e1fafe3a admin.py:956-961), > 1 MiB on its own
+            cfg['ci_gate_audit_damaged_20261208T100000Z'] = entries + [{'bad': True}]
+            dep_path.write_text(json.dumps(cfg), encoding='utf-8')
+            self.assertGreater(dep_path.stat().st_size, 2 * admin.BOUND_KEYS_ONLY_MAX_BYTES)
+            return root, projs, dep_path, entries
+
+        for entry_point in ('show', 'history', 'cli-migrate-audit', 'set'):
+            with self.subTest(entry_point=entry_point), tempfile.TemporaryDirectory() as td:
+                root, projs, dep_path, entries = seed_r2_with_damaged_aside(td)
+                with self.assertRaises(admin.ConfigurationUnreadable):
+                    admin.bound_keys_only(root)
+                with self.assertRaises(ValueError):
+                    ssh_forced_command.bound_keys_only(str(root))
+
+                if entry_point == 'show':
+                    shown = admin.ci_gate_show(root, 'proj')
+                    self.assertTrue(shown['audit_readable'])
+                    self.assertEqual(shown['audit_records'], 200)
+                elif entry_point == 'history':
+                    hist = admin.ci_gate_audit_history(root, project='proj')
+                    self.assertEqual(len(hist), 200)
+                elif entry_point == 'cli-migrate-audit':
+                    proc = subprocess.run(
+                        [sys.executable, str(ROOT / 'admin.py'), '--root', str(root), 'ci-gate', 'migrate-audit'],
+                        capture_output=True, text=True, timeout=60, cwd=str(ROOT),
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                else:
+                    admin.ci_gate_set(root, 'proj', 'off', OPERATOR)
+
+                # Both ci_gate_audit AND ci_gate_audit_damaged_* MUST be removed from deployment.private.json
+                dep_after = json.loads(dep_path.read_text(encoding='utf-8'))
+                remaining = [k for k in dep_after if k.startswith('ci_gate_audit')]
+                self.assertEqual(remaining, [], f'{entry_point} left legacy keys in deployment.private.json: {remaining}')
+                self.assertLess(dep_path.stat().st_size, admin.BOUND_KEYS_ONLY_MAX_BYTES)
+                self.assertFalse(admin.bound_keys_only(root))
+                self.assertFalse(ssh_forced_command.bound_keys_only(str(root)))
+                # Kept-aside damaged payload MUST be preserved outside deployment.private.json
+                asides = list(root.glob(f'{admin.CI_GATE_AUDIT_FILE}.legacy-damaged*'))
+                self.assertEqual(len(asides), 1, f'expected kept-aside legacy damaged file under {root}')
+
+    def test_o_s3_kill_six_surviving_y_mutants(self):
+        """o-s3: dedicated tests killing every surviving opusrev r4 Y mutant:
+        Y02 (views ignore migrated sha below cap), Y03 (16384 accepted / 16385 refused),
+        Y04 (intent root-dir fsync EIO), Y07 (pending entry jobs mismatch),
+        Y08 (migration retry below cap skips re-import), Y16 (migration store root-dir fsync EIO)."""
+        import errno
+        from unittest.mock import patch
+
+        # Y03: exact 16,384-byte policy accepted & read back required; 16,385-byte refused before any write
+        jobs_16384 = self._build_policy_of_exact_size(admin.CI_GATE_MAX_BYTES)
+        jobs_16385 = self._build_policy_of_exact_size(admin.CI_GATE_MAX_BYTES + 1)
+        with tempfile.TemporaryDirectory() as td:
+            root, projs = init_deployment(td, review_writes=True, projects=('proj',))
+            with self.assertRaises(ValueError):
+                admin.ci_gate_set(
+                    root, 'proj', 'required', OPERATOR,
+                    repository=REPO_SLUG, workflow='Tests', required_jobs=jobs_16385,
+                )
+            self.assertFalse((projs['proj'] / admin.CI_GATE_FILE).exists(), 'Y03: 16385-byte policy was written!')
+            self.assertEqual(admin.ci_gate_audit_history(root, project='proj'), [])
+            admin.ci_gate_set(
+                root, 'proj', 'required', OPERATOR,
+                repository=REPO_SLUG, workflow='Tests', required_jobs=jobs_16384,
+            )
+            self.assertEqual(len((projs['proj'] / admin.CI_GATE_FILE).read_bytes()), admin.CI_GATE_MAX_BYTES)
+            self.assertEqual(admin.ci_gate_config(projs['proj'])['mode'], 'required')
+
+        # Y07: pending entry required_jobs differs from proposed_doc required_jobs -> damaged
+        with tempfile.TemporaryDirectory() as td:
+            root, projs = init_deployment(td, review_writes=True, projects=('proj',))
+            admin.ci_gate_set(
+                root, 'proj', 'required', OPERATOR,
+                repository=REPO_SLUG, workflow='Tests', required_jobs=list(REQUIRED_JOBS),
+            )
+            audit_path = root / admin.CI_GATE_AUDIT_FILE
+            store = json.loads(audit_path.read_text(encoding='utf-8'))
+            live_doc = {k: v for k, v in admin.ci_gate_config(projs['proj']).items() if k in admin.CI_GATE_KEYS}
+            bad_entry = dict(store['entries'][-1], required_jobs=list(REQUIRED_JOBS[:1]))
+            store['pending'] = {'proj': {'project': 'proj', 'proposed_doc': live_doc, 'entry': bad_entry}}
+            audit_path.write_text(json.dumps(store), encoding='utf-8')
+            self.assertFalse(admin.ci_gate_show(root, 'proj')['audit_readable'], 'Y07: jobs mismatch accepted!')
+
+        # Y04: EIO on root-dir fsync right after Phase 1 intent write refuses before updating policy
+        with tempfile.TemporaryDirectory() as td:
+            root, projs = init_deployment(td, review_writes=True, projects=('proj',))
+            admin.ci_gate_set(
+                root, 'proj', 'required', OPERATOR,
+                repository=REPO_SLUG, workflow='Tests', required_jobs=[REQUIRED_JOBS[0]],
+            )
+            real_fsync_dir = admin._fsync_dir
+            calls = {'n': 0}
+
+            def fail_intent_root_fsync(d):
+                if Path(d).resolve() == root.resolve():
+                    calls['n'] += 1
+                    if calls['n'] == 1:
+                        raise OSError(errno.EIO, 'simulated EIO on Phase-1 root dir fsync')
+                return real_fsync_dir(d)
+
+            with patch.object(admin, '_fsync_dir', side_effect=fail_intent_root_fsync):
+                with self.assertRaises(ValueError):
+                    admin.ci_gate_set(root, 'proj', 'off', OPERATOR)
+            self.assertEqual(admin.ci_gate_config(projs['proj'])['mode'], 'required', 'Y04: policy changed despite Phase-1 root fsync EIO!')
+
+        # Y16 + Y02 + Y08: below-cap (5 entries) migration crash window + retry
+        with tempfile.TemporaryDirectory() as td:
+            root, projs = init_deployment(td, review_writes=True, projects=('proj',))
+            dep_path = root / 'deployment.private.json'
+            cfg = json.loads(dep_path.read_text(encoding='utf-8'))
+            entries5 = self._make_legacy_entries(5, pad_len=10)
+            cfg[admin.CI_GATE_AUDIT_KEY] = entries5
+            dep_path.write_text(json.dumps(cfg), encoding='utf-8')
+
+            # Y16: EIO on root-dir fsync after migrated store write leaves legacy key in deployment.private.json
+            real_fsync_dir = admin._fsync_dir
+            calls = {'n': 0}
+
+            def fail_mig_root_fsync(d):
+                if Path(d).resolve() == root.resolve():
+                    calls['n'] += 1
+                    if calls['n'] == 1:
+                        raise OSError(errno.EIO, 'simulated EIO on migration root dir fsync')
+                return real_fsync_dir(d)
+
+            with patch.object(admin, '_fsync_dir', side_effect=fail_mig_root_fsync):
+                with self.assertRaises(ValueError):
+                    admin.ci_gate_migrate_audit(root)
+            self.assertIn(admin.CI_GATE_AUDIT_KEY, json.loads(dep_path.read_text(encoding='utf-8')),
+                          'Y16: legacy key removed despite migration root-dir fsync EIO!')
+
+            # Y02: inside the crash window (both ci-gate.audit.json with migrated_sha AND legacy key present),
+            # read-only _ci_gate_effective_entries MUST NOT double the 5 entries into 10!
+            store_win = json.loads((root / admin.CI_GATE_AUDIT_FILE).read_text(encoding='utf-8'))
+            eff = admin._ci_gate_effective_entries(
+                root, store_win['entries'], store_win['pending'], store_win.get('migrated_legacy_sha256'),
+            )
+            self.assertEqual(len(eff), 5, f'Y02: read view doubled migrated entries in crash window ({len(eff)})!')
+
+            # Y08: retry migration below cap MUST NOT re-import (5 stays 5, NOT 10!)
+            admin.ci_gate_migrate_audit(root)
+            self.assertNotIn(admin.CI_GATE_AUDIT_KEY, json.loads(dep_path.read_text(encoding='utf-8')))
+            hist_final = admin.ci_gate_audit_history(root, project='proj')
+            self.assertEqual(len(hist_final), 5, f'Y08: retry duplicated legacy entries ({len(hist_final)})!')
+            self.assertEqual([e['workflow'] for e in hist_final], [e['workflow'] for e in entries5])
+
+
+@unittest.skipIf(os.name == 'nt', 'POSIX fsync, flock, and SIGKILL tests')
+class TestReviewCiGateR5Posix(unittest.TestCase):
+    """Fail-first POSIX tests for kittrial-5bb.680 r5:
+    c1 (reconcile project-dir sync), c3 (final sync retry identity across both post-crash images),
+    c7 / o-s1 (ONE lock order across ALL admin writers), o-m1 (unresolvable foreign slot + retire-project +
+    explicit audited resolve-pending / --discard), and codexrev's policy-file fsync pin."""
+
+    def _run_admin_with_kill(self, root, killer_dir, kill_at, *args):
+        env = dict(os.environ, PYTHONPATH=str(killer_dir) if kill_at else '')
+        if kill_at:
+            env['KILL_AT'] = kill_at
+        return subprocess.run(
+            [sys.executable, str(ROOT / 'admin.py'), '--root', str(root), *args],
+            capture_output=True, text=True, timeout=60, cwd=str(ROOT), env=env,
+        )
+
+    def test_c1_reconciliation_syncs_matching_project_dir_and_retains_slot_on_failure(self):
+        """c1-reconcile-dir-sync (inv-a): after a project-dir sync failure leaves B pending with a
+        matching live policy, BOTH B's own retry and a set on A MUST attempt _fsync_dir(B) before
+        finalizing B; while _fsync_dir(B) still fails, B's slot stays pending and B's committed
+        history does NOT record 'off'."""
+        import contextlib
+        import errno
+        import io
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td:
+            root, projs = init_deployment(td, review_writes=True, projects=('proj', 'other'))
+            admin.ci_gate_set(
+                root, 'other', 'required', OPERATOR,
+                repository=REPO_SLUG, workflow='Tests', required_jobs=[REQUIRED_JOBS[0]],
+            )
+            real_fsync_dir = admin._fsync_dir
+            b_sync_attempts = []
+
+            def fail_b_sync(d):
+                if Path(d).resolve() == projs['other'].resolve():
+                    b_sync_attempts.append(str(d))
+                    raise OSError(errno.EIO, 'persistent EIO on other project dir sync')
+                return real_fsync_dir(d)
+
+            # Initial set on 'other' fails on project dir sync -> 'other' stays pending
+            with patch.object(admin, '_fsync_dir', side_effect=fail_b_sync):
+                with self.assertRaises(ValueError):
+                    admin.ci_gate_set(root, 'other', 'off', OPERATOR)
+                self.assertEqual(len(b_sync_attempts), 1)
+
+                # (1) Own retry on 'other' while B's dir sync STILL fails MUST fail & keep 'other' pending!
+                with self.assertRaises(ValueError):
+                    admin.ci_gate_set(root, 'other', 'off', OPERATOR)
+                self.assertGreaterEqual(len(b_sync_attempts), 2, 'c1 bug: own retry did not retry _fsync_dir(B)!')
+                store_after_own = json.loads((root / admin.CI_GATE_AUDIT_FILE).read_text(encoding='utf-8'))
+                self.assertIn('other', store_after_own['pending'])
+                self.assertEqual([e['mode'] for e in store_after_own['entries'] if e['project'] == 'other'], ['required'])
+
+                # (2) Cross-project set on 'proj' while B's dir sync STILL fails MUST retry _fsync_dir(B),
+                # keep 'other' pending (never finalize un-synced B!), and NOT commit 'off' for 'other'.
+                before_cross = len(b_sync_attempts)
+                err_buf = io.StringIO()
+                with contextlib.redirect_stderr(err_buf):
+                    admin.ci_gate_set(
+                        root, 'proj', 'required', OPERATOR,
+                        repository=REPO_SLUG, workflow='Tests', required_jobs=[REQUIRED_JOBS[0]],
+                    )
+                self.assertGreater(len(b_sync_attempts), before_cross, 'c1 bug: cross-project reconcile skipped _fsync_dir(B)!')
+                store_after_cross = json.loads((root / admin.CI_GATE_AUDIT_FILE).read_text(encoding='utf-8'))
+                self.assertIn('other', store_after_cross['pending'], 'c1 bug: cross-project set cleared unsynced B pending!')
+                self.assertEqual([e['mode'] for e in store_after_cross['entries'] if e['project'] == 'other'], ['required'])
+
+            # (3) Once B's dir sync recovers, B's retry syncs B and finalizes exactly once
+            admin.ci_gate_set(root, 'other', 'off', OPERATOR)
+            store_final = json.loads((root / admin.CI_GATE_AUDIT_FILE).read_text(encoding='utf-8'))
+            self.assertEqual(store_final['pending'], {})
+            self.assertEqual([(e['previous_mode'], e['mode']) for e in store_final['entries'] if e['project'] == 'other'],
+                             [('off', 'required'), ('required', 'off')])
+
+    def test_c3_final_root_sync_failure_retry_is_idempotent_on_both_post_crash_images(self):
+        """c3-final-sync-retry-identity (inv-a/inv-b): when _fsync_dir(root) fails right after the
+        Phase-3 final audit rename, retrying MUST NOT append a duplicate transition under EITHER
+        possible post-crash directory image (Image 1: pre-rename store restored; Image 2: post-rename
+        store visible on disk), while a subsequent intentional identical set still appends."""
+        import errno
+        from unittest.mock import patch
+
+        for image in ('post-rename-visible', 'pre-rename-restored'):
+            with self.subTest(post_crash_image=image), tempfile.TemporaryDirectory() as td:
+                root, projs = init_deployment(td, review_writes=True, projects=('proj',))
+                audit_path = root / admin.CI_GATE_AUDIT_FILE
+                real_fsync_dir = admin._fsync_dir
+                real_apw = admin.atomic_private_write
+                pre_final_bytes = {'data': None}
+                root_syncs = {'n': 0}
+
+                def capture_pre_final(path, text):
+                    if Path(path).name == admin.CI_GATE_AUDIT_FILE and audit_path.is_file():
+                        pre_final_bytes['data'] = audit_path.read_bytes()
+                    return real_apw(path, text)
+
+                def fail_phase3_root_sync(d):
+                    if Path(d).resolve() == root.resolve():
+                        root_syncs['n'] += 1
+                        # 1st root sync = Phase 1 intent; 2nd root sync = Phase 3a finalization
+                        if root_syncs['n'] == 2:
+                            raise OSError(errno.EIO, 'modeled final directory sync failure')
+                    return real_fsync_dir(d)
+
+                with patch.object(admin, 'atomic_private_write', side_effect=capture_pre_final), \
+                        patch.object(admin, '_fsync_dir', side_effect=fail_phase3_root_sync):
+                    with self.assertRaisesRegex(ValueError, r'rerun to reconcile'):
+                        admin.ci_gate_set(
+                            root, 'proj', 'required', OPERATOR,
+                            repository=REPO_SLUG, workflow='Tests', required_jobs=[REQUIRED_JOBS[0]],
+                        )
+
+                if image == 'pre-rename-restored':
+                    self.assertIsNotNone(pre_final_bytes['data'])
+                    audit_path.write_bytes(pre_final_bytes['data'])
+
+                # Retry as instructed: MUST reconcile to EXACTLY ONE transition [('off', 'required')]
+                admin.ci_gate_set(
+                    root, 'proj', 'required', OPERATOR,
+                    repository=REPO_SLUG, workflow='Tests', required_jobs=[REQUIRED_JOBS[0]],
+                )
+                hist = admin.ci_gate_audit_history(root, project='proj')
+                self.assertEqual([(e['previous_mode'], e['mode']) for e in hist], [('off', 'required')],
+                                 f'c3 bug ({image}): retry duplicated transition: {hist}')
+                self.assertEqual(json.loads(audit_path.read_text(encoding='utf-8'))['pending'], {})
+
+                # A later INTENTIONAL identical set after clean completion still records a second entry
+                admin.ci_gate_set(
+                    root, 'proj', 'required', OPERATOR,
+                    repository=REPO_SLUG, workflow='Tests', required_jobs=[REQUIRED_JOBS[0]],
+                )
+                hist2 = admin.ci_gate_audit_history(root, project='proj')
+                self.assertEqual([(e['previous_mode'], e['mode']) for e in hist2],
+                                 [('off', 'required'), ('required', 'required')])
+
+    def test_c7_o_s1_one_lock_order_across_all_admin_writers_and_no_inversion_stall(self):
+        """c7 / o-s1: EVERY admin writer that holds both a project .coordination.lock and
+        deployment_config_lock MUST acquire the project lock FIRST and deployment_config_lock SECOND
+        (zero inverted `with open(.coordination.lock), deployment_config_lock:` patterns anywhere in
+        admin.py, and live race with adopt-actor / admin writer completes with no 10 s stall)."""
+        import ast
+        import fcntl
+        import threading
+        import time
+
+        # (1) Static AST check over admin.py: no `with` statement opens `.coordination.lock` in the
+        # same header as `deployment_config_lock` before flock, and no `deployment_config_lock` block
+        # contains a nested `fcntl.flock` on `.coordination.lock`.
+        src = (ROOT / 'admin.py').read_text(encoding='utf-8')
+        tree = ast.parse(src, filename='admin.py')
+        inverted_lines = []
+
+        def is_dep_lock_call(node):
+            return (isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Name)
+                    and node.func.id in ('deployment_config_lock', 'review_writes_lock'))
+
+        def mentions_coord_lock(node):
+            return any(isinstance(sub, ast.Constant) and sub.value == '.coordination.lock'
+                       for sub in ast.walk(node))
+
+        def has_flock_call(node):
+            return any(isinstance(sub, ast.Call)
+                       and isinstance(sub.func, ast.Attribute)
+                       and sub.func.attr == 'flock'
+                       for sub in ast.walk(node))
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.With):
+                has_dep = any(is_dep_lock_call(item.context_expr) for item in node.items)
+                if has_dep:
+                    if any(mentions_coord_lock(item.context_expr) for item in node.items):
+                        # Must NOT open raw .coordination.lock file and flock inside the dep-lock body
+                        for item in node.items:
+                            if mentions_coord_lock(item.context_expr) and not (
+                                isinstance(item.context_expr, ast.Call)
+                                and isinstance(item.context_expr.func, ast.Name)
+                                and item.context_expr.func.id in ('_ci_gate_project_lock', '_project_coordination_lock')
+                            ):
+                                inverted_lines.append(node.lineno)
+                    for stmt in node.body:
+                        if mentions_coord_lock(stmt) or has_flock_call(stmt):
+                            # Check if it's acquiring .coordination.lock inside deployment_config_lock
+                            if mentions_coord_lock(stmt) or any(
+                                isinstance(s, ast.Name) and s.id == 'lock'
+                                for sub in ast.walk(stmt)
+                                if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute) and sub.func.attr == 'flock'
+                                for s in ast.walk(sub)
+                            ):
+                                inverted_lines.append(node.lineno)
+        self.assertEqual(inverted_lines, [],
+                         f'c7/o-s1: admin.py still has inverted deployment->project lock sites at lines {inverted_lines}')
+
+        # (2) Live concurrent race: real admin.adopt_actor racing ci_gate_set on the SAME project
+        # must NEVER hit a 10 s DeploymentLockBusy inversion stall!
+        with tempfile.TemporaryDirectory() as td:
+            root, projs = init_deployment(td, review_writes=True, projects=('proj',))
+            pdir = projs['proj']
+            (pdir / '.sessions.json').write_text(json.dumps({
+                'schema_version': 1,
+                'records': {'legacy-a': {'actor': 'legacy-a', 'role': 'worker'}},
+                'owners': {},
+            }), encoding='utf-8')
+            admin.ci_gate_set(
+                root, 'proj', 'required', OPERATOR,
+                repository=REPO_SLUG, workflow='Tests', required_jobs=[REQUIRED_JOBS[0]],
+            )
+
+            errors = []
+            real_proj_lock = admin._ci_gate_project_lock
+            entered_adopt_proj = threading.Event()
+            release_adopt_proj = threading.Event()
+
+            # Let ci_gate_set race adopt_actor repeatedly with staggered timing
+            def run_adopt():
+                try:
+                    admin.adopt_actor(root, 'proj', 'legacy-a', 'person:alice', OPERATOR, 'lock order test')
+                except Exception as exc:
+                    errors.append(('adopt', exc))
+
+            def run_set():
+                try:
+                    admin.ci_gate_set(root, 'proj', 'off', OPERATOR)
+                except Exception as exc:
+                    errors.append(('set', exc))
+
+            t0 = time.monotonic()
+            th1 = threading.Thread(target=run_adopt)
+            th2 = threading.Thread(target=run_set)
+            th1.start()
+            th2.start()
+            th1.join(timeout=15)
+            th2.join(timeout=15)
+            elapsed = time.monotonic() - t0
+            self.assertEqual(errors, [], f'c7/o-s1 race errors: {errors}')
+            self.assertLess(elapsed, 5.0, f'c7/o-s1 lock inversion stall ({elapsed:.2f}s)!')
+
+    def test_o_m1_unresolvable_foreign_slot_after_sigkill_and_retire_plus_audited_resolve_discard(self):
+        """o-m1 (inv-b, CrossProjectR4.test_3 shape): SIGKILL after phase 1 and phase 2 followed by
+        real retire-project --force (and also garbage/symlink/0000 policy):
+        (1) ci-gate set on another project SUCCEEDS, reports the unresolvable foreign slot on stderr,
+            and keeps it pending;
+        (2) explicit `admin.py ci-gate PROJECT resolve-pending --actor OP --discard --reason ...`
+            clears the stale slot and writes an audited `discarded` entry;
+        (3) `resolve-pending --discard` refuses if the pending transition is actually live on disk,
+            while `resolve-pending` without `--discard` syncs the project dir and commits it."""
+        import contextlib
+        import io
+
+        for crash_point in ('after-phase1', 'after-phase2'):
+            with self.subTest(crash_point=crash_point), tempfile.TemporaryDirectory() as td:
+                root, projs = init_deployment(td, review_writes=True, projects=('proj', 'other'))
+                killer = Path(td) / 'killer'
+                killer.mkdir()
+                (killer / 'sitecustomize.py').write_text(TestReviewCiGateR4Posix._KILLER_SCRIPT, encoding='utf-8')
+                admin.ci_gate_set(
+                    root, 'other', 'required', OPERATOR,
+                    repository=REPO_SLUG, workflow='Tests', required_jobs=[REQUIRED_JOBS[0]],
+                )
+                killed = self._run_admin_with_kill(
+                    root, killer, crash_point, 'ci-gate', 'other', 'set', '--mode', 'off', '--actor', OPERATOR,
+                )
+                self.assertLess(killed.returncode, 0)
+                # Real retire-project --force moves projects/other -> retired/
+                (projs['other'] / '.beads').mkdir(exist_ok=True)
+                (projs['other'] / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
+                ret = subprocess.run(
+                    [sys.executable, str(ROOT / 'admin.py'), '--root', str(root),
+                     'retire-project', 'other', '--actor', OPERATOR, '--reason', 'drill done', '--force'],
+                    capture_output=True, text=True, timeout=60, cwd=str(ROOT),
+                )
+                self.assertEqual(ret.returncode, 0, ret.stderr)
+                self.assertFalse(projs['other'].exists())
+
+                # (1) Set on 'proj' MUST SUCCEED, report 'other' on stderr, and KEEP 'other' pending!
+                err_buf = io.StringIO()
+                with contextlib.redirect_stderr(err_buf):
+                    admin.ci_gate_set(
+                        root, 'proj', 'required', OPERATOR,
+                        repository=REPO_SLUG, workflow='Tests', required_jobs=[REQUIRED_JOBS[0]],
+                    )
+                self.assertEqual(admin.ci_gate_config(projs['proj'])['mode'], 'required')
+                self.assertIn('other', err_buf.getvalue())
+                store_mid = json.loads((root / admin.CI_GATE_AUDIT_FILE).read_text(encoding='utf-8'))
+                self.assertIn('other', store_mid['pending'])
+
+                # (2) resolve-pending without --discard refuses (project dir gone)
+                res_nodiscard = subprocess.run(
+                    [sys.executable, str(ROOT / 'admin.py'), '--root', str(root),
+                     'ci-gate', 'other', 'resolve-pending', '--actor', OPERATOR],
+                    capture_output=True, text=True, timeout=60, cwd=str(ROOT),
+                )
+                self.assertNotEqual(res_nodiscard.returncode, 0)
+
+                # (3) resolve-pending --discard --reason clears the stale slot AND records an audited entry
+                res_discard = subprocess.run(
+                    [sys.executable, str(ROOT / 'admin.py'), '--root', str(root),
+                     'ci-gate', 'other', 'resolve-pending', '--actor', OPERATOR,
+                     '--discard', '--reason', 'project retired after crash'],
+                    capture_output=True, text=True, timeout=60, cwd=str(ROOT),
+                )
+                self.assertEqual(res_discard.returncode, 0, res_discard.stderr)
+                out = json.loads(res_discard.stdout)
+                self.assertEqual(out['resolution'], 'discarded_pending')
+                store_after = json.loads((root / admin.CI_GATE_AUDIT_FILE).read_text(encoding='utf-8'))
+                self.assertEqual(store_after['pending'], {})
+                other_hist = admin.ci_gate_audit_history(root, project='other')
+                self.assertEqual(other_hist[-1]['mode'], 'discarded')
+                self.assertEqual(other_hist[-1]['actor'], OPERATOR)
+                self.assertEqual(other_hist[-1].get('resolution'), 'discarded_pending')
+                self.assertEqual(other_hist[-1].get('reason'), 'project retired after crash')
+
+        # (4) When a pending transition IS live on disk, --discard refuses and resolve-pending commits it!
+        with tempfile.TemporaryDirectory() as td:
+            root, projs = init_deployment(td, review_writes=True, projects=('other',))
+            killer = Path(td) / 'killer'
+            killer.mkdir()
+            (killer / 'sitecustomize.py').write_text(TestReviewCiGateR4Posix._KILLER_SCRIPT, encoding='utf-8')
+            admin.ci_gate_set(
+                root, 'other', 'required', OPERATOR,
+                repository=REPO_SLUG, workflow='Tests', required_jobs=[REQUIRED_JOBS[0]],
+            )
+            killed = self._run_admin_with_kill(
+                root, killer, 'after-phase2', 'ci-gate', 'other', 'set', '--mode', 'off', '--actor', OPERATOR,
+            )
+            self.assertLess(killed.returncode, 0)
+            bad_discard = subprocess.run(
+                [sys.executable, str(ROOT / 'admin.py'), '--root', str(root),
+                 'ci-gate', 'other', 'resolve-pending', '--actor', OPERATOR,
+                 '--discard', '--reason', 'should fail on live'],
+                capture_output=True, text=True, timeout=60, cwd=str(ROOT),
+            )
+            self.assertNotEqual(bad_discard.returncode, 0)
+            good_resolve = subprocess.run(
+                [sys.executable, str(ROOT / 'admin.py'), '--root', str(root),
+                 'ci-gate', 'other', 'resolve-pending', '--actor', OPERATOR],
+                capture_output=True, text=True, timeout=60, cwd=str(ROOT),
+            )
+            self.assertEqual(good_resolve.returncode, 0, good_resolve.stderr)
+            self.assertEqual(json.loads(good_resolve.stdout)['resolution'], 'committed')
+            self.assertEqual(
+                [(e['previous_mode'], e['mode']) for e in admin.ci_gate_audit_history(root, project='other')],
+                [('off', 'required'), ('required', 'off')],
+            )
+
+    def test_inv_a_policy_file_fd_fsync_precedes_replace(self):
+        """codexrev inv-a mutant pin: os.fsync on the policy temp file fd MUST run BEFORE
+        os.replace(tmp, .ci-gate.json), which MUST run BEFORE _fsync_dir(pdir)."""
+        import stat as stat_mod
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td:
+            root, projs = init_deployment(td, review_writes=True, projects=('proj',))
+            pdir = projs['proj']
+            events = []
+            real_fsync = os.fsync
+            real_replace = os.replace
+            real_fsync_dir = admin._fsync_dir
+            policy_tmp_ino = set()
+            real_mkstemp = tempfile.mkstemp
+
+            def track_mkstemp(*args, **kwargs):
+                fd, name = real_mkstemp(*args, **kwargs)
+                if kwargs.get('prefix') == '.ci-gate.':
+                    policy_tmp_ino.add(os.fstat(fd).st_ino)
+                return fd, name
+
+            def track_fsync(fd):
+                try:
+                    st = os.fstat(fd)
+                    if stat_mod.S_ISREG(st.st_mode) and st.st_ino in policy_tmp_ino:
+                        events.append('policy-file-fsync')
+                except OSError:
+                    pass
+                return real_fsync(fd)
+
+            def track_replace(src, dst):
+                if Path(dst) == pdir / admin.CI_GATE_FILE:
+                    events.append('policy-replace')
+                return real_replace(src, dst)
+
+            def track_fsync_dir(d):
+                if Path(d).resolve() == pdir.resolve():
+                    events.append('project-dir-fsync')
+                return real_fsync_dir(d)
+
+            with patch.object(tempfile, 'mkstemp', side_effect=track_mkstemp), \
+                    patch.object(os, 'fsync', side_effect=track_fsync), \
+                    patch.object(os, 'replace', side_effect=track_replace), \
+                    patch.object(admin, '_fsync_dir', side_effect=track_fsync_dir):
+                admin.ci_gate_set(
+                    root, 'proj', 'required', OPERATOR,
+                    repository=REPO_SLUG, workflow='Tests', required_jobs=[REQUIRED_JOBS[0]],
+                )
+            self.assertEqual(events, ['policy-file-fsync', 'policy-replace', 'project-dir-fsync'])
+
+
 if __name__ == '__main__':
     unittest.main()
