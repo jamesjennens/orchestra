@@ -84,11 +84,13 @@ class Fixture:
         git(self.repo, 'init', '-q')
 
     def tree(self, files):
+        # r3 (r2-1, r2-2, r2-5): NUL-terminated records (mktree -z) so a tab, a newline or a space in a name is a
+        # name, not a separator; an empty tree is an empty input, not a blank line.
         rows = []
         for name in sorted(files):
             blob = git(self.repo, 'hash-object', '-w', '--stdin', data=files[name])
-            rows.append('100644 blob %s\t%s' % (blob, name))
-        return git(self.repo, 'mktree', data=('\n'.join(rows) + '\n').encode())
+            rows.append(b'100644 blob ' + blob.encode() + b'\t' + name.encode('utf-8') + b'\0')
+        return git(self.repo, 'mktree', '-z', data=b''.join(rows))
 
     def commit(self, files, parents=(), message='fixture'):
         args = ['commit-tree', self.tree(files), '-m', message]
@@ -444,11 +446,12 @@ class FixtureTrials(unittest.TestCase):
         # s5: the realized prefix (kd, ka clean), the pair (current, kc) conflicts, and no resolved status.
         _, _, resolution, _ = self._marker_resolution()
         self.commit('kd', self.base, f=b'one\ntwo-changed\nthree\n')
-        code, report, _, _ = self.run_tool(['kd', 'ka', 'kc'], resolutions=['kc=' + resolution])
-        self.assertEqual([step['status'] for step in report['items'][:2]], ['clean', 'clean'])
-        self.assertIn(report['items'][2]['status'], ('conflict', 'rejected'))
+        code, report, err, _ = self.run_tool(['kd', 'ka', 'kc'], resolutions=['kc=' + resolution])
+        self.assertIsNotNone(report, err)
+        self.assertEqual([step['status'] for step in report['items']], ['clean', 'conflict', 'rejected'])
+        self.assertEqual(report['items'][2]['realized_prefix'], ['kd'])
         self.assertTrue(report['items'][2]['files'], 'the pair must conflict')
-        self.assertEqual(code, 3 if report['items'][2]['status'] == 'rejected' else 1)
+        self.assertEqual(code, 3)
 
     def test_t6_compare_equal_and_different(self):
         self.commit('ka', self.base, f=b'one-a\ntwo\nthree\n')
@@ -533,8 +536,9 @@ class FixtureTrials(unittest.TestCase):
                 b = self.mk(files(b'B\n'), [base])
                 res = self.mk(files(b'A\nB\n', b'unrelated\n'))
                 expected = self.mk(files(b'A\nB\n'))
-                code, report, _, _ = self.run_tool([self.ref_of(a), self.ref_of(b)],
-                                                   ['%s=%s' % (self.ref_of(b), res)], expected)
+                code, report, err, _ = self.run_tool([self.ref_of(a), self.ref_of(b)],
+                                                     ['%s=%s' % (self.ref_of(b), res)], expected)
+                self.assertIsNotNone(report, err)
                 self.assertEqual(report['items'][-1]['files'], [path])
                 self.assertEqual(code, 0)
                 self.assertTrue(report['compare']['equal'])
@@ -559,7 +563,6 @@ class FixtureTrials(unittest.TestCase):
         a = self.mk({'sequence': b'delta\n' + f, 'single': b'A\n'}, [base])
         b = self.mk({'sequence': b'echo\ndelta\ndelta\n', 'single': b'base\n'}, [base])
         c = self.mk({'sequence': b'echo\nfoxtrot\ndelta\necho\ndelta\n', 'single': b'C\n'}, [base])
-        names = [self.ref_of(x) for x in (a, b, c)]
         for name, sha in zip(['ma', 'mb', 'mc'], (a, b, c)):
             self.fixture.ref(name, sha)
         self.use_base(base)
@@ -570,7 +573,6 @@ class FixtureTrials(unittest.TestCase):
         rows = {(r['sha'], r['kind'], p) for r in step['collides'] for p in r['paths']}
         self.assertIn((a, 'pairwise', 'single'), rows)
         self.assertIn((b, 'cumulative-only', 'sequence'), rows)
-        self.assertEqual(names[0], a)
 
     @NEEDS_MERGE_TREE_PROBE
     def test_skipped_candidate_not_a_collider_in_realized_stack(self):
@@ -802,6 +804,8 @@ class RealizedPrefix(unittest.TestCase):
         self.assertEqual([s['collides'] and [r['sha'] for r in s['collides']] for s in steps][2], ['A'])
         self.assertEqual(steps[2]['realized_prefix'], ['a'])
         self.assertEqual(steps[2]['omitted'], ['b'])
+        self.assertEqual(steps[2]['realized_prefix_commits'], ['A'])
+        self.assertEqual(steps[2]['omitted_commits'], ['B'])
 
     def test_a_clean_descendant_of_an_omitted_item_names_it(self):
         tool = self.tool
@@ -897,6 +901,41 @@ class GitConfigIsPinned(unittest.TestCase):
             self.assertTrue(any(c.lower().startswith('core.splitindex=') for c in tool.PINNED_CONFIG))
             self.assertEqual(snapshot(fixture.repo).keys() - before.keys(), set())
             self.assertIsNotNone(tree)
+
+
+class FixturePlumbing(unittest.TestCase):
+    """r3 (r2-1, r2-2, r2-5): object-only fixtures. No worktree is written, so these run on every platform."""
+
+    NAMES = ['space name.txt', 'caf\u00e9.txt', 'a\tb.txt', 'line\nbreak.txt']
+
+    def test_names_with_tab_and_newline_round_trip_through_a_fixture_tree(self):
+        tool = _tool()
+        with tempfile.TemporaryDirectory() as root:
+            fixture = Fixture(root)
+            tree = fixture.tree({name: b'x\n' for name in self.NAMES})
+            entries = tool.list_tree(tool.Git(fixture.repo), tree)
+            self.assertEqual(sorted(entries), sorted(self.NAMES))
+
+    def test_names_with_tab_and_newline_round_trip_through_the_scratch_index(self):
+        tool = _tool()
+        with tempfile.TemporaryDirectory() as root:
+            fixture = Fixture(root)
+            base = fixture.tree({name: b'base\n' for name in self.NAMES})
+            with tool.Scratch(tool.Git(fixture.repo)) as scratch:
+                oid = git(fixture.repo, 'hash-object', '-w', '--stdin', data=b'new\n')
+                tree = tool.tree_with_blobs(scratch.git, base, [('100644', oid, 'a\tb.txt'),
+                                                               ('100644', oid, 'line\nbreak.txt')])
+                entries = tool.list_tree(scratch.git, tree)
+            self.assertEqual(entries['a\tb.txt'][2], oid)
+            self.assertEqual(entries['line\nbreak.txt'][2], oid)
+            self.assertEqual(sorted(entries), sorted(self.NAMES))
+
+    def test_an_empty_tree_is_a_valid_fixture(self):
+        tool = _tool()
+        with tempfile.TemporaryDirectory() as root:
+            fixture = Fixture(root)
+            tree = fixture.tree({})
+            self.assertEqual(tool.list_tree(tool.Git(fixture.repo), tree), {})
 
 
 class ExitCodes(unittest.TestCase):
