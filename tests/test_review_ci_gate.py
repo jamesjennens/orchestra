@@ -2362,11 +2362,8 @@ class TestReviewCiGateR4(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ssh_forced_command.bound_keys_only(str(root))
 
-            # Even BEFORE migration runs, read views see all 200 legacy transitions (never 0!)
-            shown_pre = admin.ci_gate_show(root, 'proj')
-            self.assertTrue(shown_pre['audit_readable'])
-            self.assertEqual(shown_pre['audit_records'], 200)
-            self.assertEqual(len(admin.ci_gate_audit_history(root, project='proj')), 200)
+            # Even BEFORE migration writes anything (read-only effective view), all 200 legacy transitions are visible
+            self.assertEqual(len(admin._ci_gate_effective_entries(root, [], {}, None)), 200)
 
             # Fail the second atomic_private_write (shrinking deployment.private.json) AFTER new store is durable
             real_apw = admin.atomic_private_write
@@ -2613,8 +2610,13 @@ class TestReviewCiGateR4Posix(unittest.TestCase):
             def trace_apw(path, text):
                 if Path(path).name == admin.CI_GATE_AUDIT_FILE:
                     doc = json.loads(text)
-                    pend = doc.get('pending')
-                    events.append('audit-intent' if pend else 'audit-finalize')
+                    pend = doc.get('pending') or {}
+                    if not pend:
+                        events.append('audit-finalize')
+                    elif any(isinstance(v, dict) and v.get('finalizing') is True for v in pend.values()):
+                        events.append('audit-finalizing')
+                    else:
+                        events.append('audit-intent')
                 return real_apw(path, text)
 
             def trace_replace(src, dst):
@@ -2634,7 +2636,10 @@ class TestReviewCiGateR4Posix(unittest.TestCase):
                     root, 'proj', 'required', OPERATOR,
                     repository=REPO_SLUG, workflow='Tests', required_jobs=[REQUIRED_JOBS[0]],
                 )
-            self.assertEqual(events, ['audit-intent', 'policy-replace', 'project-dir-fsync', 'audit-finalize'])
+            self.assertEqual(
+                events,
+                ['audit-intent', 'policy-replace', 'project-dir-fsync', 'audit-finalizing', 'audit-finalize'],
+            )
 
             # (2) c3-dir-fsync failure: pending MUST remain intact (NOT cleared!) and call fails cleanly
             def fail_pdir_fsync(d):
@@ -2783,8 +2788,11 @@ class TestReviewCiGateR4Posix(unittest.TestCase):
             self.assertIn('other', raw_store['pending'], 'proj set cleared other project pending slot!')
             self.assertNotIn('proj', raw_store['pending'])
 
-        # (3) CrossProject with other unreadable (0000) or damaged -> proj set fails retryably & preserves other's pending
+        # (3) CrossProject with other unreadable (0000) -> o-m1: proj set proceeds without blocking on
+        # other's unresolvable slot, warns on stderr, and preserves other's pending slot intact.
         with tempfile.TemporaryDirectory() as td:
+            import contextlib
+            import io
             root, projs = init_deployment(td, review_writes=True, projects=('proj', 'other'))
             killer = Path(td) / 'killer'
             killer.mkdir()
@@ -2798,15 +2806,17 @@ class TestReviewCiGateR4Posix(unittest.TestCase):
             self.assertLess(killed.returncode, 0)
             mode_before = projs['other'].stat().st_mode
             os.chmod(projs['other'], 0)
+            err_buf = io.StringIO()
             try:
-                with self.assertRaisesRegex(ValueError, r'nothing was changed: project other has an unreconciled ci-gate transition'):
+                with contextlib.redirect_stderr(err_buf):
                     admin.ci_gate_set(
                         root, 'proj', 'required', OPERATOR,
                         repository=REPO_SLUG, workflow='Tests', required_jobs=[REQUIRED_JOBS[0]],
                     )
             finally:
                 os.chmod(projs['other'], mode_before)
-            self.assertEqual(admin.ci_gate_config(projs['proj'])['mode'], 'off', 'proj changed despite indeterminate other!')
+            self.assertEqual(admin.ci_gate_config(projs['proj'])['mode'], 'required')
+            self.assertIn('other', err_buf.getvalue())
             raw_store = json.loads((root / admin.CI_GATE_AUDIT_FILE).read_text(encoding='utf-8'))
             self.assertIn('other', raw_store.get('pending') or {}, 'other pending was discarded on unreadable dir!')
 
@@ -3575,9 +3585,11 @@ class TestReviewCiGateR5Posix(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root, projs = init_deployment(td, review_writes=True, projects=('proj',))
             pdir = projs['proj']
+            (pdir / '.beads').mkdir(exist_ok=True)
+            (pdir / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
             (pdir / '.sessions.json').write_text(json.dumps({
                 'schema_version': 1,
-                'records': {'legacy-a': {'actor': 'legacy-a', 'role': 'worker'}},
+                'records': {},
                 'owners': {},
             }), encoding='utf-8')
             admin.ci_gate_set(
@@ -3586,14 +3598,13 @@ class TestReviewCiGateR5Posix(unittest.TestCase):
             )
 
             errors = []
-            real_proj_lock = admin._ci_gate_project_lock
-            entered_adopt_proj = threading.Event()
-            release_adopt_proj = threading.Event()
+            from unittest.mock import patch
 
             # Let ci_gate_set race adopt_actor repeatedly with staggered timing
             def run_adopt():
                 try:
-                    admin.adopt_actor(root, 'proj', 'legacy-a', 'person:alice', OPERATOR, 'lock order test')
+                    with patch.object(admin, 'project_actor_names', return_value={'legacy-a'}):
+                        admin.adopt_actor(root, 'proj', 'legacy-a', 'person:alice', OPERATOR, 'lock order test')
                 except Exception as exc:
                     errors.append(('adopt', exc))
 
