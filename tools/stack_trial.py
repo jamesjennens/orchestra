@@ -572,9 +572,13 @@ def run_trial(git, base, items, resolutions):
         earlier = items[:position - 1]
         prefix = [label for label, _ in realized]
         omitted = [label for label, known in earlier if (label, known) not in realized]
+        # r3 (r2-3, r2-4, r2-6): the identity of an item is its commit; the labels are for reading only.
         step = {'ref': ref, 'commit': sha, 'position': position, 'status': None, 'files': [],
                 'collides': [], 'resolution': None, 'trial_commit': None,
-                'relative_to': prefix, 'realized_prefix': prefix, 'omitted': omitted}
+                'relative_to': prefix, 'realized_prefix': prefix, 'omitted': omitted,
+                'realized_prefix_commits': [known for _, known in realized],
+                'omitted_commits': [known for label, known in earlier if (label, known) not in realized],
+                'relative_to_commits': [known for _, known in realized]}
         merged = analysis.merge(current, sha)
         given = resolutions.get(sha)
         tree = None
