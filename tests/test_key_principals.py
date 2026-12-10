@@ -798,35 +798,41 @@ class AdoptionTests(unittest.TestCase):
         self.assertEqual(kept[-1]['actor'], 'alex/s1')
 
     def test_adopt_actor_takes_the_project_lock(self):
-        # A9: the registry write is under the project's coordination lock. Pinned at the
-        # source, as slice 1 pins the action walk, because a source-level assertion is the
-        # honest way to hold a lock that a test cannot take without deadlocking.
+        # A9 + kittrial-5bb.680 c7/m2: adopt_actor acquires the project's bounded coordination
+        # lock via _project_coordination_lock BEFORE deployment_config_lock (ONE canonical lock
+        # order across all admin writers). Pinned at the source because a source-level assertion
+        # is the honest way to verify the lock helper and its flock without deadlocking.
         source = (KIT/'admin.py').read_text(encoding='utf-8')
         body = source[source.index('\ndef adopt_actor('):source.index('\ndef credential_actors(')]
-        self.assertIn('fcntl.flock(lock', body)
-        self.assertIn(".coordination.lock", body)
+        helper = source[source.index('\ndef _project_coordination_lock('):source.index('\n@contextlib.contextmanager\ndef _ci_gate_project_lock(')]
+        self.assertIn('with _project_coordination_lock(path, project=project, bounded=True):', body)
+        self.assertIn('fcntl.flock(handle', helper)
+        self.assertIn(".coordination.lock", helper)
 
     def test_the_same_name_check_and_both_writes_are_under_the_deployment_lock(self):
-        # Finding 1: the operator-name check must run under the deployment lock the audit write
-        # takes, and the registry write must stay inside it, so two adopt-actor commands for one
-        # operator-listed name in two projects serialize instead of both exiting 0. Pinned at
-        # the source, as the coordination-lock test above is, because the race cannot be held
-        # without deadlocking the test.
+        # Finding 1 + kittrial-5bb.680 c7/m2: the operator-name check must run under the
+        # deployment lock the audit write takes, and the registry write must stay inside it, so
+        # two adopt-actor commands for one operator-listed name in two projects serialize instead
+        # of both exiting 0. Under the canonical lock order (c7), the bounded project coordination
+        # lock is acquired BEFORE deployment_config_lock (still AFTER the bd export).
         source = (KIT/'admin.py').read_text(encoding='utf-8')
         body = source[source.index('\ndef adopt_actor('):source.index('\ndef credential_actors(')]
+        helper = source[source.index('\ndef _project_coordination_lock('):source.index('\n@contextlib.contextmanager\ndef _ci_gate_project_lock(')]
+        proj_lock = body.index('with _project_coordination_lock(path, project=project, bounded=True):')
         lock = body.index('with deployment_config_lock(root):')
+        self.assertLess(proj_lock, lock)
         self.assertLess(lock, body.index('principal_conflicts(root,actor,principal,project)'))
         self.assertLess(lock, body.index('actor_adoptions(root)'))
         self.assertLess(lock, body.index("atomic(path/'.sessions.json',data)"))
         self.assertLess(body.index('atomic_private_write(root/ACTOR_ADOPTIONS_AUDIT'),
                         body.index("atomic(path/'.sessions.json',data)"))
         # kittrial-5bb.218, N1 of the .223 review: the existence check is the bd export, and
-        # it runs BEFORE the lock (a slow or hung export must not hold the deployment lock).
-        self.assertLess(body.index('project_actor_names(root,project,path)'), lock)
-        # ... and the wait for the project's coordination lock INSIDE the deployment lock is
-        # bounded, not a plain blocking flock.
-        self.assertIn('fcntl.LOCK_EX|fcntl.LOCK_NB', body)
-        self.assertIn('coordination lock of project', body)
+        # it runs BEFORE both locks (a slow or hung export must not hold either lock).
+        self.assertLess(body.index('project_actor_names(root,project,path)'), proj_lock)
+        # ... and the wait for the project's coordination lock in _project_coordination_lock is
+        # bounded (LOCK_EX | LOCK_NB), not a plain blocking flock.
+        self.assertIn('fcntl.LOCK_EX | fcntl.LOCK_NB', helper)
+        self.assertIn('coordination lock of project', helper)
 
     def test_the_locks_are_held_while_the_checks_and_writes_run(self):
         # kittrial-5bb.218, N2 of the .223 review (mutant K2 - the lock released before the
