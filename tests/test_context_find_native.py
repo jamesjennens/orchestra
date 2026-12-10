@@ -392,7 +392,8 @@ class NativeFindTests(unittest.TestCase):
             payload.update(task=row['id'], operation_id='benchmark-approval-' + row['id'],
                            summary='The headwater contribution was reviewed.')
             review_workflow.execute(native_rows, row['id'], 'reviewer', payload,
-                                    lambda args: self.native(args, actor='reviewer'), operators=[], journal=self.project)
+                                    lambda args: self.native(args, actor='reviewer'), operators=[], journal=self.project,
+                                    ci_gate={'mode': 'off'})
         exported = self.case.export_rows()
         self.assertGreaterEqual(len(exported), 3400)
         self.assertGreaterEqual(sum(len(row.get('comments') or []) for row in exported), 7400)

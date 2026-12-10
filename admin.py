@@ -715,6 +715,1765 @@ def review_workflow_writes(root, strict=False, warnings=None):
                 print('WARNING: ' + message,file=sys.stderr)
     return enabled
 
+
+CI_GATE_FILE = '.ci-gate.json'
+CI_GATE_MAX_BYTES = 16384
+CI_GATE_KEYS = frozenset({'schema_version', 'mode', 'repository', 'workflow', 'required_jobs', 'set_by', 'set_at'})
+CI_GATE_MODES = ('off', 'required')
+CI_GATE_AUDIT_KEY = 'ci_gate_audit'
+CI_GATE_AUDIT_FILE = 'ci-gate.audit.json'
+CI_GATE_AUDIT_SCHEMA = 1
+CI_GATE_AUDIT_MAX = 200
+CI_GATE_AUDIT_MAX_BYTES = 2 * 1024 * 1024
+_CI_GATE_AUDIT_ENTRY_KEYS = frozenset({
+    'at', 'actor', 'project', 'previous_mode', 'mode', 'repository', 'workflow', 'required_jobs',
+})
+_CI_GATE_RESOLVED_ENTRY_KEYS = _CI_GATE_AUDIT_ENTRY_KEYS | frozenset({'resolution', 'resolved_by', 'resolved_at'})
+_CI_GATE_DISCARD_ENTRY_KEYS = _CI_GATE_AUDIT_ENTRY_KEYS | frozenset({'resolution', 'reason'})
+_CI_GATE_DISCARD_WITH_PROPOSED_KEYS = _CI_GATE_DISCARD_ENTRY_KEYS | frozenset({'proposed_mode'})
+_CI_GATE_DISCARD_REASON_MAX = 400
+_CI_GATE_MANUAL_RESOLUTIONS = frozenset({'committed', 'finalized'})
+_CI_GATE_PENDING_KEYS = frozenset({'project', 'proposed_doc', 'entry'})
+_CI_GATE_PENDING_FINALIZING_KEYS = _CI_GATE_PENDING_KEYS | frozenset({'finalizing'})
+_CI_GATE_RECONCILED_KEYS = frozenset({'project', 'actor', 'at', 'proposed_doc'})
+_CI_GATE_RECONCILED_R6_KEYS = frozenset({'project', 'proposed_doc'})
+_CI_GATE_AUDIT_TOP_KEYS = frozenset({'schema_version', 'entries', 'pending', 'migrated_legacy_sha256', 'reconciled'})
+_CI_GATE_PREVIOUS_MODES = frozenset({'off', 'required', 'damaged'})
+_CI_GATE_AUDIT_MODES = frozenset({'off', 'required', 'discarded'})
+_CI_GATE_DAMAGED_LEGACY_PREFIX = CI_GATE_AUDIT_KEY + '_damaged_'
+_SHA256_HEX_RE = re.compile(r'^[0-9a-f]{64}$')
+
+
+def _fsync_dir(directory):
+    """Fsync a directory descriptor on POSIX after an atomic rename (kittrial-5bb.680 r4/r5, inv-a / c1 / c3).
+
+    Propagates OSError so callers retain pending recovery state if directory durability fails.
+    """
+    if os.name != 'posix':
+        return
+    dir_fd = os.open(str(directory), os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def _fsync_file(path):
+    """Fsync an existing regular file descriptor on POSIX (kittrial-5bb.680 r5, c4 / inv-c)."""
+    if os.name != 'posix':
+        return
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+    file_fd = os.open(str(path), flags)
+    try:
+        os.fsync(file_fd)
+    finally:
+        os.close(file_fd)
+
+
+def _valid_ci_gate_audit_entry(entry):
+    """Validate strict schema and field bounds for one ci-gate audit entry (kittrial-5bb.680 r4/r5/r6, inv-d / c8)."""
+    import review_workflow
+    if not isinstance(entry, dict):
+        return False
+    keys = set(entry)
+    if keys not in (
+        _CI_GATE_AUDIT_ENTRY_KEYS,
+        _CI_GATE_RESOLVED_ENTRY_KEYS,
+        _CI_GATE_DISCARD_ENTRY_KEYS,
+        _CI_GATE_DISCARD_WITH_PROPOSED_KEYS,
+    ):
+        return False
+    at = entry.get('at')
+    actor = entry.get('actor')
+    project = entry.get('project')
+    prev_mode = entry.get('previous_mode')
+    mode = entry.get('mode')
+    repo = entry.get('repository')
+    wf = entry.get('workflow')
+    jobs = entry.get('required_jobs')
+    if not isinstance(at, str) or not at.strip() or len(at) > 64:
+        return False
+    if not isinstance(actor, str) or not actor.strip() or len(actor) > 200:
+        return False
+    if not isinstance(project, str) or not project.strip() or len(project) > 128:
+        return False
+    # c8 (inv-d): check field types BEFORE set/tuple membership so unhashable values never raise TypeError.
+    if not isinstance(prev_mode, str) or prev_mode not in _CI_GATE_PREVIOUS_MODES:
+        return False
+    if not isinstance(mode, str) or mode not in _CI_GATE_AUDIT_MODES:
+        return False
+    try:
+        validate_name(project)
+        review_workflow.plain_text(at, 'at')
+        review_workflow.plain_text(actor, 'actor')
+    except ValueError:
+        return False
+    if not isinstance(jobs, list) or len(jobs) > review_workflow.CI_JOBS_MAX:
+        return False
+    seen = set()
+    for job in jobs:
+        if not isinstance(job, str) or not job.strip() or len(job) > review_workflow.CI_JOB_NAME_MAX:
+            return False
+        try:
+            review_workflow.plain_text(job, 'required_job')
+        except ValueError:
+            return False
+        if job in seen:
+            return False
+        seen.add(job)
+    if mode == 'discarded':
+        if keys not in (_CI_GATE_DISCARD_ENTRY_KEYS, _CI_GATE_DISCARD_WITH_PROPOSED_KEYS):
+            return False
+        resolution = entry.get('resolution')
+        reason = entry.get('reason')
+        if resolution != 'discarded_pending':
+            return False
+        if not isinstance(reason, str) or not reason.strip() or len(reason) > _CI_GATE_DISCARD_REASON_MAX:
+            return False
+        try:
+            review_workflow.plain_text(reason, 'reason')
+        except ValueError:
+            return False
+        if 'proposed_mode' in entry:
+            proposed_mode = entry.get('proposed_mode')
+            if not isinstance(proposed_mode, str) or proposed_mode not in CI_GATE_MODES:
+                return False
+        if repo != '' or wf != '' or jobs != []:
+            return False
+        return True
+    if keys not in (_CI_GATE_AUDIT_ENTRY_KEYS, _CI_GATE_RESOLVED_ENTRY_KEYS):
+        return False
+    if keys == _CI_GATE_RESOLVED_ENTRY_KEYS:
+        resolution = entry.get('resolution')
+        resolved_by = entry.get('resolved_by')
+        resolved_at = entry.get('resolved_at')
+        if not isinstance(resolution, str) or resolution not in _CI_GATE_MANUAL_RESOLUTIONS:
+            return False
+        if not isinstance(resolved_by, str) or not resolved_by.strip() or len(resolved_by) > 200:
+            return False
+        if not isinstance(resolved_at, str) or not resolved_at.strip() or len(resolved_at) > 64:
+            return False
+        try:
+            review_workflow.plain_text(resolved_by, 'resolved_by')
+            review_workflow.plain_text(resolved_at, 'resolved_at')
+        except ValueError:
+            return False
+    if mode == 'required':
+        if not isinstance(repo, str) or not jobs or not review_workflow._valid_slug(repo):
+            return False
+        if not isinstance(wf, str) or not wf.strip() or len(wf) > review_workflow.CI_WORKFLOW_MAX:
+            return False
+        try:
+            review_workflow.plain_text(wf, 'workflow')
+        except ValueError:
+            return False
+    else:
+        if not isinstance(repo, str) or (repo != '' and not review_workflow._valid_slug(repo)):
+            return False
+        if not isinstance(wf, str):
+            return False
+        if wf != '':
+            if not wf.strip() or len(wf) > review_workflow.CI_WORKFLOW_MAX:
+                return False
+            try:
+                review_workflow.plain_text(wf, 'workflow')
+            except ValueError:
+                return False
+    return True
+
+
+def _valid_ci_gate_pending_record(proj_key, pending):
+    """Validate one per-project pending transition record including all cross-field invariants (inv-d / c4 / c3)."""
+    if not isinstance(proj_key, str) or not proj_key.strip() or len(proj_key) > 128:
+        return False
+    try:
+        validate_name(proj_key)
+    except ValueError:
+        return False
+    if not isinstance(pending, dict):
+        return False
+    pkeys = set(pending)
+    if pkeys == _CI_GATE_PENDING_FINALIZING_KEYS:
+        if pending.get('finalizing') is not True:
+            return False
+    elif pkeys != _CI_GATE_PENDING_KEYS:
+        return False
+    if pending.get('project') != proj_key:
+        return False
+    entry = pending.get('entry')
+    if not _valid_ci_gate_audit_entry(entry) or entry.get('mode') not in CI_GATE_MODES:
+        return False
+    if pending.get('finalizing') is not True and set(entry) != _CI_GATE_AUDIT_ENTRY_KEYS:
+        return False
+    try:
+        proposed = _validate_ci_gate_doc(pending.get('proposed_doc'))
+    except (ValueError, TypeError):
+        return False
+    encoded_policy = (json.dumps(proposed, indent=2, sort_keys=True) + '\n').encode('utf-8')
+    if len(encoded_policy) > CI_GATE_MAX_BYTES:
+        return False
+    # Cross-field invariants: entry and proposed_doc MUST agree on project, actor, timestamp, mode, repo, workflow, jobs.
+    if (
+        entry['project'] != proj_key
+        or entry['actor'] != proposed['set_by']
+        or entry['at'] != proposed['set_at']
+        or entry['mode'] != proposed['mode']
+        or entry['repository'] != proposed['repository']
+        or entry['workflow'] != proposed['workflow']
+        or entry['required_jobs'] != proposed['required_jobs']
+    ):
+        return False
+    return True
+
+
+def _is_regular_file_changed_error(exc):
+    """Return True if ``exc`` reports a transient device/inode change while opening a regular file."""
+    import regular_file
+    return isinstance(exc, regular_file.FileChangedError) or (
+        isinstance(exc, ValueError) and 'changed while opening' in str(exc)
+    )
+
+
+def _ci_gate_reconciled_receipt(project, entry, proposed_doc):
+    """Build a reconciled retry-identity receipt bound to the original operation (d1 / r7)."""
+    return {
+        'project': project,
+        'actor': entry['actor'],
+        'at': entry['at'],
+        'proposed_doc': proposed_doc,
+    }
+
+
+def _normalize_ci_gate_reconciled_record(proj_key, rec):
+    """Validate and normalize one per-project reconciled retry-identity receipt
+    (kittrial-5bb.680 r6/r7/r8, d1 / inv-a / inv-d).
+
+    Accepts the canonical r7+ shape ``{project, actor, at, proposed_doc}`` and upgrades a valid
+    r6-shape receipt ``{project, proposed_doc}`` from ``proposed_doc['set_by']`` and ``['set_at']``
+    so one r6 receipt never marks the whole audit store damaged. Returns the normalized dict or None.
+    """
+    import review_workflow
+    if not isinstance(proj_key, str) or not proj_key.strip() or len(proj_key) > 128:
+        return None
+    try:
+        validate_name(proj_key)
+    except ValueError:
+        return None
+    if not isinstance(rec, dict):
+        return None
+    keys = set(rec)
+    if keys not in (_CI_GATE_RECONCILED_KEYS, _CI_GATE_RECONCILED_R6_KEYS):
+        return None
+    if rec.get('project') != proj_key:
+        return None
+    try:
+        proposed = _validate_ci_gate_doc(rec.get('proposed_doc'))
+    except (ValueError, TypeError):
+        return None
+    encoded_policy = (json.dumps(proposed, indent=2, sort_keys=True) + '\n').encode('utf-8')
+    if len(encoded_policy) > CI_GATE_MAX_BYTES:
+        return None
+    if keys == _CI_GATE_RECONCILED_R6_KEYS:
+        actor = proposed['set_by']
+        at = proposed['set_at']
+    else:
+        actor = rec.get('actor')
+        at = rec.get('at')
+    if not isinstance(actor, str) or not actor.strip() or len(actor) > 200:
+        return None
+    if not isinstance(at, str) or not at.strip() or len(at) > 64:
+        return None
+    try:
+        review_workflow.plain_text(actor, 'actor')
+        review_workflow.plain_text(at, 'at')
+    except ValueError:
+        return None
+    if actor != proposed['set_by'] or at != proposed['set_at']:
+        return None
+    return {
+        'project': proj_key,
+        'actor': actor,
+        'at': at,
+        'proposed_doc': proposed,
+    }
+
+
+def _valid_ci_gate_reconciled_record(proj_key, rec):
+    """Validate one per-project reconciled retry-identity receipt (kittrial-5bb.680 r6/r7/r8)."""
+    return _normalize_ci_gate_reconciled_record(proj_key, rec) is not None
+
+
+def _load_ci_gate_json(text):
+    """Parse a CI-gate policy or audit file through the guarded duplicate-rejecting JSON loader."""
+    return record_json.loads(text, object_pairs_hook=_unique_json_object)
+
+
+def _ci_gate_audit_store_read_full(root):
+    """Read ``(entries, pending_map, migrated_legacy_sha256, reconciled_map, damage, read_error, was_r3_singleton)``
+    from ``ci-gate.audit.json`` (kittrial-5bb.680 r4/r5/r6, inv-a/inv-b/inv-c/inv-d).
+
+    - ``read_error`` (non-None) indicates an indeterminate I/O failure (c2): callers MUST NOT archive
+      the store and MUST fail retryably on writes.
+    - ``damage`` (non-None) indicates confirmed corruption (symlink, non-regular, oversized, bad JSON/schema).
+    - ``reconciled_map`` holds per-project retry-identity receipts preserved across foreign cleanup (d1).
+    - ``was_r3_singleton`` indicates a valid r3 schema-1 singleton ``pending`` record (c5) converted
+      in-memory to ``{project: pending_record}`` for upgrade under the deployment lock.
+    """
+    import stat as stat_mod
+    path = Path(root) / CI_GATE_AUDIT_FILE
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return [], {}, None, {}, None, None, False
+    except OSError as exc:
+        return [], {}, None, {}, None, str(exc)[:200], False
+    if stat_mod.S_ISLNK(st.st_mode):
+        return [], {}, None, {}, 'audit file is a symlink', None, False
+    if not stat_mod.S_ISREG(st.st_mode):
+        return [], {}, None, {}, f'{path} is not a regular file', None, False
+    try:
+        raw = read_regular_text(path, limit=CI_GATE_AUDIT_MAX_BYTES)
+    except OSError as exc:
+        # c2 (inv-b): indeterminate I/O error reading a regular file is NOT confirmed damage.
+        return [], {}, None, {}, None, str(exc)[:200], False
+    except UnicodeError as exc:
+        return [], {}, None, {}, str(exc)[:200], None, False
+    except ValueError as exc:
+        if _is_regular_file_changed_error(exc):
+            return [], {}, None, {}, None, str(exc)[:200], False
+        return [], {}, None, {}, str(exc)[:200], None, False
+    except TypeError as exc:
+        return [], {}, None, {}, str(exc)[:200], None, False
+    try:
+        record = _load_ci_gate_json(raw)
+    except (ValueError, TypeError, record_json.NestingError) as exc:
+        return [], {}, None, {}, str(exc)[:200], None, False
+    if not isinstance(record, dict) or record.get('schema_version') != CI_GATE_AUDIT_SCHEMA:
+        return [], {}, None, {}, 'not a ci-gate audit document', None, False
+    if not set(record).issubset(_CI_GATE_AUDIT_TOP_KEYS):
+        return [], {}, None, {}, 'unexpected keys in ci-gate audit document', None, False
+    entries = record.get('entries')
+    if not isinstance(entries, list):
+        return [], {}, None, {}, 'entries is not a list', None, False
+    if len(entries) > CI_GATE_AUDIT_MAX:
+        return [], {}, None, {}, 'entries exceeds maximum retention (%d)' % CI_GATE_AUDIT_MAX, None, False
+    kept = []
+    for pos, entry in enumerate(entries):
+        if _valid_ci_gate_audit_entry(entry):
+            kept.append(entry)
+            continue
+        return kept, {}, None, {}, 'entry %d is not a valid ci-gate audit entry' % (pos + 1), None, False
+    raw_pending = record.get('pending')
+    pending_map = {}
+    was_r3_singleton = False
+    if raw_pending is None:
+        pending_map = {}
+    elif isinstance(raw_pending, dict):
+        # c5 (inv-c): recognize valid r3 schema-1 singleton pending record and convert to per-project map.
+        if (
+            set(raw_pending) == _CI_GATE_PENDING_KEYS
+            and isinstance(raw_pending.get('project'), str)
+            and isinstance(raw_pending.get('proposed_doc'), dict)
+            and isinstance(raw_pending.get('entry'), dict)
+        ):
+            proj_key = raw_pending['project']
+            if not _valid_ci_gate_pending_record(proj_key, raw_pending):
+                return kept, {}, None, {}, 'pending transition is not a valid ci-gate pending record', None, False
+            pending_map[proj_key] = raw_pending
+            was_r3_singleton = True
+        else:
+            for proj_key, pend_rec in raw_pending.items():
+                if not _valid_ci_gate_pending_record(proj_key, pend_rec):
+                    return (
+                        kept, {}, None, {},
+                        'pending transition for %r is not a valid ci-gate pending record' % (proj_key,),
+                        None, False,
+                    )
+                pending_map[proj_key] = pend_rec
+    else:
+        return kept, {}, None, {}, 'pending is not a per-project map', None, False
+    raw_reconciled = record.get('reconciled')
+    reconciled_map = {}
+    if raw_reconciled is None:
+        reconciled_map = {}
+    elif isinstance(raw_reconciled, dict):
+        for proj_key, rec in raw_reconciled.items():
+            norm_rec = _normalize_ci_gate_reconciled_record(proj_key, rec)
+            if norm_rec is None:
+                return (
+                    kept, {}, None, {},
+                    'reconciled retry identity for %r is not valid' % (proj_key,),
+                    None, False,
+                )
+            reconciled_map[proj_key] = norm_rec
+    else:
+        return kept, {}, None, {}, 'reconciled is not a per-project map', None, False
+    migrated_sha = record.get('migrated_legacy_sha256')
+    if migrated_sha is not None:
+        if not isinstance(migrated_sha, str) or not _SHA256_HEX_RE.fullmatch(migrated_sha):
+            return kept, {}, None, {}, 'migrated_legacy_sha256 is not a valid sha256 hex digest', None, False
+    return kept, pending_map, migrated_sha, reconciled_map, None, None, was_r3_singleton
+
+
+def _ci_gate_audit_store_read_state(root):
+    """Compatibility 6-tuple wrapper returning ``(entries, pending_map, migrated_legacy_sha256, damage, read_error, was_r3)``."""
+    entries, pending_map, migrated_sha, _, damage, read_error, was_r3 = _ci_gate_audit_store_read_full(root)
+    return entries, pending_map, migrated_sha, damage, read_error, was_r3
+
+
+def _ci_gate_audit_store_read(root):
+    """Compatibility 4-tuple wrapper returning ``(entries, pending_map, migrated_legacy_sha256, error)``."""
+    entries, pending_map, migrated_sha, damage, read_error, _ = _ci_gate_audit_store_read_state(root)
+    return entries, pending_map, migrated_sha, (damage if damage is not None else read_error)
+
+
+def _encode_ci_gate_audit_store_parts(
+    entries, pending=None, migrated_legacy_sha256=None, reconciled=None, *, min_retained=0,
+):
+    """Serialize ``ci-gate.audit.json`` strictly within ``CI_GATE_AUDIT_MAX`` and ``CI_GATE_AUDIT_MAX_BYTES``,
+    returning ``(encoded_json, actually_retained_entries)`` and refusing to trim below ``min_retained``
+    (kittrial-5bb.680 r4/r6, inv-a / inv-d / c4 / d2)."""
+    trimmed = list(entries[-CI_GATE_AUDIT_MAX:])
+    if len(trimmed) < min_retained:
+        raise ValueError(
+            f'ci-gate audit store requires at least {min_retained} retained entry(ies), got {len(trimmed)}'
+        )
+    pending_obj = dict(pending) if isinstance(pending, dict) else {}
+    reconciled_obj = dict(reconciled) if isinstance(reconciled, dict) and reconciled else None
+    while True:
+        payload = {
+            'schema_version': CI_GATE_AUDIT_SCHEMA,
+            'entries': trimmed,
+            'pending': pending_obj,
+        }
+        if migrated_legacy_sha256 is not None:
+            payload['migrated_legacy_sha256'] = migrated_legacy_sha256
+        if reconciled_obj is not None:
+            payload['reconciled'] = reconciled_obj
+        encoded = json.dumps(payload, ensure_ascii=False)
+        if len(encoded.encode('utf-8')) <= CI_GATE_AUDIT_MAX_BYTES:
+            return encoded, trimmed
+        if len(trimmed) <= min_retained:
+            raise ValueError(
+                f'ci-gate audit store exceeds the {CI_GATE_AUDIT_MAX_BYTES}-byte limit even with '
+                f'{len(trimmed)} retained entries (minimum required: {min_retained})'
+            )
+        trimmed = trimmed[1:]
+
+
+def _encode_ci_gate_audit_store(
+    entries, pending=None, migrated_legacy_sha256=None, reconciled=None, *, min_retained=0,
+):
+    """Serialize ``ci-gate.audit.json`` strictly within ``CI_GATE_AUDIT_MAX`` and ``CI_GATE_AUDIT_MAX_BYTES``."""
+    encoded, _ = _encode_ci_gate_audit_store_parts(
+        entries,
+        pending=pending,
+        migrated_legacy_sha256=migrated_legacy_sha256,
+        reconciled=reconciled,
+        min_retained=min_retained,
+    )
+    return encoded
+
+
+def _ci_gate_doc_matches(actual, proposed):
+    if not isinstance(actual, dict) or not isinstance(proposed, dict):
+        return False
+    return actual == proposed
+
+
+def _legacy_ci_gate_damaged_keys(cfg):
+    if not isinstance(cfg, dict):
+        return []
+    return sorted(k for k in cfg if isinstance(k, str) and k.startswith(_CI_GATE_DAMAGED_LEGACY_PREFIX))
+
+
+def _has_legacy_ci_gate_keys(root):
+    marker = Path(root) / 'deployment.private.json'
+    if not marker.is_file():
+        return False
+    try:
+        cfg = deployment_document(marker)
+    except (OSError, ValueError):
+        return False
+    return CI_GATE_AUDIT_KEY in cfg or bool(_legacy_ci_gate_damaged_keys(cfg))
+
+
+def _legacy_ci_gate_audit_read(root):
+    """Read legacy r2 ``deployment.private.json[ci_gate_audit]`` read-only: ``(present, entries, sha256, damage)``."""
+    from requirements import content_hash
+    marker = Path(root) / 'deployment.private.json'
+    if not marker.is_file():
+        return False, [], None, None
+    try:
+        cfg = deployment_document(marker)
+    except (OSError, ValueError):
+        return False, [], None, 'deployment configuration unreadable'
+    if CI_GATE_AUDIT_KEY not in cfg:
+        return False, [], None, None
+    raw_legacy = cfg[CI_GATE_AUDIT_KEY]
+    try:
+        digest = content_hash(raw_legacy)
+    except (TypeError, ValueError):
+        digest = hashlib.sha256(json.dumps(raw_legacy, sort_keys=True, default=str).encode('utf-8')).hexdigest()
+    if not isinstance(raw_legacy, list):
+        return True, [], digest, 'legacy ci_gate_audit is not a list'
+    valid = []
+    for pos, entry in enumerate(raw_legacy):
+        if _valid_ci_gate_audit_entry(entry):
+            valid.append(entry)
+        else:
+            return True, valid, digest, 'legacy entry %d is not a valid ci-gate audit entry' % (pos + 1)
+    return True, valid[-CI_GATE_AUDIT_MAX:], digest, None
+
+
+def _write_legacy_damaged_aside_durable(root, key_name, raw_value):
+    """Persist one r2 kept-aside ``ci_gate_audit_damaged_*`` payload under ``root`` durably (o-s2 / inv-c)."""
+    suffix = re.sub(r'[^A-Za-z0-9._-]', '_', key_name[len(CI_GATE_AUDIT_KEY) + 1:]) or 'damaged'
+    base = '%s.legacy-%s' % (CI_GATE_AUDIT_FILE, suffix)
+    payload_text = json.dumps(raw_value, ensure_ascii=False)
+    payload_bytes = payload_text.encode('utf-8')
+    seq = 1
+    while True:
+        cand = Path(root) / (base if seq == 1 else '%s.%d' % (base, seq))
+        if cand.is_file() and not cand.is_symlink():
+            try:
+                if cand.read_bytes() == payload_bytes:
+                    _fsync_file(cand)
+                    _fsync_dir(root)
+                    return cand
+            except OSError:
+                pass
+        elif not (cand.exists() or cand.is_symlink()):
+            atomic_private_write(cand, payload_text)
+            _fsync_file(cand)
+            _fsync_dir(root)
+            return cand
+        seq += 1
+
+
+def _migrate_legacy_ci_gate_audit_locked(root, audit, pending_map, migrated_sha, reconciled_map=None):
+    """One-time, idempotent migration of r2 ``deployment.private.json[ci_gate_audit]`` and any r2
+    kept-aside ``ci_gate_audit_damaged_*`` keys into host files under ``root`` under the held
+    deployment lock (kittrial-5bb.680 r4/r5, inv-c / c4 / o-s2).
+
+    Makes ALL new host files durable FIRST (including unconditional file+dir fsync on a digest
+    match per c4), then shrinks ``deployment.private.json`` SECOND. An interruption between the
+    two steps and subsequent retry preserves every transition exactly once.
+    """
+    from requirements import content_hash
+    root = Path(root)
+    marker = root / 'deployment.private.json'
+    if not marker.is_file():
+        return audit, migrated_sha, False
+    cfg = deployment_document(marker)
+    has_main = CI_GATE_AUDIT_KEY in cfg
+    damaged_keys = _legacy_ci_gate_damaged_keys(cfg)
+    if not has_main and not damaged_keys:
+        return audit, migrated_sha, False
+    # o-s2 (inv-c): move every r2 kept-aside ci_gate_audit_damaged_* key out durable-first
+    for dkey in damaged_keys:
+        _write_legacy_damaged_aside_durable(root, dkey, cfg[dkey])
+    audit_path = root / CI_GATE_AUDIT_FILE
+    if has_main:
+        raw_legacy = cfg[CI_GATE_AUDIT_KEY]
+        try:
+            digest = content_hash(raw_legacy)
+        except (TypeError, ValueError):
+            digest = hashlib.sha256(json.dumps(raw_legacy, sort_keys=True, default=str).encode('utf-8')).hexdigest()
+        if migrated_sha != digest:
+            valid_legacy = []
+            legacy_damage = None
+            if not isinstance(raw_legacy, list):
+                legacy_damage = 'legacy ci_gate_audit is not a list'
+            else:
+                for pos, entry in enumerate(raw_legacy):
+                    if _valid_ci_gate_audit_entry(entry):
+                        valid_legacy.append(entry)
+                    else:
+                        legacy_damage = 'legacy entry %d is not valid' % (pos + 1)
+                        break
+            if legacy_damage is not None:
+                aside = root / ('%s.legacy-damaged-%s' % (CI_GATE_AUDIT_FILE, utc_stamp().replace(':', '').replace('-', '')))
+                atomic_private_write(aside, json.dumps(raw_legacy, ensure_ascii=False))
+                _fsync_file(aside)
+                _fsync_dir(root)
+                valid_legacy = []
+            merged = (valid_legacy + list(audit))[-CI_GATE_AUDIT_MAX:]
+            encoded_store, audit = _encode_ci_gate_audit_store_parts(
+                merged, pending=pending_map, migrated_legacy_sha256=digest, reconciled=reconciled_map,
+            )
+            atomic_private_write(audit_path, encoded_store)
+            _fsync_dir(root)
+            migrated_sha = digest
+        else:
+            # c4 (inv-c): even when digest matches on retry, unconditionally establish store
+            # durability (file fsync + root-dir fsync) before shrinking deployment.private.json.
+            _fsync_file(audit_path)
+            _fsync_dir(root)
+    cfg.pop(CI_GATE_AUDIT_KEY, None)
+    for dkey in damaged_keys:
+        cfg.pop(dkey, None)
+    atomic_private_write(marker, json.dumps(cfg))
+    _fsync_dir(root)
+    return audit, migrated_sha, True
+
+
+def ci_gate_migrate_audit(root):
+    """Run the one-time idempotent r2 -> r6 ci-gate audit migration under the deployment lock (inv-c / o-s2)."""
+    root = Path(root)
+    marker = root / 'deployment.private.json'
+    if not marker.is_file():
+        raise ValueError('Deployment is not installed; run install first')
+    try:
+        with review_writes_lock(root):
+            audit, pending_map, migrated_sha, reconciled_map, damage, read_error, was_r3 = _ci_gate_audit_store_read_full(root)
+            if read_error is not None:
+                raise ValueError(
+                    f'ci-gate audit migration failed: cannot read {CI_GATE_AUDIT_FILE} ({read_error}); '
+                    f'nothing was changed, retry once storage is healthy'
+                )
+            if damage is not None:
+                _preserve_damaged_ci_gate_audit(root, damage)
+                audit, pending_map, migrated_sha, reconciled_map, was_r3 = [], {}, None, {}, False
+            if was_r3:
+                atomic_private_write(
+                    root / CI_GATE_AUDIT_FILE,
+                    _encode_ci_gate_audit_store(
+                        audit, pending=pending_map, migrated_legacy_sha256=migrated_sha, reconciled=reconciled_map,
+                    ),
+                )
+                _fsync_dir(root)
+            audit, migrated_sha, migrated = _migrate_legacy_ci_gate_audit_locked(
+                root, audit, pending_map, migrated_sha, reconciled_map=reconciled_map,
+            )
+            return {'migrated': migrated, 'entries': len(audit), 'migrated_legacy_sha256': migrated_sha}
+    except OSError as exc:
+        raise ValueError(
+            f'ci-gate audit migration failed: filesystem error ({exc.strerror or exc})'
+        ) from None
+
+
+def _maybe_migrate_legacy_ci_gate_audit(root):
+    """Trigger idempotent r2 audit migration from read entry points when legacy keys remain (o-s2 / inv-c).
+
+    Degrades gracefully if the runtime root is read-only or storage has a transient read error.
+    """
+    if not _has_legacy_ci_gate_keys(root):
+        return
+    try:
+        ci_gate_migrate_audit(root)
+    except (OSError, ValueError):
+        pass
+
+
+def _ci_gate_effective_entries(root, entries, pending_map, migrated_sha=None):
+    """Combine any unmigrated legacy r2 entries, committed entries, and any crash-interrupted
+    per-project pending transitions whose ``proposed_doc`` is already live on disk."""
+    combined = list(entries)
+    present, legacy_entries, legacy_sha, legacy_damage = _legacy_ci_gate_audit_read(root)
+    if present and legacy_damage is None and migrated_sha != legacy_sha:
+        combined = (list(legacy_entries) + combined)[-CI_GATE_AUDIT_MAX:]
+    if isinstance(pending_map, dict):
+        for proj_name, pending in sorted(pending_map.items()):
+            # c3 / d2: finalizing=True suppresses re-adding ONLY when pending['entry'] is actually
+            # present in combined (or the store already rolled off oldest entries at retention max).
+            if pending.get('finalizing') is True:
+                if pending['entry'] in combined or len(entries) >= CI_GATE_AUDIT_MAX:
+                    continue
+            try:
+                pdir = project_dir(Path(root), proj_name)
+                live = ci_gate_config(pdir)
+            except (OSError, ValueError):
+                live = None
+            if _ci_gate_doc_matches(live, pending['proposed_doc']):
+                combined = (combined + [pending['entry']])[-CI_GATE_AUDIT_MAX:]
+    return combined
+
+
+def _ci_gate_audit_entry(entry):
+    if not isinstance(entry, dict):
+        return None
+    out = {
+        'at': audit_field(entry.get('at')),
+        'actor': audit_field(entry.get('actor')),
+        'project': audit_field(entry.get('project')),
+        'previous_mode': audit_field(entry.get('previous_mode')),
+        'mode': audit_field(entry.get('mode')),
+        'repository': audit_field(entry.get('repository')),
+        'workflow': audit_field(entry.get('workflow')),
+        'required_jobs': [audit_field(j) for j in (entry.get('required_jobs') or []) if isinstance(j, str)],
+    }
+    if 'resolution' in entry:
+        out['resolution'] = audit_field(entry.get('resolution'))
+    if 'reason' in entry:
+        out['reason'] = audit_field(entry.get('reason'))
+    if 'resolved_by' in entry:
+        out['resolved_by'] = audit_field(entry.get('resolved_by'))
+    if 'resolved_at' in entry:
+        out['resolved_at'] = audit_field(entry.get('resolved_at'))
+    if 'proposed_mode' in entry:
+        out['proposed_mode'] = audit_field(entry.get('proposed_mode'))
+    return out
+
+
+def ci_gate_audit_history(root, project=None):
+    """Return the persisted operator audit entries for ci-gate transitions (optionally filtered by project)."""
+    root = Path(root)
+    _maybe_migrate_legacy_ci_gate_audit(root)
+    entries, pending_map, migrated_sha, damage, read_error, _ = _ci_gate_audit_store_read_state(root)
+    if damage is not None or read_error is not None:
+        return []
+    effective = _ci_gate_effective_entries(root, entries, pending_map, migrated_sha)
+    if project is not None:
+        effective = [e for e in effective if e.get('project') == project]
+    return [_ci_gate_audit_entry(e) for e in effective]
+
+
+def ci_gate_show(root, project):
+    """Return ``ci_gate_config`` plus bounded operator audit summary for ``admin.py ci-gate PROJECT show``."""
+    root = Path(root)
+    _maybe_migrate_legacy_ci_gate_audit(root)
+    pdir = project_dir(root, project)
+    result = dict(ci_gate_config(pdir))
+    entries, pending_map, migrated_sha, damage, read_error, _ = _ci_gate_audit_store_read_state(root)
+    if read_error is not None:
+        print('WARNING: the ci-gate audit (%s) could not be read (%s); it is left untouched and reads '
+              'as an empty history until storage recovers.'
+              % (CI_GATE_AUDIT_FILE, read_error), file=sys.stderr)
+        result['audit'] = None
+        result['audit_records'] = 0
+        result['audit_readable'] = False
+    elif damage is not None:
+        print('WARNING: the ci-gate audit (%s) is damaged (%s); it reads as an empty history. The next set '
+              'keeps it aside as %s.damaged-<UTC stamp> and starts a fresh list.'
+              % (CI_GATE_AUDIT_FILE, damage, CI_GATE_AUDIT_FILE), file=sys.stderr)
+        result['audit'] = None
+        result['audit_records'] = 0
+        result['audit_readable'] = False
+    else:
+        effective = _ci_gate_effective_entries(root, entries, pending_map, migrated_sha)
+        proj_entries = [e for e in effective if e.get('project') == project]
+        result['audit'] = _ci_gate_audit_entry(proj_entries[-1]) if proj_entries else None
+        result['audit_records'] = len(proj_entries)
+        result['audit_readable'] = True
+    return result
+
+
+@contextlib.contextmanager
+def _project_coordination_lock(pdir, project=None, *, bounded=False, wait_seconds=None):
+    """Acquire ``<project>/.coordination.lock`` exclusively BEFORE ``deployment_config_lock(root)``
+    (ONE canonical lock order across all admin writers and endpoint.py; kittrial-5bb.680 r5 c7 / o-s1)."""
+    lock_path = Path(pdir) / '.coordination.lock'
+    if lock_path.is_symlink():
+        raise ValueError('Coordination lock must not be a symlink')
+    handle = lock_path.open('a')
+    try:
+        try:
+            import fcntl
+        except ImportError:
+            fcntl = None
+        if fcntl is not None:
+            if not bounded or not hasattr(fcntl, 'LOCK_NB'):
+                fcntl.flock(handle, fcntl.LOCK_EX)
+            else:
+                ceiling = DEPLOYMENT_LOCK_WAIT_SECONDS if wait_seconds is None else wait_seconds
+                deadline = time.monotonic() + ceiling
+                while True:
+                    try:
+                        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= deadline:
+                            label = project or Path(pdir).name
+                            raise ValueError(
+                                'Nothing was changed: the coordination lock of project %s '
+                                '(.coordination.lock) is still held after %s s. Run the command '
+                                'again; if this repeats, find the process holding it.'
+                                % (label, ceiling)
+                            ) from None
+                        time.sleep(DEPLOYMENT_LOCK_POLL_SECONDS)
+        yield handle
+    finally:
+        handle.close()
+
+
+@contextlib.contextmanager
+def _ci_gate_project_lock(pdir, project=None, *, wait_seconds=None):
+    """Hold the project's ``.coordination.lock`` exclusively with a bounded wait (same lock as
+    ``endpoint.py:2068``; kittrial-5bb.680 r3/r4/r5)."""
+    with _project_coordination_lock(pdir, project=project, bounded=True, wait_seconds=wait_seconds) as handle:
+        yield handle
+
+
+def _validate_ci_gate_doc(doc):
+    """Validate strict closed schema of ``<project>/.ci-gate.json`` (kittrial-5bb.680)."""
+    import review_workflow
+    if not isinstance(doc, dict) or set(doc) != CI_GATE_KEYS:
+        raise ValueError('expected exact keys: ' + ', '.join(sorted(CI_GATE_KEYS)))
+    if type(doc['schema_version']) is not int or doc['schema_version'] != 1:
+        raise ValueError('schema_version must be 1')
+    mode = doc['mode']
+    if not isinstance(mode, str) or mode not in CI_GATE_MODES:
+        raise ValueError('mode must be off or required')
+    for field in ('set_by', 'set_at'):
+        val = doc[field]
+        if not isinstance(val, str) or not val.strip() or len(val) > 200:
+            raise ValueError(f'{field} must be a non-empty string')
+        review_workflow.plain_text(val, field)
+    jobs = doc['required_jobs']
+    if not isinstance(jobs, list) or len(jobs) > review_workflow.CI_JOBS_MAX:
+        raise ValueError(f'required_jobs must be a list of at most {review_workflow.CI_JOBS_MAX} entries')
+    seen = set()
+    for job in jobs:
+        if not isinstance(job, str) or not job.strip() or len(job) > review_workflow.CI_JOB_NAME_MAX:
+            raise ValueError('required_jobs entries must be 1..120 non-empty chars')
+        review_workflow.plain_text(job, 'required_job')
+        if job in seen:
+            raise ValueError(f'duplicate required_job: {job!r}')
+        seen.add(job)
+    repo = doc['repository']
+    wf = doc['workflow']
+    if not isinstance(repo, str):
+        raise ValueError('repository must be a string')
+    if not isinstance(wf, str):
+        raise ValueError('workflow must be a string')
+    if mode == 'required':
+        if not jobs:
+            raise ValueError('required_jobs must be non-empty when mode is required')
+        if not review_workflow._valid_slug(repo):
+            raise ValueError('repository must be OWNER/REPO when mode is required')
+        if not wf.strip() or len(wf) > review_workflow.CI_WORKFLOW_MAX:
+            raise ValueError('workflow must be 1..80 non-empty chars when mode is required')
+        review_workflow.plain_text(wf, 'workflow')
+    else:
+        if repo != '' and not review_workflow._valid_slug(repo):
+            raise ValueError('repository must be empty or OWNER/REPO')
+        if wf != '':
+            if not wf.strip() or len(wf) > review_workflow.CI_WORKFLOW_MAX:
+                raise ValueError('workflow must be empty or 1..80 non-empty chars')
+            review_workflow.plain_text(wf, 'workflow')
+    return {
+        'schema_version': 1,
+        'mode': mode,
+        'repository': repo,
+        'workflow': wf,
+        'required_jobs': list(jobs),
+        'set_by': doc['set_by'],
+        'set_at': doc['set_at'],
+    }
+
+
+def _ci_gate_config_inspect(project_path):
+    """Read ``<project>/.ci-gate.json`` fail-closed while distinguishing confirmed corruption from
+    indeterminate I/O errors (kittrial-5bb.680 r6, m1-d3 / inv-b).
+
+    Returns ``(doc, state)`` where ``state`` is:
+    - ``'ok'``: valid policy or confirmed absent file (``{'mode': 'off'}``);
+    - ``'damaged'``: confirmed corruption (symlink/non-regular policy, oversize, bad UTF-8/JSON/schema);
+    - ``'read_error'``: indeterminate ``OSError`` stat'ing/reading the directory or file (e.g. EIO/EACCES);
+    - ``'missing_dir'``: project directory does not exist (``ENOENT``);
+    - ``'symlink_dir'``: project directory is a symlink.
+    """
+    import regular_file
+    import stat as stat_mod
+    pdir = Path(project_path)
+    try:
+        pdir_st = os.lstat(pdir)
+    except FileNotFoundError:
+        return {'mode': 'off'}, 'missing_dir'
+    except OSError as exc:
+        return {'mode': 'damaged', 'error': str(exc)[:200]}, 'read_error'
+    if stat_mod.S_ISLNK(pdir_st.st_mode):
+        return {'mode': 'damaged', 'error': 'project directory is a symlink'}, 'symlink_dir'
+    if not stat_mod.S_ISDIR(pdir_st.st_mode):
+        return {'mode': 'damaged', 'error': 'project path is not a directory'}, 'read_error'
+    path = pdir / CI_GATE_FILE
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return {'mode': 'off'}, 'ok'
+    except OSError as exc:
+        return {'mode': 'damaged', 'error': str(exc)[:200]}, 'read_error'
+    if stat_mod.S_ISLNK(st.st_mode):
+        return {'mode': 'damaged', 'error': '.ci-gate.json is a symlink'}, 'damaged'
+    if not stat_mod.S_ISREG(st.st_mode):
+        return {'mode': 'damaged', 'error': f'{CI_GATE_FILE} is not a regular file'}, 'damaged'
+    try:
+        text = regular_file.read_regular_text(path, limit=CI_GATE_MAX_BYTES)
+    except OSError as exc:
+        return {'mode': 'damaged', 'error': str(exc)[:200]}, 'read_error'
+    except UnicodeError as exc:
+        return {'mode': 'damaged', 'error': str(exc)[:200]}, 'damaged'
+    except ValueError as exc:
+        if _is_regular_file_changed_error(exc):
+            return {'mode': 'damaged', 'error': str(exc)[:200]}, 'read_error'
+        return {'mode': 'damaged', 'error': str(exc)[:200]}, 'damaged'
+    except TypeError as exc:
+        return {'mode': 'damaged', 'error': str(exc)[:200]}, 'damaged'
+    try:
+        doc = _load_ci_gate_json(text)
+        return _validate_ci_gate_doc(doc), 'ok'
+    except (ValueError, TypeError, record_json.NestingError) as exc:
+        return {'mode': 'damaged', 'error': str(exc)[:200]}, 'damaged'
+
+
+def _is_retired_project(root, project):
+    """Return True iff ``project`` is recorded in ``retired/`` (and ``retired/`` is not a symlink)."""
+    retired_base = Path(root) / RETIRED_DIR
+    try:
+        if retired_base.is_symlink():
+            return False
+        return any(name == project for name, _ in retired_entries(Path(root)))
+    except OSError:
+        return False
+
+
+def ci_gate_config(project_path):
+    """Read ``<project>/.ci-gate.json`` fail-closed (kittrial-5bb.680).
+
+    Checks symlink, regular-file and 16 KiB size bound only (``regular_file.read_regular_text``),
+    without private-mode/owner bits (condition I4(c)), and parses with ``record_json.loads`` +
+    ``object_pairs_hook=_unique_json_object`` to reject duplicate keys and deep nesting.
+    Absent file returns ``{'mode': 'off'}``; any damage returns ``{'mode': 'damaged', 'error': ...}``.
+    """
+    return _ci_gate_config_inspect(project_path)[0]
+
+
+def _preserve_damaged_ci_gate_audit(root, damage):
+    """Move a confirmed-damaged ``ci-gate.audit.json`` aside inside ``root`` before starting a fresh store."""
+    audit_path = Path(root) / CI_GATE_AUDIT_FILE
+    if not (audit_path.exists() or audit_path.is_symlink()):
+        return
+    base = '%s.damaged-%s' % (CI_GATE_AUDIT_FILE, utc_stamp().replace(':', '').replace('-', ''))
+    suffix = 1
+    while True:
+        cand = Path(root) / (base if suffix == 1 else '%s.%d' % (base, suffix))
+        if not (cand.exists() or cand.is_symlink()):
+            break
+        suffix += 1
+    os.replace(audit_path, cand)
+    _fsync_dir(root)
+    print('WARNING: the ci-gate audit (%s) was damaged (%s); it is kept aside as %s and this change '
+          'starts a fresh list.' % (CI_GATE_AUDIT_FILE, damage, cand.name), file=sys.stderr)
+
+
+def _same_ci_gate_policy(a, b):
+    return (
+        isinstance(a, dict) and isinstance(b, dict)
+        and a.get('mode') == b.get('mode')
+        and a.get('repository') == b.get('repository')
+        and a.get('workflow') == b.get('workflow')
+        and a.get('required_jobs') == b.get('required_jobs')
+    )
+
+
+def _commit_ci_gate_finalization_locked(
+    root, audit_path, audit, entry, project, proposed_doc, pending_map, migrated_sha,
+    reconciled_map=None, *, record_reconciled=False,
+):
+    """Two-step durable finalization (kittrial-5bb.680 r5/r6, c3 / d1 / d2 / inv-a / inv-b / inv-d):
+    - Phase 3a appends ``entry`` to ``entries`` while retaining ``pending[project]`` marked
+      ``finalizing: True``, enforcing ``min_retained=1`` and verifying ``entry`` is actually
+      retained in the encoded payload BEFORE writing Phase 3a or cleaning up (d2), then fsyncs ``root``.
+    - Phase 3b removes ``pending[project]`` once Phase 3a's committed entry is durable. When
+      ``record_reconciled=True`` (foreign or manual reconciliation), records a per-project retry
+      receipt in ``reconciled_map`` so the original project's identical retry never duplicates (d1).
+    """
+    final_audit = (audit + [entry])[-CI_GATE_AUDIT_MAX:]
+    prev_pending = pending_map.get(project)
+    pending_map[project] = {
+        'project': project,
+        'proposed_doc': proposed_doc,
+        'entry': entry,
+        'finalizing': True,
+    }
+    try:
+        encoded_3a, persisted_entries = _encode_ci_gate_audit_store_parts(
+            final_audit,
+            pending=pending_map,
+            migrated_legacy_sha256=migrated_sha,
+            reconciled=reconciled_map,
+            min_retained=1,
+        )
+        if not persisted_entries or persisted_entries[-1] != entry:
+            raise ValueError(
+                f'ci-gate audit store cannot retain committed entry for {project} alongside finalizing marker'
+            )
+    except ValueError:
+        if prev_pending is None:
+            pending_map.pop(project, None)
+        else:
+            pending_map[project] = prev_pending
+        raise
+    atomic_private_write(audit_path, encoded_3a)
+    _fsync_dir(root)
+    del pending_map[project]
+    if record_reconciled and reconciled_map is not None:
+        reconciled_map[project] = _ci_gate_reconciled_receipt(project, entry, proposed_doc)
+    try:
+        atomic_private_write(
+            audit_path,
+            _encode_ci_gate_audit_store(
+                persisted_entries,
+                pending=pending_map,
+                migrated_legacy_sha256=migrated_sha,
+                reconciled=reconciled_map,
+                min_retained=1,
+            ),
+        )
+        _fsync_dir(root)
+    except (OSError, ValueError):
+        # Phase 3a already made the committed entry durable; any residual finalizing marker is
+        # cleaned idempotently without duplicating the entry on the next operation.
+        pass
+    return persisted_entries
+
+
+def ci_gate_resolve_pending(root, project, actor, *, discard=False, reason=''):
+    """Explicit operator command to resolve or discard a named stale pending ci-gate slot
+    (kittrial-5bb.680 r5/r6, o-m1 / m1-d3 / d1 / d2 / inv-b). Audited in ``ci-gate.audit.json``."""
+    import review_workflow
+    from recovery import identity
+    root = Path(root)
+    marker = root / 'deployment.private.json'
+    if not marker.is_file():
+        raise ValueError('Deployment is not installed; run install first')
+    actor = identity(actor, 'Invalid actor identity')
+    if actor not in operators(root, strict=True):
+        raise ValueError('ci-gate requires an actor on the deployment operator allowlist')
+    validate_name(project)
+    clean_reason = ''
+    if discard:
+        clean_reason = (reason or '').strip() or 'operator discarded stale pending ci-gate transition'
+        if len(clean_reason) > _CI_GATE_DISCARD_REASON_MAX:
+            raise ValueError(f'--reason must be at most {_CI_GATE_DISCARD_REASON_MAX} characters')
+        review_workflow.plain_text(clean_reason, 'reason')
+    audit_path = root / CI_GATE_AUDIT_FILE
+    try:
+        pdir = project_dir(root, project)
+        pdir_lockable = (not pdir.is_symlink() and pdir.is_dir())
+        lock_ctx = _ci_gate_project_lock(pdir, project=project) if pdir_lockable else contextlib.nullcontext()
+        with lock_ctx:
+            with review_writes_lock(root):
+                if actor not in operators(root, strict=True):
+                    raise ValueError('ci-gate requires an actor on the deployment operator allowlist')
+                audit, pending_map, migrated_sha, reconciled_map, damage, read_error, was_r3 = (
+                    _ci_gate_audit_store_read_full(root)
+                )
+                if read_error is not None:
+                    raise ValueError(
+                        f'ci-gate resolve-pending failed: cannot read {CI_GATE_AUDIT_FILE} ({read_error}); '
+                        f'nothing was changed, retry once storage is healthy'
+                    )
+                if damage is not None:
+                    raise ValueError(
+                        f'ci-gate resolve-pending failed: {CI_GATE_AUDIT_FILE} is damaged ({damage}); '
+                        f'nothing was changed'
+                    )
+                if was_r3:
+                    atomic_private_write(
+                        audit_path,
+                        _encode_ci_gate_audit_store(
+                            audit, pending=pending_map, migrated_legacy_sha256=migrated_sha, reconciled=reconciled_map,
+                        ),
+                    )
+                    _fsync_dir(root)
+                audit, migrated_sha, _ = _migrate_legacy_ci_gate_audit_locked(
+                    root, audit, pending_map, migrated_sha, reconciled_map=reconciled_map,
+                )
+                if project not in pending_map:
+                    raise ValueError(f'No pending ci-gate transition for project {project}')
+                pend = pending_map[project]
+                if pend.get('finalizing') is True:
+                    has_committed = (pend['entry'] in audit) or (len(audit) >= CI_GATE_AUDIT_MAX)
+                    if has_committed:
+                        if pdir_lockable:
+                            _fsync_dir(pdir)
+                        _fsync_file(audit_path)
+                        _fsync_dir(root)
+                        resolved_at = utc_stamp()
+                        resolved_entry = dict(
+                            pend['entry'],
+                            resolution='finalized',
+                            resolved_by=actor,
+                            resolved_at=resolved_at,
+                        )
+                        updated_audit = list(audit)
+                        for idx in range(len(updated_audit) - 1, -1, -1):
+                            if updated_audit[idx] == pend['entry']:
+                                updated_audit[idx] = resolved_entry
+                                break
+                        del pending_map[project]
+                        reconciled_map[project] = _ci_gate_reconciled_receipt(
+                            project, pend['entry'], pend['proposed_doc'],
+                        )
+                        atomic_private_write(
+                            audit_path,
+                            _encode_ci_gate_audit_store(
+                                updated_audit,
+                                pending=pending_map,
+                                migrated_legacy_sha256=migrated_sha,
+                                reconciled=reconciled_map,
+                                min_retained=1 if updated_audit else 0,
+                            ),
+                        )
+                        _fsync_dir(root)
+                        return {
+                            'project': project,
+                            'resolution': 'finalized',
+                            'resolved_by': actor,
+                            'resolved_at': resolved_at,
+                            'entry': _ci_gate_audit_entry(resolved_entry),
+                        }
+                live, live_state = _ci_gate_config_inspect(pdir)
+                is_live_match = bool(
+                    live_state == 'ok' and _ci_gate_doc_matches(live, pend['proposed_doc'])
+                )
+                is_retired_missing = bool(
+                    live_state == 'missing_dir' and _is_retired_project(root, project)
+                )
+                is_confirmed_stale = bool(
+                    (live_state == 'ok' and not is_live_match)
+                    or live_state == 'damaged'
+                    or is_retired_missing
+                )
+                if discard:
+                    if is_live_match:
+                        raise ValueError(
+                            f'Cannot discard pending ci-gate transition for {project}: the proposed policy is '
+                            f'already live on disk; run `admin.py ci-gate {project} resolve-pending --actor {actor}` '
+                            f'without --discard to commit it'
+                        )
+                    if not is_confirmed_stale:
+                        detail = live.get('error') or (
+                            'project directory is missing and not retired'
+                            if live_state == 'missing_dir' else live_state
+                        )
+                        raise ValueError(
+                            f'Cannot discard pending ci-gate transition for {project}: cannot tell whether '
+                            f'the transition is live ({detail}); nothing was changed'
+                        )
+                    discard_entry = {
+                        'at': utc_stamp(),
+                        'actor': actor,
+                        'project': project,
+                        'previous_mode': pend['entry']['previous_mode'],
+                        'mode': 'discarded',
+                        'proposed_mode': pend['entry']['mode'],
+                        'repository': '',
+                        'workflow': '',
+                        'required_jobs': [],
+                        'resolution': 'discarded_pending',
+                        'reason': clean_reason,
+                    }
+                    final_audit = (audit + [discard_entry])[-CI_GATE_AUDIT_MAX:]
+                    del pending_map[project]
+                    reconciled_map.pop(project, None)
+                    atomic_private_write(
+                        audit_path,
+                        _encode_ci_gate_audit_store(
+                            final_audit,
+                            pending=pending_map,
+                            migrated_legacy_sha256=migrated_sha,
+                            reconciled=reconciled_map,
+                            min_retained=1,
+                        ),
+                    )
+                    _fsync_dir(root)
+                    return {
+                        'project': project,
+                        'resolution': 'discarded_pending',
+                        'resolved_by': actor,
+                        'entry': _ci_gate_audit_entry(discard_entry),
+                    }
+                if live_state == 'symlink_dir':
+                    raise ValueError('Project directory must not be a symlink')
+                if live_state == 'missing_dir':
+                    if is_retired_missing:
+                        raise ValueError(
+                            f'Cannot resolve pending ci-gate transition for {project}: project is retired; '
+                            f'pass --discard --reason "..." to discard the stale slot'
+                        )
+                    raise ValueError(
+                        f'Cannot resolve pending ci-gate transition for {project}: project directory is '
+                        f'missing and not retired; restore the directory and rerun '
+                        f'`admin.py ci-gate {project} resolve-pending --actor {actor}`'
+                    )
+                if live_state == 'read_error':
+                    raise ValueError(
+                        f'Cannot resolve pending ci-gate transition for {project}: {CI_GATE_FILE} could '
+                        f'not be read ({live.get("error")}); repair storage and rerun '
+                        f'`admin.py ci-gate {project} resolve-pending --actor {actor}`'
+                    )
+                if live_state == 'damaged':
+                    raise ValueError(
+                        f'Cannot resolve pending ci-gate transition for {project}: {CI_GATE_FILE} is damaged '
+                        f'({live.get("error")}); repair it or pass --discard --reason "..." to discard the stale slot'
+                    )
+                if not is_live_match:
+                    raise ValueError(
+                        f'Pending ci-gate transition for {project} is not live on disk (live mode is '
+                        f'{live.get("mode")}); pass --discard --reason "..." to discard the unapplied slot'
+                    )
+                # c1 (inv-a): sync the project directory BEFORE committing the matching live pending slot.
+                _fsync_dir(pdir)
+                resolved_at = utc_stamp()
+                committed_entry = dict(
+                    pend['entry'],
+                    resolution='committed',
+                    resolved_by=actor,
+                    resolved_at=resolved_at,
+                )
+                _commit_ci_gate_finalization_locked(
+                    root, audit_path, audit, committed_entry, project, pend['proposed_doc'],
+                    pending_map, migrated_sha, reconciled_map=reconciled_map, record_reconciled=True,
+                )
+                return {
+                    'project': project,
+                    'resolution': 'committed',
+                    'resolved_by': actor,
+                    'resolved_at': resolved_at,
+                    'entry': _ci_gate_audit_entry(committed_entry),
+                }
+    except OSError as exc:
+        raise ValueError(
+            f'ci-gate resolve-pending failed: filesystem error ({exc.strerror or exc}); transition remains pending'
+        ) from None
+
+
+def ci_gate_set(root, project, mode, actor, *, repository='', workflow='', required_jobs=None):
+    """Operator-gated CLI setter for ``<project>/.ci-gate.json`` (kittrial-5bb.680, r4/r5/r6).
+
+    Enforces the four binding invariants:
+    - **inv-a (write order):** reserves Phase-3a room for BOTH finalizing marker and committed entry
+      BEFORE Phase 1/2 (d2) -> durable audit intent FIRST -> policy file write (exact measured UTF-8 LF
+      bytes) + file fsync + atomic rename + project-directory fsync SECOND -> durable two-step audit
+      finalize LAST (retaining retry identity across final sync failure AND foreign cleanup, c3/d1).
+    - **inv-b (indeterminate & per-project slots):** per-project ``pending[project]`` slots;
+      transient audit read errors leave ``ci-gate.audit.json`` untouched and fail retryably; a set
+      on project A never blocks on or discards another project B's unresolvable/unreadable/retired slot
+      (handling metadata lookup errors inside the per-project branch, d4) and reads B without taking B's lock.
+      Uses ONE canonical lock order across ALL admin writers: project ``.coordination.lock`` FIRST,
+      then ``deployment_config_lock`` (``review_writes_lock``) SECOND.
+    - **inv-c (migration & upgrade):** idempotently migrates legacy ``deployment.private.json``
+      ``ci_gate_audit`` AND ``ci_gate_audit_damaged_*`` keys durable-first (unconditional store
+      fsync even on digest match) and upgrades valid r3 singleton pending stores without damage.
+    - **inv-d (bounds):** validates exact measured UTF-8 LF serialized policy bytes against
+      ``CI_GATE_MAX_BYTES`` (16 KiB) BEFORE taking locks or writing intent, writes those exact bytes
+      without newline translation, and checks field types before membership on read.
+    """
+    from recovery import identity
+    root = Path(root)
+    marker = root / 'deployment.private.json'
+    if not marker.is_file():
+        raise ValueError('Deployment is not installed; run install first')
+    actor = identity(actor, 'Invalid actor identity')
+    if actor not in operators(root, strict=True):
+        raise ValueError('ci-gate requires an actor on the deployment operator allowlist')
+    if mode not in CI_GATE_MODES:
+        raise ValueError('ci-gate --mode must be off or required')
+    pdir = project_dir(root, project)
+    if pdir.is_symlink() or not pdir.is_dir():
+        raise ValueError(f'Project directory is missing or a symlink: {project}')
+    jobs = list(required_jobs or [])
+    stamp = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+    doc = _validate_ci_gate_doc({
+        'schema_version': 1,
+        'mode': mode,
+        'repository': repository or '',
+        'workflow': workflow or '',
+        'required_jobs': jobs,
+        'set_by': actor,
+        'set_at': stamp,
+    })
+    encoded = json.dumps(doc, indent=2, sort_keys=True) + '\n'
+    # inv-d / c6: measure and write exact UTF-8 LF bytes (no text-mode CRLF expansion) BEFORE any write
+    encoded_bytes = encoded.encode('utf-8')
+    encoded_bytes_len = len(encoded_bytes)
+    if encoded_bytes_len > CI_GATE_MAX_BYTES:
+        raise ValueError(
+            f'ci-gate policy exceeds the {CI_GATE_MAX_BYTES}-byte limit '
+            f'({encoded_bytes_len} bytes serialized); shorten job names or reduce required_jobs'
+        )
+    audit_path = root / CI_GATE_AUDIT_FILE
+    try:
+        # ONE canonical lock order (c7 / o-s1): project .coordination.lock FIRST, then deployment lock SECOND
+        with _ci_gate_project_lock(pdir, project=project):
+            with review_writes_lock(root):
+                # r3-setter-authz-deadline: recheck operator allowlist and review_workflow_writes UNDER lock
+                if actor not in operators(root, strict=True):
+                    raise ValueError('ci-gate requires an actor on the deployment operator allowlist')
+                if mode == 'required' and not review_workflow_writes(root):
+                    raise ValueError('ci-gate set --mode required refused: review_workflow_writes is off; '
+                                     'enable it first with `admin.py review-writes on --actor OPERATOR`')
+                gate_path = pdir / CI_GATE_FILE
+                if gate_path.is_symlink():
+                    raise ValueError(f'{CI_GATE_FILE} is a symlink; refusing to overwrite')
+                audit, pending_map, migrated_sha, reconciled_map, damage, read_error, was_r3 = (
+                    _ci_gate_audit_store_read_full(root)
+                )
+                if read_error is not None:
+                    # c2 (inv-b): never archive on indeterminate read error; fail retryably leaving file untouched.
+                    raise ValueError(
+                        f'ci-gate set failed: cannot read {CI_GATE_AUDIT_FILE} ({read_error}); '
+                        f'nothing was changed, retry once storage is healthy'
+                    )
+                if damage is not None:
+                    _preserve_damaged_ci_gate_audit(root, damage)
+                    audit, pending_map, migrated_sha, reconciled_map, was_r3 = [], {}, None, {}, False
+                if was_r3:
+                    # c5 (inv-c): durably upgrade r3 singleton pending store to per-project map under lock.
+                    atomic_private_write(
+                        audit_path,
+                        _encode_ci_gate_audit_store(
+                            audit, pending=pending_map, migrated_legacy_sha256=migrated_sha, reconciled=reconciled_map,
+                        ),
+                    )
+                    _fsync_dir(root)
+
+                # inv-c / c4 / o-s2: idempotent one-time migration from deployment.private.json
+                audit, migrated_sha, _ = _migrate_legacy_ci_gate_audit_locked(
+                    root, audit, pending_map, migrated_sha, reconciled_map=reconciled_map,
+                )
+
+                # inv-b / c1 / o-m1 / d4: inspect OTHER projects' pending slots WITHOUT taking their
+                # .coordination.lock. A set on A must NOT block on an unresolvable/unreadable/retired
+                # slot B or on foreign directory-metadata errors: keep B pending, report on stderr,
+                # and proceed on A. When B's live policy matches, sync B's project directory BEFORE
+                # finalizing (c1) and preserve B's retry identity across foreign cleanup (d1).
+                for other_proj, other_pend in list(pending_map.items()):
+                    if other_proj == project:
+                        continue
+                    try:
+                        other_pdir = project_dir(root, other_proj)
+                        other_is_link = other_pdir.is_symlink()
+                        other_is_dir = False if other_is_link else other_pdir.is_dir()
+                    except ValueError as exc:
+                        if 'symlink' in str(exc).lower():
+                            print(
+                                'WARNING: project %s has an unreconciled ci-gate pending transition '
+                                '(project directory is a symlink); keeping it pending. Replace the symlink '
+                                'with the real project directory before running `admin.py ci-gate %s '
+                                'resolve-pending --actor OPERATOR`.'
+                                % (other_proj, other_proj),
+                                file=sys.stderr,
+                            )
+                        else:
+                            print(
+                                'WARNING: project %s has an unreconciled ci-gate pending transition '
+                                '(invalid project path: %s); keeping it pending.'
+                                % (other_proj, exc),
+                                file=sys.stderr,
+                            )
+                        continue
+                    except OSError as exc:
+                        print(
+                            'WARNING: project %s has an unreconciled ci-gate pending transition '
+                            '(cannot inspect project directory: %s); keeping it pending. Retry once '
+                            'storage is healthy.'
+                            % (other_proj, exc.strerror or exc),
+                            file=sys.stderr,
+                        )
+                        continue
+                    if other_is_link:
+                        print(
+                            'WARNING: project %s has an unreconciled ci-gate pending transition '
+                            '(project directory is a symlink); keeping it pending. Replace the symlink '
+                            'with the real project directory before running `admin.py ci-gate %s '
+                            'resolve-pending --actor OPERATOR`.'
+                            % (other_proj, other_proj),
+                            file=sys.stderr,
+                        )
+                        continue
+                    if not other_is_dir:
+                        if _is_retired_project(root, other_proj):
+                            print(
+                                'WARNING: project %s has an unreconciled ci-gate pending transition '
+                                '(project is retired); keeping it pending. Use `admin.py ci-gate %s '
+                                'resolve-pending --actor OPERATOR --discard --reason "..."` to clear it.'
+                                % (other_proj, other_proj),
+                                file=sys.stderr,
+                            )
+                        else:
+                            print(
+                                'WARNING: project %s has an unreconciled ci-gate pending transition '
+                                '(project directory is missing); keeping it pending. Restore the project '
+                                'directory before running `admin.py ci-gate %s resolve-pending --actor OPERATOR`.'
+                                % (other_proj, other_proj),
+                                file=sys.stderr,
+                            )
+                        continue
+                    if other_pend.get('finalizing') is True:
+                        has_committed = (other_pend['entry'] in audit) or (len(audit) >= CI_GATE_AUDIT_MAX)
+                        if has_committed:
+                            prev_rec = reconciled_map.get(other_proj)
+                            had_rec = other_proj in reconciled_map
+                            try:
+                                _fsync_dir(other_pdir)
+                                _fsync_file(audit_path)
+                                _fsync_dir(root)
+                                del pending_map[other_proj]
+                                reconciled_map[other_proj] = _ci_gate_reconciled_receipt(
+                                    other_proj, other_pend['entry'], other_pend['proposed_doc'],
+                                )
+                                atomic_private_write(
+                                    audit_path,
+                                    _encode_ci_gate_audit_store(
+                                        audit,
+                                        pending=pending_map,
+                                        migrated_legacy_sha256=migrated_sha,
+                                        reconciled=reconciled_map,
+                                        min_retained=1 if audit else 0,
+                                    ),
+                                )
+                                _fsync_dir(root)
+                            except (OSError, ValueError) as exc:
+                                pending_map[other_proj] = other_pend
+                                if had_rec:
+                                    reconciled_map[other_proj] = prev_rec
+                                else:
+                                    reconciled_map.pop(other_proj, None)
+                                detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else exc
+                                print(
+                                    'WARNING: project %s has a finalizing ci-gate pending transition '
+                                    '(sync failed: %s); keeping it pending.'
+                                    % (other_proj, detail),
+                                    file=sys.stderr,
+                                )
+                            continue
+                    live_other, other_state = _ci_gate_config_inspect(other_pdir)
+                    if other_state == 'read_error':
+                        print(
+                            'WARNING: project %s has an unreconciled ci-gate pending transition '
+                            '(%s could not be read: %s); keeping it pending. Retry once storage is '
+                            'healthy, then run `admin.py ci-gate %s resolve-pending --actor OPERATOR`.'
+                            % (other_proj, CI_GATE_FILE, live_other.get('error'), other_proj),
+                            file=sys.stderr,
+                        )
+                        continue
+                    if other_state == 'damaged':
+                        print(
+                            'WARNING: project %s has an unreconciled ci-gate pending transition '
+                            '(%s is damaged: %s); keeping it pending. Repair it or run '
+                            '`admin.py ci-gate %s resolve-pending --actor OPERATOR --discard --reason "..."` '
+                            'to clear it.'
+                            % (other_proj, CI_GATE_FILE, live_other.get('error'), other_proj),
+                            file=sys.stderr,
+                        )
+                        continue
+                    if other_state != 'ok':
+                        print(
+                            'WARNING: project %s has an unreconciled ci-gate pending transition '
+                            '(%s); keeping it pending.'
+                            % (other_proj, live_other.get('error') or other_state),
+                            file=sys.stderr,
+                        )
+                        continue
+                    if _ci_gate_doc_matches(live_other, other_pend['proposed_doc']):
+                        try:
+                            _fsync_dir(other_pdir)
+                        except OSError as exc:
+                            print(
+                                'WARNING: project %s has an unreconciled ci-gate pending transition '
+                                '(cannot sync project directory: %s); keeping it pending.'
+                                % (other_proj, exc.strerror or exc),
+                                file=sys.stderr,
+                            )
+                            continue
+                        try:
+                            audit = _commit_ci_gate_finalization_locked(
+                                root, audit_path, audit, other_pend['entry'], other_proj,
+                                other_pend['proposed_doc'], pending_map, migrated_sha,
+                                reconciled_map=reconciled_map, record_reconciled=True,
+                            )
+                        except (OSError, ValueError) as exc:
+                            pending_map[other_proj] = other_pend
+                            detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else exc
+                            print(
+                                'WARNING: project %s has an unreconciled ci-gate pending transition '
+                                '(finalization failed: %s); keeping it pending.'
+                                % (other_proj, detail),
+                                file=sys.stderr,
+                            )
+                            continue
+                    # Else: live_other is a valid non-matching policy -> leave pending_map[other_proj] untouched!
+
+                # inv-a / inv-b / c1 / c3 / d1 / d2: reconcile THIS project's own pending transition (if any)
+                if project in pending_map:
+                    own_pend = pending_map[project]
+                    live_self, self_state = _ci_gate_config_inspect(pdir)
+                    handled_finalizing = False
+                    if own_pend.get('finalizing') is True:
+                        has_committed = (own_pend['entry'] in audit) or (len(audit) >= CI_GATE_AUDIT_MAX)
+                        if has_committed:
+                            handled_finalizing = True
+                            try:
+                                _fsync_dir(pdir)
+                                _fsync_file(audit_path)
+                                _fsync_dir(root)
+                            except OSError as exc:
+                                raise ValueError(
+                                    f'ci-gate set failed: cannot sync interrupted finalization for {project} '
+                                    f'({exc.strerror or exc}); rerun to reconcile'
+                                ) from None
+                            reconciled_doc = own_pend['proposed_doc']
+                            del pending_map[project]
+                            reconciled_map.pop(project, None)
+                            try:
+                                atomic_private_write(
+                                    audit_path,
+                                    _encode_ci_gate_audit_store(
+                                        audit,
+                                        pending=pending_map,
+                                        migrated_legacy_sha256=migrated_sha,
+                                        reconciled=reconciled_map,
+                                    ),
+                                )
+                                _fsync_dir(root)
+                            except OSError:
+                                pass
+                            if (
+                                self_state == 'ok'
+                                and own_pend['entry']['actor'] == actor
+                                and _ci_gate_doc_matches(live_self, reconciled_doc)
+                                and _same_ci_gate_policy(reconciled_doc, doc)
+                            ):
+                                return reconciled_doc
+                    if not handled_finalizing:
+                        if self_state != 'ok':
+                            raise ValueError(
+                                f'nothing was changed: project {project} has an unreconciled ci-gate transition'
+                            )
+                        if _ci_gate_doc_matches(live_self, own_pend['proposed_doc']):
+                            # c1 (inv-a): sync project directory BEFORE finalizing matching live policy.
+                            try:
+                                _fsync_dir(pdir)
+                            except OSError as exc:
+                                raise ValueError(
+                                    f'ci-gate set failed: cannot sync project directory for pending transition '
+                                    f'on {project} ({exc.strerror or exc}); transition remains pending for recovery'
+                                ) from None
+                            reconciled_doc = own_pend['proposed_doc']
+                            reconciled_map.pop(project, None)
+                            try:
+                                audit = _commit_ci_gate_finalization_locked(
+                                    root, audit_path, audit, own_pend['entry'], project,
+                                    reconciled_doc, pending_map, migrated_sha,
+                                    reconciled_map=reconciled_map, record_reconciled=False,
+                                )
+                            except OSError as exc:
+                                raise ValueError(
+                                    f'ci-gate policy updated with pending audit record, but finalizing audit failed '
+                                    f'({exc.strerror or exc}); rerun to reconcile'
+                                ) from None
+                            if (
+                                own_pend['entry']['actor'] == actor
+                                and _same_ci_gate_policy(reconciled_doc, doc)
+                            ):
+                                return reconciled_doc
+                        else:
+                            del pending_map[project]
+                            reconciled_map.pop(project, None)
+                            atomic_private_write(
+                                audit_path,
+                                _encode_ci_gate_audit_store(
+                                    audit,
+                                    pending=pending_map,
+                                    migrated_legacy_sha256=migrated_sha,
+                                    reconciled=reconciled_map,
+                                ),
+                            )
+                            _fsync_dir(root)
+                elif project in reconciled_map:
+                    # d1 (inv-a / c3 / r7): a foreign set or resolve-pending already finalized our
+                    # interrupted transition and preserved its operation-bound retry receipt here;
+                    # consume it once only for the original operator's identical retry, keeping the
+                    # receipt intact across indeterminate reads and failed acknowledgement syncs.
+                    rec = reconciled_map[project]
+                    live_self, self_state = _ci_gate_config_inspect(pdir)
+                    if self_state in ('read_error', 'symlink_dir', 'missing_dir'):
+                        raise ValueError(
+                            f'ci-gate set failed: cannot read {CI_GATE_FILE} for {project} '
+                            f'({live_self.get("error") or self_state}); nothing was changed, '
+                            f'retry once storage is healthy'
+                        )
+                    reconciled_doc = rec['proposed_doc']
+                    if (
+                        self_state == 'ok'
+                        and rec['actor'] == actor
+                        and _ci_gate_doc_matches(live_self, reconciled_doc)
+                        and _same_ci_gate_policy(reconciled_doc, doc)
+                    ):
+                        # Establish durability of live policy and audit store BEFORE removing receipt.
+                        try:
+                            _fsync_dir(pdir)
+                            _fsync_file(audit_path)
+                            _fsync_dir(root)
+                        except OSError as exc:
+                            raise ValueError(
+                                f'ci-gate set failed: cannot sync reconciled transition for {project} '
+                                f'({exc.strerror or exc}); rerun to reconcile'
+                            ) from None
+                        del reconciled_map[project]
+                        replaced = False
+                        try:
+                            atomic_private_write(
+                                audit_path,
+                                _encode_ci_gate_audit_store(
+                                    audit,
+                                    pending=pending_map,
+                                    migrated_legacy_sha256=migrated_sha,
+                                    reconciled=reconciled_map,
+                                ),
+                            )
+                            replaced = True
+                            _fsync_dir(root)
+                        except OSError as exc:
+                            reconciled_map[project] = rec
+                            restored = False
+                            restore_written = False
+                            if replaced:
+                                try:
+                                    atomic_private_write(
+                                        audit_path,
+                                        _encode_ci_gate_audit_store(
+                                            audit,
+                                            pending=pending_map,
+                                            migrated_legacy_sha256=migrated_sha,
+                                            reconciled=reconciled_map,
+                                        ),
+                                    )
+                                    restore_written = True
+                                    _fsync_dir(root)
+                                    restored = True
+                                except (OSError, ValueError):
+                                    restored = False
+                            if replaced and not restored:
+                                restore_detail = (
+                                    'could not confirm the restore'
+                                    if restore_written
+                                    else 'restoring the receipt also failed'
+                                )
+                                raise ValueError(
+                                    f'ci-gate set outcome is indeterminate: the reconciled transition for '
+                                    f'{project} is already recorded, but clearing its retry receipt failed '
+                                    f'({exc.strerror or exc}) and {restore_detail}; '
+                                    f'inspect `admin.py ci-gate {project} show` and `history` before retrying'
+                                ) from None
+                            raise ValueError(
+                                f'ci-gate set failed: cannot clear reconciled retry receipt for {project} '
+                                f'({exc.strerror or exc}); rerun to reconcile'
+                            ) from None
+                        return reconciled_doc
+                    reconciled_map.pop(project, None)
+
+                prev_doc = ci_gate_config(pdir)
+                prev_mode = str(prev_doc.get('mode') or 'off')
+                entry = {
+                    'at': stamp,
+                    'actor': actor,
+                    'project': project,
+                    'previous_mode': prev_mode,
+                    'mode': doc['mode'],
+                    'repository': doc['repository'],
+                    'workflow': doc['workflow'],
+                    'required_jobs': list(doc['required_jobs']),
+                }
+                pending_record = {
+                    'project': project,
+                    'proposed_doc': doc,
+                    'entry': entry,
+                }
+                pending_map[project] = pending_record
+
+                # d2 (inv-a / inv-d): BEFORE Phase 1 intent write and BEFORE Phase 2 policy publication,
+                # reserve room in CI_GATE_AUDIT_MAX_BYTES for BOTH the Phase-3a finalizing marker and the
+                # new committed entry, so finalization can never trim away the new entry.
+                phase3a_pending = dict(pending_map)
+                phase3a_pending[project] = {
+                    'project': project,
+                    'proposed_doc': doc,
+                    'entry': entry,
+                    'finalizing': True,
+                }
+                phase3a_entries = (audit + [entry])[-CI_GATE_AUDIT_MAX:]
+                _, reserved_entries = _encode_ci_gate_audit_store_parts(
+                    phase3a_entries,
+                    pending=phase3a_pending,
+                    migrated_legacy_sha256=migrated_sha,
+                    reconciled=reconciled_map,
+                    min_retained=1,
+                )
+                if not reserved_entries or reserved_entries[-1] != entry:
+                    raise ValueError(
+                        f'ci-gate audit store cannot fit both the finalizing marker and the new committed '
+                        f'entry within the {CI_GATE_AUDIT_MAX_BYTES}-byte limit; nothing was changed'
+                    )
+                phase1_encoded = _encode_ci_gate_audit_store(
+                    audit,
+                    pending=pending_map,
+                    migrated_legacy_sha256=migrated_sha,
+                    reconciled=reconciled_map,
+                )
+
+                # Phase 1 (inv-a): persist recoverable intent in ci-gate.audit.json FIRST and make durable
+                try:
+                    atomic_private_write(audit_path, phase1_encoded)
+                    _fsync_dir(root)
+                except OSError as exc:
+                    raise ValueError(
+                        f'ci-gate set failed: cannot persist audit before updating policy '
+                        f'({exc.strerror or exc}); nothing was changed'
+                    ) from None
+
+                # Phase 2 (inv-a / c6): publish exact measured UTF-8 LF bytes of .ci-gate.json atomically,
+                # fsync file AND fsync project dir. On ANY failure, keep pending_map[project] intact.
+                tmp_name = None
+                try:
+                    fd, tmp_name = tempfile.mkstemp(prefix='.ci-gate.', suffix='.tmp', dir=str(pdir))
+                    with os.fdopen(fd, 'wb') as handle:
+                        handle.write(encoded_bytes)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    os.replace(tmp_name, gate_path)
+                    tmp_name = None
+                    _fsync_dir(pdir)
+                except OSError as exc:
+                    if tmp_name is not None:
+                        try:
+                            os.unlink(tmp_name)
+                        except OSError:
+                            pass
+                    raise ValueError(
+                        f'ci-gate set failed: cannot durably write {CI_GATE_FILE} ({exc.strerror or exc}); '
+                        f'transition remains pending for recovery'
+                    ) from None
+                except BaseException:
+                    if tmp_name is not None:
+                        try:
+                            os.unlink(tmp_name)
+                        except OSError:
+                            pass
+                    raise
+
+                # Phase 3 (inv-a / c3 / d2): two-step durable audit finalization retaining retry identity
+                try:
+                    _commit_ci_gate_finalization_locked(
+                        root, audit_path, audit, entry, project, doc, pending_map, migrated_sha,
+                        reconciled_map=reconciled_map, record_reconciled=False,
+                    )
+                except OSError as exc:
+                    raise ValueError(
+                        f'ci-gate policy updated with pending audit record, but finalizing audit failed '
+                        f'({exc.strerror or exc}); rerun to reconcile'
+                    ) from None
+    except OSError as exc:
+        raise ValueError(
+            f'ci-gate set failed: filesystem error ({exc.strerror or exc}); nothing was changed'
+        ) from None
+    return doc
+
+
 INTERFACE_BREAKING_WRITES = 'interface_breaking_writes'
 
 
@@ -1386,8 +3145,8 @@ def lifecycle_correction_command(root, project, operation, target, actor, reason
         raise ValueError('Unknown/uninitialized project')
     if (path / '.coordination.lock').is_symlink():
         raise ValueError('Coordination lock must not be a symlink')
-    with (path / '.coordination.lock').open('a') as lock, deployment_config_lock(root):
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    # c7 / o-s1: ONE canonical lock order across all admin writers: project lock FIRST, deployment lock SECOND.
+    with _project_coordination_lock(path, project=project), deployment_config_lock(root):
         authority = operators(root, strict=True)
         owners = operator_owners(path)
         if not listed_operator_actor(actor, authority, owners):
@@ -1458,8 +3217,8 @@ def lifecycle_abandon_command(root, project, comment_id, actor, reason, evidence
         raise ValueError('Unknown/uninitialized project')
     if (path / '.coordination.lock').is_symlink():
         raise ValueError('Coordination lock must not be a symlink')
-    with (path / '.coordination.lock').open('a') as lock, deployment_config_lock(root):
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    # c7 / o-s1: ONE canonical lock order across all admin writers: project lock FIRST, deployment lock SECOND.
+    with _project_coordination_lock(path, project=project), deployment_config_lock(root):
         authority = operators(root, strict=True)
         owners = operator_owners(path)
         if not listed_operator_actor(actor, authority, owners):
@@ -1942,7 +3701,7 @@ def remove_private_write_leftovers(root):
         names=os.listdir(root)
     except OSError:
         return removed
-    for target in ('deployment.private.json',AUTHORITY_CHANGES_AUDIT,ACTOR_ADOPTIONS_AUDIT,REVIEW_WRITES_AUDIT):
+    for target in ('deployment.private.json',AUTHORITY_CHANGES_AUDIT,ACTOR_ADOPTIONS_AUDIT,REVIEW_WRITES_AUDIT,CI_GATE_AUDIT_FILE):
         alternatives=[r'\.[A-Za-z0-9_]{8}']
         if target==AUTHORITY_CHANGES_AUDIT:alternatives.append(AUTHORITY_CHANGE_COPY_LEFTOVER)
         pattern=re.compile(r'\.'+re.escape(target)+r'(?:'+'|'.join(alternatives)+r')')
@@ -2448,8 +4207,8 @@ def atomic_private_write(path, text):
     path=Path(path)
     fd,tmp=tempfile.mkstemp(prefix='.'+path.name+'.',dir=str(path.parent))
     try:
-        with os.fdopen(fd,'w',encoding='utf-8') as f:
-            f.write(text)
+        with os.fdopen(fd,'wb') as f:
+            f.write(text.encode('utf-8'))
             f.flush()
             os.fsync(f.fileno())
         os.chmod(tmp,0o600)
@@ -9681,39 +11440,18 @@ def adopt_actor(root,project,actor,principal,operator,reason,from_principal=None
         raise ValueError('Refusing to adopt %s: no session registration, owner entry or tracker row in project %s '
                          'names that actor, so this project holds nothing to give to %s. Check the name '
                          '(session show ACTOR, or the project rows); nothing was changed.'%(actor,project,principal))
-    with deployment_config_lock(root):
-        if actor in operators(root):
-            conflicts=principal_conflicts(root,actor,principal,project)
-            if conflicts:
-                raise ValueError('Refusing to adopt %s for %s: it is on the operator allowlist and project %s '
-                                 'already gives it to %s. One operator name must mean one principal on this '
-                                 'installation; adopt it there first, or take it off the operator list.'
-                                 %(actor,principal,conflicts[0][0],conflicts[0][1]))
-        actor_adoptions(root)                   # a damaged audit refuses before anything is written
-        try:
-            import fcntl
-        except ImportError:                     # a platform without flock: the atomic write still stands
-            fcntl=None
-        with (path/'.coordination.lock').open('a') as lock:
-            if fcntl is not None and not hasattr(fcntl,'LOCK_NB'):
-                fcntl.flock(lock,fcntl.LOCK_EX)  # a platform without non-blocking flock waits
-            elif fcntl is not None:
-                # kittrial-5bb.218, note N1 of the .223 review: this wait happens UNDER the
-                # deployment lock, so it is bounded like that one - a holder past the ceiling
-                # is stuck, and refusing (which releases the deployment lock with this
-                # process) is better than hanging every other deployment change for good.
-                deadline=time.monotonic()+DEPLOYMENT_LOCK_WAIT_SECONDS
-                while True:
-                    try:
-                        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-                        break
-                    except BlockingIOError:
-                        if time.monotonic()>=deadline:
-                            raise ValueError('Nothing was changed: the coordination lock of project %s '
-                                             '(.coordination.lock) is still held after %d s. Run the command '
-                                             'again; if this repeats, find the process holding it.'
-                                             %(project,DEPLOYMENT_LOCK_WAIT_SECONDS)) from None
-                        time.sleep(DEPLOYMENT_LOCK_POLL_SECONDS)
+    # c7 / o-s1: ONE canonical lock order across all admin writers: project lock FIRST (bounded),
+    # then deployment lock SECOND (never invert against ci-gate set or endpoint interface checks).
+    with _project_coordination_lock(path, project=project, bounded=True):
+        with deployment_config_lock(root):
+            if actor in operators(root):
+                conflicts=principal_conflicts(root,actor,principal,project)
+                if conflicts:
+                    raise ValueError('Refusing to adopt %s for %s: it is on the operator allowlist and project %s '
+                                     'already gives it to %s. One operator name must mean one principal on this '
+                                     'installation; adopt it there first, or take it off the operator list.'
+                                     %(actor,principal,conflicts[0][0],conflicts[0][1]))
+            actor_adoptions(root)                   # a damaged audit refuses before anything is written
             from coordination import atomic
             data=read_registry(path)
             current=dict(owner_map(data))
@@ -11702,6 +13440,16 @@ def _main():
     a=sub.add_parser('review-writes',help='read or set the per-installation switch that allows WRITING the new review-workflow record shapes (readers understand them either way; OFF by default)')
     a.add_argument('action',choices=['status','on','off'])
     a.add_argument('--actor',required=True,help='an actor on the deployment operator allowlist')
+    a=sub.add_parser('ci-gate',help='show, set, migrate audit, or resolve pending transitions for a project\'s .ci-gate.json CI gate (kittrial-5bb.680; CLI-only, operator allowlist)')
+    a.add_argument('project',help='project name, or `migrate-audit` for deployment-wide r2 audit migration')
+    a.add_argument('action',nargs='?',choices=['show','set','history','migrate-audit','resolve-pending'],default=None)
+    a.add_argument('--mode',choices=list(CI_GATE_MODES),default=None)
+    a.add_argument('--repository',default='')
+    a.add_argument('--workflow',default='')
+    a.add_argument('--required-job',dest='required_jobs',action='append',default=[])
+    a.add_argument('--actor',default=None,help='required for set / resolve-pending: an actor on the deployment operator allowlist')
+    a.add_argument('--discard',action='store_true',default=False,help='with resolve-pending: discard a stale/unapplied pending slot (audited)')
+    a.add_argument('--reason',default='',help='with resolve-pending --discard: operator reason recorded in the audit')
     a=sub.add_parser('interface-breaking-writes',help='status or set breaking-by-decision writes for this installation (off by default)')
     a.add_argument('action',choices=['status','on','off'])
     a.add_argument('--actor',required=True,help='an actor on the deployment operator allowlist')
@@ -12287,8 +14035,7 @@ def _main():
         request=dict(payload)
         request.pop('actor',None)
         def run(argv):return run_bd(root,args.project,['--actor',args.actor,*argv])
-        with (path/'.coordination.lock').open('a') as lock, deployment_config_lock(root):
-            fcntl.flock(lock,fcntl.LOCK_EX)
+        with _project_coordination_lock(path, project=args.project), deployment_config_lock(root):
             authority=operators(root,strict=True)
             require_configured_operator(args.actor,authority,'record or withdraw a hand-back')
             print(json.dumps(followon_records.apply(request,args.actor,run,path,operators=authority),
@@ -12309,8 +14056,7 @@ def _main():
         if (path/'.coordination.lock').is_symlink():
             raise ValueError('Coordination lock must not be a symlink')
         def run(argv):return run_bd(root,args.project,['--actor',args.actor,*argv])
-        with (path/'.coordination.lock').open('a') as lock, deployment_config_lock(root):
-            fcntl.flock(lock,fcntl.LOCK_EX)
+        with _project_coordination_lock(path, project=args.project), deployment_config_lock(root):
             authority=operators(root,strict=True)
             require_configured_operator(args.actor,authority,'clear a needs-investigation flag')
             print(json.dumps(fault_clear.apply(payload,args.actor,run,path,operators=authority),ensure_ascii=False))
@@ -12346,8 +14092,7 @@ def _main():
         if (path/'.coordination.lock').is_symlink():
             raise ValueError('Coordination lock must not be a symlink')
         def run(argv):return run_bd(root,args.project,['--actor',args.actor,*argv])
-        with (path/'.coordination.lock').open('a') as lock, deployment_config_lock(root):
-            fcntl.flock(lock,fcntl.LOCK_EX)
+        with _project_coordination_lock(path, project=args.project), deployment_config_lock(root):
             require_configured_operator(args.actor,operators(root,strict=True),'record a delegation')
             print(json.dumps(delegations.apply(payload,project=args.project,journal=path,run=run,recorded_by=args.actor,
                                                via='operator',account=None,at=server_time()),ensure_ascii=False))
@@ -12375,8 +14120,7 @@ def _main():
             return decision_attest.pin_fact(decision_attest.read_issue(run_other,issue),other,state,operators(root),other_path)
         before=decision_attest.read_issue(lambda argv:run_bd(root,args.project,argv),args.decision)
         pinned=decision_attest.read_pins(before,pinned_decision) if isinstance(before,dict) else {}
-        with (path/'.coordination.lock').open('a') as lock, deployment_config_lock(root):
-            fcntl.flock(lock,fcntl.LOCK_EX)
+        with _project_coordination_lock(path, project=args.project), deployment_config_lock(root):
             # Read again under the lock: the library's own check refuses an actor taken off the list since.
             listed=operators(root,strict=True)
             print(json.dumps(decision_attest.apply(payload,project=args.project,journal=path,run=run,author=args.actor,
@@ -12407,8 +14151,7 @@ def _main():
               'type-task':['update',args.decision,'--type','task'],
               'add-decision-label':['update',args.decision,'--add-label','decision'],
               'remove-decision-label':['update',args.decision,'--remove-label','decision']}[args.change]
-        with (path/'.coordination.lock').open('a') as lock, deployment_config_lock(root):
-            fcntl.flock(lock,fcntl.LOCK_EX)
+        with _project_coordination_lock(path, project=args.project), deployment_config_lock(root):
             require_configured_operator(args.actor,operators(root,strict=True),'change an attested decision')
             print(run_bd(root,args.project,['--actor',args.actor,*argv,'--json']))
     elif args.command=='delegation-check':
@@ -13060,6 +14803,27 @@ def _main():
         result,warnings=review_writes_command(root,args.actor,args.action)
         for line in warnings:print(line,file=sys.stderr)
         print(json.dumps(result))
+    elif args.command=='ci-gate':
+        if args.project=='migrate-audit' and args.action is None:
+            print(json.dumps(ci_gate_migrate_audit(root)))
+        elif args.action=='migrate-audit':
+            print(json.dumps(ci_gate_migrate_audit(root)))
+        elif args.action=='show':
+            print(json.dumps(ci_gate_show(root,args.project)))
+        elif args.action=='history':
+            print(json.dumps(ci_gate_audit_history(root,project=args.project)))
+        elif args.action=='resolve-pending':
+            if not args.actor:raise ValueError('ci-gate resolve-pending requires --actor')
+            print(json.dumps(ci_gate_resolve_pending(root,args.project,args.actor,
+                                                     discard=args.discard,reason=args.reason)))
+        elif args.action=='set':
+            if not args.actor:raise ValueError('ci-gate set requires --actor')
+            if not args.mode:raise ValueError('ci-gate set requires --mode (off or required)')
+            print(json.dumps(ci_gate_set(root,args.project,args.mode,args.actor,
+                                         repository=args.repository,workflow=args.workflow,
+                                         required_jobs=args.required_jobs)))
+        else:
+            raise ValueError('ci-gate requires an action (show, set, history, resolve-pending, or migrate-audit)')
     elif args.command=='interface-breaking-writes':
         print(json.dumps(interface_breaking_writes_command(root,args.actor,args.action)))
     elif args.command=='coordinator-rules':

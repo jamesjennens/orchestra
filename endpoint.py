@@ -30,7 +30,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from admin import ConfigurationUnreadable,deployment_document,deployment_password,environment,project_dir,root_path,operators as configured_operators,verifiers as configured_verifiers,review_workflow_writes as configured_review_writes,coordinator_rules as configured_coordinator_rules
+from admin import ConfigurationUnreadable,deployment_document,deployment_password,environment,project_dir,root_path,operators as configured_operators,verifiers as configured_verifiers,review_workflow_writes as configured_review_writes,coordinator_rules as configured_coordinator_rules,ci_gate_config as configured_ci_gate
 import bd_refusals
 import native
 import raw_lifecycle
@@ -2064,6 +2064,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                     pass
             if git_obs is not None:
                 read_context['git_observation']=git_obs
+            ci_gate=configured_ci_gate(path) if action=='review' else None
             result=work_execute(path,actor,action,args,request.get('attachments',{}),runner,
                                 operators=operators,
                                 verifiers=configured_verifiers(root),
@@ -2075,6 +2076,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                                 verified_web_authority=verified_web_authority(request,authority_config,CAP_APPROVE,name),
                                 lanes_scope=lanes_scope,
                                 identity_names=assignee_display_names(root,path,authority_config,state=authority_state),
+                                ci_gate=ci_gate,
                                 # Only the direct read passes rows: every other read's call is as it was.
                                 **({'rows':rows} if rows is not None else {}),
                                 **read_context)
@@ -4582,6 +4584,19 @@ def framed_files(root,path,actor,header,frame):
     except task_files.Refusal as error:
         return {'returncode':2,'stdout':'','stderr':str(error)+'\n','task_file_status':error.status}
 
+class _DuplicateEnvelopeKey(ValueError):
+    """Duplicate JSON key in an endpoint stdin envelope or framed header (kittrial-5bb.680 r3, r8)."""
+
+
+def _unique_envelope_object(pairs):
+    out={}
+    for key,value in pairs:
+        if key in out:
+            raise _DuplicateEnvelopeKey('duplicate JSON field in request envelope: %r'%key)
+        out[key]=value
+    return out
+
+
 def read_request(fd):
     """``(request, frame, refusal)``: the request on ``fd``, read as the old reader did unless it is a framed header.
 
@@ -4605,7 +4620,9 @@ def read_request(fd):
         if FRAME_SNIFF.match(head):return None,None,task_files.Refusal(413,'payload_too_large','The request header is over its %s limit; nothing was read or stored.'%task_files.size_text(task_files.HEADER_LIMIT))
     else:
         try:
-            header=record_json.loads(line.decode('utf-8'))
+            header=record_json.loads(line.decode('utf-8'),object_pairs_hook=_unique_envelope_object)
+        except _DuplicateEnvelopeKey as dup:
+            raise ValueError(str(dup)) from None
         except (ValueError,UnicodeDecodeError):
             header=None
         if isinstance(header,dict) and header.get('action') in task_files.FRAMED_ACTIONS:
@@ -4618,7 +4635,10 @@ def read_request(fd):
             text+=decoder.decode(b'',True);break
         text+=decoder.decode(chunk)
     if len(text)>2_000_000:raise ValueError('Request exceeds 2 MB')
-    return record_json.loads(text),None,None
+    try:
+        return record_json.loads(text,object_pairs_hook=_unique_envelope_object),None,None
+    except _DuplicateEnvelopeKey as dup:
+        raise ValueError(str(dup)) from None
 
 def main():
     # Keep stdin/stdout/stderr UTF-8 regardless of host locale or Windows legacy codepage:
@@ -4675,7 +4695,10 @@ def main():
         if descriptor is None:
             text=sys.stdin.read(2_000_001)
             if len(text)>2_000_000:raise ValueError('Request exceeds 2 MB')
-            request,frame,refusal=record_json.loads(text),None,None
+            try:
+                request,frame,refusal=record_json.loads(text,object_pairs_hook=_unique_envelope_object),None,None
+            except _DuplicateEnvelopeKey as dup:
+                raise ValueError(str(dup)) from None
         else:
             request,frame,refusal=read_request(descriptor)
         if refusal is not None:
@@ -4699,7 +4722,10 @@ def main():
         import raw_lifecycle
         if isinstance(e,raw_lifecycle.Refusal):
             answer['stderr']=f'ValueError: {e}\n'
-        from review_workflow import CoordinatorRuleRefusal, SameCommitChangesRequested
+        from review_workflow import CiGateRefusal, CoordinatorRuleRefusal, SameCommitChangesRequested
+        if isinstance(e,CiGateRefusal):
+            answer['stderr']=f'ValueError: {e}\n'
+            answer['refused']='ci-gate'
         if isinstance(e,CoordinatorRuleRefusal):
             # Preserve the host's ValueError sentence while identifying a kit rule
             # refusal explicitly. HTTP never decides this from words in stderr.
