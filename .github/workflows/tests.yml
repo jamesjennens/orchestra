@@ -30,9 +30,33 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -X utf8 tests/run_ci.py
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          # Full history so the two pre-VOID compatibility tests can export the
+          # kit from the repository's own history (tests/test_lifecycle_voids_native.py)
+          # instead of skipping for want of ORCHESTRA_F0_REVIEW_BASE.
+          fetch-depth: 0
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.10'
+      - name: Provision pinned bd and dolt
+        run: |
+          BD_ROOT="${RUNNER_TEMP}/orchestra-native-bd"
+          rm -rf "$BD_ROOT"
+          python -X utf8 tests/run_ci.py --provision "$BD_ROOT" --provision-only --github-env "$GITHUB_ENV"
+      - name: Run native shard ${{ matrix.shard }} of 8
+        run: python -X utf8 tests/run_ci.py --native --shard "${{ matrix.shard }}" --shards 8
   release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: unit
+    needs: [unit, native]
     runs-on: ubuntu-latest
     permissions:
       contents: write
