@@ -2749,6 +2749,652 @@ class DispatchBoardS1Tests(unittest.TestCase):
         self.assertEqual(prog_store.read_raw(), before_prog)
         self.assertFalse((self.area_dir / '.dispatch-board.json').exists())
 
+    # --- r2-1 (r3): area/program reference read errors and authority read errors fail closed ---
+    def test_r2_1_area_and_program_ref_read_errors_fail_closed(self):
+        import dispatch_board
+        import dispatch_pairing
+        import endpoint
+        import http_auth
+        import native
+        import read_cache
+        import reference_records
+        import subprocess
+        from unittest.mock import patch
+
+        dep_file = self.root / 'deployment.private.json'
+        dep_file.write_text(json.dumps({
+            'password': 'test-pw', 'operators': ['host-op'], 'review_workflow_writes': True,
+        }), encoding='utf-8')
+        os.chmod(dep_file, 0o600)
+
+        # Shared-only program board; area has NO local dispatch board at all!
+        prog_store = dispatch_board.HostDispatchStore(self.program_dir, 'program')
+        dispatch_board.lane_set(
+            prog_store,
+            {'lane_id': 'shared-bld', 'actor': 'ac-bld', 'unix_user': 'sbld', 'account': 'claude-sbld',
+             'vendor': 'anthropic', 'model': 'opus', 'route': 'orchestra', 'snapshot_only': False,
+             'done_path_pattern': None, 'owner_scope': 'shared', 'areas': ['kittrial'],
+             'restrictions': [], 'active': True},
+            caller='usr_a000000000000001', is_pm=True, now='2026-12-09T10:00:00Z',
+        )
+        dispatch_board.lane_set(
+            prog_store,
+            {'lane_id': 'shared-rev', 'actor': 'ac-rev', 'unix_user': 'srev', 'account': 'claude-srev',
+             'vendor': 'anthropic', 'model': 'sonnet', 'route': 'orchestra', 'snapshot_only': False,
+             'done_path_pattern': None, 'owner_scope': 'shared', 'areas': ['kittrial'],
+             'restrictions': [], 'active': True},
+            caller='usr_a000000000000001', is_pm=True, now='2026-12-09T10:01:00Z',
+        )
+        self.assertFalse((self.area_dir / '.dispatch-board.json').exists())
+
+        store_path = self.root / 'http-state.json'
+        st = http_auth.Store(store_path)
+        st.state['users'].update(self.auth_state['users'])
+        st.state['memberships'].update(self.auth_state['memberships'])
+        st.save()
+
+        commit_sha = 'e' * 40
+        contrib_rec = _contribute_payload('kit-r21', 'op-r21-c1', commit_sha)
+        task_rows = _make_fake_bd_rows('kit-r21', assignee='ac-bld', comments=[
+            {'id': 'cmt_r21_1', 'author': 'ac-bld', 'created_at': '2026-12-09T10:05:00Z',
+             'text': 'Kind: contribution-review-v1\n' + json.dumps(contrib_rec)},
+        ])
+
+        area_ref_item = {
+            'key': 'program.member-of', 'state': 'accepted', 'accepted_at': '2026-12-09T09:00:00Z',
+            'accepted_by': 'usr_b000000000000001',
+            'record': {'statement': 'Program: program\nState: in'},
+        }
+
+        def _mock_run(argv, env=None):
+            if 'export' in argv:
+                return subprocess.CompletedProcess(argv, 0, '\n'.join(json.dumps(r) for r in task_rows) + '\n', '')
+            if 'show' in argv:
+                return subprocess.CompletedProcess(argv, 0, json.dumps(task_rows) + '\n', '')
+            return subprocess.CompletedProcess(argv, 0, json.dumps({'id': 'cmt_r21_new'}) + '\n', '')
+
+        # (a) FC-1: Area reference read/parse error MUST refuse request-review, recommend, and approve!
+        def _broken_area_links(rows, ops=None):
+            raise RuntimeError('simulated area reference export parse fault')
+
+        with patch.object(native, 'run', side_effect=_mock_run), \
+             patch.object(read_cache, 'cached_export_rows', return_value=task_rows), \
+             patch.object(reference_records, 'links', side_effect=_broken_area_links):
+            for op_name, actor_name, body_dict in (
+                ('request-review', 'ac-bld', {
+                    'schema_version': 1, 'operation': 'request-review', 'operation_id': 'op-r21-rr',
+                    'task': 'kit-r21', 'previous': 'cmt_r21_1', 'contribution': 'cmt_r21_1',
+                    'reviewer': 'ac-rev',
+                }),
+                ('recommend', 'ac-rev', _recommend_payload('kit-r21', 'cmt_r21_1', commit_sha, op_id='op-r21-rec')),
+                ('approve', 'host-op', {
+                    'schema_version': 1, 'operation': 'approve', 'operation_id': 'op-r21-app',
+                    'task': 'kit-r21', 'previous': 'cmt_r21_1', 'contribution': 'cmt_r21_1',
+                    'summary': 'ship it',
+                }),
+            ):
+                with self.subTest(area_ref_fault_op=op_name):
+                    with self.assertRaises(dispatch_pairing.PairingRefusal) as err:
+                        endpoint.execute(self.root, {
+                            'project': 'kittrial', 'actor': actor_name, 'action': 'review',
+                            'args': ['kit-r21', '@attachment:f1'],
+                            'attachments': {'f1': {'flag': '--file', 'text': json.dumps(body_dict)}},
+                        })
+                    self.assertEqual(err.exception.code, 'link_unreadable')
+
+        # (b) FC-2: Program reference read/parse error MUST refuse with link_unreadable (not mask as [])!
+        def _prog_fault_links(rows, ops=None):
+            if rows and rows[0].get('id') == 'prog-marker':
+                raise RuntimeError('simulated program reference parse fault')
+            return {'items': [area_ref_item]}
+
+        def _fake_cached_export(root, ppath, run_fn, proj_name):
+            if proj_name == 'program':
+                return [{'id': 'prog-marker'}]
+            return task_rows
+
+        with patch.object(native, 'run', side_effect=_mock_run), \
+             patch.object(read_cache, 'cached_export_rows', side_effect=_fake_cached_export), \
+             patch.object(reference_records, 'links', side_effect=_prog_fault_links):
+            with self.assertRaises(dispatch_pairing.PairingRefusal) as prog_err:
+                endpoint.execute(self.root, {
+                    'project': 'kittrial', 'actor': 'ac-bld', 'action': 'review',
+                    'args': ['kit-r21', '@attachment:f1'],
+                    'attachments': {'f1': {'flag': '--file', 'text': json.dumps({
+                        'schema_version': 1, 'operation': 'request-review', 'operation_id': 'op-r21-prog',
+                        'task': 'kit-r21', 'previous': 'cmt_r21_1', 'contribution': 'cmt_r21_1',
+                        'reviewer': 'ac-rev',
+                    })}},
+                })
+            self.assertEqual(prog_err.exception.code, 'link_unreadable')
+
+        # (c) FC-3: Corrupt http-state.json MUST refuse with authority_unreadable (never swallow to st=None)!
+        store_path.write_text('{corrupt-json', encoding='utf-8')
+        with patch.object(native, 'run', side_effect=_mock_run), \
+             patch.object(read_cache, 'cached_export_rows', return_value=task_rows), \
+             patch.object(reference_records, 'links', return_value={'items': []}):
+            with self.assertRaises(dispatch_pairing.PairingRefusal) as auth_err:
+                endpoint.execute(self.root, {
+                    'project': 'kittrial', 'actor': 'ac-bld', 'action': 'review',
+                    'args': ['kit-r21', '@attachment:f1'],
+                    'attachments': {'f1': {'flag': '--file', 'text': json.dumps({
+                        'schema_version': 1, 'operation': 'request-review', 'operation_id': 'op-r21-prog',
+                        'task': 'kit-r21', 'previous': 'cmt_r21_1', 'contribution': 'cmt_r21_1',
+                        'reviewer': 'ac-rev',
+                    })}},
+                })
+            self.assertEqual(auth_err.exception.code, 'authority_unreadable')
+
+    # --- r2-2 (r3): PM standing requires LIVE link; durable unlink retirement write errors propagate ---
+    def test_r2_2_non_live_program_pm_standing_refused_and_retire_write_error_propagates(self):
+        import dispatch_board
+        import dispatch_pairing
+        import endpoint
+        import http_auth
+        import native
+        import read_cache
+        import reference_records
+        import subprocess
+        from unittest.mock import patch
+
+        dep_file = self.root / 'deployment.private.json'
+        dep_file.write_text(json.dumps({
+            'password': 'test-pw', 'operators': ['host-op'], 'review_workflow_writes': True,
+        }), encoding='utf-8')
+        os.chmod(dep_file, 0o600)
+
+        # User usr_c... is coordinator in 'program' ONLY (not superuser, not operator, not owner of kittrial)
+        prog_coord_uid = 'usr_c000000000000099'
+        area_agent_id = 'agent_c000000000000088'
+        store_path = self.root / 'http-state.json'
+        st = http_auth.Store(store_path)
+        st.state['users'].update(self.auth_state['users'])
+        st.state['users'][prog_coord_uid] = {
+            'id': prog_coord_uid, 'username': 'progcoord', 'disabled': False, 'superuser': False,
+        }
+        st.state['memberships'].update({
+            'program': {
+                'usr_a000000000000001': 'owner',
+                prog_coord_uid: 'coordinator',
+            },
+            'kittrial': {
+                'usr_b000000000000001': 'owner',
+                prog_coord_uid: 'contributor',
+            },
+        })
+        st.state['agents'][area_agent_id] = {
+            'id': area_agent_id, 'owner': 'usr_b000000000000001',
+            'enabled': True, 'projects': ['kittrial'],
+            'coordinator_grants': {'kittrial': {'granted_by': 'usr_b000000000000001', 'at': '2026-12-09T09:00:00Z'}},
+        }
+        st.save()
+
+        # (a) FC-5: Endpoint-level check FIRST: with superseded link, prog_coord_uid MUST NOT get PM standing!
+        superseded_member = {
+            'key': 'program.member-of', 'state': 'superseded', 'accepted_at': '2026-12-09T09:00:00Z',
+            'accepted_by': 'usr_b000000000000001',
+            'record': {'statement': 'Program: program\nState: in'},
+        }
+        with patch.object(read_cache, 'cached_export_rows', return_value=[]), \
+             patch.object(reference_records, 'links', return_value={'items': [superseded_member]}):
+            dctx_sup = endpoint._resolve_dispatch_context(
+                self.root, self.area_dir, 'kittrial', 'progcoord',
+                authority_state=st.state, operators=['host-op'], uid=prog_coord_uid,
+            )
+            self.assertEqual(dctx_sup['link_state'], 'superseded')
+            self.assertFalse(dctx_sup['is_pm'], 'r2-2: endpoint must NOT grant PM standing on superseded link')
+
+        # Direct has_pm_standing checks: requires LIVE ('linked') link to count program coordinator grant!
+        self.assertTrue(dispatch_board.has_pm_standing(
+            actor='progcoord', user_id=prog_coord_uid, linked_program='program', link_state='linked',
+            area_project='kittrial', authority_state=st.state, operators=['host-op'],
+        ))
+        for non_live in ('superseded', 'one-sided', 'left', 'proposed'):
+            with self.subTest(non_live_pm_standing=non_live):
+                self.assertFalse(dispatch_board.has_pm_standing(
+                    actor='progcoord', user_id=prog_coord_uid, linked_program='program', link_state=non_live,
+                    area_project='kittrial', authority_state=st.state, operators=['host-op'],
+                ), 'r2-2: program coordinator grant must NOT count when link_state=%r' % (non_live,))
+        # Standalone area agent-coordinator MUST NOT get PM standing either!
+        self.assertFalse(dispatch_board.has_pm_standing(
+            actor=area_agent_id, user_id=None, linked_program=None, link_state=None,
+            area_project='kittrial', authority_state=st.state, operators=['host-op'],
+        ))
+
+        # (b) FC-4: Durable unlink retirement write error MUST propagate (never be swallowed)!
+        area_store = dispatch_board.HostDispatchStore(self.area_dir, 'kittrial')
+        snap = dispatch_board.empty_board('kittrial')
+        snap['unlinked'] = {
+            'schema_version': 1, 'kind': 'dispatch-unlink-v1', 'project': 'kittrial',
+            'program': 'program', 'decision_ref': 'decision:kittrial/dec-old@' + '1' * 64,
+            'program_revision_at_unlink': 1, 'reason': 'prior unlink',
+            'unlinked_by': 'usr_b000000000000001', 'unlinked_at': '2026-12-09T11:00:00Z',
+        }
+        area_store.write_snapshot_and_journal(snap, snap['unlinked'])
+
+        relinked_member = {
+            'key': 'program.member-of', 'state': 'accepted', 'accepted_at': '2026-12-09T12:00:00Z',
+            'accepted_by': 'usr_b000000000000001',
+            'record': {'revision': 1, 'statement': 'Program: program\nState: in',
+                       'authority': {'type': 'decision', 'id': 'dec-1'}, 'acceptance_state': 'accepted'},
+        }
+        relinked_prog = {
+            'key': 'program.area.kittrial', 'state': 'accepted', 'accepted_at': '2026-12-09T12:00:00Z',
+            'accepted_by': 'usr_a000000000000001',
+            'record': {'revision': 1, 'statement': 'Area: kittrial\nState: in',
+                       'authority': {'type': 'decision', 'id': 'dec-1'}, 'acceptance_state': 'accepted'},
+        }
+
+        def _relinked_links(rows, ops=None):
+            if rows and rows[0].get('id') == 'prog-marker':
+                return {'items': [relinked_prog]}
+            return {'items': [relinked_member]}
+
+        def _fake_export(root, ppath, run_fn, proj_name):
+            return [{'id': 'prog-marker'}] if proj_name == 'program' else [{'id': 'area-marker'}]
+
+        def _fail_retire_write(*a, **kw):
+            raise OSError('disk full during unlink retirement')
+
+        with patch.object(read_cache, 'cached_export_rows', side_effect=_fake_export), \
+             patch.object(reference_records, 'links', side_effect=_relinked_links), \
+             patch.object(dispatch_board.HostDispatchStore, 'write_snapshot_and_journal', side_effect=_fail_retire_write):
+            with self.assertRaises(OSError) as ret_err:
+                endpoint._resolve_dispatch_context(
+                    self.root, self.area_dir, 'kittrial', 'host-op',
+                    authority_state=st.state, operators=['host-op'],
+                )
+            self.assertIn('disk full during unlink retirement', str(ret_err.exception))
+
+    # --- r2-3 (r3): unknown task labels refuse; partial-commit sets nothing_done=False consistently ---
+    def test_r2_3_unknown_task_labels_refuse_and_partial_commit_consistent_both_backends(self):
+        import dispatch_board
+        import dispatch_pairing
+        import endpoint
+        import http_auth
+        import http_service
+        import native
+        import read_cache
+        import reference_records
+        import subprocess
+        from unittest.mock import patch
+
+        dep_file = self.root / 'deployment.private.json'
+        dep_file.write_text(json.dumps({
+            'password': 'test-pw', 'operators': ['host-op'], 'review_workflow_writes': True,
+        }), encoding='utf-8')
+        os.chmod(dep_file, 0o600)
+
+        store_path = self.root / 'http-state.json'
+        st = http_auth.Store(store_path)
+        st.state['users'].update(self.auth_state['users'])
+        st.state['memberships'].update(self.auth_state['memberships'])
+        st.save()
+
+        area_store = dispatch_board.HostDispatchStore(self.area_dir, 'kittrial')
+        prog_store = dispatch_board.HostDispatchStore(self.program_dir, 'program')
+        _register_standard_lanes(area_store, prog_store)
+
+        # (a) FC-7: Direct is_task_security(native_labels=None) refuses fail-closed
+        with self.assertRaises(dispatch_pairing.PairingRefusal) as sec_unk:
+            dispatch_pairing.is_task_security(task_id='kit-unk', native_labels=None)
+        self.assertEqual(sec_unk.exception.code, 'labels_unreadable')
+
+        # Host endpoint dispatch-board enqueue with failing native `show` MUST refuse (not treat labels as ())!
+        linked_member = {
+            'key': 'program.member-of', 'state': 'accepted', 'accepted_at': '2026-12-09T09:00:00Z',
+            'accepted_by': 'usr_d000000000000001',
+            'record': {'revision': 1, 'statement': 'Program: program\nState: in',
+                       'authority': {'type': 'decision', 'id': 'dec-1'}, 'acceptance_state': 'accepted'},
+        }
+        linked_prog = {
+            'key': 'program.area.kittrial', 'state': 'accepted', 'accepted_at': '2026-12-09T09:00:00Z',
+            'accepted_by': 'usr_d000000000000001',
+            'record': {'revision': 1, 'statement': 'Area: kittrial\nState: in',
+                       'authority': {'type': 'decision', 'id': 'dec-1'}, 'acceptance_state': 'accepted'},
+        }
+
+        def _linked_links(rows, ops=None):
+            return {'items': [linked_prog]} if (rows and rows[0].get('id') == 'prog-marker') else {'items': [linked_member]}
+
+        def _fake_export(root, ppath, run_fn, proj_name):
+            return [{'id': 'prog-marker'}] if proj_name == 'program' else [{'id': 'area-marker'}]
+
+        def _failing_show(argv, env=None):
+            raise RuntimeError('bd show failed: tracker unreachable')
+
+        with patch.object(read_cache, 'cached_export_rows', side_effect=_fake_export), \
+             patch.object(reference_records, 'links', side_effect=_linked_links), \
+             patch.object(native, 'run', side_effect=_failing_show):
+            with self.assertRaises(dispatch_pairing.PairingRefusal) as lbl_err:
+                endpoint.execute(self.root, {
+                    'project': 'kittrial', 'actor': 'host-op', 'action': 'dispatch-board',
+                    'args': ['enqueue'],
+                    'body': {
+                        'lane_id': 'codexrev', 'expected_revision': 0,
+                        'entry': {'entry_id': 'q-unk-1', 'area': 'kittrial', 'item': 'kit-unk',
+                                  'round': 'r1', 'role': 'build', 'security': False},
+                    },
+                })
+            self.assertEqual(lbl_err.exception.code, 'labels_unreadable')
+            self.assertEqual(lbl_err.exception.status, 503)
+
+        # (b) FC-8: InProcessBackend partial-commit PairingRefusal AND OSError MUST set nothing_done=False!
+        svc = http_service.Service(http_auth.Store(self.tmp / 'r23-http.json'))
+        svc.state['projects']['kittrial'] = {'id': 'kittrial', 'name': 'kittrial'}
+        svc.state['projects']['program'] = {'id': 'program', 'name': 'program'}
+        svc.state['users'].update(self.auth_state['users'])
+        svc.state['memberships'].update(self.auth_state['memberships'])
+        svc.state['program_links'] = {'kittrial': {'program': 'program', 'link_state': 'linked'}}
+        inproc = http_service.InProcessBackend(svc)
+        in_area = inproc._dispatch_store('kittrial', writable=True)
+        in_prog = inproc._dispatch_store('program', writable=True)
+        _register_standard_lanes(in_area, in_prog)
+
+        pm_principal = http_service.Principal('usr_a000000000000001', 'pm', False, 'session', 'pm-actor')
+        handler = object.__new__(http_service.ApiHandler)
+        handler.service = svc
+        handler.backend = inproc
+        handler._project = lambda ctx, cap: None
+        handler._lanes_actor = lambda p: p.actor
+
+        # Case 1: PairingRefusal (CAS conflict) in Step 2 AFTER Step 1 area sticky_security latch committed!
+        ctx_cas = type('Ctx', (), {'params': {'pid': 'kittrial', 'op': 'enqueue'}, 'principal': pm_principal, 'query': {}})()
+        handler._json_body = lambda _c: {
+            'lane_id': 'codexrev', 'expected_revision': 999,
+            'entry': {'entry_id': 'q-part-1', 'area': 'kittrial', 'item': 'kit-part-cas',
+                      'round': 'r1', 'role': 'build', 'security': True},
+        }
+        with self.assertRaises(http_auth.HttpError) as web_part_pr:
+            handler.project_dispatch_write(ctx_cas)
+        self.assertFalse(getattr(web_part_pr.exception, 'nothing_done', True),
+                         'r2-3: partial-commit PairingRefusal MUST NOT set nothing_done=True')
+        self.assertTrue(getattr(web_part_pr.exception, 'partial_commit', False))
+        self.assertEqual(web_part_pr.exception.code, 'partial_commit')
+        self.assertIn('COMMITTED', str(web_part_pr.exception))
+        self.assertIn('FAILED', str(web_part_pr.exception))
+        self.assertTrue(in_area.read_raw()['sticky_security']['kit-part-cas']['security'])
+
+        # Case 2: OSError in Step 2 AFTER Step 1 area latch committed on InProcessBackend
+        orig_dict_write = dispatch_board.DictDispatchStore.write_snapshot_and_journal
+        def _fail_prog_dict(store_self, s, ev):
+            if store_self.project_id == 'program':
+                raise OSError('inproc program store I/O error')
+            return orig_dict_write(store_self, s, ev)
+
+        ctx_io = type('Ctx', (), {'params': {'pid': 'kittrial', 'op': 'enqueue'}, 'principal': pm_principal, 'query': {}})()
+        handler._json_body = lambda _c: {
+            'lane_id': 'codexrev', 'expected_revision': 0,
+            'entry': {'entry_id': 'q-part-2', 'area': 'kittrial', 'item': 'kit-part-io',
+                      'round': 'r1', 'role': 'build', 'security': True},
+        }
+        with patch.object(dispatch_board.DictDispatchStore, 'write_snapshot_and_journal', _fail_prog_dict):
+            with self.assertRaises(http_auth.HttpError) as web_part_io:
+                handler.project_dispatch_write(ctx_io)
+        self.assertFalse(getattr(web_part_io.exception, 'nothing_done', True))
+        self.assertTrue(getattr(web_part_io.exception, 'partial_commit', False))
+        self.assertEqual(web_part_io.exception.code, 'partial_commit')
+        self.assertEqual(web_part_io.exception.status, 503)
+        self.assertIn('COMMITTED', str(web_part_io.exception))
+        self.assertIn('FAILED', str(web_part_io.exception))
+
+        # Case 3: EndpointBackend._checked reports the same partial_commit / nothing_done=False!
+        reply_partial = {
+            'returncode': 2, 'stdout': '',
+            'stderr': 'Partial commit: step 1 (area sticky_security latch for kit-1 in kittrial) COMMITTED; step 2 (program enqueue write on program) FAILED: program write failed\n',
+        }
+        with self.assertRaises(http_auth.HttpError) as ep_part:
+            http_service.EndpointBackend._checked(reply_partial, action='dispatch-board')
+        self.assertFalse(getattr(ep_part.exception, 'nothing_done', True))
+        self.assertTrue(getattr(ep_part.exception, 'partial_commit', False))
+        self.assertEqual(ep_part.exception.code, 'partial_commit')
+        self.assertIn('COMMITTED', str(ep_part.exception))
+
+    # --- r2-4 (r3): production-constructed InProcessBackend journal wiring & recoverable consumption ---
+    def test_r2_4_production_inprocess_journal_wiring_and_recoverable_override_consumption(self):
+        import argparse
+        import dispatch_board
+        import dispatch_pairing
+        import http_auth
+        import http_service
+        from unittest.mock import patch
+
+        # (a) FC-6: Construct InProcessBackend the PRODUCTION way via build_backend(service, args) — NO test attr hack!
+        svc = http_service.Service(http_auth.Store(self.root / 'http-state.json'))
+        svc.state['projects']['kittrial'] = {'id': 'kittrial', 'name': 'kittrial'}
+        svc.state['projects']['program'] = {'id': 'program', 'name': 'program'}
+        svc.state['users'].update(self.auth_state['users'])
+        svc.state['memberships'].update(self.auth_state['memberships'])
+        svc.state['program_links'] = {'kittrial': {'program': 'program', 'link_state': 'linked'}}
+        args = argparse.Namespace(backend='inprocess', root=str(self.root), actor_namespace='http')
+        inproc = http_service.build_backend(svc, args)
+        # Also verify bare InProcessBackend(svc) derives trusted journal root from service.store.path.parent!
+        inproc_default = http_service.InProcessBackend(svc)
+        self.assertEqual(getattr(inproc, 'decision_journal_root', None), self.root,
+                         'r2-4: build_backend(inprocess) must wire trusted decision_journal_root at construction')
+        self.assertEqual(getattr(inproc_default, 'decision_journal_root', None), self.root,
+                         'r2-4: InProcessBackend(service) must wire trusted decision_journal_root from service.store.path')
+
+        in_area = inproc._dispatch_store('kittrial', writable=True)
+        in_prog = inproc._dispatch_store('program', writable=True)
+        _register_standard_lanes(in_area, in_prog)
+
+        pm_principal = http_service.Principal('usr_a000000000000001', 'pm', False, 'session', 'pm-actor')
+        bld_principal = http_service.Principal('usr_e000000000000003', 'agyneon', False, 'agent', 'agyneon-actor')
+        t_rec = inproc._task_create(pm_principal, 'kittrial', {'title': 'r2-4 task'})
+        tid = t_rec['id']
+        inproc.state['tasks'][tid]['assignee'] = 'agyneon-actor'
+        commit_sha = 'f' * 40
+        cid = inproc._review_add(bld_principal, 'kittrial', {
+            'task_id': tid, 'operation': 'contribute', 'operation_id': 'op-r24-c1',
+            'commit': commit_sha, 'base_commit': BASE_SHA, 'bundle_sha256': BUNDLE_SHA, 'summary': 'r2-4 build',
+        })['contribution']['id']
+
+        ov_desc = 'Override-pairing: project=kittrial task=%s target=%s lane=agyrev rule=same-vendor\nReason: r2-4 prod journal test' % (tid, cid)
+        dec_row, _, dec_ref = _make_attested_decision(
+            self.program_dir, 'program', 'dec-r24-prod', ov_desc,
+            author_id='usr_a000000000000001', state=self.auth_state,
+        )
+        inproc.state.setdefault('tasks', {})['dec-r24-prod'] = dict(dec_row, project_id='program')
+
+        handler = object.__new__(http_service.ApiHandler)
+        handler.service = svc
+        handler.backend = inproc
+        handler._project = lambda ctx, cap: None
+        handler._lanes_actor = lambda p: p.actor
+
+        # (b) FC-9: Shared enqueue with valid override when Step 2 (program write) FAILS:
+        # Step 1 MUST already persist consumption in area_store under area_lock, report partial commit,
+        # REJECT a conflicting stage operation_id, and RECOVER on exact retry!
+        orig_dict_write = dispatch_board.DictDispatchStore.write_snapshot_and_journal
+        fail_prog_once = [True]
+
+        def _flaky_prog_write(store_self, s, ev):
+            if store_self.project_id == 'program' and fail_prog_once[0]:
+                fail_prog_once[0] = False
+                raise OSError('transient program write failure')
+            return orig_dict_write(store_self, s, ev)
+
+        ctx_enq = type('Ctx', (), {'params': {'pid': 'kittrial', 'op': 'enqueue'}, 'principal': pm_principal, 'query': {}})()
+        enq_payload = {
+            'lane_id': 'agyrev', 'expected_revision': 0,
+            'entry': {'entry_id': 'q-r24-1', 'area': 'kittrial', 'item': tid, 'round': 'r1',
+                      'role': 'review', 'security': False, 'contribution_id': cid, 'commit': commit_sha,
+                      'override_decision_id': dec_ref},
+        }
+        handler._json_body = lambda _c: enq_payload
+        with patch.object(dispatch_board.DictDispatchStore, 'write_snapshot_and_journal', _flaky_prog_write):
+            with self.assertRaises(http_auth.HttpError) as part_ov_err:
+                handler.project_dispatch_write(ctx_enq)
+        self.assertFalse(getattr(part_ov_err.exception, 'nothing_done', True))
+        self.assertTrue(getattr(part_ov_err.exception, 'partial_commit', False))
+        self.assertIn('COMMITTED', str(part_ov_err.exception))
+        # Step 1 persisted consumption BEFORE Step 2 failed!
+        consumed_after_fail = in_area.read_raw()['consumed_overrides'].get(dec_ref)
+        self.assertIsNotNone(consumed_after_fail)
+        self.assertEqual(consumed_after_fail['stages'].get('enqueue'), 'enqueue-q-r24-1')
+
+        # Conflicting enqueue with a DIFFERENT entry_id / operation_id MUST be rejected under area lock!
+        ctx_conflict = type('Ctx', (), {'params': {'pid': 'kittrial', 'op': 'enqueue'}, 'principal': pm_principal, 'query': {}})()
+        handler._json_body = lambda _c: {
+            'lane_id': 'agyrev', 'expected_revision': 0,
+            'entry': {'entry_id': 'q-r24-CONFLICT', 'area': 'kittrial', 'item': tid, 'round': 'r1',
+                      'role': 'review', 'security': False, 'contribution_id': cid, 'commit': commit_sha,
+                      'override_decision_id': dec_ref},
+        }
+        with self.assertRaises(http_auth.HttpError) as conf_err:
+            handler.project_dispatch_write(ctx_conflict)
+        self.assertEqual(conf_err.exception.status, 409)
+        self.assertIn('already consumed', str(conf_err.exception).lower())
+
+        # Direct conflicting stage ID call to record_override_consumption MUST refuse (never overwrite)!
+        with self.assertRaises(dispatch_pairing.PairingRefusal) as merge_conf:
+            dispatch_board.record_override_consumption(
+                in_area,
+                {'decision_ref': dec_ref, 'project': 'kittrial', 'task_id': tid, 'target': cid,
+                 'lane': 'agyrev', 'rule': 'same-vendor', 'stage': 'enqueue', 'operation_id': 'enqueue-DIFFERENT'},
+                caller='usr_a000000000000001', now='2026-12-09T12:05:00Z',
+            )
+        self.assertEqual(merge_conf.exception.code, 'override_refused')
+        self.assertEqual(in_area.read_raw()['consumed_overrides'][dec_ref]['stages']['enqueue'], 'enqueue-q-r24-1')
+
+        # Exact retry with the SAME entry_id ('q-r24-1') RECOVERS cleanly and commits the program queue!
+        handler._json_body = lambda _c: enq_payload
+        st_retry, res_retry = handler.project_dispatch_write(ctx_enq)
+        self.assertEqual(st_retry, 200)
+        self.assertEqual(res_retry['entry']['entry_id'], 'q-r24-1')
+        self.assertEqual(len(in_prog.read_raw()['queues']['agyrev']['queue']), 1)
+
+        # (c) FC-6 error-injection: symlinked .decision-attests journal MUST fail closed (decision_unreadable)
+        bad_proj = self.projects / 'badprog'
+        bad_proj.mkdir(exist_ok=True)
+        sym_dir = bad_proj / '.decision-attests'
+        sym_dir.symlink_to(self.tmp)
+        loader = inproc._dispatch_decision_loader()
+        inproc.state['tasks']['dec-sym'] = dict(dec_row, id='dec-sym', project_id='badprog')
+        with self.assertRaises(dispatch_pairing.PairingRefusal) as sym_err:
+            loader('badprog', 'dec-sym')
+        self.assertEqual(sym_err.exception.code, 'decision_unreadable')
+
+        # And endpoint.py's _decision_loader MUST fail closed (decision_unreadable) when native `show` fails!
+        import endpoint
+        import native
+        import read_cache
+        import reference_records
+        dep_file = self.root / 'deployment.private.json'
+        dep_file.write_text(json.dumps({'password': 'test-pw', 'operators': ['host-op']}), encoding='utf-8')
+        os.chmod(dep_file, 0o600)
+        with patch.object(read_cache, 'cached_export_rows', return_value=[]), \
+             patch.object(reference_records, 'links', return_value={'items': []}):
+            ep_ctx = endpoint._resolve_dispatch_context(
+                self.root, self.area_dir, 'kittrial', 'host-op',
+                authority_state=self.auth_state, operators=['host-op'],
+            )
+        with patch.object(native, 'run', side_effect=RuntimeError('bd show decision failed')):
+            with self.assertRaises(dispatch_pairing.PairingRefusal) as ep_dec_err:
+                ep_ctx['decision_loader']('program', 'dec-r24-prod')
+        self.assertEqual(ep_dec_err.exception.code, 'decision_unreadable')
+
+    # --- r2-0 (r3): additional fail-closed sites (C5 bd task-id extraction, read_board corrupt area, approve bad override) ---
+    def test_r2_0_additional_fail_closed_sites_bd_latch_and_read_board(self):
+        import dispatch_board
+        import dispatch_pairing
+
+        area_store = dispatch_board.HostDispatchStore(self.area_dir, 'kittrial')
+        prog_store = dispatch_board.HostDispatchStore(self.program_dir, 'program')
+        _register_standard_lanes(area_store, prog_store)
+
+        # (a) FC-10a: latch_sticky_security_after_bd on active board with unparseable `bd create` stdout MUST fail closed!
+        with self.assertRaises(dispatch_pairing.PairingRefusal) as bd_err:
+            dispatch_board.latch_sticky_security_after_bd(
+                self.area_dir, 'kittrial', ['create', 'sec task', '--labels', 'security', '--json'],
+                'not-valid-json-output', actor='host-op', program_store=prog_store, link_state='linked',
+            )
+        self.assertEqual(bd_err.exception.code, 'latch_failed')
+        self.assertTrue(getattr(bd_err.exception, 'partial_commit', False))
+
+        # (b) FC-10b: read_board MUST NOT silently skip a corrupt readable_area_store!
+        bad_area_dir = self.root / 'projects' / 'corrupt_area'
+        (bad_area_dir / '.beads').mkdir(parents=True, exist_ok=True)
+        (bad_area_dir / '.dispatch-board.json').write_text('{corrupt', encoding='utf-8')
+        bad_area_store = dispatch_board.HostDispatchStore(bad_area_dir, 'corrupt_area')
+        with self.assertRaises(dispatch_pairing.PairingRefusal) as rb_err:
+            dispatch_board.read_board(
+                prog_store, project_id='program', lanes_payload={'items': []}, scope='all',
+                readable_area_stores={'corrupt_area': bad_area_store},
+            )
+        self.assertEqual(rb_err.exception.code, 'corrupt_registry')
+
+        # (c) FC-10c: malformed Override-pairing line on an attested decision at approve MUST refuse!
+        commit_sha = 'd' * 40
+        key = dispatch_pairing.attribution_key('kittrial', 'kit-bad-ov', 'c1', commit_sha)
+        area_snap = area_store.read_raw()
+        area_snap['build_attributions'][key] = {'builder_vendor': 'anthropic', 'builder_lane': 'hkbuild'}
+        dec_row, _, dec_ref = _make_attested_decision(
+            self.program_dir, 'program', 'dec-bad-line',
+            'Override-pairing: malformed-no-kv-pairs\nReason: bad syntax',
+            author_id='usr_a000000000000001', state=self.auth_state,
+        )
+        with self.assertRaises(dispatch_pairing.PairingRefusal) as bad_ov:
+            dispatch_pairing.check_pairing(
+                stage='approve', project='kittrial', task_id='kit-bad-ov',
+                area_board=area_snap, program_board=prog_store.read_raw(), link_state='linked',
+                linked_program='program', contribution_id='c1', commit=commit_sha,
+                builder_actor='hkbuild', approver_actor='host-op',
+                standing_recommendations=[{'author': 'hkbuild', 'contribution': 'c1', 'commit': commit_sha,
+                                           'reviewer_lane': 'hkbuild', 'reviewer_vendor': 'anthropic'}],
+                override_decision_id=dec_ref, operation_id='app-bad-ov', caller_is_pm=True,
+                decision_loader=lambda dp, di: (dec_row, self.program_dir),
+                authority_state=self.auth_state, operators=['host-op'],
+            )
+        self.assertEqual(bad_ov.exception.code, 'override_refused')
+
+    # --- r2-6 (r3): dispatch-seed verifies BOTH destinations before reporting reconciliation ---
+    def test_r2_6_seed_reconcile_verifies_both_program_and_area_after_area_only_restore(self):
+        import admin
+        import dispatch_board
+        import shutil
+
+        seed_file = self.tmp / 'seed-r26.txt'
+        seed_file.write_text(SEED_FIXTURE, encoding='utf-8')
+
+        # 1. Initial seed populates BOTH program (4 shared lanes) and kittrial area board
+        res1 = admin.dispatch_seed(
+            self.root, 'kittrial', actor='host-op', seed_file=seed_file,
+            program='program', dry_run=False, operators=['host-op'], now='2026-12-09T22:40:00Z',
+        )
+        self.assertFalse(res1['reconciled'])
+        prog_store = dispatch_board.HostDispatchStore(self.program_dir, 'program')
+        area_store = dispatch_board.HostDispatchStore(self.area_dir, 'kittrial')
+        self.assertTrue(prog_store.exists())
+        self.assertTrue(area_store.exists())
+        initial_shared_lanes = sorted(prog_store.read_raw()['lanes'].keys())
+        self.assertEqual(len(initial_shared_lanes), 4)
+
+        # 2. Simulate area-only restore: remove program board while kittrial area keeps matching seed_digest!
+        (self.program_dir / '.dispatch-board.json').unlink()
+        if (self.program_dir / '.dispatch-board').exists():
+            shutil.rmtree(self.program_dir / '.dispatch-board')
+        self.assertFalse(prog_store.exists())
+        self.assertTrue(area_store.exists())
+
+        # 3. Retry seed: MUST NOT return reconciled=True with program board still absent;
+        # MUST repopulate program board and return reconciled=False!
+        res2 = admin.dispatch_seed(
+            self.root, 'kittrial', actor='host-op', seed_file=seed_file,
+            program='program', dry_run=False, operators=['host-op'], now='2026-12-09T22:41:00Z',
+        )
+        self.assertFalse(res2['reconciled'], 'r2-6: must NOT report reconciled=True while program board was absent')
+        self.assertTrue(prog_store.exists(), 'r2-6: retry after area-only restore must repopulate program board')
+        self.assertEqual(sorted(prog_store.read_raw()['lanes'].keys()), initial_shared_lanes)
+
+        # 4. Subsequent retry once BOTH destinations exist and match -> NOW returns reconciled=True!
+        res3 = admin.dispatch_seed(
+            self.root, 'kittrial', actor='host-op', seed_file=seed_file,
+            program='program', dry_run=False, operators=['host-op'], now='2026-12-09T22:42:00Z',
+        )
+        self.assertTrue(res3['reconciled'])
+
 
 if __name__ == '__main__':
     unittest.main()
