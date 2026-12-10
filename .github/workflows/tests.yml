@@ -30,9 +30,20 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -X utf8 tests/run_ci.py
+  clock-shift:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.10'
+      - run: python -X utf8 tools/clock_shift_run.py --days 30 --tier fast --portable --module-timeout 240 --total-budget 600
   release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: unit
+    needs: [unit, clock-shift]
     runs-on: ubuntu-latest
     permissions:
       contents: write

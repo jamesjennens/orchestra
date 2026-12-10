@@ -1,0 +1,645 @@
+{
+  "schema_version": 1,
+  "fast": [
+    {
+      "module": "tests.test_waits",
+      "covers": [
+        "waits.py",
+        "work.py"
+      ],
+      "timeout_seconds": 240
+    },
+    {
+      "module": "tests.test_wait_snooze",
+      "covers": [
+        "wait_snooze.py",
+        "endpoint.py"
+      ],
+      "timeout_seconds": 240
+    },
+    {
+      "module": "tests.test_waiting_lane_questions",
+      "covers": [
+        "waiting.py"
+      ],
+      "timeout_seconds": 240
+    },
+    {
+      "module": "tests.test_wait_backoff",
+      "covers": [
+        "waiting.py",
+        "client.py"
+      ],
+      "timeout_seconds": 240
+    },
+    {
+      "module": "tests.test_client_local_waits_588",
+      "covers": [
+        "client.py"
+      ],
+      "timeout_seconds": 240
+    },
+    {
+      "module": "tests.test_work_checkpoint_wait",
+      "covers": [
+        "waiting.py"
+      ],
+      "timeout_seconds": 240
+    },
+    {
+      "module": "tests.test_lanes",
+      "covers": [
+        "lanes.py"
+      ],
+      "timeout_seconds": 240
+    },
+    {
+      "module": "tests.test_lane_state",
+      "covers": [
+        "lanes.py",
+        "briefing.py"
+      ],
+      "timeout_seconds": 240
+    },
+    {
+      "module": "tests.test_briefing",
+      "covers": [
+        "briefing.py"
+      ],
+      "timeout_seconds": 240
+    },
+    {
+      "module": "tests.test_work_queue",
+      "covers": [
+        "work.py"
+      ],
+      "timeout_seconds": 240
+    },
+    {
+      "module": "tests.test_client_host_note",
+      "covers": [
+        "host_notes.py"
+      ],
+      "timeout_seconds": 240
+    },
+    {
+      "module": "tests.test_sessions",
+      "covers": [],
+      "timeout_seconds": 240,
+      "note": "sessions.py is stamp_only_wall_clock; kept in fast as cheap sanity coverage"
+    },
+    {
+      "module": "tests.test_credential_store",
+      "covers": [
+        "http_auth.py"
+      ],
+      "timeout_seconds": 240
+    },
+    {
+      "module": "tests.test_authority_audit_check",
+      "covers": [
+        "http_authority.py"
+      ],
+      "timeout_seconds": 240,
+      "note": "also exercises tools/authority_audit_check.py (formatter_only)"
+    },
+    {
+      "module": "tests.test_requirement_terminal",
+      "covers": [
+        "requirement_terminal.py"
+      ],
+      "timeout_seconds": 240
+    },
+    {
+      "module": "tests.test_review_workflow",
+      "covers": [
+        "review_standards.py"
+      ],
+      "timeout_seconds": 240
+    },
+    {
+      "module": "tests.test_review_rounds",
+      "covers": [
+        "review_standards.py"
+      ],
+      "timeout_seconds": 240
+    },
+    {
+      "module": "tests.test_review_state",
+      "covers": [
+        "review_standards.py"
+      ],
+      "timeout_seconds": 240
+    },
+    {
+      "module": "tests.test_requirement_governance",
+      "covers": [
+        "requirement_governance.py"
+      ],
+      "timeout_seconds": 240
+    },
+    {
+      "module": "tests.test_reference_records",
+      "covers": [
+        "reference_records.py"
+      ],
+      "timeout_seconds": 240
+    },
+    {
+      "module": "tests.test_interfaces",
+      "covers": [
+        "interface_records.py"
+      ],
+      "timeout_seconds": 240
+    },
+    {
+      "module": "tests.test_lifecycle_d2_audit",
+      "covers": [
+        "lifecycle_audit.py"
+      ],
+      "timeout_seconds": 240
+    },
+    {
+      "module": "tests.test_capability_misses",
+      "covers": [
+        "capability_misses.py"
+      ],
+      "timeout_seconds": 240
+    },
+    {
+      "module": "tests.test_trace_read",
+      "covers": [
+        "trace_read.py"
+      ],
+      "timeout_seconds": 240
+    },
+    {
+      "module": "tests.test_agent_prompts",
+      "covers": [
+        "agent_prompts.py"
+      ],
+      "timeout_seconds": 240
+    },
+    {
+      "module": "tests.test_nudge_supervisor",
+      "covers": [
+        "tools/nudge/supervisor.py"
+      ],
+      "timeout_seconds": 240
+    },
+    {
+      "module": "tests.test_read_cache",
+      "covers": [
+        "read_cache.py"
+      ],
+      "timeout_seconds": 240
+    },
+    {
+      "module": "tests.test_office_listener",
+      "covers": [
+        "office_service.py"
+      ],
+      "timeout_seconds": 240
+    },
+    {
+      "module": "tests.test_atomic_temporary_sweep",
+      "covers": [
+        "coordination.py"
+      ],
+      "timeout_seconds": 240
+    },
+    {
+      "module": "tests.test_task_files_ops",
+      "covers": [
+        "task_files.py"
+      ],
+      "timeout_seconds": 240
+    },
+    {
+      "module": "tests.test_ssh_forced_command",
+      "covers": [],
+      "timeout_seconds": 240,
+      "note": "launches no -E child (:421 only asserts a constant); kept in shifted fast tier"
+    }
+  ],
+  "extended": [
+    {
+      "module": "tests.test_lanes_scope",
+      "covers": [
+        "lanes.py"
+      ],
+      "timeout_seconds": 600
+    },
+    {
+      "module": "tests.test_web_waiting",
+      "covers": [
+        "waits.py"
+      ],
+      "timeout_seconds": 600
+    },
+    {
+      "module": "tests.test_web_lanes",
+      "covers": [
+        "lanes.py"
+      ],
+      "timeout_seconds": 600
+    },
+    {
+      "module": "tests.test_blocking_wait",
+      "covers": [
+        "waiting.py"
+      ],
+      "timeout_seconds": 600
+    },
+    {
+      "module": "tests.test_coordinator_blocking_wait",
+      "covers": [
+        "waiting.py"
+      ],
+      "timeout_seconds": 600
+    },
+    {
+      "module": "tests.test_coordinator_http_wait",
+      "covers": [
+        "waiting.py"
+      ],
+      "timeout_seconds": 600
+    },
+    {
+      "module": "tests.test_standalone_client_wait",
+      "covers": [
+        "client.py"
+      ],
+      "timeout_seconds": 600
+    },
+    {
+      "module": "tests.test_finding_work",
+      "covers": [
+        "waits.py",
+        "work.py"
+      ],
+      "timeout_seconds": 600
+    },
+    {
+      "module": "tests.test_waits_real_bd",
+      "covers": [
+        "waits.py",
+        "endpoint.py"
+      ],
+      "timeout_seconds": 600
+    },
+    {
+      "module": "tests.test_lanes_real_bd",
+      "covers": [
+        "lanes.py"
+      ],
+      "timeout_seconds": 600
+    },
+    {
+      "module": "tests.test_checkpoint_wait_real_bd",
+      "covers": [
+        "waiting.py"
+      ],
+      "timeout_seconds": 600
+    },
+    {
+      "module": "tests.test_coordinator_notes",
+      "covers": [
+        "host_notes.py"
+      ],
+      "timeout_seconds": 600
+    },
+    {
+      "module": "tests.test_member_notes",
+      "covers": [
+        "host_notes.py"
+      ],
+      "timeout_seconds": 600
+    },
+    {
+      "module": "tests.test_handover_note",
+      "covers": [
+        "host_notes.py"
+      ],
+      "timeout_seconds": 600
+    },
+    {
+      "module": "tests.test_host_coordinator_notes",
+      "covers": [
+        "host_notes.py"
+      ],
+      "timeout_seconds": 600
+    },
+    {
+      "module": "tests.test_http_auth",
+      "covers": [
+        "http_auth.py",
+        "http_authority.py"
+      ],
+      "timeout_seconds": 600
+    },
+    {
+      "module": "tests.test_agent_credential_lifetime",
+      "covers": [
+        "http_auth.py",
+        "http_authority.py"
+      ],
+      "timeout_seconds": 600
+    },
+    {
+      "module": "tests.test_agent_credential_extension",
+      "covers": [
+        "http_auth.py"
+      ],
+      "timeout_seconds": 600
+    },
+    {
+      "module": "tests.test_agent_credential_followups_294",
+      "covers": [
+        "http_auth.py"
+      ],
+      "timeout_seconds": 600
+    },
+    {
+      "module": "tests.test_agent_credential_followups_294_r2",
+      "covers": [
+        "http_auth.py"
+      ],
+      "timeout_seconds": 600
+    },
+    {
+      "module": "tests.test_http_session_limits",
+      "covers": [
+        "http_auth.py"
+      ],
+      "timeout_seconds": 600
+    },
+    {
+      "module": "tests.test_invites",
+      "covers": [
+        "invites.py"
+      ],
+      "timeout_seconds": 600
+    },
+    {
+      "module": "tests.test_invites_581",
+      "covers": [
+        "invites.py"
+      ],
+      "timeout_seconds": 600
+    },
+    {
+      "module": "tests.test_web_invites_581",
+      "covers": [
+        "invites.py"
+      ],
+      "timeout_seconds": 600
+    },
+    {
+      "module": "tests.test_server_time",
+      "covers": [
+        "http_authority.py"
+      ],
+      "timeout_seconds": 600
+    },
+    {
+      "module": "tests.test_http_requirement_terminal",
+      "covers": [
+        "requirement_terminal.py"
+      ],
+      "timeout_seconds": 600
+    },
+    {
+      "module": "tests.test_office_service",
+      "covers": [
+        "office_service.py"
+      ],
+      "timeout_seconds": 600
+    },
+    {
+      "module": "tests.test_agent_lifetime_real_bd",
+      "covers": [
+        "http_auth.py"
+      ],
+      "timeout_seconds": 600
+    },
+    {
+      "module": "tests.test_http_session_limits_real_bd",
+      "covers": [
+        "http_auth.py"
+      ],
+      "timeout_seconds": 600
+    },
+    {
+      "module": "tests.test_reference_attestation",
+      "covers": [
+        "reference_records.py"
+      ],
+      "timeout_seconds": 600
+    },
+    {
+      "module": "tests.test_reference_decision",
+      "covers": [
+        "reference_records.py"
+      ],
+      "timeout_seconds": 600
+    },
+    {
+      "module": "tests.test_reference_lookup",
+      "covers": [
+        "reference_records.py"
+      ],
+      "timeout_seconds": 600
+    },
+    {
+      "module": "tests.test_reference_wiring",
+      "covers": [
+        "reference_records.py"
+      ],
+      "timeout_seconds": 600
+    },
+    {
+      "module": "tests.test_interface_verification",
+      "covers": [
+        "interface_records.py"
+      ],
+      "timeout_seconds": 600
+    },
+    {
+      "module": "tests.test_review_standards",
+      "covers": [
+        "review_standards.py"
+      ],
+      "timeout_seconds": 600
+    },
+    {
+      "module": "tests.test_review_attention",
+      "covers": [
+        "review_standards.py",
+        "proposal_records.py"
+      ],
+      "timeout_seconds": 600
+    },
+    {
+      "module": "tests.test_review_verification_holds",
+      "covers": [
+        "review_standards.py"
+      ],
+      "timeout_seconds": 600
+    },
+    {
+      "module": "tests.test_owner_facts",
+      "covers": [
+        "owner_facts.py"
+      ],
+      "timeout_seconds": 600
+    },
+    {
+      "module": "tests.test_owner_facts_boundary",
+      "covers": [
+        "owner_facts.py"
+      ],
+      "timeout_seconds": 600
+    },
+    {
+      "module": "tests.test_owner_facts_host",
+      "covers": [
+        "owner_facts.py"
+      ],
+      "timeout_seconds": 600
+    },
+    {
+      "module": "tests.test_web_records",
+      "covers": [
+        "proposal_records.py",
+        "reference_records.py"
+      ],
+      "timeout_seconds": 600
+    },
+    {
+      "module": "tests.test_capability_records",
+      "covers": [
+        "capability_records.py",
+        "proposal_records.py"
+      ],
+      "timeout_seconds": 600
+    },
+    {
+      "module": "tests.test_capability_verification",
+      "covers": [
+        "capability_records.py"
+      ],
+      "timeout_seconds": 600
+    },
+    {
+      "module": "tests.test_review_rounds_real_bd",
+      "covers": [
+        "review_standards.py"
+      ],
+      "timeout_seconds": 600
+    },
+    {
+      "module": "tests.test_coordinator_acceptance_real_bd",
+      "covers": [
+        "reference_records.py"
+      ],
+      "timeout_seconds": 600
+    },
+    {
+      "module": "tests.test_lane_nudges",
+      "covers": [
+        "tools/nudge/supervisor.py"
+      ],
+      "timeout_seconds": 600
+    },
+    {
+      "module": "tests.test_lane_nudge_auto",
+      "covers": [
+        "tools/nudge/supervisor.py"
+      ],
+      "timeout_seconds": 600
+    },
+    {
+      "module": "tests.test_lane_nudge_carrier",
+      "covers": [
+        "tools/nudge/supervisor.py"
+      ],
+      "timeout_seconds": 600
+    },
+    {
+      "module": "tests.test_wake_activity_588",
+      "covers": [
+        "wake_log.py"
+      ],
+      "timeout_seconds": 600
+    },
+    {
+      "module": "tests.test_wake_tools",
+      "covers": [
+        "wake_log.py"
+      ],
+      "timeout_seconds": 600
+    },
+    {
+      "module": "tests.test_empty_wake",
+      "covers": [
+        "wake_log.py"
+      ],
+      "timeout_seconds": 600
+    },
+    {
+      "module": "tests.test_read_cache_real_bd",
+      "covers": [
+        "read_cache.py"
+      ],
+      "timeout_seconds": 600
+    },
+    {
+      "module": "tests.test_task_files_ops_real_bd",
+      "covers": [
+        "task_files.py"
+      ],
+      "timeout_seconds": 600
+    },
+    {
+      "module": "tests.test_http_state_restore_truth",
+      "covers": [
+        "admin.py"
+      ],
+      "timeout_seconds": 900
+    },
+    {
+      "module": "tests.test_backup",
+      "covers": [
+        "admin.py"
+      ],
+      "timeout_seconds": 600
+    }
+  ],
+  "stamp_only_wall_clock": {
+    "capability_verification.py": "checked_at default stamp (:473)",
+    "claiming.py": "_now() ISO stamp for set_at (:52)",
+    "context_find.py": "watermark.computed_at stamp (:1026)",
+    "guidance.py": "version/ack/compact/clear/aside stamps (:794, :946, :983, :1101, :1109)",
+    "handoff.py": "created_at stamp (:121)",
+    "http_service.py": "claiming.set_at stamp (:817); delegates expiry/trace clocks to http_auth/http_authority/trace_read",
+    "keyed_records.py": "now() UTC stamp used for record at (:53, :693)",
+    "project_creation.py": "_stamp() and .damaged-<stamp> filename stamps (:98, :771)",
+    "render.py": "Exported <stamp> banner stamp (:32)",
+    "requirement_baseline_http.py": "cut(..., stamp) timestamp stamp (:83)",
+    "requirement_records.py": "evidence/apply at stamps (:396, :409, :782)",
+    "rooms.py": "now_iso() record stamp (:139)",
+    "sessions.py": "timestamp=, now=, created_at= stamps; no comparison against stored dates (:200, :220, :280)",
+    "worker_gate.py": "registered_utc stamp (:305)",
+    "tools/interfaces_manifest.py": "install-log.jsonl at stamp (:337)"
+  },
+  "manual_probes": {
+    "tools/http_rev4_probe.py": "manual HTTP rev4 probe fixture timestamps; no unit test module (:61, :79, :267)",
+    "tools/http_rev5_probe.py": "manual HTTP rev5 probe fixture timestamps; no unit test module (:123, :138, :213, :248)"
+  },
+  "excluded_flag_paths": {
+    "tests.test_bound_keys_only": "launches -E -s child at tests/test_bound_keys_only.py:527; -E ignores PYTHONPATH so sitecustomize.py cannot load (ssh_forced_command.py has 0 wall-clock reads)",
+    "tests.test_context_find_endpoint": "launches -I child at tests/test_context_find_endpoint.py:473, :493; -I ignores PYTHONPATH (context_find.py:1026 is stamp-only)",
+    "tests.test_interfaces_install_618": "launches -I child at tests/test_interfaces_install_618.py:472, :483; -I ignores PYTHONPATH (tools/office_release.py has 0 wall-clock reads)"
+  }
+}

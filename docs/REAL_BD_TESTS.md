@@ -158,6 +158,20 @@ unavailable.
 - `RealEndpointBdStandardsR7Tests.test_real_endpoint_bd_0600_stat_paths_waivers_fault_and_project_get`
   requires a non-root POSIX account for its file permission checks.
 
+## Coordinator batch-runner step: `+30`-day wall-clock shift guard
+
+The kittrial coordinator runs the full wall-clock shift sweep (`--tier full`) as
+part of the release batch suite before tagging (see
+[CLOCK_SHIFT_GUARD.md](CLOCK_SHIFT_GUARD.md) for the release checklist and
+allowlist rules). On goomba, run it only through `suite-slot.sh` at `nice -n 10`
+with `OMP_NUM_THREADS=1` and isolated scratch `HOME`/`TMPDIR`:
+
+```sh
+OMP_NUM_THREADS=1 bash /data/scratch/suite-slots/suite-slot.sh \
+  nice -n 10 python3 -X utf8 tools/clock_shift_run.py \
+  --days 30 --tier full --module-timeout 600 --total-budget 5400
+```
+
 ## Tests skipped without native bd
 
 - `test_accept_pending_native.NativeAcceptPendingTests`

@@ -1,0 +1,14 @@
+{
+  "tests.test_atomic_temporary_sweep.SweepTemporariesTests.test_a_young_temporary_is_left_for_its_writer": {
+    "reason": "kernel st_mtime (unshifted) vs shifted time.time() in coordination.sweep_temporaries (coordination.py:176, :191); test writes a fresh file without os.utime at tests/test_atomic_temporary_sweep.py:74-78",
+    "added_in": "kittrial-5bb.681"
+  },
+  "tests.test_atomic_temporary_sweep.SweepTemporariesTests.test_only_the_exact_temporary_shape_is_removed": {
+    "reason": "kernel st_mtime (unshifted) vs shifted time.time() in coordination.sweep_temporaries (coordination.py:176, :191); test leaves record.json.tmp-12-0123456789abcdef un-backdated without os.utime at tests/test_atomic_temporary_sweep.py:59-72",
+    "added_in": "kittrial-5bb.681"
+  },
+  "tests.test_task_files_ops.TaskFilesOpsTests.test_purge_removes_withdrawn_closed_orphans_and_old_temp_files_and_writes_its_audit_lines": {
+    "reason": "kernel st_mtime (unshifted) vs shifted time.time() in task_files.purge_plan (task_files.py:1337, :1381); test creates young_orphan without os.utime at tests/test_task_files_ops.py:616",
+    "added_in": "kittrial-5bb.681"
+  }
+}

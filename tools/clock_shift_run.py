@@ -1,0 +1,1056 @@
+#!/usr/bin/env python3
+"""Run Orchestra/kittrial unittest modules under a +N-day wall-clock shift (kittrial-5bb.681).
+
+Executes each unittest module in a fresh child process with
+tools/clock_shift/sitecustomize.py activated via PYTHONPATH and
+KITTRIAL_CLOCK_SHIFT_DAYS, verifies a per-child activation proof marker
+(failing closed as SHIM_NOT_ACTIVE if absent or invalid), enforces
+per-module timeouts (killing the POSIX process group) and a total
+monotonic budget, and classifies shift-only failures using the 3-step
+S1 (shifted) -> U1 (unshifted) -> S2 (shifted confirmation) rule.
+
+Also exposes the full-tree AST wall-clock reader scanner and manifest
+drift-guard validator used by tests/test_clock_shift_guard.py.
+"""
+import sys
+if sys.version_info < (3, 10):
+    # Before every other import, and in syntax Python 3.6 reads: an older interpreter failed in
+    # an import further down, with a traceback that hid the cause (kittrial-5bb.191).
+    sys.stderr.write('clock_shift_run.py needs Python 3.10 or newer and was started with Python %d.%d.%d (%s). '
+                     'Nothing was carried out. Run it with Python 3.10 or newer.\n'
+                     % (sys.version_info[0], sys.version_info[1], sys.version_info[2], sys.executable))
+    sys.exit(2)
+import argparse
+import ast
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import tempfile
+import time
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SHIM_DIR = REPO_ROOT / 'tools' / 'clock_shift'
+DEFAULT_MANIFEST = SHIM_DIR / 'modules.json'
+DEFAULT_ALLOWLIST = SHIM_DIR / 'allowlist.json'
+
+ENV_DAYS = 'KITTRIAL_CLOCK_SHIFT_DAYS'
+ENV_PROOF_DIR = 'KITTRIAL_CLOCK_SHIFT_PROOF_DIR'
+PORTABLE_STRIP_ENV = ('ORCHESTRA_BD_BIN', 'ORCHESTRA_MEMBERSHIP_TEST_ROOT')
+
+FAIL_HEADER_RE = re.compile(r'^(?:FAIL|ERROR): ([^\s]+) \(([^)]+)\)', re.MULTILINE)
+RAN_COUNT_RE = re.compile(r'^Ran (\d+) tests? in ', re.MULTILINE)
+SKIPPED_LINE_RE = re.compile(r'^([^\s]+) \(([^)]+)\) \.\.\. skipped\b', re.MULTILINE)
+
+EXIT_ONE_STATUSES = (
+    'CLOCK_BOMB',
+    'PREEXISTING_FAILURE',
+    'SHIM_NOT_ACTIVE',
+    'TIMEOUT',
+    'BUDGET_EXCEEDED',
+    'STALE_ALLOWLIST',
+)
+WARNING_STATUSES = ('FLAKY', 'ALLOWLISTED_BOMB')
+
+
+class ConfigError(Exception):
+    """Invalid CLI option, manifest schema, or allowlist schema (exit code 2)."""
+
+
+def _realpath_key(path_text):
+    return os.path.normcase(os.path.realpath(path_text))
+
+
+def _dedupe_paths(entries):
+    seen = set()
+    result = []
+    for entry in entries:
+        if not entry:
+            continue
+        key = _realpath_key(entry)
+        if key not in seen:
+            seen.add(key)
+            result.append(entry)
+    return result
+
+
+def build_child_env(base_env, repo_root, shim_dir, shifted, days=None, proof_dir=None, portable=False):
+    """Build the environment dict for a shifted or unshifted child test process."""
+    env = dict(base_env)
+    env['PYTHONDONTWRITEBYTECODE'] = '1'
+    env.pop(ENV_DAYS, None)
+    env.pop(ENV_PROOF_DIR, None)
+    if portable:
+        for key in PORTABLE_STRIP_ENV:
+            env.pop(key, None)
+
+    shim_key = _realpath_key(str(shim_dir))
+    existing = [p for p in env.get('PYTHONPATH', '').split(os.pathsep) if p]
+    filtered = [p for p in existing if _realpath_key(p) != shim_key]
+
+    repo_entries = [str(repo_root), str(repo_root / 'tests')]
+    if shifted:
+        entries = _dedupe_paths([str(shim_dir)] + repo_entries + filtered)
+        env[ENV_DAYS] = str(days)
+        if proof_dir is not None:
+            env[ENV_PROOF_DIR] = str(proof_dir)
+    else:
+        entries = _dedupe_paths(repo_entries + filtered)
+    env['PYTHONPATH'] = os.pathsep.join(entries)
+    return env
+
+
+def _normalize_test_id(method, qual):
+    if qual.endswith('.' + method):
+        return qual
+    return '%s.%s' % (qual, method)
+
+
+def parse_unittest_failures(output):
+    """Return sorted list of failing/erroring unittest method IDs from unittest output."""
+    found = set()
+    for match in FAIL_HEADER_RE.finditer(output or ''):
+        found.add(_normalize_test_id(match.group(1), match.group(2)))
+    return sorted(found)
+
+
+def parse_unittest_skipped(output):
+    """Return sorted list of skipped unittest method IDs from unittest -v output."""
+    found = set()
+    for match in SKIPPED_LINE_RE.finditer(output or ''):
+        found.add(_normalize_test_id(match.group(1), match.group(2)))
+    return sorted(found)
+
+
+def parse_unittest_ran_count(output):
+    match = RAN_COUNT_RE.search(output or '')
+    return int(match.group(1)) if match else 0
+
+
+def verify_proof_dir(proof_dir, child_pid, requested_days):
+    """Verify per-child activation proof markers in proof_dir.
+
+    Returns (ok, activated_pids, error_reason).
+    """
+    expected_delta = float(requested_days) * 86400.0
+    if not os.path.isdir(proof_dir):
+        return False, [], 'proof directory missing'
+    markers = []
+    for name in sorted(os.listdir(proof_dir)):
+        if name.startswith('.tmp-') or not name.endswith('.json'):
+            continue
+        path = os.path.join(proof_dir, name)
+        try:
+            with open(path, 'r', encoding='utf-8') as handle:
+                data = json.load(handle)
+        except Exception as exc:
+            return False, [], 'malformed proof marker %s: %s' % (name, exc)
+        if not isinstance(data, dict):
+            return False, [], 'non-object proof marker %s' % name
+        try:
+            pid = int(data['pid'])
+            days = float(data['days'])
+            unshifted = float(data['unshifted_epoch'])
+            shifted = float(data['shifted_epoch'])
+            delta = float(data['delta_seconds'])
+        except (KeyError, TypeError, ValueError) as exc:
+            return False, [], 'incomplete proof marker %s: %s' % (name, exc)
+        if not (math.isfinite(days) and math.isfinite(unshifted)
+                and math.isfinite(shifted) and math.isfinite(delta)):
+            return False, [], 'non-finite values in proof marker %s' % name
+        if abs(days - float(requested_days)) > 1e-9:
+            return False, [], 'proof marker %s days=%r != requested %r' % (name, days, requested_days)
+        if abs(delta - expected_delta) > 5.0:
+            return False, [], 'proof marker %s delta_seconds=%r != expected %r' % (name, delta, expected_delta)
+        if abs((shifted - unshifted) - expected_delta) > 5.0:
+            return False, [], 'proof marker %s epoch diff=%r != expected %r' % (name, shifted - unshifted, expected_delta)
+        markers.append(pid)
+    activated_pids = sorted(set(markers))
+    if child_pid not in activated_pids:
+        return False, activated_pids, 'missing activation proof marker for child pid %d' % child_pid
+    return True, activated_pids, ''
+
+
+def _terminate_process_tree(proc):
+    if os.name == 'posix':
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout=5.0)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            pass
+    else:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5.0)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def run_module_once(module, env, timeout_seconds, python_flags=None, cwd=None):
+    """Run one unittest module in a fresh child process with process-group timeout."""
+    cmd = [sys.executable]
+    if python_flags:
+        cmd.extend(python_flags)
+    cmd.extend(['-X', 'utf8', '-m', 'unittest', '-v', module])
+    popen_kwargs = {
+        'stdout': subprocess.PIPE,
+        'stderr': subprocess.PIPE,
+        'env': env,
+        'cwd': str(cwd or REPO_ROOT),
+    }
+    if os.name == 'posix':
+        popen_kwargs['start_new_session'] = True
+
+    started = time.monotonic()
+    proc = subprocess.Popen(cmd, **popen_kwargs)
+    timed_out = False
+    try:
+        out_bytes, err_bytes = proc.communicate(timeout=max(0.05, float(timeout_seconds)))
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        _terminate_process_tree(proc)
+        try:
+            out_bytes, err_bytes = proc.communicate(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            out_bytes, err_bytes = b'', b''
+    elapsed = time.monotonic() - started
+    stdout_text = out_bytes.decode('utf-8', errors='replace') if out_bytes else ''
+    stderr_text = err_bytes.decode('utf-8', errors='replace') if err_bytes else ''
+    combined = (stdout_text + '\n' + stderr_text) if stdout_text else stderr_text
+    return {
+        'pid': proc.pid,
+        'returncode': proc.returncode,
+        'timed_out': timed_out,
+        'elapsed_seconds': round(elapsed, 3),
+        'stdout': stdout_text,
+        'stderr': stderr_text,
+        'combined': combined,
+        'ran_tests': parse_unittest_ran_count(combined),
+        'failures': parse_unittest_failures(combined),
+        'skipped': parse_unittest_skipped(combined),
+    }
+
+
+def discover_module_test_ids(module, env, timeout_seconds=30.0, cwd=None):
+    """Return set of all unittest method IDs defined in module (in a clean child)."""
+    script = (
+        'import json, sys, unittest\n'
+        'loader = unittest.TestLoader()\n'
+        'suite = loader.loadTestsFromName(sys.argv[1])\n'
+        'ids = []\n'
+        'def walk(s):\n'
+        '    for item in s:\n'
+        '        if isinstance(item, unittest.TestSuite):\n'
+        '            walk(item)\n'
+        '        else:\n'
+        '            ids.append(item.id())\n'
+        'walk(suite)\n'
+        'print(json.dumps(ids))\n'
+    )
+    proc = subprocess.run(
+        [sys.executable, '-X', 'utf8', '-c', script, module],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+        cwd=str(cwd or REPO_ROOT),
+        timeout=max(1.0, float(timeout_seconds)),
+    )
+    if proc.returncode != 0:
+        return None
+    try:
+        return set(json.loads(proc.stdout.decode('utf-8')))
+    except Exception:
+        return None
+
+
+def load_allowlist(path):
+    """Load and schema-validate allowlist.json. Raises ConfigError on error."""
+    try:
+        raw = Path(path).read_text(encoding='utf-8')
+        data = json.loads(raw)
+    except Exception as exc:
+        raise ConfigError('cannot read allowlist %s: %s' % (path, exc))
+    if not isinstance(data, dict):
+        raise ConfigError('allowlist %s must be a JSON object' % path)
+    validated = {}
+    for test_id, entry in data.items():
+        if not isinstance(test_id, str) or not test_id.strip():
+            raise ConfigError('allowlist key must be a non-empty test ID string')
+        parts = test_id.split('.')
+        if len(parts) < 3 or any(not p for p in parts):
+            raise ConfigError(
+                'allowlist key %r must be a full test method ID (module.Class.test_method), '
+                'never a whole module' % test_id
+            )
+        if not isinstance(entry, dict):
+            raise ConfigError('allowlist entry for %r must be a JSON object' % test_id)
+        reason = entry.get('reason')
+        added_in = entry.get('added_in')
+        if not isinstance(reason, str) or not reason.strip():
+            raise ConfigError('allowlist entry for %r requires a non-empty string "reason"' % test_id)
+        if not isinstance(added_in, str) or not added_in.strip():
+            raise ConfigError('allowlist entry for %r requires a non-empty string "added_in"' % test_id)
+        validated[test_id] = {'reason': reason.strip(), 'added_in': added_in.strip()}
+    return validated
+
+
+def load_manifest(path):
+    """Load and validate basic structure of modules.json. Raises ConfigError on error."""
+    try:
+        raw = Path(path).read_text(encoding='utf-8')
+        data = json.loads(raw)
+    except Exception as exc:
+        raise ConfigError('cannot read manifest %s: %s' % (path, exc))
+    if not isinstance(data, dict):
+        raise ConfigError('manifest %s must be a JSON object' % path)
+    for key in ('fast', 'extended'):
+        if key not in data or not isinstance(data[key], list):
+            raise ConfigError('manifest %s missing list field %r' % (path, key))
+    for key in ('stamp_only_wall_clock', 'manual_probes', 'excluded_flag_paths'):
+        if key not in data or not isinstance(data[key], dict):
+            raise ConfigError('manifest %s missing object field %r' % (path, key))
+    return data
+
+
+def _allowlist_for_module(allowlist, module):
+    prefix = module + '.'
+    matched = {}
+    for test_id, entry in allowlist.items():
+        if test_id.startswith(prefix) and '.' in test_id[len(prefix):]:
+            matched[test_id] = entry
+    return matched
+
+
+def _effective_failures(run_result, module):
+    if run_result['failures']:
+        return set(run_result['failures'])
+    if run_result['returncode'] != 0:
+        return {'%s.<process_error>' % module}
+    return set()
+
+
+def run_guarded_module(module, days, module_timeout, deadline, allowlist, repo_root, shim_dir,
+                       confirm_runs=1, portable=False, verify_unshifted=False,
+                       python_flags=None, base_env=None):
+    """Execute one module under the shift guard and return its structured result dict."""
+    if base_env is None:
+        base_env = os.environ
+    module_allowlist = _allowlist_for_module(allowlist, module)
+    record = {
+        'module': module,
+        'tests': 0,
+        'shifted_seconds': 0.0,
+        'activated_pids': [],
+        'status': 'OK',
+        'runs': {},
+        'confirmed_bombs': [],
+        'flaky_tests': [],
+        'preexisting_failures': [],
+        'allowlisted': {},
+        'stale_allowlist': [],
+        'detail': '',
+    }
+
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        record['status'] = 'BUDGET_EXCEEDED'
+        record['detail'] = 'total budget exhausted before starting module'
+        return record
+
+    def _run_shifted_stage(stage_name):
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return None, False, [], 'total budget exhausted before %s' % stage_name
+        eff_timeout = min(float(module_timeout), rem)
+        proof_dir = tempfile.mkdtemp(prefix='clock-shift-proof-')
+        if os.name == 'posix':
+            os.chmod(proof_dir, 0o700)
+        try:
+            env = build_child_env(
+                base_env, repo_root, shim_dir, shifted=True,
+                days=days, proof_dir=proof_dir, portable=portable,
+            )
+            res = run_module_once(module, env, eff_timeout, python_flags=python_flags, cwd=repo_root)
+            record['runs'][stage_name] = {
+                'returncode': res['returncode'],
+                'elapsed_seconds': res['elapsed_seconds'],
+                'timed_out': res['timed_out'],
+                'ran_tests': res['ran_tests'],
+                'failures': res['failures'],
+            }
+            if res['timed_out']:
+                return res, False, [], 'timed out after %.1fs' % eff_timeout
+            ok, pids, err = verify_proof_dir(proof_dir, res['pid'], days)
+            return res, ok, pids, err
+        finally:
+            shutil.rmtree(proof_dir, ignore_errors=True)
+
+    def _run_unshifted_stage(stage_name):
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return None, 'total budget exhausted before %s' % stage_name
+        eff_timeout = min(float(module_timeout), rem)
+        env = build_child_env(
+            base_env, repo_root, shim_dir, shifted=False, portable=portable,
+        )
+        res = run_module_once(module, env, eff_timeout, python_flags=python_flags, cwd=repo_root)
+        record['runs'][stage_name] = {
+            'returncode': res['returncode'],
+            'elapsed_seconds': res['elapsed_seconds'],
+            'timed_out': res['timed_out'],
+            'ran_tests': res['ran_tests'],
+            'failures': res['failures'],
+        }
+        if res['timed_out']:
+            return res, 'timed out after %.1fs' % eff_timeout
+        return res, ''
+
+    # Step 1: S1 (shifted)
+    s1, proof_ok, pids, err = _run_shifted_stage('S1')
+    if s1 is None:
+        record['status'] = 'BUDGET_EXCEEDED'
+        record['detail'] = err
+        return record
+    record['tests'] = s1['ran_tests']
+    record['shifted_seconds'] = s1['elapsed_seconds']
+    record['activated_pids'] = pids
+    if s1['timed_out']:
+        record['status'] = 'TIMEOUT'
+        record['detail'] = 'S1 ' + err
+        return record
+    if not proof_ok:
+        record['status'] = 'SHIM_NOT_ACTIVE'
+        record['detail'] = err
+        return record
+
+    def _check_allowlist_staleness(confirmed_set, skipped_set):
+        if not module_allowlist:
+            return []
+        unshifted_env = build_child_env(
+            base_env, repo_root, shim_dir, shifted=False, portable=portable,
+        )
+        discovered = discover_module_test_ids(module, unshifted_env, cwd=repo_root)
+        stale = []
+        for tid in sorted(module_allowlist):
+            if discovered is not None and tid not in discovered:
+                stale.append('%s (not found in module)' % tid)
+            elif tid not in confirmed_set and tid not in skipped_set:
+                stale.append('%s (passed when shifted)' % tid)
+        return stale
+
+    # S1 succeeded
+    if s1['returncode'] == 0:
+        stale = _check_allowlist_staleness(set(), set(s1['skipped']))
+        if stale:
+            record['status'] = 'STALE_ALLOWLIST'
+            record['stale_allowlist'] = stale
+            record['detail'] = '; '.join(stale)
+            return record
+        if verify_unshifted:
+            u1, u_err = _run_unshifted_stage('U1')
+            if u1 is None:
+                record['status'] = 'BUDGET_EXCEEDED'
+                record['detail'] = u_err
+                return record
+            if u1['timed_out']:
+                record['status'] = 'TIMEOUT'
+                record['detail'] = 'U1 ' + u_err
+                return record
+            if u1['returncode'] != 0:
+                record['status'] = 'PREEXISTING_FAILURE'
+                record['preexisting_failures'] = sorted(_effective_failures(u1, module))
+                record['detail'] = 'failed unshifted under --verify-unshifted'
+                return record
+        record['status'] = 'OK'
+        return record
+
+    # Step 2: U1 (unshifted verification)
+    f_s1 = _effective_failures(s1, module)
+    u1, u_err = _run_unshifted_stage('U1')
+    if u1 is None:
+        record['status'] = 'BUDGET_EXCEEDED'
+        record['detail'] = u_err
+        return record
+    if u1['timed_out']:
+        record['status'] = 'TIMEOUT'
+        record['detail'] = 'U1 ' + u_err
+        return record
+
+    f_u1 = _effective_failures(u1, module)
+    both = f_s1 & f_u1
+    shift_only = f_s1 - f_u1
+    record['preexisting_failures'] = sorted(both)
+
+    if not shift_only:
+        record['status'] = 'PREEXISTING_FAILURE'
+        record['detail'] = ', '.join(sorted(both))
+        return record
+
+    # Step 3: S2..S(1+confirm_runs) shifted confirmation
+    confirmed = set(shift_only)
+    all_pids = set(pids)
+    skipped_in_shifted = set(s1['skipped'])
+    for idx in range(int(confirm_runs)):
+        stage_name = 'S%d' % (idx + 2)
+        si, si_ok, si_pids, si_err = _run_shifted_stage(stage_name)
+        if si is None:
+            record['status'] = 'BUDGET_EXCEEDED'
+            record['detail'] = si_err
+            return record
+        if si['timed_out']:
+            record['status'] = 'TIMEOUT'
+            record['detail'] = '%s %s' % (stage_name, si_err)
+            return record
+        if not si_ok:
+            record['status'] = 'SHIM_NOT_ACTIVE'
+            record['detail'] = '%s: %s' % (stage_name, si_err)
+            return record
+        all_pids.update(si_pids)
+        skipped_in_shifted.update(si['skipped'])
+        f_si = _effective_failures(si, module)
+        confirmed &= f_si
+
+    record['activated_pids'] = sorted(all_pids)
+    transient = shift_only - confirmed
+    record['confirmed_bombs'] = sorted(confirmed)
+    record['flaky_tests'] = sorted(transient)
+
+    stale = _check_allowlist_staleness(confirmed, skipped_in_shifted)
+    record['stale_allowlist'] = stale
+
+    if confirmed:
+        exempted = {}
+        unexempted = []
+        for tid in sorted(confirmed):
+            if tid in module_allowlist:
+                exempted[tid] = module_allowlist[tid]['reason']
+            else:
+                unexempted.append(tid)
+        record['allowlisted'] = exempted
+        if both:
+            record['status'] = 'PREEXISTING_FAILURE'
+            record['detail'] = 'preexisting=%s; confirmed_bombs=%s' % (
+                ', '.join(sorted(both)), ', '.join(sorted(confirmed))
+            )
+            return record
+        if unexempted:
+            record['status'] = 'CLOCK_BOMB'
+            record['detail'] = ', '.join(unexempted)
+            if stale:
+                record['detail'] += '; stale_allowlist: ' + '; '.join(stale)
+            return record
+        if stale:
+            record['status'] = 'STALE_ALLOWLIST'
+            record['detail'] = '; '.join(stale)
+            return record
+        record['status'] = 'ALLOWLISTED_BOMB'
+        record['detail'] = '; '.join('%s (%s)' % (k, v) for k, v in sorted(exempted.items()))
+        return record
+
+    # No confirmed bombs, only transient failures
+    if both:
+        record['status'] = 'PREEXISTING_FAILURE'
+        record['detail'] = 'preexisting=%s; flaky=%s' % (
+            ', '.join(sorted(both)), ', '.join(sorted(transient))
+        )
+        return record
+    if stale:
+        record['status'] = 'STALE_ALLOWLIST'
+        record['detail'] = '; '.join(stale)
+        return record
+    record['status'] = 'FLAKY'
+    record['detail'] = ', '.join(sorted(transient))
+    return record
+
+
+# ---------------------------------------------------------------------------
+# Full-tree AST wall-clock reader scanner and manifest drift guard
+# ---------------------------------------------------------------------------
+
+def _is_none_constant(node):
+    return isinstance(node, ast.Constant) and node.value is None
+
+
+def _call_has_explicit_time_arg(call_node, zero_arg_func):
+    """Return True if a call to gmtime/localtime/ctime/strftime supplies an explicit timestamp."""
+    if zero_arg_func in ('gmtime', 'localtime', 'ctime'):
+        if call_node.args:
+            return not _is_none_constant(call_node.args[0])
+        for kw in call_node.keywords:
+            if kw.arg in ('secs', 'seconds') and not _is_none_constant(kw.value):
+                return True
+        return False
+    if zero_arg_func == 'strftime':
+        if len(call_node.args) >= 2 and not _is_none_constant(call_node.args[1]):
+            return True
+        for kw in call_node.keywords:
+            if kw.arg == 't' and not _is_none_constant(kw.value):
+                return True
+        return False
+    return False
+
+
+def scan_file_wall_clock_reads(path):
+    """Parse one Python file and return list of (lineno, kind) wall-clock reads."""
+    source = Path(path).read_text(encoding='utf-8')
+    tree = ast.parse(source, filename=str(path))
+
+    time_modules = set()
+    datetime_modules = set()
+    time_funcs = {}
+    datetime_classes = {}
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                local = alias.asname or alias.name.split('.')[0]
+                if alias.name == 'time':
+                    time_modules.add(local)
+                elif alias.name == 'datetime':
+                    datetime_modules.add(local)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0:
+            if node.module == 'time':
+                for alias in node.names:
+                    if alias.name in ('time', 'time_ns', 'gmtime', 'localtime', 'ctime', 'strftime'):
+                        time_funcs[alias.asname or alias.name] = alias.name
+            elif node.module == 'datetime':
+                for alias in node.names:
+                    if alias.name in ('datetime', 'date'):
+                        datetime_classes[alias.asname or alias.name] = alias.name
+
+    if not (time_modules or datetime_modules or time_funcs or datetime_classes):
+        return []
+
+    call_func_ids = set()
+    hits = []
+
+    def _classify_target(node):
+        if isinstance(node, ast.Name) and node.id in time_funcs:
+            return ('time', time_funcs[node.id])
+        if isinstance(node, ast.Attribute):
+            if isinstance(node.value, ast.Name):
+                base = node.value.id
+                if base in time_modules and node.attr in ('time', 'time_ns', 'gmtime', 'localtime', 'ctime', 'strftime'):
+                    return ('time', node.attr)
+                if datetime_classes.get(base) == 'datetime' and node.attr in ('now', 'utcnow', 'today'):
+                    return ('datetime', node.attr)
+                if datetime_classes.get(base) == 'date' and node.attr == 'today':
+                    return ('date', 'today')
+            elif isinstance(node.value, ast.Attribute) and isinstance(node.value.value, ast.Name):
+                mod = node.value.value.id
+                cls_name = node.value.attr
+                if mod in datetime_modules:
+                    if cls_name == 'datetime' and node.attr in ('now', 'utcnow', 'today'):
+                        return ('datetime', node.attr)
+                    if cls_name == 'date' and node.attr == 'today':
+                        return ('date', 'today')
+        return None
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            call_func_ids.add(id(node.func))
+            kind = _classify_target(node.func)
+            if kind is None:
+                continue
+            family, attr = kind
+            if family == 'time' and attr in ('gmtime', 'localtime', 'ctime', 'strftime'):
+                if _call_has_explicit_time_arg(node, attr):
+                    continue
+            hits.append((getattr(node, 'lineno', 0), '%s.%s()' % (family, attr)))
+
+    # Uncalled callable references (e.g. default arg clock=time.time)
+    for node in ast.walk(tree):
+        if id(node) in call_func_ids:
+            continue
+        if not isinstance(node, (ast.Attribute, ast.Name)):
+            continue
+        kind = _classify_target(node)
+        if kind is None:
+            continue
+        family, attr = kind
+        if family == 'time' and attr in ('time', 'time_ns'):
+            hits.append((getattr(node, 'lineno', 0), '%s.%s' % (family, attr)))
+        elif family in ('datetime', 'date'):
+            hits.append((getattr(node, 'lineno', 0), '%s.%s' % (family, attr)))
+
+    return sorted(set(hits))
+
+
+def iter_scanned_source_files(repo_root):
+    """Yield sorted POSIX relative paths for root *.py, tools/**/*.py (excl tools/clock_shift/), reports/**/*.py."""
+    root = Path(repo_root)
+    paths = []
+    for path in sorted(root.glob('*.py')):
+        paths.append(path.relative_to(root).as_posix())
+    tools_dir = root / 'tools'
+    if tools_dir.is_dir():
+        for path in sorted(tools_dir.rglob('*.py')):
+            rel = path.relative_to(root).as_posix()
+            if rel.startswith('tools/clock_shift/'):
+                continue
+            paths.append(rel)
+    reports_dir = root / 'reports'
+    if reports_dir.is_dir():
+        for path in sorted(reports_dir.rglob('*.py')):
+            paths.append(path.relative_to(root).as_posix())
+    return sorted(set(paths))
+
+
+def scan_wall_clock_readers(repo_root):
+    """Return dict mapping POSIX relpath -> list of (lineno, kind) for all AST wall-clock readers."""
+    root = Path(repo_root)
+    readers = {}
+    for rel in iter_scanned_source_files(root):
+        hits = scan_file_wall_clock_reads(root / rel)
+        if hits:
+            readers[rel] = hits
+    return readers
+
+
+def _module_to_path(repo_root, module_name):
+    parts = module_name.split('.')
+    return Path(repo_root).joinpath(*parts).with_suffix('.py')
+
+
+def validate_manifest(repo_root, manifest_path=None):
+    """Validate modules.json against disk and the full-tree AST wall-clock scan.
+
+    Returns (errors, summary_dict).
+    """
+    root = Path(repo_root)
+    mpath = Path(manifest_path) if manifest_path is not None else (root / 'tools' / 'clock_shift' / 'modules.json')
+    manifest = load_manifest(mpath)
+    errors = []
+
+    fast_entries = manifest['fast']
+    extended_entries = manifest['extended']
+    stamp_only = manifest['stamp_only_wall_clock']
+    manual_probes = manifest['manual_probes']
+    excluded_flags = manifest['excluded_flag_paths']
+
+    fast_mods = []
+    extended_mods = []
+    covered_files = set()
+
+    for bucket_name, entries, target_list in (
+        ('fast', fast_entries, fast_mods),
+        ('extended', extended_entries, extended_mods),
+    ):
+        for entry in entries:
+            if not isinstance(entry, dict) or not isinstance(entry.get('module'), str):
+                errors.append('%s entry malformed: %r' % (bucket_name, entry))
+                continue
+            mod = entry['module']
+            target_list.append(mod)
+            if not _module_to_path(root, mod).is_file():
+                errors.append('%s module does not exist on disk: %s' % (bucket_name, mod))
+            covers = entry.get('covers', [])
+            if not isinstance(covers, list):
+                errors.append('%s module %s covers must be a list' % (bucket_name, mod))
+                continue
+            for rel in covers:
+                covered_files.add(rel)
+                if not (root / rel).is_file():
+                    errors.append('%s module %s covers missing file: %s' % (bucket_name, mod, rel))
+
+    if len(fast_mods) != len(set(fast_mods)):
+        errors.append('duplicate modules in fast tier')
+    if len(extended_mods) != len(set(extended_mods)):
+        errors.append('duplicate modules in extended tier')
+    overlap = sorted(set(fast_mods) & set(extended_mods))
+    if overlap:
+        errors.append('modules present in both fast and extended: %s' % ', '.join(overlap))
+
+    for mod, reason in excluded_flags.items():
+        if not _module_to_path(root, mod).is_file():
+            errors.append('excluded_flag_paths module missing on disk: %s' % mod)
+        if mod in fast_mods or mod in extended_mods:
+            errors.append('excluded_flag_paths module also in active tier: %s' % mod)
+        if not isinstance(reason, str) or not reason.strip():
+            errors.append('excluded_flag_paths module %s missing reason' % mod)
+
+    detected = scan_wall_clock_readers(root)
+    detected_set = set(detected)
+    stamp_set = set(stamp_only)
+    probe_set = set(manual_probes)
+
+    for rel in sorted(stamp_set):
+        if not (root / rel).is_file():
+            errors.append('stamp_only_wall_clock file missing on disk: %s' % rel)
+        elif rel not in detected_set:
+            errors.append('stale stamp_only_wall_clock entry (no AST wall-clock read): %s' % rel)
+    for rel in sorted(probe_set):
+        if not (root / rel).is_file():
+            errors.append('manual_probes file missing on disk: %s' % rel)
+        elif rel not in detected_set:
+            errors.append('stale manual_probes entry (no AST wall-clock read): %s' % rel)
+
+    if stamp_set & probe_set:
+        errors.append('overlap between stamp_only_wall_clock and manual_probes: %s' % sorted(stamp_set & probe_set))
+    if covered_files & stamp_set:
+        errors.append('overlap between covered files and stamp_only_wall_clock: %s' % sorted(covered_files & stamp_set))
+    if covered_files & probe_set:
+        errors.append('overlap between covered files and manual_probes: %s' % sorted(covered_files & probe_set))
+
+    classified = covered_files | stamp_set | probe_set
+    unlisted = sorted(detected_set - classified)
+    for rel in unlisted:
+        errors.append('unlisted wall-clock reader: %s (lines %s)' % (
+            rel, ', '.join(str(ln) for ln, _ in detected[rel])
+        ))
+
+    direct_covered = sorted(covered_files & detected_set)
+    indirect_covered = sorted(covered_files - detected_set)
+
+    summary = {
+        'ast_wall_clock_readers': len(detected_set),
+        'direct_compare_covered': len(direct_covered),
+        'indirect_compare_covered': len(indirect_covered),
+        'stamp_only_wall_clock': len(stamp_set),
+        'manual_probes': len(probe_set),
+        'excluded_flag_paths': len(excluded_flags),
+        'fast_modules': len(fast_mods),
+        'extended_modules': len(extended_mods),
+        'detected_files': sorted(detected_set),
+        'direct_covered_files': direct_covered,
+        'indirect_covered_files': indirect_covered,
+    }
+    return errors, summary
+
+
+# ---------------------------------------------------------------------------
+# Output formatting & CLI entrypoint
+# ---------------------------------------------------------------------------
+
+def _gh_escape(text):
+    return text.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+
+
+def _emit_github_annotations(results, fail_on_flaky):
+    if os.environ.get('GITHUB_ACTIONS') != 'true':
+        return
+    for rec in results:
+        status = rec['status']
+        msg = '%s: %s%s' % (
+            rec['module'],
+            status,
+            (' - ' + rec['detail']) if rec['detail'] else '',
+        )
+        if status in EXIT_ONE_STATUSES or (status == 'FLAKY' and fail_on_flaky):
+            print('::error::' + _gh_escape(msg), flush=True)
+        elif status in WARNING_STATUSES:
+            print('::warning::' + _gh_escape(msg), flush=True)
+
+
+def _format_human_table(results, days, tier, total_seconds, budget_seconds):
+    lines = []
+    header = '%-44s | %5s | %9s | %-14s | %-19s | %s' % (
+        'module', 'tests', 'shifted_s', 'activated_pids', 'status', 'details'
+    )
+    lines.append('Clock-shift guard (+%g days, tier=%s, elapsed=%.2fs / budget=%.0fs)' % (
+        days, tier, total_seconds, budget_seconds
+    ))
+    lines.append(header)
+    lines.append('-' * len(header))
+    for rec in results:
+        pids_text = ','.join(str(p) for p in rec['activated_pids']) or '-'
+        if len(pids_text) > 14:
+            pids_text = '%d pids' % len(rec['activated_pids'])
+        lines.append('%-44s | %5d | %8.2fs | %-14s | %-19s | %s' % (
+            rec['module'],
+            rec['tests'],
+            rec['shifted_seconds'],
+            pids_text,
+            rec['status'],
+            rec['detail'] or '-',
+        ))
+    counts = {}
+    for rec in results:
+        counts[rec['status']] = counts.get(rec['status'], 0) + 1
+    summary_parts = ['%s=%d' % (k, counts[k]) for k in sorted(counts)]
+    lines.append('-' * len(header))
+    lines.append('Summary (%d modules): %s' % (len(results), ', '.join(summary_parts)))
+    return '\n'.join(lines)
+
+
+def _select_targets(manifest, tier, explicit_modules, cli_timeout):
+    tier_default = 240.0 if tier == 'fast' else 600.0
+    manifest_timeouts = {}
+    for bucket in ('fast', 'extended'):
+        for entry in manifest[bucket]:
+            if 'timeout_seconds' in entry:
+                manifest_timeouts[entry['module']] = float(entry['timeout_seconds'])
+
+    if explicit_modules:
+        targets = []
+        for mod in explicit_modules:
+            if cli_timeout is not None:
+                eff = cli_timeout
+            elif mod in manifest_timeouts:
+                eff = manifest_timeouts[mod]
+            else:
+                eff = tier_default
+            targets.append((mod, eff))
+        return targets
+
+    if tier == 'fast':
+        entries = list(manifest['fast'])
+    elif tier == 'extended':
+        entries = list(manifest['extended'])
+    else:
+        entries = list(manifest['fast']) + list(manifest['extended'])
+
+    targets = []
+    for entry in entries:
+        mod = entry['module']
+        if cli_timeout is not None:
+            eff = cli_timeout
+        elif 'timeout_seconds' in entry:
+            eff = float(entry['timeout_seconds'])
+        else:
+            eff = tier_default
+        targets.append((mod, eff))
+    return targets
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(
+        description='Run unittest modules under a +N-day pure-Python wall-clock shift guard.'
+    )
+    parser.add_argument('--days', type=float, default=30.0,
+                        help='Finite non-zero number of days to shift the wall clock (default: 30).')
+    parser.add_argument('--tier', choices=('fast', 'extended', 'full'), default='fast',
+                        help='Manifest tier to run when no explicit modules are given (default: fast).')
+    parser.add_argument('--portable', action='store_true',
+                        help='Unset ORCHESTRA_BD_BIN and ORCHESTRA_MEMBERSHIP_TEST_ROOT in children.')
+    parser.add_argument('--module-timeout', type=float, default=None,
+                        help='Per-module timeout in seconds (default: 240 fast / 600 full).')
+    parser.add_argument('--total-budget', type=float, default=None,
+                        help='Total monotonic budget in seconds (default: 600 fast / 5400 full).')
+    parser.add_argument('--confirm-runs', type=int, default=1,
+                        help='Shifted confirmation runs after U1 passes (default: 1).')
+    parser.add_argument('--fail-on-flaky', action='store_true',
+                        help='Exit 1 if any module is classified FLAKY.')
+    parser.add_argument('--verify-unshifted', action='store_true',
+                        help='Also run U1 unshifted even when S1 passes.')
+    parser.add_argument('--allowlist', default=str(DEFAULT_ALLOWLIST),
+                        help='Path to allowlist JSON (default: tools/clock_shift/allowlist.json).')
+    parser.add_argument('--manifest', default=str(DEFAULT_MANIFEST),
+                        help='Path to manifest JSON (default: tools/clock_shift/modules.json).')
+    parser.add_argument('--json', action='store_true',
+                        help='Emit machine-readable JSON report to stdout.')
+    parser.add_argument('--python-flag', action='append', default=[],
+                        help='Extra interpreter flag passed to child python (repeatable, e.g. -S).')
+    parser.add_argument('modules', nargs='*',
+                        help='Optional explicit unittest module names to run instead of a manifest tier.')
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+
+    if not math.isfinite(args.days) or args.days == 0.0:
+        sys.stderr.write('clock_shift_run.py: --days must be a finite non-zero number\n')
+        return 2
+    if args.module_timeout is not None and (not math.isfinite(args.module_timeout) or args.module_timeout <= 0):
+        sys.stderr.write('clock_shift_run.py: --module-timeout must be > 0\n')
+        return 2
+    if args.total_budget is not None and (not math.isfinite(args.total_budget) or args.total_budget <= 0):
+        sys.stderr.write('clock_shift_run.py: --total-budget must be > 0\n')
+        return 2
+    if args.confirm_runs < 0:
+        sys.stderr.write('clock_shift_run.py: --confirm-runs must be >= 0\n')
+        return 2
+
+    try:
+        allowlist = load_allowlist(args.allowlist)
+        manifest = load_manifest(args.manifest)
+    except ConfigError as exc:
+        sys.stderr.write('clock_shift_run.py: %s\n' % exc)
+        return 2
+
+    tier_label = 'explicit' if args.modules else args.tier
+    budget_seconds = args.total_budget
+    if budget_seconds is None:
+        budget_seconds = 600.0 if (args.modules or args.tier == 'fast') else 5400.0
+
+    targets = _select_targets(manifest, args.tier, args.modules, args.module_timeout)
+    started = time.monotonic()
+    deadline = started + budget_seconds
+
+    results = []
+    for mod, mod_timeout in targets:
+        rec = run_guarded_module(
+            module=mod,
+            days=args.days,
+            module_timeout=mod_timeout,
+            deadline=deadline,
+            allowlist=allowlist,
+            repo_root=REPO_ROOT,
+            shim_dir=SHIM_DIR,
+            confirm_runs=args.confirm_runs,
+            portable=args.portable,
+            verify_unshifted=args.verify_unshifted,
+            python_flags=args.python_flag,
+        )
+        results.append(rec)
+
+    total_seconds = round(time.monotonic() - started, 3)
+    summary_counts = {}
+    for rec in results:
+        summary_counts[rec['status']] = summary_counts.get(rec['status'], 0) + 1
+
+    if args.json:
+        payload = {
+            'base_days': args.days,
+            'tier': tier_label,
+            'total_seconds': total_seconds,
+            'budget_seconds': budget_seconds,
+            'summary_counts': summary_counts,
+            'modules': results,
+        }
+        print(json.dumps(payload, indent=2, sort_keys=True), flush=True)
+    else:
+        print(_format_human_table(results, args.days, tier_label, total_seconds, budget_seconds), flush=True)
+
+    _emit_github_annotations(results, args.fail_on_flaky)
+
+    failed = False
+    for rec in results:
+        if rec['status'] in EXIT_ONE_STATUSES:
+            failed = True
+        elif rec['status'] == 'FLAKY' and args.fail_on_flaky:
+            failed = True
+    return 1 if failed else 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
