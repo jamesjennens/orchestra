@@ -3346,6 +3346,42 @@ print(json.dumps(admin.coordination_backup(root, project)))
             self.write_config()
             reg_path.write_text(json.dumps(good_reg), encoding='utf-8')
 
+        # (1b) Pin strict reader directly on absent & unreadable .sessions.json (kills Q1a/Q1d/absent-empty/fallback
+        #      mutants even with r10-m1's defense-in-depth `rev_author not in ownership` check present).
+        key_q1s = 'iface.r11n4q1s.v1'
+        d_q1s = self.success('propose', self.draft(key=key_q1s, operation_id='r11-n4-q1s-prop'))
+        try:
+            reg_path.unlink()
+            with self.assertRaisesRegex(ValueError, 'missing'):
+                sessions.read_existing_registry(self.project_path)
+            for st in ('enabled', 'absent'):
+                if st == 'enabled':
+                    self.config[CONFIG] = dict(saved_cfg)
+                else:
+                    self.config.pop(CONFIG, None)
+                self.write_config()
+                with self.subTest(case='q1-strict-absent-message', state=st):
+                    with self.assertRaisesRegex(ValueError, 'missing or unreadable'):
+                        self._run_interface_apply(OPERATOR, {
+                            'schema_version': 1, 'operation': 'accept', 'operation_id': f'r11-n4-q1a-{st}',
+                            'key': key_q1s, 'revision': 1, 'record_sha256': d_q1s['sha256'],
+                            'acceptance_state': 'accepted', 'acceptance': acceptance(),
+                        })
+            reg_path.write_text('{corrupt', encoding='utf-8')
+            self.config[CONFIG] = dict(saved_cfg)
+            self.write_config()
+            with self.subTest(case='q1-strict-unreadable-message'):
+                with self.assertRaisesRegex(ValueError, 'missing or unreadable'):
+                    self._run_interface_apply(OPERATOR, {
+                        'schema_version': 1, 'operation': 'accept', 'operation_id': 'r11-n4-q1u',
+                        'key': key_q1s, 'revision': 1, 'record_sha256': d_q1s['sha256'],
+                        'acceptance_state': 'accepted', 'acceptance': acceptance(),
+                    })
+        finally:
+            self.config[CONFIG] = dict(saved_cfg)
+            self.write_config()
+            reg_path.write_text(json.dumps(good_reg), encoding='utf-8')
+
         # (2) N2b: R1's note already present on row without staging_audit_repaired_by on receipt ->
         #     R1 re-run persists staging_audit_repaired_by=R1 without duplicating note -> R2 sees already=True.
         with self.subTest(case='n2b-same-reconciler-rerun'):
