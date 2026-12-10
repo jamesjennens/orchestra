@@ -435,12 +435,40 @@ def prove_path(path, a_data, r_data, a_mode, r_mode, stages=None):
 
 
 def tree_with_blobs(git, base_tree, replacements):
-    """base_tree with the given (mode, blob, path) entries replaced, built in the scratch index only."""
-    git.run(['read-tree', base_tree])
-    info = ''.join('%s %s\t%s\0' % (mode, oid, path) for mode, oid, path in replacements).encode('utf-8', 'surrogateescape')
-    git.run(['update-index', '-z', '--index-info'], data=info)
-    _, out = git.run(['write-tree'])
-    return out.decode().strip()
+    """base_tree with the given (mode, blob, path) entries replaced, rebuilt purely in the object store (r4).
+
+    No index is read, written or named (no read-tree, update-index, write-tree or GIT_INDEX_FILE), because Git for
+    Windows refuses tab and newline names in an index. The base's blobs and gitlinks come from ls-tree -r -z; the
+    replacements are applied in memory; each directory is written bottom-up with mktree -z. A replacement that
+    would turn a directory into a file, or a file into a directory, is refused rather than written."""
+    entries = {path: (mode, kind, oid) for path, (mode, kind, oid) in list_tree(git, base_tree).items()}
+    for mode, oid, path in replacements:
+        if any(name.startswith(path + '/') for name in entries):
+            raise ToolError('replacement %s collides with a directory of the base tree' % path)
+        parts = path.split('/')
+        for depth in range(1, len(parts)):
+            if '/'.join(parts[:depth]) in entries:
+                raise ToolError('replacement %s collides with the file %s' % (path, '/'.join(parts[:depth])))
+        entries[path] = (mode, 'commit' if mode == '160000' else 'blob', oid)
+    # Every directory (including the root '') gets a key; each non-root directory is written as a tree entry
+    # into its parent once it is built, so children are always written before their parents.
+    children = {'': {}}
+    for path, value in entries.items():
+        parts = path.split('/')
+        for depth in range(1, len(parts)):
+            children.setdefault('/'.join(parts[:depth]), {})
+        parent = '/'.join(parts[:-1])
+        children.setdefault(parent, {})[parts[-1]] = value
+    for directory in sorted(children, key=lambda d: (-(d.count('/') + 1) if d else 0, d)):
+        rows = b''.join(('%s %s %s\t%s\0' % (mode, kind, oid, name)).encode('utf-8', 'surrogateescape')
+                        for name, (mode, kind, oid) in sorted(children[directory].items()))
+        _, out = git.run(['mktree', '-z'], data=rows)
+        sha = out.decode().strip()
+        if directory == '':
+            return sha
+        parent, _, name = directory.rpartition('/')
+        children.setdefault(parent, {})[name] = ('040000', 'tree', sha)
+    raise ToolError('internal: the root tree was not written')
 
 
 def pair_stages(git, pair):
