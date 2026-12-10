@@ -938,6 +938,83 @@ class FixturePlumbing(unittest.TestCase):
             self.assertEqual(tool.list_tree(tool.Git(fixture.repo), tree), {})
 
 
+class ObjectStoreTreeBuilder(unittest.TestCase):
+    """r4 (Option A, rc-682r3): tree_with_blobs rebuilds the result tree in the object store. No index is read,
+    written or named (no read-tree, update-index or write-tree), so tab and newline names work on Windows too."""
+
+    def _fixture_with_modes(self, root):
+        fixture = Fixture(root)
+
+        def blob(data):
+            return git(fixture.repo, 'hash-object', '-w', '--stdin', data=data).encode()
+
+        target = fixture.commit({'x': b'x\n'})
+        inner = git(fixture.repo, 'mktree', '-z', data=b'100644 blob ' + blob(b'deep\n') + b'\tdeep.txt\0')
+        dir_tree = git(fixture.repo, 'mktree', '-z', data=b'040000 tree ' + inner.encode() + b'\tinner\0')
+        root_rows = (b'100644 blob ' + blob(b'plain\n') + b'\tplain.txt\0'
+                     + b'100755 blob ' + blob(b'#!/bin/sh\n') + b'\texec.sh\0'
+                     + b'120000 blob ' + blob(b'plain.txt') + b'\tlink\0'
+                     + b'160000 commit ' + target.encode() + b'\tsub\0'
+                     + b'040000 tree ' + dir_tree.encode() + b'\tdir\0'
+                     + b'100644 blob ' + blob(b'sibling\n') + b'\tdir.txt\0')
+        base = git(fixture.repo, 'mktree', '-z', data=root_rows)
+        replacements = [('100755', blob(b'new exec\n').decode(), 'exec.sh'),
+                        ('120000', blob(b'other.txt').decode(), 'link'),
+                        ('100644', blob(b'changed\n').decode(), 'dir/inner/deep.txt'),
+                        ('100644', blob(b'new\n').decode(), 'plain.txt')]
+        return fixture, base, replacements
+
+    def _index_built(self, tool, fixture, base, replacements):
+        """Reference only: the r3 index-based builder, kept to prove the object-store tree id is the same."""
+        with tool.Scratch(tool.Git(fixture.repo)) as scratch:
+            scratch.git.run(['read-tree', base])
+            info = ''.join('%s %s\t%s\0' % (m, o, p) for m, o, p in replacements).encode('utf-8', 'surrogateescape')
+            scratch.git.run(['update-index', '-z', '--index-info'], data=info)
+            _, out = scratch.git.run(['write-tree'])
+        return out.decode().strip()
+
+    def test_object_store_tree_id_equals_index_built_id_with_modes_preserved(self):
+        tool = _tool()
+        with tempfile.TemporaryDirectory() as root:
+            fixture, base, replacements = self._fixture_with_modes(root)
+            built = tool.tree_with_blobs(tool.Git(fixture.repo), base, replacements)
+            self.assertEqual(built, self._index_built(tool, fixture, base, replacements))
+            entries = tool.list_tree(tool.Git(fixture.repo), built)
+            self.assertEqual(entries['exec.sh'][0], '100755')
+            self.assertEqual(entries['link'][0], '120000')
+            self.assertEqual(entries['sub'][0], '160000')
+            self.assertEqual(entries['sub'][1], 'commit')
+            self.assertEqual(entries['dir/inner/deep.txt'][0], '100644')
+            self.assertEqual(entries['dir/inner/deep.txt'][2], replacements[2][1])
+            self.assertEqual(entries['plain.txt'][2], replacements[3][1])
+            self.assertEqual(sorted(entries), sorted(tool.list_tree(tool.Git(fixture.repo), base)))
+
+    def test_tree_is_built_without_any_index(self):
+        tool = _tool()
+        with tempfile.TemporaryDirectory() as root:
+            fixture, base, replacements = self._fixture_with_modes(root)
+            calls = []
+            real_run = tool.Git.run
+
+            def recording(git_self, args, ok=(0,), data=None):
+                calls.append(args[0])
+                return real_run(git_self, args, ok=ok, data=data)
+
+            with patch.object(tool.Git, 'run', recording):
+                tool.tree_with_blobs(tool.Git(fixture.repo), base, replacements)
+            for forbidden in ('read-tree', 'update-index', 'write-tree'):
+                self.assertNotIn(forbidden, calls)
+            self.assertFalse((Path(fixture.repo) / '.git' / 'index').exists())
+
+    def test_replacement_that_collides_with_a_directory_is_refused(self):
+        tool = _tool()
+        with tempfile.TemporaryDirectory() as root:
+            fixture, base, _ = self._fixture_with_modes(root)
+            blob = git(fixture.repo, 'hash-object', '-w', '--stdin', data=b'clash\n')
+            with self.assertRaises(tool.ToolError):
+                tool.tree_with_blobs(tool.Git(fixture.repo), base, [('100644', blob, 'dir')])
+
+
 class ExitCodes(unittest.TestCase):
     def test_priority_is_3_then_1_then_0(self):
         tool = _tool()
