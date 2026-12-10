@@ -7,6 +7,7 @@ import io
 import json
 import os
 import platform
+import re
 import shutil
 import socket
 import subprocess
@@ -16,6 +17,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 TESTS_DIR = ROOT / 'tests'
@@ -31,6 +33,51 @@ if str(TESTS_DIR) not in sys.path:
 import run_ci  # noqa: E402
 
 IS_LINUX_X86_64 = platform.system() == 'Linux' and platform.machine() in ('x86_64', 'amd64')
+
+# Exact byte-for-byte unit job block from released main 5f8c1714 (.github/workflows/tests.yml:14-32, C1).
+_EXPECTED_UNIT_JOB_BYTES = (
+    b"  unit:\n"
+    b"    strategy:\n"
+    b"      fail-fast: false\n"
+    b"      matrix:\n"
+    b"        os: [ubuntu-latest, windows-latest]\n"
+    b"        python: ['3.10', '3.13']\n"
+    b"    runs-on: ${{ matrix.os }}\n"
+    b"    steps:\n"
+    b"      - uses: actions/checkout@v7\n"
+    b"        with:\n"
+    b"          persist-credentials: false\n"
+    b"          # Full history so the two pre-VOID compatibility tests can export the\n"
+    b"          # kit from the repository's own history (tests/test_lifecycle_voids_native.py)\n"
+    b"          # instead of skipping for want of ORCHESTRA_F0_REVIEW_BASE.\n"
+    b"          fetch-depth: 0\n"
+    b"      - uses: actions/setup-python@v7\n"
+    b"        with:\n"
+    b"          python-version: ${{ matrix.python }}\n"
+    b"      - run: python -X utf8 tests/run_ci.py\n"
+)
+
+
+def _extract_workflow_job_blocks(raw_bytes):
+    """Split the ``jobs:`` section of a GitHub Actions workflow into exact raw byte blocks."""
+    lines = raw_bytes.splitlines(keepends=True)
+    in_jobs = False
+    current_name = None
+    blocks = {}
+    for line in lines:
+        if not in_jobs:
+            if line.strip() == b'jobs:':
+                in_jobs = True
+            continue
+        if line and not line.startswith((b' ', b'\t', b'#', b'\n', b'\r')):
+            break
+        match = re.match(rb'^  ([A-Za-z0-9_-]+):\s*\r?\n?$', line)
+        if match:
+            current_name = match.group(1).decode('ascii')
+            blocks[current_name] = [line]
+        elif current_name is not None:
+            blocks[current_name].append(line)
+    return {name: b''.join(parts) for name, parts in blocks.items()}
 
 
 def _make_tar_gz(member_name, payload_bytes):
@@ -606,6 +653,128 @@ class NativeRunnerAdversarialTests(unittest.TestCase):
             # Mismatched --shard without --shards is rejected.
             bad = _run_ci_subprocess('--shard=1', f'--start-dir={tests_dir}')
             self.assertEqual(bad.returncode, 2, bad.stderr)
+
+    def test_native_job_pins_exact_node_22_and_unit_job_is_byte_identical(self):
+        raw = WORKFLOW.read_bytes()
+        jobs = _extract_workflow_job_blocks(raw)
+        self.assertIn('unit', jobs)
+        self.assertIn('native', jobs)
+        self.assertIn('release', jobs)
+
+        # C1: unit job must remain unchanged byte for byte from 5f8c1714.
+        self.assertEqual(
+            jobs['unit'],
+            _EXPECTED_UNIT_JOB_BYTES,
+            'C1 violated: unit job in .github/workflows/tests.yml must be unchanged byte for byte',
+        )
+        self.assertNotIn(b'setup-node', jobs['unit'])
+
+        native_text = jobs['native'].decode('utf-8')
+        checkout_match = re.search(r'^\s*-\s+uses:\s+actions/checkout@(v\d+)\s*$', native_text, re.MULTILINE)
+        python_match = re.search(r'^\s*-\s+uses:\s+actions/setup-python@(v\d+)\s*$', native_text, re.MULTILINE)
+        node_step_match = re.search(
+            r'^\s*-\s+uses:\s+actions/setup-node@(v\d+)\s*\n((?:\s{8,}.*\n)*)',
+            native_text,
+            re.MULTILINE,
+        )
+        self.assertIsNotNone(checkout_match, 'native job must pin actions/checkout')
+        self.assertIsNotNone(python_match, 'native job must pin actions/setup-python')
+        self.assertIsNotNone(node_step_match, 'native job must configure actions/setup-node')
+
+        # Pinned major tag of actions/setup-node must match the other actions in the workflow.
+        self.assertEqual(node_step_match.group(1), checkout_match.group(1))
+        self.assertEqual(node_step_match.group(1), python_match.group(1))
+
+        # Exact Node 22 LTS version (major.minor.patch, no floating range) and no automatic cache.
+        node_with_block = node_step_match.group(2)
+        version_match = re.search(r"^\s*node-version:\s*['\"]?([^'\"\s#]+)['\"]?\s*$", node_with_block, re.MULTILINE)
+        self.assertIsNotNone(version_match, 'actions/setup-node step must specify node-version')
+        pinned_node = version_match.group(1)
+        self.assertRegex(
+            pinned_node,
+            r'^22\.\d+\.\d+$',
+            f'native job must pin an exact Node 22.x.y LTS release, got {pinned_node!r}',
+        )
+        self.assertEqual(pinned_node, '22.22.1')
+        self.assertRegex(
+            node_with_block,
+            re.compile(r'^\s*package-manager-cache:\s*false\s*$', re.MULTILINE),
+        )
+
+        # Node must be set up before running the native shard.
+        run_shard_pos = native_text.find('--native --shard')
+        self.assertGreater(run_shard_pos, node_step_match.start())
+
+    def test_native_ci_summary_records_node_version_or_absent(self):
+        with tempfile.TemporaryDirectory(prefix='native-ci-node-ver-') as tmp:
+            tmp_path = Path(tmp)
+            bd = _write_executable(tmp_path / 'bin' / 'bd')
+            _write_executable(tmp_path / 'bin' / 'dolt')
+            tests_dir = tmp_path / 'suite'
+            tests_dir.mkdir()
+            (tests_dir / 'test_one.py').write_text(
+                'import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): pass\n',
+                encoding='utf-8',
+            )
+
+            # Case 1: stub node on PATH -> native CI summary records node --version.
+            fake_bin = tmp_path / 'fake_node_bin'
+            fake_bin.mkdir()
+            if os.name == 'nt':
+                (fake_bin / 'node.cmd').write_text('@echo off\r\necho v22.22.1\r\n', encoding='utf-8')
+                sys_dir = os.path.join(os.environ.get('SystemRoot', r'C:\Windows'), 'System32')
+                present_path = os.pathsep.join([str(fake_bin), sys_dir])
+            else:
+                _write_executable(fake_bin / 'node', b'#!/bin/sh\nif [ "$1" = "--version" ]; then echo v22.22.1; exit 0; fi\nexit 1\n')
+                present_path = str(fake_bin)
+
+            done_present = _run_ci_subprocess(
+                '--native', '--shard=1', '--shards=1', f'--start-dir={tests_dir}',
+                env_overrides={'ORCHESTRA_BD_BIN': str(bd), 'PATH': present_path},
+            )
+            self.assertEqual(done_present.returncode, 0, done_present.stdout + '\n' + done_present.stderr)
+            summary_present = [line for line in done_present.stdout.splitlines() if line.startswith('CI summary: ')]
+            self.assertEqual(len(summary_present), 1, done_present.stdout)
+            self.assertIn('node=v22.22.1', summary_present[0])
+
+            # Case 2: node absent from PATH -> native CI summary records "node absent".
+            empty_bin = tmp_path / 'empty_bin'
+            empty_bin.mkdir()
+            if os.name == 'nt':
+                sys_dir = os.path.join(os.environ.get('SystemRoot', r'C:\Windows'), 'System32')
+                absent_path = os.pathsep.join([str(empty_bin), sys_dir])
+            else:
+                absent_path = str(empty_bin)
+            self.assertIsNone(shutil.which('node', path=absent_path), 'test setup requires node absent from PATH')
+
+            done_absent = _run_ci_subprocess(
+                '--native', '--shard=1', '--shards=1', f'--start-dir={tests_dir}',
+                env_overrides={'ORCHESTRA_BD_BIN': str(bd), 'PATH': absent_path},
+            )
+            self.assertEqual(done_absent.returncode, 0, done_absent.stdout + '\n' + done_absent.stderr)
+            summary_absent = [line for line in done_absent.stdout.splitlines() if line.startswith('CI summary: ')]
+            self.assertEqual(len(summary_absent), 1, done_absent.stdout)
+            self.assertIn('node absent', summary_absent[0])
+
+        # Direct unit checks for detect_node_version() edge cases.
+        with mock.patch.object(run_ci.shutil, 'which', return_value=None):
+            self.assertEqual(run_ci.detect_node_version(), 'node absent')
+        with mock.patch.object(run_ci.shutil, 'which', return_value='/fake/node'):
+            with mock.patch.object(run_ci.subprocess, 'run', side_effect=FileNotFoundError):
+                self.assertEqual(run_ci.detect_node_version(), 'node absent')
+            with mock.patch.object(run_ci.subprocess, 'run', side_effect=OSError('exec failed')):
+                self.assertEqual(run_ci.detect_node_version(), 'node=error')
+            failed = subprocess.CompletedProcess(['/fake/node', '--version'], 9, '', 'bad option')
+            with mock.patch.object(run_ci.subprocess, 'run', return_value=failed):
+                self.assertEqual(run_ci.detect_node_version(), 'node=error(exit=9)')
+            empty_ok = subprocess.CompletedProcess(['/fake/node', '--version'], 0, '', '')
+            with mock.patch.object(run_ci.subprocess, 'run', return_value=empty_ok):
+                self.assertEqual(run_ci.detect_node_version(), 'node=unknown')
+
+        real_node = shutil.which('node')
+        if real_node:
+            actual = subprocess.run([real_node, '--version'], capture_output=True, text=True, check=True).stdout.strip()
+            self.assertEqual(run_ci.detect_node_version(), f'node={actual}')
 
 
 if __name__ == '__main__':

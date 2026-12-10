@@ -75,6 +75,32 @@ def _fail_prerequisite(message):
     raise NativePrerequisiteError(line)
 
 
+def detect_node_version():
+    """Return 'node=<version>' from ``node --version``, or 'node absent' when node is unavailable."""
+    node = shutil.which('node')
+    if not node:
+        return 'node absent'
+    try:
+        proc = subprocess.run(
+            [node, '--version'],
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            timeout=10,
+        )
+    except FileNotFoundError:
+        return 'node absent'
+    except (OSError, subprocess.SubprocessError):
+        return 'node=error'
+    if proc.returncode != 0:
+        return f'node=error(exit={proc.returncode})'
+    lines = [line.strip() for line in (proc.stdout or '').splitlines() if line.strip()]
+    if not lines:
+        return 'node=unknown'
+    return f'node={lines[0]}'
+
+
 def is_real_bd_skip(reason):
     """Return True if a unittest skip reason indicates missing or unusable real bd/dolt."""
     text = str(reason or '')
@@ -385,6 +411,8 @@ def main(argv=None):
             f'bd_skips={len(real_bd_skips)}',
             f'elapsed={elapsed:.2f}s',
         ])
+        if args.native:
+            parts.append(detect_node_version())
         print('CI summary: ' + ' '.join(parts), flush=True)
 
         if args.native and real_bd_skips:

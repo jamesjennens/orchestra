@@ -47,6 +47,10 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.10'
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22.22.1'
+          package-manager-cache: false
       - name: Provision pinned bd and dolt
         run: |
           BD_ROOT="${RUNNER_TEMP}/orchestra-native-bd"
