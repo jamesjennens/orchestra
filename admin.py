@@ -736,6 +736,7 @@ _CI_GATE_MANUAL_RESOLUTIONS = frozenset({'committed', 'finalized'})
 _CI_GATE_PENDING_KEYS = frozenset({'project', 'proposed_doc', 'entry'})
 _CI_GATE_PENDING_FINALIZING_KEYS = _CI_GATE_PENDING_KEYS | frozenset({'finalizing'})
 _CI_GATE_RECONCILED_KEYS = frozenset({'project', 'actor', 'at', 'proposed_doc'})
+_CI_GATE_RECONCILED_R6_KEYS = frozenset({'project', 'proposed_doc'})
 _CI_GATE_AUDIT_TOP_KEYS = frozenset({'schema_version', 'entries', 'pending', 'migrated_legacy_sha256', 'reconciled'})
 _CI_GATE_PREVIOUS_MODES = frozenset({'off', 'required', 'damaged'})
 _CI_GATE_AUDIT_MODES = frozenset({'off', 'required', 'discarded'})
@@ -943,37 +944,63 @@ def _ci_gate_reconciled_receipt(project, entry, proposed_doc):
     }
 
 
-def _valid_ci_gate_reconciled_record(proj_key, rec):
-    """Validate one per-project reconciled retry-identity receipt (kittrial-5bb.680 r6/r7, d1 / inv-a / inv-d)."""
+def _normalize_ci_gate_reconciled_record(proj_key, rec):
+    """Validate and normalize one per-project reconciled retry-identity receipt
+    (kittrial-5bb.680 r6/r7/r8, d1 / inv-a / inv-d).
+
+    Accepts the canonical r7+ shape ``{project, actor, at, proposed_doc}`` and upgrades a valid
+    r6-shape receipt ``{project, proposed_doc}`` from ``proposed_doc['set_by']`` and ``['set_at']``
+    so one r6 receipt never marks the whole audit store damaged. Returns the normalized dict or None.
+    """
     import review_workflow
     if not isinstance(proj_key, str) or not proj_key.strip() or len(proj_key) > 128:
-        return False
+        return None
     try:
         validate_name(proj_key)
     except ValueError:
-        return False
-    if not isinstance(rec, dict) or set(rec) != _CI_GATE_RECONCILED_KEYS:
-        return False
+        return None
+    if not isinstance(rec, dict):
+        return None
+    keys = set(rec)
+    if keys not in (_CI_GATE_RECONCILED_KEYS, _CI_GATE_RECONCILED_R6_KEYS):
+        return None
     if rec.get('project') != proj_key:
-        return False
-    actor = rec.get('actor')
-    at = rec.get('at')
-    if not isinstance(actor, str) or not actor.strip() or len(actor) > 200:
-        return False
-    if not isinstance(at, str) or not at.strip() or len(at) > 64:
-        return False
+        return None
     try:
-        review_workflow.plain_text(actor, 'actor')
-        review_workflow.plain_text(at, 'at')
         proposed = _validate_ci_gate_doc(rec.get('proposed_doc'))
     except (ValueError, TypeError):
-        return False
-    if actor != proposed['set_by'] or at != proposed['set_at']:
-        return False
+        return None
     encoded_policy = (json.dumps(proposed, indent=2, sort_keys=True) + '\n').encode('utf-8')
     if len(encoded_policy) > CI_GATE_MAX_BYTES:
-        return False
-    return True
+        return None
+    if keys == _CI_GATE_RECONCILED_R6_KEYS:
+        actor = proposed['set_by']
+        at = proposed['set_at']
+    else:
+        actor = rec.get('actor')
+        at = rec.get('at')
+        if not isinstance(actor, str) or not actor.strip() or len(actor) > 200:
+            return None
+        if not isinstance(at, str) or not at.strip() or len(at) > 64:
+            return None
+        try:
+            review_workflow.plain_text(actor, 'actor')
+            review_workflow.plain_text(at, 'at')
+        except ValueError:
+            return None
+        if actor != proposed['set_by'] or at != proposed['set_at']:
+            return None
+    return {
+        'project': proj_key,
+        'actor': actor,
+        'at': at,
+        'proposed_doc': proposed,
+    }
+
+
+def _valid_ci_gate_reconciled_record(proj_key, rec):
+    """Validate one per-project reconciled retry-identity receipt (kittrial-5bb.680 r6/r7/r8)."""
+    return _normalize_ci_gate_reconciled_record(proj_key, rec) is not None
 
 
 def _load_ci_gate_json(text):
@@ -1071,13 +1098,14 @@ def _ci_gate_audit_store_read_full(root):
         reconciled_map = {}
     elif isinstance(raw_reconciled, dict):
         for proj_key, rec in raw_reconciled.items():
-            if not _valid_ci_gate_reconciled_record(proj_key, rec):
+            norm_rec = _normalize_ci_gate_reconciled_record(proj_key, rec)
+            if norm_rec is None:
                 return (
                     kept, {}, None, {},
                     'reconciled retry identity for %r is not valid' % (proj_key,),
                     None, False,
                 )
-            reconciled_map[proj_key] = rec
+            reconciled_map[proj_key] = norm_rec
     else:
         return kept, {}, None, {}, 'reconciled is not a per-project map', None, False
     migrated_sha = record.get('migrated_legacy_sha256')
@@ -2206,6 +2234,7 @@ def ci_gate_set(root, project, mode, actor, *, repository='', workflow='', requi
                                 pass
                             if (
                                 self_state == 'ok'
+                                and own_pend['entry']['actor'] == actor
                                 and _ci_gate_doc_matches(live_self, reconciled_doc)
                                 and _same_ci_gate_policy(reconciled_doc, doc)
                             ):
@@ -2237,7 +2266,10 @@ def ci_gate_set(root, project, mode, actor, *, repository='', workflow='', requi
                                     f'ci-gate policy updated with pending audit record, but finalizing audit failed '
                                     f'({exc.strerror or exc}); rerun to reconcile'
                                 ) from None
-                            if _same_ci_gate_policy(reconciled_doc, doc):
+                            if (
+                                own_pend['entry']['actor'] == actor
+                                and _same_ci_gate_policy(reconciled_doc, doc)
+                            ):
                                 return reconciled_doc
                         else:
                             del pending_map[project]
@@ -2298,6 +2330,7 @@ def ci_gate_set(root, project, mode, actor, *, repository='', workflow='', requi
                             _fsync_dir(root)
                         except OSError as exc:
                             reconciled_map[project] = rec
+                            restored = False
                             if replaced:
                                 try:
                                     atomic_private_write(
@@ -2310,8 +2343,16 @@ def ci_gate_set(root, project, mode, actor, *, repository='', workflow='', requi
                                         ),
                                     )
                                     _fsync_dir(root)
+                                    restored = True
                                 except (OSError, ValueError):
-                                    pass
+                                    restored = False
+                            if replaced and not restored:
+                                raise ValueError(
+                                    f'ci-gate set outcome is indeterminate: the reconciled transition for '
+                                    f'{project} is already recorded, but clearing its retry receipt failed '
+                                    f'({exc.strerror or exc}) and restoring the receipt also failed; '
+                                    f'inspect `admin.py ci-gate {project} show` and `history` before retrying'
+                                ) from None
                             raise ValueError(
                                 f'ci-gate set failed: cannot clear reconciled retry receipt for {project} '
                                 f'({exc.strerror or exc}); rerun to reconcile'
