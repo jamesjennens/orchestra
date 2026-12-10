@@ -3002,7 +3002,7 @@ class PasswordPageCase(unittest.TestCase):
         self.assertEqual(0, done.returncode, done.stderr[-3000:])
         observed = json.loads(done.stdout.strip().splitlines()[-1])
         self.assertIs(True, observed['ok'])
-        self.assertEqual('api defaults, redeem, password, Home reset, Office policy, disable',
+        self.assertEqual('api defaults, redeem, password, Home reset both defaults, Office policy, disable',
                          observed['checks'])
 
 

@@ -168,7 +168,7 @@ function accountContext() {
   clearDialogs();
 }
 
-function usersContext(profile) {
+function usersContext(profile, revokeDefault = profile === 'office') {
   const policy = {
     profile,
     source: 'stored',
@@ -176,7 +176,7 @@ function usersContext(profile) {
     agent_credential_warning_days: 7,
     agent_credential_urgent_days: 0,
     agent_credential_extend_all: profile === 'home',
-    revoke_agent_credentials_on_account_change: profile === 'office',
+    revoke_agent_credentials_on_account_change: revokeDefault,
   };
   const calls = [];
   return {
@@ -232,6 +232,25 @@ async function usersPage(ctx) {
   clearDialogs();
 }
 
+// Home's revoke default still permits an explicit keep, and the checkbox starts checked.
+{
+  const ctx = usersContext('home', true);
+  const page = await usersPage(ctx);
+  const revoked = await dialogFor(button(page, 'Reset password').dispatch('click'));
+  const toggle = dispositionControls(revoked.dialog)[0];
+  assert(toggle);
+  assert.equal(Boolean(toggle.checked), true);
+  await answer(revoked, 'Issue reset code');
+  assert.deepEqual(ctx.calls[0], ['reset', 'usr_alex', true]);
+  clearDialogs();
+
+  const kept = await dialogFor(button(page, 'Reset password').dispatch('click'));
+  dispositionControls(kept.dialog)[0].checked = false;
+  await answer(kept, 'Issue reset code');
+  assert.deepEqual(ctx.calls[1], ['reset', 'usr_alex', false]);
+  clearDialogs();
+}
+
 // Office has no reset untick, and its policy-panel revoke switch is always on and disabled.
 {
   const ctx = usersContext('office');
@@ -274,4 +293,4 @@ async function usersPage(ctx) {
   clearDialogs();
 }
 
-console.log(JSON.stringify({ ok: true, checks: 'api defaults, redeem, password, Home reset, Office policy, disable' }));
+console.log(JSON.stringify({ ok: true, checks: 'api defaults, redeem, password, Home reset both defaults, Office policy, disable' }));

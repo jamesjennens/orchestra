@@ -13,11 +13,12 @@ function agentImpact(preview, disabledOwner = false) {
 }
 
 function resetPolicy(policy) {
-  if (policy && policy.profile === 'home' && policy.revoke_agent_credentials_on_account_change === false) {
-    return { optional: true, text: 'Home policy permits keeping agent credentials. They are kept by default; you may revoke them when this reset is used.' };
-  }
   if (policy && policy.profile === 'home') {
-    return { optional: false, text: 'The current Home policy revokes agent credentials when this reset is used.' };
+    const revoke = policy.revoke_agent_credentials_on_account_change === true;
+    return { optional: true, revoke,
+      text: revoke
+        ? 'Home policy permits keeping agent credentials. They are revoked by default; you may keep them when this reset is used.'
+        : 'Home policy permits keeping agent credentials. They are kept by default; you may revoke them when this reset is used.' };
   }
   if (policy) {
     return { optional: false, text: 'Office policy always revokes agent credentials when this reset is used.' };
@@ -115,7 +116,7 @@ export async function users(ctx) {
           h('button', { type: 'button', onclick: async (e) => {
             const button = e.currentTarget;
             const choice = resetPolicy(accountPolicy);
-            const revoke = choice.optional ? h('input', { type: 'checkbox', name: 'revoke_agent_credentials_on_account_change' }) : null;
+            const revoke = choice.optional ? h('input', { type: 'checkbox', name: 'revoke_agent_credentials_on_account_change', checked: choice.revoke === true }) : null;
             const body = h('span', { class: 'stack' },
               h('span', null, `You will see a single-use code, valid for 30 minutes, to pass to them through a trusted channel. Their current password keeps working until they use it. ${choice.text}`),
               revoke ? h('label', { class: 'toolbar' }, revoke, 'Revoke agent credentials when this reset is used') : null);
