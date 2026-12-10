@@ -117,7 +117,10 @@ def run_tick(accounts, latch, spool):
     cancel = threading.Event()
     if latch.latched:
         probe_name = names[0]
-        reply = accounts[probe_name](cancel)
+        try:
+            reply = accounts[probe_name](cancel)
+        except Exception as error:               # a failed probe never clears the latch
+            reply = {"status": "error", "error": type(error).__name__}
         if isinstance(reply, dict) and reply.get("status") == "ok-pin":
             latch.clear()
             spool.end_episode(latch.kind or "roots-pin-mismatch")

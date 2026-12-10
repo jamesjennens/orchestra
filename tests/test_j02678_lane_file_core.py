@@ -452,5 +452,87 @@ class TwoPhaseTick(unittest.TestCase):
         self.assertIn("helper-sha-mismatch", spool.lines[0])
 
 
+class FailClosedSites(RootsFixture):
+    """Error injection on every fail-closed site of the helper and the watcher policy.
+
+    Each site must answer with a refusal or a non-commit, never with a digest, a commit or a scan.
+    """
+
+    def test_non_json_stdin_is_malformed_not_a_scan(self):
+        reply = self.run_helper(b"not json")
+        self.assertEqual(reply, {"error": "unreadable", "detail": "malformed"})
+
+    def test_unknown_uid_has_no_account_and_is_a_boundary(self):
+        self.write_roots()
+        reply = self.run_helper(self.request("run", data=self.roots_path.read_bytes(), roots=[]), uid=4294967000)
+        self.assertEqual(reply, {"error": "unreadable", "detail": "boundary"})
+
+    def test_missing_roots_file_is_a_boundary_not_a_pin_match(self):
+        reply = self.run_helper(self.request("pin", data=b"", roots=[]))
+        self.assertEqual(reply, {"error": "unreadable", "detail": "boundary"})
+
+    def test_roots_path_that_is_a_directory_is_a_boundary(self):
+        os.makedirs(self.roots_path, exist_ok=True)
+        reply = self.run_helper(self.request("pin", data=b"", roots=[]))
+        self.assertEqual(reply, {"error": "unreadable", "detail": "boundary"})
+
+    def test_roots_that_is_not_json_is_a_boundary_even_with_a_matching_pin(self):
+        data = self.write_roots(raw=b"{not json")
+        reply = self.run_helper(self.request("pin", data=data, roots=[]))
+        self.assertEqual(reply, {"error": "unreadable", "detail": "boundary"})
+
+    def test_roots_with_the_wrong_schema_is_a_boundary(self):
+        data = self.write_roots(raw=json.dumps({"schema": 2, "accounts": {}}).encode())
+        reply = self.run_helper(self.request("pin", data=data, roots=[]))
+        self.assertEqual(reply, {"error": "unreadable", "detail": "boundary"})
+
+    def test_a_non_utf8_roots_file_is_a_boundary(self):
+        data = self.write_roots(raw=b"\xff\xfe\x00")
+        reply = self.run_helper(self.request("pin", data=data, roots=[]))
+        self.assertEqual(reply, {"error": "unreadable", "detail": "boundary"})
+
+    def test_a_request_without_a_scan_list_is_malformed(self):
+        data = self.write_roots()
+        body = json.dumps({"verb": "run", "roots_sha256": sha(data), "scan": "nope"}).encode()
+        self.assertEqual(self.run_helper(body), {"error": "unreadable", "detail": "malformed"})
+
+    def test_a_runner_that_raises_is_never_committed(self):
+        spool = policy.NoticeSpool()
+        latch = policy.PinLatch()
+
+        def boom(cancel):
+            raise RuntimeError("runner failed")
+
+        result = policy.run_tick({"A": boom, "B": lambda c: {"status": "ok"}}, latch, spool)
+        self.assertEqual(result.committed, ["B"])
+        self.assertFalse(result.halted)
+        self.assertEqual(spool.lines, [])
+
+    def test_a_missing_user_id_is_refused_for_both_via_values(self):
+        for via in ("credential", "session"):
+            with self.assertRaises(ValueError):
+                policy.identity_tuple({"via": via, "user_id": "", "agent_id": "agent_a" if via == "credential" else None})
+
+    def test_an_unknown_via_is_refused(self):
+        with self.assertRaises(ValueError):
+            policy.identity_tuple({"via": "oauth", "user_id": "usr_1", "agent_id": None})
+
+    def test_a_non_mapping_principal_is_refused(self):
+        with self.assertRaises(ValueError):
+            policy.identity_tuple("usr_1")
+
+    def test_a_probe_that_raises_keeps_the_latch(self):
+        spool = policy.NoticeSpool()
+        latch = policy.PinLatch()
+        policy.run_tick({"A": lambda c: {"error": "roots-pin-mismatch"}}, latch, spool)
+
+        def boom(cancel):
+            raise OSError("probe died")
+
+        result = policy.run_tick({"A": boom}, latch, spool)
+        self.assertTrue(latch.latched)
+        self.assertTrue(result.halted)
+
+
 if __name__ == "__main__":
     unittest.main()
