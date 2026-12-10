@@ -30,7 +30,8 @@ import lane_file_policy as policy
 HELPER_SOURCE = lane_file_helper.LANE_READ_SOURCE
 ME_UID = os.getuid()
 ME = pwd.getpwuid(ME_UID).pw_name
-TEST_SCRATCH = f"/data/scratch/{ME}/k678build/tmp"
+# kittrial-5bb.678 r4: overridable, so a builder other than the round-1 one keeps its fixtures in its own folder.
+TEST_SCRATCH = os.environ.get("K678_TEST_SCRATCH") or f"/data/scratch/{ME}/k678build/tmp"
 
 
 def load_helper():

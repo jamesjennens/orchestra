@@ -13,7 +13,7 @@ from lanefile import writer as w
 
 WRITER = "lane-file-watch"
 TASK = "kittrial-5bb.678"
-SCRATCH = "/data/scratch/opusjj/k678build/tmp"
+SCRATCH = os.environ.get("K678_TEST_SCRATCH") or tempfile.gettempdir()   # r4: was a fixed opusjj path
 
 
 class FakePort:

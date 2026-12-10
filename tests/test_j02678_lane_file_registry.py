@@ -199,8 +199,9 @@ class Overlap(unittest.TestCase):
 
 class Generations(unittest.TestCase):
     def setUp(self):
-        os.makedirs("/data/scratch/opusjj/k678build/tmp", exist_ok=True)
-        self._td = tempfile.TemporaryDirectory(dir="/data/scratch/opusjj/k678build/tmp")
+        scratch = os.environ.get("K678_TEST_SCRATCH") or tempfile.gettempdir()   # r4: was a fixed opusjj path
+        os.makedirs(scratch, exist_ok=True)
+        self._td = tempfile.TemporaryDirectory(dir=scratch)
         self.dir = Path(self._td.name)
 
     def tearDown(self):
