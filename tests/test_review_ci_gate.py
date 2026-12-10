@@ -2851,7 +2851,8 @@ class TestReviewCiGateR4Posix(unittest.TestCase):
             self.assertEqual([(e['actor'], e['previous_mode'], e['mode']) for e in hist],
                              [(OPERATOR, 'off', 'required'), (op2, 'required', 'off')])
 
-            # Real SIGKILL after phase 2 + same-policy retry by op2 -> keeps OPERATOR's live transition once
+            # Real SIGKILL after phase 2 + same-policy set by op2 (d1-early-ack-actor, r8):
+            # MUST finalize OPERATOR's live transition AND record op2's own entry separately!
             admin.ci_gate_set(
                 root, 'proj', 'required', OPERATOR,
                 repository=REPO_SLUG, workflow='Tests', required_jobs=[REQUIRED_JOBS[0]],
@@ -2863,9 +2864,10 @@ class TestReviewCiGateR4Posix(unittest.TestCase):
             retry2 = self._run_admin_with_kill(root, killer, None, 'ci-gate', 'proj', 'set',
                                                '--mode', 'off', '--actor', op2)
             self.assertEqual(retry2.returncode, 0, retry2.stderr)
+            self.assertEqual(admin.ci_gate_config(projs['proj'])['set_by'], op2)
             hist2 = admin.ci_gate_audit_history(root, project='proj')
-            self.assertEqual([(e['actor'], e['previous_mode'], e['mode']) for e in hist2[-2:]],
-                             [(OPERATOR, 'off', 'required'), (OPERATOR, 'required', 'off')])
+            self.assertEqual([(e['actor'], e['previous_mode'], e['mode']) for e in hist2[-3:]],
+                             [(OPERATOR, 'off', 'required'), (OPERATOR, 'required', 'off'), (op2, 'off', 'off')])
 
     def test_inv_b_indeterminate_per_project_pending_and_lock_order(self):
         """inv-b-indeterminate / c1-cross-project / o-notes N1:
@@ -4859,13 +4861,16 @@ class TestReviewCiGateR7(unittest.TestCase):
                      for e in admin.ci_gate_audit_history(root, 'projb')]
             self.assertEqual(hist2, [(OPERATOR, 'off', 'required'), (OPERATOR, 'required', 'required')])
 
-        # (4) Reader validation rejects receipts missing actor/at or with cross-field mismatch
+        # (4) Reader validation rejects half-formed/extra-key receipts or cross-field mismatch
+        #     (valid r6 {project, proposed_doc} receipts are upgraded per receipt-shape-damages-store)
         with tempfile.TemporaryDirectory() as td:
             root, projs = self._seed_reconciled_receipt_via_foreign_set(td)
             audit_path = root / admin.CI_GATE_AUDIT_FILE
             good_store = json.loads(audit_path.read_text(encoding='utf-8'))
             for label, mutator in (
-                ('missing actor/at', lambda r: {'project': r['project'], 'proposed_doc': r['proposed_doc']}),
+                ('missing at only', lambda r: {'project': r['project'], 'actor': r['actor'],
+                                               'proposed_doc': r['proposed_doc']}),
+                ('extra key', lambda r: dict(r, extra='unexpected')),
                 ('actor mismatch', lambda r: dict(r, actor=op2)),
                 ('at mismatch', lambda r: dict(r, at='2020-01-01T00:00:00Z')),
             ):
@@ -5159,6 +5164,233 @@ class TestReviewCiGateR7(unittest.TestCase):
             dep_after = json.loads(dep_path.read_text(encoding='utf-8'))
             self.assertEqual([k for k in dep_after if k.startswith('ci_gate_audit')], [])
             self.assertEqual(len(list(root.glob(f'{admin.CI_GATE_AUDIT_FILE}.legacy-damaged*'))), 1)
+
+
+class TestReviewCiGateR8(unittest.TestCase):
+    """Fail-first cross-platform tests for kittrial-5bb.680 r8:
+    - d1-early-ack-actor (inv-a): early returns from BOTH pending and finalizing states check
+      the requesting actor; a different operator's identical set finalizes A's transition and
+      records B's set as its own entry;
+    - d1-rollback-failure-indeterminate (inv-a): when acknowledgement root-dir sync fails AND
+      restoring the receipt also fails (write or rollback dir-sync), report outcome as
+      INDETERMINATE directing the operator to inspect show/history before retrying (never
+      'rerun to reconcile');
+    - receipt-shape-damages-store (inv-a/inv-d): valid r6-shape receipts ({project, proposed_doc})
+      upgrade from proposed_doc['set_by']/['set_at'] without classifying the store as damaged
+      or archiving history."""
+
+    def test_d1_early_ack_checks_actor_in_both_pending_and_finalizing_states(self):
+        """d1-early-ack-actor (inv-a): test BOTH pending (live match) and finalizing states on
+        the same project with two operators (OPERATOR and operator-two)."""
+        op2 = 'operator-two'
+
+        for finalizing, label in ((False, 'pending'), (True, 'finalizing')):
+            # (1) Different operator runs an identical set -> finalizes OPERATOR, then records op2
+            with self.subTest(state=label, case='different-operator'), tempfile.TemporaryDirectory() as td:
+                root, projs = init_deployment(td, review_writes=True, projects=('projb',))
+                dep_path = root / 'deployment.private.json'
+                cfg = json.loads(dep_path.read_text(encoding='utf-8'))
+                cfg['operators'] = [OPERATOR, op2]
+                dep_path.write_text(json.dumps(cfg), encoding='utf-8')
+                TestReviewCiGateR6._seed_live_pending_slot(root, projs['projb'], 'projb', finalizing=finalizing)
+
+                out = admin.ci_gate_set(root, 'projb', 'off', op2)
+                self.assertEqual(
+                    out['set_by'], op2,
+                    f'd1-early-ack-actor bug ({label}): op2 identical set returned {out["set_by"]!r}!',
+                )
+                self.assertEqual(admin.ci_gate_config(projs['projb'])['set_by'], op2)
+                hist = [(e['actor'], e['previous_mode'], e['mode'])
+                        for e in admin.ci_gate_audit_history(root, 'projb')]
+                self.assertEqual(
+                    hist,
+                    [(OPERATOR, 'off', 'required'), (OPERATOR, 'required', 'off'), (op2, 'off', 'off')],
+                    f'd1-early-ack-actor bug ({label}): op2 entry missing from audit: {hist}',
+                )
+                store = json.loads((root / admin.CI_GATE_AUDIT_FILE).read_text(encoding='utf-8'))
+                self.assertEqual(store.get('pending', {}), {})
+
+            # (2) Control: original operator retries identically -> early return with no duplicate
+            with self.subTest(state=label, case='same-operator'), tempfile.TemporaryDirectory() as td:
+                root, projs = init_deployment(td, review_writes=True, projects=('projb',))
+                TestReviewCiGateR6._seed_live_pending_slot(root, projs['projb'], 'projb', finalizing=finalizing)
+
+                out = admin.ci_gate_set(root, 'projb', 'off', OPERATOR)
+                self.assertEqual(out['set_by'], OPERATOR)
+                hist = [(e['actor'], e['previous_mode'], e['mode'])
+                        for e in admin.ci_gate_audit_history(root, 'projb')]
+                self.assertEqual(
+                    hist, [(OPERATOR, 'off', 'required'), (OPERATOR, 'required', 'off')],
+                    f'same-operator retry ({label}) unexpectedly duplicated: {hist}',
+                )
+
+    def test_d1_ack_sync_plus_rollback_write_double_fault_reports_indeterminate(self):
+        """d1-rollback-failure-indeterminate (inv-a):
+        (1) Double fault: ack root-dir sync fails AND rollback write restoring receipt fails ->
+            MUST report outcome as indeterminate, direct operator to check show and history
+            before retrying, and MUST NOT advise 'rerun to reconcile';
+        (2) Double fault variant: ack root-dir sync fails AND rollback root-dir sync fails ->
+            MUST also report outcome as indeterminate (not 'rerun to reconcile');
+        (3) Control: single fault (ack root-dir sync fails, rollback succeeds) restores receipt
+            and advises 'rerun to reconcile'."""
+        import errno
+        from unittest.mock import patch
+
+        def set_b(root):
+            return admin.ci_gate_set(
+                root, 'projb', 'required', OPERATOR,
+                repository=REPO_SLUG, workflow='Build', required_jobs=['unit'],
+            )
+
+        def raw_store(root):
+            return json.loads((root / admin.CI_GATE_AUDIT_FILE).read_bytes())
+
+        # (1) Ack sync fails AND rollback atomic_private_write fails
+        with tempfile.TemporaryDirectory() as td:
+            root, projs = TestReviewCiGateR7._seed_reconciled_receipt_via_foreign_set(td)
+            self.assertIn('projb', raw_store(root).get('reconciled', {}))
+            real_sync = admin._fsync_dir
+            real_apw = admin.atomic_private_write
+            ack_sync_failed = [False]
+
+            def fail_ack_sync(path):
+                if Path(path).resolve() == root.resolve() and 'projb' not in raw_store(root).get('reconciled', {}):
+                    ack_sync_failed[0] = True
+                    raise OSError(errno.EIO, 'ack root sync failed')
+                return real_sync(path)
+
+            def fail_rollback_write(path, text):
+                if Path(path).name == admin.CI_GATE_AUDIT_FILE and ack_sync_failed[0]:
+                    parsed = json.loads(text)
+                    if 'projb' in parsed.get('reconciled', {}):
+                        raise OSError(errno.EIO, 'rollback write failed')
+                return real_apw(path, text)
+
+            with patch.object(admin, '_fsync_dir', side_effect=fail_ack_sync), \
+                    patch.object(admin, 'atomic_private_write', side_effect=fail_rollback_write):
+                with self.assertRaises(ValueError) as ctx:
+                    set_b(root)
+
+            msg = str(ctx.exception)
+            self.assertIn('indeterminate', msg.lower(),
+                          f'd1-rollback-failure-indeterminate bug: expected indeterminate error, got: {msg}')
+            self.assertIn('show', msg.lower())
+            self.assertIn('history', msg.lower())
+            self.assertNotIn('rerun to reconcile', msg.lower(),
+                             f'd1-rollback-failure-indeterminate bug: still advised rerun to reconcile: {msg}')
+            self.assertNotIn('projb', raw_store(root).get('reconciled', {}))
+
+        # (2) Ack sync fails AND rollback root-dir sync also fails -> indeterminate
+        with tempfile.TemporaryDirectory() as td:
+            root, projs = TestReviewCiGateR7._seed_reconciled_receipt_via_foreign_set(td)
+            real_sync = admin._fsync_dir
+            root_sync_calls = [0]
+
+            def fail_ack_and_rollback_sync(path):
+                if Path(path).resolve() == root.resolve():
+                    root_sync_calls[0] += 1
+                    # 1 = pre-delete durability sync, 2 = post-delete ack sync, 3 = rollback dir sync
+                    if root_sync_calls[0] >= 2:
+                        raise OSError(errno.EIO, 'persistent root sync failure')
+                return real_sync(path)
+
+            with patch.object(admin, '_fsync_dir', side_effect=fail_ack_and_rollback_sync):
+                with self.assertRaises(ValueError) as ctx:
+                    set_b(root)
+
+            msg = str(ctx.exception)
+            self.assertIn('indeterminate', msg.lower(),
+                          f'd1 rollback-sync fault must report indeterminate, got: {msg}')
+            self.assertNotIn('rerun to reconcile', msg.lower())
+
+        # (3) Single-fault control: ack sync fails, rollback write & sync succeed -> rerun to reconcile
+        with tempfile.TemporaryDirectory() as td:
+            root, projs = TestReviewCiGateR7._seed_reconciled_receipt_via_foreign_set(td)
+            real_sync = admin._fsync_dir
+
+            def fail_only_ack_sync(path):
+                if Path(path).resolve() == root.resolve() and 'projb' not in raw_store(root).get('reconciled', {}):
+                    raise OSError(errno.EIO, 'transient ack sync failure')
+                return real_sync(path)
+
+            with patch.object(admin, '_fsync_dir', side_effect=fail_only_ack_sync):
+                with self.assertRaisesRegex(ValueError, r'rerun to reconcile'):
+                    set_b(root)
+            self.assertIn('projb', raw_store(root).get('reconciled', {}))
+            set_b(root)
+            hist = [(e['previous_mode'], e['mode']) for e in admin.ci_gate_audit_history(root, 'projb')]
+            self.assertEqual(hist, [('off', 'required')])
+
+    def test_r6_receipt_shape_upgrades_without_damaging_or_archiving_store(self):
+        """receipt-shape-damages-store (inv-a/inv-d): a store containing an r6-shape receipt
+        ({project, proposed_doc}) MUST NOT be classified as damaged or archived by the next set;
+        it upgrades in-memory from proposed_doc's set_by/set_at, preserves all entries, enforces
+        operator binding, and rewrites as the r7 shape on the next write."""
+        op2 = 'operator-two'
+
+        def seed_r6_receipt_store(td):
+            root, projs = TestReviewCiGateR7._seed_reconciled_receipt_via_foreign_set(td)
+            dep_path = root / 'deployment.private.json'
+            cfg = json.loads(dep_path.read_text(encoding='utf-8'))
+            cfg['operators'] = [OPERATOR, op2]
+            dep_path.write_text(json.dumps(cfg), encoding='utf-8')
+            audit_path = root / admin.CI_GATE_AUDIT_FILE
+            store = json.loads(audit_path.read_text(encoding='utf-8'))
+            rec = store['reconciled']['projb']
+            # Rewrite projb's receipt in exact r6 shape ({project, proposed_doc})
+            store['reconciled']['projb'] = {
+                'project': 'projb',
+                'proposed_doc': rec['proposed_doc'],
+            }
+            audit_path.write_text(json.dumps(store), encoding='utf-8')
+            return root, projs, audit_path
+
+        # (1) Reader upgrades r6 receipt with damage=None and preserves all entries; unrelated set
+        #     on proja does NOT archive the store and persists the upgraded receipt with actor/at.
+        with tempfile.TemporaryDirectory() as td:
+            root, projs, audit_path = seed_r6_receipt_store(td)
+            entries, pending, _, reconciled, damage, read_error, _ = admin._ci_gate_audit_store_read_full(root)
+            self.assertIsNone(damage, f'r6 receipt damaged whole store: {damage}')
+            self.assertIsNone(read_error)
+            self.assertEqual(len(entries), 2)
+            self.assertIn('projb', reconciled)
+            self.assertEqual(reconciled['projb']['actor'], OPERATOR)
+            self.assertEqual(reconciled['projb']['at'], reconciled['projb']['proposed_doc']['set_at'])
+
+            admin.ci_gate_set(root, 'proja', 'off', OPERATOR)
+            self.assertEqual(list(root.glob(f'{admin.CI_GATE_AUDIT_FILE}.damaged*')), [],
+                             'receipt-shape-damages-store bug: r6 receipt caused audit store archiving!')
+            hist_all = admin.ci_gate_audit_history(root)
+            self.assertEqual(len(hist_all), 3)
+            raw_after = json.loads(audit_path.read_text(encoding='utf-8'))
+            self.assertEqual(raw_after['reconciled']['projb']['actor'], OPERATOR)
+            self.assertEqual(raw_after['reconciled']['projb']['at'],
+                             raw_after['reconciled']['projb']['proposed_doc']['set_at'])
+
+        # (2) Operator binding holds on upgraded r6 receipt: op2 writes its own entry; OPERATOR consumes once
+        with tempfile.TemporaryDirectory() as td:
+            root, projs, _ = seed_r6_receipt_store(td)
+            out = admin.ci_gate_set(
+                root, 'projb', 'required', op2,
+                repository=REPO_SLUG, workflow='Build', required_jobs=['unit'],
+            )
+            self.assertEqual(out['set_by'], op2)
+            self.assertEqual(list(root.glob(f'{admin.CI_GATE_AUDIT_FILE}.damaged*')), [])
+            hist_b = [(e['actor'], e['previous_mode'], e['mode'])
+                      for e in admin.ci_gate_audit_history(root, 'projb')]
+            self.assertEqual(hist_b, [(OPERATOR, 'off', 'required'), (op2, 'required', 'required')])
+
+        with tempfile.TemporaryDirectory() as td:
+            root, projs, _ = seed_r6_receipt_store(td)
+            out = admin.ci_gate_set(
+                root, 'projb', 'required', OPERATOR,
+                repository=REPO_SLUG, workflow='Build', required_jobs=['unit'],
+            )
+            self.assertEqual(out['set_by'], OPERATOR)
+            self.assertEqual(list(root.glob(f'{admin.CI_GATE_AUDIT_FILE}.damaged*')), [])
+            hist_b = [(e['actor'], e['previous_mode'], e['mode'])
+                      for e in admin.ci_gate_audit_history(root, 'projb')]
+            self.assertEqual(hist_b, [(OPERATOR, 'off', 'required')])
 
 
 if __name__ == '__main__':
