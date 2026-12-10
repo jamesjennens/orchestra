@@ -756,7 +756,24 @@ class InProcessBackend:
         prog_id = info.get('program')
         link_st = info.get('link_state')
         prog_store = self._dispatch_store(prog_id, writable=False) if isinstance(prog_id, str) and prog_id else None
+        # C3 / cx2: durably retire an old unlink on live re-link in InProcessBackend too
+        if link_st == 'linked':
+            area_ro = self._dispatch_store(project_id, writable=False)
+            if area_ro.exists():
+                cur_snap = area_ro.read_raw()
+                if isinstance(cur_snap, dict) and isinstance(cur_snap.get('unlinked'), dict):
+                    import dispatch_board
+                    dispatch_board.retire_unlink_if_linked(
+                        self._dispatch_store(project_id, writable=True),
+                        link_state=link_st, linked_program=prog_id,
+                        now=now_iso(self.service._now()),
+                    )
         return prog_id, link_st, prog_store
+
+    def _dispatch_link_accepted_at(self, project_id):
+        links = self.service.state.get('program_links')
+        info = links.get(project_id) if isinstance(links, dict) else None
+        return info.get('link_accepted_at') if isinstance(info, dict) else None
 
     def _standards_store(self, project_id, *, writable=False):
         import review_standards
@@ -18390,8 +18407,13 @@ class ApiHandler(BaseHTTPRequestHandler):
         body = self._json_body(ctx)
         if not isinstance(body, dict):
             raise invalid('Dispatch request body must be a JSON object')
+        # cx2: strip untrusted link_state (and program except for unlink) before forwarding
+        clean_body = dict(body)
+        clean_body.pop('link_state', None)
+        if op != 'unlink':
+            clean_body.pop('program', None)
         if hasattr(self.backend, 'dispatch_write'):
-            res = self.backend.dispatch_write(ctx.params['pid'], ctx.principal, op, body,
+            res = self.backend.dispatch_write(ctx.params['pid'], ctx.principal, op, clean_body,
                                               self._lanes_actor(ctx.principal))
             return 200, res
         import dispatch_board

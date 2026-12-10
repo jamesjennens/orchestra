@@ -349,6 +349,7 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, dispa
             area_board=area_board,
             program_board=prog_board,
             link_state=dctx.get('link_state'),
+            link_accepted_at=dctx.get('link_accepted_at'),
             linked_program=dctx.get('program') or (prog_store.project_id if prog_store is not None else None),
             native_labels=issue.get('labels') or (),
             contribution_id=payload['contribution'],

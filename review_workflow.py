@@ -3340,6 +3340,7 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, revie
         dispatch_area_store = dispatch_board.HostDispatchStore(jpath, jpath.name)
     dispatch_prog_store = dctx.get('program_store')
     dispatch_link_state = dctx.get('link_state')
+    dispatch_link_accepted_at = dctx.get('link_accepted_at')
     dispatch_linked_program = dctx.get('program') or (
         dispatch_prog_store.project_id if dispatch_prog_store is not None else None
     )
@@ -3361,6 +3362,7 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, revie
                         native_labels=issue.get('labels') or (),
                         program_store=dispatch_prog_store,
                         link_state=dispatch_link_state,
+                        link_accepted_at=dispatch_link_accepted_at,
                     )
                 answer = dict(comment_id=str(c['id']), reconciled=True, **receipt(state, rows, task))
                 if party_problem:
@@ -3482,6 +3484,7 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, revie
                 area_board=area_board,
                 program_board=prog_board,
                 link_state=dispatch_link_state,
+                link_accepted_at=dispatch_link_accepted_at,
                 linked_program=dispatch_linked_program,
                 native_labels=issue.get('labels') or (),
                 contribution_id=contrib.get('comment_id') or payload.get('contribution'),
@@ -3560,6 +3563,7 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, revie
                 area_board=area_board,
                 program_board=prog_board,
                 link_state=dispatch_link_state,
+                link_accepted_at=dispatch_link_accepted_at,
                 linked_program=dispatch_linked_program,
                 native_labels=issue.get('labels') or (),
                 contribution_id=contrib.get('comment_id') or payload.get('contribution'),

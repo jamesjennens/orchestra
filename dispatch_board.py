@@ -66,6 +66,7 @@ BOARD_TOP_KEYS = frozenset({
     'review_attributions',
     'consumed_overrides',
     'unlinked',
+    'retired_unlinks',
     'seed_digest',
     'pm_approvals_owed_note',
     'coordinator_owes',
@@ -145,6 +146,7 @@ def empty_board(project_id):
         'review_attributions': {},
         'consumed_overrides': {},
         'unlinked': None,
+        'retired_unlinks': [],
         'seed_digest': None,
         'pm_approvals_owed_note': None,
         'coordinator_owes': [],
@@ -374,45 +376,85 @@ def has_pm_standing(
 
 def resolve_program_link(area_id, *, area_ref_items=None, program_ref_loader=None, authority_state=None,
                          inprocess_links=None):
-    """Resolve program link for area_id, including 'superseded' program.member-of (PLAN r4 X3)."""
+    """Resolve program link for area_id, including 'superseded' program.member-of (PLAN r4 X3 + cx1/cx2)."""
     import program_links
     import program_view
 
     if isinstance(inprocess_links, dict) and area_id in inprocess_links:
         info = inprocess_links[area_id]
         if isinstance(info, dict):
-            return {'program': info.get('program'), 'link_state': info.get('link_state')}
+            return {
+                'program': info.get('program'),
+                'link_state': info.get('link_state'),
+                'link_accepted_at': info.get('link_accepted_at'),
+            }
 
-    memberships = (authority_state.get('memberships') or {}) if isinstance(authority_state, dict) else {}
-    users = (authority_state.get('users') or {}) if isinstance(authority_state, dict) else {}
     member_item = None
     for item in (area_ref_items or ()):
-        if isinstance(item, dict) and item.get('key') == program_links.MEMBER_KEY:
+        if isinstance(item, dict) and item.get('key') == program_links.MEMBER_OF:
             member_item = item
             break
     if member_item is None:
-        return {'program': None, 'link_state': None}
+        return {'program': None, 'link_state': None, 'link_accepted_at': None}
     rec = member_item.get('record') if isinstance(member_item.get('record'), dict) else {}
-    body = rec.get('body') if isinstance(rec.get('body'), str) else ''
+    stmt = rec.get('statement') if isinstance(rec.get('statement'), str) else (rec.get('body') or '')
     program_name = None
-    for line in body.splitlines():
+    for line in str(stmt).splitlines():
         if line.strip().startswith('Program:'):
             program_name = line.split(':', 1)[1].strip()
             break
     if not program_name:
-        return {'program': None, 'link_state': 'not-accepted'}
+        return {'program': None, 'link_state': 'not-accepted', 'link_accepted_at': None}
+    memberships, users = program_links.link_people(authority_state, {program_name, area_id})
     if member_item.get('state') == 'superseded':
-        return {'program': program_name, 'link_state': 'superseded'}
+        return {'program': program_name, 'link_state': 'superseded',
+                'link_accepted_at': member_item.get('accepted_at')}
     prog_item = None
     if callable(program_ref_loader):
+        expected_key = 'program.area.' + area_id
         for item in (program_ref_loader(program_name) or ()):
-            if isinstance(item, dict) and item.get('key') == program_links.AREA_PREFIX + area_id:
+            if isinstance(item, dict) and item.get('key') == expected_key:
                 prog_item = item
                 break
     if prog_item is None:
-        return {'program': program_name, 'link_state': 'one-sided'}
+        side = program_links.side_status(member_item, area_id, program_name, memberships, users)[0]
+        ls = 'left' if side == 'left' else ('one-sided' if side == 'in' else 'proposed')
+        return {'program': program_name, 'link_state': ls, 'link_accepted_at': member_item.get('accepted_at')}
     ls = program_view.link_state(program_name, area_id, prog_item, member_item, memberships, users)
-    return {'program': program_name, 'link_state': ls}
+    # Record newest acceptance timestamp when link sides exist (for C3 durable unlink invalidation)
+    acc_times = [t for t in (member_item.get('accepted_at'), prog_item.get('accepted_at'))
+                 if isinstance(t, str) and t.strip()]
+    link_accepted_at = max(acc_times) if acc_times else None
+    return {'program': program_name, 'link_state': ls, 'link_accepted_at': link_accepted_at}
+
+
+def retire_unlink_if_linked(area_store, *, link_state, linked_program=None, now=None):
+    """Condition C3 / cx2: durably retire an old dispatch-unlink-v1 when a live re-link is observed,
+    so the old unlink cannot revive if the link is later dropped again."""
+    if link_state != 'linked' or area_store is None:
+        return False
+    snap = area_store.read_raw()
+    if not isinstance(snap, dict) or not isinstance(snap.get('unlinked'), dict):
+        return False
+    now_str = _now_iso(now)
+    old = dict(snap['unlinked'])
+    retired = dict(old, retired_at=now_str, retired_reason='live-relink',
+                   retired_program=linked_program or old.get('program'))
+    snap.setdefault('retired_unlinks', []).append(retired)
+    snap['unlinked'] = None
+    snap['pairing_ever_active'] = True
+    snap['revision'] += 1
+    area_store.write_snapshot_and_journal(snap, {
+        'schema_version': 1,
+        'kind': 'dispatch-unlink-v1',
+        'action': 'retire',
+        'project': area_store.project_id,
+        'program': linked_program or old.get('program'),
+        'retired_decision_ref': old.get('decision_ref'),
+        'retired_reason': 'live-relink',
+        'retired_at': now_str,
+    })
+    return True
 
 
 def _validate_lane_record(payload, *, store_project_id, caller, now):
@@ -1473,7 +1515,8 @@ def unlink_area(
     snap = area_store.read_raw()
     if snap is None:
         snap = empty_board(area_store.project_id)
-    if canon_ref in (snap.get('consumed_overrides') or {}) or (
+    retired_refs = {r.get('decision_ref') for r in (snap.get('retired_unlinks') or ()) if isinstance(r, dict)}
+    if canon_ref in (snap.get('consumed_overrides') or {}) or canon_ref in retired_refs or (
             isinstance(snap.get('unlinked'), dict) and snap['unlinked'].get('decision_ref') == canon_ref):
         raise PairingRefusal('Unlink decision %s was already consumed' % canon_ref,
                              status=409, code='override_refused')
@@ -1529,9 +1572,12 @@ def record_contribute_attribution(
     native_labels=(),
     program_store=None,
     link_state=None,
+    link_accepted_at=None,
     now=None,
 ):
     """Idempotent post-write contribute hook (X2 + C2). No-op if board unconfigured or actor not a lane."""
+    retire_unlink_if_linked(area_store, link_state=link_state,
+                            linked_program=program_store.project_id if program_store is not None else None, now=now)
     area_board = area_store.read_raw()
     prog_board = program_store.read_raw() if program_store is not None else None
     activation = dispatch_pairing.evaluate_board_activation(
@@ -1539,6 +1585,7 @@ def record_contribute_attribution(
         area_board=area_board,
         program_board=prog_board,
         link_state=link_state,
+        link_accepted_at=link_accepted_at,
         item_label=task_id,
     )
     if not activation['active']:
@@ -1652,15 +1699,18 @@ def _extract_task_ids_from_bd(argv, stdout_text):
 
 
 def latch_sticky_security_after_bd(project_path, project_id, argv, stdout_text, *, actor, program_store=None,
-                                   link_state=None, now=None):
-    """Condition C5 / X8: latch sticky security AFTER native bd label write if board is active."""
+                                   link_state=None, link_accepted_at=None, now=None):
+    """Condition C5 / X8 / cx1: latch sticky security AFTER native bd label write if board is active."""
     if not _bd_argv_adds_security_label(argv):
         return []
     area_store = HostDispatchStore(project_path, project_id)
+    retire_unlink_if_linked(area_store, link_state=link_state,
+                            linked_program=program_store.project_id if program_store is not None else None, now=now)
     area_board = area_store.read_raw()
     prog_board = program_store.read_raw() if program_store is not None else None
     activation = dispatch_pairing.evaluate_board_activation(
-        project=project_id, area_board=area_board, program_board=prog_board, link_state=link_state,
+        project=project_id, area_board=area_board, program_board=prog_board,
+        link_state=link_state, link_accepted_at=link_accepted_at,
     )
     if not activation['active']:
         return []
@@ -1685,6 +1735,7 @@ def execute_locked_mutation(
     is_area_coord=True,
     caller_area=None,
     link_state=None,
+    link_accepted_at=None,
     native_labels=(),
     decision_loader=None,
     authority_state=None,

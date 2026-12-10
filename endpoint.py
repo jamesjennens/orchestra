@@ -1789,6 +1789,124 @@ def execute(root,request,authority_config=None,require_authority=False,key_proje
         return {'returncode':2,'stdout':'','stderr':str(error)+'\n','records_status':503}
 
 
+def _resolve_dispatch_context(root, path, name, actor, *, authority_config=None, authority_state=None,
+                              operators=None, uid=None):
+    """Server-side trusted dispatch-board context (kittrial-5bb.687.1 r2 cx1 & cx2).
+
+    Resolves the linked program project and live link state strictly from trusted reference
+    records (program.member-of and program.area.<name>), NEVER from any request body.
+    Runs pre-lock (taking only sequential shared locks, never nested) and durably retires an
+    old dispatch-unlink-v1 when a live re-link is observed (C3).
+    """
+    import dispatch_board
+    import reference_records
+    from read_cache import cached_export_rows
+
+    ops = operators if operators is not None else configured_operators(root)
+    st = authority_state
+    if st is None:
+        store_path = authority_config.store if authority_config is not None else (root / 'http-state.json')
+        try:
+            import http_authority
+            st = http_authority.read_state(store_path)
+        except Exception:
+            st = None
+
+    def _run_proj(proj_path):
+        def _r(argv):
+            stdout, _ = native.split(native.run(native.argv(root, proj_path, actor, argv), environment(root)))
+            return stdout
+        return _r
+
+    area_ref_items = []
+    if (path / '.beads' / 'metadata.json').is_file():
+        try:
+            with held_coordination_lock(path, shared=True):
+                area_rows = cached_export_rows(root, path, _run_proj(path), name)
+            area_ref_items = reference_records.links(area_rows, ops).get('items') or []
+        except Exception:
+            area_ref_items = []
+
+    def _prog_ref_loader(prog_name):
+        try:
+            ppath = project_dir(root, prog_name)
+        except ValueError:
+            return []
+        if not (ppath / '.beads' / 'metadata.json').is_file():
+            return []
+        try:
+            with held_coordination_lock(ppath, shared=True):
+                prows = cached_export_rows(root, ppath, _run_proj(ppath), prog_name)
+            return reference_records.links(prows, ops).get('items') or []
+        except Exception:
+            return []
+
+    link_info = dispatch_board.resolve_program_link(
+        name, area_ref_items=area_ref_items, program_ref_loader=_prog_ref_loader, authority_state=st,
+    )
+    program_id = link_info.get('program')
+    link_state_val = link_info.get('link_state')
+    link_accepted_at = link_info.get('link_accepted_at')
+    program_path = None
+    program_store = None
+    if program_id:
+        try:
+            cand = project_dir(root, program_id)
+            if (cand / '.beads' / 'metadata.json').is_file():
+                program_path = cand
+                program_store = dispatch_board.HostDispatchStore(program_path, program_id)
+        except ValueError:
+            program_path = None
+            program_store = None
+
+    area_store = dispatch_board.HostDispatchStore(path, name)
+    # C3 / cx2: if a live re-link is observed while an old unlink record is still stored, durably retire it!
+    if link_state_val == 'linked' and area_store.exists():
+        try:
+            cur_snap = area_store.read_raw()
+            if isinstance(cur_snap, dict) and isinstance(cur_snap.get('unlinked'), dict):
+                with held_coordination_lock(path, shared=False):
+                    dispatch_board.retire_unlink_if_linked(
+                        area_store, link_state=link_state_val, linked_program=program_id,
+                    )
+        except Exception:
+            pass
+
+    is_pm = dispatch_board.has_pm_standing(
+        actor=actor, user_id=uid, linked_program=program_id, area_project=name,
+        authority_state=st, operators=ops,
+    )
+    is_area_coord = is_pm or (
+        isinstance(st, dict) and uid is not None
+        and ((st.get('memberships') or {}).get(name) or {}).get(uid) in ('owner', 'coordinator')
+    ) or (authority_config is None and not (isinstance(st, dict) and uid is not None))
+
+    def _decision_loader(dec_proj, dec_id):
+        try:
+            dpath = project_dir(root, dec_proj)
+        except ValueError:
+            return None, None
+        if not (dpath / '.beads' / 'metadata.json').is_file():
+            return None, None
+        out, _ = native.split(native.run(native.argv(root, dpath, actor, ['show', dec_id, '--json', '--include-comments']), environment(root)))
+        rows_d = dispatch_board.export_requirements.parse_json(out) if out.strip() else []
+        row_d = rows_d[0] if isinstance(rows_d, list) and rows_d else (rows_d if isinstance(rows_d, dict) else None)
+        return row_d, dpath
+
+    return {
+        'program': program_id,
+        'program_path': program_path,
+        'program_store': program_store,
+        'area_store': area_store,
+        'link_state': link_state_val,
+        'link_accepted_at': link_accepted_at,
+        'is_pm': is_pm,
+        'is_area_coord': is_area_coord,
+        'authority_state': st,
+        'decision_loader': _decision_loader,
+    }
+
+
 def _execute(root,request,authority_config=None,require_authority=False,key_projects=None,key_principal=None,frame=None,
              rows=None,authority_state=None):
     # kittrial-5bb.592 r5: rows the caller holds answer the `work` read only (the Agents page's direct read).
@@ -1921,9 +2039,11 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
             raise ValueError('HTTP find is not implemented; use the host or confined contributor read')
         return find_read(root, path, name, request, key_projects, key_principal)
     if action in ('dispatch-board', 'dispatch'):
-        # kittrial-5bb.687.1 S1 (S6 + C1): pre-lock scope branching BEFORE taking any project lock
+        # kittrial-5bb.687.1 S1 (S6 + C1 + cx2): pre-lock scope branching BEFORE taking any project lock
         # so shared-lane writes lock ONLY the program store (and area-first on shared security),
         # making nested cross-project locks impossible by construction.
+        # Program identity and link state are ALWAYS derived server-side from trusted reference records,
+        # NEVER from the request body (cx2).
         import dispatch_board
         args = request.get('args', [])
         if not isinstance(args, list) or not args or not isinstance(args[0], str):
@@ -1940,39 +2060,63 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         if not isinstance(body, dict):
             raise ValueError('dispatch-board requires a JSON object payload')
         operators = configured_operators(root)
-        st = None
-        if authority_config is not None:
-            try:
-                import http_authority
-                st = authority_state if authority_state is not None else http_authority.read_state(authority_config.store)
-            except Exception:
-                st = None
         auth_desc = request.get('authority') if isinstance(request.get('authority'), dict) else {}
         uid = auth_desc.get('user_id') if isinstance(auth_desc.get('user_id'), str) else None
-        program_id = body.get('program') if isinstance(body.get('program'), str) and body.get('program').strip() else None
-        link_state_val = body.get('link_state') if isinstance(body.get('link_state'), str) else None
-        program_path = project_dir(root, program_id) if program_id else None
-        is_pm = dispatch_board.has_pm_standing(
-            actor=actor, user_id=uid, linked_program=program_id, area_project=name,
-            authority_state=st, operators=operators,
+        dctx = _resolve_dispatch_context(
+            root, path, name, actor, authority_config=authority_config,
+            authority_state=authority_state, operators=operators, uid=uid,
         )
-        is_area_coord = is_pm or (
-            isinstance(st, dict) and uid is not None
-            and ((st.get('memberships') or {}).get(name) or {}).get(uid) in ('owner', 'coordinator')
-        ) or (authority_config is None)
-        def _decision_loader(dec_proj, dec_id):
-            dpath = project_dir(root, dec_proj)
-            out, _ = native.split(native.run(native.argv(root, dpath, actor, ['show', dec_id, '--json', '--include-comments']), environment(root)))
-            rows_d = dispatch_board.export_requirements.parse_json(out) if out.strip() else []
-            row_d = rows_d[0] if isinstance(rows_d, list) and rows_d else (rows_d if isinstance(rows_d, dict) else None)
-            return row_d, dpath
+        # Never let caller-supplied body['link_state'] or body['program'] override trusted server derivation!
+        clean_body = dict(body)
+        clean_body.pop('link_state', None)
+        if op != 'unlink':
+            clean_body.pop('program', None)
+        elif dctx['program'] and clean_body.get('program') != dctx['program']:
+            from dispatch_pairing import PairingRefusal
+            raise PairingRefusal(
+                'Unlink refused: body program %r does not match trusted server link program %r'
+                % (clean_body.get('program'), dctx['program']),
+                status=409, code='override_refused',
+            )
+        # Resolve authoritative native task labels pre-lock if enqueue/start/update names a task
+        native_labels = ()
+        task_hint = None
+        if op == 'enqueue' and isinstance(clean_body.get('entry'), dict):
+            task_hint = clean_body['entry'].get('item')
+        elif op == 'update' and clean_body.get('lane_id') and clean_body.get('entry_id'):
+            for st_cand in (dctx['program_store'], dctx['area_store']):
+                snap_c = st_cand.read_raw() if st_cand is not None else None
+                if isinstance(snap_c, dict):
+                    q_c = (snap_c.get('queues') or {}).get(clean_body['lane_id']) or {}
+                    for e_c in ([q_c['current']] if q_c.get('current') else []) + list(q_c.get('queue') or []):
+                        if isinstance(e_c, dict) and e_c.get('entry_id') == clean_body['entry_id']:
+                            task_hint = e_c.get('item')
+                            break
+        elif op == 'start' and clean_body.get('lane_id'):
+            for st_cand in (dctx['program_store'], dctx['area_store']):
+                snap_c = st_cand.read_raw() if st_cand is not None else None
+                if isinstance(snap_c, dict):
+                    q_c = (snap_c.get('queues') or {}).get(clean_body['lane_id']) or {}
+                    if q_c.get('queue'):
+                        task_hint = q_c['queue'][0].get('item')
+                        break
+        if isinstance(task_hint, str) and task_hint.strip():
+            try:
+                out_t, _ = native.split(native.run(native.argv(root, path, actor, ['show', task_hint, '--json']), environment(root)))
+                rows_t = dispatch_board.export_requirements.parse_json(out_t) if out_t.strip() else []
+                row_t = rows_t[0] if isinstance(rows_t, list) and rows_t else (rows_t if isinstance(rows_t, dict) else None)
+                if isinstance(row_t, dict) and isinstance(row_t.get('labels'), list):
+                    native_labels = tuple(row_t['labels'])
+            except Exception:
+                native_labels = ()
         result = dispatch_board.execute_locked_mutation(
             root=root, area_path=path, area_id=name,
-            program_path=program_path, program_id=program_id,
-            operation=op, payload=body, caller=uid or actor,
-            is_pm=is_pm, is_area_coord=is_area_coord, caller_area=name,
-            link_state=link_state_val, decision_loader=_decision_loader,
-            authority_state=st, operators=operators,
+            program_path=dctx['program_path'], program_id=dctx['program'],
+            operation=op, payload=clean_body, caller=uid or actor,
+            is_pm=dctx['is_pm'], is_area_coord=dctx['is_area_coord'], caller_area=name,
+            link_state=dctx['link_state'], link_accepted_at=dctx['link_accepted_at'],
+            native_labels=native_labels, decision_loader=dctx['decision_loader'],
+            authority_state=dctx['authority_state'], operators=operators,
         )
         return {'returncode': 0, 'stdout': json.dumps(result, ensure_ascii=False, indent=2) + '\n', 'stderr': ''}
     if action in ('handoff','review','work','wait','waiting') and not (action=='waiting' and isinstance(request.get('args'),list) and request.get('args')[:1]==['snooze']):
@@ -2047,6 +2191,14 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         lanes_scope=lanes_scope_requested(
             lanes_scope,request.get('lanes_scope') if isinstance(request,dict) else None)
         git_obs=None
+        dispatch_ctx=None
+        if action=='review' or (action=='work' and args[:1]==['board']):
+            auth_desc_d = request.get('authority') if isinstance(request.get('authority'), dict) else {}
+            uid_d = auth_desc_d.get('user_id') if isinstance(auth_desc_d.get('user_id'), str) else None
+            dispatch_ctx = _resolve_dispatch_context(
+                root, path, name, actor, authority_config=authority_config,
+                authority_state=authority_state, operators=operators, uid=uid_d,
+            )
         if action=='review':
             import review_standards
             def _show_single_prelock(tid):
@@ -2097,6 +2249,13 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                     pass
             if git_obs is not None:
                 read_context['git_observation']=git_obs
+            if dispatch_ctx is not None and (
+                action == 'work'
+                or dispatch_ctx.get('program') is not None
+                or dispatch_ctx.get('link_state') is not None
+                or dispatch_ctx['area_store'].exists()
+            ):
+                read_context['dispatch_context']=dispatch_ctx
             result=work_execute(path,actor,action,args,request.get('attachments',{}),runner,
                                 operators=operators,
                                 verifiers=configured_verifiers(root),
@@ -4147,6 +4306,14 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
     if _notes_over_limit(args,attachments):raise ValueError(NOTES_TOO_LONG)
     with tempfile.TemporaryDirectory(prefix='request-',dir=root) as tmp:
         final=_expand_bd_argv(args,attachments,tmp)
+        bd_dispatch_ctx=None
+        if args[0] in ('create','update'):
+            import dispatch_board
+            if dispatch_board._bd_argv_adds_security_label(final):
+                bd_dispatch_ctx=_resolve_dispatch_context(
+                    root, path, name, actor, authority_config=authority_config,
+                    authority_state=authority_state,
+                )
         with held_coordination_lock(path,shared=coordination_lock_shared(request,'bd',args)):
             # Refuse assignment on an assigned-mode project before reading the
             # destination roster. Both checks see the same parsed flag spellings.
@@ -4245,12 +4412,16 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
             runner=NativeRunner(bd_dispatch, project=path)
             def bd_effect():
                 answer=runner(final)
-                # kittrial-5bb.687.1 S1 (C5 / X8): latch sticky security AFTER the native label write
-                # at the bd_dispatch call site (NOT in _guard_reserved_labels).
+                # kittrial-5bb.687.1 S1 (C5 / X8 / cx1): latch sticky security AFTER the native label write
+                # at the bd_dispatch call site (NOT in _guard_reserved_labels), with server-resolved program context.
                 if isinstance(answer,dict) and answer.get('returncode')==0 and final and final[0] in ('create','update'):
                     import dispatch_board
+                    dctx_bd = bd_dispatch_ctx if isinstance(bd_dispatch_ctx, dict) else {}
                     dispatch_board.latch_sticky_security_after_bd(
-                        path, name, final, answer.get('stdout') or '', actor=actor
+                        path, name, final, answer.get('stdout') or '', actor=actor,
+                        program_store=dctx_bd.get('program_store'),
+                        link_state=dctx_bd.get('link_state'),
+                        link_accepted_at=dctx_bd.get('link_accepted_at'),
                     )
                 if assignment_note and isinstance(answer,dict):
                     answer=dict(answer)

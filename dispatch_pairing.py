@@ -229,9 +229,10 @@ def _program_lists_area(program_board, project):
     return False
 
 
-def _unlink_is_effective(project, area_board, program_board, link_state):
+def _unlink_is_effective(project, area_board, program_board, link_state, *, link_accepted_at=None):
     """Condition C3: dispatch-unlink-v1 counts ONLY while not 'linked', and is invalidated by
-    a live re-link or any lane-set listing the area (local or shared)."""
+    a live re-link (including any link acceptance timestamp after unlinked_at) or any lane-set
+    listing the area (local or shared)."""
     if not isinstance(area_board, dict):
         return False
     unlinked = area_board.get('unlinked')
@@ -243,6 +244,10 @@ def _unlink_is_effective(project, area_board, program_board, link_state):
     if link_state == 'linked':
         return False
     unlinked_at = str(unlinked.get('unlinked_at') or '')
+    # C3 / cx2: if a link acceptance occurred AFTER unlinked_at, the old unlink is permanently
+    # invalidated and cannot revive even after a later link loss!
+    if unlinked_at and isinstance(link_accepted_at, str) and link_accepted_at and link_accepted_at > unlinked_at:
+        return False
     prog_rev_at_unlink = unlinked.get('program_revision_at_unlink')
     # Any active local lane in the area invalidates unlink
     for lane in (area_board.get('lanes') or {}).values():
@@ -271,6 +276,7 @@ def evaluate_board_activation(
     area_board=None,
     program_board=None,
     link_state=None,
+    link_accepted_at=None,
     linked_program=None,
     corrupt_reason=None,
     item_label='<item>',
@@ -296,7 +302,7 @@ def evaluate_board_activation(
 
     # C3: dispatch-unlink-v1 counts only while not 'linked', invalidated by live re-link or
     # lane-set listing area, and WINS over pairing_ever_active.
-    if _unlink_is_effective(project, area_board, program_board, link_state):
+    if _unlink_is_effective(project, area_board, program_board, link_state, link_accepted_at=link_accepted_at):
         return {'active': False, 'retired': True, 'reason': 'dispatch-unlink-v1'}
 
     area_has_lanes = bool(isinstance(area_board, dict) and (area_board.get('lanes') or {}))
@@ -622,6 +628,7 @@ def check_pairing(
     area_board=None,
     program_board=None,
     link_state=None,
+    link_accepted_at=None,
     linked_program=None,
     corrupt_reason=None,
     native_labels=(),
@@ -650,6 +657,7 @@ def check_pairing(
         area_board=area_board,
         program_board=program_board,
         link_state=link_state,
+        link_accepted_at=link_accepted_at,
         linked_program=linked_program,
         corrupt_reason=corrupt_reason,
         item_label=task_id,
