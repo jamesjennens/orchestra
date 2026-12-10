@@ -11596,13 +11596,11 @@ def dispatch_seed(root,project,*,actor,seed_file=None,from_task=None,program=Non
     area_store=dispatch_board.HostDispatchStore(area_path,project)
     prog_store=dispatch_board.HostDispatchStore(prog_path,program) if prog_path is not None else None
 
-    # Check idempotency / overwrite safety BEFORE mutating
+    # Check overwrite safety BEFORE mutating (r2-6: NEVER short-circuit reconciled=True on area digest alone;
+    # verify BOTH program and area destinations under their respective locks!)
     area_existing=area_store.read_raw()
-    prog_existing=prog_store.read_raw() if prog_store is not None else None
     if area_existing is not None:
-        if area_existing.get('seed_digest')==parsed['digest']:
-            return {'dry_run':False,'reconciled':True,'project':project,'program':program,'digest':parsed['digest']}
-        if area_existing.get('lanes') or area_existing.get('queues'):
+        if area_existing.get('seed_digest')!=parsed['digest'] and (area_existing.get('lanes') or area_existing.get('queues') or area_existing.get('seed_digest') is not None):
             raise ValueError('dispatch-seed refused: project %s already has an initialized dispatch board with a different digest'%project)
 
     # Validate merged uniqueness across all seeded lanes (C4: (route, unix_user) + actor + lane_id)
@@ -11630,17 +11628,19 @@ def dispatch_seed(root,project,*,actor,seed_file=None,from_task=None,program=Non
             l=dict(l,owner_scope='area:'+project)
 
     # Sequential locks (NEVER nested!): program store first, then area store.
-    # cx6: check existing PROGRAM shared records and digest UNDER the program lock before replacing, retry included.
-    prog_reconciled=False
-    if prog_store is not None and shared_lanes:
+    # cx6 + r2-6: check existing PROGRAM shared records and digest UNDER the program lock before replacing,
+    # and verify BOTH destinations before reporting reconciled=True (handles area-only restore retries!).
+    prog_needed=bool(prog_store is not None and shared_lanes)
+    prog_reconciled=not prog_needed
+    if prog_needed:
         with endpoint.held_coordination_lock(prog_path,shared=False):
             psnap=prog_store.read_raw()
             if psnap is not None:
-                if psnap.get('seed_digest')==parsed['digest']:
+                existing_p_lanes=psnap.get('lanes') or {}
+                existing_p_queues=psnap.get('queues') or {}
+                if psnap.get('seed_digest')==parsed['digest'] and all(l['lane_id'] in existing_p_lanes for l in shared_lanes):
                     prog_reconciled=True
                 else:
-                    existing_p_lanes=psnap.get('lanes') or {}
-                    existing_p_queues=psnap.get('queues') or {}
                     colliding=[l['lane_id'] for l in shared_lanes if l['lane_id'] in existing_p_lanes or l['lane_id'] in existing_p_queues]
                     if colliding or (psnap.get('seed_digest') is not None and psnap.get('seed_digest')!=parsed['digest']):
                         raise ValueError(
@@ -11673,8 +11673,8 @@ def dispatch_seed(root,project,*,actor,seed_file=None,from_task=None,program=Non
         asnap=area_store.read_raw()
         if asnap is not None:
             if asnap.get('seed_digest')==parsed['digest']:
-                return {'dry_run':False,'reconciled':True,'project':project,'program':program,'digest':parsed['digest']}
-            if asnap.get('lanes') or asnap.get('queues'):
+                return {'dry_run':False,'reconciled':bool(prog_reconciled),'project':project,'program':program,'digest':parsed['digest']}
+            if asnap.get('lanes') or asnap.get('queues') or asnap.get('seed_digest') is not None:
                 raise ValueError('dispatch-seed refused: project %s already has an initialized dispatch board with a different digest'%project)
         if asnap is None:
             asnap=dispatch_board.empty_board(project)
