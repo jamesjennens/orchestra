@@ -832,7 +832,7 @@ print(json.dumps(admin.coordination_backup(root, project)))
         self.assertNotEqual(0, accepted['returncode'], accepted)
         self.assertEqual(2, self.success('get', self.draft()['key'])['proposed']['revision'])
 
-    def _run_interface_apply(self, actor, body, *, reason=None):
+    def _run_interface_apply(self, actor, body, *, reason=None, state_file=None):
         import admin
         import contextlib
 
@@ -843,6 +843,31 @@ print(json.dumps(admin.coordination_backup(root, project)))
                 '--actor', actor, '--file', str(payload_file)]
         if reason is not None:
             argv.extend(['--reason', reason])
+        if state_file is not None:
+            argv.extend(['--state', str(state_file)])
+        def fake_run_bd(root, project, args):
+            native = self.natives[project]
+            if args[:1] == ['--actor']:
+                native.actor, args = args[1], args[2:]
+            return native(args)
+
+        with patch.object(sys, 'argv', argv), \
+             patch.object(admin, 'run_bd', side_effect=fake_run_bd), \
+             contextlib.redirect_stdout(out):
+            admin.main()
+        return json.loads(out.getvalue())
+
+    def _run_interface_reconcile(self, actor, operation_id, *, disposition='complete',
+                                 issue_id=None, reason='reconcile after crash'):
+        import admin
+        import contextlib
+
+        out = io.StringIO()
+        argv = ['admin.py', '--root', str(self.root), 'interface-reconcile', PROGRAM,
+                '--operation-id', operation_id, '--actor', actor,
+                '--disposition', disposition, '--reason', reason]
+        if issue_id is not None:
+            argv.extend(['--issue-id', issue_id])
         def fake_run_bd(root, project, args):
             native = self.natives[project]
             if args[:1] == ['--actor']:
@@ -1035,10 +1060,11 @@ print(json.dumps(admin.coordination_backup(root, project)))
                      route='web', message='provenance')
 
     def test_staged_then_operator_verified_accept_allows_later_web_only_cycle(self):
-        # PM ruling (2) / NOTE 2: lineage scan stops at V, the most recent revision accepted
-        # through the operator route WITH verified staging provenance; covers (V, target].
-        # 1) Staged -> web coordinator verified accept (V=2) -> setting removed -> later web-only
-        #    cycle AND later operator-only cycle are both accepted on the web.
+        # PM ruling (2) / r6-1 (kittrial-ci2j): lineage scan stops at V, the most recent revision
+        # accepted through the OPERATOR route (admin.py interface-apply) WITH verified staging
+        # provenance; covers (V, target].
+        # 1) Staged -> verified WEB acceptance does NOT advance V -> after setting removed, a later
+        #    web-only cycle is STILL REFUSED on the web.
         rev1 = self.proposed()
         rev2 = self.success('accept', self.accept_body(rev1, operation_id='verified-web-accept'), route='web')
         self.assertEqual(2, rev2['revision'])
@@ -1047,26 +1073,16 @@ print(json.dumps(admin.coordination_backup(root, project)))
 
         web_rev3 = self.success(
             'revise',
-            self.draft(operation_id='post-v-web-rev3', revision=3, expected_sha256=rev2['sha256'],
+            self.draft(operation_id='post-web-accept-rev3', revision=3, expected_sha256=rev2['sha256'],
                        compatibility={'rule': 'additive-within-major', 'change': 'additive'},
-                       meaning='Later web-only cycle after verified accept'),
+                       meaning='Later web-only cycle after verified web accept'),
             route='web',
         )
-        rev4 = self.success('accept', self.accept_body(web_rev3, operation_id='post-v-web-accept'), route='web')
-        self.assertEqual(4, rev4['revision'])
-
-        op_rev5_payload = self.draft(
-            operation='revise', operation_id='post-v-op-rev5', revision=5, expected_sha256=rev4['sha256'],
-            compatibility={'rule': 'additive-within-major', 'change': 'additive'},
-            meaning='Later operator-only cycle after verified accept',
-        )
-        op_rev5_payload.pop('acceptance_state', None)
-        op_rev5 = self._run_interface_apply(OPERATOR, op_rev5_payload)
-        rev6 = self.success('accept', self.accept_body(op_rev5, operation_id='post-v-op-accept'), route='web')
-        self.assertEqual(6, rev6['revision'])
+        self.refused('accept', self.accept_body(web_rev3, operation_id='post-web-accept-refused'),
+                     route='web', message='provenance')
 
         # 2) Staged -> host interface-apply accept WHILE staging is enabled and binding verifies
-        #    (V=2) -> setting removed -> later web-only cycle is accepted on the web.
+        #    (V=2) -> setting removed -> later web-only cycle AND operator cycle are accepted on web.
         self.config[CONFIG] = {'enabled': True, 'wrapper': str(self.wrapper), 'program': PROGRAM,
                                'principal': PRINCIPAL, 'coordinator': ACTOR, 'proof_secret': 'a' * 64}
         self.write_config()
@@ -1090,6 +1106,16 @@ print(json.dumps(admin.coordination_backup(root, project)))
         )
         h4 = self.success('accept', self.accept_body(h3, key=key2, operation_id='hv-web-accept'), route='web')
         self.assertEqual(4, h4['revision'])
+
+        op_h5_payload = self.draft(
+            key=key2, operation='revise', operation_id='hv-op-rev5', revision=5, expected_sha256=h4['sha256'],
+            compatibility={'rule': 'additive-within-major', 'change': 'additive'},
+            meaning='Operator cycle after host-verified staging accept',
+        )
+        op_h5_payload.pop('acceptance_state', None)
+        op_h5 = self._run_interface_apply(OPERATOR, op_h5_payload)
+        h6 = self.success('accept', self.accept_body(op_h5, key=key2, operation_id='hv-op-accept'), route='web')
+        self.assertEqual(6, h6['revision'])
 
     def test_repointed_setting_refuses_bound_target_and_case_b_matrix(self):
         # o-s1 (opusrev P670Lin5 matrix): every setting state that does not name this program and
@@ -1311,3 +1337,309 @@ print(json.dumps(admin.coordination_backup(root, project)))
         rev3 = self._run_interface_apply(OPERATOR, rev3_payload)
         self.refused('accept', self.accept_body(rev3, operation_id='lost-rev1-accept-rev3'),
                      route='web', message='provenance')
+
+    def test_r7_2_hatch_refuses_unbound_web_successor_and_allows_bound_and_case_c(self):
+        # r6-2 (codexrev item 2): host escape hatch applies ONLY to a BOUND target or the ruled
+        # Case C operator-authored supersession — NEVER to an unbound successor by a web author
+        # who holds ordinary standing.
+        key_web = 'iface.r7websucc.v1'
+        rev1 = self.success('propose', self.draft(key=key_web, operation_id='r7-2-propose'))
+        del self.config[CONFIG]
+        self.write_config()
+        self.assertNotIn(ACTOR, self.config['operators'])
+
+        # Web coordinator PM (with ordinary standing in self.state_file) writes an UNBOUND rev 2
+        web_rev2 = self.success(
+            'revise',
+            self.draft(key=key_web, operation_id='r7-2-web-rev2', revision=2,
+                       expected_sha256=rev1['sha256'],
+                       compatibility={'rule': 'additive-within-major', 'change': 'initial'},
+                       meaning='Unbound successor by web author with standing'),
+            route='web',
+        )
+        self.assertEqual(2, web_rev2['revision'])
+        # interface-apply with --state self.state_file (so PM holds proposer_holds) MUST REFUSE
+        # because target rev 2 is neither bound nor a ruled Case C operator-authored supersession!
+        with self.assertRaisesRegex(ValueError, 'no longer coordinates|bound|Case C|hatch|provenance'):
+            self._run_interface_apply(OPERATOR, {
+                'schema_version': 1, 'operation': 'accept', 'operation_id': 'r7-2-web-succ-refused',
+                'key': key_web, 'revision': 2, 'record_sha256': web_rev2['sha256'],
+                'acceptance_state': 'accepted', 'acceptance': acceptance(),
+            }, state_file=self.state_file)
+        # Confirm rev 2 was NOT accepted
+        read = self.success('get', key_web, route='web')
+        self.assertIsNone(read['record'])
+
+        # Positive control 1: BOUND target (rev 1) IS accepted via hatch with audit
+        self.config[CONFIG] = {'enabled': True, 'wrapper': str(self.wrapper), 'program': PROGRAM,
+                               'principal': PRINCIPAL, 'coordinator': ACTOR, 'proof_secret': 'a' * 64}
+        self.write_config()
+        key_b = 'iface.r7bound.v1'
+        b1 = self.success('propose', self.draft(key=key_b, operation_id='r7-2-bound-propose'))
+        del self.config[CONFIG]
+        self.write_config()
+        b2 = self._run_interface_apply(OPERATOR, {
+            'schema_version': 1, 'operation': 'accept', 'operation_id': 'r7-2-bound-accept',
+            'key': key_b, 'revision': 1, 'record_sha256': b1['sha256'],
+            'acceptance_state': 'accepted', 'acceptance': acceptance(),
+        }, state_file=self.state_file)
+        self.assertEqual(2, b2['revision'])
+        self.assertEqual([1], b2['escape_hatch_audit']['bound_revisions'])
+
+        # Positive control 2: ruled Case C operator-authored supersession (rev 2 by OPERATOR) IS accepted
+        self.config[CONFIG] = {'enabled': True, 'wrapper': str(self.wrapper), 'program': PROGRAM,
+                               'principal': PRINCIPAL, 'coordinator': ACTOR, 'proof_secret': 'a' * 64}
+        self.write_config()
+        key_c = 'iface.r7casec.v1'
+        c1 = self.success('propose', self.draft(key=key_c, operation_id='r7-2-casec-propose'))
+        del self.config[CONFIG]
+        self.write_config()
+        c2_payload = self.draft(
+            key=key_c, operation='revise', operation_id='r7-2-casec-rev2', revision=2,
+            expected_sha256=c1['sha256'],
+            compatibility={'rule': 'additive-within-major', 'change': 'initial'},
+            meaning='Operator Case C supersession',
+        )
+        c2_payload.pop('acceptance_state', None)
+        c2 = self._run_interface_apply(OPERATOR, c2_payload, state_file=self.state_file)
+        c3 = self._run_interface_apply(OPERATOR, {
+            'schema_version': 1, 'operation': 'accept', 'operation_id': 'r7-2-casec-accept',
+            'key': key_c, 'revision': 2, 'record_sha256': c2['sha256'],
+            'acceptance_state': 'accepted', 'acceptance': acceptance(),
+        }, state_file=self.state_file)
+        self.assertEqual(3, c3['revision'])
+        self.assertEqual([1], c3['escape_hatch_audit']['bound_revisions'])
+
+    def test_r7_3_promoted_coordinator_audits_all_operator_accepts_and_blocks_self_accept(self):
+        # r6-3 (opusrev SHOULD-1 / P670Lin6Real P2 & P670Hatch5 promoted):
+        # Once the staging coordinator ACTOR is added to operators:
+        # 1) OPERATOR accepting Case B (rev 1 staged by ACTOR, rev 2 revised by OPERATOR) MUST write
+        #    the full audit (stdout, receipt, native comment), even though ACTOR passes proposer_holds;
+        # 2) OPERATOR accepting bound target rev 1 staged by ACTOR MUST write the full audit;
+        # 3) ACTOR attempting to accept its OWN staged revision (either bound target or Case B) via
+        #    interface-apply MUST BE REFUSED (no coordinator may accept its own staged revision).
+        from requirements import content_hash
+
+        # Seed bound target p6 while route enabled (before promoting ACTOR), then seed Case B and promote ACTOR.
+        key_p6 = 'iface.r7p6.v1'
+        p6 = self.success('propose', self.draft(key=key_p6, operation_id='r7-3-p6-propose'))
+        rev2_cb = self._seed_post_rollback_lineage(promote=True)
+        self.assertIn(ACTOR, self.config['operators'])
+
+        # (3a) ACTOR tries to accept Case B (cycle contains ACTOR's own staged rev 1) -> REFUSED
+        with self.assertRaisesRegex(ValueError, 'own staged|cannot accept'):
+            self._run_interface_apply(ACTOR, {
+                'schema_version': 1, 'operation': 'accept', 'operation_id': 'r7-3-self-caseb',
+                'key': rev2_cb['key'], 'revision': 2, 'record_sha256': rev2_cb['sha256'],
+                'acceptance_state': 'accepted', 'acceptance': acceptance(),
+            })
+
+        # (1) OPERATOR accepts Case B with ACTOR promoted -> MUST write audit everywhere!
+        cb_acc = self._run_interface_apply(OPERATOR, {
+            'schema_version': 1, 'operation': 'accept', 'operation_id': 'r7-3-op-caseb',
+            'key': rev2_cb['key'], 'revision': 2, 'record_sha256': rev2_cb['sha256'],
+            'acceptance_state': 'accepted', 'acceptance': acceptance(),
+        }, reason='promoted Case B accept')
+        self.assertEqual(3, cb_acc['revision'])
+        audit_cb = cb_acc.get('escape_hatch_audit')
+        self.assertIsInstance(audit_cb, dict, 'r6-3 bug: missing escape_hatch_audit when coordinator promoted!')
+        self.assertEqual(OPERATOR, audit_cb['operator'])
+        self.assertEqual([1], audit_cb['bound_revisions'])
+        self.assertEqual('promoted Case B accept', audit_cb['reason'])
+        rcpt_cb = json.loads((self.project_path / '.interface-requests'
+                              / (content_hash({'operation_id': 'r7-3-op-caseb'}) + '.json')).read_text(encoding='utf-8'))
+        self.assertEqual(audit_cb, rcpt_cb.get('staging_escape_audit'))
+        row_cb = next(r for r in self.natives[PROGRAM].rows if r['id'] == rev2_cb['native_id'])
+        self.assertTrue(any('promoted Case B accept' in c['text'] and c.get('author') == OPERATOR
+                            for c in row_cb.get('comments', [])))
+
+        # (3b) ACTOR tries to accept its OWN bound target p6 -> REFUSED!
+        with self.assertRaisesRegex(ValueError, 'own staged|cannot accept'):
+            self._run_interface_apply(ACTOR, {
+                'schema_version': 1, 'operation': 'accept', 'operation_id': 'r7-3-self-p6',
+                'key': key_p6, 'revision': 1, 'record_sha256': p6['sha256'],
+                'acceptance_state': 'accepted', 'acceptance': acceptance(),
+            })
+
+        # (2) OPERATOR accepts bound target p6 with ACTOR promoted -> MUST write audit everywhere!
+        p6_acc = self._run_interface_apply(OPERATOR, {
+            'schema_version': 1, 'operation': 'accept', 'operation_id': 'r7-3-op-p6',
+            'key': key_p6, 'revision': 1, 'record_sha256': p6['sha256'],
+            'acceptance_state': 'accepted', 'acceptance': acceptance(),
+        }, reason='promoted bound target accept')
+        self.assertEqual(2, p6_acc['revision'])
+        audit_p6 = p6_acc.get('escape_hatch_audit')
+        self.assertIsInstance(audit_p6, dict, 'r6-3 bug: missing escape_hatch_audit on promoted bound target!')
+        self.assertEqual([1], audit_p6['bound_revisions'])
+        row_p6 = next(r for r in self.natives[PROGRAM].rows if r['id'] == p6['native_id'])
+        self.assertTrue(any('promoted bound target accept' in c['text'] for c in row_p6.get('comments', [])))
+
+    def test_r7_4_reconcile_complete_preserves_staging_audit_verified_and_comment_idempotently(self):
+        # r6-4 (opusrev SHOULD-2 / P670R6Kill crash point): kill interface-apply right at the
+        # 'complete' receipt write (AFTER all native writes), then recover via
+        # `admin.py interface-reconcile --disposition complete --issue-id <row>`.
+        # Reconcile MUST preserve staging_escape_audit, staging_provenance_verified, and
+        # staging_accept_route, AND write the native audit comment idempotently.
+        import keyed_records
+        from requirements import content_hash
+
+        # Case 1: route ENABLED (verified=True) -> killed at complete receipt write -> reconcile
+        # preserves staging_escape_audit + staging_provenance_verified + acceptance + native comment,
+        # AND V advances so a later web-only cycle after rollback succeeds!
+        key_v = 'iface.r7killv.v1'
+        v1 = self.success('propose', self.draft(key=key_v, operation_id='r7-4-v-propose'))
+        real_atomic = keyed_records.atomic
+
+        def kill_on_complete_receipt(path, data, *args, **kwargs):
+            if isinstance(data, dict) and data.get('status') == 'complete' and data.get('operation') == 'accept':
+                raise RuntimeError('simulated P670R6Kill at complete receipt write')
+            return real_atomic(path, data, *args, **kwargs)
+
+        with patch.object(keyed_records, 'atomic', side_effect=kill_on_complete_receipt):
+            with self.assertRaisesRegex(RuntimeError, 'P670R6Kill'):
+                self._run_interface_apply(OPERATOR, {
+                    'schema_version': 1, 'operation': 'accept', 'operation_id': 'r7-4-v-accept',
+                    'key': key_v, 'revision': 1, 'record_sha256': v1['sha256'],
+                    'acceptance_state': 'accepted', 'acceptance': acceptance(),
+                }, reason='verified hatch kill drill')
+
+        rec = self._run_interface_reconcile(
+            OPERATOR, 'r7-4-v-accept', disposition='complete', issue_id=v1['native_id'],
+            reason='complete after P670R6Kill',
+        )
+        self.assertEqual('complete', rec['status'])
+        rcpt_path = (self.project_path / '.interface-requests'
+                     / (content_hash({'operation_id': 'r7-4-v-accept'}) + '.json'))
+        rcpt = json.loads(rcpt_path.read_text(encoding='utf-8'))
+        self.assertTrue(rcpt.get('staging_provenance_verified'),
+                        f'r6-4 bug: reconcile dropped staging_provenance_verified: {rcpt}')
+        self.assertEqual('operator', rcpt.get('staging_accept_route'))
+        self.assertIsInstance(rcpt.get('staging_escape_audit'), dict,
+                              f'r6-4 bug: reconcile dropped staging_escape_audit: {rcpt}')
+        self.assertEqual('verified hatch kill drill', rcpt['staging_escape_audit']['reason'])
+
+        row_v = next(r for r in self.natives[PROGRAM].rows if r['id'] == v1['native_id'])
+        audit_comments = [c['text'] for c in row_v.get('comments', []) if 'verified hatch kill drill' in c['text']]
+        self.assertEqual(1, len(audit_comments), f'r6-4 bug: expected 1 native audit comment, got {audit_comments}')
+
+        # Idempotent second reconcile MUST NOT duplicate the native audit comment!
+        rec2 = self._run_interface_reconcile(
+            OPERATOR, 'r7-4-v-accept', disposition='complete', issue_id=v1['native_id'],
+            reason='complete after P670R6Kill',
+        )
+        self.assertTrue(rec2.get('already'))
+        audit_comments_after = [c['text'] for c in row_v.get('comments', []) if 'verified hatch kill drill' in c['text']]
+        self.assertEqual(1, len(audit_comments_after), 'r6-4 bug: repeat reconcile duplicated native audit comment!')
+
+        # Because V=2 was preserved through reconcile, rollback + later web-only cycle succeeds!
+        del self.config[CONFIG]
+        self.write_config()
+        v2_view = self.success('get', key_v, route='web')['record']
+        v3 = self.success(
+            'revise',
+            self.draft(key=key_v, operation_id='r7-4-v-web3', revision=3, expected_sha256=v2_view['sha256'],
+                       compatibility={'rule': 'additive-within-major', 'change': 'additive'},
+                       meaning='Post-reconcile web cycle'),
+            route='web',
+        )
+        v4 = self.success('accept', self.accept_body(v3, key=key_v, operation_id='r7-4-v-web4'), route='web')
+        self.assertEqual(4, v4['revision'])
+
+        # Case 2: rollback state (verified=False) -> killed at complete -> reconcile keeps audit &
+        # native comment, does NOT set staging_provenance_verified, and later web cycle stays refused!
+        self.config[CONFIG] = {'enabled': True, 'wrapper': str(self.wrapper), 'program': PROGRAM,
+                               'principal': PRINCIPAL, 'coordinator': ACTOR, 'proof_secret': 'a' * 64}
+        self.write_config()
+        key_u = 'iface.r7killu.v1'
+        u1 = self.success('propose', self.draft(key=key_u, operation_id='r7-4-u-propose'))
+        del self.config[CONFIG]
+        self.write_config()
+        with patch.object(keyed_records, 'atomic', side_effect=kill_on_complete_receipt):
+            with self.assertRaisesRegex(RuntimeError, 'P670R6Kill'):
+                self._run_interface_apply(OPERATOR, {
+                    'schema_version': 1, 'operation': 'accept', 'operation_id': 'r7-4-u-accept',
+                    'key': key_u, 'revision': 1, 'record_sha256': u1['sha256'],
+                    'acceptance_state': 'accepted', 'acceptance': acceptance(),
+                }, reason='unverified rollback kill drill')
+        self._run_interface_reconcile(
+            OPERATOR, 'r7-4-u-accept', disposition='complete', issue_id=u1['native_id'],
+            reason='complete rollback after crash',
+        )
+        rcpt_u = json.loads((self.project_path / '.interface-requests'
+                             / (content_hash({'operation_id': 'r7-4-u-accept'}) + '.json')).read_text(encoding='utf-8'))
+        self.assertNotIn('staging_provenance_verified', rcpt_u)
+        self.assertEqual('unverified rollback kill drill', rcpt_u['staging_escape_audit']['reason'])
+        row_u = next(r for r in self.natives[PROGRAM].rows if r['id'] == u1['native_id'])
+        self.assertEqual(1, sum(1 for c in row_u.get('comments', []) if 'unverified rollback kill drill' in c['text']))
+
+    def test_r7_notes_same_principal_reason_unicode_fast_path_and_s5_h1_pins(self):
+        # opusrev r6 NOTEs fixed in r7:
+        # - NOTE 1: same-principal operator gets verified_staging_provenance=False through hatch (does not advance V)
+        # - NOTE 3: --reason refuses U+2028, U+2029, U+0085, and bidi controls
+        # - NOTE 4: web_draft_lineage skips .interface-requests scan when no bindings exist in 1..target
+        # - NOTE 6 (S5 & H1): non-target binding MAC zeroed refuses web accept (S5); route-enabled
+        #   hatch refuses zeroed MAC (H1).
+        import jjbp_interface_drafts as drafts
+
+        # NOTE 3: U+2028 / U+2029 / U+0085 / bidi in --reason refused
+        rev1 = self.proposed()
+        for bad_reason in ('line1\u2028fake audit', 'line1\u2029fake', 'line1\u0085fake', 'ok\u202ebidi'):
+            with self.subTest(bad_reason=repr(bad_reason)):
+                with self.assertRaisesRegex(ValueError, 'plain text|single-line'):
+                    self._run_interface_apply(OPERATOR, {
+                        'schema_version': 1, 'operation': 'accept', 'operation_id': 'note3-bad',
+                        'key': rev1['key'], 'revision': 1, 'record_sha256': rev1['sha256'],
+                        'acceptance_state': 'accepted', 'acceptance': acceptance(),
+                    }, reason=bad_reason)
+
+        # NOTE 6 (S5): route enabled, rev 1 MAC zeroed under staged rev 2 -> web accept of rev 2 REFUSED
+        key_s5 = 'iface.r7s5.v1'
+        s5_1 = self.success('propose', self.draft(key=key_s5, operation_id='s5-propose'))
+        s5_2 = self.success('revise', self.draft(
+            key=key_s5, operation_id='s5-revise', revision=2, expected_sha256=s5_1['sha256'],
+            compatibility={'rule': 'additive-within-major', 'change': 'initial'},
+            meaning='Staged rev 2 for S5 pin',
+        ))
+        b1_path = self.project_path / drafts.JOURNAL / drafts._file_name(PROGRAM, s5_1['native_id'], 1)
+        b1_doc = json.loads(b1_path.read_text(encoding='utf-8'))
+        b1_doc['mac'] = '0' * 64
+        b1_path.write_text(json.dumps(b1_doc), encoding='utf-8')
+        self.refused('accept', self.accept_body(s5_2, key=key_s5, operation_id='s5-web-accept'),
+                     route='web', message='provenance')
+
+        # NOTE 6 (H1): route enabled, rev 1 MAC zeroed -> host hatch accept REFUSED
+        with self.assertRaisesRegex(ValueError, 'provenance|invalid|no longer coordinates'):
+            self._run_interface_apply(OPERATOR, {
+                'schema_version': 1, 'operation': 'accept', 'operation_id': 'h1-hatch-accept',
+                'key': key_s5, 'revision': 2, 'record_sha256': s5_2['sha256'],
+                'acceptance_state': 'accepted', 'acceptance': acceptance(),
+            })
+
+        # NOTE 1: same-principal operator bound to PRINCIPAL gets verified=False through hatch (V does not move)
+        key_n1 = 'iface.r7note1.v1'
+        n1_1 = self.success('propose', self.draft(key=key_n1, operation_id='n1-propose'))
+        reg_path = self.project_path / '.sessions.json'
+        reg = json.loads(reg_path.read_text(encoding='utf-8'))
+        reg['owners'][OPERATOR] = PRINCIPAL
+        reg_path.write_text(json.dumps(reg), encoding='utf-8')
+        try:
+            n1_2 = self._run_interface_apply(OPERATOR, {
+                'schema_version': 1, 'operation': 'accept', 'operation_id': 'n1-same-party-accept',
+                'key': key_n1, 'revision': 1, 'record_sha256': n1_1['sha256'],
+                'acceptance_state': 'accepted', 'acceptance': acceptance(),
+            })
+            self.assertFalse(n1_2['escape_hatch_audit']['verified_staging_provenance'],
+                             'NOTE 1: same-principal operator must not get verified_staging_provenance=True!')
+        finally:
+            del reg['owners'][OPERATOR]
+            reg_path.write_text(json.dumps(reg), encoding='utf-8')
+
+        # NOTE 4: never-staged web lineage skips _last_verified_staging_acceptance (zero journal reads)
+        del self.config[CONFIG]
+        self.write_config()
+        key_n4 = 'iface.r7note4.v1'
+        n4_1 = self.success('propose', self.draft(key=key_n4, operation_id='n4-propose'), route='web')
+        with patch.object(drafts, '_last_verified_staging_acceptance',
+                          side_effect=AssertionError('NOTE 4: journal scanned for never-staged lineage!')):
+            n4_2 = self.success('accept', self.accept_body(n4_1, key=key_n4, operation_id='n4-accept'), route='web')
+        self.assertEqual(2, n4_2['revision'])
