@@ -220,6 +220,15 @@
       "covers": [],
       "timeout_seconds": 240,
       "note": "launches no -E child (:421 only asserts a constant); kept in shifted fast tier"
+    },
+    {
+      "module": "tests.test_588_r4",
+      "covers": [
+        "lanes.py",
+        "briefing.py"
+      ],
+      "timeout_seconds": 240,
+      "note": "real-clock own-job write-cap check at tests/test_588_r4.py:72"
     }
   ],
   "extended": [
@@ -305,9 +314,11 @@
     {
       "module": "tests.test_coordinator_notes",
       "covers": [
-        "host_notes.py"
+        "host_notes.py",
+        "http_service.py"
       ],
-      "timeout_seconds": 600
+      "timeout_seconds": 600,
+      "note": "covers host_notes.py and http_service.py note-overdue boundary (http_service.py:12697, :12747 at tests/test_coordinator_notes.py:162)"
     },
     {
       "module": "tests.test_member_notes",
@@ -614,6 +625,14 @@
         "admin.py"
       ],
       "timeout_seconds": 600
+    },
+    {
+      "module": "tests.test_agent_scope_followups",
+      "covers": [
+        "http_auth.py"
+      ],
+      "timeout_seconds": 600,
+      "note": "positive current-time credential liveness/pruning checks at tests/test_agent_scope_followups.py:84, :459-470"
     }
   ],
   "stamp_only_wall_clock": {
@@ -622,7 +641,6 @@
     "context_find.py": "watermark.computed_at stamp (:1026)",
     "guidance.py": "version/ack/compact/clear/aside stamps (:794, :946, :983, :1101, :1109)",
     "handoff.py": "created_at stamp (:121)",
-    "http_service.py": "claiming.set_at stamp (:817); delegates expiry/trace clocks to http_auth/http_authority/trace_read",
     "keyed_records.py": "now() UTC stamp used for record at (:53, :693)",
     "project_creation.py": "_stamp() and .damaged-<stamp> filename stamps (:98, :771)",
     "render.py": "Exported <stamp> banner stamp (:32)",
@@ -633,6 +651,12 @@
     "worker_gate.py": "registered_utc stamp (:305)",
     "tools/interfaces_manifest.py": "install-log.jsonl at stamp (:337)"
   },
+  "indirect_service_clock_compares": {
+    "host_notes.py": "compares service._expiry_now() / service._now() at host_notes.py:443, :456-472, :614-616 (no direct stdlib wall-clock read)",
+    "http_service.py": "direct stdlib read at :817 is stamp-only (claiming.set_at); attention handler compares self.service._now() (:12697) with stored note due_at (:12747), tested at tests/test_coordinator_notes.py:162",
+    "invites.py": "compares service._expiry_now() / service._now() at invites.py:140-141 (no direct stdlib wall-clock read)",
+    "owner_facts.py": "compares service._now() / service._expiry_now() (no direct stdlib wall-clock read)"
+  },
   "manual_probes": {
     "tools/http_rev4_probe.py": "manual HTTP rev4 probe fixture timestamps; no unit test module (:61, :79, :267)",
     "tools/http_rev5_probe.py": "manual HTTP rev5 probe fixture timestamps; no unit test module (:123, :138, :213, :248)"
@@ -641,5 +665,9 @@
     "tests.test_bound_keys_only": "launches -E -s child at tests/test_bound_keys_only.py:527; -E ignores PYTHONPATH so sitecustomize.py cannot load (ssh_forced_command.py has 0 wall-clock reads)",
     "tests.test_context_find_endpoint": "launches -I child at tests/test_context_find_endpoint.py:473, :493; -I ignores PYTHONPATH (context_find.py:1026 is stamp-only)",
     "tests.test_interfaces_install_618": "launches -I child at tests/test_interfaces_install_618.py:472, :483; -I ignores PYTHONPATH (tools/office_release.py has 0 wall-clock reads)"
+  },
+  "unshifted_nested_paths": {
+    "tests.test_standalone_client_wait": "UNSHIFTED nested coverage: tests/test_standalone_client_wait.py:489, :509 pops PYTHONPATH to preserve standalone client.py import isolation; parent unittest process is shifted, nested client.py subprocess runs on real time",
+    "tests.test_coordinator_http_wait": "UNSHIFTED nested coverage: tests/test_coordinator_http_wait.py:523 (assert_standalone_fact) pops PYTHONPATH to preserve standalone client.py import isolation; parent unittest process and in-process HTTP service are shifted, nested standalone client.py runs on real time"
   }
 }

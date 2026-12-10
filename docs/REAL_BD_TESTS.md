@@ -169,7 +169,7 @@ with `OMP_NUM_THREADS=1` and isolated scratch `HOME`/`TMPDIR`:
 ```sh
 OMP_NUM_THREADS=1 bash /data/scratch/suite-slots/suite-slot.sh \
   nice -n 10 python3 -X utf8 tools/clock_shift_run.py \
-  --days 30 --tier full --module-timeout 600 --total-budget 5400
+  --days 30 --tier full --total-budget 9000
 ```
 
 ## Tests skipped without native bd

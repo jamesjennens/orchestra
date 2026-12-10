@@ -16,6 +16,7 @@ import datetime as dt_mod
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -401,9 +402,11 @@ class ClockShiftGuardTests(unittest.TestCase):
             )
             home_off = Path(tmp) / 'home_off'
             home_off.mkdir()
-            clean_env = {'HOME': str(home_off), 'PATH': os.environ.get('PATH', '')}
-            if 'SYSTEMROOT' in os.environ:
-                clean_env['SYSTEMROOT'] = os.environ['SYSTEMROOT']
+            clean_env = dict(os.environ)
+            for key in ('PYTHONPATH', 'KITTRIAL_CLOCK_SHIFT_DAYS',
+                        'KITTRIAL_CLOCK_SHIFT_PROOF_DIR', 'LD_PRELOAD'):
+                clean_env.pop(key, None)
+            clean_env['HOME'] = str(home_off)
             ep_off = subprocess.run(
                 [sys.executable, str(ENDPOINT_PYTHON), '-c', probe_ep],
                 env=clean_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30,
@@ -696,15 +699,20 @@ class ClockShiftGuardTests(unittest.TestCase):
         errors, summary = csr.validate_manifest(REPO_ROOT)
         self.assertEqual(errors, [], 'manifest drift errors: %s' % errors)
 
-        # Pin exact inventory counts derived from PLAN-681-r2 §3.1 table (Condition 1) & Condition 4.
+        # Pin exact inventory counts derived from PLAN-681-r2 §3.1 table + R3/R9 updates.
         self.assertEqual(summary['ast_wall_clock_readers'], 45)
         self.assertEqual(summary['direct_compare_covered'], 28)
-        self.assertEqual(summary['stamp_only_wall_clock'], 15)
+        self.assertEqual(summary['direct_stamp_with_indirect_compare'], 1)
+        self.assertEqual(summary['stamp_only_wall_clock'], 14)
         self.assertEqual(summary['manual_probes'], 2)
-        self.assertEqual(summary['indirect_compare_covered'], 3)
+        self.assertEqual(summary['indirect_compare_covered'], 4)
         self.assertEqual(summary['excluded_flag_paths'], 3)
-        self.assertEqual(summary['fast_modules'], 31)
-        self.assertEqual(summary['extended_modules'], 55)
+        self.assertEqual(summary['unshifted_nested_paths'], 2)
+        self.assertEqual(summary['fast_modules'], 32)
+        self.assertEqual(summary['extended_modules'], 56)
+        self.assertIn('http_service.py', summary['direct_stamp_with_indirect_files'])
+        self.assertIn('http_service.py', summary['indirect_covered_files'])
+        self.assertNotIn('http_service.py', summary['direct_covered_files'])
 
         # Synthetic temp repo checks: unlisted root, tools/, and reports/ readers MUST fail.
         def _make_base_repo(root):
@@ -782,6 +790,433 @@ class ClockShiftGuardTests(unittest.TestCase):
                 any('unlisted wall-clock reader: reports/bar.py' in e for e in errs_reports),
                 errs_reports,
             )
+
+    def test_r1_json_mode_pure_stdout_under_github_actions(self):
+        """R1 pin: --json stdout must stay pure JSON when GITHUB_ACTIONS=true; human mode emits annotations."""
+        with tempfile.TemporaryDirectory(prefix='cs-r1-') as tmp:
+            allow_path = Path(tmp) / 'allowlist.json'
+            _write_file(allow_path, '{}')
+            _write_file(
+                Path(tmp) / 'disposable_r1_bomb.py',
+                'from datetime import datetime, timezone\nimport unittest\n'
+                'class R1Bomb(unittest.TestCase):\n'
+                '    def test_bomb(self):\n'
+                '        self.assertLess(datetime.now(timezone.utc).year, 2027)\n' if dt_mod.datetime.now(dt_mod.timezone.utc).year == 2026 else
+                'from datetime import datetime, timezone, timedelta\nimport unittest\n'
+                'BASE = datetime.now(timezone.utc).replace(microsecond=0)\n'
+                'class R1Bomb(unittest.TestCase):\n'
+                '    def test_bomb(self):\n'
+                '        self.assertLess(datetime.now(timezone.utc) - BASE, timedelta(days=14))\n',
+            )
+            gh_env = {'GITHUB_ACTIONS': 'true'}
+            proc_json = _run_runner(
+                ['--days', '30', '--allowlist', str(allow_path), '--json', 'disposable_r1_bomb'],
+                extra_pythonpath=tmp,
+                extra_env=gh_env,
+            )
+            self.assertEqual(proc_json.returncode, 1, proc_json.stderr + proc_json.stdout)
+            self.assertNotIn('::error::', proc_json.stdout)
+            self.assertNotIn('::warning::', proc_json.stdout)
+            rep = json.loads(proc_json.stdout)
+            self.assertEqual(rep['modules'][0]['status'], 'CLOCK_BOMB')
+
+            proc_human = _run_runner(
+                ['--days', '30', '--allowlist', str(allow_path), 'disposable_r1_bomb'],
+                extra_pythonpath=tmp,
+                extra_env=gh_env,
+            )
+            self.assertEqual(proc_human.returncode, 1, proc_human.stderr + proc_human.stdout)
+            self.assertIn('::error::disposable_r1_bomb: CLOCK_BOMB', proc_human.stdout)
+
+    def test_r2_crashed_confirmation_fails_closed(self):
+        """R2 pin: S2 crash (exit 2 / missing completion) must fail as CONFIRMATION_FAILED, never FLAKY."""
+        with tempfile.TemporaryDirectory(prefix='cs-r2-') as tmp:
+            allow_path = Path(tmp) / 'allowlist.json'
+            _write_file(allow_path, '{}')
+
+            # Case A: fails S1, passes U1, crashes with sys.exit(2) during S2 before unittest finishes.
+            counter_a = Path(tmp) / 'count_a.txt'
+            _write_file(
+                Path(tmp) / 'disposable_r2_crash.py',
+                'import sys, unittest\nfrom pathlib import Path\n'
+                'C = Path(%r)\n'
+                'n = int(C.read_text()) if C.is_file() else 0\n'
+                'n += 1\n'
+                'C.write_text(str(n))\n'
+                'if n == 3:\n'
+                '    sys.exit(2)\n'
+                'class R2CrashTests(unittest.TestCase):\n'
+                '    def test_shifted_only(self):\n'
+                '        if hasattr(sys, "_kittrial_clock_shift_days"):\n'
+                '            self.fail("bomb in S1")\n' % str(counter_a),
+            )
+            proc_a = _run_runner(
+                ['--days', '30', '--allowlist', str(allow_path), '--json', 'disposable_r2_crash'],
+                extra_pythonpath=tmp,
+            )
+            self.assertEqual(proc_a.returncode, 1, proc_a.stderr + proc_a.stdout)
+            rep_a = json.loads(proc_a.stdout)
+            self.assertEqual(rep_a['modules'][0]['status'], 'CONFIRMATION_FAILED', rep_a)
+            self.assertNotEqual(rep_a['modules'][0]['status'], 'FLAKY')
+
+            # Case B: fails S1, passes U1, S2 exits 0 while omitting test_shifted_only completely.
+            counter_b = Path(tmp) / 'count_b.txt'
+            _write_file(
+                Path(tmp) / 'disposable_r2_omit.py',
+                'import sys, unittest\nfrom pathlib import Path\n'
+                'C = Path(%r)\n'
+                'n = int(C.read_text()) if C.is_file() else 0\n'
+                'n += 1\n'
+                'C.write_text(str(n))\n'
+                'class R2OmitTests(unittest.TestCase):\n'
+                '    def test_other_ok(self):\n'
+                '        self.assertTrue(True)\n'
+                '    if n != 3:\n'
+                '        def test_shifted_only(self):\n'
+                '            if hasattr(sys, "_kittrial_clock_shift_days"):\n'
+                '                self.fail("bomb in S1")\n' % str(counter_b),
+            )
+            proc_b = _run_runner(
+                ['--days', '30', '--allowlist', str(allow_path), '--json', 'disposable_r2_omit'],
+                extra_pythonpath=tmp,
+            )
+            self.assertEqual(proc_b.returncode, 1, proc_b.stderr + proc_b.stdout)
+            rep_b = json.loads(proc_b.stdout)
+            self.assertEqual(rep_b['modules'][0]['status'], 'CONFIRMATION_FAILED', rep_b)
+
+    def test_r3_unshifted_nested_paths_declared_and_documented(self):
+        """R3 pin: standalone PYTHONPATH-stripped nested paths are declared in manifest and docs."""
+        manifest = csr.load_manifest(REPO_ROOT / 'tools' / 'clock_shift' / 'modules.json')
+        unshifted = manifest.get('unshifted_nested_paths', {})
+        self.assertIn('tests.test_standalone_client_wait', unshifted)
+        self.assertIn('tests.test_coordinator_http_wait', unshifted)
+
+        doc = (REPO_ROOT / 'docs' / 'CLOCK_SHIFT_GUARD.md').read_text(encoding='utf-8')
+        self.assertIn('direct', doc)
+        self.assertIn('UNSHIFTED', doc)
+        self.assertIn('tests.test_standalone_client_wait', doc)
+        self.assertIn('tests.test_coordinator_http_wait', doc)
+
+        with tempfile.TemporaryDirectory(prefix='cs-r3-') as tmp:
+            allow_path = Path(tmp) / 'allowlist.json'
+            _write_file(allow_path, '{}')
+            _write_file(
+                Path(tmp) / 'disposable_r3_mod.py',
+                'import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): pass\n',
+            )
+            man_path = Path(tmp) / 'modules.json'
+            _write_file(
+                man_path,
+                json.dumps({
+                    'schema_version': 1,
+                    'fast': [{'module': 'disposable_r3_mod', 'covers': [], 'timeout_seconds': 30}],
+                    'extended': [],
+                    'stamp_only_wall_clock': {},
+                    'manual_probes': {},
+                    'excluded_flag_paths': {},
+                    'unshifted_nested_paths': {
+                        'disposable_r3_mod': 'UNSHIFTED nested test note',
+                    },
+                }),
+            )
+            proc = _run_runner(
+                ['--days', '30', '--manifest', str(man_path), '--allowlist', str(allow_path),
+                 '--json', 'disposable_r3_mod'],
+                extra_pythonpath=tmp,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            rep = json.loads(proc.stdout)
+            self.assertEqual(rep['modules'][0].get('unshifted_nested_coverage'), 'UNSHIFTED nested test note')
+
+    def test_r4_timeout_kills_sigterm_ignoring_grandchild(self):
+        """R4 pin: POSIX timeout waits for group/grace and SIGKILLs a SIGTERM-ignoring grandchild."""
+        if os.name != 'posix':
+            self.skipTest('POSIX process-group SIGKILL check')
+        with tempfile.TemporaryDirectory(prefix='cs-r4-') as tmp:
+            allow_path = Path(tmp) / 'allowlist.json'
+            gc_pid_file = Path(tmp) / 'gc_sigign.pid'
+            _write_file(allow_path, '{}')
+            _write_file(
+                Path(tmp) / 'disposable_r4_sigign.py',
+                'import signal, subprocess, sys, time, unittest\nfrom pathlib import Path\n'
+                'GC_FILE = Path(%r)\n'
+                'class R4Tests(unittest.TestCase):\n'
+                '    def test_grandchild_ignores_sigterm(self):\n'
+                '        gc_code = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"\n'
+                '        p = subprocess.Popen([sys.executable, "-c", gc_code])\n'
+                '        GC_FILE.write_text(str(p.pid), encoding="utf-8")\n'
+                '        time.sleep(30)\n' % str(gc_pid_file),
+            )
+            proc = _run_runner(
+                ['--days', '30', '--module-timeout', '2', '--total-budget', '30',
+                 '--allowlist', str(allow_path), '--json', 'disposable_r4_sigign'],
+                extra_pythonpath=tmp,
+            )
+            gc_pid = int(gc_pid_file.read_text(encoding='utf-8').strip()) if gc_pid_file.is_file() else None
+            try:
+                self.assertEqual(proc.returncode, 1, proc.stderr + proc.stdout)
+                rep = json.loads(proc.stdout)
+                self.assertEqual(rep['modules'][0]['status'], 'TIMEOUT', rep)
+                self.assertIsNotNone(gc_pid, 'grandchild did not start')
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(gc_pid, 0)
+            finally:
+                if gc_pid is not None:
+                    try:
+                        os.kill(gc_pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+
+    def test_r5_allowlist_discovery_obeys_total_budget(self):
+        """R5 pin: slow allowlist discovery cannot overrun total budget or escape uncaught."""
+        with tempfile.TemporaryDirectory(prefix='cs-r5-') as tmp:
+            allow_path = Path(tmp) / 'allowlist.json'
+            _write_file(
+                allow_path,
+                json.dumps({
+                    'disposable_r5_slow_disc.R5Tests.test_bomb': {
+                        'reason': 'known st_mtime bomb',
+                        'added_in': 'kittrial-5bb.681',
+                    }
+                }),
+            )
+            _write_file(
+                Path(tmp) / 'disposable_r5_slow_disc.py',
+                'import os, sys, time, unittest\n'
+                'if sys.argv and sys.argv[0] == "-c" and "KITTRIAL_CLOCK_SHIFT_DAYS" not in os.environ:\n'
+                '    time.sleep(2.5)\n'
+                'class R5Tests(unittest.TestCase):\n'
+                '    def test_bomb(self):\n'
+                '        if hasattr(sys, "_kittrial_clock_shift_days"):\n'
+                '            self.fail("allowlisted bomb")\n',
+            )
+            # Budget exhaustion during discovery must fail as BUDGET_EXCEEDED (exit 1), never ALLOWLISTED_BOMB (0).
+            t0 = time.monotonic()
+            proc = _run_runner(
+                ['--days', '30', '--module-timeout', '10', '--total-budget', '1.2',
+                 '--allowlist', str(allow_path), '--json', 'disposable_r5_slow_disc'],
+                extra_pythonpath=tmp,
+            )
+            elapsed = time.monotonic() - t0
+            self.assertEqual(proc.returncode, 1, proc.stderr + proc.stdout)
+            self.assertNotIn('Traceback', proc.stderr)
+            self.assertLess(elapsed, 6.0)
+            rep = json.loads(proc.stdout)
+            self.assertEqual(rep['modules'][0]['status'], 'BUDGET_EXCEEDED', rep)
+
+    def test_r6_full_sweep_catches_orphan_exemption_for_removed_module(self):
+        """R6 pin: --tier full flags exemptions whose owner module is absent from both tiers; explicit single runs stay cheap."""
+        with tempfile.TemporaryDirectory(prefix='cs-r6-') as tmp:
+            _write_file(
+                Path(tmp) / 'disposable_r6_green.py',
+                'import unittest\nclass G(unittest.TestCase):\n    def test_ok(self): pass\n',
+            )
+            man_path = Path(tmp) / 'modules.json'
+            _write_file(
+                man_path,
+                json.dumps({
+                    'schema_version': 1,
+                    'fast': [{'module': 'disposable_r6_green', 'covers': [], 'timeout_seconds': 30}],
+                    'extended': [],
+                    'stamp_only_wall_clock': {},
+                    'manual_probes': {},
+                    'excluded_flag_paths': {},
+                }),
+            )
+            allow_path = Path(tmp) / 'allowlist.json'
+            _write_file(
+                allow_path,
+                json.dumps({
+                    'tests.test_removed_or_renamed.GoneTests.test_old': {
+                        'reason': 'stale removed module exemption',
+                        'added_in': 'kittrial-5bb.681',
+                    }
+                }),
+            )
+            proc_full = _run_runner(
+                ['--days', '30', '--tier', 'full', '--manifest', str(man_path),
+                 '--allowlist', str(allow_path), '--json'],
+                extra_pythonpath=tmp,
+            )
+            self.assertEqual(proc_full.returncode, 1, proc_full.stderr + proc_full.stdout)
+            rep_full = json.loads(proc_full.stdout)
+            self.assertTrue(
+                any(m['status'] == 'STALE_ALLOWLIST' for m in rep_full['modules']),
+                rep_full,
+            )
+
+            proc_single = _run_runner(
+                ['--days', '30', '--manifest', str(man_path),
+                 '--allowlist', str(allow_path), '--json', 'disposable_r6_green'],
+                extra_pythonpath=tmp,
+            )
+            self.assertEqual(proc_single.returncode, 0, proc_single.stderr + proc_single.stdout)
+            rep_single = json.loads(proc_single.stdout)
+            self.assertEqual(rep_single['modules'][0]['status'], 'OK')
+
+    def test_r7_fail_on_flaky_not_masked_by_allowlisted_bomb(self):
+        """R7 pin: --fail-on-flaky exits 1 whenever flaky_tests is non-empty, even on ALLOWLISTED_BOMB."""
+        with tempfile.TemporaryDirectory(prefix='cs-r7-') as tmp:
+            counter_path = Path(tmp) / 'r7.count'
+            allow_path = Path(tmp) / 'allowlist.json'
+            _write_file(
+                allow_path,
+                json.dumps({
+                    'disposable_r7_mix.MixTests.test_known_bomb': {
+                        'reason': 'known allowlisted bomb',
+                        'added_in': 'kittrial-5bb.681',
+                    }
+                }),
+            )
+            _write_file(
+                Path(tmp) / 'disposable_r7_mix.py',
+                'import sys, unittest\nfrom pathlib import Path\n'
+                'C = Path(%r)\n'
+                'class MixTests(unittest.TestCase):\n'
+                '    def test_known_bomb(self):\n'
+                '        if hasattr(sys, "_kittrial_clock_shift_days"):\n'
+                '            self.fail("allowlisted shifted failure")\n'
+                '    def test_transient_flake(self):\n'
+                '        n = int(C.read_text()) if C.is_file() else 0\n'
+                '        n += 1\n'
+                '        C.write_text(str(n))\n'
+                '        if n == 1:\n'
+                '            self.fail("transient S1 flake")\n' % str(counter_path),
+            )
+            proc_default = _run_runner(
+                ['--days', '30', '--allowlist', str(allow_path), '--json', 'disposable_r7_mix'],
+                extra_pythonpath=tmp,
+            )
+            self.assertEqual(proc_default.returncode, 0, proc_default.stderr + proc_default.stdout)
+            rep_def = json.loads(proc_default.stdout)
+            self.assertEqual(rep_def['modules'][0]['status'], 'ALLOWLISTED_BOMB')
+            self.assertEqual(
+                rep_def['modules'][0]['flaky_tests'],
+                ['disposable_r7_mix.MixTests.test_transient_flake'],
+            )
+
+            counter_path.unlink()
+            proc_strict = _run_runner(
+                ['--days', '30', '--fail-on-flaky', '--allowlist', str(allow_path),
+                 '--json', 'disposable_r7_mix'],
+                extra_pythonpath=tmp,
+            )
+            self.assertEqual(proc_strict.returncode, 1, proc_strict.stderr + proc_strict.stdout)
+
+    def test_r8_release_docs_preserve_per_module_timeouts(self):
+        """R8 pin: release commands omit --module-timeout 600 so tests.test_http_state_restore_truth gets 900s."""
+        for rel_doc in ('docs/CLOCK_SHIFT_GUARD.md', 'docs/REAL_BD_TESTS.md'):
+            text = (REPO_ROOT / rel_doc).read_text(encoding='utf-8')
+            self.assertIn('--tier full', text, rel_doc)
+            self.assertNotIn('--module-timeout 600', text, rel_doc)
+            for line in text.splitlines():
+                if '--tier full' in line:
+                    self.assertNotIn('--module-timeout', line, rel_doc)
+        manifest = csr.load_manifest(REPO_ROOT / 'tools' / 'clock_shift' / 'modules.json')
+        targets = dict(csr._select_targets(manifest, 'full', [], None))
+        self.assertEqual(targets.get('tests.test_http_state_restore_truth'), 900.0)
+
+    def test_r9_inventory_separates_http_service_indirect_and_includes_named_tests(self):
+        """R9 pin: http_service.py is in indirect_service_clock_compares & test_coordinator_notes; named test modules are in tiers."""
+        manifest = csr.load_manifest(REPO_ROOT / 'tools' / 'clock_shift' / 'modules.json')
+        self.assertNotIn('http_service.py', manifest['stamp_only_wall_clock'])
+        self.assertIn('http_service.py', manifest['indirect_service_clock_compares'])
+        ext_map = {e['module']: e for e in manifest['extended']}
+        fast_map = {e['module']: e for e in manifest['fast']}
+        self.assertIn('http_service.py', ext_map['tests.test_coordinator_notes']['covers'])
+        self.assertIn('tests.test_588_r4', fast_map)
+        self.assertIn('tests.test_agent_scope_followups', ext_map)
+
+    def test_r10_shim_isinstance_preserves_user_subclasses(self):
+        """R10 pin: plain datetime/date objects are NOT instances of user subclasses under the shim."""
+        script = (
+            'import datetime, json\n'
+            'class SpecialDT(datetime.datetime):\n'
+            '    pass\n'
+            'class SpecialDate(datetime.date):\n'
+            '    pass\n'
+            'plain_dt = datetime.datetime(2025, 1, 1)\n'
+            'now_dt = datetime.datetime.now()\n'
+            'plain_d = datetime.date(2025, 1, 1)\n'
+            'today_d = datetime.date.today()\n'
+            'sub_dt = SpecialDT(2025, 1, 1)\n'
+            'sub_d = SpecialDate(2025, 1, 1)\n'
+            'print(json.dumps({\n'
+            '    "plain_dt_is_special": isinstance(plain_dt, SpecialDT),\n'
+            '    "now_dt_is_special": isinstance(now_dt, SpecialDT),\n'
+            '    "sub_dt_is_special": isinstance(sub_dt, SpecialDT),\n'
+            '    "sub_dt_is_datetime": isinstance(sub_dt, datetime.datetime),\n'
+            '    "dt_subclass_of_special": issubclass(datetime.datetime, SpecialDT),\n'
+            '    "plain_d_is_special": isinstance(plain_d, SpecialDate),\n'
+            '    "today_d_is_special": isinstance(today_d, SpecialDate),\n'
+            '    "sub_d_is_special": isinstance(sub_d, SpecialDate),\n'
+            '    "sub_d_is_date": isinstance(sub_d, datetime.date),\n'
+            '    "d_subclass_of_special": issubclass(datetime.date, SpecialDate),\n'
+            '}))\n'
+        )
+        env = csr.build_child_env(os.environ, REPO_ROOT, SHIM_DIR, shifted=True, days=30)
+        proc = subprocess.run(
+            [sys.executable, '-X', 'utf8', '-c', script],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertFalse(data['plain_dt_is_special'])
+        self.assertFalse(data['now_dt_is_special'])
+        self.assertTrue(data['sub_dt_is_special'])
+        self.assertTrue(data['sub_dt_is_datetime'])
+        self.assertFalse(data['dt_subclass_of_special'])
+        self.assertFalse(data['plain_d_is_special'])
+        self.assertFalse(data['today_d_is_special'])
+        self.assertTrue(data['sub_d_is_special'])
+        self.assertTrue(data['sub_d_is_date'])
+        self.assertFalse(data['d_subclass_of_special'])
+
+    def test_r11_invalid_manifest_and_unreadable_module_exit_2(self):
+        """R11 pin: malformed manifest entries, missing modules, and unreadable files exit 2 before classification."""
+        with tempfile.TemporaryDirectory(prefix='cs-r11-') as tmp:
+            allow_path = Path(tmp) / 'allowlist.json'
+            _write_file(allow_path, '{}')
+
+            bad_man = Path(tmp) / 'bad_manifest.json'
+            _write_file(
+                bad_man,
+                json.dumps({
+                    'schema_version': 1,
+                    'fast': [{}],
+                    'extended': [],
+                    'stamp_only_wall_clock': {},
+                    'manual_probes': {},
+                    'excluded_flag_paths': {},
+                }),
+            )
+            proc_bad_man = _run_runner(
+                ['--days', '30', '--manifest', str(bad_man), '--allowlist', str(allow_path), '--tier', 'fast']
+            )
+            self.assertEqual(proc_bad_man.returncode, 2, proc_bad_man.stderr + proc_bad_man.stdout)
+            self.assertNotIn('Traceback', proc_bad_man.stderr)
+
+            proc_missing = _run_runner(
+                ['--days', '30', '--allowlist', str(allow_path), '--json', 'tests.nonexistent_clock_shift_mod_xyz']
+            )
+            self.assertEqual(proc_missing.returncode, 2, proc_missing.stderr + proc_missing.stdout)
+
+            unreadable = Path(tmp) / 'disposable_r11_unreadable.py'
+            unreadable.write_bytes(b'\xff\xfe\xfd invalid utf-8')
+            proc_unreadable = _run_runner(
+                ['--days', '30', '--allowlist', str(allow_path), '--json', 'disposable_r11_unreadable'],
+                extra_pythonpath=tmp,
+            )
+            self.assertEqual(proc_unreadable.returncode, 2, proc_unreadable.stderr + proc_unreadable.stdout)
+
+    def test_ci_clock_shift_job_fetches_full_history(self):
+        """CI pin: clock-shift job uses fetch-depth: 0 and endpoint_python avoids os.execvpe on Windows."""
+        yml_text = (REPO_ROOT / '.github' / 'workflows' / 'tests.yml').read_text(encoding='utf-8')
+        cs_section = yml_text.split('\n  clock-shift:\n', 1)[1].split('\n  release:\n', 1)[0]
+        self.assertIn('fetch-depth: 0', cs_section)
+        ep_text = ENDPOINT_PYTHON.read_text(encoding='utf-8')
+        self.assertIn("os.name == 'posix'", ep_text)
+        self.assertIn('subprocess.run', ep_text)
 
 
 if __name__ == '__main__':

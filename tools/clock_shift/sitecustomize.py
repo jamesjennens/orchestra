@@ -90,17 +90,25 @@ def _activate():
 
     class _DateMeta(type):
         def __instancecheck__(cls, instance):
-            return isinstance(instance, orig_date)
+            if cls is _ShiftedDate:
+                return isinstance(instance, orig_date)
+            return super().__instancecheck__(instance)
 
         def __subclasscheck__(cls, subclass):
-            return issubclass(subclass, orig_date)
+            if cls is _ShiftedDate:
+                return issubclass(subclass, orig_date)
+            return super().__subclasscheck__(subclass)
 
     class _DatetimeMeta(type):
         def __instancecheck__(cls, instance):
-            return isinstance(instance, orig_datetime)
+            if cls is _ShiftedDatetime:
+                return isinstance(instance, orig_datetime)
+            return super().__instancecheck__(instance)
 
         def __subclasscheck__(cls, subclass):
-            return issubclass(subclass, orig_datetime)
+            if cls is _ShiftedDatetime:
+                return issubclass(subclass, orig_datetime)
+            return super().__subclasscheck__(subclass)
 
     class _ShiftedDate(orig_date, metaclass=_DateMeta):
         @classmethod
