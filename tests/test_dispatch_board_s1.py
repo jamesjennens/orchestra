@@ -3666,6 +3666,8 @@ class DispatchBoardS1Tests(unittest.TestCase):
     def test_r3_m2_area_owner_is_not_pm_in_linked_area_only_standalone(self):
         import dispatch_board
         import dispatch_pairing
+        import copy
+        import dispatch_board
         import endpoint
         import http_auth
         import http_authority
@@ -3793,6 +3795,8 @@ class DispatchBoardS1Tests(unittest.TestCase):
         import admin
         import dispatch_board
         import dispatch_pairing
+        import copy
+        import dispatch_board
         import endpoint
         import http_auth
         import http_authority
@@ -4102,6 +4106,672 @@ class DispatchBoardS1Tests(unittest.TestCase):
             })
             self.assertEqual(res3['returncode'], 0)
             self.assertNotIn('kit-child-3', area_store.read_raw().get('sticky_security') or {})
+
+    @unittest.skipIf(os.name == 'nt', 'endpoint imports fcntl (POSIX-only)')
+    def test_r5_ssh_unbound_is_not_host_real_route_and_chain(self):
+        """r5 ssh-unbound-is-not-host: real forced command passes via-ssh marker on EVERY line;
+        unbound SSH key is NEVER a host call; direct host positive control works; opusrev r3 chain
+        over an unbound SSH key ends REFUSED."""
+        import subprocess
+        import sys
+        import dispatch_board
+        import dispatch_pairing
+        import endpoint
+        import reference_records
+        import review_workflow
+
+        kit_dir = Path(__file__).resolve().parents[1]
+        stub_bd = (
+            '#!/usr/bin/env python3\n'
+            'import json, sys\n'
+            'from pathlib import Path\n'
+            'argv = sys.argv[1:]\n'
+            'root = Path(__file__).resolve().parent.parent\n'
+            'proj = Path(argv[argv.index("--directory") + 1]).name if "--directory" in argv else "?"\n'
+            'rest = argv[argv.index("--sandbox") + 1:] if "--sandbox" in argv else argv\n'
+            'if rest[:1] == ["--actor"]:\n'
+            '    rest = rest[2:]\n'
+            'if rest[:1] == ["export"]:\n'
+            '    print(json.dumps({"id": proj + "-marker", "title": "m", "status": "open", "issue_type": "task"}))\n'
+            'else:\n'
+            '    print("[]")\n'
+        )
+        (self.root / 'bin').mkdir(exist_ok=True)
+        bd_path = self.root / 'bin' / 'bd'
+        bd_path.write_text(stub_bd, encoding='utf-8')
+        os.chmod(bd_path, 0o755)
+        op_actor = 'op-pm'
+        (self.area_dir / '.sessions.json').write_text(
+            json.dumps({'schema_version': 1, 'records': {},
+                        'owners': {'opusw-actor': 'lane:opusw', op_actor: 'person:pm'}}),
+            encoding='utf-8',
+        )
+
+        def write_dep(bound_only=False):
+            doc = {'port': 3307, 'password': 'test-password', 'operators': [op_actor]}
+            if bound_only:
+                doc['bound_keys_only'] = True
+            dep = self.root / 'deployment.private.json'
+            dep.write_text(json.dumps(doc) + '\n', encoding='utf-8')
+            os.chmod(dep, 0o600)
+
+        def run_forced(request, project=None, principal=None, extra_env=None):
+            ep = str(kit_dir / 'endpoint.py')
+            cmd = [sys.executable, str(kit_dir / 'ssh_forced_command.py'),
+                   '--root', str(self.root), '--endpoint', ep, '--python', sys.executable]
+            if project:
+                cmd += ['--project', project]
+            if principal:
+                cmd += ['--principal', principal]
+            env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'),
+                   'HOME': os.environ.get('HOME', '/tmp'),
+                   'SSH_ORIGINAL_COMMAND': ep, 'LANG': 'C.UTF-8'}
+            if extra_env:
+                env.update(extra_env)
+            return subprocess.run(cmd, input=json.dumps(request), text=True,
+                                  capture_output=True, env=env, timeout=60)
+
+        def run_direct_host(request):
+            ep = str(kit_dir / 'endpoint.py')
+            cmd = [sys.executable, ep, '--root', str(self.root)]
+            env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'),
+                   'HOME': os.environ.get('HOME', '/tmp'), 'LANG': 'C.UTF-8'}
+            return subprocess.run(cmd, input=json.dumps(request), text=True,
+                                  capture_output=True, env=env, timeout=60)
+
+        def lane_req(lane_id, vendor, unix_user, actor):
+            return {
+                'project': 'kittrial', 'actor': actor, 'action': 'dispatch-board',
+                'args': ['lane-set'],
+                'body': {'lane_id': lane_id, 'actor': lane_id + '-actor', 'unix_user': unix_user,
+                         'account': 'acc-' + lane_id, 'vendor': vendor, 'model': 'm1',
+                         'route': 'orchestra', 'snapshot_only': False, 'done_path_pattern': None,
+                         'owner_scope': 'area:kittrial', 'areas': ['kittrial'], 'restrictions': [],
+                         'active': True},
+            }
+
+        write_dep(bound_only=False)
+        area_store = dispatch_board.HostDispatchStore(self.area_dir, 'kittrial')
+
+        # 1. Real SSH unbound line naming listed operator (even planting ORCHESTRA_VIA_SSH=0) -> MUST BE REFUSED 403!
+        proc_ub = run_forced(lane_req('fake-ub', 'openai', 'fub1', op_actor),
+                             extra_env={'ORCHESTRA_VIA_SSH': '0'})
+        env_ub = json.loads(proc_ub.stdout)
+        self.assertNotEqual(env_ub.get('returncode'), 0,
+                            'ssh-unbound-is-not-host: unbound SSH line must NOT register lane as host operator')
+        self.assertEqual(env_ub.get('dispatch_status'), 403)
+        self.assertNotIn('fake-ub', (area_store.read_raw() or {}).get('lanes') or {})
+
+        # 2. Real SSH project-only line naming listed operator -> REFUSED 403
+        proc_po = run_forced(lane_req('fake-po', 'openai', 'fpo1', op_actor), project='kittrial')
+        env_po = json.loads(proc_po.stdout)
+        self.assertEqual(env_po.get('dispatch_status'), 403)
+        self.assertNotIn('fake-po', (area_store.read_raw() or {}).get('lanes') or {})
+
+        # 3. Real SSH principal (non-operator lane:opusw) naming op-pm -> REFUSED
+        proc_lo = run_forced(lane_req('fake-lo', 'openai', 'flo1', op_actor),
+                             project='kittrial', principal='lane:opusw')
+        env_lo = json.loads(proc_lo.stdout)
+        self.assertNotEqual(env_lo.get('returncode'), 0)
+        self.assertNotIn('fake-lo', (area_store.read_raw() or {}).get('lanes') or {})
+
+        # 4. Real SSH principal (PM person:pm) naming op-pm -> ALLOWED (rc 0)
+        proc_pm = run_forced(lane_req('ok-pm-ssh', 'openai', 'fpm1', op_actor),
+                             project='kittrial', principal='person:pm')
+        env_pm = json.loads(proc_pm.stdout)
+        self.assertEqual(env_pm.get('returncode'), 0, env_pm)
+        self.assertIn('ok-pm-ssh', (area_store.read_raw() or {}).get('lanes') or {})
+
+        # 5. bound_keys_only=true: unbound, project-only, principal-only refused by forced command (rc 2);
+        #    bound non-operator refused by endpoint; bound PM allowed (rc 0)
+        write_dep(bound_only=True)
+        for bko_name, bko_proj, bko_princ in (
+            ('fake-bko-ub', None, None),
+            ('fake-bko-po', 'kittrial', None),
+            ('fake-bko-pr', None, 'person:pm'),
+        ):
+            proc_bko = run_forced(lane_req(bko_name, 'openai', 'f' + bko_name[-2:], op_actor),
+                                  project=bko_proj, principal=bko_princ)
+            self.assertEqual(proc_bko.returncode, 2, (bko_name, proc_bko.stderr))
+            self.assertNotIn(bko_name, (area_store.read_raw() or {}).get('lanes') or {})
+        proc_bko_lane = run_forced(lane_req('fake-bko-ln', 'openai', 'fln', op_actor),
+                                   project='kittrial', principal='lane:opusw')
+        env_bko_lane = json.loads(proc_bko_lane.stdout)
+        self.assertNotEqual(env_bko_lane.get('returncode'), 0)
+        self.assertNotIn('fake-bko-ln', (area_store.read_raw() or {}).get('lanes') or {})
+        proc_bko_pm = run_forced(lane_req('ok-bko-pm', 'openai', 'fpm2', op_actor),
+                                 project='kittrial', principal='person:pm')
+        env_bko_pm = json.loads(proc_bko_pm.stdout)
+        self.assertEqual(env_bko_pm.get('returncode'), 0, env_bko_pm)
+        self.assertIn('ok-bko-pm', (area_store.read_raw() or {}).get('lanes') or {})
+        write_dep(bound_only=False)
+
+        # 6. Direct-host positive control (no ssh_forced_command, no ORCHESTRA_VIA_SSH) -> ALLOWED (rc 0)
+        proc_host = run_direct_host(lane_req('ok-direct-host', 'google', 'fdh1', op_actor))
+        env_host = json.loads(proc_host.stdout)
+        self.assertEqual(env_host.get('returncode'), 0, env_host)
+        self.assertIn('ok-direct-host', (area_store.read_raw() or {}).get('lanes') or {})
+
+        # 7. opusrev's r3 10-step chain over an unbound SSH line (ORCHESTRA_VIA_SSH=1) -> ALL 10 REFUSED, approve HELD
+        commit_sha = 'a' * 40
+        contrib_rec = _contribute_payload('kit-ub', 'op-ub-c1', commit_sha)
+        rows_ub = _make_fake_bd_rows('kit-ub', assignee='opusw-actor', labels=['security'], comments=[
+            {'id': 'cmt_ub1', 'author': 'opusw-actor', 'created_at': '2026-12-09T10:00:00Z',
+             'text': 'Kind: contribution-review-v1\n' + json.dumps(contrib_rec)},
+        ])
+        with mock.patch.dict(os.environ, {'ORCHESTRA_VIA_SSH': '1'}), \
+             mock.patch.object(endpoint, '_guard_named_rows', return_value=[]), \
+             mock.patch.object(reference_records, 'links', return_value={'schema_version': 1, 'items': []}):
+            for lid, vendor, uu in (('fake-c1', 'openai', 'fc1'), ('fake-c2', 'google', 'fc2')):
+                eid = 'e-' + lid
+                for op_name, body in (
+                    ('lane-set', lane_req(lid, vendor, uu, op_actor)['body']),
+                    ('enqueue', {'lane_id': lid, 'expected_revision': 0,
+                                 'entry': {'entry_id': eid, 'area': 'kittrial', 'item': 'kit-ub',
+                                           'round': 'r1', 'role': 'review', 'security': True,
+                                           'contribution_id': 'cmt_ub1', 'commit': commit_sha}}),
+                    ('start', {'lane_id': lid, 'expected_revision': 1}),
+                    ('complete', {'lane_id': lid, 'expected_revision': 2}),
+                    ('attribute-review', {'task_id': 'kit-ub', 'contribution_id': 'cmt_ub1',
+                                          'commit': commit_sha, 'queue_entry_id': eid,
+                                          'report_sha256': 'b' * 64}),
+                ):
+                    with self.assertRaises(dispatch_pairing.PairingRefusal) as err:
+                        endpoint.execute(self.root, {
+                            'project': 'kittrial', 'actor': op_actor,
+                            'action': 'dispatch-board', 'args': [op_name], 'body': body,
+                        })
+                    self.assertEqual(err.exception.status, 403)
+        self.assertEqual((area_store.read_raw() or {}).get('review_attributions') or {}, {})
+
+        # Approve still refused (insufficient_reviews)
+        dctx_app = {
+            'area_store': area_store, 'program_store': None, 'program': None,
+            'link_state': None, 'link_accepted_at': None, 'is_pm': False,
+            'is_area_coord': True, 'authority_state': self.auth_state, 'decision_loader': None,
+        }
+        with self.assertRaises(dispatch_pairing.PairingRefusal) as err_app:
+            review_workflow.execute(
+                rows_ub, 'kit-ub', 'coord-B',
+                {'schema_version': 1, 'operation': 'approve', 'operation_id': 'op-ub-app',
+                 'task': 'kit-ub', 'previous': 'cmt_ub1', 'contribution': 'cmt_ub1',
+                 'summary': 'ship it'},
+                lambda argv: json.dumps({'id': 'cmt_x'}),
+                journal=self.area_dir, dispatch_context=dctx_app,
+            )
+        self.assertEqual(err_app.exception.code, 'insufficient_reviews')
+
+    @unittest.skipIf(os.name == 'nt', 'endpoint imports fcntl (POSIX-only)')
+    def test_r5_verified_review_authors_and_recommend_actor_probe(self):
+        """r5 verified-review-authors (kittrial-xugj): only a verified web session or a principal-bound
+        SSH key whose principal IS the reviewer lane counts as a verified review author; project-only,
+        unbound, wrong-principal, and unverified calls record author_verified=false and never count;
+        opusrev's RecommendActorR4 probe ends REFUSED."""
+        import dispatch_board
+        import dispatch_pairing
+        import endpoint
+        import http_auth
+        import http_authority
+        import reference_records
+        import review_recommendations
+        import review_workflow
+
+        # Configure area board with 3 distinct-vendor lanes: opusw (anthropic), agyneon (google), codexrev (openai)
+        area_store = dispatch_board.HostDispatchStore(self.area_dir, 'kittrial')
+        for lid, act, vendor, uu in (
+            ('opusw', 'opusw-actor', 'anthropic', 'opusw'),
+            ('agyneon', 'agyneon-actor', 'google', 'agyneon'),
+            ('codexrev', 'codexrev-actor', 'openai', 'codexrev'),
+        ):
+            dispatch_board.lane_set(
+                area_store,
+                {'lane_id': lid, 'actor': act, 'unix_user': uu, 'account': 'acc-' + lid,
+                 'vendor': vendor, 'model': 'm1', 'route': 'orchestra', 'snapshot_only': False,
+                 'done_path_pattern': None, 'owner_scope': 'area:kittrial', 'areas': ['kittrial'],
+                 'restrictions': [], 'active': True},
+                caller='usr_a000000000000001', is_pm=True, now='2026-12-09T10:00:00Z',
+            )
+        (self.area_dir / '.sessions.json').write_text(
+            json.dumps({'schema_version': 1, 'records': {},
+                        'owners': {
+                            'opusw-actor': 'lane:opusw',
+                            'agyneon-actor': 'lane:agyneon',
+                            'codexrev-actor': 'lane:codexrev',
+                            'wrong-bind-actor': 'person:pm',
+                        }}),
+            encoding='utf-8',
+        )
+        # Also register wrong-bind lane to test wrong-principal key matching sessions.owners but NOT reviewer lane
+        dispatch_board.lane_set(
+            area_store,
+            {'lane_id': 'wrong-bind', 'actor': 'wrong-bind-actor', 'unix_user': 'wb1',
+             'account': 'acc-wb', 'vendor': 'google', 'model': 'm1', 'route': 'orchestra',
+             'snapshot_only': False, 'done_path_pattern': None, 'owner_scope': 'area:kittrial',
+             'areas': ['kittrial'], 'restrictions': [], 'active': True},
+            caller='usr_a000000000000001', is_pm=True, now='2026-12-09T10:01:00Z',
+        )
+
+        store_path = self.root / 'http-state.json'
+        st = http_auth.Store(store_path)
+        st.state['projects']['kittrial'] = {'id': 'kittrial', 'name': 'kittrial'}
+        st.state['users'].update(self.auth_state['users'])
+        st.state['memberships'].update(self.auth_state['memberships'])
+        st.save()
+
+        commit_sha = 'c' * 40
+        # Record a real build-attribution-v1 for opusw (anthropic) on kit-va
+        for op_b, pay_b in (
+            ('enqueue', {'lane_id': 'opusw', 'expected_revision': 0,
+                         'entry': {'entry_id': 'eb-va-1', 'area': 'kittrial', 'item': 'kit-va',
+                                   'round': 'r1', 'role': 'build', 'security': True}}),
+            ('start', {'lane_id': 'opusw', 'expected_revision': 1}),
+            ('complete', {'lane_id': 'opusw', 'expected_revision': 2}),
+            ('attribute-build', {'task_id': 'kit-va', 'contribution_id': 'cmt_va1',
+                                 'commit': commit_sha, 'queue_entry_id': 'eb-va-1'}),
+        ):
+            dispatch_board.execute_dispatch_mutation(
+                area_store=area_store, area_id='kittrial', program_store=None, program_id=None,
+                operation=op_b, payload=pay_b,
+                caller='usr_a000000000000001', is_pm=True, is_area_coord=True,
+                caller_area='kittrial', native_labels=('security',), now='2026-12-09T09:50:00Z',
+            )
+        contrib_rec = _contribute_payload('kit-va', 'op-va-c1', commit_sha)
+
+        def make_rows():
+            return _make_fake_bd_rows('kit-va', assignee='opusw-actor', labels=['security'], comments=[
+                {'id': 'cmt_va1', 'author': 'opusw-actor', 'created_at': '2026-12-09T10:00:00Z',
+                 'text': 'Kind: contribution-review-v1\n' + json.dumps(contrib_rec)},
+            ])
+
+        def run_rec(rows_list, who, op_id, dctx):
+            added = []
+
+            def fake_run(argv):
+                if argv[:2] == ['comments', 'add']:
+                    cid = 'cmt_rec_%s' % op_id
+                    rows_list[0]['comments'].append({
+                        'id': cid, 'author': who, 'created_at': '2026-12-09T10:10:00Z',
+                        'text': argv[3],
+                    })
+                    added.append(json.loads(argv[3].split('\n', 1)[1]))
+                    return json.dumps({'id': cid, 'created_at': '2026-12-09T10:10:00Z'})
+                return json.dumps(rows_list)
+
+            review_recommendations.execute(
+                rows_list, 'kit-va', who,
+                _recommend_payload('kit-va', 'cmt_va1', commit_sha, op_id=op_id),
+                fake_run, journal=self.area_dir, dispatch_context=dctx,
+            )
+            return added[0]
+
+        def try_approve(rows_list, op_id):
+            dctx_app = {
+                'area_store': area_store, 'program_store': None, 'program': None,
+                'link_state': None, 'link_accepted_at': None, 'is_pm': False,
+                'is_area_coord': True, 'authority_state': self.auth_state, 'decision_loader': None,
+            }
+            return review_workflow.execute(
+                rows_list, 'kit-va', 'coord-B',
+                {'schema_version': 1, 'operation': 'approve', 'operation_id': op_id,
+                 'task': 'kit-va', 'previous': 'cmt_va1', 'contribution': 'cmt_va1',
+                 'summary': 'ship it'},
+                lambda argv: json.dumps({'id': 'cmt_app_' + op_id, 'created_at': '2026-12-09T10:20:00Z'}),
+                journal=self.area_dir, dispatch_context=dctx_app,
+            )
+
+        with mock.patch.object(endpoint.native, 'run',
+                               return_value=subprocess.CompletedProcess([], 0, '[]\n', '')), \
+             mock.patch.object(reference_records, 'links', return_value={'schema_version': 1, 'items': []}):
+            # (a) Caller cannot forge author_verified in recommend payload
+            bad_payload = _recommend_payload('kit-va', 'cmt_va1', commit_sha, op_id='op-forge-av')
+            bad_payload['author_verified'] = True
+            with self.assertRaises(ValueError):
+                review_recommendations.validate(bad_payload, 'kit-va')
+
+            # (b) Project-only SSH key -> recorded with author_verified=False; security approve REFUSED
+            rows_po = make_rows()
+            for idx, who in enumerate(('agyneon-actor', 'codexrev-actor')):
+                dctx = endpoint._resolve_dispatch_context(
+                    self.root, self.area_dir, 'kittrial', who,
+                    key_projects=frozenset({'kittrial'}), key_principal=None,
+                )
+                rec = run_rec(rows_po, who, 'op-po-%d' % idx, dctx)
+                self.assertIs(rec.get('author_verified'), False,
+                              'project-only SSH key must record author_verified=False')
+            with self.assertRaises(dispatch_pairing.PairingRefusal) as err_po:
+                try_approve(rows_po, 'op-app-po')
+            self.assertEqual(err_po.exception.code, 'insufficient_reviews')
+
+            # (c) Unbound SSH key (via_ssh=True) -> recorded with author_verified=False; approve REFUSED
+            rows_ub = make_rows()
+            with mock.patch.dict(os.environ, {'ORCHESTRA_VIA_SSH': '1'}):
+                for idx, who in enumerate(('agyneon-actor', 'codexrev-actor')):
+                    dctx = endpoint._resolve_dispatch_context(
+                        self.root, self.area_dir, 'kittrial', who,
+                        key_projects=None, key_principal=None,
+                    )
+                    rec = run_rec(rows_ub, who, 'op-ub-%d' % idx, dctx)
+                    self.assertIs(rec.get('author_verified'), False,
+                                  'unbound SSH key must record author_verified=False')
+            with self.assertRaises(dispatch_pairing.PairingRefusal) as err_ub:
+                try_approve(rows_ub, 'op-app-ub')
+            self.assertEqual(err_ub.exception.code, 'insufficient_reviews')
+
+            # (d) opusrev's RecommendActorR4 (direct unverified ctx, no web session, no key_principal) -> REFUSED
+            rows_ra = make_rows()
+            for idx, who in enumerate(('agyneon-actor', 'codexrev-actor')):
+                dctx = endpoint._resolve_dispatch_context(
+                    self.root, self.area_dir, 'kittrial', who,
+                )
+                rec = run_rec(rows_ra, who, 'op-ra-%d' % idx, dctx)
+                self.assertIs(rec.get('author_verified'), False,
+                              'RecommendActorR4: unverified ctx must record author_verified=False')
+            with self.assertRaises(dispatch_pairing.PairingRefusal) as err_ra:
+                try_approve(rows_ra, 'op-app-ra')
+            self.assertEqual(err_ra.exception.code, 'insufficient_reviews')
+
+            # (e) Wrong-principal key (principal=person:pm owns wrong-bind-actor, NOT lane:wrong-bind) -> False!
+            rows_wp = make_rows()
+            dctx_wp = endpoint._resolve_dispatch_context(
+                self.root, self.area_dir, 'kittrial', 'wrong-bind-actor',
+                key_projects=frozenset({'kittrial'}), key_principal='person:pm',
+            )
+            rec_wp = run_rec(rows_wp, 'wrong-bind-actor', 'op-wp-0', dctx_wp)
+            self.assertIs(rec_wp.get('author_verified'), False,
+                          'wrong-principal SSH key (person:pm != lane:wrong-bind) must record author_verified=False')
+            # Also wrong lane principal (lane:opusw trying as agyneon-actor) -> False!
+            dctx_wl = endpoint._resolve_dispatch_context(
+                self.root, self.area_dir, 'kittrial', 'agyneon-actor',
+                key_projects=frozenset({'kittrial'}), key_principal='lane:opusw',
+            )
+            rec_wl = run_rec(rows_wp, 'agyneon-actor', 'op-wp-1', dctx_wl)
+            self.assertIs(rec_wl.get('author_verified'), False)
+            with self.assertRaises(dispatch_pairing.PairingRefusal) as err_wp:
+                try_approve(rows_wp, 'op-app-wp')
+            self.assertEqual(err_wp.exception.code, 'insufficient_reviews')
+
+            # (f) Principal-bound reviewer keys whose principal IS the reviewer lane -> author_verified=True; PASSES!
+            rows_ok = make_rows()
+            for idx, (who, princ) in enumerate((('agyneon-actor', 'lane:agyneon'),
+                                                ('codexrev-actor', 'lane:codexrev'))):
+                dctx_ok = endpoint._resolve_dispatch_context(
+                    self.root, self.area_dir, 'kittrial', who,
+                    key_projects=frozenset({'kittrial'}), key_principal=princ,
+                )
+                rec_ok = run_rec(rows_ok, who, 'op-ok-%d' % idx, dctx_ok)
+                self.assertIs(rec_ok.get('author_verified'), True,
+                              'principal-bound reviewer key matching lane:%s must record author_verified=True' % princ)
+            approved = try_approve(rows_ok, 'op-app-ok')
+            self.assertEqual(approved.get('review_state'), 'awaiting-integration')
+
+            # (g) Verified web session reviewer -> author_verified=True; counts!
+            rows_web = make_rows()
+            acfg = endpoint.AuthorityConfig(store=str(store_path))
+            for idx, (who, uid) in enumerate((('agyneon-actor', 'usr_b000000000000001'),
+                                              ('codexrev-actor', 'usr_c000000000000001'))):
+                dctx_web = endpoint._resolve_dispatch_context(
+                    self.root, self.area_dir, 'kittrial', who,
+                    authority_config=acfg, uid=uid,
+                )
+                rec_web = run_rec(rows_web, who, 'op-web-%d' % idx, dctx_web)
+                self.assertIs(rec_web.get('author_verified'), True)
+            approved_web = try_approve(rows_web, 'op-app-web')
+            self.assertEqual(approved_web.get('review_state'), 'awaiting-integration')
+
+    @unittest.skipIf(os.name == 'nt', 'endpoint imports fcntl (POSIX-only)')
+    def test_r5_s1_l01_unlink_active_local_lane_and_r4x1_review_branch_forged_uid(self):
+        """r5 s1-l01-r4x1-tests: opusrev's UnlinkLocalLanesR4 (kills L01) and ReviewBranchUidR4 (kills R4X1)."""
+        import dispatch_board
+        import dispatch_pairing
+        import endpoint
+        import reference_records
+        import work
+
+        # Part 1: UnlinkLocalLanesR4 (kills L01)
+        unl = {
+            'schema_version': 1, 'kind': 'dispatch-unlink-v1', 'project': 'kittrial',
+            'program': 'program', 'decision_ref': 'decision:program/dec-1@' + 'a' * 64,
+            'program_revision_at_unlink': 3, 'reason': 'area left the program',
+            'unlinked_by': 'usr_a000000000000001', 'unlinked_at': '2026-12-09T10:00:00Z',
+        }
+        active_lane = {
+            'lane_id': 'hkbuild', 'actor': 'hk-actor', 'unix_user': 'hk', 'account': 'acc-hk',
+            'vendor': 'anthropic', 'model': 'opus', 'route': 'orchestra', 'snapshot_only': False,
+            'done_path_pattern': None, 'owner_scope': 'area:kittrial', 'areas': ['kittrial'],
+            'restrictions': [], 'active': True,
+        }
+        inactive_lane = dict(active_lane, active=False)
+        for ls in ('left', None):
+            board_active = {
+                'schema_version': 1, 'project': 'kittrial', 'revision': 5,
+                'lanes': {'hkbuild': active_lane}, 'queues': {},
+                'unlinked': unl, 'pairing_ever_active': False,
+            }
+            act_on = dispatch_pairing.evaluate_board_activation(
+                project='kittrial', area_board=board_active, program_board=None,
+                link_state=ls, link_accepted_at=None,
+                linked_program='program' if ls else None, item_label='kit-1',
+            )
+            self.assertTrue(act_on['active'], 'L01: active local lane must keep pairing active despite unlink')
+            self.assertFalse(act_on['retired'])
+
+            for off_lanes in ({'hkbuild': inactive_lane}, {}):
+                board_off = {
+                    'schema_version': 1, 'project': 'kittrial', 'revision': 5,
+                    'lanes': off_lanes, 'queues': {},
+                    'unlinked': unl, 'pairing_ever_active': False,
+                }
+                act_off = dispatch_pairing.evaluate_board_activation(
+                    project='kittrial', area_board=board_off, program_board=None,
+                    link_state=ls, link_accepted_at=None,
+                    linked_program='program' if ls else None, item_label='kit-1',
+                )
+                self.assertFalse(act_off['active'])
+                self.assertTrue(act_off['retired'])
+
+        # Part 2: ReviewBranchUidR4 (kills R4X1)
+        area_store = dispatch_board.HostDispatchStore(self.area_dir, 'kittrial')
+        dispatch_board.lane_set(
+            area_store, active_lane, caller='usr_a000000000000001', is_pm=True, now='2026-12-09T10:00:00Z',
+        )
+        import http_auth
+        store_path = self.root / 'http-state.json'
+        st = http_auth.Store(store_path)
+        st.state['projects']['kittrial'] = {'id': 'kittrial', 'name': 'kittrial'}
+        st.state['users'].update(self.auth_state['users'])
+        st.state['memberships'].update(self.auth_state['memberships'])
+        st.save()
+
+        seen = {}
+
+        def spy_work(*a, **k):
+            seen['dctx'] = k.get('dispatch_context')
+            return {'returncode': 0, 'stdout': '{}', 'stderr': ''}
+
+        req_forged = {
+            'project': 'kittrial', 'actor': 'opusw-actor', 'action': 'review',
+            'args': ['kit-1', '--file', '@attachment:p'],
+            'authority': {'user_id': 'usr_a000000000000001', 'via': 'session', 'project': 'kittrial'},
+        }
+        with mock.patch.object(work, 'execute', side_effect=spy_work), \
+             mock.patch.object(endpoint.native, 'run',
+                               return_value=subprocess.CompletedProcess([], 0, '[]\n', '')), \
+             mock.patch.object(reference_records, 'links', return_value={'schema_version': 1, 'items': []}):
+            endpoint.execute(self.root, req_forged, authority_config=None,
+                             key_projects=frozenset({'kittrial'}), key_principal=None)
+        self.assertIsNotNone(seen.get('dctx'))
+        self.assertFalse(seen['dctx']['is_pm'], 'R4X1: forged authority block on review branch must NOT grant is_pm')
+        self.assertFalse(seen['dctx']['is_area_coord'], 'R4X1: forged authority block on review branch must NOT grant is_area_coord')
+
+    @unittest.skipIf(os.name == 'nt', 'endpoint imports fcntl (POSIX-only)')
+    def test_r5_second_layers_r4x2_r4x3_r4x4_r4x7_r4x8_and_inprocess_live_link(self):
+        """r5 notes-second-layers: pins R4X2, R4X3, R4X4, R4X7, R4X8 and in-process live-only linked_program."""
+        import copy
+        import dispatch_board
+        import endpoint
+        import http_auth
+        import http_authority
+        import http_service
+
+        store_path = self.root / 'http-state.json'
+        st = http_auth.Store(store_path)
+        st.state['projects']['kittrial'] = {'id': 'kittrial', 'name': 'kittrial'}
+        st.state['projects']['otherproj'] = {'id': 'otherproj', 'name': 'otherproj'}
+        st.state['projects']['program'] = {'id': 'program', 'name': 'program'}
+        st.state['users'].update(self.auth_state['users'])
+        st.state['users']['usr_d000000000000001'] = {
+            'id': 'usr_d000000000000001', 'name': 'viewer', 'disabled': False, 'superuser': False,
+        }
+        st.state['users']['usr_e000000000000001'] = {
+            'id': 'usr_e000000000000001', 'name': 'disabled-user', 'disabled': True, 'superuser': False,
+        }
+        st.state['memberships'].update(self.auth_state['memberships'])
+        st.state['memberships']['kittrial']['usr_d000000000000001'] = 'viewer'
+        st.state['memberships']['kittrial']['usr_e000000000000001'] = 'owner'
+        st.save()
+        acfg = endpoint.AuthorityConfig(store=str(store_path))
+
+        # R4X2: capability branch MUST verify via verified_web_authority (viewer lacks CAP_COORDINATE)
+        req_viewer = {
+            'project': 'kittrial', 'actor': 'viewer', 'action': 'dispatch-board',
+            'authority': {'user_id': 'usr_d000000000000001', 'via': 'session',
+                          'project': 'kittrial', 'capability': http_authority.CAP_COORDINATE},
+        }
+        uid_v, ok_v = endpoint._verified_dispatch_web_uid(
+            req_viewer, acfg, 'kittrial', capability=http_authority.CAP_COORDINATE,
+        )
+        self.assertIsNone(uid_v)
+        self.assertFalse(ok_v, 'R4X2: viewer without CAP_COORDINATE must be refused by _verified_dispatch_web_uid')
+
+        # R4X3: review branch MUST reject descriptor whose project != request project
+        req_wrong_proj = {
+            'project': 'kittrial', 'actor': 'pm', 'action': 'review',
+            'authority': {'user_id': 'usr_a000000000000001', 'via': 'session',
+                          'project': 'otherproj', 'capability': http_authority.CAP_READ},
+        }
+        uid_wp, ok_wp = endpoint._verified_dispatch_web_uid(req_wrong_proj, acfg, 'kittrial', capability=None)
+        self.assertIsNone(uid_wp)
+        self.assertFalse(ok_wp, 'R4X3: descriptor project mismatch must be refused on review branch')
+
+        # R4X4: review branch MUST call http_authority.decide (disabled owner denied even when project matches)
+        req_disabled = {
+            'project': 'kittrial', 'actor': 'disabled-user', 'action': 'review',
+            'authority': {'user_id': 'usr_e000000000000001', 'via': 'session',
+                          'project': 'kittrial', 'capability': http_authority.CAP_READ},
+        }
+        uid_dis, ok_dis = endpoint._verified_dispatch_web_uid(req_disabled, acfg, 'kittrial', capability=None)
+        self.assertIsNone(uid_dis)
+        self.assertFalse(ok_dis, 'R4X4: disabled user must fail http_authority.decide on review branch')
+
+        # R4X7: area owner has NO PM standing when link_state is non-None (e.g. 'proposed' draft) even if linked_program is None
+        owner_auth = copy.deepcopy(self.auth_state)
+        owner_auth['users']['usr_f000000000000001'] = {
+            'id': 'usr_f000000000000001', 'name': 'area-owner', 'disabled': False, 'superuser': False,
+        }
+        owner_auth['memberships'].setdefault('kittrial', {})['usr_f000000000000001'] = 'owner'
+        self.assertFalse(
+            dispatch_board.has_pm_standing(
+                user_id='usr_f000000000000001', linked_program=None, link_state='proposed',
+                area_project='kittrial', authority_state=owner_auth,
+            ),
+            'R4X7: area owner must NOT get PM standing while link_state is proposed (non-None)',
+        )
+        self.assertTrue(
+            dispatch_board.has_pm_standing(
+                user_id='usr_f000000000000001', linked_program=None, link_state=None,
+                area_project='kittrial', authority_state=owner_auth,
+            ),
+            'control: standalone area owner (linked_program=None, link_state=None) holds PM standing',
+        )
+
+        # R4X8: EndpointBackend._checked maps dispatch_status 403/404/409/422/503 to HttpError with exact status/code
+        eb = object.__new__(http_service.EndpointBackend)
+        with self.assertRaises(http_service.HttpError) as err_eb:
+            eb._checked({
+                'returncode': 2, 'stdout': '', 'stderr': 'PairingRefusal: forbidden op\n',
+                'dispatch_status': 403, 'dispatch_code': 'forbidden',
+            }, 'dispatch')
+        self.assertEqual(err_eb.exception.status, 403)
+        self.assertEqual(err_eb.exception.code, 'forbidden')
+
+        # In-process callers pass linked_program ONLY for a LIVE link (program_links entry with state=None != 'linked')
+        svc_mock = mock.Mock()
+        svc_mock.state = {
+            'projects': {'kittrial': {'id': 'kittrial'}, 'program': {'id': 'program'}},
+            'users': dict(self.auth_state['users']),
+            'memberships': {
+                'program': {'usr_p000000000000001': 'coordinator'},
+                'kittrial': {'usr_p000000000000001': 'coordinator'},
+            },
+            'program_links': {'kittrial': {'program': 'program', 'state': None}},
+            'canonical': {
+                'dispatch_boards': {'kittrial': {
+                    'schema_version': 1, 'project': 'kittrial', 'revision': 1,
+                    'lanes': {}, 'queues': {},
+                    'sticky_security': {'kit-sec': {'latched_at': '2026-12-09T10:00:00Z'}},
+                }},
+                'tasks': {'kittrial': []},
+                'contributions': {}, 'recommendations': {}, 'events': {},
+            },
+        }
+        svc_mock.state['users']['usr_p000000000000001'] = {
+            'id': 'usr_p000000000000001', 'name': 'prog-coord', 'disabled': False, 'superuser': False,
+        }
+        svc_mock.store = mock.Mock(path=str(store_path))
+        svc_mock._now.return_value = 1765274400
+        backend = http_service.InProcessBackend(svc_mock)
+        # Program coordinator must NOT get PM standing via a program_links entry with state=None!
+        handler = object.__new__(http_service.ApiHandler)
+        handler.service = svc_mock
+        handler.backend = backend
+        ctx_mock = mock.Mock()
+        ctx_mock.params = {'pid': 'kittrial', 'op': 'security-clear'}
+        ctx_mock.principal = mock.Mock(user_id='usr_p000000000000001', actor='prog-coord')
+        with mock.patch.object(handler, '_project'), \
+             mock.patch.object(handler, '_json_body', return_value={
+                 'task_id': 'kit-sec', 'reason': 'probe', 'decision_ref': 'decision:program/d1@' + 'a' * 64,
+             }):
+            with self.assertRaises(http_service.HttpError) as err_ip:
+                handler.project_dispatch_write(ctx_mock)
+        self.assertEqual(err_ip.exception.status, 403,
+                         'in-process project_dispatch_write must NOT grant PM standing when link_state is None')
+
+    def test_r5_ci_unpaired_area_no_reference_read_and_mock_inprocess_backend_and_docs(self):
+        """r5 ci-red-fix-rules & docs-bound-keys:
+        (1) InProcessBackend(mock.Mock(...)) works without TypeError on Mock store_path;
+        (2) Unpaired area with no board and no bd runs review without reference read;
+        (3) OPERATIONS.md documents unbound/project-only SSH keys and recommends bound_keys_only."""
+        import http_service
+
+        # (1) Mock authority/service without real PathLike store_path must not raise TypeError
+        backend = http_service.InProcessBackend(mock.Mock(state={'canonical': {'events': []}}))
+        self.assertIsNone(backend.decision_journal_root)
+
+        # (2) Unpaired area with NO board and NO bin/bd runs review without calling bd
+        if os.name != 'nt':
+            import endpoint
+            import work
+            with tempfile.TemporaryDirectory() as tmp:
+                r = Path(tmp)
+                (r / 'projects' / 'unpaired' / '.beads').mkdir(parents=True)
+                (r / 'projects' / 'unpaired' / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
+                (r / 'deployment.private.json').write_text(
+                    json.dumps({'password': 'x', 'operators': ['ops']}), encoding='utf-8',
+                )
+                req_att = {
+                    'project': 'unpaired', 'actor': 'ops', 'action': 'review',
+                    'args': ['unp-1', '@attachment:0'],
+                    'attachments': {'0': {'flag': '--file', 'text': json.dumps({'operation': 'attest'})}},
+                }
+                with mock.patch.object(work, 'execute', return_value={'ok': True}):
+                    out = endpoint.execute(r, req_att)
+                self.assertEqual(out['returncode'], 0)
+
+        # (3) docs/OPERATIONS.md documents unbound/project-only SSH keys and recommends bound_keys_only
+        ops_doc = (Path(__file__).resolve().parents[1] / 'docs' / 'OPERATIONS.md').read_text(encoding='utf-8')
+        self.assertIn('bound_keys_only', ops_doc)
+        self.assertIn('author_verified', ops_doc)
+        self.assertIn('unbound', ops_doc.lower())
 
 
 if __name__ == '__main__':
