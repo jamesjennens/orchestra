@@ -2210,3 +2210,319 @@ print(json.dumps(admin.coordination_backup(root, project)))
         rcpt_path.write_text(json.dumps(original), encoding='utf-8')
         os.chmod(rcpt_path, 0o600)
         self.assertEqual(2, current_v())
+
+    def test_r10_q1_missing_registry_refused_in_all_states_and_strict_reader(self):
+        """r9-q1-missing-registry: after staging a bound draft, deleting .sessions.json MUST
+        cause escape-hatch accept to fail closed in EVERY setting state (bound/enabled AND
+        rollback/absent) with no receipt, no audit comment, and no native effect, while
+        sessions.owners() remains unchanged ({}) for other callers."""
+        import interface_records
+        import sessions
+        from requirements import content_hash
+
+        helper = 'jjbp-helper'
+        self.config['operators'] = [OPERATOR, helper]
+        self.write_config()
+        reg_path = self.project_path / '.sessions.json'
+        base_reg = json.loads(reg_path.read_text(encoding='utf-8'))
+        base_reg['owners'][helper] = PRINCIPAL
+        reg_path.write_text(json.dumps(base_reg), encoding='utf-8')
+
+        saved_cfg = dict(self.config[CONFIG])
+
+        def receipt_for(op_id):
+            return self.project_path / '.interface-requests' / (content_hash({'operation_id': op_id}) + '.json')
+
+        def audit_comments(row_id):
+            row = next(r for r in self.natives[PROGRAM].rows if r['id'] == row_id)
+            return [c for c in row.get('comments', [])
+                    if isinstance(c, dict) and str(c.get('text', '')).startswith('JJBP staging escape-hatch acceptance by ')]
+
+        def revisions(row_id):
+            row = next(r for r in self.natives[PROGRAM].rows if r['id'] == row_id)
+            live = interface_records.KIND.live_row(row, self.config['operators'])[0]
+            return sorted(interface_records.KIND.existing_revisions(live))
+
+        # Stage independent bound drafts while .sessions.json exists and route is enabled.
+        cases = []
+        for idx, (state_name, remove_cfg) in enumerate((('enabled', False), ('absent', True))):
+            for jdx, op_actor in enumerate((OPERATOR, helper)):
+                key = f'iface.r10q1m{idx}{jdx}.v1'
+                draft = self.success('propose', self.draft(key=key, operation_id=f'r10-q1-prop-{idx}-{jdx}'))
+                cases.append((state_name, remove_cfg, op_actor, key, draft))
+
+        reg_path.unlink()
+        try:
+            # Existing sessions.owners() stays unchanged ({}) for its other callers.
+            self.assertEqual({}, sessions.owners(self.project_path))
+
+            for state_name, remove_cfg, op_actor, key, draft in cases:
+                if remove_cfg:
+                    self.config.pop(CONFIG, None)
+                else:
+                    self.config[CONFIG] = dict(saved_cfg)
+                self.write_config()
+                with self.subTest(state=state_name, actor=op_actor):
+                    op_id = f'r10-q1-missing-{state_name}-{op_actor}'
+                    with self.assertRaisesRegex(ValueError, 'registry|missing|unreadable|refus'):
+                        self._run_interface_apply(op_actor, {
+                            'schema_version': 1, 'operation': 'accept', 'operation_id': op_id,
+                            'key': key, 'revision': 1, 'record_sha256': draft['sha256'],
+                            'acceptance_state': 'accepted', 'acceptance': acceptance(),
+                        })
+                    self.assertFalse(receipt_for(op_id).exists())
+                    self.assertEqual([], audit_comments(draft['native_id']))
+                    self.assertEqual([1], revisions(draft['native_id']))
+        finally:
+            self.config[CONFIG] = saved_cfg
+            self.write_config()
+            reg_path.write_text(json.dumps(base_reg), encoding='utf-8')
+
+        # Once .sessions.json is restored, same-party helper is still refused while OPERATOR succeeds.
+        _, _, _, restored_key, restored_draft = cases[0]
+        with self.assertRaisesRegex(ValueError, 'own staged|same-party|cannot accept'):
+            self._run_interface_apply(helper, {
+                'schema_version': 1, 'operation': 'accept', 'operation_id': 'r10-q1-restored-helper',
+                'key': restored_key, 'revision': 1, 'record_sha256': restored_draft['sha256'],
+                'acceptance_state': 'accepted', 'acceptance': acceptance(),
+            })
+        accepted = self._run_interface_apply(OPERATOR, {
+            'schema_version': 1, 'operation': 'accept', 'operation_id': 'r10-q1-restored-op',
+            'key': restored_key, 'revision': 1, 'record_sha256': restored_draft['sha256'],
+            'acceptance_state': 'accepted', 'acceptance': acceptance(),
+        })
+        self.assertEqual(2, accepted['revision'])
+
+    def test_r10_n1_reconcile_first_receipt_read_error_does_not_complete_unlanded_accept(self):
+        """r9-n1-receipt-read-error: injecting a failure on the first receipt read only MUST NOT
+        allow interface-reconcile --disposition complete to complete an unlanded escape-hatch
+        accept or write an audit note for an unlanded revision."""
+        import interface_records
+        import keyed_records
+        import regular_file
+        from requirements import content_hash
+
+        audit_prefix = 'JJBP staging escape-hatch acceptance by '
+
+        for tag, fault_layer in (('host', 'read_host_json'), ('text', 'read_regular_text')):
+            with self.subTest(fault_layer=fault_layer):
+                key = f'iface.r10n1{tag}.v1'
+                op_id = f'r10-n1-{fault_layer}'
+                draft = self.success('propose', self.draft(key=key, operation_id=op_id + '-propose'))
+                accept_body = {
+                    'schema_version': 1, 'operation': 'accept', 'operation_id': op_id,
+                    'key': key, 'revision': 1, 'record_sha256': draft['sha256'],
+                    'acceptance_state': 'accepted', 'acceptance': acceptance(),
+                }
+                real_atomic = keyed_records.atomic
+
+                def interrupt_pending(path, data, *args, **kwargs):
+                    res = real_atomic(path, data, *args, **kwargs)
+                    if path.parent.name == '.interface-requests' and isinstance(data, dict) and data.get('status') == 'pending':
+                        raise InterruptedError('stop right after pending receipt')
+                    return res
+
+                with patch.object(keyed_records, 'atomic', side_effect=interrupt_pending):
+                    with self.assertRaises(InterruptedError):
+                        self._run_interface_apply(OPERATOR, accept_body)
+
+                rcpt_path = (self.project_path / '.interface-requests'
+                             / (content_hash({'operation_id': op_id}) + '.json'))
+                self.assertEqual('pending', json.loads(rcpt_path.read_text(encoding='utf-8'))['status'])
+
+                calls = {'n': 0}
+                if fault_layer == 'read_host_json':
+                    real_fn = keyed_records.read_host_json
+
+                    def fail_once(path, *args, **kwargs):
+                        if Path(path) == rcpt_path:
+                            calls['n'] += 1
+                            if calls['n'] == 1:
+                                raise OSError('transient first receipt read error')
+                        return real_fn(path, *args, **kwargs)
+
+                    patcher = patch.object(keyed_records, 'read_host_json', side_effect=fail_once)
+                else:
+                    real_fn = regular_file.read_regular_text
+
+                    def fail_once(path, *args, **kwargs):
+                        if Path(path) == rcpt_path:
+                            calls['n'] += 1
+                            if calls['n'] == 1:
+                                raise OSError('transient first regular_file read error')
+                        return real_fn(path, *args, **kwargs)
+
+                    patcher = patch.object(regular_file, 'read_regular_text', side_effect=fail_once)
+
+                with patcher:
+                    with self.assertRaises((OSError, ValueError)):
+                        self._run_interface_reconcile(
+                            OPERATOR, op_id, disposition='complete', issue_id=draft['native_id'],
+                            reason='reconcile under first-read fault',
+                        )
+
+                self.assertGreaterEqual(calls['n'], 1)
+                self.assertEqual('pending', json.loads(rcpt_path.read_text(encoding='utf-8'))['status'])
+                row = next(r for r in self.natives[PROGRAM].rows if r['id'] == draft['native_id'])
+                live = interface_records.KIND.live_row(row, self.config['operators'])[0]
+                self.assertEqual([1], sorted(interface_records.KIND.existing_revisions(live)))
+                audits = [c for c in row.get('comments', [])
+                          if isinstance(c, dict) and str(c.get('text', '')).startswith(audit_prefix)]
+                self.assertEqual([], audits, f'r9-n1 bug: audit note written for unlanded revision: {audits}')
+
+                # Without the fault, unlanded reconcile still refuses, and retrying interface-apply lands rev 2.
+                with self.assertRaisesRegex(ValueError, 'not landed|has not landed|Cannot complete'):
+                    self._run_interface_reconcile(
+                        OPERATOR, op_id, disposition='complete', issue_id=draft['native_id'],
+                        reason='reconcile still refuses unlanded',
+                    )
+                finished = self._run_interface_apply(OPERATOR, accept_body)
+                self.assertEqual(2, finished['revision'])
+                audits_after = [c for c in row.get('comments', [])
+                                if isinstance(c, dict) and str(c.get('text', '')).startswith(audit_prefix)
+                                and c.get('author') == OPERATOR]
+                self.assertEqual(1, len(audits_after))
+
+    def test_r10_n2_two_reconcilers_repair_complete_receipt_idempotently(self):
+        """r9-n2-repair-author: when two different configured reconcilers repair the same
+        already-complete receipt missing its audit comment, the first reconciler writes the
+        note and persists its repairing actor on the receipt; the second reconciler recognises
+        the existing note, reports already=True/reconciled=False, and writes nothing."""
+        import interface_records
+        import keyed_records
+        from requirements import content_hash
+
+        audit_prefix = 'JJBP staging escape-hatch acceptance by '
+        first_op = 'operator-first'
+        second_op = 'operator-second'
+        self.config['operators'] = [OPERATOR, first_op, second_op]
+        self.write_config()
+
+        key = 'iface.r10n2repair.v1'
+        op_id = 'r10-n2-repair'
+        draft = self.success('propose', self.draft(key=key, operation_id=op_id + '-propose'))
+
+        # Plant a forged non-operator comment to verify S1 author-checking still holds.
+        default_reason = 'operator escape-hatch acceptance of bound JJBP staging draft'
+        expected_note = ('%s%s: revision 2 (target %s %s rev 1, bound 1): %s'
+                         % (audit_prefix, OPERATOR, draft['native_id'], key, default_reason))
+        self.natives[PROGRAM].add_comment(draft['native_id'], expected_note, 'pp-worker')
+
+        # Kill between writing 'complete' receipt and writing the native audit comment.
+        with patch.object(interface_records, '_ensure_escape_hatch_audit_comment',
+                          side_effect=RuntimeError('kill before audit comment')):
+            with self.assertRaisesRegex(RuntimeError, 'kill before audit comment'):
+                self._run_interface_apply(OPERATOR, {
+                    'schema_version': 1, 'operation': 'accept', 'operation_id': op_id,
+                    'key': key, 'revision': 1, 'record_sha256': draft['sha256'],
+                    'acceptance_state': 'accepted', 'acceptance': acceptance(),
+                })
+
+        rcpt_path = (self.project_path / '.interface-requests'
+                     / (content_hash({'operation_id': op_id}) + '.json'))
+        row = next(r for r in self.natives[PROGRAM].rows if r['id'] == draft['native_id'])
+
+        # First reconciler repairs the missing operator-authored audit note.
+        r1 = self._run_interface_reconcile(
+            first_op, op_id, disposition='complete', issue_id=draft['native_id'],
+            reason='first reconciler repair',
+        )
+        self.assertEqual('complete', r1['status'])
+        self.assertTrue(r1['reconciled'])
+        self.assertFalse(r1.get('already'))
+        op_notes_1 = [c for c in row.get('comments', [])
+                      if c.get('text') == expected_note and c.get('author') in (OPERATOR, first_op, second_op)]
+        self.assertEqual(1, len(op_notes_1))
+        self.assertEqual(first_op, op_notes_1[0]['author'])
+        rcpt_after_1 = json.loads(rcpt_path.read_text(encoding='utf-8'))
+        keyed_records.validate_receipt(rcpt_after_1)
+
+        # Second reconciler MUST recognise the existing note, report already=True/reconciled=False, and write nothing.
+        writes_before = len(self.natives[PROGRAM].writes())
+        rcpt_bytes_before = rcpt_path.read_bytes()
+        r2 = self._run_interface_reconcile(
+            second_op, op_id, disposition='complete', issue_id=draft['native_id'],
+            reason='second reconciler check',
+        )
+        self.assertEqual('complete', r2['status'])
+        self.assertTrue(r2.get('already'), f'r9-n2 bug: second reconciler did not report already: {r2}')
+        self.assertFalse(r2.get('reconciled'), f'r9-n2 bug: second reconciler reported reconciled=True: {r2}')
+        self.assertEqual(writes_before, len(self.natives[PROGRAM].writes()),
+                         'r9-n2 bug: second reconciler wrote to native storage!')
+        self.assertEqual(rcpt_bytes_before, rcpt_path.read_bytes(),
+                         'r9-n2 bug: second reconciler rewrote receipt!')
+        op_notes_2 = [c for c in row.get('comments', [])
+                      if c.get('text') == expected_note and c.get('author') in (OPERATOR, first_op, second_op)]
+        self.assertEqual(1, len(op_notes_2))
+        self.assertEqual(first_op, op_notes_2[0]['author'])
+
+        # Original accepting operator also sees already=True and writes nothing.
+        r3 = self._run_interface_reconcile(
+            OPERATOR, op_id, disposition='complete', issue_id=draft['native_id'],
+            reason='original operator check',
+        )
+        self.assertTrue(r3.get('already'))
+        self.assertFalse(r3.get('reconciled'))
+        self.assertEqual(writes_before, len(self.natives[PROGRAM].writes()))
+
+        # Wrong --issue-id and non-complete disposition are still refused.
+        with self.assertRaises(ValueError):
+            self._run_interface_reconcile(
+                second_op, op_id, disposition='complete', issue_id='wrong-id',
+                reason='wrong id after repair',
+            )
+        with self.assertRaises(ValueError):
+            self._run_interface_reconcile(
+                second_op, op_id, disposition='released', reason='cannot release complete',
+            )
+
+    def test_r10_compat_ordinary_web_draft_reconcile_matches_r8(self):
+        """r9-compat-scope: the landed-revision check is scoped to escape-hatch accepts
+        (receipts carrying staging_escape_audit); an ordinary web-proposed draft interrupted
+        after its pending accept receipt MUST reconcile --disposition complete as in r8."""
+        import keyed_records
+        from requirements import content_hash
+
+        saved_cfg = dict(self.config[CONFIG])
+        del self.config[CONFIG]
+        self.write_config()
+        try:
+            key = 'iface.r10compat.v1'
+            draft = self.success('propose', self.draft(key=key, operation_id='r10-compat-propose'),
+                                 route='web')
+            op_id = 'r10-compat-ordinary-accept'
+            payload = self.accept_body(draft, key=key, operation='accept', operation_id=op_id)
+            real_atomic = keyed_records.atomic
+
+            def interrupt_pending(path, data, *args, **kwargs):
+                res = real_atomic(path, data, *args, **kwargs)
+                if path.parent.name == '.interface-requests' and isinstance(data, dict) and data.get('status') == 'pending':
+                    raise InterruptedError('interrupted after pending')
+                return res
+
+            with patch.object(keyed_records, 'atomic', side_effect=interrupt_pending):
+                with self.assertRaises(InterruptedError):
+                    self._run_interface_apply(OPERATOR, payload, state_file=self.state_file)
+
+            rcpt_path = (self.project_path / '.interface-requests'
+                         / (content_hash({'operation_id': op_id}) + '.json'))
+            pending_rcpt = json.loads(rcpt_path.read_text(encoding='utf-8'))
+            self.assertEqual('pending', pending_rcpt['status'])
+            self.assertEqual('accept', pending_rcpt['operation'])
+            self.assertNotIn('staging_escape_audit', pending_rcpt)
+
+            rec = self._run_interface_reconcile(
+                OPERATOR, op_id, disposition='complete', issue_id=draft['native_id'],
+                reason='ordinary web draft recovery',
+            )
+            self.assertEqual('complete', rec['status'])
+            self.assertTrue(rec['reconciled'])
+            self.assertNotIn('escape_hatch_audit', rec)
+            self.assertEqual('complete', json.loads(rcpt_path.read_text(encoding='utf-8'))['status'])
+            row = next(r for r in self.natives[PROGRAM].rows if r['id'] == draft['native_id'])
+            audits = [c for c in row.get('comments', [])
+                      if isinstance(c, dict) and str(c.get('text', '')).startswith('JJBP staging escape-hatch acceptance by ')]
+            self.assertEqual([], audits)
+        finally:
+            self.config[CONFIG] = saved_cfg
+            self.write_config()
