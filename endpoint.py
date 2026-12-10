@@ -1791,14 +1791,15 @@ def execute(root,request,authority_config=None,require_authority=False,key_proje
 
 def _resolve_dispatch_context(root, path, name, actor, *, authority_config=None, authority_state=None,
                               operators=None, uid=None):
-    """Server-side trusted dispatch-board context (kittrial-5bb.687.1 r2 cx1 & cx2).
+    """Server-side trusted dispatch-board context (kittrial-5bb.687.1 r2/r3 cx1, cx2, r2-0..r2-2).
 
     Resolves the linked program project and live link state strictly from trusted reference
     records (program.member-of and program.area.<name>), NEVER from any request body.
-    Runs pre-lock (taking only sequential shared locks, never nested) and durably retires an
-    old dispatch-unlink-v1 when a live re-link is observed (C3).
+    Fails closed on EVERY read/parse/write error (area references, program references,
+    authority state when present, durable C3 unlink retirement, decision loader).
     """
     import dispatch_board
+    import dispatch_pairing
     import reference_records
     from read_cache import cached_export_rows
 
@@ -1806,11 +1807,24 @@ def _resolve_dispatch_context(root, path, name, actor, *, authority_config=None,
     st = authority_state
     if st is None:
         store_path = authority_config.store if authority_config is not None else (root / 'http-state.json')
+        store_present = False
         try:
-            import http_authority
-            st = http_authority.read_state(store_path)
-        except Exception:
-            st = None
+            store_present = store_path.exists() or store_path.is_symlink()
+        except OSError as err:
+            raise dispatch_pairing.PairingRefusal(
+                'Pairing refused: authority state path for %s cannot be verified (%s)' % (name, err),
+                status=503, code='authority_unreadable',
+            ) from None
+        if authority_config is not None or store_present:
+            try:
+                import http_authority
+                st = http_authority.read_state(store_path)
+            except Exception as err:
+                raise dispatch_pairing.PairingRefusal(
+                    'Pairing refused: authority state for %s cannot be verified (%s); repair authority state before proceeding.'
+                    % (name, err),
+                    status=503, code='authority_unreadable',
+                ) from None
 
     def _run_proj(proj_path):
         def _r(argv):
@@ -1824,22 +1838,33 @@ def _resolve_dispatch_context(root, path, name, actor, *, authority_config=None,
             with held_coordination_lock(path, shared=True):
                 area_rows = cached_export_rows(root, path, _run_proj(path), name)
             area_ref_items = reference_records.links(area_rows, ops).get('items') or []
-        except Exception:
-            area_ref_items = []
+        except Exception as err:
+            raise dispatch_pairing.PairingRefusal(
+                'Pairing refused: area program link references for %s cannot be verified (%s); '
+                'repair reference state before proceeding.' % (name, err),
+                status=503, code='link_unreadable',
+            ) from None
 
     def _prog_ref_loader(prog_name):
         try:
             ppath = project_dir(root, prog_name)
-        except ValueError:
-            return []
+        except ValueError as err:
+            raise dispatch_pairing.PairingRefusal(
+                'Pairing refused: invalid program reference %r in %s (%s)' % (prog_name, name, err),
+                status=409, code='non_live_link',
+            ) from None
         if not (ppath / '.beads' / 'metadata.json').is_file():
             return []
         try:
             with held_coordination_lock(ppath, shared=True):
                 prows = cached_export_rows(root, ppath, _run_proj(ppath), prog_name)
             return reference_records.links(prows, ops).get('items') or []
-        except Exception:
-            return []
+        except Exception as err:
+            raise dispatch_pairing.PairingRefusal(
+                'Pairing refused: program link references for %s cannot be verified (%s); '
+                'repair reference state before proceeding.' % (prog_name, err),
+                status=503, code='link_unreadable',
+            ) from None
 
     link_info = dispatch_board.resolve_program_link(
         name, area_ref_items=area_ref_items, program_ref_loader=_prog_ref_loader, authority_state=st,
@@ -1852,29 +1877,30 @@ def _resolve_dispatch_context(root, path, name, actor, *, authority_config=None,
     if program_id:
         try:
             cand = project_dir(root, program_id)
-            if (cand / '.beads' / 'metadata.json').is_file():
-                program_path = cand
-                program_store = dispatch_board.HostDispatchStore(program_path, program_id)
-        except ValueError:
-            program_path = None
-            program_store = None
+        except ValueError as err:
+            raise dispatch_pairing.PairingRefusal(
+                'Pairing refused: invalid linked program %r (%s)' % (program_id, err),
+                status=409, code='non_live_link',
+            ) from None
+        if (cand / '.beads' / 'metadata.json').is_file():
+            program_path = cand
+            program_store = dispatch_board.HostDispatchStore(program_path, program_id)
 
     area_store = dispatch_board.HostDispatchStore(path, name)
-    # C3 / cx2: if a live re-link is observed while an old unlink record is still stored, durably retire it!
+    # C3 / cx2 / r2-2: durably retire an old unlink on observed live re-link; propagate ALL write errors!
     if link_state_val == 'linked' and area_store.exists():
-        try:
-            cur_snap = area_store.read_raw()
-            if isinstance(cur_snap, dict) and isinstance(cur_snap.get('unlinked'), dict):
-                with held_coordination_lock(path, shared=False):
-                    dispatch_board.retire_unlink_if_linked(
-                        area_store, link_state=link_state_val, linked_program=program_id,
-                    )
-        except Exception:
-            pass
+        cur_snap = area_store.read_raw()
+        if isinstance(cur_snap, dict) and isinstance(cur_snap.get('unlinked'), dict):
+            with held_coordination_lock(path, shared=False):
+                dispatch_board.retire_unlink_if_linked(
+                    area_store, link_state=link_state_val, linked_program=program_id,
+                )
 
+    # r2-2: PM standing counts linked program coordinator grant ONLY when link_state == 'linked'!
+    live_program = program_id if link_state_val == 'linked' else None
     is_pm = dispatch_board.has_pm_standing(
-        actor=actor, user_id=uid, linked_program=program_id, area_project=name,
-        authority_state=st, operators=ops,
+        actor=actor, user_id=uid, linked_program=live_program, link_state=link_state_val,
+        area_project=name, authority_state=st, operators=ops,
     )
     is_area_coord = is_pm or (
         isinstance(st, dict) and uid is not None
@@ -1884,12 +1910,21 @@ def _resolve_dispatch_context(root, path, name, actor, *, authority_config=None,
     def _decision_loader(dec_proj, dec_id):
         try:
             dpath = project_dir(root, dec_proj)
-        except ValueError:
-            return None, None
+        except ValueError as err:
+            raise dispatch_pairing.PairingRefusal(
+                'Pairing override refused: invalid decision project %r (%s)' % (dec_proj, err),
+                status=409, code='override_refused',
+            ) from None
         if not (dpath / '.beads' / 'metadata.json').is_file():
             return None, None
-        out, _ = native.split(native.run(native.argv(root, dpath, actor, ['show', dec_id, '--json', '--include-comments']), environment(root)))
-        rows_d = dispatch_board.export_requirements.parse_json(out) if out.strip() else []
+        try:
+            out, _ = native.split(native.run(native.argv(root, dpath, actor, ['show', dec_id, '--json', '--include-comments']), environment(root)))
+            rows_d = dispatch_board.export_requirements.parse_json(out) if out.strip() else []
+        except Exception as err:
+            raise dispatch_pairing.PairingRefusal(
+                'Pairing override refused: decision %s/%s cannot be verified (%s)' % (dec_proj, dec_id, err),
+                status=503, code='decision_unreadable',
+            ) from None
         row_d = rows_d[0] if isinstance(rows_d, list) and rows_d else (rows_d if isinstance(rows_d, dict) else None)
         return row_d, dpath
 
@@ -2078,8 +2113,11 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                 % (clean_body.get('program'), dctx['program']),
                 status=409, code='override_refused',
             )
-        # Resolve authoritative native task labels pre-lock if enqueue/start/update names a task
+        # Resolve authoritative native task labels pre-lock if enqueue/start/update names a task.
+        # r2-3: NEVER collapse a failed task-label lookup into an empty tuple (); preserve unknown (None)
+        # so execute_locked_mutation refuses fail-closed when security status cannot be verified!
         native_labels = ()
+        labels_error = None
         task_hint = None
         if op == 'enqueue' and isinstance(clean_body.get('entry'), dict):
             task_hint = clean_body['entry'].get('item')
@@ -2105,17 +2143,27 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                 out_t, _ = native.split(native.run(native.argv(root, path, actor, ['show', task_hint, '--json']), environment(root)))
                 rows_t = dispatch_board.export_requirements.parse_json(out_t) if out_t.strip() else []
                 row_t = rows_t[0] if isinstance(rows_t, list) and rows_t else (rows_t if isinstance(rows_t, dict) else None)
-                if isinstance(row_t, dict) and isinstance(row_t.get('labels'), list):
+                if not isinstance(row_t, dict):
+                    native_labels = None
+                    labels_error = 'task %s not found or unreadable' % task_hint
+                elif isinstance(row_t.get('labels'), list):
                     native_labels = tuple(row_t['labels'])
-            except Exception:
-                native_labels = ()
+                elif row_t.get('labels') is None:
+                    native_labels = ()
+                else:
+                    native_labels = None
+                    labels_error = 'task %s labels field malformed' % task_hint
+            except Exception as err:
+                native_labels = None
+                labels_error = str(err)
         result = dispatch_board.execute_locked_mutation(
             root=root, area_path=path, area_id=name,
             program_path=dctx['program_path'], program_id=dctx['program'],
             operation=op, payload=clean_body, caller=uid or actor,
             is_pm=dctx['is_pm'], is_area_coord=dctx['is_area_coord'], caller_area=name,
             link_state=dctx['link_state'], link_accepted_at=dctx['link_accepted_at'],
-            native_labels=native_labels, decision_loader=dctx['decision_loader'],
+            native_labels=native_labels, labels_error=labels_error,
+            decision_loader=dctx['decision_loader'],
             authority_state=dctx['authority_state'], operators=operators,
         )
         return {'returncode': 0, 'stdout': json.dumps(result, ensure_ascii=False, indent=2) + '\n', 'stderr': ''}
@@ -2192,7 +2240,8 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
             lanes_scope,request.get('lanes_scope') if isinstance(request,dict) else None)
         git_obs=None
         dispatch_ctx=None
-        if action=='review' or (action=='work' and args[:1]==['board']):
+        is_review_write = action=='review' and not (len(args)==1 or args[1:]==['--rounds'])
+        if is_review_write or (action=='work' and args[:1]==['board']):
             auth_desc_d = request.get('authority') if isinstance(request.get('authority'), dict) else {}
             uid_d = auth_desc_d.get('user_id') if isinstance(auth_desc_d.get('user_id'), str) else None
             dispatch_ctx = _resolve_dispatch_context(
