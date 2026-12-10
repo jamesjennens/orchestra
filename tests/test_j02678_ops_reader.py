@@ -402,6 +402,14 @@ class Reader(Dir):
         self.assertEqual(self.route.posts, 1)
         self.assertIn("ops-unverified", board["flags"])
 
+    def test_a_malformed_writer_identity_posts_nothing(self):
+        self.sp.spool("unrouted", "coordinator-without-coordinate", lane="zcrev", observed_at=NOW)
+        board = r.run_reader(spool=self.sp, state_dir=self.state, heartbeat=heartbeat(), registrations=self.REGS,
+                             now=NOW, ops_task=OPS_TASK, port=self.route, verify=self.route.verify,
+                             writer_identity={"via": "credential", "user_id": "u-james"}, mode="verified")
+        self.assertEqual(self.route.posts, 0)
+        self.assertIn("ops-undelivered", board["flags"])
+
     def test_an_unknown_mode_is_refused(self):
         with self.assertRaises(ValueError):
             self.run_reader(mode="repost")
@@ -450,6 +458,23 @@ class OpsMoveInput(unittest.TestCase):
     def test_a_notice_text_without_a_record_opens_nothing(self):
         self.route.add(OPS_TASK, r.notice_text(1, "unrouted", "zcrev", "coordinator-without-coordinate"), WRITER_ACTOR)
         self.assertEqual(self.waiting(), frozenset())
+
+    def test_a_notice_verifier_that_raises_opens_nothing(self):
+        self.post_notice(1)
+
+        def boom(comment, **kw):
+            raise OSError("record unreadable")
+        self.assertEqual(r.ops_waiting(self.route.comments(OPS_TASK), writer_actor=WRITER_ACTOR,
+                                       writer_identity=WRITER, ops_task=OPS_TASK, ops_coordinator=OPS_COORD,
+                                       verify=boom, verify_ack=None), frozenset())
+
+    def test_an_ack_verifier_that_raises_clears_nothing(self):
+        self.post_notice(1)
+        self.ack()
+
+        def boom(comment):
+            raise OSError("record unreadable")
+        self.assertEqual(self.waiting(ack_verify=boom), frozenset({OPS_COORD}))
 
     def test_production_default_verifiers_open_nothing_and_clear_nothing(self):
         self.post_notice(1)

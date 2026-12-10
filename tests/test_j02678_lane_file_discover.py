@@ -95,6 +95,19 @@ class Discover(RootsFixture):
         body["discover"] = "not-a-list"
         self.assertEqual(self.run_helper(json.dumps(body).encode()), {"error": "unreadable", "detail": "malformed"})
 
+    def test_an_os_error_while_listing_a_discovery_root_is_a_boundary(self):
+        self.put("DONE-a")
+        real = os.listdir
+        calls = {"n": 0}
+
+        def failing(fd):
+            calls["n"] += 1
+            raise PermissionError("listing refused")
+        with mock.patch("os.listdir", failing):
+            reply = self.discover()
+        self.assertEqual(reply, {"error": "unreadable", "detail": "boundary"})
+        self.assertEqual(calls["n"], 1)
+
     def test_hostile_names_are_records_never_executed(self):
         for name in ("DONE-a b", 'DONE-x"y', "DONE-$(id)", "DONE-`id`", "DONE-a;b", "DONE-é"):
             self.put(name)
