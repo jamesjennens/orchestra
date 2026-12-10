@@ -735,7 +735,7 @@ _CI_GATE_DISCARD_REASON_MAX = 400
 _CI_GATE_MANUAL_RESOLUTIONS = frozenset({'committed', 'finalized'})
 _CI_GATE_PENDING_KEYS = frozenset({'project', 'proposed_doc', 'entry'})
 _CI_GATE_PENDING_FINALIZING_KEYS = _CI_GATE_PENDING_KEYS | frozenset({'finalizing'})
-_CI_GATE_RECONCILED_KEYS = frozenset({'project', 'proposed_doc'})
+_CI_GATE_RECONCILED_KEYS = frozenset({'project', 'actor', 'at', 'proposed_doc'})
 _CI_GATE_AUDIT_TOP_KEYS = frozenset({'schema_version', 'entries', 'pending', 'migrated_legacy_sha256', 'reconciled'})
 _CI_GATE_PREVIOUS_MODES = frozenset({'off', 'required', 'damaged'})
 _CI_GATE_AUDIT_MODES = frozenset({'off', 'required', 'discarded'})
@@ -925,8 +925,27 @@ def _valid_ci_gate_pending_record(proj_key, pending):
     return True
 
 
+def _is_regular_file_changed_error(exc):
+    """Return True if ``exc`` reports a transient device/inode change while opening a regular file."""
+    import regular_file
+    return isinstance(exc, regular_file.FileChangedError) or (
+        isinstance(exc, ValueError) and 'changed while opening' in str(exc)
+    )
+
+
+def _ci_gate_reconciled_receipt(project, entry, proposed_doc):
+    """Build a reconciled retry-identity receipt bound to the original operation (d1 / r7)."""
+    return {
+        'project': project,
+        'actor': entry['actor'],
+        'at': entry['at'],
+        'proposed_doc': proposed_doc,
+    }
+
+
 def _valid_ci_gate_reconciled_record(proj_key, rec):
-    """Validate one per-project reconciled retry-identity receipt (kittrial-5bb.680 r6, d1 / inv-a / inv-d)."""
+    """Validate one per-project reconciled retry-identity receipt (kittrial-5bb.680 r6/r7, d1 / inv-a / inv-d)."""
+    import review_workflow
     if not isinstance(proj_key, str) or not proj_key.strip() or len(proj_key) > 128:
         return False
     try:
@@ -937,9 +956,19 @@ def _valid_ci_gate_reconciled_record(proj_key, rec):
         return False
     if rec.get('project') != proj_key:
         return False
+    actor = rec.get('actor')
+    at = rec.get('at')
+    if not isinstance(actor, str) or not actor.strip() or len(actor) > 200:
+        return False
+    if not isinstance(at, str) or not at.strip() or len(at) > 64:
+        return False
     try:
+        review_workflow.plain_text(actor, 'actor')
+        review_workflow.plain_text(at, 'at')
         proposed = _validate_ci_gate_doc(rec.get('proposed_doc'))
     except (ValueError, TypeError):
+        return False
+    if actor != proposed['set_by'] or at != proposed['set_at']:
         return False
     encoded_policy = (json.dumps(proposed, indent=2, sort_keys=True) + '\n').encode('utf-8')
     if len(encoded_policy) > CI_GATE_MAX_BYTES:
@@ -980,7 +1009,13 @@ def _ci_gate_audit_store_read_full(root):
     except OSError as exc:
         # c2 (inv-b): indeterminate I/O error reading a regular file is NOT confirmed damage.
         return [], {}, None, {}, None, str(exc)[:200], False
-    except (UnicodeError, ValueError, TypeError) as exc:
+    except UnicodeError as exc:
+        return [], {}, None, {}, str(exc)[:200], None, False
+    except ValueError as exc:
+        if _is_regular_file_changed_error(exc):
+            return [], {}, None, {}, None, str(exc)[:200], False
+        return [], {}, None, {}, str(exc)[:200], None, False
+    except TypeError as exc:
         return [], {}, None, {}, str(exc)[:200], None, False
     try:
         record = _load_ci_gate_json(raw)
@@ -1539,7 +1574,13 @@ def _ci_gate_config_inspect(project_path):
         text = regular_file.read_regular_text(path, limit=CI_GATE_MAX_BYTES)
     except OSError as exc:
         return {'mode': 'damaged', 'error': str(exc)[:200]}, 'read_error'
-    except (UnicodeError, ValueError, TypeError) as exc:
+    except UnicodeError as exc:
+        return {'mode': 'damaged', 'error': str(exc)[:200]}, 'damaged'
+    except ValueError as exc:
+        if _is_regular_file_changed_error(exc):
+            return {'mode': 'damaged', 'error': str(exc)[:200]}, 'read_error'
+        return {'mode': 'damaged', 'error': str(exc)[:200]}, 'damaged'
+    except TypeError as exc:
         return {'mode': 'damaged', 'error': str(exc)[:200]}, 'damaged'
     try:
         doc = _load_ci_gate_json(text)
@@ -1640,7 +1681,7 @@ def _commit_ci_gate_finalization_locked(
     _fsync_dir(root)
     del pending_map[project]
     if record_reconciled and reconciled_map is not None:
-        reconciled_map[project] = {'project': project, 'proposed_doc': proposed_doc}
+        reconciled_map[project] = _ci_gate_reconciled_receipt(project, entry, proposed_doc)
     try:
         atomic_private_write(
             audit_path,
@@ -1735,7 +1776,9 @@ def ci_gate_resolve_pending(root, project, actor, *, discard=False, reason=''):
                                 updated_audit[idx] = resolved_entry
                                 break
                         del pending_map[project]
-                        reconciled_map[project] = {'project': project, 'proposed_doc': pend['proposed_doc']}
+                        reconciled_map[project] = _ci_gate_reconciled_receipt(
+                            project, pend['entry'], pend['proposed_doc'],
+                        )
                         atomic_private_write(
                             audit_path,
                             _encode_ci_gate_audit_store(
@@ -2042,10 +2085,9 @@ def ci_gate_set(root, project, mode, actor, *, repository='', workflow='', requi
                                 _fsync_file(audit_path)
                                 _fsync_dir(root)
                                 del pending_map[other_proj]
-                                reconciled_map[other_proj] = {
-                                    'project': other_proj,
-                                    'proposed_doc': other_pend['proposed_doc'],
-                                }
+                                reconciled_map[other_proj] = _ci_gate_reconciled_receipt(
+                                    other_proj, other_pend['entry'], other_pend['proposed_doc'],
+                                )
                                 atomic_private_write(
                                     audit_path,
                                     _encode_ci_gate_audit_store(
@@ -2211,17 +2253,37 @@ def ci_gate_set(root, project, mode, actor, *, repository='', workflow='', requi
                             )
                             _fsync_dir(root)
                 elif project in reconciled_map:
-                    # d1 (inv-a / c3): a foreign set or resolve-pending already finalized our interrupted
-                    # transition and preserved its retry identity here; consume it once on identical retry.
+                    # d1 (inv-a / c3 / r7): a foreign set or resolve-pending already finalized our
+                    # interrupted transition and preserved its operation-bound retry receipt here;
+                    # consume it once only for the original operator's identical retry, keeping the
+                    # receipt intact across indeterminate reads and failed acknowledgement syncs.
                     rec = reconciled_map[project]
                     live_self, self_state = _ci_gate_config_inspect(pdir)
+                    if self_state in ('read_error', 'symlink_dir', 'missing_dir'):
+                        raise ValueError(
+                            f'ci-gate set failed: cannot read {CI_GATE_FILE} for {project} '
+                            f'({live_self.get("error") or self_state}); nothing was changed, '
+                            f'retry once storage is healthy'
+                        )
                     reconciled_doc = rec['proposed_doc']
                     if (
                         self_state == 'ok'
+                        and rec['actor'] == actor
                         and _ci_gate_doc_matches(live_self, reconciled_doc)
                         and _same_ci_gate_policy(reconciled_doc, doc)
                     ):
+                        # Establish durability of live policy and audit store BEFORE removing receipt.
+                        try:
+                            _fsync_dir(pdir)
+                            _fsync_file(audit_path)
+                            _fsync_dir(root)
+                        except OSError as exc:
+                            raise ValueError(
+                                f'ci-gate set failed: cannot sync reconciled transition for {project} '
+                                f'({exc.strerror or exc}); rerun to reconcile'
+                            ) from None
                         del reconciled_map[project]
+                        replaced = False
                         try:
                             atomic_private_write(
                                 audit_path,
@@ -2232,8 +2294,24 @@ def ci_gate_set(root, project, mode, actor, *, repository='', workflow='', requi
                                     reconciled=reconciled_map,
                                 ),
                             )
+                            replaced = True
                             _fsync_dir(root)
                         except OSError as exc:
+                            reconciled_map[project] = rec
+                            if replaced:
+                                try:
+                                    atomic_private_write(
+                                        audit_path,
+                                        _encode_ci_gate_audit_store(
+                                            audit,
+                                            pending=pending_map,
+                                            migrated_legacy_sha256=migrated_sha,
+                                            reconciled=reconciled_map,
+                                        ),
+                                    )
+                                    _fsync_dir(root)
+                                except (OSError, ValueError):
+                                    pass
                             raise ValueError(
                                 f'ci-gate set failed: cannot clear reconciled retry receipt for {project} '
                                 f'({exc.strerror or exc}); rerun to reconcile'
