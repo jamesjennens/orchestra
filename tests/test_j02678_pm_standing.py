@@ -91,6 +91,12 @@ class SuperuserIsASessionOnly(unittest.TestCase):
         st['users'][SUPER]['disabled'] = True
         self.assertFalse(decide(session(SUPER), INDET, st=st))
 
+    def test_a_truthy_superuser_flag_that_is_not_true_gives_no_standing(self):
+        st = state()
+        for flag in (1, 'yes', [1]):
+            st['users'][PLAIN]['superuser'] = flag
+            self.assertFalse(decide(session(PLAIN), INDET, st=st), flag)
+
     def test_a_credential_issued_by_a_superuser_is_never_superuser(self):
         self.assertFalse(decide(credential(SUPER), LIVE_BOTH))
         self.assertFalse(decide(credential(SUPER), INDET))
@@ -290,6 +296,12 @@ class LinkStateTriState(unittest.TestCase):
 
     def test_a_side_accepted_by_a_non_owner_is_indeterminate(self):
         self.assertEqual(self._run(self._live_items(accepted_by=COORD)), INDET)
+
+    def test_a_project_linked_to_itself_is_indeterminate(self):
+        items = {AREA: {'program.member-of': link_item('program.member-of', OWNER, 'Program: %s\nState: in' % AREA),
+                        'program.area.' + AREA: link_item('program.area.' + AREA, OWNER,
+                                                          'Area: %s\nState: in' % AREA)}}
+        self.assertEqual(self._run(items, recorded=lambda p: None), INDET)
 
     def test_a_link_naming_another_project_is_indeterminate(self):
         items = self._live_items()

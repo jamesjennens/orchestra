@@ -455,6 +455,16 @@ class OpsMoveInput(unittest.TestCase):
         self.ack(author="someone-else")
         self.assertEqual(self.waiting(ack_verify=lambda c: True), frozenset({OPS_COORD}))
 
+    def test_a_writer_post_never_clears_even_when_the_writer_shares_the_ops_coordinators_activity(self):
+        # The ops coordinator is a sub-label of the writer actor, so the coordinator check alone would let the
+        # writer's own post through: the writer check must refuse it first.
+        coord = WRITER_ACTOR + "/ops"
+        self.post_notice(1)
+        self.route.comments_by_task[OPS_TASK].append({"comment_id": "w1", "body": "seen", "author": WRITER_ACTOR})
+        self.assertEqual(r.ops_waiting(self.route.comments(OPS_TASK), writer_actor=WRITER_ACTOR,
+                                       writer_identity=WRITER, ops_task=OPS_TASK, ops_coordinator=coord,
+                                       verify=self.route.verify, verify_ack=lambda c: True), frozenset({coord}))
+
     def test_a_notice_text_without_a_record_opens_nothing(self):
         self.route.add(OPS_TASK, r.notice_text(1, "unrouted", "zcrev", "coordinator-without-coordinate"), WRITER_ACTOR)
         self.assertEqual(self.waiting(), frozenset())

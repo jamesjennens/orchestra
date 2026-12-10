@@ -82,6 +82,13 @@ class Resolution(unittest.TestCase):
                          '"written_at":"x"}')
         self.assertFalse(g.grant_active([comment(body, position=1)], CRED, ADMIN))
 
+    def test_a_credential_author_without_agent_id_never_counts_even_if_the_collection_holds_it(self):
+        bad_author = ("credential", "usr_aaaaaaaaaaaaaaaa", None)
+        body = PREFIX + ('{"action":"grant","principal":["credential","usr_0123456789abcdef",'
+                         '"agent_0123456789abcdef"],"reason":"r","actor":"admin-cli",'
+                         '"author":["credential","usr_aaaaaaaaaaaaaaaa",null],"written_at":"x"}')
+        self.assertFalse(g.grant_active([comment(body, position=1)], CRED, ADMIN | {bad_author}))
+
     def test_a_writer_without_agent_id_cannot_be_matched_at_all(self):
         with self.assertRaises(ValueError):
             g.grant_active([], {"via": "credential", "user_id": "usr_0123456789abcdef", "agent_id": None}, ADMIN)

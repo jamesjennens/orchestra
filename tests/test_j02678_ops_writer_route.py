@@ -125,6 +125,20 @@ class OpsWriterRoute(AgentHarness):
                                            {'text': 'other agent'}, token=issued.data['credential']['secret'],
                                            key='other-agent-1').status)
 
+    def test_a_credential_bound_to_another_project_is_not_admitted(self):
+        # Round 4: the route's project gate refuses this first, so the check is driven directly (defence in depth).
+        from types import SimpleNamespace
+        self.grant(self.ops_task)
+        handler = ApiHandler.__new__(ApiHandler)
+        handler.backend = self.backend
+        handler.service = self.service
+        principal = SimpleNamespace(via='credential', user_id=self.alex_user, agent_id=self.writer_id,
+                                    credential_project=None)
+        ctx = SimpleNamespace(principal=principal)
+        self.assertTrue(handler._ops_writer_admitted(ctx, self.project, self.ops_task))
+        principal.credential_project = 'prj_' + 'f' * 16
+        self.assertFalse(handler._ops_writer_admitted(ctx, self.project, self.ops_task))
+
     # Fail-closed sites with error-injection (round 3 R2.4 gaps): each returns 403 and never admits.
     def test_an_unreadable_task_row_admits_nothing(self):
         self.grant(self.ops_task)

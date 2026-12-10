@@ -265,6 +265,14 @@ class NativePort(unittest.TestCase):
             port.post(TASK, "x", "someone-else")
         self.assertEqual(self.calls, [])
 
+    def test_a_stored_author_other_than_the_writer_is_an_error_even_when_the_comment_is_in_the_export(self):
+        def run(argv):
+            if argv[:2] == ["comments", "add"]:
+                return json.dumps({"id": 12, "text": argv[3], "author": "someone-else"})
+            return json.dumps([{"id": TASK, "comments": [{"id": 12, "text": "x", "author": "someone-else"}]}])
+        with self.assertRaises(ValueError):
+            w.RunCommentPort(run, WRITER).post(TASK, "x", WRITER)
+
     def test_a_post_whose_stored_author_is_not_the_writer_is_an_error(self):
         def run(argv):
             if argv[:2] == ["comments", "add"]:

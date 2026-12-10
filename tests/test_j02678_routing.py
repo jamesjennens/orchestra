@@ -194,6 +194,22 @@ class Reader(Project):
         self.ack(data[0], Y, cid="y")
         self.assertIn(X, self.waiting_of(data, ack_verify=lambda c, **k: True)[TASK])
 
+    def test_the_writers_own_comment_never_acknowledges_even_when_the_coordinator_shares_its_activity(self):
+        coord = WRITER + "/coord"
+        data = briefing_rows()
+        self.event(data[0], coordinator=coord)
+        self.ack(data[0], WRITER, cid="w")
+        found, _ = routing.lane_file_waiting(self.project, data, ack_verify=lambda c, **k: True,
+                                             holds_coordinate=lambda c: True)
+        self.assertIn(coord, found[TASK])
+
+    def test_an_event_whose_payload_names_another_writer_has_no_effect(self):
+        data = briefing_rows()
+        self.event(data[0])
+        with mock.patch.object(routing, "WRITER_ACTOR", "another-writer"):
+            found, _ = routing.lane_file_waiting(self.project, data, holds_coordinate=lambda c: True)
+        self.assertEqual(found, {})
+
     def test_an_ack_whose_record_check_raises_does_not_clear(self):
         data = briefing_rows()
         self.event(data[0])
