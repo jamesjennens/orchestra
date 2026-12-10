@@ -1615,7 +1615,8 @@ print(json.dumps(admin.coordination_backup(root, project)))
                 'acceptance_state': 'accepted', 'acceptance': acceptance(),
             })
 
-        # NOTE 1: same-principal operator bound to PRINCIPAL gets verified=False through hatch (V does not move)
+        # NOTE 1 (superseded by PM decision kittrial-5bb.693 / r8-q1-party-self-accept):
+        # a same-principal operator bound to PRINCIPAL MUST be refused (not merely unverified).
         key_n1 = 'iface.r7note1.v1'
         n1_1 = self.success('propose', self.draft(key=key_n1, operation_id='n1-propose'))
         reg_path = self.project_path / '.sessions.json'
@@ -1623,13 +1624,12 @@ print(json.dumps(admin.coordination_backup(root, project)))
         reg['owners'][OPERATOR] = PRINCIPAL
         reg_path.write_text(json.dumps(reg), encoding='utf-8')
         try:
-            n1_2 = self._run_interface_apply(OPERATOR, {
-                'schema_version': 1, 'operation': 'accept', 'operation_id': 'n1-same-party-accept',
-                'key': key_n1, 'revision': 1, 'record_sha256': n1_1['sha256'],
-                'acceptance_state': 'accepted', 'acceptance': acceptance(),
-            })
-            self.assertFalse(n1_2['escape_hatch_audit']['verified_staging_provenance'],
-                             'NOTE 1: same-principal operator must not get verified_staging_provenance=True!')
+            with self.assertRaisesRegex(ValueError, 'own staged|same-party|cannot accept'):
+                self._run_interface_apply(OPERATOR, {
+                    'schema_version': 1, 'operation': 'accept', 'operation_id': 'n1-same-party-accept',
+                    'key': key_n1, 'revision': 1, 'record_sha256': n1_1['sha256'],
+                    'acceptance_state': 'accepted', 'acceptance': acceptance(),
+                })
         finally:
             del reg['owners'][OPERATOR]
             reg_path.write_text(json.dumps(reg), encoding='utf-8')
@@ -1754,3 +1754,459 @@ print(json.dumps(admin.coordination_backup(root, project)))
             for leaked in ('staging_provenance_verified', 'staging_accept_route', 'staging_escape_audit'):
                 self.assertNotIn(leaked, reconciled_ref,
                                  f'shared keyed_records.reconcile leaked {leaked!r} into non-interface spec!')
+
+    def test_r9_q1_party_self_accept_refused_in_all_states_and_unreadable_registry(self):
+        """r8-q1-party-self-accept (PM decision kittrial-5bb.693): an operator registered to the
+        staging coordinator's own party (principal) MUST be refused in EVERY setting state
+        (bound/enabled AND rollback/absent) with no receipt, no audit, and no effect; an
+        unreadable .sessions.json fails closed; an independent operator is still accepted."""
+        import interface_records
+        from requirements import content_hash
+
+        helper = 'jjbp-helper'
+        indep = 'ops-indep'
+        self.config['operators'] = [OPERATOR, helper, indep]
+        self.write_config()
+        reg_path = self.project_path / '.sessions.json'
+        base_reg = json.loads(reg_path.read_text(encoding='utf-8'))
+        base_reg['owners'][helper] = PRINCIPAL
+        base_reg['owners'][indep] = 'person:independent-ops'
+        reg_path.write_text(json.dumps(base_reg), encoding='utf-8')
+
+        def receipt_for(op_id):
+            return self.project_path / '.interface-requests' / (content_hash({'operation_id': op_id}) + '.json')
+
+        def audit_comments_for(row_id):
+            row = next(r for r in self.natives[PROGRAM].rows if r['id'] == row_id)
+            return [c for c in row.get('comments', [])
+                    if isinstance(c, dict) and str(c.get('text', '')).startswith('JJBP staging escape-hatch acceptance by ')]
+
+        def revisions_for(row_id):
+            row = next(r for r in self.natives[PROGRAM].rows if r['id'] == row_id)
+            live = interface_records.KIND.live_row(row, self.config['operators'])[0]
+            return interface_records.KIND.existing_revisions(live)
+
+        # (1) Bound / route enabled state: jjbp-helper refused (both when ACTOR is in owners
+        #     and when only jjbp-helper -> data['principal'] is in owners); indep still accepted.
+        with self.subTest(case='bound-enabled'):
+            k_bound = 'iface.r9q1bound.v1'
+            d_bound = self.success('propose', self.draft(key=k_bound, operation_id='r9-q1-bound-propose'))
+            with self.assertRaisesRegex(ValueError, 'own staged|same-party|cannot accept'):
+                self._run_interface_apply(helper, {
+                    'schema_version': 1, 'operation': 'accept', 'operation_id': 'r9-q1-helper-bound',
+                    'key': k_bound, 'revision': 1, 'record_sha256': d_bound['sha256'],
+                    'acceptance_state': 'accepted', 'acceptance': acceptance(),
+                })
+            self.assertFalse(receipt_for('r9-q1-helper-bound').exists())
+            self.assertEqual([], audit_comments_for(d_bound['native_id']))
+            self.assertEqual([1], sorted(revisions_for(d_bound['native_id'])))
+
+            # Even if ACTOR is removed from .sessions.json, ownership.get(helper) == data['principal'] still refuses.
+            trimmed = json.loads(reg_path.read_text(encoding='utf-8'))
+            del trimmed['owners'][ACTOR]
+            reg_path.write_text(json.dumps(trimmed), encoding='utf-8')
+            try:
+                with self.assertRaisesRegex(ValueError, 'own staged|same-party|cannot accept'):
+                    self._run_interface_apply(helper, {
+                        'schema_version': 1, 'operation': 'accept', 'operation_id': 'r9-q1-helper-principal-only',
+                        'key': k_bound, 'revision': 1, 'record_sha256': d_bound['sha256'],
+                        'acceptance_state': 'accepted', 'acceptance': acceptance(),
+                    })
+                self.assertFalse(receipt_for('r9-q1-helper-principal-only').exists())
+                self.assertEqual([], audit_comments_for(d_bound['native_id']))
+                self.assertEqual([1], sorted(revisions_for(d_bound['native_id'])))
+            finally:
+                reg_path.write_text(json.dumps(base_reg), encoding='utf-8')
+
+            # Independent operator still accepted with verified_staging_provenance=True.
+            acc_indep = self._run_interface_apply(indep, {
+                'schema_version': 1, 'operation': 'accept', 'operation_id': 'r9-q1-indep-bound',
+                'key': k_bound, 'revision': 1, 'record_sha256': d_bound['sha256'],
+                'acceptance_state': 'accepted', 'acceptance': acceptance(),
+            })
+            self.assertEqual(2, acc_indep['revision'])
+            self.assertTrue(acc_indep['escape_hatch_audit']['verified_staging_provenance'])
+
+        # (2) Rollback / route absent state: jjbp-helper STILL refused with no audit and no effect;
+        #     independent operator still accepted.
+        with self.subTest(case='rollback-absent'):
+            k_roll = 'iface.r9q1roll.v1'
+            d_roll = self.success('propose', self.draft(key=k_roll, operation_id='r9-q1-roll-propose'))
+            saved_cfg = dict(self.config[CONFIG])
+            del self.config[CONFIG]
+            self.write_config()
+            try:
+                with self.assertRaisesRegex(ValueError, 'own staged|same-party|cannot accept'):
+                    self._run_interface_apply(helper, {
+                        'schema_version': 1, 'operation': 'accept', 'operation_id': 'r9-q1-helper-roll',
+                        'key': k_roll, 'revision': 1, 'record_sha256': d_roll['sha256'],
+                        'acceptance_state': 'accepted', 'acceptance': acceptance(),
+                    })
+                self.assertFalse(receipt_for('r9-q1-helper-roll').exists())
+                self.assertEqual([], audit_comments_for(d_roll['native_id']))
+                self.assertEqual([1], sorted(revisions_for(d_roll['native_id'])))
+
+                acc_roll = self._run_interface_apply(indep, {
+                    'schema_version': 1, 'operation': 'accept', 'operation_id': 'r9-q1-indep-roll',
+                    'key': k_roll, 'revision': 1, 'record_sha256': d_roll['sha256'],
+                    'acceptance_state': 'accepted', 'acceptance': acceptance(),
+                })
+                self.assertEqual(2, acc_roll['revision'])
+                self.assertFalse(acc_roll['escape_hatch_audit']['verified_staging_provenance'])
+            finally:
+                self.config[CONFIG] = saved_cfg
+                self.write_config()
+
+        # (3) Unreadable .sessions.json fails closed in BOTH bound/enabled and rollback/absent states.
+        with self.subTest(case='unreadable-registry-fails-closed'):
+            k_reg = 'iface.r9q1reg.v1'
+            d_reg = self.success('propose', self.draft(key=k_reg, operation_id='r9-q1-reg-propose'))
+            saved_cfg = dict(self.config[CONFIG])
+            reg_path.write_text('{corrupt session registry', encoding='utf-8')
+            try:
+                for label, remove_cfg in (('enabled', False), ('absent', True)):
+                    if remove_cfg:
+                        self.config.pop(CONFIG, None)
+                    else:
+                        self.config[CONFIG] = dict(saved_cfg)
+                    self.write_config()
+                    op = f'r9-q1-unreadable-{label}'
+                    with self.assertRaisesRegex(ValueError, 'registry|unreadable|refus'):
+                        self._run_interface_apply(OPERATOR, {
+                            'schema_version': 1, 'operation': 'accept', 'operation_id': op,
+                            'key': k_reg, 'revision': 1, 'record_sha256': d_reg['sha256'],
+                            'acceptance_state': 'accepted', 'acceptance': acceptance(),
+                        })
+                    self.assertFalse(receipt_for(op).exists())
+                    self.assertEqual([], audit_comments_for(d_reg['native_id']))
+                    self.assertEqual([1], sorted(revisions_for(d_reg['native_id'])))
+            finally:
+                self.config[CONFIG] = saved_cfg
+                self.write_config()
+                reg_path.write_text(json.dumps(base_reg), encoding='utf-8')
+
+            # Once registry is readable again, independent operator succeeds.
+            ok = self._run_interface_apply(OPERATOR, {
+                'schema_version': 1, 'operation': 'accept', 'operation_id': 'r9-q1-reg-recovered',
+                'key': k_reg, 'revision': 1, 'record_sha256': d_reg['sha256'],
+                'acceptance_state': 'accepted', 'acceptance': acceptance(),
+            })
+            self.assertEqual(2, ok['revision'])
+
+    def test_r9_s1_audit_comment_author_check_and_reserved_prefix(self):
+        """r8-s1-audit-comment-author: planting the predicted audit note as a non-operator MUST
+        NOT suppress the operator's own audit comment on accept OR on reconcile; raw comments add
+        with the audit prefix is also refused by reserved_comments."""
+        import keyed_records
+        import reserved_comments
+
+        default_reason = 'operator escape-hatch acceptance of bound JJBP staging draft'
+
+        def predicted(op_actor, row_id, key):
+            return ('JJBP staging escape-hatch acceptance by %s: revision 2 (target %s %s rev 1, bound 1): %s'
+                    % (op_actor, row_id, key, default_reason))
+
+        # (1) Optional hardening: prefix is reserved so raw endpoint comments add refuses it.
+        with self.subTest(case='reserved-prefix-refuses-raw-plant'):
+            sample = predicted(OPERATOR, 'ref-99', 'iface.r9s1raw.v1')
+            self.assertIsNotNone(reserved_comments.reserved_match(sample))
+            with self.assertRaisesRegex(ValueError, 'Refusing raw'):
+                reserved_comments.check_comment_body(sample, 'positional')
+            raw_req = {'project': PROGRAM, 'actor': ACTOR, 'action': 'bd',
+                       'args': ['comments', 'add', 'ref-99', sample, '--json']}
+            with self.assertRaisesRegex(ValueError, 'Refusing raw'):
+                self.endpoint.execute(self.root, raw_req,
+                                      key_projects=frozenset({PROGRAM, AREA}), key_principal=PRINCIPAL)
+
+        # (2) Plant predicted note directly in native storage as non-operator (staging coordinator),
+        #     then accept via interface-apply with default reason -> OPERATOR-authored comment written.
+        with self.subTest(case='plant-before-accept'):
+            k_acc = 'iface.r9s1acc.v1'
+            d_acc = self.success('propose', self.draft(key=k_acc, operation_id='r9-s1-acc-propose'))
+            saved_cfg = dict(self.config[CONFIG])
+            del self.config[CONFIG]
+            self.write_config()
+            try:
+                note = predicted(OPERATOR, d_acc['native_id'], k_acc)
+                self.natives[PROGRAM].add_comment(d_acc['native_id'], note, ACTOR)
+                acc_body = {
+                    'schema_version': 1, 'operation': 'accept', 'operation_id': 'r9-s1-acc',
+                    'key': k_acc, 'revision': 1, 'record_sha256': d_acc['sha256'],
+                    'acceptance_state': 'accepted', 'acceptance': acceptance(),
+                }
+                res = self._run_interface_apply(OPERATOR, acc_body)
+                self.assertEqual(2, res['revision'])
+                row = next(r for r in self.natives[PROGRAM].rows if r['id'] == d_acc['native_id'])
+                op_notes = [c for c in row.get('comments', [])
+                            if c.get('text') == note and c.get('author') == OPERATOR]
+                self.assertEqual(1, len(op_notes),
+                                 f'r8-s1 bug: non-operator plant suppressed operator audit comment on accept: {row.get("comments")}')
+                # Idempotent retry does not duplicate the operator-authored comment.
+                self._run_interface_apply(OPERATOR, acc_body)
+                op_notes_after = [c for c in row.get('comments', [])
+                                  if c.get('text') == note and c.get('author') == OPERATOR]
+                self.assertEqual(1, len(op_notes_after))
+            finally:
+                self.config[CONFIG] = saved_cfg
+                self.write_config()
+
+        # (3) Plant predicted note as non-operator before a killed accept, then reconcile ->
+        #     operator-authored comment MUST be written (both same operator and second operator).
+        with self.subTest(case='plant-before-reconcile'):
+            second_op = 'ops-second'
+            self.config['operators'] = [OPERATOR, second_op]
+            self.write_config()
+            k_rec = 'iface.r9s1rec.v1'
+            d_rec = self.success('propose', self.draft(key=k_rec, operation_id='r9-s1-rec-propose'))
+            saved_cfg = dict(self.config[CONFIG])
+            del self.config[CONFIG]
+            self.write_config()
+            real_atomic = keyed_records.atomic
+
+            def kill_complete(path, data, *args, **kwargs):
+                if isinstance(data, dict) and data.get('status') == 'complete' and data.get('operation') == 'accept':
+                    raise RuntimeError('simulated kill before complete receipt')
+                return real_atomic(path, data, *args, **kwargs)
+
+            try:
+                note = predicted(OPERATOR, d_rec['native_id'], k_rec)
+                self.natives[PROGRAM].add_comment(d_rec['native_id'], note, 'pp-worker')
+                with patch.object(keyed_records, 'atomic', side_effect=kill_complete):
+                    with self.assertRaisesRegex(RuntimeError, 'simulated kill'):
+                        self._run_interface_apply(OPERATOR, {
+                            'schema_version': 1, 'operation': 'accept', 'operation_id': 'r9-s1-rec',
+                            'key': k_rec, 'revision': 1, 'record_sha256': d_rec['sha256'],
+                            'acceptance_state': 'accepted', 'acceptance': acceptance(),
+                        })
+                rec = self._run_interface_reconcile(
+                    second_op, 'r9-s1-rec', disposition='complete', issue_id=d_rec['native_id'],
+                    reason='reconcile after plant',
+                )
+                self.assertEqual('complete', rec['status'])
+                row = next(r for r in self.natives[PROGRAM].rows if r['id'] == d_rec['native_id'])
+                op_notes = [c for c in row.get('comments', [])
+                            if c.get('text') == note and c.get('author') in (OPERATOR, second_op)]
+                self.assertEqual(1, len(op_notes),
+                                 f'r8-s1 bug: non-operator plant suppressed operator audit comment on reconcile: {row.get("comments")}')
+                self.assertEqual(second_op, op_notes[0]['author'])
+                # Repeat reconcile by the reconciling operator is idempotent (no duplicate).
+                rec2 = self._run_interface_reconcile(
+                    second_op, 'r9-s1-rec', disposition='complete', issue_id=d_rec['native_id'],
+                    reason='reconcile after plant',
+                )
+                self.assertTrue(rec2.get('already'))
+                op_notes_after = [c for c in row.get('comments', [])
+                                  if c.get('text') == note and c.get('author') in (OPERATOR, second_op)]
+                self.assertEqual(1, len(op_notes_after))
+            finally:
+                self.config[CONFIG] = saved_cfg
+                self.config['operators'] = [OPERATOR]
+                self.write_config()
+
+    def test_r9_n1_reconcile_refuses_unlanded_accept_at_both_kill_points(self):
+        """r8-n1-reconcile-unlanded: after a kill right after pending receipt (point 1) or right
+        after acceptance evidence (point 2), before revision 2 lands, reconcile --disposition complete
+        MUST NOT write an audit note for an unlanded revision and MUST refuse completion; re-running
+        the original interface-apply request lands revision 2 and writes the audit note."""
+        import admin
+        import contextlib
+        import interface_records
+        import keyed_records
+        from requirements import content_hash
+
+        audit_prefix = 'JJBP staging escape-hatch acceptance by '
+
+        for kill_point in ('pending-receipt', 'acceptance-evidence'):
+            with self.subTest(kill_point=kill_point):
+                key = f'iface.r9n1{kill_point[:4]}.v1'
+                op_id = f'r9-n1-{kill_point}'
+                draft = self.success('propose', self.draft(key=key, operation_id=op_id + '-propose'))
+                accept_body = {
+                    'schema_version': 1, 'operation': 'accept', 'operation_id': op_id,
+                    'key': key, 'revision': 1, 'record_sha256': draft['sha256'],
+                    'acceptance_state': 'accepted', 'acceptance': acceptance(),
+                }
+                payload_file = self.root / f'apply-{op_id}.json'
+                payload_file.write_text(json.dumps(accept_body), encoding='utf-8')
+                real_atomic = keyed_records.atomic
+
+                def atomic_hook(path, data, *args, **kwargs):
+                    res = real_atomic(path, data, *args, **kwargs)
+                    if kill_point == 'pending-receipt' and isinstance(data, dict) and data.get('status') == 'pending':
+                        raise RuntimeError('kill after pending receipt')
+                    return res
+
+                def bd_hook(root, project, args):
+                    native = self.natives[project]
+                    if args[:1] == ['--actor']:
+                        native.actor, args = args[1], args[2:]
+                    res = native(args)
+                    if (kill_point == 'acceptance-evidence' and args[:2] == ['comments', 'add']
+                            and len(args) > 3 and 'Kind: interface-acceptance-v1' in args[3]):
+                        raise RuntimeError('kill after acceptance evidence')
+                    return res
+
+                argv = ['admin.py', '--root', str(self.root), 'interface-apply', PROGRAM,
+                        '--actor', OPERATOR, '--file', str(payload_file), '--reason', f'n1 {kill_point}']
+                with patch.object(sys, 'argv', argv), \
+                     patch.object(admin, 'run_bd', side_effect=bd_hook), \
+                     patch.object(keyed_records, 'atomic', side_effect=atomic_hook), \
+                     contextlib.redirect_stdout(io.StringIO()):
+                    with self.assertRaisesRegex(RuntimeError, 'kill after'):
+                        admin.main()
+
+                # Revision 2 has not landed yet.
+                row = next(r for r in self.natives[PROGRAM].rows if r['id'] == draft['native_id'])
+                live = interface_records.KIND.live_row(row, self.config['operators'])[0]
+                self.assertEqual([1], sorted(interface_records.KIND.existing_revisions(live)))
+
+                # Reconcile --disposition complete MUST refuse and MUST write NO audit note!
+                with self.assertRaisesRegex(ValueError, 'not landed|has not landed|Cannot complete'):
+                    self._run_interface_reconcile(
+                        OPERATOR, op_id, disposition='complete', issue_id=draft['native_id'],
+                        reason='attempt premature complete',
+                    )
+                audit_notes = [c for c in row.get('comments', [])
+                               if isinstance(c, dict) and str(c.get('text', '')).startswith(audit_prefix)]
+                self.assertEqual([], audit_notes,
+                                 f'r8-n1 bug: audit note written for unlanded revision at {kill_point}: {audit_notes}')
+                rcpt = json.loads((self.project_path / '.interface-requests'
+                                   / (content_hash({'operation_id': op_id}) + '.json')).read_text(encoding='utf-8'))
+                self.assertEqual('pending', rcpt['status'])
+
+                # Re-running the same interface-apply request lands revision 2 and writes 1 audit note.
+                finished = self._run_interface_apply(OPERATOR, accept_body, reason=f'n1 {kill_point}')
+                self.assertEqual(2, finished['revision'])
+                audit_after = [c for c in row.get('comments', [])
+                               if isinstance(c, dict) and str(c.get('text', '')).startswith(audit_prefix)
+                               and c.get('author') == OPERATOR]
+                self.assertEqual(1, len(audit_after))
+
+    def test_r9_n2_reconcile_ensures_audit_comment_after_complete_receipt_kill(self):
+        """r8-n2-reconcile-after-complete: after a kill between writing the 'complete' receipt and
+        writing the native audit comment, interface-reconcile --disposition complete MUST ensure
+        the author-checked audit comment idempotently (even if a non-operator planted the note)."""
+        import interface_records
+        from requirements import content_hash
+
+        audit_prefix = 'JJBP staging escape-hatch acceptance by '
+
+        for state_name in ('enabled', 'absent'):
+            with self.subTest(state=state_name):
+                key = f'iface.r9n2{state_name[:3]}.v1'
+                op_id = f'r9-n2-{state_name}'
+                draft = self.success('propose', self.draft(key=key, operation_id=op_id + '-propose'))
+                saved_cfg = dict(self.config[CONFIG])
+                if state_name == 'absent':
+                    del self.config[CONFIG]
+                    self.write_config()
+                try:
+                    # Plant the default note as a non-operator so we also verify S1 author-check here.
+                    default_reason = 'operator escape-hatch acceptance of bound JJBP staging draft'
+                    planted = ('%s%s: revision 2 (target %s %s rev 1, bound 1): %s'
+                               % (audit_prefix, OPERATOR, draft['native_id'], key, default_reason))
+                    self.natives[PROGRAM].add_comment(draft['native_id'], planted, 'pp-worker')
+
+                    # Kill right AFTER the complete receipt is written (at _ensure_escape_hatch_audit_comment).
+                    with patch.object(interface_records, '_ensure_escape_hatch_audit_comment',
+                                      side_effect=RuntimeError('kill between complete receipt and audit comment')):
+                        with self.assertRaisesRegex(RuntimeError, 'kill between complete receipt'):
+                            self._run_interface_apply(OPERATOR, {
+                                'schema_version': 1, 'operation': 'accept', 'operation_id': op_id,
+                                'key': key, 'revision': 1, 'record_sha256': draft['sha256'],
+                                'acceptance_state': 'accepted', 'acceptance': acceptance(),
+                            })
+
+                    rcpt_path = (self.project_path / '.interface-requests'
+                                 / (content_hash({'operation_id': op_id}) + '.json'))
+                    rcpt = json.loads(rcpt_path.read_text(encoding='utf-8'))
+                    self.assertEqual('complete', rcpt['status'])
+                    self.assertIsInstance(rcpt.get('staging_escape_audit'), dict)
+                    row = next(r for r in self.natives[PROGRAM].rows if r['id'] == draft['native_id'])
+                    self.assertEqual(0, sum(1 for c in row.get('comments', [])
+                                            if c.get('text') == planted and c.get('author') == OPERATOR))
+
+                    # Wrong --issue-id or non-complete disposition is still refused.
+                    with self.assertRaises(ValueError):
+                        self._run_interface_reconcile(
+                            OPERATOR, op_id, disposition='complete', issue_id='wrong-id',
+                            reason='wrong issue id',
+                        )
+                    with self.assertRaises(ValueError):
+                        self._run_interface_reconcile(
+                            OPERATOR, op_id, disposition='released', reason='cannot release complete',
+                        )
+
+                    # Reconcile --disposition complete ensures the operator-authored audit comment!
+                    rec = self._run_interface_reconcile(
+                        OPERATOR, op_id, disposition='complete', issue_id=draft['native_id'],
+                        reason='finish missing audit comment after complete receipt',
+                    )
+                    self.assertEqual('complete', rec['status'])
+                    self.assertTrue(rec['reconciled'])
+                    self.assertIsInstance(rec.get('escape_hatch_audit'), dict)
+                    op_notes = [c for c in row.get('comments', [])
+                                if c.get('text') == planted and c.get('author') == OPERATOR]
+                    self.assertEqual(1, len(op_notes))
+
+                    # Repeat reconcile is idempotent: no duplicate comment.
+                    rec2 = self._run_interface_reconcile(
+                        OPERATOR, op_id, disposition='complete', issue_id=draft['native_id'],
+                        reason='finish missing audit comment after complete receipt',
+                    )
+                    self.assertEqual('complete', rec2['status'])
+                    self.assertTrue(rec2.get('already'))
+                    self.assertFalse(rec2.get('reconciled'))
+                    op_notes_after = [c for c in row.get('comments', [])
+                                      if c.get('text') == planted and c.get('author') == OPERATOR]
+                    self.assertEqual(1, len(op_notes_after))
+                finally:
+                    self.config[CONFIG] = saved_cfg
+                    self.write_config()
+
+    def test_r9_n3_verified_operator_receipt_route_check_pinned(self):
+        """r8-n3-route-pin: a verified operator receipt whose staging_accept_route is removed or
+        set to 'web' MUST leave V == 0 (pinning jjbp_interface_drafts.py:367)."""
+        import interface_records
+        import jjbp_interface_drafts as drafts
+        from requirements import content_hash
+
+        key = 'iface.r9n3route.v1'
+        d1 = self.success('propose', self.draft(key=key, operation_id='r9-n3-propose'))
+        acc = self._run_interface_apply(OPERATOR, {
+            'schema_version': 1, 'operation': 'accept', 'operation_id': 'r9-n3-accept',
+            'key': key, 'revision': 1, 'record_sha256': d1['sha256'],
+            'acceptance_state': 'accepted', 'acceptance': acceptance(),
+        })
+        self.assertEqual(2, acc['revision'])
+
+        def current_v():
+            row = next(r for r in self.natives[PROGRAM].rows if r['id'] == d1['native_id'])
+            live = interface_records.KIND.live_row(row, self.config['operators'])[0]
+            revs = interface_records.KIND.existing_revisions(live)
+            return drafts._last_verified_staging_acceptance(
+                self.project_path, live, revs, self.config['operators'], max(revs) + 1,
+            )
+
+        self.assertEqual(2, current_v())
+        rcpt_path = (self.project_path / '.interface-requests'
+                     / (content_hash({'operation_id': 'r9-n3-accept'}) + '.json'))
+        original = json.loads(rcpt_path.read_text(encoding='utf-8'))
+
+        # (1) Route removed -> V MUST be 0
+        no_route = dict(original)
+        no_route.pop('staging_accept_route', None)
+        rcpt_path.write_text(json.dumps(no_route), encoding='utf-8')
+        os.chmod(rcpt_path, 0o600)
+        self.assertEqual(0, current_v(), 'r8-n3: receipt without staging_accept_route must not advance V')
+
+        # (2) Route set to 'web' -> V MUST be 0
+        web_route = dict(original, staging_accept_route='web')
+        rcpt_path.write_text(json.dumps(web_route), encoding='utf-8')
+        os.chmod(rcpt_path, 0o600)
+        self.assertEqual(0, current_v(), 'r8-n3: receipt with staging_accept_route=web must not advance V')
+
+        # Restore 'operator' -> V returns to 2
+        rcpt_path.write_text(json.dumps(original), encoding='utf-8')
+        os.chmod(rcpt_path, 0o600)
+        self.assertEqual(2, current_v())
