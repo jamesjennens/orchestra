@@ -909,8 +909,12 @@ def check_pairing(
                     parsed_hint = None
             rule_to_check = parsed_hint['rule'] if parsed_hint else ('security-two-vendor' if is_sec else 'same-vendor')
             lane_to_check = parsed_hint['lane'] if parsed_hint else None
-            # Verify the named lane actually reviewed (either in qualifying or overridden_candidates)
-            reviewed_lanes = {q['lane'] for q in qualifying} | {l for l, _ in overridden_candidates}
+            # cx4: keep same-vendor and security-two-vendor strictly separate!
+            # A same-vendor override MUST name a lane that actually supplied a same-vendor review
+            # (never an already-qualifying non-builder lane), and on a security item still requires
+            # a second independent non-builder review (len(distinct_vendors) >= 1).
+            same_vendor_lanes = {l for l, _ in overridden_candidates}
+            qualifying_lanes = {q['lane'] for q in qualifying}
             ok_ov, ov_payload = _check_override_for_exception(
                 override_decision_id=override_decision_id,
                 stage='approve',
@@ -928,7 +932,7 @@ def check_pairing(
                 operators=operators,
             )
             if ok_ov:
-                if rule_to_check == 'same-vendor' and ov_payload['lane'] in reviewed_lanes:
+                if rule_to_check == 'same-vendor' and ov_payload['lane'] in same_vendor_lanes:
                     if not is_sec or len(distinct_vendors) >= 1:
                         return {
                             'active': True,
@@ -939,7 +943,7 @@ def check_pairing(
                             'qualifying_vendors': distinct_vendors,
                             'override_used': ov_payload,
                         }
-                if rule_to_check == 'security-two-vendor' and is_sec and ov_payload['lane'] in {q['lane'] for q in qualifying}:
+                if rule_to_check == 'security-two-vendor' and is_sec and ov_payload['lane'] in qualifying_lanes:
                     return {
                         'active': True,
                         'allowed': True,
@@ -950,11 +954,11 @@ def check_pairing(
                         'override_used': ov_payload,
                     }
                 raise PairingRefusal(
-                    'Pairing override refused for %s: named lane %s has no standing review for %s@%s '
+                    'Pairing override refused for %s: named lane %s does not supply a matching %s exception for %s@%s '
                     '(PM standing, an open live-attested decision:<project>/<id>@<64-hex> matching '
                     'project/task/target/lane/rule, and single-use availability are required; '
                     'decision status: no-matching-review).'
-                    % (task_id, ov_payload['lane'], contribution_id, commit),
+                    % (task_id, ov_payload['lane'], rule_to_check, contribution_id, commit),
                     status=409, code='override_refused',
                 )
 

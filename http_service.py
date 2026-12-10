@@ -775,6 +775,27 @@ class InProcessBackend:
         info = links.get(project_id) if isinstance(links, dict) else None
         return info.get('link_accepted_at') if isinstance(info, dict) else None
 
+    def _dispatch_decision_loader(self):
+        """kittrial-5bb.687.1 r2 (cx4): in-process decision row & attestation journal loader."""
+        def _load(dec_proj, dec_id):
+            row = (self.state.get('tasks') or {}).get(dec_id)
+            if not isinstance(row, dict) or row.get('project_id') != dec_proj:
+                return None, None
+            jroot = getattr(self, 'decision_journal_root', None)
+            jdir = (Path(jroot) / dec_proj) if jroot is not None else None
+            return row, jdir
+        return _load
+
+    def _dispatch_task_labels(self, project_id, task_id):
+        """kittrial-5bb.687.1 r2 (cx3): read authoritative native labels for a task in InProcessBackend."""
+        if not isinstance(task_id, str) or not task_id:
+            return ()
+        row = (self.state.get('tasks') or {}).get(task_id)
+        if not isinstance(row, dict) or row.get('project_id') != project_id:
+            return ()
+        lbls = row.get('labels')
+        return tuple(lbls) if isinstance(lbls, list) else ()
+
     def _standards_store(self, project_id, *, writable=False):
         import review_standards
         if writable:
@@ -2118,6 +2139,7 @@ class InProcessBackend:
                         area_board=area_ro.read_raw(),
                         program_board=prog_ro.read_raw() if prog_ro is not None else None,
                         link_state=link_st,
+                        link_accepted_at=self._dispatch_link_accepted_at(project_id),
                         linked_program=prog_id,
                         native_labels=task.get('labels') or (),
                         contribution_id=current[-1]['id'],
@@ -2133,6 +2155,7 @@ class InProcessBackend:
                         override_decision_id=payload.get('override_decision_id'),
                         operation_id=eff_op_id,
                         caller_is_pm=is_pm_caller,
+                        decision_loader=self._dispatch_decision_loader(),
                         authority_state=self.service.state,
                     )
                     pairing_override_used = pr_app.get('override_used')
@@ -2343,6 +2366,7 @@ class InProcessBackend:
                     area_board=area_ro.read_raw(),
                     program_board=prog_ro.read_raw() if prog_ro is not None else None,
                     link_state=link_st,
+                    link_accepted_at=self._dispatch_link_accepted_at(project_id),
                     linked_program=prog_id,
                     native_labels=task.get('labels') or (),
                     contribution_id=contribution['id'],
@@ -2352,6 +2376,7 @@ class InProcessBackend:
                     override_decision_id=payload.get('override_decision_id'),
                     operation_id=eff_op_id,
                     caller_is_pm=is_pm_caller,
+                    decision_loader=self._dispatch_decision_loader(),
                     authority_state=self.service.state,
                 )
                 if pr_rec.get('active'):
@@ -18426,20 +18451,38 @@ class ApiHandler(BaseHTTPRequestHandler):
             actor=ctx.principal.actor, user_id=ctx.principal.user_id, linked_program=prog_id,
             area_project=pid, authority_state=self.service.state,
         )
-        is_shared = (op == 'lane-set' and body.get('owner_scope') == 'shared') or (
-            op in ('enqueue', 'start', 'complete', 'update', 'reorder', 'remove')
-            and prog_store is not None and isinstance(prog_store.read_raw(), dict)
-            and body.get('lane_id') in (prog_store.read_raw().get('lanes') or {})
-        )
-        target_store = prog_store if is_shared else area_store
-        other_store = area_store if is_shared else prog_store
+        # cx3: resolve authoritative native task labels for enqueue/start/update
+        task_hint = None
+        if op == 'enqueue' and isinstance(clean_body.get('entry'), dict):
+            task_hint = clean_body['entry'].get('item')
+        elif op == 'update' and clean_body.get('lane_id') and clean_body.get('entry_id'):
+            for st_cand in (prog_store, area_store):
+                snap_c = st_cand.read_raw() if st_cand is not None else None
+                if isinstance(snap_c, dict):
+                    q_c = (snap_c.get('queues') or {}).get(clean_body['lane_id']) or {}
+                    for e_c in ([q_c['current']] if q_c.get('current') else []) + list(q_c.get('queue') or []):
+                        if isinstance(e_c, dict) and e_c.get('entry_id') == clean_body['entry_id']:
+                            task_hint = e_c.get('item')
+                            break
+        elif op == 'start' and clean_body.get('lane_id'):
+            for st_cand in (prog_store, area_store):
+                snap_c = st_cand.read_raw() if st_cand is not None else None
+                if isinstance(snap_c, dict):
+                    q_c = (snap_c.get('queues') or {}).get(clean_body['lane_id']) or {}
+                    if q_c.get('queue'):
+                        task_hint = q_c['queue'][0].get('item')
+                        break
+        native_labels = self.backend._dispatch_task_labels(pid, task_hint)
         try:
-            res = dispatch_board._dispatch_op_under_lock(
-                store=target_store, other_store=other_store, area_store=area_store, program_store=prog_store,
-                operation=op, payload=body, caller=ctx.principal.user_id or ctx.principal.actor,
+            # cx3 + cx4: use the SAME area-first execute_dispatch_mutation as host!
+            res = dispatch_board.execute_dispatch_mutation(
+                area_store=area_store, program_store=prog_store,
+                area_id=pid, program_id=prog_id,
+                operation=op, payload=clean_body, caller=ctx.principal.user_id or ctx.principal.actor,
                 is_pm=is_pm, is_area_coord=True, caller_area=pid, link_state=link_st,
-                native_labels=(), decision_loader=None, authority_state=self.service.state,
-                operators=None, now=now_iso(self.service._now()),
+                link_accepted_at=self.backend._dispatch_link_accepted_at(pid),
+                native_labels=native_labels, decision_loader=self.backend._dispatch_decision_loader(),
+                authority_state=self.service.state, operators=None, now=now_iso(self.service._now()),
             )
         except dispatch_pairing.PairingRefusal as err:
             raise self.backend._dispatch_error(err) from None

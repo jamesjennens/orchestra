@@ -721,33 +721,39 @@ def latch_sticky_security(area_store, task_id, *, caller, source='queue', now=No
     return rec
 
 
+def _merge_override_into_snap(snap, ov, caller, now_str):
+    """Merge one stage consumption into snap['consumed_overrides'] without overwriting prior stages (cx4)."""
+    ref = ov['decision_ref']
+    existing = snap['consumed_overrides'].get(ref)
+    if isinstance(existing, dict):
+        stages = dict(existing.get('stages') or {})
+        stages[ov['stage']] = ov['operation_id']
+        updated = dict(existing, stages=stages)
+    else:
+        updated = {
+            'decision_ref': ref,
+            'project': ov['project'],
+            'task_id': ov['task_id'],
+            'target': ov['target'],
+            'lane': ov['lane'],
+            'rule': ov['rule'],
+            'stages': {ov['stage']: ov['operation_id']},
+            'overridden_by': caller,
+            'consumed_at': now_str,
+        }
+    snap['consumed_overrides'][ref] = updated
+    return updated
+
+
 def record_override_consumption(area_store, override_used, *, caller, now=None):
-    """Persist single-use override consumption in area store (P3/S3/X3)."""
+    """Persist single-use override consumption in area store (P3/S3/X3/cx4)."""
     if not isinstance(override_used, dict):
         return None
     now_str = _now_iso(now)
     snap = area_store.read_raw()
     if snap is None:
         snap = empty_board(area_store.project_id)
-    ref = override_used['decision_ref']
-    existing = snap['consumed_overrides'].get(ref)
-    if isinstance(existing, dict):
-        stages = dict(existing.get('stages') or {})
-        stages[override_used['stage']] = override_used['operation_id']
-        updated = dict(existing, stages=stages)
-    else:
-        updated = {
-            'decision_ref': ref,
-            'project': override_used['project'],
-            'task_id': override_used['task_id'],
-            'target': override_used['target'],
-            'lane': override_used['lane'],
-            'rule': override_used['rule'],
-            'stages': {override_used['stage']: override_used['operation_id']},
-            'overridden_by': caller,
-            'consumed_at': now_str,
-        }
-    snap['consumed_overrides'][ref] = updated
+    updated = _merge_override_into_snap(snap, override_used, caller, now_str)
     snap['pairing_ever_active'] = True
     snap['revision'] += 1
     area_store.write_snapshot_and_journal(snap, {
@@ -831,6 +837,7 @@ def queue_enqueue(
     area_store=None,
     program_store=None,
     link_state=None,
+    link_accepted_at=None,
     native_labels=(),
     decision_loader=None,
     authority_state=None,
@@ -882,6 +889,7 @@ def queue_enqueue(
         area_board=area_board,
         program_board=prog_board,
         link_state=link_state,
+        link_accepted_at=link_accepted_at,
         linked_program=program_store.project_id if program_store is not None else None,
         native_labels=native_labels,
         contribution_id=entry.get('contribution_id'),
@@ -915,12 +923,7 @@ def queue_enqueue(
                     'security': True, 'set_at': now_str, 'set_by': caller, 'source': 'queue', 'cleared': False,
                 }
         if pairing_res.get('override_used'):
-            ov = pairing_res['override_used']
-            snap['consumed_overrides'][ov['decision_ref']] = {
-                'decision_ref': ov['decision_ref'], 'project': ov['project'], 'task_id': ov['task_id'],
-                'target': ov['target'], 'lane': ov['lane'], 'rule': ov['rule'],
-                'stages': {ov['stage']: ov['operation_id']}, 'overridden_by': caller, 'consumed_at': now_str,
-            }
+            _merge_override_into_snap(snap, pairing_res['override_used'], caller, now_str)
     store.write_snapshot_and_journal(snap, {
         'schema_version': 1,
         'kind': 'lane-queue-v1',
@@ -947,6 +950,7 @@ def queue_start(
     area_store=None,
     program_store=None,
     link_state=None,
+    link_accepted_at=None,
     native_labels=(),
     decision_loader=None,
     authority_state=None,
@@ -983,6 +987,7 @@ def queue_start(
         area_board=area_board,
         program_board=prog_board,
         link_state=link_state,
+        link_accepted_at=link_accepted_at,
         linked_program=program_store.project_id if program_store is not None else None,
         native_labels=native_labels,
         contribution_id=head.get('contribution_id'),
@@ -1009,12 +1014,15 @@ def queue_start(
             snap['sticky_security'][q['current']['item']] = {
                 'security': True, 'set_at': now_str, 'set_by': caller, 'source': 'queue', 'cleared': False,
             }
+        if pairing_res.get('override_used'):
+            _merge_override_into_snap(snap, pairing_res['override_used'], caller, now_str)
     store.write_snapshot_and_journal(snap, {
         'schema_version': 1, 'kind': 'lane-queue-v1', 'project': store.project_id,
         'lane_id': lane_id, 'action': 'start', 'entry': q['current'], 'revision': q['revision'],
         'recorded_by': caller, 'recorded_at': now_str,
     })
-    return {'queue': q, 'current': q['current'], 'is_security': q['current']['security']}
+    return {'queue': q, 'current': q['current'], 'is_security': q['current']['security'],
+            'override_used': pairing_res.get('override_used')}
 
 
 def queue_complete(store, *, lane_id, expected_revision, caller, is_pm=False, caller_area=None, now=None):
@@ -1515,9 +1523,9 @@ def unlink_area(
     snap = area_store.read_raw()
     if snap is None:
         snap = empty_board(area_store.project_id)
-    retired_refs = {r.get('decision_ref') for r in (snap.get('retired_unlinks') or ()) if isinstance(r, dict)}
-    if canon_ref in (snap.get('consumed_overrides') or {}) or canon_ref in retired_refs or (
-            isinstance(snap.get('unlinked'), dict) and snap['unlinked'].get('decision_ref') == canon_ref):
+    if (canon_ref in (snap.get('consumed_overrides') or {})
+            or (isinstance(snap.get('unlinked'), dict) and snap['unlinked'].get('decision_ref') == canon_ref)
+            or any(isinstance(r, dict) and r.get('decision_ref') == canon_ref for r in (snap.get('retired_unlinks') or ()))):
         raise PairingRefusal('Unlink decision %s was already consumed' % canon_ref,
                              status=409, code='override_refused')
     dec_row, dec_journal = (decision_loader(dec_project, dec_id) if callable(decision_loader) else (None, None))
@@ -1721,6 +1729,137 @@ def latch_sticky_security_after_bd(project_path, project_id, argv, stdout_text, 
     return latched
 
 
+def execute_dispatch_mutation(
+    *,
+    area_store,
+    program_store,
+    area_id,
+    program_id,
+    operation,
+    payload,
+    caller,
+    is_pm=False,
+    is_area_coord=True,
+    caller_area=None,
+    link_state=None,
+    link_accepted_at=None,
+    native_labels=(),
+    decision_loader=None,
+    authority_state=None,
+    operators=None,
+    now=None,
+    area_lock=None,
+    program_lock=None,
+):
+    """Unified area-first dispatch mutation runner for BOTH host and InProcessBackend (S6 + C1 + cx3 + cx4).
+
+    Never nests cross-project locks:
+    - Step 1 (when shared enqueue/start/update carries security=True or authoritative native 'security' label):
+      latches area sticky_security FIRST under area_lock, releases area_lock;
+    - Step 2: executes the mutation under target lock (program_lock for shared, area_lock for local);
+      on failure after Step 1 committed, explicitly reports that Step 1 committed and Step 2 failed;
+    - Step 3 (cx4: when shared enqueue/start consumed an override): releases program_lock and records
+      consumed_overrides in area_store under sequential area_lock.
+    """
+    import contextlib
+
+    def _lock(fn):
+        return fn() if callable(fn) else contextlib.nullcontext()
+
+    lane_id = payload.get('lane_id') if isinstance(payload, dict) else None
+    owner_scope = payload.get('owner_scope') if isinstance(payload, dict) else None
+    is_shared_target = False
+    if operation == 'lane-set':
+        is_shared_target = (owner_scope == 'shared')
+    elif operation in ('enqueue', 'start', 'complete', 'update', 'reorder', 'remove') and lane_id:
+        p_snap = program_store.read_raw() if program_store is not None else None
+        if isinstance(p_snap, dict) and lane_id in (p_snap.get('lanes') or {}):
+            is_shared_target = True
+
+    has_native_sec = any(str(l).strip().lower() == 'security' for l in (native_labels or ()))
+    area_latched_task = None
+
+    # C1 / cx3: Step 1 — area-first sticky security latch for shared-lane security mutations
+    if is_shared_target and operation in ('enqueue', 'start', 'update'):
+        sec_requested = False
+        sec_task_id = None
+        if operation == 'enqueue' and isinstance(payload.get('entry'), dict):
+            sec_task_id = payload['entry'].get('item')
+            sec_requested = bool(payload['entry'].get('security')) or has_native_sec
+        elif operation == 'update' and isinstance(payload.get('updates'), dict):
+            sec_requested = bool(payload['updates'].get('security')) or has_native_sec
+            if program_store is not None:
+                ps = program_store.read_raw() or {}
+                q = (ps.get('queues') or {}).get(lane_id) or {}
+                for e in ([q['current']] if q.get('current') else []) + list(q.get('queue') or []):
+                    if isinstance(e, dict) and e.get('entry_id') == payload.get('entry_id'):
+                        sec_task_id = e.get('item')
+                        sec_requested = sec_requested or bool(e.get('security'))
+                        break
+        elif operation == 'start' and program_store is not None:
+            ps = program_store.read_raw() or {}
+            q = (ps.get('queues') or {}).get(lane_id) or {}
+            if q.get('queue'):
+                head = q['queue'][0]
+                sec_task_id = head.get('item')
+                sec_requested = bool(head.get('security')) or has_native_sec
+        if sec_requested and sec_task_id:
+            with _lock(area_lock):
+                latch_sticky_security(area_store, sec_task_id, caller=caller, source='queue', now=now)
+                area_latched_task = sec_task_id
+
+    if is_shared_target:
+        if program_store is None:
+            raise PairingRefusal('Shared lane operation requires a linked program project',
+                                 status=409, code='non_live_link')
+        try:
+            with _lock(program_lock):
+                res = _dispatch_op_under_lock(
+                    store=program_store, other_store=area_store, area_store=area_store, program_store=program_store,
+                    operation=operation, payload=payload, caller=caller, is_pm=is_pm, is_area_coord=is_area_coord,
+                    caller_area=caller_area or area_id, link_state=link_state, link_accepted_at=link_accepted_at,
+                    native_labels=native_labels, decision_loader=decision_loader, authority_state=authority_state,
+                    operators=operators, now=now,
+                )
+        except Exception as err:
+            if area_latched_task is not None:
+                msg = (
+                    'Partial commit: step 1 (area sticky_security latch for %s in %s) COMMITTED; '
+                    'step 2 (program %s write on %s) FAILED: %s'
+                    % (area_latched_task, area_id, operation, program_id, err)
+                )
+                if isinstance(err, PairingRefusal):
+                    raise PairingRefusal(msg, status=err.status, code=err.code) from None
+                if isinstance(err, OSError):
+                    raise OSError(err.errno, msg) if err.errno is not None else OSError(msg) from None
+                raise RuntimeError(msg) from err
+            raise
+        # cx4: Step 3 — persist shared enqueue/start override consumption into area_store (sequential, never nested!)
+        if isinstance(res, dict) and res.get('override_used') is not None:
+            try:
+                with _lock(area_lock):
+                    record_override_consumption(area_store, res['override_used'], caller=caller, now=now)
+            except Exception as err:
+                msg = (
+                    'Partial commit: program %s write on %s COMMITTED; '
+                    'area override consumption write in %s FAILED: %s'
+                    % (operation, program_id, area_id, err)
+                )
+                if isinstance(err, OSError):
+                    raise OSError(err.errno, msg) if err.errno is not None else OSError(msg) from None
+                raise RuntimeError(msg) from err
+        return res
+
+    with _lock(area_lock):
+        return _dispatch_op_under_lock(
+            store=area_store, other_store=program_store, area_store=area_store, program_store=program_store,
+            operation=operation, payload=payload, caller=caller, is_pm=is_pm, is_area_coord=is_area_coord,
+            caller_area=caller_area or area_id, link_state=link_state, link_accepted_at=link_accepted_at,
+            native_labels=native_labels, decision_loader=decision_loader, authority_state=authority_state,
+            operators=operators, now=now,
+        )
+
+
 def execute_locked_mutation(
     *,
     root,
@@ -1742,70 +1881,32 @@ def execute_locked_mutation(
     operators=None,
     now=None,
 ):
-    """Pre-lock scope-branched mutation runner (S6 + C1: area-lock FIRST on shared-lane security!)."""
+    """Pre-lock scope-branched host mutation runner delegating to execute_dispatch_mutation."""
     import endpoint
 
     area_store = HostDispatchStore(area_path, area_id)
     prog_store = HostDispatchStore(program_path, program_id) if (program_path and program_id) else None
-
-    # Pre-lock read-only scope check (never nests locks!)
-    lane_id = payload.get('lane_id') if isinstance(payload, dict) else None
-    owner_scope = payload.get('owner_scope') if isinstance(payload, dict) else None
-    is_shared_target = False
-    if operation == 'lane-set':
-        is_shared_target = (owner_scope == 'shared')
-    elif operation in ('enqueue', 'start', 'complete', 'update', 'reorder', 'remove') and lane_id:
-        p_snap = prog_store.read_raw() if prog_store is not None else None
-        if isinstance(p_snap, dict) and lane_id in (p_snap.get('lanes') or {}):
-            is_shared_target = True
-
-    # Condition C1: for shared-lane enqueue/start/update carrying security=True (or native security label),
-    # latch the AREA's sticky security flag FIRST under the area lock, RELEASE it, and THEN take the program lock!
-    if is_shared_target and operation in ('enqueue', 'start', 'update'):
-        sec_requested = False
-        sec_task_id = None
-        if operation == 'enqueue' and isinstance(payload.get('entry'), dict):
-            sec_task_id = payload['entry'].get('item')
-            sec_requested = bool(payload['entry'].get('security')) or ('security' in [str(l).lower() for l in native_labels])
-        elif operation == 'update' and isinstance(payload.get('updates'), dict):
-            sec_requested = bool(payload['updates'].get('security'))
-            if sec_requested and prog_store is not None:
-                ps = prog_store.read_raw() or {}
-                q = (ps.get('queues') or {}).get(lane_id) or {}
-                for e in ([q['current']] if q.get('current') else []) + list(q.get('queue') or []):
-                    if isinstance(e, dict) and e.get('entry_id') == payload.get('entry_id'):
-                        sec_task_id = e.get('item')
-                        break
-        elif operation == 'start' and prog_store is not None:
-            ps = prog_store.read_raw() or {}
-            q = (ps.get('queues') or {}).get(lane_id) or {}
-            if q.get('queue'):
-                head = q['queue'][0]
-                sec_task_id = head.get('item')
-                sec_requested = bool(head.get('security')) or ('security' in [str(l).lower() for l in native_labels])
-        if sec_requested and sec_task_id:
-            with endpoint.held_coordination_lock(area_path, shared=False):
-                latch_sticky_security(area_store, sec_task_id, caller=caller, source='queue', now=now)
-
-    if is_shared_target:
-        if prog_store is None:
-            raise PairingRefusal('Shared lane operation requires a linked program project',
-                                 status=409, code='non_live_link')
-        with endpoint.held_coordination_lock(program_path, shared=False):
-            return _dispatch_op_under_lock(
-                store=prog_store, other_store=area_store, area_store=area_store, program_store=prog_store,
-                operation=operation, payload=payload, caller=caller, is_pm=is_pm, is_area_coord=is_area_coord,
-                caller_area=caller_area or area_id, link_state=link_state, native_labels=native_labels,
-                decision_loader=decision_loader, authority_state=authority_state, operators=operators, now=now,
-            )
-
-    with endpoint.held_coordination_lock(area_path, shared=False):
-        return _dispatch_op_under_lock(
-            store=area_store, other_store=prog_store, area_store=area_store, program_store=prog_store,
-            operation=operation, payload=payload, caller=caller, is_pm=is_pm, is_area_coord=is_area_coord,
-            caller_area=caller_area or area_id, link_state=link_state, native_labels=native_labels,
-            decision_loader=decision_loader, authority_state=authority_state, operators=operators, now=now,
-        )
+    return execute_dispatch_mutation(
+        area_store=area_store,
+        program_store=prog_store,
+        area_id=area_id,
+        program_id=program_id,
+        operation=operation,
+        payload=payload,
+        caller=caller,
+        is_pm=is_pm,
+        is_area_coord=is_area_coord,
+        caller_area=caller_area,
+        link_state=link_state,
+        link_accepted_at=link_accepted_at,
+        native_labels=native_labels,
+        decision_loader=decision_loader,
+        authority_state=authority_state,
+        operators=operators,
+        now=now,
+        area_lock=lambda: endpoint.held_coordination_lock(area_path, shared=False),
+        program_lock=(lambda: endpoint.held_coordination_lock(program_path, shared=False)) if program_path else None,
+    )
 
 
 def _dispatch_op_under_lock(
@@ -1821,6 +1922,7 @@ def _dispatch_op_under_lock(
     is_area_coord,
     caller_area,
     link_state,
+    link_accepted_at=None,
     native_labels,
     decision_loader,
     authority_state,
@@ -1837,15 +1939,16 @@ def _dispatch_op_under_lock(
             store, lane_id=payload['lane_id'], entry=payload['entry'],
             expected_revision=payload['expected_revision'], caller=caller, is_pm=is_pm,
             caller_area=caller_area, area_store=area_store, program_store=program_store,
-            link_state=link_state, native_labels=native_labels, decision_loader=decision_loader,
-            authority_state=authority_state, operators=operators, now=now,
+            link_state=link_state, link_accepted_at=link_accepted_at, native_labels=native_labels,
+            decision_loader=decision_loader, authority_state=authority_state, operators=operators, now=now,
         )
     if operation == 'start':
         return queue_start(
             store, lane_id=payload['lane_id'], expected_revision=payload['expected_revision'],
             caller=caller, is_pm=is_pm, caller_area=caller_area, area_store=area_store,
-            program_store=program_store, link_state=link_state, native_labels=native_labels,
-            decision_loader=decision_loader, authority_state=authority_state, operators=operators, now=now,
+            program_store=program_store, link_state=link_state, link_accepted_at=link_accepted_at,
+            native_labels=native_labels, decision_loader=decision_loader, authority_state=authority_state,
+            operators=operators, now=now,
         )
     if operation == 'complete':
         return queue_complete(
