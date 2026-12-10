@@ -250,6 +250,167 @@ def run_admin_cli(root, *argv, force_inprocess=False):
     return subprocess.CompletedProcess(['admin.py', '--root', str(root), *argv], rc, out.getvalue(), err.getvalue())
 
 
+def _find_inverted_lock_sites(root, *, extra_sources=None):
+    """Static scoped callee-closure scan for deployment->project lock inversions (c7 / o-s1 / s1).
+
+    Closes project-lock takers over same-module and cross-module callees (as lockscan5.py does)
+    so one-line wrappers like `_indirect_project_lock` (Z17i / Z22i) are caught alongside direct
+    calls and local lock-context variables.
+    """
+    import ast
+    mods = {}
+    for p in sorted(Path(root).glob('*.py')):
+        mods[p.stem] = ast.parse(p.read_text(encoding='utf-8'), filename=str(p))
+    if extra_sources:
+        for mod_name, src in extra_sources.items():
+            mods[mod_name] = ast.parse(src, filename=f'{mod_name}.py')
+    p_direct = {'_project_coordination_lock', '_ci_gate_project_lock', 'held_coordination_lock'}
+    d_names = {'deployment_config_lock', 'review_writes_lock'}
+    defs = {}
+    imports = {}
+    for m, t in mods.items():
+        imp = {}
+        for n in ast.walk(t):
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                defs.setdefault((m, n.name), []).append(n)
+            elif isinstance(n, ast.ImportFrom) and n.module in mods:
+                for a in n.names:
+                    imp[a.asname or a.name] = (n.module, a.name)
+            elif isinstance(n, ast.Import):
+                for a in n.names:
+                    if a.name in mods:
+                        imp[a.asname or a.name] = (a.name, None)
+        imports[m] = imp
+
+    def call_name(node):
+        if not isinstance(node, ast.Call):
+            return None
+        if isinstance(node.func, ast.Name):
+            return node.func.id
+        if isinstance(node.func, ast.Attribute):
+            return node.func.attr
+        return None
+
+    def resolve(m, call):
+        f = call.func
+        if isinstance(f, ast.Name):
+            if (m, f.id) in defs:
+                return (m, f.id)
+            tgt = imports[m].get(f.id)
+            if tgt and tgt[1]:
+                return tgt
+        elif isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name):
+            tgt = imports[m].get(f.value.id)
+            if tgt and tgt[1] is None and (tgt[0], f.attr) in defs:
+                return (tgt[0], f.attr)
+        return None
+
+    def mentions_coord_lock(node):
+        return any(
+            isinstance(sub, ast.Constant) and isinstance(sub.value, str)
+            and sub.value.endswith('.coordination.lock')
+            for sub in ast.walk(node)
+        )
+
+    def direct_reason(fn):
+        doc = fn.body[0].value if fn.body and isinstance(fn.body[0], ast.Expr) else None
+        for n in ast.walk(fn):
+            if n is doc:
+                continue
+            if isinstance(n, ast.Call):
+                cname = call_name(n)
+                if cname in p_direct:
+                    return f'calls {cname}'
+                if cname in ('open', 'file_lock', 'flock', 'lockf') and mentions_coord_lock(n):
+                    return f'{cname}(.coordination.lock)'
+        return None
+
+    why = {}
+    for key, fns in defs.items():
+        for fn in fns:
+            reason = direct_reason(fn)
+            if reason:
+                why[key] = reason
+                break
+
+    changed = True
+    while changed:
+        changed = False
+        for key, fns in defs.items():
+            if key in why:
+                continue
+            for fn in fns:
+                for n in ast.walk(fn):
+                    if isinstance(n, ast.Call):
+                        r = resolve(key[0], n)
+                        if r in why and r != key:
+                            why[key] = f'via {r[0]}.{r[1]}'
+                            changed = True
+                            break
+                if key in why:
+                    break
+
+    def is_proj_lock_expr(m, node):
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Call):
+                cname = call_name(sub)
+                if cname in p_direct or cname in ('flock', 'file_lock', 'lockf'):
+                    return True
+                r = resolve(m, sub)
+                if r in why:
+                    return True
+        return mentions_coord_lock(node)
+
+    hits = []
+    for m, t in mods.items():
+        scopes = [n for n in ast.walk(t) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+        scopes.append(t)
+        seen_with = set()
+        for scope_node in scopes:
+            proj_lock_vars = set()
+            for sub in ast.walk(scope_node):
+                if isinstance(sub, ast.Assign) and is_proj_lock_expr(m, sub.value):
+                    for tgt in sub.targets:
+                        if isinstance(tgt, ast.Name):
+                            proj_lock_vars.add(tgt.id)
+
+            def uses_proj_lock_var_as_ctx(node):
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.With):
+                        for item in sub.items:
+                            if isinstance(item.context_expr, ast.Name) and item.context_expr.id in proj_lock_vars:
+                                return True
+                return False
+
+            for node in ast.walk(scope_node):
+                if not isinstance(node, ast.With) or id(node) in seen_with:
+                    continue
+                dep_idx = None
+                for idx, item in enumerate(node.items):
+                    if call_name(item.context_expr) in d_names:
+                        dep_idx = idx
+                        break
+                if dep_idx is None:
+                    continue
+                seen_with.add(id(node))
+                bad = False
+                for earlier in node.items[:dep_idx]:
+                    if mentions_coord_lock(earlier.context_expr) and call_name(earlier.context_expr) not in p_direct:
+                        r = resolve(m, earlier.context_expr) if isinstance(earlier.context_expr, ast.Call) else None
+                        if r not in why:
+                            bad = True
+                for later in node.items[dep_idx + 1:]:
+                    ctx = later.context_expr
+                    if is_proj_lock_expr(m, ctx) or (isinstance(ctx, ast.Name) and ctx.id in proj_lock_vars):
+                        bad = True
+                for stmt in node.body:
+                    if is_proj_lock_expr(m, stmt) or uses_proj_lock_var_as_ctx(stmt):
+                        bad = True
+                if bad:
+                    hits.append(f'{m}.py:{node.lineno}')
+    return sorted(set(hits))
+
+
 class TestReviewCiGateCore(unittest.TestCase):
     """Plan tests 1-6: head match, missing/non-green jobs, skipped release, request-changes, repo/workflow."""
 
@@ -3260,10 +3421,7 @@ class TestReviewCiGateR5(unittest.TestCase):
                     hist = admin.ci_gate_audit_history(root, project='proj')
                     self.assertEqual(len(hist), 200)
                 elif entry_point == 'cli-migrate-audit':
-                    proc = subprocess.run(
-                        [sys.executable, str(ROOT / 'admin.py'), '--root', str(root), 'ci-gate', 'migrate-audit'],
-                        capture_output=True, text=True, timeout=60, cwd=str(ROOT),
-                    )
+                    proc = run_admin_cli(root, 'ci-gate', 'migrate-audit')
                     self.assertEqual(proc.returncode, 0, proc.stderr)
                 else:
                     admin.ci_gate_set(root, 'proj', 'off', OPERATOR)
@@ -3532,86 +3690,13 @@ class TestReviewCiGateR5Posix(unittest.TestCase):
         import threading
         import time
 
-        # (1) Static AST check over admin.py (kills Z17, Z18, Z19, Z22): for EVERY `with` statement
-        # acquiring deployment_config_lock / review_writes_lock, neither a later item in the SAME
-        # `with` header nor any nested statement in its body may acquire a project coordination lock
-        # (direct helper call, raw .coordination.lock open/flock, OR variable holding a project lock).
-        src = (ROOT / 'admin.py').read_text(encoding='utf-8')
-        tree = ast.parse(src, filename='admin.py')
-        inverted_lines = []
-        proj_lock_fns = {'_project_coordination_lock', '_ci_gate_project_lock', 'held_coordination_lock'}
-        dep_lock_fns = {'deployment_config_lock', 'review_writes_lock'}
-
-        def call_name(node):
-            if not isinstance(node, ast.Call):
-                return None
-            if isinstance(node.func, ast.Name):
-                return node.func.id
-            if isinstance(node.func, ast.Attribute):
-                return node.func.attr
-            return None
-
-        def is_dep_lock_call(node):
-            return call_name(node) in dep_lock_fns
-
-        def mentions_coord_lock(node):
-            return any(isinstance(sub, ast.Constant) and sub.value == '.coordination.lock'
-                       for sub in ast.walk(node))
-
-        def has_proj_lock_call(node):
-            for sub in ast.walk(node):
-                if isinstance(sub, ast.Call):
-                    cname = call_name(sub)
-                    if cname in proj_lock_fns or cname in ('flock', 'file_lock', 'lockf'):
-                        return True
-            return mentions_coord_lock(node)
-
-        def check_scope(scope_node):
-            # Collect variable names assigned from a project-lock helper within this function/module scope.
-            proj_lock_vars = set()
-            for sub in ast.walk(scope_node):
-                if isinstance(sub, ast.Assign) and has_proj_lock_call(sub.value):
-                    for tgt in sub.targets:
-                        if isinstance(tgt, ast.Name):
-                            proj_lock_vars.add(tgt.id)
-
-            def uses_proj_lock_var_as_ctx(node):
-                for sub in ast.walk(node):
-                    if isinstance(sub, ast.With):
-                        for item in sub.items:
-                            if isinstance(item.context_expr, ast.Name) and item.context_expr.id in proj_lock_vars:
-                                return True
-                return False
-
-            for node in ast.walk(scope_node):
-                if not isinstance(node, ast.With):
-                    continue
-                dep_idx = None
-                for idx, item in enumerate(node.items):
-                    if is_dep_lock_call(item.context_expr):
-                        dep_idx = idx
-                        break
-                if dep_idx is None:
-                    continue
-                # Any earlier item opening raw .coordination.lock without a lock helper + flock inside body
-                for earlier in node.items[:dep_idx]:
-                    if mentions_coord_lock(earlier.context_expr) and call_name(earlier.context_expr) not in proj_lock_fns:
-                        inverted_lines.append(node.lineno)
-                # Any LATER item in the SAME `with` header acquiring a project lock (kills Z17, Z22, Z19)
-                for later in node.items[dep_idx + 1:]:
-                    ctx = later.context_expr
-                    if has_proj_lock_call(ctx) or (isinstance(ctx, ast.Name) and ctx.id in proj_lock_vars):
-                        inverted_lines.append(node.lineno)
-                # Any nested statement in the body acquiring a project lock (kills Z18, Z19)
-                for stmt in node.body:
-                    if has_proj_lock_call(stmt) or uses_proj_lock_var_as_ctx(stmt):
-                        inverted_lines.append(node.lineno)
-
-        for fn in ast.walk(tree):
-            if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                check_scope(fn)
-        self.assertEqual(inverted_lines, [],
-                         f'c7/o-s1: admin.py still has inverted deployment->project lock sites at lines {inverted_lines}')
+        # (1) Static callee-closed AST check over all top-level *.py modules (kills Z17, Z18, Z19,
+        # Z22, Z17i, Z22i): for EVERY `with` acquiring deployment_config_lock / review_writes_lock,
+        # neither a later item in the same `with` header nor any body statement may reach a project
+        # coordination lock directly, through a callee wrapper, or via a local lock-context variable.
+        inverted_sites = _find_inverted_lock_sites(ROOT)
+        self.assertEqual(inverted_sites, [],
+                         f'c7/o-s1: inverted deployment->project lock sites found: {inverted_sites}')
 
         # (2) Live concurrent race: real admin.adopt_actor racing ci_gate_set on the SAME project
         # must NEVER hit a 10 s DeploymentLockBusy inversion stall!
@@ -4557,6 +4642,523 @@ class TestReviewCiGateR6Posix(unittest.TestCase):
             self.assertIn('other-dir-fsync', events)
             self.assertLess(events.index('other-dir-fsync'), events.index('audit-write'),
                             f'Z30 bug: foreign finalizing dir fsync did not precede cleanup write: {events}')
+
+
+class TestReviewCiGateR7(unittest.TestCase):
+    """Fail-first cross-platform tests for kittrial-5bb.680 r7:
+    - d1-receipt-consumed-early (inv-a): receipt survives acknowledgement root-dir sync failure
+      AND transient policy-read EIO while matching, so directed retry never appends a duplicate;
+    - d1-receipt-bind-operation (inv-a/inv-d): receipt binds (project, actor, at, proposed_doc);
+      another operator's identical set writes its own entry instead of consuming the receipt;
+    - d3-inode-change-is-read-error (inv-b): inode change while opening .ci-gate.json (real
+      regular_file.open_regular and ValueError('... changed while opening')) classifies as
+      read_error (NOT damaged) and refuses --discard preserving the slot;
+    - s1-receipt-and-marker-tests: kills R6D1e, R6D1f, R6D1c, R6D1d;
+    - s1-reservation-and-c7-tests: kills R6D2b, R6D2f, R6D2h, Z17i, Z22i;
+    - ci-windows-red: verifies in-process run_admin_cli('ci-gate', 'migrate-audit')."""
+
+    @staticmethod
+    def _seed_reconciled_receipt_via_foreign_set(td, projects=('proja', 'projb')):
+        """Create a real reconciled receipt for `projb` (required transition by OPERATOR)
+        by failing projb's Phase-2 project-dir sync and letting proja's set finalize it."""
+        import errno
+        from unittest.mock import patch
+        root, projs = init_deployment(td, review_writes=True, projects=projects)
+        real_sync = admin._fsync_dir
+
+        def fail_b_pdir(path):
+            if Path(path).resolve() == projs['projb'].resolve():
+                raise OSError(errno.EIO, 'interrupted project sync')
+            return real_sync(path)
+
+        with patch.object(admin, '_fsync_dir', side_effect=fail_b_pdir):
+            try:
+                admin.ci_gate_set(
+                    root, 'projb', 'required', OPERATOR,
+                    repository=REPO_SLUG, workflow='Build', required_jobs=['unit'],
+                )
+            except ValueError:
+                pass
+        admin.ci_gate_set(
+            root, 'proja', 'required', OPERATOR,
+            repository=REPO_SLUG, workflow='Build', required_jobs=['unit'],
+        )
+        return root, projs
+
+    def test_d1_receipt_preserved_on_ack_sync_failure_and_indeterminate_read(self):
+        """d1-receipt-consumed-early (inv-a):
+        (1) Codexrev surface.py exact fault: fail ONLY the post-delete root-dir sync when clearing
+            B's receipt -> command reports failure, receipt MUST remain present on disk, and the
+            directed retry MUST record [('off', 'required')] (NOT append ('required', 'required'));
+        (2) Unconditional root-dir sync EIO and project-dir sync EIO on B's retry MUST also
+            preserve the receipt so retry records once;
+        (3) Codexrev own_retry.py exact fault: one transient EIO reading B's .ci-gate.json while
+            matching the receipt MUST return an error WITHOUT removing the receipt, and the next
+            retry MUST record [('off', 'required')] once."""
+        import errno
+        import regular_file
+        from unittest.mock import patch
+
+        def set_b(root):
+            return admin.ci_gate_set(
+                root, 'projb', 'required', OPERATOR,
+                repository=REPO_SLUG, workflow='Build', required_jobs=['unit'],
+            )
+
+        def raw_store(root):
+            return json.loads((root / admin.CI_GATE_AUDIT_FILE).read_bytes())
+
+        # (1) Exact surface.py fault: fail _fsync_dir(root) when 'projb' is absent from reconciled
+        with tempfile.TemporaryDirectory() as td:
+            root, projs = self._seed_reconciled_receipt_via_foreign_set(td)
+            self.assertIn('projb', raw_store(root).get('reconciled', {}))
+            real_sync = admin._fsync_dir
+
+            def fail_ack_sync(path):
+                if Path(path).resolve() == root.resolve() and 'projb' not in raw_store(root).get('reconciled', {}):
+                    raise OSError(errno.EIO, 'receipt acknowledgement sync failed')
+                return real_sync(path)
+
+            with patch.object(admin, '_fsync_dir', side_effect=fail_ack_sync):
+                with self.assertRaisesRegex(ValueError, r'rerun to reconcile'):
+                    set_b(root)
+
+            self.assertIn(
+                'projb', raw_store(root).get('reconciled', {}),
+                'd1-receipt-consumed-early bug: receipt was lost when acknowledgement sync failed!',
+            )
+            set_b(root)
+            hist = [(e['previous_mode'], e['mode']) for e in admin.ci_gate_audit_history(root, 'projb')]
+            self.assertEqual(hist, [('off', 'required')],
+                             f'd1-receipt-consumed-early bug: directed retry duplicated transition: {hist}')
+            self.assertNotIn('projb', raw_store(root).get('reconciled', {}))
+
+        # (2) Unconditional root-dir sync EIO on B's retry -> fails BEFORE deleting receipt;
+        #     also project-dir sync EIO on B's retry -> fails BEFORE deleting receipt.
+        for target_kind in ('root', 'pdir'):
+            with self.subTest(sync_fault=target_kind), tempfile.TemporaryDirectory() as td:
+                root, projs = self._seed_reconciled_receipt_via_foreign_set(td)
+                real_sync = admin._fsync_dir
+                target = root if target_kind == 'root' else projs['projb']
+                writes_seen = []
+                real_apw = admin.atomic_private_write
+
+                def trace_apw(path, text):
+                    if Path(path).name == admin.CI_GATE_AUDIT_FILE:
+                        writes_seen.append(path)
+                    return real_apw(path, text)
+
+                def fail_target_sync(path):
+                    if Path(path).resolve() == target.resolve():
+                        raise OSError(errno.EIO, f'{target_kind} sync failed')
+                    return real_sync(path)
+
+                with patch.object(admin, '_fsync_dir', side_effect=fail_target_sync), \
+                        patch.object(admin, 'atomic_private_write', side_effect=trace_apw):
+                    with self.assertRaisesRegex(ValueError, r'rerun to reconcile'):
+                        set_b(root)
+
+                self.assertEqual(writes_seen, [],
+                                 f'd1 bug: audit store was rewritten before pre-delete {target_kind} sync!')
+                self.assertIn('projb', raw_store(root).get('reconciled', {}))
+                set_b(root)
+                hist = [(e['previous_mode'], e['mode']) for e in admin.ci_gate_audit_history(root, 'projb')]
+                self.assertEqual(hist, [('off', 'required')])
+                self.assertNotIn('projb', raw_store(root).get('reconciled', {}))
+
+        # (3) Exact own_retry.py fault: one transient policy-read EIO while matching receipt
+        with tempfile.TemporaryDirectory() as td:
+            root, projs = self._seed_reconciled_receipt_via_foreign_set(td)
+            self.assertIn('projb', raw_store(root).get('reconciled', {}))
+            real_read = regular_file.read_regular_text
+            once = [True]
+
+            def one_read_fault(path, *args, **kwargs):
+                if Path(path).resolve() == (projs['projb'] / admin.CI_GATE_FILE).resolve() and once[0]:
+                    once[0] = False
+                    raise OSError(errno.EIO, 'one temporary read error')
+                return real_read(path, *args, **kwargs)
+
+            with patch.object(regular_file, 'read_regular_text', side_effect=one_read_fault):
+                with self.assertRaisesRegex(ValueError, r'cannot read|storage|retry|reconcile'):
+                    set_b(root)
+
+            self.assertFalse(once[0], 'transient read fault was not exercised')
+            self.assertIn(
+                'projb', raw_store(root).get('reconciled', {}),
+                'd1-receipt-consumed-early bug: transient read error removed the receipt!',
+            )
+            hist_mid = [(e['previous_mode'], e['mode']) for e in admin.ci_gate_audit_history(root, 'projb')]
+            self.assertEqual(hist_mid, [('off', 'required')],
+                             f'd1-receipt-consumed-early bug: transient read error appended duplicate: {hist_mid}')
+
+            # Once storage recovers, directed retry consumes the receipt cleanly with no duplicate
+            set_b(root)
+            hist_after = [(e['previous_mode'], e['mode']) for e in admin.ci_gate_audit_history(root, 'projb')]
+            self.assertEqual(hist_after, [('off', 'required')])
+            self.assertNotIn('projb', raw_store(root).get('reconciled', {}))
+
+    def test_d1_receipt_bound_to_operator_and_operation_identity(self):
+        """d1-receipt-bind-operation (inv-a/inv-d):
+        (1) Reconciled receipt stores original entry's actor and at matching proposed_doc;
+        (2) Another operator's identical set MUST NOT consume the orphaned receipt: it writes
+            its own history entry and updates set_by to the second operator;
+        (3) The original operator's identical retry consumes its own receipt once, and a second
+            identical set by the same operator appends;
+        (4) Receipts missing actor/at or disagreeing with proposed_doc are rejected as damage."""
+        op2 = 'operator-two'
+
+        # (1) & (2) Orphaned receipt from OPERATOR + identical set by op2 -> op2 writes its own entry
+        with tempfile.TemporaryDirectory() as td:
+            root, projs = self._seed_reconciled_receipt_via_foreign_set(td)
+            dep_path = root / 'deployment.private.json'
+            cfg = json.loads(dep_path.read_text(encoding='utf-8'))
+            cfg['operators'] = [OPERATOR, op2]
+            dep_path.write_text(json.dumps(cfg), encoding='utf-8')
+
+            store = json.loads((root / admin.CI_GATE_AUDIT_FILE).read_text(encoding='utf-8'))
+            rec = store['reconciled']['projb']
+            self.assertEqual(rec.get('actor'), OPERATOR, f'receipt missing original actor: {rec}')
+            self.assertEqual(rec.get('at'), rec['proposed_doc']['set_at'],
+                             f'receipt missing/mismatched original at: {rec}')
+            self.assertEqual(rec.get('actor'), rec['proposed_doc']['set_by'])
+
+            out = admin.ci_gate_set(
+                root, 'projb', 'required', op2,
+                repository=REPO_SLUG, workflow='Build', required_jobs=['unit'],
+            )
+            self.assertEqual(out['set_by'], op2,
+                             f'd1-receipt-bind-operation bug: op2 consumed OPERATOR receipt: {out}')
+            self.assertEqual(admin.ci_gate_config(projs['projb'])['set_by'], op2)
+            hist = [(e['actor'], e['previous_mode'], e['mode'])
+                    for e in admin.ci_gate_audit_history(root, 'projb')]
+            self.assertEqual(
+                hist, [(OPERATOR, 'off', 'required'), (op2, 'required', 'required')],
+                f'd1-receipt-bind-operation bug: op2 identical set was swallowed: {hist}',
+            )
+            store_after = json.loads((root / admin.CI_GATE_AUDIT_FILE).read_text(encoding='utf-8'))
+            self.assertNotIn('projb', store_after.get('reconciled', {}))
+
+        # (3) Original operator's identical retry consumes its receipt once; next repeat appends
+        with tempfile.TemporaryDirectory() as td:
+            root, projs = self._seed_reconciled_receipt_via_foreign_set(td)
+            out1 = admin.ci_gate_set(
+                root, 'projb', 'required', OPERATOR,
+                repository=REPO_SLUG, workflow='Build', required_jobs=['unit'],
+            )
+            self.assertEqual(out1['set_by'], OPERATOR)
+            hist1 = [(e['actor'], e['previous_mode'], e['mode'])
+                     for e in admin.ci_gate_audit_history(root, 'projb')]
+            self.assertEqual(hist1, [(OPERATOR, 'off', 'required')])
+            # Second intentional repeat appends
+            admin.ci_gate_set(
+                root, 'projb', 'required', OPERATOR,
+                repository=REPO_SLUG, workflow='Build', required_jobs=['unit'],
+            )
+            hist2 = [(e['actor'], e['previous_mode'], e['mode'])
+                     for e in admin.ci_gate_audit_history(root, 'projb')]
+            self.assertEqual(hist2, [(OPERATOR, 'off', 'required'), (OPERATOR, 'required', 'required')])
+
+        # (4) Reader validation rejects receipts missing actor/at or with cross-field mismatch
+        with tempfile.TemporaryDirectory() as td:
+            root, projs = self._seed_reconciled_receipt_via_foreign_set(td)
+            audit_path = root / admin.CI_GATE_AUDIT_FILE
+            good_store = json.loads(audit_path.read_text(encoding='utf-8'))
+            for label, mutator in (
+                ('missing actor/at', lambda r: {'project': r['project'], 'proposed_doc': r['proposed_doc']}),
+                ('actor mismatch', lambda r: dict(r, actor=op2)),
+                ('at mismatch', lambda r: dict(r, at='2020-01-01T00:00:00Z')),
+            ):
+                bad = json.loads(json.dumps(good_store))
+                bad['reconciled']['projb'] = mutator(bad['reconciled']['projb'])
+                audit_path.write_text(json.dumps(bad), encoding='utf-8')
+                _, _, _, _, damage, read_error, _ = admin._ci_gate_audit_store_read_full(root)
+                self.assertIsNotNone(damage, f'reader accepted invalid receipt ({label})')
+                self.assertIsNone(read_error)
+
+    def test_d3_inode_change_while_opening_classified_as_read_error_and_preserves_slot(self):
+        """d3-inode-change-is-read-error (inv-b):
+        An inode/device change while opening .ci-gate.json (regular_file.py:28-29) MUST classify
+        as read_error (NOT confirmed damage) and refuse resolve-pending --discard preserving the
+        pending slot. Verified alongside absent, valid, malformed, missing-dir, symlink-dir, EIO,
+        and audit-store read."""
+        import errno
+        import regular_file
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td:
+            root, projs = init_deployment(td, review_writes=True, projects=('projb',))
+            pdir = projs['projb']
+            policy = pdir / admin.CI_GATE_FILE
+
+            # Fixture table: absent, missing-dir, symlink-dir (POSIX), malformed, valid, EIO, inode change
+            self.assertEqual(admin._ci_gate_config_inspect(pdir)[1], 'ok')
+            self.assertEqual(admin._ci_gate_config_inspect(pdir.parent / 'uncreated')[1], 'missing_dir')
+            if os.name == 'posix':
+                link = pdir.parent / 'link-projb'
+                link.symlink_to(pdir, target_is_directory=True)
+                self.assertEqual(admin._ci_gate_config_inspect(link)[1], 'symlink_dir')
+            policy.write_text('{}', encoding='utf-8')
+            self.assertEqual(admin._ci_gate_config_inspect(pdir)[1], 'damaged')
+            policy.unlink()
+
+            TestReviewCiGateR6._seed_live_pending_slot(root, pdir, 'projb', finalizing=False)
+            self.assertEqual(admin._ci_gate_config_inspect(pdir)[1], 'ok')
+
+            with patch.object(regular_file, 'read_regular_text', side_effect=OSError(errno.EIO, 'read error')):
+                self.assertEqual(admin._ci_gate_config_inspect(pdir)[1], 'read_error')
+
+            # (a) Exact codexrev inspect_check.py fixture: ValueError('policy changed while opening')
+            real_read = regular_file.read_regular_text
+
+            def changed_policy_read(path, *args, **kwargs):
+                if Path(path).resolve() == policy.resolve():
+                    raise ValueError('policy changed while opening')
+                return real_read(path, *args, **kwargs)
+
+            with patch.object(regular_file, 'read_regular_text', side_effect=changed_policy_read):
+                doc, state = admin._ci_gate_config_inspect(pdir)
+                self.assertEqual(state, 'read_error',
+                                 f'd3 bug: changed-while-opening classified as {state!r} instead of read_error')
+                self.assertEqual(doc['mode'], 'damaged')
+                with self.assertRaisesRegex(ValueError, r'cannot tell whether the transition is live'):
+                    admin.ci_gate_resolve_pending(
+                        root, 'projb', OPERATOR, discard=True, reason='inode race must not discard',
+                    )
+            store = json.loads((root / admin.CI_GATE_AUDIT_FILE).read_text(encoding='utf-8'))
+            self.assertIn('projb', store['pending'], 'd3 bug: --discard dropped slot on inode change!')
+
+            # (b) Real regular_file.open_regular inode change at regular_file.py:28-29 via os.fstat
+            real_fstat = os.fstat
+            policy_ino = os.lstat(policy).st_ino
+            audit_ino = os.lstat(root / admin.CI_GATE_AUDIT_FILE).st_ino
+
+            def changed_ino_fstat(target_ino):
+                def _wrap(fd):
+                    st = real_fstat(fd)
+                    if st.st_ino == target_ino:
+                        vals = list(st)
+                        vals[1] = st.st_ino + 1  # st_ino mismatch vs os.lstat(path)
+                        return os.stat_result(vals)
+                    return st
+                return _wrap
+
+            with patch.object(regular_file.os, 'fstat', side_effect=changed_ino_fstat(policy_ino)):
+                doc_real, state_real = admin._ci_gate_config_inspect(pdir)
+                self.assertEqual(state_real, 'read_error',
+                                 f'd3 bug: real open_regular inode change classified as {state_real!r}')
+                self.assertEqual(doc_real['mode'], 'damaged')
+                with self.assertRaisesRegex(ValueError, r'cannot tell whether the transition is live'):
+                    admin.ci_gate_resolve_pending(
+                        root, 'projb', OPERATOR, discard=True, reason='real inode change',
+                    )
+
+            with patch.object(regular_file.os, 'fstat', side_effect=changed_ino_fstat(audit_ino)):
+                # Audit store read must ALSO treat inode change as read_error (NOT confirmed damage)
+                _, _, _, _, audit_damage, audit_read_err, _ = admin._ci_gate_audit_store_read_full(root)
+                self.assertIsNone(audit_damage,
+                                  f'd3 bug: audit store inode change classified as confirmed damage: {audit_damage}')
+                self.assertIsNotNone(audit_read_err)
+
+            store_after = json.loads((root / admin.CI_GATE_AUDIT_FILE).read_text(encoding='utf-8'))
+            self.assertIn('projb', store_after['pending'])
+
+            # Once transient inode change clears, resolve-pending commits cleanly
+            out = admin.ci_gate_resolve_pending(root, 'projb', OPERATOR, discard=False)
+            self.assertEqual(out['resolution'], 'committed')
+
+    def test_s1_receipt_safety_checks_and_resolve_pending_receipts(self):
+        """s1-receipt-and-marker-tests (inv-a): kills opusrev r6 survivors R6D1e, R6D1f, R6D1c, R6D1d."""
+        op2 = 'operator-two'
+
+        def setup_with_off_receipt(td):
+            root, projs = init_deployment(td, review_writes=True, projects=('proj', 'other'))
+            dep_path = root / 'deployment.private.json'
+            cfg = json.loads(dep_path.read_text(encoding='utf-8'))
+            cfg['operators'] = [OPERATOR, op2]
+            dep_path.write_text(json.dumps(cfg), encoding='utf-8')
+            TestReviewCiGateR6._seed_live_pending_slot(root, projs['other'], 'other', finalizing=True)
+            # Foreign set on proj cleans other's finalizing slot and records a receipt for other -> off
+            admin.ci_gate_set(
+                root, 'proj', 'required', OPERATOR,
+                repository=REPO_SLUG, workflow='Tests', required_jobs=[REQUIRED_JOBS[0]],
+            )
+            store = json.loads((root / admin.CI_GATE_AUDIT_FILE).read_text(encoding='utf-8'))
+            self.assertIn('other', store.get('reconciled', {}))
+            return root, projs
+
+        # R6D1e: receipt for 'off' + out-of-band valid 'required' policy, then identical set 'off' -> MUST write
+        with tempfile.TemporaryDirectory() as td:
+            root, projs = setup_with_off_receipt(td)
+            oob_doc = {
+                'schema_version': 1, 'mode': 'required', 'repository': REPO_SLUG,
+                'workflow': 'Tests', 'required_jobs': [REQUIRED_JOBS[0]],
+                'set_by': 'restored-by-hand', 'set_at': '2026-12-01T00:00:00Z',
+            }
+            (projs['other'] / admin.CI_GATE_FILE).write_text(
+                json.dumps(oob_doc, indent=2, sort_keys=True) + '\n', encoding='utf-8',
+            )
+            self.assertEqual(admin.ci_gate_config(projs['other'])['mode'], 'required')
+            admin.ci_gate_set(root, 'other', 'off', OPERATOR)
+            self.assertEqual(admin.ci_gate_config(projs['other'])['mode'], 'off',
+                             'R6D1e bug: stale receipt swallowed set after out-of-band policy change!')
+            hist = [(e['previous_mode'], e['mode']) for e in admin.ci_gate_audit_history(root, 'other')]
+            self.assertEqual(hist[-1], ('required', 'off'))
+            self.assertEqual(len(hist), 3)
+
+        # R6D1f: receipt for 'off' + different set ('required') -> MUST write
+        with tempfile.TemporaryDirectory() as td:
+            root, projs = setup_with_off_receipt(td)
+            admin.ci_gate_set(
+                root, 'other', 'required', OPERATOR,
+                repository=REPO_SLUG, workflow='Tests', required_jobs=[REQUIRED_JOBS[0]],
+            )
+            self.assertEqual(admin.ci_gate_config(projs['other'])['mode'], 'required',
+                             'R6D1f bug: receipt for off swallowed a different set (required)!')
+            hist = [(e['previous_mode'], e['mode']) for e in admin.ci_gate_audit_history(root, 'other')]
+            self.assertEqual(hist[-1], ('off', 'required'))
+            self.assertEqual(len(hist), 3)
+
+        # R6D1c (commit) and R6D1d (finalize): resolve-pending then original operator's identical retry -> once
+        for finalizing, label in ((False, 'commit-R6D1c'), (True, 'finalize-R6D1d')):
+            with self.subTest(path=label), tempfile.TemporaryDirectory() as td:
+                root, projs = init_deployment(td, review_writes=True, projects=('other',))
+                dep_path = root / 'deployment.private.json'
+                cfg = json.loads(dep_path.read_text(encoding='utf-8'))
+                cfg['operators'] = [OPERATOR, op2]
+                dep_path.write_text(json.dumps(cfg), encoding='utf-8')
+                TestReviewCiGateR6._seed_live_pending_slot(root, projs['other'], 'other', finalizing=finalizing)
+
+                out = admin.ci_gate_resolve_pending(root, 'other', op2, discard=False)
+                self.assertEqual(out['resolution'], 'finalized' if finalizing else 'committed')
+                store_mid = json.loads((root / admin.CI_GATE_AUDIT_FILE).read_text(encoding='utf-8'))
+                self.assertIn('other', store_mid.get('reconciled', {}),
+                              f'{label}: resolve-pending failed to record retry receipt!')
+
+                # Original operator retries identically -> MUST NOT append an extra off->off
+                admin.ci_gate_set(root, 'other', 'off', OPERATOR)
+                hist = [(e['previous_mode'], e['mode']) for e in admin.ci_gate_audit_history(root, 'other')]
+                self.assertEqual(hist, [('off', 'required'), ('required', 'off')],
+                                 f'{label}: original retry duplicated transition after resolve-pending: {hist}')
+                store_after = json.loads((root / admin.CI_GATE_AUDIT_FILE).read_text(encoding='utf-8'))
+                self.assertNotIn('other', store_after.get('reconciled', {}))
+
+    def test_s1_reservation_marker_boundary_broken_store_and_callee_closed_c7(self):
+        """s1-reservation-and-c7-tests (inv-a/inv-b/inv-d): kills opusrev r6 survivors
+        R6D2b (reservation boundary with finalizing marker), R6D2f (foreign loop on broken pre-r6
+        finalizing marker), R6D2h (resolve-pending on broken pre-r6 finalizing marker), and
+        Z17i/Z22i (callee-closed c7 lock-order scan)."""
+        from unittest.mock import patch
+
+        # R6D2b: exact boundary cap where [entry] + plain pending fits, but [entry] + finalizing marker does NOT
+        with tempfile.TemporaryDirectory() as td:
+            root, projs = init_deployment(td, review_writes=True, projects=('proj',))
+            sample_doc = {
+                'schema_version': 1, 'mode': 'required', 'repository': REPO_SLUG,
+                'workflow': 'Tests', 'required_jobs': [REQUIRED_JOBS[0]],
+                'set_by': OPERATOR, 'set_at': '2026-12-10T00:00:00Z',
+            }
+            sample_entry = {
+                'at': sample_doc['set_at'], 'actor': OPERATOR, 'project': 'proj',
+                'previous_mode': 'off', 'mode': 'required', 'repository': REPO_SLUG,
+                'workflow': 'Tests', 'required_jobs': [REQUIRED_JOBS[0]],
+            }
+            plain_bytes = len(json.dumps({
+                'schema_version': 1, 'entries': [sample_entry],
+                'pending': {'proj': {'project': 'proj', 'proposed_doc': sample_doc, 'entry': sample_entry}},
+            }, ensure_ascii=False).encode('utf-8'))
+            finalizing_bytes = len(json.dumps({
+                'schema_version': 1, 'entries': [sample_entry],
+                'pending': {'proj': {'project': 'proj', 'proposed_doc': sample_doc,
+                                     'entry': sample_entry, 'finalizing': True}},
+            }, ensure_ascii=False).encode('utf-8'))
+            boundary_cap = plain_bytes + 4
+            self.assertGreaterEqual(boundary_cap, plain_bytes)
+            self.assertLess(boundary_cap, finalizing_bytes)
+
+            with patch.object(admin, 'CI_GATE_AUDIT_MAX_BYTES', boundary_cap):
+                with self.assertRaisesRegex(ValueError, r'byte|limit|fit|room'):
+                    admin.ci_gate_set(
+                        root, 'proj', 'required', OPERATOR,
+                        repository=REPO_SLUG, workflow='Tests', required_jobs=[REQUIRED_JOBS[0]],
+                    )
+            self.assertEqual(admin.ci_gate_config(projs['proj'])['mode'], 'off',
+                             'R6D2b bug: .ci-gate.json published before refusing at finalizing-marker boundary!')
+            self.assertFalse((root / admin.CI_GATE_AUDIT_FILE).exists(),
+                             'R6D2b bug: audit store written despite finalizing-marker boundary refusal!')
+
+        # R6D2f & R6D2h: pre-r6 finalizing marker whose entry was trimmed away from `entries`
+        op2 = 'operator-two'
+        for path_kind in ('foreign-set-R6D2f', 'resolve-pending-R6D2h'):
+            with self.subTest(path=path_kind), tempfile.TemporaryDirectory() as td:
+                root, projs = init_deployment(td, review_writes=True, projects=('proj', 'other'))
+                dep_path = root / 'deployment.private.json'
+                cfg = json.loads(dep_path.read_text(encoding='utf-8'))
+                cfg['operators'] = [OPERATOR, op2]
+                dep_path.write_text(json.dumps(cfg), encoding='utf-8')
+                _, off_entry = TestReviewCiGateR6._seed_live_pending_slot(
+                    root, projs['other'], 'other', finalizing=True,
+                )
+                # Remove the committed entry while keeping finalizing=True (pre-r6 trimmed store)
+                audit_path = root / admin.CI_GATE_AUDIT_FILE
+                broken = json.loads(audit_path.read_text(encoding='utf-8'))
+                broken['entries'] = [e for e in broken['entries'] if e != off_entry]
+                audit_path.write_text(json.dumps(broken), encoding='utf-8')
+
+                if path_kind == 'foreign-set-R6D2f':
+                    admin.ci_gate_set(
+                        root, 'proj', 'required', OPERATOR,
+                        repository=REPO_SLUG, workflow='Tests', required_jobs=[REQUIRED_JOBS[0]],
+                    )
+                else:
+                    out = admin.ci_gate_resolve_pending(root, 'other', op2, discard=False)
+                    self.assertEqual(out['resolution'], 'committed')
+
+                raw_after = json.loads(audit_path.read_text(encoding='utf-8'))
+                self.assertNotIn('other', raw_after.get('pending', {}))
+                other_stored = [(e['previous_mode'], e['mode'])
+                                for e in raw_after['entries'] if e.get('project') == 'other']
+                self.assertEqual(
+                    other_stored, [('off', 'required'), ('required', 'off')],
+                    f'{path_kind} bug: finalizing marker dropped without committing missing entry: {other_stored}',
+                )
+
+        # Z17i & Z22i (cross-platform): callee-closed c7 scan over all top-level *.py modules
+        self.assertEqual(_find_inverted_lock_sites(ROOT), [])
+        synthetic_wrapper = (
+            'import contextlib\n'
+            '@contextlib.contextmanager\n'
+            'def _indirect_project_lock(pdir, project=None):\n'
+            '    with _project_coordination_lock(pdir, project=project):\n'
+            '        yield\n'
+            'def bad_writer(root, path, project):\n'
+            '    with deployment_config_lock(root), _indirect_project_lock(path, project=project):\n'
+            '        pass\n'
+        )
+        synthetic_hits = _find_inverted_lock_sites(ROOT, extra_sources={'_synthetic_inv': synthetic_wrapper})
+        self.assertEqual(synthetic_hits, ['_synthetic_inv.py:7'],
+                         f'callee-closed c7 scan failed to detect wrapper inversion: {synthetic_hits}')
+
+    def test_ci_windows_inprocess_cli_migrate_audit(self):
+        """ci-windows-red: verify the in-process admin.main() + root_path patch codepath used on
+        Windows by run_admin_cli(root, 'ci-gate', 'migrate-audit')."""
+        with tempfile.TemporaryDirectory() as td:
+            root, projs = init_deployment(td, review_writes=True, projects=('proj',))
+            dep_path = root / 'deployment.private.json'
+            cfg = json.loads(dep_path.read_text(encoding='utf-8'))
+            entries = TestReviewCiGateR5._make_legacy_entries(
+                200, project='proj', pad_len=45, jobs_per_entry=28, pad_char='\u00e9',
+            )
+            cfg[admin.CI_GATE_AUDIT_KEY] = entries
+            cfg['ci_gate_audit_damaged_20261208T100000Z'] = entries + [{'bad': True}]
+            dep_path.write_text(json.dumps(cfg), encoding='utf-8')
+            self.assertGreater(dep_path.stat().st_size, 2 * admin.BOUND_KEYS_ONLY_MAX_BYTES)
+
+            proc = run_admin_cli(root, 'ci-gate', 'migrate-audit', force_inprocess=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            dep_after = json.loads(dep_path.read_text(encoding='utf-8'))
+            self.assertEqual([k for k in dep_after if k.startswith('ci_gate_audit')], [])
+            self.assertEqual(len(list(root.glob(f'{admin.CI_GATE_AUDIT_FILE}.legacy-damaged*'))), 1)
 
 
 if __name__ == '__main__':
