@@ -1062,12 +1062,39 @@ def _escape_hatch_audit_note(audit):
                audit['reason']))
 
 
-def _ensure_escape_hatch_audit_comment(run, issue_id, audit, row=None):
+def _has_escape_hatch_audit_comment(row, note, allowed_authors):
+    return any(
+        c.get('text') == note and c.get('author') in allowed_authors
+        for c in row.get('comments', []) if isinstance(c, dict)
+    )
+
+
+def _ensure_escape_hatch_audit_comment(run, issue_id, audit, row=None, author=None):
     note = _escape_hatch_audit_note(audit)
+    allowed = {audit['operator']}
+    if author is not None:
+        allowed.add(author)
     current = row if row is not None else KIND.shown(run, [issue_id])[0]
-    if not any(c.get('text') == note for c in current.get('comments', []) if isinstance(c, dict)):
+    if not _has_escape_hatch_audit_comment(current, note, allowed):
         run(['comments', 'add', issue_id, note, '--json'])
     return note
+
+
+def _confirm_accept_revision_landed(row, receipt, operation_id, operators=None):
+    if (not isinstance(receipt, dict) or receipt.get('operation') != 'accept'
+            or type(receipt.get('revision')) is not int):
+        return
+    rev_num = receipt['revision']
+    live = KIND.live_row(row, operators or ())[0]
+    landed = KIND.existing_revisions(live).get(rev_num)
+    expected_sha = (receipt.get('acceptance') or {}).get('record_sha256')
+    if (landed is None or landed.get('acceptance_state') != 'accepted'
+            or (expected_sha is not None and landed.get('sha256') != expected_sha)):
+        raise Refusal(
+            'Cannot complete accept operation %s: accepted revision %d has not landed on %s; '
+            're-run the original interface-apply request with the same operation_id to finish it.'
+            % (operation_id, rev_num, row.get('id'))
+        )
 
 
 def apply_native(payload,actor,run,project,operator=False,operators=None,web_coordinator=False,
@@ -1171,19 +1198,57 @@ def reconcile(project,operation_id,actor,reason,disposition,run,issue_id=None,op
         result={'operation_id':operation_id,'status':'complete','id':receipt['id'],
                 'reconciled':False,'transition_complete':plan['status']=='complete'}
     else:
-        result=KIND.reconcile(project,operation_id,actor,reason,disposition,run,issue_id=issue_id,operators=operators)
-        if disposition=='complete' and result.get('status')=='complete':
-            # r6-4: carry staging_escape_audit through reconcile and ensure its native audit
-            # comment is written idempotently on the confirmed anchor.
-            receipt_file=core.receipt_path(Path(project)/'.interface-requests',
-                content_hash({'operation_id':operation_id}),KIND.noun)
-            if receipt_file.exists():
-                rec_doc=core.read_host_json(receipt_file)
-                staging_audit=rec_doc.get('staging_escape_audit')
-                target_id=result.get('id') or issue_id
-                if isinstance(staging_audit,dict) and target_id:
-                    _ensure_escape_hatch_audit_comment(run,target_id,staging_audit)
-                    result['escape_hatch_audit']=dict(staging_audit)
+        receipt_file=core.receipt_path(core.journal_dir(project,KIND.spec.journal),
+            content_hash({'operation_id':operation_id}),KIND.noun)
+        prior_doc=None
+        if receipt_file.exists():
+            try:
+                prior_doc=core.read_host_json(receipt_file)
+            except (OSError,ValueError):
+                prior_doc=None
+        # r8-n2: after a kill between the 'complete' receipt and the native audit comment,
+        # reconcile --disposition complete ensures the author-checked audit comment idempotently.
+        if (disposition=='complete' and isinstance(prior_doc,dict)
+                and prior_doc.get('status')=='complete'
+                and not prior_doc.get('reconciliation')
+                and isinstance(prior_doc.get('staging_escape_audit'),dict)
+                and isinstance(prior_doc['staging_escape_audit'].get('operator'),str)
+                and issue_id is not None and prior_doc.get('id')==issue_id):
+            core.identifier(operation_id)
+            core.identifier(actor)
+            if not isinstance(reason,str) or not reason.strip():
+                raise ValueError('A reconciliation reason is required')
+            if not isinstance(issue_id,str) or not issue_id.strip():
+                raise ValueError('Invalid issue ID')
+            rows=KIND.shown(run,[issue_id])
+            row=rows[0] if len(rows)==1 else None
+            if row is None:
+                raise ValueError('Could not confirm native record %s; refusing to complete an unconfirmed receipt'
+                                 % issue_id)
+            KIND.confirm_anchor(row,operators)
+            _confirm_accept_revision_landed(row,prior_doc,operation_id,operators)
+            staging_audit=prior_doc['staging_escape_audit']
+            note=_escape_hatch_audit_note(staging_audit)
+            had_comment=_has_escape_hatch_audit_comment(row,note,{staging_audit['operator'],actor})
+            _ensure_escape_hatch_audit_comment(run,issue_id,staging_audit,row=row,author=actor)
+            result={'operation_id':operation_id,'status':'complete','reconciled':not had_comment,
+                    'already':had_comment,'id':issue_id,'escape_hatch_audit':dict(staging_audit)}
+        else:
+            def _confirm_interface(row):
+                KIND.confirm_anchor(row,operators)
+                _confirm_accept_revision_landed(row,prior_doc,operation_id,operators)
+            result=core.reconcile(project,operation_id,actor,reason,disposition,run,KIND.spec,
+                                  issue_id=issue_id,confirm=_confirm_interface)
+            if disposition=='complete' and result.get('status')=='complete':
+                # r6-4 / r8-s1: carry staging_escape_audit through reconcile and ensure its
+                # operator-authored native audit comment is written idempotently on the confirmed anchor.
+                if receipt_file.exists():
+                    rec_doc=core.read_host_json(receipt_file)
+                    staging_audit=rec_doc.get('staging_escape_audit')
+                    target_id=result.get('id') or issue_id
+                    if isinstance(staging_audit,dict) and target_id:
+                        _ensure_escape_hatch_audit_comment(run,target_id,staging_audit,author=actor)
+                        result['escape_hatch_audit']=dict(staging_audit)
     if plan is not None and plan['status']!='complete':
         require_breaking_writes(plan['record'])
         old=KIND.parse_acceptance(plan['evidence'])

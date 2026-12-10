@@ -523,6 +523,10 @@ def host_escape_hatch(root, path, operators, row, revisions, target_rev, host_op
         return None
     rev_authors = KIND.revision_authors_on(row)
     options = current_setting(root)
+    try:
+        ownership = owners(path)
+    except (OSError, ValueError):
+        raise DraftRefusal('Session registry is unreadable; refusing JJBP staging escape-hatch acceptance') from None
     bound_by_author = {}
     bound_records = []
     for rev in bound_revs:
@@ -544,9 +548,12 @@ def host_escape_hatch(root, path, operators, row, revisions, target_rev, host_op
                 or data['record_sha256'] != draft['sha256'] or data['actor'] != rev_author
                 or _comment(row, draft, rev_author) != data['comment_id']):
             raise DraftRefusal('Bound JJBP staging provenance in this cycle is invalid')
-        # r6-3: NO coordinator may accept its own staged revision, via hatch OR operator standing.
-        if host_operator == rev_author or host_operator == data['actor']:
-            raise DraftRefusal('A staging coordinator cannot accept its own staged interface revision')
+        # r6-3 + kittrial-5bb.693 (r8-q1): NO coordinator (nor any operator registered to the
+        # same party / principal) may accept its own staged revision, in any setting state.
+        if (same_party(host_operator, rev_author, ownership)
+                or same_party(host_operator, data['actor'], ownership)
+                or ownership.get(host_operator) == data['principal']):
+            raise DraftRefusal('A staging coordinator or same-party operator cannot accept its own staged interface revision')
         bound_by_author.setdefault(rev_author, []).append(rev)
         bound_records.append((rev, rev_author, data))
     target_is_bound = target_rev in bound_revs
@@ -563,14 +570,7 @@ def host_escape_hatch(root, path, operators, row, revisions, target_rev, host_op
     if (target_is_bound and options is not None and options['enabled']
             and options['program'] == program.name):
         try:
-            ownership = owners(path)
-            independent = all(
-                not same_party(host_operator, b_author, ownership)
-                and ownership.get(host_operator) != b_data['principal']
-                for _, b_author, b_data in bound_records
-            )
-            if (independent
-                    and live_binding(options, path, operators)
+            if (live_binding(options, path, operators)
                     and proof(path, options, row, revisions.get(target_rev)) is not None
                     and all(proof(path, options, row, revisions.get(rev)) is not None for rev in bound_revs)):
                 verified = True
