@@ -14710,16 +14710,14 @@ class ApiHandler(BaseHTTPRequestHandler):
         from lanefile import pm_standing
 
         def items_of(project):
-            try:
-                return {i['key']: i for i in self.backend.reference_links(project).get('items') or []
-                        if isinstance(i, dict) and isinstance(i.get('key'), str)}
-            except HttpError:
-                return {}
+            # An unreadable side RAISES: pm_standing.live_link then answers INDETERMINATE, never standalone.
+            return {i['key']: i for i in self.backend.reference_links(project).get('items') or []
+                    if isinstance(i, dict) and isinstance(i.get('key'), str)}
         try:
-            live = pm_standing.live_program_of(project_id, items_of, self.service.standing_people)
-            memberships, users = self.service.standing_people({project_id} | set(live))
+            link = pm_standing.live_link(project_id, items_of, self.service.standing_people)
+            memberships, users = self.service.standing_people({project_id} | set(link.programs))
             return pm_standing.StandingAuthors(users=users, memberships=memberships, project_id=project_id,
-                                               live_programs=live)
+                                               link=link)
         except Exception:  # fail closed: an unreadable state admits no grant author
             return frozenset()
 

@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_http_agents import AgentHarness  # noqa: E402
 from lanefile.grants import PREFIX as GRANT_PREFIX, canonical_grant  # noqa: E402
 from http_service import ApiHandler  # noqa: E402
-from http_service import HttpError  # noqa: E402
+from http_auth import HttpError  # noqa: E402
 
 
 class OpsWriterRoute(AgentHarness):
@@ -128,16 +128,33 @@ class OpsWriterRoute(AgentHarness):
     # Fail-closed sites with error-injection (round 3 R2.4 gaps): each returns 403 and never admits.
     def test_an_unreadable_task_row_admits_nothing(self):
         self.grant(self.ops_task)
-        with mock.patch.object(self.backend.__class__, 'get_task', side_effect=HttpError(500, 'unreadable')):
+        with mock.patch.object(self.backend.__class__, 'get_task', side_effect=HttpError(500, 'unreadable', 'unreadable')):
             self.assertEqual(403, self.post(self.writer_secret, self.ops_task).status)
 
     def test_an_unreadable_author_state_admits_nothing(self):
+        # Real injection: the people read raises inside _ops_grant_admin_actors, which then counts nobody.
+        self._real_author_rule()
         self.grant(self.ops_task)
-        self.patches[0].stop()
-        self.patches[0] = mock.patch.object(ApiHandler, '_ops_grant_admin_actors',
-                                            lambda handler, project_id: frozenset())
-        self.patches[0].start()
-        self.assertEqual(403, self.post(self.writer_secret, self.ops_task).status)
+        with mock.patch.object(self.service, 'standing_people', side_effect=RuntimeError('unreadable')):
+            self.assertEqual(403, self.post(self.writer_secret, self.ops_task).status)
+
+    def test_an_unreadable_link_read_admits_nothing(self):
+        # Real injection: the area's link cannot be read, so the link is INDETERMINATE and the owner's grant does
+        # not count. (Without the injection this owner is also refused, because the area store is not wired on
+        # main; the standalone rule itself is proven in tests/test_j02678_pm_standing.py.)
+        self._real_author_rule()
+        body = GRANT_PREFIX + canonical_grant('grant', self.writer_tuple(), reason='test', actor='alex',
+                                              author=('session', self.alex_user, None),
+                                              written_at='2026-12-10T06:00:00+00:00')
+        self.place(self.ops_task, body, 'alex')
+        with mock.patch.object(self.backend, 'reference_links', side_effect=HttpError(500, 'unreadable', 'x')):
+            self.assertEqual(403, self.post(self.writer_secret, self.ops_task).status)
+
+    def test_an_unreadable_grant_check_admits_nothing(self):
+        # Fail-closed site: lanefile.grants.grant_active raising ValueError keeps CAP_TASKS.
+        self.grant(self.ops_task)
+        with mock.patch('lanefile.grants.grant_active', side_effect=ValueError('unreadable')):
+            self.assertEqual(403, self.post(self.writer_secret, self.ops_task).status)
 
     # The real author rule (Q-R2-1 = kittrial-yncq Q1): the setUp hook is removed for these tests only.
     def _real_author_rule(self):
