@@ -1069,11 +1069,12 @@ def _has_escape_hatch_audit_comment(row, note, allowed_authors):
     )
 
 
-def _ensure_escape_hatch_audit_comment(run, issue_id, audit, row=None, author=None):
+def _ensure_escape_hatch_audit_comment(run, issue_id, audit, row=None, author=None, extra_authors=()):
     note = _escape_hatch_audit_note(audit)
     allowed = {audit['operator']}
     if author is not None:
         allowed.add(author)
+    allowed.update(a for a in extra_authors if isinstance(a, str) and a)
     current = row if row is not None else KIND.shown(run, [issue_id])[0]
     if not _has_escape_hatch_audit_comment(current, note, allowed):
         run(['comments', 'add', issue_id, note, '--json'])
@@ -1082,6 +1083,7 @@ def _ensure_escape_hatch_audit_comment(run, issue_id, audit, row=None, author=No
 
 def _confirm_accept_revision_landed(row, receipt, operation_id, operators=None):
     if (not isinstance(receipt, dict) or receipt.get('operation') != 'accept'
+            or not isinstance(receipt.get('staging_escape_audit'), dict)
             or type(receipt.get('revision')) is not int):
         return
     rev_num = receipt['revision']
@@ -1198,28 +1200,34 @@ def reconcile(project,operation_id,actor,reason,disposition,run,issue_id=None,op
         result={'operation_id':operation_id,'status':'complete','id':receipt['id'],
                 'reconciled':False,'transition_complete':plan['status']=='complete'}
     else:
+        core.identifier(operation_id)
+        core.identifier(actor)
+        if disposition not in ('failed','released','complete'):
+            raise ValueError('Disposition must be failed, released or complete')
+        if not isinstance(reason,str) or not reason.strip():
+            raise ValueError('A reconciliation reason is required')
+        if disposition=='complete' and not issue_id:
+            raise ValueError('A complete disposition requires an explicit --issue-id naming the native record to confirm')
+        if issue_id is not None and disposition!='complete':
+            raise ValueError('An issue ID applies only to a complete disposition')
+        if issue_id is not None and (not isinstance(issue_id,str) or not issue_id.strip()):
+            raise ValueError('Invalid issue ID')
         receipt_file=core.receipt_path(core.journal_dir(project,KIND.spec.journal),
             content_hash({'operation_id':operation_id}),KIND.noun)
-        prior_doc=None
-        if receipt_file.exists():
-            try:
-                prior_doc=core.read_host_json(receipt_file)
-            except (OSError,ValueError):
-                prior_doc=None
-        # r8-n2: after a kill between the 'complete' receipt and the native audit comment,
-        # reconcile --disposition complete ensures the author-checked audit comment idempotently.
-        if (disposition=='complete' and isinstance(prior_doc,dict)
+        if not receipt_file.exists():
+            raise ValueError('No %s operation receipt exists for that operation ID' % KIND.noun)
+        prior_doc=core.read_host_json(receipt_file)
+        if not isinstance(prior_doc,dict) or not isinstance(prior_doc.get('status'),str):
+            raise ValueError('Malformed %s receipt; inspect before reconciling' % KIND.noun)
+        # r8-n2 / r9-n2: after a kill between the 'complete' receipt and the native audit comment,
+        # reconcile --disposition complete ensures the author-checked audit comment idempotently
+        # and persists the repairing actor on the receipt so later reconcilers recognise it.
+        if (disposition=='complete'
                 and prior_doc.get('status')=='complete'
                 and not prior_doc.get('reconciliation')
                 and isinstance(prior_doc.get('staging_escape_audit'),dict)
                 and isinstance(prior_doc['staging_escape_audit'].get('operator'),str)
                 and issue_id is not None and prior_doc.get('id')==issue_id):
-            core.identifier(operation_id)
-            core.identifier(actor)
-            if not isinstance(reason,str) or not reason.strip():
-                raise ValueError('A reconciliation reason is required')
-            if not isinstance(issue_id,str) or not issue_id.strip():
-                raise ValueError('Invalid issue ID')
             rows=KIND.shown(run,[issue_id])
             row=rows[0] if len(rows)==1 else None
             if row is None:
@@ -1229,8 +1237,20 @@ def reconcile(project,operation_id,actor,reason,disposition,run,issue_id=None,op
             _confirm_accept_revision_landed(row,prior_doc,operation_id,operators)
             staging_audit=prior_doc['staging_escape_audit']
             note=_escape_hatch_audit_note(staging_audit)
-            had_comment=_has_escape_hatch_audit_comment(row,note,{staging_audit['operator'],actor})
-            _ensure_escape_hatch_audit_comment(run,issue_id,staging_audit,row=row,author=actor)
+            repaired_by=prior_doc.get('staging_audit_repaired_by')
+            extra_authors=(repaired_by,) if isinstance(repaired_by,str) and repaired_by else ()
+            allowed={staging_audit['operator'],actor,*extra_authors}
+            had_comment=_has_escape_hatch_audit_comment(row,note,allowed)
+            _ensure_escape_hatch_audit_comment(
+                run,issue_id,staging_audit,row=row,author=actor,extra_authors=extra_authors,
+            )
+            if not had_comment or (
+                not extra_authors
+                and not _has_escape_hatch_audit_comment(row,note,{staging_audit['operator']})
+                and _has_escape_hatch_audit_comment(row,note,{actor})
+            ):
+                updated=dict(prior_doc,staging_audit_repaired_by=actor)
+                atomic(receipt_file,updated)
             result={'operation_id':operation_id,'status':'complete','reconciled':not had_comment,
                     'already':had_comment,'id':issue_id,'escape_hatch_audit':dict(staging_audit)}
         else:

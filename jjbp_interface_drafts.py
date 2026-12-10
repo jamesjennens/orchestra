@@ -496,7 +496,7 @@ def host_escape_hatch(root, path, operators, row, revisions, target_rev, host_op
     """
     from interface_records import DraftRefusal, KIND, _eligible_host_operator
     from review_workflow import same_party
-    from sessions import owners
+    from sessions import require_owners
 
     program = Path(path)
     folder = program / JOURNAL
@@ -524,9 +524,9 @@ def host_escape_hatch(root, path, operators, row, revisions, target_rev, host_op
     rev_authors = KIND.revision_authors_on(row)
     options = current_setting(root)
     try:
-        ownership = owners(path)
+        ownership = require_owners(path)
     except (OSError, ValueError):
-        raise DraftRefusal('Session registry is unreadable; refusing JJBP staging escape-hatch acceptance') from None
+        raise DraftRefusal('Session registry is missing or unreadable; refusing JJBP staging escape-hatch acceptance') from None
     bound_by_author = {}
     bound_records = []
     for rev in bound_revs:
