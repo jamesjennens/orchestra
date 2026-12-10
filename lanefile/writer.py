@@ -116,34 +116,35 @@ class Journal:
 
 def lane_file_open(journal, task, port, writer_actor):
     """5.3: return ({coordinator: [event records]}, diagnostics, unreadable). An unreadable journal gives no events."""
-    diagnostics = {"pending-commit": [], "journal-conflict": [], "position-mismatch": [], "comment-missing": [],
-                   "other-task": []}
-    if not journal.directory.exists():
-        return {}, diagnostics, False
-    entries = {}
-    for path in sorted(journal.directory.iterdir()):
-        if not EVENT_NAME.fullmatch(path.name):
-            return {}, diagnostics, True
-        try:
-            entry = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return {}, diagnostics, True
-        if not isinstance(entry, dict) or entry.get("state") not in ("intent", "committed"):
-            return {}, diagnostics, True
-        allowed = COMMITTED_KEYS if entry["state"] == "committed" else ENTRY_KEYS
-        if set(entry) != allowed or not isinstance(entry["payload"], dict) or set(entry["payload"]) != PAYLOAD_KEYS:
-            return {}, diagnostics, True
-        if event_id(entry["payload"]) + ".json" != path.name:
-            return {}, diagnostics, True
-        entries[path.name[:-5]] = entry
+    try:
+        entries = journal.entries()
+    except JournalUnreadable:
+        return {}, _diagnostics(), True
+    if not entries:
+        return {}, _diagnostics(), False
+    by_coordinator, diagnostics = open_events_for_task(entries, task, port.comments(task), writer_actor)
+    return by_coordinator, diagnostics, False
+
+
+def _diagnostics():
+    return {"pending-commit": [], "journal-conflict": [], "position-mismatch": [], "comment-missing": [],
+            "other-task": []}
+
+
+def open_events_for_task(entries, task, comments, writer_actor):
+    """The 5.3 checks for one task over an already-parsed journal (round 4: the journal is read ONCE per request
+    by the routing reader, lanefile/routing.py, and each task is checked here). ``writer_actor`` None counts nothing."""
+    diagnostics = _diagnostics()
     by_coordinator = {}
-    comments = port.comments(task)
     for event, entry in sorted(entries.items()):
         payload = entry["payload"]
         if entry["state"] == "intent":
-            diagnostics["pending-commit"].append(event)
+            if payload.get("task") == task:
+                diagnostics["pending-commit"].append(event)
             continue
-        if payload["task"] != task or payload["writer"] != writer_actor:
+        if payload["task"] != task:
+            continue
+        if writer_actor is None or payload["writer"] != writer_actor:
             diagnostics["other-task"].append(event)
             continue
         match = [c for c in comments if c["comment_id"] == entry["comment_id"]]
@@ -159,5 +160,6 @@ def lane_file_open(journal, task, port, writer_actor):
             continue
         by_coordinator.setdefault(payload["coordinator"], []).append(
             {"event_id": event, "generation": payload["generation"], "registration": payload["registration"],
-             "seq": payload["seq"], "body": payload["body"]})
-    return by_coordinator, diagnostics, False
+             "seq": payload["seq"], "body": payload["body"], "native_order": entry["native_order"],
+             "lane": payload["lane"]})
+    return by_coordinator, diagnostics

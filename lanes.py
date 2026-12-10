@@ -360,8 +360,11 @@ def unreadable_wait_reason(row, task):
 
 def held_task(row, task, actor, now, threshold, review=None, error=None, comment_authority=None,
               operators=None, owners=None, authority_state=None, project=None, journal=None,
-              comment_caller=None):
+              comment_caller=None, lane_file=None):
     """One held task's row: the shared review facts plus the server-computed wait state.
+
+    ``lane_file`` (kittrial-5bb.678 6.4) is the task's ``{coordinator: open event}`` from the page's one lane-file
+    read; the board passes no caller, so it never says ``you`` for a lane-file event.
 
     When an active wait is present, ``declared`` means "not inferred" (covers explicit
     ``lane-state-v1`` records and Source 3 delivery/review-request waits, vs ``inferred``
@@ -397,7 +400,7 @@ def held_task(row, task, actor, now, threshold, review=None, error=None, comment
         move, text, next_actor_value = move_decision(
             state, task, True, pending_items=pending_items, redelivered=redelivered,
             assignee=row.get('assignee'), closed=row.get('status') == 'closed',
-            claimable=row_claimable,
+            claimable=row_claimable, caller=None, waiting_coordinators=lane_file or (),
             comment_pending=assignee_comment_pending(row, response=review.get('last_response'),
                                                      authority=comment_authority, comment_caller=comment_caller),
             # The shared projection carries the newest hand-back block, and when it
@@ -467,6 +470,7 @@ def held_task(row, task, actor, now, threshold, review=None, error=None, comment
             move, text, next_actor_value = move_decision(
                 state, task, True, assignee=row.get('assignee'), closed=row.get('status') == 'closed',
                 plan_wait=plan, followon=review.get('followon'),
+                caller=None, waiting_coordinators=lane_file or (),
             )
     # kittrial-5bb.588 r5: a declared waiting-on-own-job record is the lane's OWN wait, and lane_state alone dates
     # it: the start of its own-job run, the 4 h default and the 24 h cap the writer also enforces. waits.py opens
@@ -635,6 +639,9 @@ def read(rows, actor, registry, args, now=None, operators=None, journal=None, sc
         revert_map, revert_problems = reverts_by_task(rows, operators, journal)
     else:
         revert_map, revert_problems = {}, {}
+    # kittrial-5bb.678 (PLAN-678-r7 5.3, 6.4): one lane-file read for the page.
+    from lanefile.routing import lane_file_waiting
+    lane_file, _lane_file_diag = lane_file_waiting(journal, [r for r in rows if isinstance(r, dict)])
     names = registry_names(registry)
     live_sessions = live_session_actors(registry)
     if extra_live_sessions:
@@ -681,7 +688,8 @@ def read(rows, actor, registry, args, now=None, operators=None, journal=None, sc
             entries.append(held_task(row, task, holder, now, threshold, review=review, error=error,
                                      comment_authority=comment_authority, operators=operators,
                                      owners=(registry or {}).get('owners'), authority_state=authority_state,
-                                     project=project_id, journal=journal, comment_caller=comment_caller))
+                                     project=project_id, journal=journal, comment_caller=comment_caller,
+                                     lane_file=lane_file.get(task)))
         retired = holder_retired(holder, live_sessions=live_sessions, project=project_id,
                                  authority_state=authority_state, operators=operators, now=now)
         if retired:

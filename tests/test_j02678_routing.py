@@ -277,10 +277,12 @@ class CallSites(Project):
                                                   lane_file_waiting={X: {"event_id": "e"}})[0], "coordinator")
 
     def test_http_own_queue_tasks_reads_the_row_field(self):
-        queue = {"items": [{"id": TASK, "status": "open", "assignee": X, "review_state": "none",
+        # The holder is not the named coordinator: without the event it is the holder's own move ("you"); with it,
+        # the coordinator's.
+        queue = {"items": [{"id": TASK, "status": "open", "assignee": "alice/session", "review_state": "none",
                             "open_requests": 0, "lane_file_waiting": {X: {"event_id": "e"}}}]}
-        tasks = http_service.own_queue_tasks(queue, X)["tasks"]
-        self.assertEqual(tasks[0]["whose_move"], "you")
+        tasks = http_service.own_queue_tasks(queue, "alice/session")["tasks"]
+        self.assertEqual((tasks[0]["whose_move"], tasks[0]["next_actor"]), ("coordinator", "coordinator"))
 
 
 # ---------------------------------------------------------------------------------------------- 6.6 / 6.7 wait

@@ -631,7 +631,27 @@ class _InlineWait:
 
     @staticmethod
     def _fingerprinted(row):
-        return {name: row.get(name) for name in _InlineWait.MOVE_FIELDS}
+        # kittrial-5bb.678 6.6: as waiting._fingerprinted, lane_file_event_ids only when non-empty.
+        out = {name: row.get(name) for name in _InlineWait.MOVE_FIELDS}
+        if row.get('lane_file_event_ids'):
+            out['lane_file_event_ids'] = list(row['lane_file_event_ids'])
+        return out
+
+    @staticmethod
+    def _lane_file_ids(waiting, viewer):
+        """lanefile.routing.event_ids_for, inlined: a stand-alone client has no lanefile package."""
+        def holds(assignee, actor):
+            if not isinstance(assignee, str) or not assignee or not isinstance(actor, str) or not actor:
+                return False
+            base = actor.rstrip('/')
+            return bool(base) and (assignee == base or assignee.startswith(base + '/'))
+        if viewer is None or not isinstance(waiting, dict):
+            return []
+        ids = set()
+        for coordinator, event in waiting.items():
+            if (holds(viewer, coordinator) or holds(coordinator, viewer)) and isinstance(event, dict):
+                ids.update(event.get('event_ids') or [event.get('event_id')])
+        return sorted(i for i in ids if isinstance(i, str))
 
     @staticmethod
     def _worker_fingerprinted(row):
@@ -1037,7 +1057,7 @@ class _InlineWait:
         return {name: row.get(name) for name in ('lane', 'actor', 'task', 'raised_on', 'record', 'since')}
 
     @staticmethod
-    def coordinator_view(queue_items, lanes_payload):
+    def coordinator_view(queue_items, lanes_payload, *, lane_file=None, viewer=None):
         lanes = lanes_payload if isinstance(lanes_payload, dict) else {}
         triggers = {name: [] for name in _InlineWait.COORDINATOR_TRIGGERS}
         for item in queue_items or []:
@@ -1077,6 +1097,16 @@ class _InlineWait:
             count = lane.get('empty_wakes_24h')
             if isinstance(count, int) and count >= _InlineWait.EMPTY_WAKE_TRIGGER:
                 triggers['empty-wake'].append(_InlineWait._empty_wake_row(lane))
+        if viewer is not None:
+            for item in queue_items or []:
+                if not isinstance(item, dict) or item.get('status') == 'closed':
+                    continue
+                task = item.get('task') or item.get('id')
+                waiting = (lane_file or {}).get(task) if lane_file is not None else item.get('lane_file_waiting')
+                ids = _InlineWait._lane_file_ids(waiting, viewer)
+                if ids:
+                    triggers['checkpoint-to-coordinator'].append(
+                        dict(_InlineWait.normalize_item(item), lane_file_event_ids=ids))
         grouped = {name: _InlineWait._sorted_rows(rows) for name, rows in triggers.items()}
         flat = [dict(row, trigger=name) for name in _InlineWait.COORDINATOR_TRIGGERS
                 for row in grouped[name]]

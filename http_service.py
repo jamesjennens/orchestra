@@ -3208,13 +3208,17 @@ class InProcessBackend:
             actor = self.service.bind_actor(principal, None)
             queue = self.review_queue(project_id, comment_caller=actor) if comments else self.review_queue(project_id)
             rows = []
+            lane_file = {}
             for item in queue['items']:
                 row = waiting.normalize_item(dict(item, task=item['id']))
                 row['whose_move'], _text, row['next_actor'] = move_decision(
                     row['review_state'], row['task'], claim_limit.actor_holds(row['owner'], actor),
                     pending_items=row['pending_review_items'], redelivered=bool(row['redelivered']),
                     assignee=row['owner'], closed=row['status'] == 'closed', claimable=item['claimable'],
-                    comment_pending=attention_field(item, 'assignee_comment_pending') is True)
+                    comment_pending=attention_field(item, 'assignee_comment_pending') is True,
+                    caller=actor, waiting_coordinators=item.get('lane_file_waiting') or ())
+                if item.get('lane_file_waiting'):
+                    lane_file[row['task']] = item['lane_file_waiting']
                 rows.append(row)
             pointers = waiting.comment_pointers(self._project_rows(project_id), actor) if comments else None
             board_kwargs = {'scope': 'all'}
@@ -3223,7 +3227,7 @@ class InProcessBackend:
             board = self.lanes_read(project_id, principal, ['--idle-minutes', str(idle_minutes),
                                     '--limit', str(LANES_LIMIT_MAX)], actor, **board_kwargs)
             filtered = self.service.filter_coordinator_wait_lanes(project_id, board)
-            view = waiting.coordinator_view(rows, filtered, pointers)
+            view = waiting.coordinator_view(rows, filtered, pointers, lane_file=lane_file, viewer=actor)
             nudge_by_actor = {
                 (row.get('actor') or row.get('lane')): row['nudge']
                 for row in (filtered.get('items') if isinstance(filtered, dict) else None) or []
@@ -3587,7 +3591,7 @@ def attention_field(row, name):
 
 
 def holder_move(status, task_id, assignee, review_state, open_requests, contribution_id,
-                redelivered=None, claimable_value=None, comment_pending=False):
+                redelivered=None, claimable_value=None, comment_pending=False, lane_file_waiting=None):
     """The HOLDER's move reading for a projection row, from the ONE shared decision.
 
     A page shows a task's move for the actor who holds it, and the work row that names
@@ -3601,7 +3605,8 @@ def holder_move(status, task_id, assignee, review_state, open_requests, contribu
     pending = open_requests if type(open_requests) is int and open_requests >= 0 else 0
     return move_decision(review_state, task_id, True, pending_items=pending,
                          redelivered=bool(redelivered), assignee=assignee,
-                         closed=status == 'closed', claimable=claimable_value, comment_pending=comment_pending)
+                         closed=status == 'closed', claimable=claimable_value, comment_pending=comment_pending,
+                         caller=assignee, waiting_coordinators=lane_file_waiting or ())
 
 
 def own_queue_tasks(queue, actor=None):
@@ -3615,7 +3620,8 @@ def own_queue_tasks(queue, actor=None):
         move, move_text, move_role = holder_move(
             row.get('status'), row.get('id'), row.get('assignee'), row.get('review_state'),
             row.get('open_requests'), (row.get('contribution') or {}).get('id'),
-            fields.get('redelivered'), row.get('claimable'), fields.get('assignee_comment_pending') is True)
+            fields.get('redelivered'), row.get('claimable'), fields.get('assignee_comment_pending') is True,
+            row.get('lane_file_waiting'))
         tasks.append({'id':row.get('id'),'title':row.get('title'),'status':row.get('status'),
                       'assignee':row.get('assignee'),'review_state':row.get('review_state'),
                       'contribution_id':(row.get('contribution') or {}).get('id'),
@@ -3750,6 +3756,17 @@ class EndpointBackend:
         return request_hash({'u': principal.user_id, 'c': principal.credential_id or '-',
                              'p': project_id or '-', 'r': route, 't': target or '-',
                              'k': key})
+
+    #: kittrial-5bb.678 r4 (ANSWERS-678-build-r3 Q-R3-3): routes whose stored author is ALWAYS the authenticated
+    #: principal's. A payload ``actor`` is ignored here even if a caller ever let one through.
+    SERVER_ACTOR_ROUTES = frozenset({'tasks.comment'})
+
+    def _run_actor(self, route, payload, principal):
+        """The actor the native write runs as. For SERVER_ACTOR_ROUTES it comes from the principal only, never the
+        request payload; other routes keep a server-bound ``payload['actor']`` (set by bind_actor upstream)."""
+        if route in self.SERVER_ACTOR_ROUTES:
+            return self._actor(principal)
+        return payload.get('actor') or self._actor(principal)
 
     def _actor(self, principal):
         """Canonical actor label for the authenticated principal.
@@ -4512,7 +4529,7 @@ class EndpointBackend:
                     route.startswith('references.') or route.startswith('capabilities.') or route.startswith('interfaces.')):
                 authority['approval_by_another_party'] = True
         try:
-            result = self._run(action, project, payload.get('actor') or self._actor(principal),
+            result = self._run(action, project, self._run_actor(route, payload, principal),
                                args, attachments, operation_id=operation_id,
                                authority=authority, require_authority=capability is not None,
                                route=route)
@@ -12369,7 +12386,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                     comment_pending=attention_field(task, 'assignee_comment_pending') is True,
                     plan_wait=task.get('plan_answer_pending') is True,
                     coordinate=(task.get('next_actor_id') == actor and
-                                self._program_coordinates(ctx.principal, project_id)))
+                                self._program_coordinates(ctx.principal, project_id)),
+                    caller=actor, waiting_coordinators=task.get('lane_file_waiting') or ())
                 if not holds and move != 'you':
                     continue
                 row = dict(task, task=task.get('id'), project=project_id,
@@ -14180,7 +14198,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                                               comment_pending=comment_pending, assignee=task.get('assignee'),
                                               open_items=open_review_rows(task.get('open_review_items')),
                                               open_items_total=task.get('open_review_items_total'),
-                                              respond_route=task_base)
+                                              respond_route=task_base, caller=actor,
+                                              waiting_coordinators=task.get('lane_file_waiting') or ())
                 details['whose_move'], details['next'] = move, move_text
                 if review != 'changes-requested' and not in_progress and not comment_pending:
                     # The task asked for the two fields only where the kind is

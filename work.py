@@ -359,7 +359,7 @@ def _caller_move(state, task, owned, named_reviewer=False, pending_items=0, rede
 def move_decision(state, task, owned, named_reviewer=False, pending_items=0, redelivered=False,
                   assignee=None, closed=False, claimable=None, way_back=None, followon=None,
                   checkpoint_available=True, comment_pending=False, open_items=None, respond_route=None,
-                  open_items_total=None, plan_wait=None, coordinate=False):
+                  open_items_total=None, plan_wait=None, coordinate=False, caller=None, waiting_coordinators=()):
     """THE one whose-move decision (kittrial-5bb.6 review item 2): `(move, next, next_actor)`.
 
     One function gives all three answers, so no reader can be told one mover by
@@ -383,11 +383,20 @@ def move_decision(state, task, owned, named_reviewer=False, pending_items=0, red
     ``way_back`` is the reference the sentence tells the caller to follow, passed through
     to :func:`_caller_move`; it changes no word of the decision (kittrial-5bb.253 review,
     item 4).
+
+    ``waiting_coordinators`` (kittrial-5bb.678, PLAN-678-r7 6.3) are the coordinators with open lane-file events on
+    this task (``lanefile.routing``; a mapping or an iterable of actor ids). On an open task, and unless a follow-on
+    applies, they make the move the coordinator's: ``you`` only when ``caller`` is one of them by
+    ``same_activity_actor``, else ``coordinator``. The default ``()`` leaves every existing answer unchanged.
     """
     if not active_work('closed' if closed else 'open', state, pending_items):
         return ('unknown', 'This task is closed; its review and lifecycle records remain in history.',
                 next_actor(state, assignee, closed, pending_items=pending_items, claimable=claimable))
     applied=isinstance(followon,dict) and followon.get('applies')
+    if waiting_coordinators and not applied and not closed:
+        from lanefile.routing import lane_file_move, names
+        if names(waiting_coordinators):
+            return lane_file_move(task, waiting_coordinators, caller)
     if plan_wait and not applied and not closed and state in (None, 'none'):
         way = way_back or ('history ' + task + ' --recent 10')
         return ('you' if coordinate else 'coordinator',
@@ -413,7 +422,7 @@ def move_decision(state, task, owned, named_reviewer=False, pending_items=0, red
 
 def review_move(state, task, owned, named_reviewer=False, pending_items=0, redelivered=False,
                 way_back=None, followon=None, checkpoint_available=True, comment_pending=False, assignee=None,
-                open_items=None, respond_route=None, open_items_total=None):
+                open_items=None, respond_route=None, open_items_total=None, caller=None, waiting_coordinators=()):
     """`(whose_move, next)`: one plain sentence from the shared move decision.
 
     The public two-answer shape (kittrial-5bb.249), unchanged. The decision it comes
@@ -423,7 +432,8 @@ def review_move(state, task, owned, named_reviewer=False, pending_items=0, redel
                                   way_back=way_back, followon=followon,
                                   checkpoint_available=checkpoint_available, comment_pending=comment_pending,
                                   assignee=assignee, open_items=open_items, respond_route=respond_route,
-                                  open_items_total=open_items_total)
+                                  open_items_total=open_items_total, caller=caller,
+                                  waiting_coordinators=waiting_coordinators)
     return move, text
 
 
@@ -1184,6 +1194,10 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
     from review_workflow import author_key
     from coordination import is_merge_slot
     dep_index=dependency_index(rows)
+    # kittrial-5bb.678 (PLAN-678-r7 5.3, 6.5): the lane-file event journal is read ONCE for the page, and each
+    # task's open events come from the rows already in hand (no per-task comment read).
+    from lanefile import routing as lane_file_routing
+    lane_file,_lane_file_diag=lane_file_routing.lane_file_waiting(journal,[r for r in rows if isinstance(r,dict)])
     malformed_named=[]
     unparseable_count=0
     for row in rows:
@@ -1299,7 +1313,10 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
             # the NAMED reviewer's queue even though they are not its assignee.
             named=[request for request in (review.get('pending_review_requests') or [])
                    if author_key(request.get('reviewer'))==author_key(owner)]
-            if not named and not (a.mine and notices['total']):
+            # 6.5: a row whose open lane-file events name the owner (same_activity_actor) is admitted, as a
+            # named review request is.
+            lane_named=lane_file_routing.admitted_by_lane_file(lane_file.get(row['id']),owner)
+            if not named and not (a.mine and notices['total']) and not lane_named:
                 if a.mine and (state == 'none' or a.attention) and coordinator_allowed(owner):
                     coordinator_candidate = True
                 else:
@@ -1462,7 +1479,8 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
                                           followon=task_followon.get('block') if task_followon else None,
                                           checkpoint_available=provenance_writes, comment_pending=comment_pending,
                                           open_items=review_items_open, plan_wait=plan_wait,
-                                          coordinate=bool(plan_wait and coordinator_allowed(subject)))
+                                          coordinate=bool(plan_wait and coordinator_allowed(subject)),
+                                          caller=subject, waiting_coordinators=lane_file.get(row['id']) or ())
         named = named_move(row, review, role, plan_wait, coordinator, coordinator_allowed)
         if plan_wait is not None and role == 'coordinator':
             named['plan_answer_pending'] = True
@@ -1513,6 +1531,9 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
                       **({'owner_name':owner_name} if owner_name and owner_name!=row_owner else {}),
                       'assignee_comment_pending':comment_pending,
                       'whose_move':move,'next':move_text,
+                      # Additive (kittrial-5bb.678 6.4): the open lane-file events per named coordinator, so every
+                      # later reader of this row (the web routes, the coordinator wait) decides from the same answer.
+                      **({'lane_file_waiting':lane_file[row['id']]} if lane_file.get(row['id']) else {}),
                       # Additive (kittrial-5bb.343): the newest recorded hand-back and
                       # whether it applies, so a reader sees why an unjournalled or
                       # ended record does not move the task. Present only when the
@@ -1576,7 +1597,8 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
                           contribution.get('author'),independent_approval,owners,review_request,
                           review_move(state,row['id'],bool(subject) and actor_holds(row.get('assignee'),subject),
                               named_reviewer=review_request,pending_items=pending_items,
-                              redelivered=redelivered)[1] if comment_pending else move_text)})
+                              redelivered=redelivered,caller=subject,
+                              waiting_coordinators=lane_file.get(row['id']) or ())[1] if comment_pending else move_text)})
         # Additive (kittrial-5bb.210 F0): the void snapshot's per-dimension reason is carried
         # on the row so a reader can say WHY a lifecycle dimension reads the way it does. Kept
         # BESIDE this lane's held state, not instead of it: a voided dimension and a hold are
@@ -1808,7 +1830,7 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                 if parsed.comments_others:
                     from waiting import comment_pointers
                     pointers=comment_pointers(rows,actor)
-                return coordinator_view(queue_payload.get('items') or [],lanes_payload,pointers)
+                return coordinator_view(queue_payload.get('items') or [],lanes_payload,pointers,viewer=actor)
             queue_payload=queue(rows,actor,['--mine','--limit',str(WORK_LIMIT_MAX)],path/'.handoff-requests',
                                 operators=operators,journal=path,reference_attention=False,
                                 verifiers=verifiers,independent_approval=independent_approval,

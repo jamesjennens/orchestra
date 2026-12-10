@@ -250,8 +250,15 @@ def normalize_item(item):
 
 
 def _fingerprinted(row):
-    """The stable subset a fingerprint is taken over; extra reader fields stay out."""
-    return {name: row.get(name) for name in MOVE_FIELDS}
+    """The stable subset a fingerprint is taken over; extra reader fields stay out.
+
+    kittrial-5bb.678 (PLAN-678-r7 6.6): ``lane_file_event_ids`` joins the subset ONLY when non-empty (the
+    OPTIONAL_TRIGGERS rule), so every row without lane-file events keeps the fingerprint it had before, and a new
+    event id changes the named coordinator's fingerprint alone. MOVE_FIELDS is unchanged."""
+    out = {name: row.get(name) for name in MOVE_FIELDS}
+    if row.get('lane_file_event_ids'):
+        out['lane_file_event_ids'] = list(row['lane_file_event_ids'])
+    return out
 
 
 def _worker_fingerprinted(row):
@@ -805,7 +812,7 @@ def comment_pointers(rows, caller):
     return pointers
 
 
-def coordinator_view(queue_items, lanes_payload, comment_pointers=None):
+def coordinator_view(queue_items, lanes_payload, comment_pointers=None, *, lane_file=None, viewer=None):
     """The coordinator form's answer: the four trigger groups plus a fingerprint.
 
     ``queue_items`` are the canonical ``work`` rows of one read (any review state);
@@ -815,6 +822,11 @@ def coordinator_view(queue_items, lanes_payload, comment_pointers=None):
 
     The trigger groups are deliberately kept per trigger: a coordinator can see which
     of the four things woke it, and a test can hold each one to its own rule.
+
+    kittrial-5bb.678 (PLAN-678-r7 6.6): ``viewer`` is the coordinator whose wait this is, and ``lane_file`` is
+    ``{task: {coordinator: open event}}`` (default: each queue item's own ``lane_file_waiting``). Every open task in
+    ``queue_items`` with open events for the viewer adds one ``checkpoint-to-coordinator`` row for that viewer,
+    carrying ``lane_file_event_ids`` -- a task with no held lane row too. ``viewer=None`` adds none (fail closed).
     """
     lanes = lanes_payload if isinstance(lanes_payload, dict) else {}
     triggers = {name: [] for name in COORDINATOR_TRIGGERS}
@@ -857,6 +869,16 @@ def coordinator_view(queue_items, lanes_payload, comment_pointers=None):
             # timer_due flag already carries the rule; the row is its stable identity.
             if isinstance(entry, dict) and entry.get('timer_due'):
                 triggers['timer-due'].append(_timer_row(lane, entry))
+    if viewer is not None:
+        from lanefile.routing import event_ids_for
+        for item in queue_items or []:
+            if not isinstance(item, dict) or item.get('status') == 'closed':
+                continue
+            task = item.get('task') or item.get('id')
+            waiting = (lane_file or {}).get(task) if lane_file is not None else item.get('lane_file_waiting')
+            ids = event_ids_for(waiting, viewer)
+            if ids:
+                triggers['checkpoint-to-coordinator'].append(dict(normalize_item(item), lane_file_event_ids=ids))
     grouped = {name: _sorted_rows(rows) for name, rows in triggers.items()}
     flat = [dict(row, trigger=name) for name in COORDINATOR_TRIGGERS for row in grouped[name]]
     # An empty group of a trigger added after the fingerprint existed (OPTIONAL_TRIGGERS) never
