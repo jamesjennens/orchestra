@@ -248,7 +248,63 @@ def scan_root(requested, entry, uid, trusted_uids, stat_hook):
         listing = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
     finally:
         os.close(fd)
-    return {"root": "/" + "/".join(requested), "status": "ok"}, listing
+    st = os.fstat(listing)
+    return {"root": "/" + "/".join(requested), "status": "ok",
+            "identity": {"dev": st.st_dev, "ino": st.st_ino}}, listing
+
+
+KIT_DISCOVER_CAP = 2000
+DISCOVER_PREFIXES = ("DONE-", "BLOCKED-", "QUESTIONS-", "REPORT-")
+DISCOVER_SUFFIXES = (".bundle", ".sums")
+
+
+def discoverable(path):
+    # PLAN-678-r7 7.2 (kittrial-5bb.678 round 4): the same list as lanefile/events.py discoverable.
+    parts = path.split("/")
+    if len(parts) > 2 or any(not p for p in parts):
+        return False
+    base = parts[-1]
+    if len(parts) == 2 and parts[0] == "out" and base.startswith("REPORT"):
+        return True
+    if base.startswith(DISCOVER_PREFIXES) or base.endswith(DISCOVER_SUFFIXES) or base == "SHA256SUMS":
+        return True
+    return (base.startswith("review-") or base.startswith("PLAN-")) and base.endswith(".md")
+
+
+def discover_root(listing, identity, cap, counter):
+    """7.2: names and metadata only, depth at most 2, no hashing, at most ``cap`` entries examined per account.
+    A subdirectory is opened by its descriptor with O_NOFOLLOW, so a symlinked one is never followed."""
+    entries = []
+    truncated = False
+    for name in sorted(os.listdir(listing)):
+        if counter[0] >= cap:
+            return entries, True
+        counter[0] += 1
+        st = os.stat(name, dir_fd=listing, follow_symlinks=False)
+        if stat.S_ISREG(st.st_mode):
+            if discoverable(name):
+                entries.append({"dir": identity, "path": name, "identity": identity_of(st)})
+            continue
+        if not stat.S_ISDIR(st.st_mode):
+            continue
+        try:
+            sub = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=listing)
+        except OSError:
+            continue
+        try:
+            sub_st = os.fstat(sub)
+            sub_identity = {"dev": sub_st.st_dev, "ino": sub_st.st_ino}
+            for child in sorted(os.listdir(sub)):
+                if counter[0] >= cap:
+                    return entries, True
+                counter[0] += 1
+                cst = os.stat(child, dir_fd=sub, follow_symlinks=False)
+                path = name + "/" + child
+                if stat.S_ISREG(cst.st_mode) and discoverable(path):
+                    entries.append({"dir": sub_identity, "path": path, "identity": identity_of(cst)})
+        finally:
+            os.close(sub)
+    return entries, truncated
 
 
 KIT_FILE_CAP_BYTES = 1 << 30
@@ -414,8 +470,12 @@ def main(stdin_bytes, *, uid=None, account=None, trusted_uids=(0,),
     scans = request.get("scan", [])
     if not isinstance(scans, list):
         return {"error": "unreadable", "detail": "malformed"}
+    discovers = request.get("discover", [])
+    if not isinstance(discovers, list):
+        return {"error": "unreadable", "detail": "malformed"}
     try:
         requested = [validate_components(s.get("root")) for s in scans]
+        discover_roots = [validate_components(d.get("root")) for d in discovers]
     except (Malformed, AttributeError):
         return {"error": "unreadable", "detail": "malformed"}
     try:
@@ -454,9 +514,31 @@ def main(stdin_bytes, *, uid=None, account=None, trusted_uids=(0,),
             finally:
                 os.close(listing)
         out.append(reply)
-    return {"status": "ok", "roots": out,
+    discover_cap = min(_tighter(request.get("discover_cap"), KIT_DISCOVER_CAP), KIT_DISCOVER_CAP)
+    counter = [0]
+    found = []
+    for root in discover_roots:
+        entry = lookup_ok(root, entries)
+        if entry is None:
+            return {"error": "unreadable", "detail": "boundary"}
+        try:
+            reply, listing = scan_root(root, entry, uid, trusted_uids, stat_hook)
+        except Link:
+            return {"error": "unreadable", "detail": "link"}
+        except (Boundary, OSError):
+            return {"error": "unreadable", "detail": "boundary"}
+        if listing is not None:
+            try:
+                reply["entries"], reply["truncated"] = discover_root(listing, reply["identity"], discover_cap, counter)
+            except OSError:
+                return {"error": "unreadable", "detail": "boundary"}
+            finally:
+                os.close(listing)
+        found.append(reply)
+    return {"status": "ok", "roots": out, "discover": found,
             "effective": {"file_cap_bytes": file_cap, "file_deadline_s": file_seconds,
-                          "account_deadline_s": account_seconds, "account_bytes": share}}
+                          "account_deadline_s": account_seconds, "account_bytes": share,
+                          "discover_cap": discover_cap}}
 
 
 def _tighter(requested, kit):

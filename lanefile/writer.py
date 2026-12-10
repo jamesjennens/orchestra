@@ -69,6 +69,29 @@ class Journal:
         self._write_atomic(path, json.dumps(entry, sort_keys=True).encode("utf-8"))
         return event
 
+    def entries(self):
+        """Every journal entry as {event_id: entry}, with the 5.3 shape checks. Any damage raises JournalUnreadable
+        (round 4: used to rebuild the watcher's state and its next seq on start, 7.5 and 7.7)."""
+        if not self.directory.exists():
+            return {}
+        out = {}
+        for path in sorted(self.directory.iterdir()):
+            if not EVENT_NAME.fullmatch(path.name):
+                raise JournalUnreadable("unexpected file in the journal")
+            try:
+                entry = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as error:
+                raise JournalUnreadable("unreadable entry") from error
+            if not isinstance(entry, dict) or entry.get("state") not in ("intent", "committed"):
+                raise JournalUnreadable("entry state")
+            allowed = COMMITTED_KEYS if entry["state"] == "committed" else ENTRY_KEYS
+            if set(entry) != allowed or not isinstance(entry["payload"], dict) or set(entry["payload"]) != PAYLOAD_KEYS:
+                raise JournalUnreadable("entry shape")
+            if event_id(entry["payload"]) + ".json" != path.name:
+                raise JournalUnreadable("entry name is not its payload hash")
+            out[path.name[:-5]] = entry
+        return out
+
     def read_entry(self, event):
         return json.loads(self._path(event).read_text(encoding="utf-8"))
 
