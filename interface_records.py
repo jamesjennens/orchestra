@@ -277,13 +277,15 @@ def acceptance_rules(record, acceptance, run):
 def _receipt_metadata(prior):
     extra = {}
     if isinstance(prior, dict):
-        for key in ('staging_provenance_verified', 'staging_escape_audit'):
+        for key in ('staging_provenance_verified', 'staging_accept_route', 'staging_escape_audit'):
             if key in prior:
                 extra[key] = prior[key]
     ctx = _CONTEXT.get()
     if ctx is not None:
         if ctx.staging_provenance_verified:
             extra['staging_provenance_verified'] = True
+        if ctx.staging_accept_route is not None and 'staging_accept_route' not in extra:
+            extra['staging_accept_route'] = ctx.staging_accept_route
         if ctx.staging_escape_audit is not None and 'staging_escape_audit' not in extra:
             extra['staging_escape_audit'] = dict(ctx.staging_escape_audit)
     return extra
@@ -441,6 +443,7 @@ class ProgramContext:
         self.host_escape_hatch = None
         self.escape_reason = None
         self.staging_provenance_verified = False
+        self.staging_accept_route = None
         self.staging_escape_audit = None
 
     def rows(self, project):
@@ -739,6 +742,7 @@ class ProgramContext:
             row = KIND.live_row(row, self.operators)[0]
             existing = KIND.existing_revisions(row)
             self.staging_provenance_verified = False
+            self.staging_accept_route = None
             self.staging_escape_audit = None
             target_rev = revision or record['revision']
             draft_target = (target_rev - 1
@@ -750,6 +754,7 @@ class ProgramContext:
                     raise Refusal('Verified JJBP staging provenance and current staging authority are required to accept this draft')
                 if lineage is True:
                     self.staging_provenance_verified = True
+                    self.staging_accept_route = 'web'
             rev_authors = KIND.revision_authors_on(row)
             accepted_before = [rev for rev, rec in existing.items()
                                if rec.get('acceptance_state') in ('accepted', 'superseded') and rev < draft_target]
@@ -761,34 +766,37 @@ class ProgramContext:
                     if rev_authors.get(rev) != named_actor or named_area != record['owner_project']:
                         raise Refusal('Stored draft attribution does not match its native author and defining area')
                     attributed.append(named_actor)
+            cycle_staging = None
+            if self.host_escape_hatch is not None and _eligible_host_operator(self.host_operator, self.operators):
+                # r6-3: inspect bound revisions in (floor, draft_target] BEFORE proposer_holds so
+                # self-acceptance is blocked and every bound-cycle operator accept is audited.
+                cycle_staging = self.host_escape_hatch(row, existing, draft_target, self.host_operator)
             authors = KIND.draft_authors_for(row, draft_target, existing)
-            escape_bound = set()
-            escape_verified = True
-            used_escape = False
             def holds(author):
-                nonlocal escape_verified, used_escape
                 result = self.web_draft_proof(row, existing, author) if self.web_draft_proof is not None else None
                 if result is False:
                     raise Refusal('Verified JJBP staging provenance and current staging authority are required to accept this draft')
                 if result is not None:
                     if result is True:
                         self.staging_provenance_verified = True
+                        self.staging_accept_route = 'web'
                     return result
                 if self.proposer_holds(author, record['owner_project']):
                     return True
-                if self.host_escape_hatch is not None and _eligible_host_operator(self.host_operator, self.operators):
-                    hatch = self.host_escape_hatch(row, existing, draft_target, author)
-                    if hatch is not None:
-                        used_escape = True
-                        escape_bound.update(hatch['bound_revisions'])
-                        if not hatch['verified']:
-                            escape_verified = False
+                if cycle_staging is not None and cycle_staging['hatch_eligible_target']:
+                    authored = [rev for rev in sorted(existing)
+                                if floor < rev <= draft_target
+                                and (existing.get(rev) or {}).get('acceptance_state') == 'draft'
+                                and rev_authors.get(rev) == author]
+                    bound_for_author = set(cycle_staging['bound_by_author'].get(author) or ())
+                    if authored and all(rev in bound_for_author for rev in authored):
                         return True
                 return False
             if not authors or not all(holds(author) for author in authors):
                 raise Refusal('The stored draft proposer no longer coordinates its defining area')
-            if used_escape:
-                if escape_verified:
+            if cycle_staging is not None:
+                self.staging_accept_route = 'operator'
+                if cycle_staging['verified']:
                     self.staging_provenance_verified = True
                 reason = self.escape_reason or 'operator escape-hatch acceptance of bound JJBP staging draft'
                 self.staging_escape_audit = {
@@ -799,9 +807,9 @@ class ProgramContext:
                     'target': row['id'],
                     'target_revision': draft_target,
                     'revision': draft_target + 1,
-                    'bound_revisions': sorted(escape_bound),
+                    'bound_revisions': list(cycle_staging['bound_revisions']),
                     'reason': reason,
-                    'verified_staging_provenance': bool(escape_verified),
+                    'verified_staging_provenance': bool(cycle_staging['verified']),
                 }
             if any(not _eligible_host_operator(named_actor, self.operators) for named_actor in attributed):
                 raise Refusal('Stored draft attribution requires an eligible configured host operator')
@@ -1038,6 +1046,21 @@ def resume_transition(path,plan,run,operators):
 _core_apply=apply_native
 
 
+def _escape_hatch_audit_note(audit):
+    return ('JJBP staging escape-hatch acceptance by %s: revision %d (target %s %s rev %d, bound %s): %s'
+            % (audit['operator'], audit['revision'], audit['target'], audit['key'],
+               audit['target_revision'], ','.join(str(r) for r in audit['bound_revisions']),
+               audit['reason']))
+
+
+def _ensure_escape_hatch_audit_comment(run, issue_id, audit, row=None):
+    note = _escape_hatch_audit_note(audit)
+    current = row if row is not None else KIND.shown(run, [issue_id])[0]
+    if not any(c.get('text') == note for c in current.get('comments', []) if isinstance(c, dict)):
+        run(['comments', 'add', issue_id, note, '--json'])
+    return note
+
+
 def apply_native(payload,actor,run,project,operator=False,operators=None,web_coordinator=False,
                  party_check=None,web_service=False,draft_hooks=None):
     result=_core_apply(payload,actor,run,project,operator=operator,operators=operators,
@@ -1047,12 +1070,7 @@ def apply_native(payload,actor,run,project,operator=False,operators=None,web_coo
     ctx=_CONTEXT.get()
     if ctx is not None and ctx.staging_escape_audit is not None and payload['operation']=='accept':
         audit=ctx.staging_escape_audit
-        note=('JJBP staging escape-hatch acceptance by %s: revision %d (target %s %s rev %d, bound %s): %s'
-              % (audit['operator'],audit['revision'],audit['target'],audit['key'],
-                 audit['target_revision'],','.join(str(r) for r in audit['bound_revisions']),
-                 audit['reason']))
-        if not any(c.get('text')==note and c.get('author')==actor for c in row.get('comments',[]) if isinstance(c,dict)):
-            run(['comments','add',result['native_id'],note,'--json'])
+        _ensure_escape_hatch_audit_comment(run,result['native_id'],audit,row=row)
         result['escape_hatch_audit']=dict(audit)
     record=KIND.existing_revisions(KIND.live_row(row,operators or ())[0]).get(result['revision'])
     if record is not None:
@@ -1145,6 +1163,18 @@ def reconcile(project,operation_id,actor,reason,disposition,run,issue_id=None,op
                 'reconciled':False,'transition_complete':plan['status']=='complete'}
     else:
         result=KIND.reconcile(project,operation_id,actor,reason,disposition,run,issue_id=issue_id,operators=operators)
+        if disposition=='complete' and result.get('status')=='complete':
+            # r6-4: carry staging_escape_audit through reconcile and ensure its native audit
+            # comment is written idempotently on the confirmed anchor.
+            receipt_file=core.receipt_path(Path(project)/'.interface-requests',
+                content_hash({'operation_id':operation_id}),KIND.noun)
+            if receipt_file.exists():
+                rec_doc=core.read_host_json(receipt_file)
+                staging_audit=rec_doc.get('staging_escape_audit')
+                target_id=result.get('id') or issue_id
+                if isinstance(staging_audit,dict) and target_id:
+                    _ensure_escape_hatch_audit_comment(run,target_id,staging_audit)
+                    result['escape_hatch_audit']=dict(staging_audit)
     if plan is not None and plan['status']!='complete':
         require_breaking_writes(plan['record'])
         old=KIND.parse_acceptance(plan['evidence'])

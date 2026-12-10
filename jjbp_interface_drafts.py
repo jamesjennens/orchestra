@@ -334,8 +334,9 @@ def _journal_present(folder):
 
 
 def _last_verified_staging_acceptance(path, row, revisions, operators, target):
-    """Highest revision < target accepted through the operator route with verified staging provenance."""
-    from interface_records import KIND
+    """Highest revision < target accepted through the operator route (admin.py interface-apply)
+    with verified staging provenance (r6-1 / ruling kittrial-ci2j)."""
+    from interface_records import KIND, _eligible_host_operator
     import keyed_records as core
 
     journal = Path(path) / KIND.journal
@@ -363,6 +364,8 @@ def _last_verified_staging_acceptance(path, row, revisions, operators, target):
             continue
         if (receipt.get('operation') != 'accept' or receipt.get('status') != 'complete'
                 or receipt.get('staging_provenance_verified') is not True
+                or receipt.get('staging_accept_route') != 'operator'
+                or not _eligible_host_operator(receipt.get('actor'), operators)
                 or receipt.get('id') != row.get('id')):
             continue
         rev = receipt.get('revision')
@@ -374,7 +377,10 @@ def _last_verified_staging_acceptance(path, row, revisions, operators, target):
         accepted_sha = (receipt.get('acceptance') or {}).get('record_sha256')
         evidence = live_acceptances.get(rev)
         if (accepted_sha == rec['sha256'] and evidence is not None
-                and evidence.get('record_sha256') == rec['sha256'] and rev > verified):
+                and evidence.get('record_sha256') == rec['sha256']
+                and evidence.get('operator') == receipt.get('actor')
+                and _eligible_host_operator(evidence.get('operator'), operators)
+                and rev > verified):
             verified = rev
     return verified
 
@@ -438,11 +444,16 @@ def web_draft_lineage(root, path, operators, state, payload, acceptor, user_id, 
     target = payload.get('revision')
     if not isinstance(target, int) or isinstance(target, bool) or target < 1:
         return False
-    floor = _last_verified_staging_acceptance(path, row, revisions, operators, target)
+    # opusrev NOTE 4: check for any bindings in 1..target via cheap lstat FIRST so never-staged
+    # lineages perform zero .interface-requests journal scans.
     try:
-        bound_revs = _staged_revisions_in_scope(path, row, floor, target)
+        all_bound = _staged_revisions_in_scope(path, row, 0, target)
     except (OSError, ValueError):
         return False
+    if not all_bound:
+        return None
+    floor = _last_verified_staging_acceptance(path, row, revisions, operators, target)
+    bound_revs = [rev for rev in all_bound if rev > floor]
     if not bound_revs:
         return None
     options = current_setting(root)
@@ -467,52 +478,110 @@ def web_draft_author(root, path, operators, state, payload, acceptor, user_id, r
     return entry is not None and entry['actor'] == author
 
 
-def host_escape_hatch(root, path, operators, row, revisions, target_rev, author):
-    """Authorize a bound staged author when a configured host operator accepts via interface-apply."""
-    from interface_records import KIND
+def host_escape_hatch(root, path, operators, row, revisions, target_rev, host_operator):
+    """Inspect all bound staging revisions in the current draft cycle for an `admin.py interface-apply`
+    accept (r6-2 / r6-3 / NOTE 1).
+
+    - Returns ``None`` when the provenance directory is genuinely absent or no revision in
+      ``(floor, target_rev]`` carries a binding.
+    - Refuses any invalid/unreadable provenance directory or invalid binding (including a bad MAC
+      when the staging setting names this program and author).
+    - Refuses any coordinator accepting its OWN staged revision (whether through the hatch or after
+      being added to ``operators``; r6-3).
+    - Computes ``hatch_eligible_target`` (True ONLY for a BOUND target or a ruled Case C
+      operator-authored superseding draft, NEVER an unbound successor by a web author with standing; r6-2).
+    - Computes ``verified`` (True ONLY when the route is enabled for this program, ``target_rev`` is
+      bound, every bound revision verifies against live binding + MAC, AND ``host_operator`` is an
+      independent party from every bound revision's actor/principal; NOTE 1).
+    """
+    from interface_records import DraftRefusal, KIND, _eligible_host_operator
+    from review_workflow import same_party
+    from sessions import owners
 
     program = Path(path)
     folder = program / JOURNAL
     try:
-        _private(folder, directory=True)
+        present = _journal_present(folder)
     except (OSError, ValueError):
+        raise DraftRefusal('JJBP staging provenance directory is invalid or unreadable') from None
+    if not present:
         return None
     accepted_before = [rev for rev, rec in revisions.items()
                        if rec.get('acceptance_state') in ('accepted', 'superseded') and rev < target_rev]
     floor = max(accepted_before) if accepted_before else 0
-    rev_authors = KIND.revision_authors_on(row)
-    authored = [rev for rev in sorted(revisions)
-                if floor < rev <= target_rev
-                and (revisions.get(rev) or {}).get('acceptance_state') == 'draft'
-                and rev_authors.get(rev) == author]
-    if not authored:
+    bound_revs = []
+    for rev in range(floor + 1, target_rev + 1):
+        binding_path = folder / _file_name(program.name, row['id'], rev)
+        try:
+            binding_path.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            raise DraftRefusal('JJBP staging provenance binding is unreadable') from None
+        bound_revs.append(rev)
+    if not bound_revs:
         return None
+    rev_authors = KIND.revision_authors_on(row)
     options = current_setting(root)
-    secret = (options['proof_secret']
-              if (options is not None and options['program'] == program.name and options['coordinator'] == author)
-              else None)
-    for rev in authored:
-        draft = revisions[rev]
+    bound_by_author = {}
+    bound_records = []
+    for rev in bound_revs:
+        draft = revisions.get(rev)
+        rev_author = rev_authors.get(rev)
+        if draft is None or draft.get('acceptance_state') != 'draft' or not rev_author:
+            raise DraftRefusal('Bound JJBP staging provenance in this cycle is invalid')
+        secret = (options['proof_secret']
+                  if (options is not None and options['program'] == program.name
+                      and options['coordinator'] == rev_author)
+                  else None)
         binding_path = folder / _file_name(program.name, row['id'], rev)
         try:
             data = _load(binding_path, secret, program.name)
         except (OSError, ValueError, TypeError, RecursionError):
-            return None
+            raise DraftRefusal('Bound JJBP staging provenance in this cycle is invalid') from None
         if (data is None or data['status'] != 'complete' or data['id'] != row['id']
                 or data['key'] != draft['key'] or data['revision'] != rev
-                or data['record_sha256'] != draft['sha256'] or data['actor'] != author
-                or _comment(row, draft, author) != data['comment_id']):
-            return None
+                or data['record_sha256'] != draft['sha256'] or data['actor'] != rev_author
+                or _comment(row, draft, rev_author) != data['comment_id']):
+            raise DraftRefusal('Bound JJBP staging provenance in this cycle is invalid')
+        # r6-3: NO coordinator may accept its own staged revision, via hatch OR operator standing.
+        if host_operator == rev_author or host_operator == data['actor']:
+            raise DraftRefusal('A staging coordinator cannot accept its own staged interface revision')
+        bound_by_author.setdefault(rev_author, []).append(rev)
+        bound_records.append((rev, rev_author, data))
+    target_is_bound = target_rev in bound_revs
+    target_author = rev_authors.get(target_rev)
+    target_rec = revisions.get(target_rev) or {}
+    # r6-2: hatch applies ONLY to a bound target or a ruled Case C operator-authored supersession.
+    target_is_case_c = (
+        not target_is_bound
+        and _eligible_host_operator(target_author, operators)
+        and 'attribution' in target_rec
+    )
+    hatch_eligible_target = target_is_bound or target_is_case_c
     verified = False
-    if options is not None and options['enabled'] and options['program'] == program.name:
+    if (target_is_bound and options is not None and options['enabled']
+            and options['program'] == program.name):
         try:
-            if (live_binding(options, path, operators)
+            ownership = owners(path)
+            independent = all(
+                not same_party(host_operator, b_author, ownership)
+                and ownership.get(host_operator) != b_data['principal']
+                for _, b_author, b_data in bound_records
+            )
+            if (independent
+                    and live_binding(options, path, operators)
                     and proof(path, options, row, revisions.get(target_rev)) is not None
-                    and all(proof(path, options, row, revisions.get(rev)) is not None for rev in authored)):
+                    and all(proof(path, options, row, revisions.get(rev)) is not None for rev in bound_revs)):
                 verified = True
         except (OSError, ValueError):
             verified = False
-    return {'bound_revisions': authored, 'verified': verified}
+    return {
+        'bound_revisions': sorted(bound_revs),
+        'bound_by_author': bound_by_author,
+        'hatch_eligible_target': hatch_eligible_target,
+        'verified': verified,
+    }
 
 
 def origin_for_view(path, options, row, view, operators):

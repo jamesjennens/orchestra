@@ -610,9 +610,12 @@ def apply_native(payload, actor, run, project, spec, operator=False, operators=N
     if prior is None or prior.get('status') != 'complete' or created:
         # A pending receipt is written only immediately before a real native write,
         # so every refusal above reserves nothing.
-        atomic(receipt, {'sha256': digest, 'status': 'pending', 'actor': actor, 'id': task,
-                         'created': created, 'operation': payload['operation'], 'revision': revision,
-                         **spec.receipt_metadata(spec.read_receipt(receipt) if created else prior)})
+        pending_doc = {'sha256': digest, 'status': 'pending', 'actor': actor, 'id': task,
+                       'created': created, 'operation': payload['operation'], 'revision': revision,
+                       **spec.receipt_metadata(spec.read_receipt(receipt) if created else prior)}
+        if bound is not None:
+            pending_doc['acceptance'] = bound
+        atomic(receipt, pending_doc)
     if draft_hooks is not None:
         begin_draft, complete_draft = draft_hooks
         draft_binding = begin_draft(row, record, actor, revision in existing)
@@ -744,7 +747,8 @@ def reconcile(project, operation_id, actor, reason, disposition, run, spec, issu
                  'completed_from': 'native', 'issue': {'id': issue_id, 'title': row.get('title')}}
         updated = {'sha256': prior.get('sha256'), 'status': 'complete', 'actor': prior.get('actor') or actor,
                    'id': issue_id, 'reconciliation': audit}
-        for name in ('operation', 'revision', 'created', 'acceptance'):
+        for name in ('operation', 'revision', 'created', 'acceptance',
+                     'staging_escape_audit', 'staging_provenance_verified', 'staging_accept_route'):
             if name in prior:
                 updated[name] = prior[name]
         atomic(receipt, updated)

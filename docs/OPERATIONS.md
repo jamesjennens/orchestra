@@ -3767,20 +3767,32 @@ Existing drafts stay readable. Whenever the staging setting does not name this
 program and enabled coordinator (absent, disabled, re-pointed coordinator, or
 re-pointed program), the lineage decision is made once per target independently
 of author type over `(V, target]`, where `V` is the most recent revision
-accepted through the operator route with verified staging provenance (or
-revisions `1..target` when no such `V` exists): any retained binding in scope,
-or any invalid or symlinked `.interface-ssh-provenance` directory, blocks web
-acceptance for that target. Once a staged revision has been accepted through the
-operator route with verified staging provenance, later web-only cycles after `V`
-are no longer blocked by the earlier binding. After a rollback or configuration
-change, a configured host operator (listed in `deployment.private.json`'s
-`operators`, without adding the staging coordinator to `operators` and without
-`void-record`) may still accept a bound revision or a superseding draft in its
-cycle via `admin.py interface-apply` (optionally with `--reason`); with no
-configured operator, `interface-apply` refuses. Each such escape-hatch
-acceptance writes an audit record naming the operator, revision, target and
-reason to the acceptance receipt and to a native comment on the anchor. Lineages
-without a binding in scope use the ordinary author standing rule. When the route
+accepted through the operator route (`admin.py interface-apply`) with verified
+staging provenance by an independent configured host operator (or revisions
+`1..target` when no such `V` exists): any retained binding in scope, or any
+invalid or symlinked `.interface-ssh-provenance` directory, blocks web
+acceptance for that target. A verified web acceptance does **not** advance `V`,
+and an unverified rollback escape-hatch acceptance leaves `V` unchanged so later
+web-only cycles of that interface remain blocked and require `interface-apply`
+even if the route is later re-enabled. Once a staged revision has been accepted
+through `admin.py interface-apply` with verified staging provenance (while the
+route is enabled and the binding verifies for an independent operator), later
+web-only cycles after `V` are no longer blocked by the earlier binding. After a
+rollback or configuration change, a configured host operator (listed in
+`deployment.private.json`'s `operators`, without adding the staging coordinator
+to `operators` and without `void-record`) may accept a bound target revision or
+a ruled Case C operator-authored superseding draft in its cycle via `admin.py
+interface-apply` (optionally with `--reason`, single-line plain text); unbound
+successors by a web author with standing are refused, no coordinator may accept
+its own staged revision (via the hatch or via operator standing), and with no
+configured operator `interface-apply` refuses. Every `interface-apply` accept of
+a cycle containing bound revisions writes an audit record naming the operator,
+revision, target, bound revisions, and reason to stdout, the acceptance receipt,
+and a native comment on the anchor (whichever standing passed); completing an
+interrupted accept via `admin.py interface-reconcile --disposition complete`
+preserves the audit record, `staging_provenance_verified`, and accepting route
+and writes the native audit comment idempotently. Lineages without a binding in
+scope use the ordinary author standing rule. When the route
 is configured, incomplete, missing or edited evidence blocks this proposer from
 web acceptance. Retry an uncertain staging write using the same operation ID and
 content. An operator must reconcile the lineage when another author has written

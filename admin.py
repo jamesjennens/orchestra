@@ -12539,9 +12539,12 @@ def _main():
             state_path=Path(args.state)
             if state_path.is_symlink() or not state_path.is_file():
                 raise ValueError('Use the existing web service state document')
-        if args.reason is not None and (not args.reason.strip() or len(args.reason.strip())>500
-                or any(ord(ch)<32 or ord(ch)==127 for ch in args.reason)):
-            raise ValueError('--reason must be a single-line nonempty string of at most 500 characters')
+        if args.reason is not None:
+            import review_workflow
+            if (not args.reason.strip() or len(args.reason.strip())>500
+                    or any(ord(ch)<32 or ord(ch)==127 for ch in args.reason)):
+                raise ValueError('--reason must be a single-line nonempty string of at most 500 characters')
+            review_workflow.plain_text(args.reason,'--reason')
         state=read_state(args.state) if args.state else {}
         context=interface_records.ProgramContext(args.project,read_project,operators=authority,
             authority_state=state,memberships=state.get('memberships'),users=state.get('users'),
@@ -12549,8 +12552,8 @@ def _main():
         if payload.get('operation')=='accept':
             from jjbp_interface_drafts import host_escape_hatch
             context.escape_reason=args.reason.strip() if args.reason else None
-            context.host_escape_hatch=lambda row,revisions,target_rev,author: host_escape_hatch(
-                root,path,context.operators,row,revisions,target_rev,author
+            context.host_escape_hatch=lambda row,revisions,target_rev,host_op: host_escape_hatch(
+                root,path,context.operators,row,revisions,target_rev,host_op
             )
         with interface_records.context(context):
             interface_records.validate_host_payload(payload)
