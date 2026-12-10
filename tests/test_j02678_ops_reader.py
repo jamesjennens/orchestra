@@ -493,6 +493,13 @@ class OpsMoveInput(unittest.TestCase):
             raise OSError("record unreadable")
         self.assertEqual(self.waiting(ack_verify=boom), frozenset({OPS_COORD}))
 
+    def test_a_malformed_writer_identity_opens_nothing_even_with_a_permissive_verifier(self):
+        self.post_notice(1)
+        self.assertEqual(r.ops_waiting(self.route.comments(OPS_TASK), writer_actor=WRITER_ACTOR,
+                                       writer_identity={"via": "credential", "user_id": "u-james"},
+                                       ops_task=OPS_TASK, ops_coordinator=OPS_COORD,
+                                       verify=lambda c, **k: True, verify_ack=None), frozenset())
+
     def test_production_default_verifiers_open_nothing_and_clear_nothing(self):
         self.post_notice(1)
         self.assertEqual(r.ops_waiting(self.route.comments(OPS_TASK), writer_actor=WRITER_ACTOR,
