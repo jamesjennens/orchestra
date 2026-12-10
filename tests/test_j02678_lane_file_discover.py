@@ -67,7 +67,7 @@ class Discover(RootsFixture):
             self.put("DONE-%d" % i)
         with mock.patch.dict(os.environ, {}):
             body = {"verb": "run", "roots_sha256": sha(self.data), "scan": [],
-                    "discover": [{"root": self._components(self.lanes)}], "discover_cap": 3}
+                    "discover": [{"root": self._components(self.lanes)}], "max_entries": 3}
             reply = self.run_helper(json.dumps(body).encode())
         found = reply["discover"][0]
         self.assertTrue(found["truncated"])
@@ -75,9 +75,9 @@ class Discover(RootsFixture):
 
     def test_the_cap_is_tighten_only(self):
         body = {"verb": "run", "roots_sha256": sha(self.data), "scan": [],
-                "discover": [{"root": self._components(self.lanes)}], "discover_cap": 10 ** 9}
+                "discover": [{"root": self._components(self.lanes)}], "max_entries": 10 ** 9}
         reply = self.run_helper(json.dumps(body).encode())
-        self.assertEqual(reply["effective"]["discover_cap"], 2000)
+        self.assertEqual(reply["effective"]["max_entries"], 2000)
 
     def test_a_missing_discovery_root_is_folder_missing_not_an_error(self):
         reply = self.discover(roots=[self.work / "nope"])
