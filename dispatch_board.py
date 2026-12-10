@@ -375,7 +375,7 @@ def has_pm_standing(
                 grant = http_authority.coordinator_grant(authority_state, live_program, actor)
                 if grant is not None and http_authority.grant_issuer_holds(authority_state, live_program, grant):
                     return True
-    if area_project:
+    if area_project and not linked_program and link_state is None:
         area_memberships = (authority_state.get('memberships') or {}).get(area_project) or {}
         if user_id and area_memberships.get(user_id) == 'owner':
             return True
@@ -1744,9 +1744,9 @@ def _extract_task_ids_from_bd(argv, stdout_text):
 
 
 def latch_sticky_security_after_bd(project_path, project_id, argv, stdout_text, *, actor, program_store=None,
-                                   link_state=None, link_accepted_at=None, now=None):
-    """Condition C5 / X8 / cx1: latch sticky security AFTER native bd label write if board is active."""
-    if not _bd_argv_adds_security_label(argv):
+                                   link_state=None, link_accepted_at=None, inherited_security=False, now=None):
+    """Condition C5 / X8 / cx1 / r3-s3: latch sticky security AFTER native bd label write if board is active."""
+    if not (_bd_argv_adds_security_label(argv) or inherited_security):
         return []
     area_store = HostDispatchStore(project_path, project_id)
     retire_unlink_if_linked(area_store, link_state=link_state,
@@ -1784,7 +1784,7 @@ def execute_dispatch_mutation(
     payload,
     caller,
     is_pm=False,
-    is_area_coord=True,
+    is_area_coord=False,
     caller_area=None,
     link_state=None,
     link_accepted_at=None,
@@ -1836,6 +1836,18 @@ def execute_dispatch_mutation(
         exc.partial_commit = True
         exc.committed_step = committed_desc
         raise exc from err
+
+    if operation in ('security-clear', 'unlink'):
+        if not is_pm:
+            raise PairingRefusal(
+                'Dispatch %s refused: PM standing required.' % operation,
+                status=403, code='forbidden',
+            )
+    elif not (is_area_coord or is_pm):
+        raise PairingRefusal(
+            'Dispatch %s refused: area coordinator or PM authority required.' % operation,
+            status=403, code='forbidden',
+        )
 
     if operation in ('enqueue', 'start', 'update') and native_labels is None:
         # Check board activation first so non-live links / corrupt boards surface their exact code,
@@ -2003,7 +2015,7 @@ def execute_locked_mutation(
     payload,
     caller,
     is_pm=False,
-    is_area_coord=True,
+    is_area_coord=False,
     caller_area=None,
     link_state=None,
     link_accepted_at=None,
@@ -2064,6 +2076,17 @@ def _dispatch_op_under_lock(
     operation_id=None,
     now,
 ):
+    if operation in ('security-clear', 'unlink'):
+        if not is_pm:
+            raise PairingRefusal(
+                'Dispatch %s refused: PM standing required.' % operation,
+                status=403, code='forbidden',
+            )
+    elif not (is_area_coord or is_pm):
+        raise PairingRefusal(
+            'Dispatch %s refused: area coordinator or PM authority required.' % operation,
+            status=403, code='forbidden',
+        )
     if operation == 'lane-set':
         return lane_set(store, payload, caller=caller, is_pm=is_pm, reason=payload.get('reason'),
                         other_store=other_store, now=now)

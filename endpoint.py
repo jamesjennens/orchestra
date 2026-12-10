@@ -253,7 +253,7 @@ def _guard_reserved_labels(root,path,args,actor,attachments=None):
         label=first_reserved_label(list(labels))
         if label is not None:
             raise ValueError('Refusing create --parent %s: the parent currently holds the reserved label %s, and bd copies parent labels onto a new child unless --no-inherit-labels is given, which would make a second holder of the coordination/requirement namespace (for example a child that inherits requirement:accepted without F3 acceptance evidence). Re-run with --no-inherit-labels, or use the coordination create-child workflow (coordination.py).'%(canonical,label))
-        return
+        return set(labels)
     for target in request['targets']:
         canonical,labels=_native_labels(root,path,actor,target)
         label=first_reserved_label(list(labels))
@@ -1789,42 +1789,93 @@ def execute(root,request,authority_config=None,require_authority=False,key_proje
         return {'returncode':2,'stdout':'','stderr':str(error)+'\n','records_status':503}
 
 
+def _verified_dispatch_web_uid(request, authority_config, project, *, capability=None):
+    """Extract server-verified web user_id ONLY when authority_config is set (r3-m1).
+
+    Over SSH or host routes (authority_config is None), request['authority'] is
+    NEVER read or trusted — returns (None, False) unconditionally.
+    """
+    if authority_config is None:
+        return None, False
+    auth_desc = request.get('authority') if isinstance(request.get('authority'), dict) else None
+    if auth_desc is None:
+        return None, False
+    import http_authority
+    if capability is not None:
+        try:
+            ok = bool(verified_web_authority(request, authority_config, capability, project))
+        except (http_authority.AuthorityDenied, ValueError, OSError):
+            ok = False
+        if not ok:
+            return None, False
+        uid = auth_desc.get('user_id') if isinstance(auth_desc.get('user_id'), str) else None
+        return uid, True
+    if auth_desc.get('project') != project:
+        return None, False
+    descriptor = {k: v for k, v in auth_desc.items() if k not in ('store', 'lock')}
+    try:
+        state = http_authority.read_state(authority_config.store)
+        http_authority.decide(state, descriptor)
+    except (http_authority.AuthorityDenied, ValueError, OSError):
+        return None, False
+    uid = auth_desc.get('user_id') if isinstance(auth_desc.get('user_id'), str) else None
+    return uid, True
+
+
+def _ssh_dispatch_operator_standing(path, actor, operators, key_projects=None, key_principal=None):
+    """Server-side operator/coordinator standing for SSH and direct host routes (r3-m1).
+
+    Follows the COORDINATOR_COMMANDS / _ssh_snooze_identity rule:
+    - Project-only SSH keys (key_projects set, key_principal None) have NO server-verified
+      principal; actor is caller-supplied and NEVER holds operator or coordinator standing.
+    - Principal-bound SSH keys (key_principal set) must match sessions.owners(path) for actor
+      and be a listed operator via review_workflow.listed_operator_actor.
+    - Direct host invocations (no SSH key flags) require listed_operator_actor.
+    """
+    from review_workflow import listed_operator_actor
+    if not isinstance(actor, str) or not actor:
+        return False
+    if key_projects is not None and key_principal is None:
+        return False
+    owned = None
+    try:
+        from sessions import owners as _session_owners
+        owned = _session_owners(path)
+    except (ValueError, OSError):
+        if key_principal is not None:
+            return False
+        owned = None
+    if key_principal is not None:
+        if not isinstance(owned, dict) or owned.get(actor) != key_principal:
+            return False
+    return bool(listed_operator_actor(actor, operators, owned))
+
+
 def _resolve_dispatch_context(root, path, name, actor, *, authority_config=None, authority_state=None,
-                              operators=None, uid=None):
-    """Server-side trusted dispatch-board context (kittrial-5bb.687.1 r2/r3 cx1, cx2, r2-0..r2-2).
+                              operators=None, uid=None, key_projects=None, key_principal=None,
+                              web_has_coord=False, require_authority_read=False):
+    """Server-side trusted dispatch-board context (kittrial-5bb.687.1 r2/r3/r4).
 
     Resolves the linked program project and live link state strictly from trusted reference
     records (program.member-of and program.area.<name>), NEVER from any request body.
-    Fails closed on EVERY read/parse/write error (area references, program references,
-    authority state when present, durable C3 unlink retirement, decision loader).
+    Fails closed on EVERY read/parse/write error when a board or program link exists.
+    Legacy projects with NO board and NO program.member-of link never read http-state.json (r3-s2 / T9).
     """
     import dispatch_board
     import dispatch_pairing
+    import program_links
     import reference_records
     from read_cache import cached_export_rows
 
     ops = operators if operators is not None else configured_operators(root)
-    st = authority_state
-    if st is None:
-        store_path = authority_config.store if authority_config is not None else (root / 'http-state.json')
-        store_present = False
-        try:
-            store_present = store_path.exists() or store_path.is_symlink()
-        except OSError as err:
-            raise dispatch_pairing.PairingRefusal(
-                'Pairing refused: authority state path for %s cannot be verified (%s)' % (name, err),
-                status=503, code='authority_unreadable',
-            ) from None
-        if authority_config is not None or store_present:
-            try:
-                import http_authority
-                st = http_authority.read_state(store_path)
-            except Exception as err:
-                raise dispatch_pairing.PairingRefusal(
-                    'Pairing refused: authority state for %s cannot be verified (%s); repair authority state before proceeding.'
-                    % (name, err),
-                    status=503, code='authority_unreadable',
-                ) from None
+    area_store = dispatch_board.HostDispatchStore(path, name)
+    try:
+        has_area_board = area_store.exists() or (path / '.dispatch-board').is_dir()
+    except OSError as err:
+        raise dispatch_pairing.PairingRefusal(
+            'Pairing refused: dispatch board path for %s cannot be verified (%s)' % (name, err),
+            status=503, code='corrupt_board',
+        ) from None
 
     def _run_proj(proj_path):
         def _r(argv):
@@ -1844,6 +1895,70 @@ def _resolve_dispatch_context(root, path, name, actor, *, authority_config=None,
                 'repair reference state before proceeding.' % (name, err),
                 status=503, code='link_unreadable',
             ) from None
+
+    has_member_ref = any(
+        isinstance(it, dict) and it.get('key') == program_links.MEMBER_OF for it in area_ref_items
+    )
+
+    def _decision_loader(dec_proj, dec_id):
+        try:
+            dpath = project_dir(root, dec_proj)
+        except ValueError as err:
+            raise dispatch_pairing.PairingRefusal(
+                'Pairing override refused: invalid decision project %r (%s)' % (dec_proj, err),
+                status=409, code='override_refused',
+            ) from None
+        if not (dpath / '.beads' / 'metadata.json').is_file():
+            return None, None
+        try:
+            out, _ = native.split(native.run(native.argv(root, dpath, actor, ['show', dec_id, '--json', '--include-comments']), environment(root)))
+            rows_d = dispatch_board.export_requirements.parse_json(out) if out.strip() else []
+        except Exception as err:
+            raise dispatch_pairing.PairingRefusal(
+                'Pairing override refused: decision %s/%s cannot be verified (%s)' % (dec_proj, dec_id, err),
+                status=503, code='decision_unreadable',
+            ) from None
+        row_d = rows_d[0] if isinstance(rows_d, list) and rows_d else (rows_d if isinstance(rows_d, dict) else None)
+        return row_d, dpath
+
+    # r3-s2 (T9): A legacy project with NO board and NO program.member-of link must NOT read http-state.json!
+    if (authority_state is None and authority_config is None and not require_authority_read
+            and not has_area_board and not has_member_ref):
+        host_op = _ssh_dispatch_operator_standing(path, actor, ops, key_projects, key_principal)
+        return {
+            'program': None,
+            'program_path': None,
+            'program_store': None,
+            'area_store': area_store,
+            'link_state': None,
+            'link_accepted_at': None,
+            'is_pm': host_op,
+            'is_area_coord': host_op,
+            'authority_state': None,
+            'decision_loader': _decision_loader,
+        }
+
+    st = authority_state
+    if st is None:
+        store_path = Path(authority_config.store) if authority_config is not None else (root / 'http-state.json')
+        store_present = False
+        try:
+            store_present = store_path.exists() or store_path.is_symlink()
+        except OSError as err:
+            raise dispatch_pairing.PairingRefusal(
+                'Pairing refused: authority state path for %s cannot be verified (%s)' % (name, err),
+                status=503, code='authority_unreadable',
+            ) from None
+        if authority_config is not None or store_present:
+            try:
+                import http_authority
+                st = http_authority.read_state(store_path)
+            except Exception as err:
+                raise dispatch_pairing.PairingRefusal(
+                    'Pairing refused: authority state for %s cannot be verified (%s); repair authority state before proceeding.'
+                    % (name, err),
+                    status=503, code='authority_unreadable',
+                ) from None
 
     def _prog_ref_loader(prog_name):
         try:
@@ -1886,7 +2001,6 @@ def _resolve_dispatch_context(root, path, name, actor, *, authority_config=None,
             program_path = cand
             program_store = dispatch_board.HostDispatchStore(program_path, program_id)
 
-    area_store = dispatch_board.HostDispatchStore(path, name)
     # C3 / cx2 / r2-2: durably retire an old unlink on observed live re-link; propagate ALL write errors!
     if link_state_val == 'linked' and area_store.exists():
         cur_snap = area_store.read_raw()
@@ -1896,37 +2010,23 @@ def _resolve_dispatch_context(root, path, name, actor, *, authority_config=None,
                     area_store, link_state=link_state_val, linked_program=program_id,
                 )
 
-    # r2-2: PM standing counts linked program coordinator grant ONLY when link_state == 'linked'!
-    live_program = program_id if link_state_val == 'linked' else None
-    is_pm = dispatch_board.has_pm_standing(
-        actor=actor, user_id=uid, linked_program=live_program, link_state=link_state_val,
-        area_project=name, authority_state=st, operators=ops,
-    )
-    is_area_coord = is_pm or (
-        isinstance(st, dict) and uid is not None
-        and ((st.get('memberships') or {}).get(name) or {}).get(uid) in ('owner', 'coordinator')
-    ) or (authority_config is None and not (isinstance(st, dict) and uid is not None))
-
-    def _decision_loader(dec_proj, dec_id):
-        try:
-            dpath = project_dir(root, dec_proj)
-        except ValueError as err:
-            raise dispatch_pairing.PairingRefusal(
-                'Pairing override refused: invalid decision project %r (%s)' % (dec_proj, err),
-                status=409, code='override_refused',
-            ) from None
-        if not (dpath / '.beads' / 'metadata.json').is_file():
-            return None, None
-        try:
-            out, _ = native.split(native.run(native.argv(root, dpath, actor, ['show', dec_id, '--json', '--include-comments']), environment(root)))
-            rows_d = dispatch_board.export_requirements.parse_json(out) if out.strip() else []
-        except Exception as err:
-            raise dispatch_pairing.PairingRefusal(
-                'Pairing override refused: decision %s/%s cannot be verified (%s)' % (dec_proj, dec_id, err),
-                status=503, code='decision_unreadable',
-            ) from None
-        row_d = rows_d[0] if isinstance(rows_d, list) and rows_d else (rows_d if isinstance(rows_d, dict) else None)
-        return row_d, dpath
+    # r3-m1 & r3-m2: Server-side authority ONLY; NO default True!
+    # Pass program_id + link_state_val so has_pm_standing refuses area owners whenever any program.member-of exists.
+    if authority_config is not None or uid is not None:
+        is_pm = dispatch_board.has_pm_standing(
+            actor=actor, user_id=uid, linked_program=program_id, link_state=link_state_val,
+            area_project=name, authority_state=st, operators=ops,
+        )
+        is_area_coord = bool(
+            is_pm or web_has_coord or (
+                isinstance(st, dict) and uid is not None
+                and ((st.get('memberships') or {}).get(name) or {}).get(uid) in ('owner', 'coordinator')
+            )
+        )
+    else:
+        host_op = _ssh_dispatch_operator_standing(path, actor, ops, key_projects, key_principal)
+        is_pm = bool(host_op)
+        is_area_coord = bool(host_op)
 
     return {
         'program': program_id,
@@ -2095,11 +2195,29 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         if not isinstance(body, dict):
             raise ValueError('dispatch-board requires a JSON object payload')
         operators = configured_operators(root)
-        auth_desc = request.get('authority') if isinstance(request.get('authority'), dict) else {}
-        uid = auth_desc.get('user_id') if isinstance(auth_desc.get('user_id'), str) else None
+        # r3-m1: Authority MUST come ONLY from server-side identity, NEVER from an unverified request body.
+        if authority_config is not None:
+            import http_authority as _ha_db
+            uid, web_has_coord = _verified_dispatch_web_uid(request, authority_config, name, capability=_ha_db.CAP_COORDINATE)
+            if not web_has_coord:
+                from dispatch_pairing import PairingRefusal
+                raise PairingRefusal(
+                    'Dispatch %s refused: verified web CAP_COORDINATE authority required.' % op,
+                    status=403, code='forbidden',
+                )
+        else:
+            uid, web_has_coord = None, False
+            if not _ssh_dispatch_operator_standing(path, actor, operators, key_projects, key_principal):
+                from dispatch_pairing import PairingRefusal
+                raise PairingRefusal(
+                    'Dispatch %s refused: principal-bound listed operator authority required over SSH/host.' % op,
+                    status=403, code='forbidden',
+                )
         dctx = _resolve_dispatch_context(
             root, path, name, actor, authority_config=authority_config,
             authority_state=authority_state, operators=operators, uid=uid,
+            key_projects=key_projects, key_principal=key_principal,
+            web_has_coord=web_has_coord, require_authority_read=True,
         )
         # Never let caller-supplied body['link_state'] or body['program'] override trusted server derivation!
         clean_body = dict(body)
@@ -2242,11 +2360,11 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         dispatch_ctx=None
         is_review_write = action=='review' and not (len(args)==1 or args[1:]==['--rounds'])
         if is_review_write or (action=='work' and args[:1]==['board']):
-            auth_desc_d = request.get('authority') if isinstance(request.get('authority'), dict) else {}
-            uid_d = auth_desc_d.get('user_id') if isinstance(auth_desc_d.get('user_id'), str) else None
+            uid_d, _ = _verified_dispatch_web_uid(request, authority_config, name, capability=None)
             dispatch_ctx = _resolve_dispatch_context(
                 root, path, name, actor, authority_config=authority_config,
                 authority_state=authority_state, operators=operators, uid=uid_d,
+                key_projects=key_projects, key_principal=key_principal,
             )
         if action=='review':
             import review_standards
@@ -4358,10 +4476,13 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         bd_dispatch_ctx=None
         if args[0] in ('create','update'):
             import dispatch_board
-            if dispatch_board._bd_argv_adds_security_label(final):
+            lbl_req = label_guard_request(args, attachments)
+            if (dispatch_board._bd_argv_adds_security_label(final)
+                    or (isinstance(lbl_req, dict) and lbl_req.get('kind') == 'inherit')):
                 bd_dispatch_ctx=_resolve_dispatch_context(
                     root, path, name, actor, authority_config=authority_config,
-                    authority_state=authority_state,
+                    authority_state=authority_state, key_projects=key_projects,
+                    key_principal=key_principal,
                 )
         with held_coordination_lock(path,shared=coordination_lock_shared(request,'bd',args)):
             # Refuse assignment on an assigned-mode project before reading the
@@ -4418,7 +4539,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
             _guard_record_anchor_title(root,path,args,actor,named)
             denied=_guard_attested_decision(root,path,name,args,actor,authority_config,rows=anchor_rows or None)
             if denied is not None:return denied
-            _guard_reserved_labels(root,path,args,actor,attachments=attachments)
+            inherited_labels=_guard_reserved_labels(root,path,args,actor,attachments=attachments)
             # Resolve assignments only for writes that passed the row and namespace checks.
             final,assignment_note=_resolved_bd_assignee(root,path,authority_config,final)
             def bd_dispatch(argv):
@@ -4466,11 +4587,13 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                 if isinstance(answer,dict) and answer.get('returncode')==0 and final and final[0] in ('create','update'):
                     import dispatch_board
                     dctx_bd = bd_dispatch_ctx if isinstance(bd_dispatch_ctx, dict) else {}
+                    inherited_sec = 'security' in {str(lbl).strip().lower() for lbl in (inherited_labels or ())}
                     dispatch_board.latch_sticky_security_after_bd(
                         path, name, final, answer.get('stdout') or '', actor=actor,
                         program_store=dctx_bd.get('program_store'),
                         link_state=dctx_bd.get('link_state'),
                         link_accepted_at=dctx_bd.get('link_accepted_at'),
+                        inherited_security=inherited_sec,
                     )
                 if assignment_note and isinstance(answer,dict):
                     answer=dict(answer)
@@ -4932,6 +5055,13 @@ def main():
         import raw_lifecycle
         if isinstance(e,raw_lifecycle.Refusal):
             answer['stderr']=f'ValueError: {e}\n'
+        from dispatch_pairing import PairingRefusal
+        if isinstance(e,PairingRefusal):
+            answer['dispatch_status']=e.status
+            answer['dispatch_code']=e.code
+            if e.partial_commit:
+                answer['partial_commit']=True
+                answer['committed_step']=e.committed_step
         from review_workflow import CoordinatorRuleRefusal, SameCommitChangesRequested
         if isinstance(e,CoordinatorRuleRefusal):
             # Preserve the host's ValueError sentence while identifying a kit rule

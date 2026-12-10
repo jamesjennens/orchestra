@@ -1254,7 +1254,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
                         'contribution_id': cid, 'commit': SHA1,
                     },
                 },
-                caller='usr_b000000000000001', is_pm=False, caller_area='kittrial',
+                caller='usr_b000000000000001', is_pm=False, is_area_coord=True, caller_area='kittrial',
                 link_state='linked', now='2026-12-09T12:10:00Z',
             )
         # Verify strict sequential AREA-FIRST then PROGRAM lock ordering (never nested!)
@@ -2316,33 +2316,48 @@ class DispatchBoardS1Tests(unittest.TestCase):
                            'authority': {'type': 'decision', 'id': 'dec-left'}, 'acceptance_state': 'accepted'},
             }]}
 
-        # Area coordinator tries to spoof program='evilprog' (where they hold coordinator!) to edit local lane vendor -> MUST BE 403!
+        # Area coordinator (verified web session) tries to spoof program='evilprog' (where they hold coordinator!)
+        # to edit local lane vendor -> MUST BE 403!
+        import http_authority
+        st_cx2 = http_auth.Store(self.root / 'http-state.json')
+        st_cx2.state['projects']['kittrial'] = {'id': 'kittrial', 'name': 'kittrial'}
+        st_cx2.state['projects']['program'] = {'id': 'program', 'name': 'program'}
+        st_cx2.state['sessions']['sess-ac-cx2'] = {
+            'user_id': 'usr_b000000000000001', 'revoked': False,
+            'absolute_expires': 4102444800, 'idle_expires': 4102444800,
+        }
+        st_cx2.save()
+        auth_cfg_cx2 = http_authority.AuthorityConfig(store=str(self.root / 'http-state.json'))
+        ac_auth_cx2 = {
+            'user_id': 'usr_b000000000000001', 'via': 'session', 'session_hash': 'sess-ac-cx2',
+            'project': 'kittrial', 'capability': 'coordinate',
+        }
         hk = dict(area_store.read_raw()['lanes']['hkbuild'])
         with mock.patch.object(endpoint.native, 'run', side_effect=fake_native_run), \
                 mock.patch.object(reference_records, 'links', side_effect=fake_ref_links_left):
             with self.assertRaises(dispatch_pairing.PairingRefusal) as spoof_pm:
                 endpoint._execute(self.root, {
-                    'project': 'kittrial', 'actor': 'ac-actor', 'action': 'dispatch-board',
+                    'project': 'kittrial', 'actor': 'usr_b000000000000001', 'action': 'dispatch-board',
                     'args': ['lane-set'],
-                    'authority': {'user_id': 'usr_b000000000000001', 'via': 'session'},
+                    'authority': ac_auth_cx2,
                     'body': dict(hk, vendor='google', reason='spoofing evilprog', program='evilprog', link_state='linked'),
-                })
+                }, authority_config=auth_cfg_cx2, require_authority=True)
             self.assertEqual(spoof_pm.exception.status, 403,
                              'cx2: spoofed body.program must NOT grant PM standing')
 
             # Spoofing body.link_state='linked' when trusted server link is 'left' -> MUST refuse non_live_link!
             with self.assertRaises(dispatch_pairing.PairingRefusal) as spoof_ls:
                 endpoint._execute(self.root, {
-                    'project': 'kittrial', 'actor': 'ac-actor', 'action': 'dispatch-board',
+                    'project': 'kittrial', 'actor': 'usr_b000000000000001', 'action': 'dispatch-board',
                     'args': ['enqueue'],
-                    'authority': {'user_id': 'usr_b000000000000001', 'via': 'session'},
+                    'authority': ac_auth_cx2,
                     'body': {
                         'lane_id': 'opusrev', 'expected_revision': 0,
                         'program': 'program', 'link_state': 'linked',
                         'entry': {'entry_id': 'q-spoof', 'area': 'kittrial', 'item': 'kit-1',
                                   'round': 'r1', 'role': 'build', 'security': False},
                     },
-                })
+                }, authority_config=auth_cfg_cx2, require_authority=True)
             self.assertEqual(spoof_ls.exception.code, 'non_live_link',
                              'cx2: spoofed body.link_state must NOT bypass non-live server link')
 
@@ -2789,6 +2804,8 @@ class DispatchBoardS1Tests(unittest.TestCase):
 
         store_path = self.root / 'http-state.json'
         st = http_auth.Store(store_path)
+        st.state['projects']['kittrial'] = {'id': 'kittrial', 'name': 'kittrial'}
+        st.state['projects']['program'] = {'id': 'program', 'name': 'program'}
         st.state['users'].update(self.auth_state['users'])
         st.state['memberships'].update(self.auth_state['memberships'])
         st.save()
@@ -2868,11 +2885,11 @@ class DispatchBoardS1Tests(unittest.TestCase):
                 })
             self.assertEqual(prog_err.exception.code, 'link_unreadable')
 
-        # (c) FC-3: Corrupt http-state.json MUST refuse with authority_unreadable (never swallow to st=None)!
+        # (c) FC-3: Corrupt http-state.json on a linked/board project MUST refuse with authority_unreadable (never swallow to st=None)!
         store_path.write_text('{corrupt-json', encoding='utf-8')
         with patch.object(native, 'run', side_effect=_mock_run), \
              patch.object(read_cache, 'cached_export_rows', return_value=task_rows), \
-             patch.object(reference_records, 'links', return_value={'items': []}):
+             patch.object(reference_records, 'links', return_value={'items': [area_ref_item]}):
             with self.assertRaises(dispatch_pairing.PairingRefusal) as auth_err:
                 endpoint.execute(self.root, {
                     'project': 'kittrial', 'actor': 'ac-bld', 'action': 'review',
@@ -2908,6 +2925,8 @@ class DispatchBoardS1Tests(unittest.TestCase):
         area_agent_id = 'agent_c000000000000088'
         store_path = self.root / 'http-state.json'
         st = http_auth.Store(store_path)
+        st.state['projects']['kittrial'] = {'id': 'kittrial', 'name': 'kittrial'}
+        st.state['projects']['program'] = {'id': 'program', 'name': 'program'}
         st.state['users'].update(self.auth_state['users'])
         st.state['users'][prog_coord_uid] = {
             'id': prog_coord_uid, 'username': 'progcoord', 'disabled': False, 'superuser': False,
@@ -3027,6 +3046,8 @@ class DispatchBoardS1Tests(unittest.TestCase):
 
         store_path = self.root / 'http-state.json'
         st = http_auth.Store(store_path)
+        st.state['projects']['kittrial'] = {'id': 'kittrial', 'name': 'kittrial'}
+        st.state['projects']['program'] = {'id': 'program', 'name': 'program'}
         st.state['users'].update(self.auth_state['users'])
         st.state['memberships'].update(self.auth_state['memberships'])
         st.save()
@@ -3416,6 +3437,8 @@ class DispatchBoardS1Tests(unittest.TestCase):
         # Save http-state.json + configure operators ('op-pm' is the listed operator; 'opusw-actor' is NOT)
         store_path = self.root / 'http-state.json'
         st = http_auth.Store(store_path)
+        st.state['projects']['kittrial'] = {'id': 'kittrial', 'name': 'kittrial'}
+        st.state['projects']['program'] = {'id': 'program', 'name': 'program'}
         st.state['users'].update(self.auth_state['users'])
         st.state['memberships'].update(self.auth_state['memberships'])
         st.state['sessions'] = {
@@ -3425,9 +3448,12 @@ class DispatchBoardS1Tests(unittest.TestCase):
                         'absolute_expires': 4102444800, 'idle_expires': 4102444800},
         }
         st.save()
-        (self.root / 'operators.txt').write_text('person:pm\n', encoding='utf-8')
+        dep_r4 = self.root / 'deployment.private.json'
+        dep_r4.write_text(json.dumps({'port': 3307, 'password': 'test-password', 'operators': ['pm-ssh']}) + '\n',
+                          encoding='utf-8')
+        os.chmod(dep_r4, 0o600)
         # Register session ownership for principal-bound SSH keys:
-        # lane:opusw -> opusw-actor (NOT an operator), person:pm -> pm-ssh (listed operator via principal)
+        # lane:opusw -> opusw-actor (NOT an operator), person:pm -> pm-ssh (listed operator actor)
         reg_path = self.area_dir / '.sessions.json'
         reg_path.write_text(json.dumps({
             'schema_version': 1,
@@ -3473,7 +3499,8 @@ class DispatchBoardS1Tests(unittest.TestCase):
                     'done_path_pattern': None, 'owner_scope': scope, 'areas': list(areas),
                     'restrictions': [], 'active': True}
 
-        # 1. Default is_area_coord MUST be False on execute_dispatch_mutation & execute_locked_mutation
+        # 1. Default is_area_coord MUST be False on execute_dispatch_mutation, execute_locked_mutation,
+        #    and _dispatch_op_under_lock; unauthorized shared security enqueue must NOT latch Step 1 sticky_security!
         with self.assertRaises(dispatch_pairing.PairingRefusal) as def_err:
             dispatch_board.execute_dispatch_mutation(
                 area_store=area_store, program_store=prog_store, area_id='kittrial', program_id='program',
@@ -3481,6 +3508,28 @@ class DispatchBoardS1Tests(unittest.TestCase):
                 caller='opusw-actor', link_state='linked',
             )
         self.assertEqual(def_err.exception.status, 403, 'r3-m1: execute_dispatch_mutation must default is_area_coord=False')
+        with self.assertRaises(dispatch_pairing.PairingRefusal) as step1_err:
+            dispatch_board.execute_dispatch_mutation(
+                area_store=area_store, program_store=prog_store, area_id='kittrial', program_id='program',
+                operation='enqueue',
+                payload={'lane_id': 'codexrev', 'expected_revision': 0,
+                         'entry': {'entry_id': 'e-unauth-sec', 'area': 'kittrial', 'item': 'kit-unauth-sec',
+                                   'round': 'r1', 'role': 'build', 'security': True}},
+                caller='opusw-actor', is_pm=False, is_area_coord=False, caller_area='kittrial',
+                link_state='linked', native_labels=('security',),
+            )
+        self.assertEqual(step1_err.exception.status, 403)
+        self.assertNotIn('kit-unauth-sec', area_store.read_raw().get('sticky_security') or {},
+                         'r3-m1: unauthorized shared security enqueue must refuse BEFORE Step 1 sticky latch')
+        with self.assertRaises(dispatch_pairing.PairingRefusal) as lock_err:
+            dispatch_board._dispatch_op_under_lock(
+                store=area_store, other_store=prog_store, area_store=area_store, program_store=prog_store,
+                operation='lane-set', payload=_lane_payload('unauth-lock', 'openai', 'uu-unauth-lock'),
+                caller='opusw-actor', is_pm=False, is_area_coord=False, caller_area='kittrial',
+                link_state='linked', native_labels=(), decision_loader=None,
+                authority_state=self.auth_state, operators=None, now='2026-12-09T12:00:00Z',
+            )
+        self.assertEqual(lock_err.exception.status, 403)
 
         # 2. Over SSH (project-only key AND non-operator principal-bound key), builder gets 403 on
         #    lane-set, enqueue, complete, attribute-build, attribute-review — even with a forged authority block!
@@ -3538,6 +3587,14 @@ class DispatchBoardS1Tests(unittest.TestCase):
                              'r3-m1: project-only key naming a listed operator actor without --key-principal must get 403')
 
             # Forged authority on SSH review context MUST NOT grant is_pm!
+            self.assertEqual(
+                endpoint._verified_dispatch_web_uid(
+                    {'project': 'kittrial', 'actor': 'opusw-actor', 'authority': forged_pm},
+                    None, 'kittrial',
+                ),
+                (None, False),
+                'r3-m1: _verified_dispatch_web_uid must NEVER trust request[authority] when authority_config is None',
+            )
             dctx_forged = endpoint._resolve_dispatch_context(
                 self.root, self.area_dir, 'kittrial', 'opusw-actor',
                 authority_config=None,
@@ -3554,7 +3611,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
             self.assertIn('legit-ssh', area_store.read_raw()['lanes'])
 
             # D01 kill: Verified web PM via production endpoint (authority_config set) succeeds on PM-only vendor edit!
-            auth_cfg = http_authority.AuthorityConfig(store=store_path)
+            auth_cfg = http_authority.AuthorityConfig(store=str(store_path))
             web_pm_req = {
                 'project': 'kittrial', 'actor': 'usr_a000000000000001',
                 'action': 'dispatch-board', 'args': ['lane-set'],
@@ -3656,6 +3713,8 @@ class DispatchBoardS1Tests(unittest.TestCase):
 
         store_path = self.root / 'http-state.json'
         st = http_auth.Store(store_path)
+        st.state['projects']['kittrial'] = {'id': 'kittrial', 'name': 'kittrial'}
+        st.state['projects']['program'] = {'id': 'program', 'name': 'program'}
         st.state['users'].update(self.auth_state['users'])
         st.state['memberships'].update(self.auth_state['memberships'])
         st.state['sessions'] = {
@@ -3663,7 +3722,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
                          'absolute_expires': 4102444800, 'idle_expires': 4102444800},
         }
         st.save()
-        auth_cfg = http_authority.AuthorityConfig(store=store_path)
+        auth_cfg = http_authority.AuthorityConfig(store=str(store_path))
         prog_item, area_item = _make_program_link_rows('program', 'kittrial')
         for it in (prog_item, area_item):
             it['record'] = dict(it['record'], statement=it['record'].pop('body').rstrip('\n'))
@@ -3858,7 +3917,10 @@ class DispatchBoardS1Tests(unittest.TestCase):
             )
 
         # A08: endpoint unlink body program != trusted server program -> 409
-        (self.root / 'operators.txt').write_text('host-op\n', encoding='utf-8')
+        dep_a08 = self.root / 'deployment.private.json'
+        dep_a08.write_text(json.dumps({'port': 3307, 'password': 'test-password', 'operators': ['host-op']}) + '\n',
+                           encoding='utf-8')
+        os.chmod(dep_a08, 0o600)
         prog_item, area_item = _make_program_link_rows('program', 'kittrial')
         for it in (prog_item, area_item):
             it['record'] = dict(it['record'], statement=it['record'].pop('body').rstrip('\n'))
@@ -3879,6 +3941,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
                     'body': {'program': 'wrong-program', 'override_decision_id': ref_bad_prog, 'reason': 'mismatch'},
                 })
             self.assertEqual(a08_err.exception.status, 409)
+            self.assertIn('does not match trusted server link program', str(a08_err.exception))
 
         # A09 + R02 on HTTP Service + InProcessBackend
         svc = http_service.Service(http_auth.Store(self.tmp / 's1-http-a09.json'))
@@ -4021,7 +4084,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
                           'r3-s3: child inheriting security via create --parent must latch sticky_security')
             # Removing native label later does NOT downgrade security!
             self.assertTrue(dispatch_pairing.is_task_security(
-                'kit-child-1', area_board=snap1, native_labels=[],
+                task_id='kit-child-1', area_board=snap1, native_labels=[],
             ))
 
             # 2. Control: create --parent kit-sec --no-inherit-labels -> MUST NOT latch!

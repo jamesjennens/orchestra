@@ -2183,7 +2183,7 @@ class InProcessBackend:
                         })
                     is_pm_caller = dispatch_board.has_pm_standing(
                         actor=actor, user_id=principal.user_id,
-                        linked_program=(prog_id if link_st == 'linked' else None), link_state=link_st,
+                        linked_program=prog_id, link_state=link_st,
                         area_project=project_id, authority_state=self.service.state,
                     )
                     pr_app = dispatch_pairing.check_pairing(
@@ -2411,7 +2411,7 @@ class InProcessBackend:
             try:
                 is_pm_caller = dispatch_board.has_pm_standing(
                     actor=actor, user_id=principal.user_id,
-                    linked_program=(prog_id if link_st == 'linked' else None), link_state=link_st,
+                    linked_program=prog_id, link_state=link_st,
                     area_project=project_id, authority_state=self.service.state,
                 )
                 pr_rec = dispatch_pairing.check_pairing(
@@ -4599,6 +4599,17 @@ class EndpointBackend:
                     failure = HttpError(p_status, 'partial_commit', clean, detail or clean)
                     failure.nothing_done = False
                     failure.partial_commit = True
+                    raise failure
+                if reply.get('dispatch_status') in (403, 404, 409, 422, 503):
+                    d_status = reply['dispatch_status']
+                    d_code = reply.get('dispatch_code') or {
+                        403: 'forbidden', 404: 'not_found', 409: 'conflict', 422: 'invalid', 503: 'unavailable',
+                    }[d_status]
+                    clean = detail or 'Dispatch operation refused'
+                    if clean.startswith('PairingRefusal: '):
+                        clean = clean[len('PairingRefusal: '):]
+                    failure = HttpError(d_status, d_code, clean, detail or clean)
+                    failure.nothing_done = True
                     raise failure
                 if reply.get('refused') == 'coordinator-rule' and isinstance(detail, str):
                     std_status = reply.get('standards_status')
@@ -18513,7 +18524,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         prog_store = self.backend._dispatch_store(prog_id, writable=True) if prog_id else None
         is_pm = dispatch_board.has_pm_standing(
             actor=ctx.principal.actor, user_id=ctx.principal.user_id,
-            linked_program=(prog_id if link_st == 'linked' else None), link_state=link_st,
+            linked_program=prog_id, link_state=link_st,
             area_project=pid, authority_state=self.service.state,
         )
         # cx3: resolve authoritative native task labels for enqueue/start/update
