@@ -277,9 +277,16 @@ def acceptance_rules(record, acceptance, run):
 def _receipt_metadata(prior):
     extra = {}
     if isinstance(prior, dict):
-        for key in ('staging_provenance_verified', 'staging_accept_route', 'staging_escape_audit'):
+        for key in ('staging_provenance_verified', 'staging_accept_route', 'staging_escape_audit',
+                    'staging_audit_repaired_by'):
             if key in prior:
                 extra[key] = prior[key]
+        if ('staging_audit_repaired_by' not in extra
+                and isinstance(prior.get('staging_escape_audit'), dict)
+                and isinstance(prior.get('reconciliation'), dict)):
+            rec_actor = prior['reconciliation'].get('actor')
+            if isinstance(rec_actor, str) and rec_actor:
+                extra['staging_audit_repaired_by'] = rec_actor
     ctx = _CONTEXT.get()
     if ctx is not None:
         if ctx.staging_provenance_verified:
@@ -294,7 +301,8 @@ def _receipt_metadata(prior):
 def _reconcile_metadata(prior):
     if not isinstance(prior, dict):
         return {}
-    return {key: prior[key] for key in ('staging_escape_audit', 'staging_provenance_verified', 'staging_accept_route')
+    return {key: prior[key] for key in ('staging_escape_audit', 'staging_provenance_verified',
+                                        'staging_accept_route', 'staging_audit_repaired_by')
             if key in prior}
 
 
@@ -1069,6 +1077,20 @@ def _has_escape_hatch_audit_comment(row, note, allowed_authors):
     )
 
 
+def _recorded_repair_authors(receipt):
+    authors = []
+    if isinstance(receipt, dict):
+        repaired_by = receipt.get('staging_audit_repaired_by')
+        if isinstance(repaired_by, str) and repaired_by:
+            authors.append(repaired_by)
+        reconciliation = receipt.get('reconciliation')
+        if isinstance(reconciliation, dict):
+            rec_actor = reconciliation.get('actor')
+            if isinstance(rec_actor, str) and rec_actor:
+                authors.append(rec_actor)
+    return tuple(authors)
+
+
 def _ensure_escape_hatch_audit_comment(run, issue_id, audit, row=None, author=None, extra_authors=()):
     note = _escape_hatch_audit_note(audit)
     allowed = {audit['operator']}
@@ -1101,6 +1123,21 @@ def _confirm_accept_revision_landed(row, receipt, operation_id, operators=None):
 
 def apply_native(payload,actor,run,project,operator=False,operators=None,web_coordinator=False,
                  party_check=None,web_service=False,draft_hooks=None):
+    prior_repair_authors=()
+    if isinstance(payload,dict) and payload.get('operation')=='accept' and isinstance(payload.get('operation_id'),str):
+        op_id=payload['operation_id']
+        try:
+            core.identifier(op_id)
+        except ValueError:
+            op_id=None
+        if op_id is not None:
+            journal=Path(project)/KIND.spec.journal
+            if journal.is_dir() and not journal.is_symlink():
+                receipt_file=core.receipt_path(journal,content_hash({'operation_id':op_id}),KIND.noun)
+                if receipt_file.exists() or receipt_file.is_symlink():
+                    prior_doc=core.read_host_json(receipt_file)
+                    if isinstance(prior_doc,dict) and isinstance(prior_doc.get('staging_escape_audit'),dict):
+                        prior_repair_authors=_recorded_repair_authors(prior_doc)
     result=_core_apply(payload,actor,run,project,operator=operator,operators=operators,
                        web_coordinator=web_coordinator,party_check=party_check,web_service=web_service,
                        draft_hooks=draft_hooks)
@@ -1108,7 +1145,9 @@ def apply_native(payload,actor,run,project,operator=False,operators=None,web_coo
     ctx=_CONTEXT.get()
     if ctx is not None and ctx.staging_escape_audit is not None and payload['operation']=='accept':
         audit=ctx.staging_escape_audit
-        _ensure_escape_hatch_audit_comment(run,result['native_id'],audit,row=row)
+        _ensure_escape_hatch_audit_comment(
+            run,result['native_id'],audit,row=row,extra_authors=prior_repair_authors,
+        )
         result['escape_hatch_audit']=dict(audit)
     record=KIND.existing_revisions(KIND.live_row(row,operators or ())[0]).get(result['revision'])
     if record is not None:
@@ -1219,12 +1258,13 @@ def reconcile(project,operation_id,actor,reason,disposition,run,issue_id=None,op
         prior_doc=core.read_host_json(receipt_file)
         if not isinstance(prior_doc,dict) or not isinstance(prior_doc.get('status'),str):
             raise ValueError('Malformed %s receipt; inspect before reconciling' % KIND.noun)
-        # r8-n2 / r9-n2: after a kill between the 'complete' receipt and the native audit comment,
-        # reconcile --disposition complete ensures the author-checked audit comment idempotently
-        # and persists the repairing actor on the receipt so later reconcilers recognise it.
+        # r8-n2 / r9-n2 / r10-n2b (AUTHORITY-670 v2.1 §3, Q3 Option A): after a kill between the
+        # 'complete' receipt (from apply OR from core.reconcile) and the native audit comment,
+        # record staging_audit_repaired_by on the receipt BEFORE appending the single note under
+        # the repairing actor so any later recovery recognises it and writes nothing.
+        handled_complete_audit=False
         if (disposition=='complete'
                 and prior_doc.get('status')=='complete'
-                and not prior_doc.get('reconciliation')
                 and isinstance(prior_doc.get('staging_escape_audit'),dict)
                 and isinstance(prior_doc['staging_escape_audit'].get('operator'),str)
                 and issue_id is not None and prior_doc.get('id')==issue_id):
@@ -1237,23 +1277,40 @@ def reconcile(project,operation_id,actor,reason,disposition,run,issue_id=None,op
             _confirm_accept_revision_landed(row,prior_doc,operation_id,operators)
             staging_audit=prior_doc['staging_escape_audit']
             note=_escape_hatch_audit_note(staging_audit)
-            repaired_by=prior_doc.get('staging_audit_repaired_by')
-            extra_authors=(repaired_by,) if isinstance(repaired_by,str) and repaired_by else ()
-            allowed={staging_audit['operator'],actor,*extra_authors}
-            had_comment=_has_escape_hatch_audit_comment(row,note,allowed)
-            _ensure_escape_hatch_audit_comment(
-                run,issue_id,staging_audit,row=row,author=actor,extra_authors=extra_authors,
-            )
-            if not had_comment or (
-                not extra_authors
-                and not _has_escape_hatch_audit_comment(row,note,{staging_audit['operator']})
-                and _has_escape_hatch_audit_comment(row,note,{actor})
-            ):
+            recorded_authors=_recorded_repair_authors(prior_doc)
+            allowed_recorded={staging_audit['operator'],*recorded_authors}
+            has_recorded=_has_escape_hatch_audit_comment(row,note,allowed_recorded)
+            has_repaired_by=isinstance(prior_doc.get('staging_audit_repaired_by'),str) and bool(prior_doc['staging_audit_repaired_by'])
+            if has_recorded:
+                if not prior_doc.get('reconciliation') or has_repaired_by:
+                    handled_complete_audit=True
+                    result={'operation_id':operation_id,'status':'complete','reconciled':False,
+                            'already':True,'id':issue_id,'escape_hatch_audit':dict(staging_audit)}
+                    if prior_doc.get('reconciliation'):
+                        result['reconciliation']=prior_doc['reconciliation']
+            elif _has_escape_hatch_audit_comment(row,note,{actor}):
+                # Legacy/pre-r11 recovery: actor's note landed before staging_audit_repaired_by
+                # was persisted; persist the repair author without duplicating the note.
                 updated=dict(prior_doc,staging_audit_repaired_by=actor)
                 atomic(receipt_file,updated)
-            result={'operation_id':operation_id,'status':'complete','reconciled':not had_comment,
-                    'already':had_comment,'id':issue_id,'escape_hatch_audit':dict(staging_audit)}
-        else:
+                handled_complete_audit=True
+                result={'operation_id':operation_id,'status':'complete','reconciled':False,
+                        'already':True,'id':issue_id,'escape_hatch_audit':dict(staging_audit)}
+                if prior_doc.get('reconciliation'):
+                    result['reconciliation']=prior_doc['reconciliation']
+            else:
+                if prior_doc.get('staging_audit_repaired_by')!=actor:
+                    updated=dict(prior_doc,staging_audit_repaired_by=actor)
+                    atomic(receipt_file,updated)
+                _ensure_escape_hatch_audit_comment(
+                    run,issue_id,staging_audit,row=row,author=actor,extra_authors=recorded_authors,
+                )
+                handled_complete_audit=True
+                result={'operation_id':operation_id,'status':'complete','reconciled':True,
+                        'already':False,'id':issue_id,'escape_hatch_audit':dict(staging_audit)}
+                if prior_doc.get('reconciliation'):
+                    result['reconciliation']=prior_doc['reconciliation']
+        if not handled_complete_audit:
             def _confirm_interface(row):
                 KIND.confirm_anchor(row,operators)
                 _confirm_accept_revision_landed(row,prior_doc,operation_id,operators)
@@ -1267,7 +1324,10 @@ def reconcile(project,operation_id,actor,reason,disposition,run,issue_id=None,op
                     staging_audit=rec_doc.get('staging_escape_audit')
                     target_id=result.get('id') or issue_id
                     if isinstance(staging_audit,dict) and target_id:
-                        _ensure_escape_hatch_audit_comment(run,target_id,staging_audit,author=actor)
+                        _ensure_escape_hatch_audit_comment(
+                            run,target_id,staging_audit,author=actor,
+                            extra_authors=_recorded_repair_authors(rec_doc),
+                        )
                         result['escape_hatch_audit']=dict(staging_audit)
     if plan is not None and plan['status']!='complete':
         require_breaking_writes(plan['record'])
