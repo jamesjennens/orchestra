@@ -1643,3 +1643,114 @@ print(json.dumps(admin.coordination_backup(root, project)))
                           side_effect=AssertionError('NOTE 4: journal scanned for never-staged lineage!')):
             n4_2 = self.success('accept', self.accept_body(n4_1, key=key_n4, operation_id='n4-accept'), route='web')
         self.assertEqual(2, n4_2['revision'])
+
+    def test_r8_pending_acceptance_and_reconcile_metadata_are_spec_scoped(self):
+        """ci-cause-and-fix (r8): pending receipt `acceptance` binding and `reconcile()` staging
+        metadata carry-over MUST be opt-in spec hooks kept inside interface_records.KIND.spec,
+        never injected unconditionally into non-interface specs (e.g. requirements/references)."""
+        import capability_records
+        import interface_records
+        import keyed_records
+        import reference_records
+        import requirement_governance as req_governance
+        import requirement_http as req_http
+        import requirement_records
+        from requirements import content_hash
+        from test_requirement_owner_records import ACCOUNT, OwnerNative
+
+        # (1) Real requirement owner acceptance succeeds (no premature pending `acceptance` conflict)
+        with self.subTest(case='requirement-owner-accept-no-pending-acceptance-conflict'):
+            with tempfile.TemporaryDirectory() as td:
+                req_path = Path(td) / 'reqproj'
+                req_path.mkdir()
+                req_governance.initialize(req_path, 'reqproj', ACCOUNT, 'provision-reqproj')
+                ctx = req_http.OwnerContext('reqproj', ACCOUNT, req_governance.current(req_path, 'reqproj'))
+                native = OwnerNative()
+                created = req_http.apply(
+                    req_path, ctx, 'create',
+                    {'kind': 'requirement', 'parent': 'job-1',
+                     'title': 'R8 requirement acceptance regression check',
+                     'description': 'Must accept cleanly without pending acceptance conflict'},
+                    'r8-req-create', native,
+                )
+                accepted = req_http.apply(
+                    req_path, ctx, 'accept',
+                    {'expected_revision': created['revision'], 'expected_sha256': created['sha256']},
+                    'r8-req-accept', native, created['id'],
+                )
+                self.assertEqual(accepted['acceptance_state'], 'accepted')
+                self.assertEqual(accepted['id'], created['id'])
+
+        # (2) Spec hook defaults: non-interface specs opt out; interface_records opts in
+        with self.subTest(case='spec-hook-defaults'):
+            for label, spec in (
+                ('requirement_records', requirement_records.SPEC),
+                ('reference_records', reference_records.KIND.spec),
+                ('capability_records', capability_records.KIND.spec),
+            ):
+                self.assertFalse(getattr(spec, 'pending_acceptance', False),
+                                 f'{label} must default pending_acceptance=False')
+                self.assertEqual({}, getattr(spec, 'reconcile_metadata', lambda prior: {})({
+                    'staging_provenance_verified': True,
+                    'staging_accept_route': 'operator',
+                    'staging_escape_audit': {'reason': 'x'},
+                }), f'{label} must not carry interface staging keys')
+            self.assertTrue(getattr(interface_records.KIND.spec, 'pending_acceptance', False),
+                            'interface_records.KIND.spec must opt in to pending_acceptance=True')
+
+        # (3) Non-interface pending receipt does not contain `acceptance` on uncertain write
+        with self.subTest(case='non-interface-pending-receipt-omits-acceptance'):
+            ref_native = self.natives[PROGRAM]
+            ref_native.actor = OPERATOR
+            op_ref = 'r8-ref-pending-no-acceptance'
+
+            def failing_ref_run(argv):
+                if argv[:2] == ['comments', 'add'] and any('acceptance' in str(a) for a in argv):
+                    raise ValueError('simulated evidence write crash')
+                return ref_native(argv)
+
+            with self.assertRaises(ValueError):
+                reference_records.apply_native(
+                    {'schema_version': 1, 'operation': 'draft', 'operation_id': op_ref,
+                     'key': 'r8.ref.no-pending-acceptance', 'title': 'R8 ref check',
+                     'statement': 'Pending receipt must stay acceptance-free for references.',
+                     'authority': {'type': 'decision', 'id': 'decision-42'}, 'owner': 'person:example',
+                     'review_by': payload()['review_by'], 'tags': [], 'decisions': [],
+                     'acceptance_state': 'accepted', 'acceptance': acceptance()},
+                    OPERATOR, failing_ref_run, self.project_path, operator=True, operators=[OPERATOR],
+                )
+            ref_pending = json.loads((self.project_path / reference_records.KIND.journal
+                                      / (content_hash({'operation_id': op_ref}) + '.json')).read_text(encoding='utf-8'))
+            self.assertEqual('pending', ref_pending['status'])
+            self.assertNotIn('acceptance', ref_pending,
+                             'non-interface pending receipt must not include acceptance')
+
+        # (4) Non-interface reconcile() MUST NOT carry interface-only staging_* keys
+        with self.subTest(case='non-interface-reconcile-omits-staging-keys'):
+            ref_journal = self.project_path / reference_records.KIND.journal
+            ref_journal.mkdir(parents=True, exist_ok=True)
+            op_id = 'r8-non-iface-reconcile'
+            rcpt_path = keyed_records.receipt_path(ref_journal, content_hash({'operation_id': op_id}),
+                                                   reference_records.KIND.noun)
+            rcpt_path.write_text(json.dumps({
+                'sha256': 'a' * 64, 'status': 'pending', 'actor': OPERATOR, 'id': 'ref-1',
+                'operation': 'accept', 'revision': 2,
+                'staging_provenance_verified': True,
+                'staging_accept_route': 'operator',
+                'staging_escape_audit': {'reason': 'must not leak into non-interface spec'},
+            }), encoding='utf-8')
+            fake_row = {
+                'id': 'ref-1', 'title': 'Reference: ref.one', 'status': 'closed',
+                'labels': ['reference', 'reference:accepted', 'request:' + content_hash({'operation_id': op_id})],
+                'comments': [],
+            }
+            fake_spec = copy.copy(reference_records.KIND.spec)
+            fake_spec.read_rows = lambda run, payload=None: [fake_row]
+            keyed_records.reconcile(
+                self.project_path, op_id, OPERATOR, 'verify spec-scoped reconcile metadata',
+                'complete', lambda argv: '[]', fake_spec, issue_id='ref-1',
+            )
+            reconciled_ref = json.loads(rcpt_path.read_text(encoding='utf-8'))
+            for leaked in ('staging_provenance_verified', 'staging_accept_route', 'staging_escape_audit'):
+                self.assertNotIn(leaked, reconciled_ref,
+                                 f'shared keyed_records.reconcile leaked {leaked!r} into non-interface spec!')
