@@ -338,12 +338,18 @@ def has_pm_standing(
     actor=None,
     user_id=None,
     linked_program=None,
+    link_state=None,
     area_project=None,
     authority_state=None,
     operators=None,
     owners=None,
 ):
-    """PM authority per kittrial-yncq Q1: live CAP_COORDINATE in linked program, superuser, or listed operator."""
+    """PM authority per kittrial-yncq Q1: live CAP_COORDINATE in a LIVE linked program, superuser, or listed operator.
+
+    r2-2: a program's coordinator grant counts ONLY when link_state == 'linked' (or when no non-live
+    link_state is present on a direct legacy caller); superseded/one-sided/left/proposed links NEVER
+    grant program coordinator PM standing, and standalone area agent-coordinators never hold PM standing.
+    """
     from review_workflow import listed_operator_actor
 
     if actor and listed_operator_actor(actor, operators, owners):
@@ -357,20 +363,22 @@ def has_pm_standing(
             return False
         if u.get('superuser'):
             return True
-    target_proj = linked_program or area_project
-    if not target_proj:
-        return False
-    memberships = (authority_state.get('memberships') or {}).get(target_proj) or {}
-    if user_id and memberships.get(user_id) in (('owner', 'coordinator') if linked_program else ('owner',)):
-        return True
-    # Check live agent coordinator grant in linked program
-    if actor and isinstance((authority_state.get('agents') or {}).get(actor), dict):
-        import http_authority
-        agent = authority_state['agents'][actor]
-        if agent.get('enabled') and target_proj in (agent.get('projects') or ()):
-            grant = http_authority.coordinator_grant(authority_state, target_proj, actor)
-            if grant is not None and http_authority.grant_issuer_holds(authority_state, target_proj, grant):
-                return True
+    live_program = linked_program if (linked_program and (link_state is None or link_state == 'linked')) else None
+    if live_program:
+        prog_memberships = (authority_state.get('memberships') or {}).get(live_program) or {}
+        if user_id and prog_memberships.get(user_id) in ('owner', 'coordinator'):
+            return True
+        if actor and isinstance((authority_state.get('agents') or {}).get(actor), dict):
+            import http_authority
+            agent = authority_state['agents'][actor]
+            if agent.get('enabled') and live_program in (agent.get('projects') or ()):
+                grant = http_authority.coordinator_grant(authority_state, live_program, actor)
+                if grant is not None and http_authority.grant_issuer_holds(authority_state, live_program, grant):
+                    return True
+    if area_project:
+        area_memberships = (authority_state.get('memberships') or {}).get(area_project) or {}
+        if user_id and area_memberships.get(user_id) == 'owner':
+            return True
     return False
 
 
@@ -722,22 +730,49 @@ def latch_sticky_security(area_store, task_id, *, caller, source='queue', now=No
 
 
 def _merge_override_into_snap(snap, ov, caller, now_str):
-    """Merge one stage consumption into snap['consumed_overrides'] without overwriting prior stages (cx4)."""
+    """Merge one stage consumption into snap['consumed_overrides'] under the area lock (cx4 + r2-4).
+
+    Refuses any conflicting operation_id for an already-recorded stage or any mismatch in
+    (project, task_id, target, lane, rule). Allows exact-operation_id idempotent retry.
+    """
     ref = ov['decision_ref']
+    stage = ov['stage']
+    op_id = ov['operation_id']
+    task_id = ov.get('task_id') if ov.get('task_id') is not None else ov.get('task')
     existing = snap['consumed_overrides'].get(ref)
     if isinstance(existing, dict):
+        for field, incoming in (
+            ('project', ov['project']),
+            ('task_id', task_id),
+            ('target', ov['target']),
+            ('lane', ov['lane']),
+            ('rule', ov['rule']),
+        ):
+            if existing.get(field) != incoming:
+                raise PairingRefusal(
+                    'Override %s was already consumed for a different %s (%r != %r)'
+                    % (ref, field, existing.get(field), incoming),
+                    status=409, code='override_refused',
+                )
         stages = dict(existing.get('stages') or {})
-        stages[ov['stage']] = ov['operation_id']
+        prior_op = stages.get(stage)
+        if prior_op is not None and prior_op != op_id:
+            raise PairingRefusal(
+                'Override %s stage %s was already consumed by conflicting operation_id %r (cannot overwrite with %r)'
+                % (ref, stage, prior_op, op_id),
+                status=409, code='override_refused',
+            )
+        stages[stage] = op_id
         updated = dict(existing, stages=stages)
     else:
         updated = {
             'decision_ref': ref,
             'project': ov['project'],
-            'task_id': ov['task_id'],
+            'task_id': task_id,
             'target': ov['target'],
             'lane': ov['lane'],
             'rule': ov['rule'],
-            'stages': {ov['stage']: ov['operation_id']},
+            'stages': {stage: op_id},
             'overridden_by': caller,
             'consumed_at': now_str,
         }
@@ -842,6 +877,7 @@ def queue_enqueue(
     decision_loader=None,
     authority_state=None,
     operators=None,
+    operation_id=None,
     now=None,
 ):
     """Append an item to a lane's queue tail with CAS, ownership, restrictions, and pairing checks."""
@@ -898,7 +934,7 @@ def queue_enqueue(
         queue_entry=entry,
         reviewer_lane_id=lane_id,
         override_decision_id=entry.get('override_decision_id'),
-        operation_id='enqueue-' + str(entry.get('entry_id')),
+        operation_id=operation_id or ('enqueue-' + str(entry.get('entry_id'))),
         caller_is_pm=is_pm,
         decision_loader=decision_loader,
         authority_state=authority_state,
@@ -955,6 +991,7 @@ def queue_start(
     decision_loader=None,
     authority_state=None,
     operators=None,
+    operation_id=None,
     now=None,
 ):
     """Promote queue[0] to current (enforcing head ownership on shared lanes + pairing)."""
@@ -996,7 +1033,7 @@ def queue_start(
         queue_entry=head,
         reviewer_lane_id=lane_id,
         override_decision_id=head.get('override_decision_id'),
-        operation_id='start-' + head['entry_id'],
+        operation_id=operation_id or ('start-' + head['entry_id']),
         caller_is_pm=is_pm,
         decision_loader=decision_loader,
         authority_state=authority_state,
@@ -1722,8 +1759,16 @@ def latch_sticky_security_after_bd(project_path, project_id, argv, stdout_text, 
     )
     if not activation['active']:
         return []
+    tids = _extract_task_ids_from_bd(argv, stdout_text)
+    if not tids:
+        raise PairingRefusal(
+            'Partial commit: native bd security-label write succeeded, but task ID could not be extracted '
+            'to latch sticky_security in %s.' % project_id,
+            status=503, code='latch_failed', partial_commit=True,
+            committed_step='native bd security-label write in %s' % project_id,
+        )
     latched = []
-    for tid in _extract_task_ids_from_bd(argv, stdout_text):
+    for tid in tids:
         latch_sticky_security(area_store, tid, caller=actor, source='label', now=now)
         latched.append(tid)
     return latched
@@ -1744,6 +1789,7 @@ def execute_dispatch_mutation(
     link_state=None,
     link_accepted_at=None,
     native_labels=(),
+    labels_error=None,
     decision_loader=None,
     authority_state=None,
     operators=None,
@@ -1751,20 +1797,63 @@ def execute_dispatch_mutation(
     area_lock=None,
     program_lock=None,
 ):
-    """Unified area-first dispatch mutation runner for BOTH host and InProcessBackend (S6 + C1 + cx3 + cx4).
+    """Unified area-first dispatch mutation runner for BOTH host and InProcessBackend (S6 + C1 + cx3 + cx4 + r2-3 + r2-4).
 
     Never nests cross-project locks:
-    - Step 1 (when shared enqueue/start/update carries security=True or authoritative native 'security' label):
-      latches area sticky_security FIRST under area_lock, releases area_lock;
+    - Pre-check (r2-3): if native_labels is None (lookup failed/unknown) on enqueue/start/update, refuses fail-closed.
+    - Step 1 (under area_lock, BEFORE program_lock):
+      (a) for shared enqueue/start carrying override_decision_id: verifies pairing & durably reserves
+          override consumption in area_store FIRST (rejecting conflicting stage operation_ids under area_lock
+          and enabling idempotent exact-retry recovery if Step 2 fails);
+      (b) for shared enqueue/start/update carrying security=True or native 'security' label:
+          latches area sticky_security FIRST under area_lock;
+      then releases area_lock.
     - Step 2: executes the mutation under target lock (program_lock for shared, area_lock for local);
-      on failure after Step 1 committed, explicitly reports that Step 1 committed and Step 2 failed;
-    - Step 3 (cx4: when shared enqueue/start consumed an override): releases program_lock and records
-      consumed_overrides in area_store under sequential area_lock.
+      on failure after Step 1 committed, attaches partial_commit=True & committed_step and explicitly
+      reports which step(s) committed and which failed.
     """
     import contextlib
 
     def _lock(fn):
         return fn() if callable(fn) else contextlib.nullcontext()
+
+    def _raise_partial(err, committed_desc, step2_desc):
+        msg = (
+            'Partial commit: step 1 (%s) COMMITTED; step 2 (%s) FAILED: %s'
+            % (committed_desc, step2_desc, err)
+        )
+        if isinstance(err, PairingRefusal):
+            raise PairingRefusal(
+                msg, status=err.status, code=err.code,
+                partial_commit=True, committed_step=committed_desc,
+            ) from None
+        if isinstance(err, OSError):
+            exc = OSError(err.errno, msg) if err.errno is not None else OSError(msg)
+            exc.partial_commit = True
+            exc.committed_step = committed_desc
+            raise exc from None
+        exc = RuntimeError(msg)
+        exc.partial_commit = True
+        exc.committed_step = committed_desc
+        raise exc from err
+
+    if operation in ('enqueue', 'start', 'update') and native_labels is None:
+        # Check board activation first so non-live links / corrupt boards surface their exact code,
+        # and active boards refuse fail-closed with labels_unreadable BEFORE any mutation!
+        dispatch_pairing.evaluate_board_activation(
+            project=area_id,
+            area_board=area_store.read_raw() if area_store is not None else None,
+            program_board=program_store.read_raw() if program_store is not None else None,
+            link_state=link_state,
+            link_accepted_at=link_accepted_at,
+            linked_program=program_id,
+            item_label=area_id,
+        )
+        raise PairingRefusal(
+            'Dispatch %s refused: authoritative task labels cannot be verified (%s); cannot confirm security status.'
+            % (operation, labels_error or 'label lookup failed'),
+            status=503, code='labels_unreadable',
+        )
 
     lane_id = payload.get('lane_id') if isinstance(payload, dict) else None
     owner_scope = payload.get('owner_scope') if isinstance(payload, dict) else None
@@ -1777,15 +1866,23 @@ def execute_dispatch_mutation(
             is_shared_target = True
 
     has_native_sec = any(str(l).strip().lower() == 'security' for l in (native_labels or ()))
-    area_latched_task = None
+    committed_steps = []
+    reserved_override_ref = None
+    eff_op_id = payload.get('operation_id') if isinstance(payload, dict) else None
 
-    # C1 / cx3: Step 1 — area-first sticky security latch for shared-lane security mutations
+    # C1 / cx3 / r2-4: Step 1 — area-first override reservation & sticky security latch under area_lock
     if is_shared_target and operation in ('enqueue', 'start', 'update'):
         sec_requested = False
         sec_task_id = None
+        ov_ref = None
+        ov_entry = None
         if operation == 'enqueue' and isinstance(payload.get('entry'), dict):
-            sec_task_id = payload['entry'].get('item')
-            sec_requested = bool(payload['entry'].get('security')) or has_native_sec
+            ov_entry = payload['entry']
+            sec_task_id = ov_entry.get('item')
+            sec_requested = bool(ov_entry.get('security')) or has_native_sec
+            ov_ref = ov_entry.get('override_decision_id')
+            if not eff_op_id:
+                eff_op_id = 'enqueue-' + str(ov_entry.get('entry_id'))
         elif operation == 'update' and isinstance(payload.get('updates'), dict):
             sec_requested = bool(payload['updates'].get('security')) or has_native_sec
             if program_store is not None:
@@ -1800,13 +1897,61 @@ def execute_dispatch_mutation(
             ps = program_store.read_raw() or {}
             q = (ps.get('queues') or {}).get(lane_id) or {}
             if q.get('queue'):
-                head = q['queue'][0]
-                sec_task_id = head.get('item')
-                sec_requested = bool(head.get('security')) or has_native_sec
-        if sec_requested and sec_task_id:
+                ov_entry = q['queue'][0]
+                sec_task_id = ov_entry.get('item')
+                sec_requested = bool(ov_entry.get('security')) or has_native_sec
+                ov_ref = ov_entry.get('override_decision_id')
+                if not eff_op_id and ov_entry.get('entry_id') is not None:
+                    eff_op_id = 'start-' + str(ov_entry.get('entry_id'))
+
+        need_area_step1 = (sec_requested and bool(sec_task_id)) or (
+            operation in ('enqueue', 'start') and bool(ov_ref) and isinstance(ov_entry, dict)
+        )
+        if need_area_step1:
             with _lock(area_lock):
-                latch_sticky_security(area_store, sec_task_id, caller=caller, source='queue', now=now)
-                area_latched_task = sec_task_id
+                ov_to_record = None
+                if operation in ('enqueue', 'start') and ov_ref and isinstance(ov_entry, dict):
+                    a_snap_pre = area_store.read_raw()
+                    p_snap_pre = program_store.read_raw() if program_store is not None else None
+                    pr_pre = dispatch_pairing.check_pairing(
+                        stage=operation,
+                        project=ov_entry.get('area') or area_id,
+                        task_id=ov_entry.get('item') or '',
+                        area_board=a_snap_pre,
+                        program_board=p_snap_pre,
+                        link_state=link_state,
+                        link_accepted_at=link_accepted_at,
+                        linked_program=program_id,
+                        native_labels=native_labels,
+                        contribution_id=ov_entry.get('contribution_id'),
+                        commit=ov_entry.get('commit'),
+                        round_id=ov_entry.get('round'),
+                        queue_entry=ov_entry,
+                        reviewer_lane_id=lane_id,
+                        override_decision_id=ov_ref,
+                        operation_id=eff_op_id,
+                        caller_is_pm=is_pm,
+                        decision_loader=decision_loader,
+                        authority_state=authority_state,
+                        operators=operators,
+                    )
+                    ov_to_record = pr_pre.get('override_used')
+                if sec_requested and sec_task_id:
+                    latch_sticky_security(area_store, sec_task_id, caller=caller, source='queue', now=now)
+                    committed_steps.append('area sticky_security latch for %s in %s' % (sec_task_id, area_id))
+                if ov_to_record is not None:
+                    try:
+                        record_override_consumption(area_store, ov_to_record, caller=caller, now=now)
+                    except Exception as err:
+                        if committed_steps:
+                            _raise_partial(err, '; '.join(committed_steps),
+                                           'area override consumption write in %s' % area_id)
+                        raise
+                    reserved_override_ref = ov_to_record['decision_ref']
+                    committed_steps.append(
+                        'area override consumption for %s (%s) in %s'
+                        % (reserved_override_ref, operation, area_id)
+                    )
 
     if is_shared_target:
         if program_store is None:
@@ -1819,35 +1964,22 @@ def execute_dispatch_mutation(
                     operation=operation, payload=payload, caller=caller, is_pm=is_pm, is_area_coord=is_area_coord,
                     caller_area=caller_area or area_id, link_state=link_state, link_accepted_at=link_accepted_at,
                     native_labels=native_labels, decision_loader=decision_loader, authority_state=authority_state,
-                    operators=operators, now=now,
+                    operators=operators, operation_id=eff_op_id, now=now,
                 )
         except Exception as err:
-            if area_latched_task is not None:
-                msg = (
-                    'Partial commit: step 1 (area sticky_security latch for %s in %s) COMMITTED; '
-                    'step 2 (program %s write on %s) FAILED: %s'
-                    % (area_latched_task, area_id, operation, program_id, err)
-                )
-                if isinstance(err, PairingRefusal):
-                    raise PairingRefusal(msg, status=err.status, code=err.code) from None
-                if isinstance(err, OSError):
-                    raise OSError(err.errno, msg) if err.errno is not None else OSError(msg) from None
-                raise RuntimeError(msg) from err
+            if committed_steps:
+                _raise_partial(err, '; '.join(committed_steps), 'program %s write on %s' % (operation, program_id))
             raise
-        # cx4: Step 3 — persist shared enqueue/start override consumption into area_store (sequential, never nested!)
+        # Safety net: if an override was returned that wasn't already reserved in Step 1, persist under sequential area_lock
         if isinstance(res, dict) and res.get('override_used') is not None:
-            try:
-                with _lock(area_lock):
-                    record_override_consumption(area_store, res['override_used'], caller=caller, now=now)
-            except Exception as err:
-                msg = (
-                    'Partial commit: program %s write on %s COMMITTED; '
-                    'area override consumption write in %s FAILED: %s'
-                    % (operation, program_id, area_id, err)
-                )
-                if isinstance(err, OSError):
-                    raise OSError(err.errno, msg) if err.errno is not None else OSError(msg) from None
-                raise RuntimeError(msg) from err
+            ov_res = res['override_used']
+            if ov_res.get('decision_ref') != reserved_override_ref:
+                try:
+                    with _lock(area_lock):
+                        record_override_consumption(area_store, ov_res, caller=caller, now=now)
+                except Exception as err:
+                    _raise_partial(err, 'program %s write on %s' % (operation, program_id),
+                                   'area override consumption write in %s' % area_id)
         return res
 
     with _lock(area_lock):
@@ -1856,7 +1988,7 @@ def execute_dispatch_mutation(
             operation=operation, payload=payload, caller=caller, is_pm=is_pm, is_area_coord=is_area_coord,
             caller_area=caller_area or area_id, link_state=link_state, link_accepted_at=link_accepted_at,
             native_labels=native_labels, decision_loader=decision_loader, authority_state=authority_state,
-            operators=operators, now=now,
+            operators=operators, operation_id=eff_op_id, now=now,
         )
 
 
@@ -1876,6 +2008,7 @@ def execute_locked_mutation(
     link_state=None,
     link_accepted_at=None,
     native_labels=(),
+    labels_error=None,
     decision_loader=None,
     authority_state=None,
     operators=None,
@@ -1900,6 +2033,7 @@ def execute_locked_mutation(
         link_state=link_state,
         link_accepted_at=link_accepted_at,
         native_labels=native_labels,
+        labels_error=labels_error,
         decision_loader=decision_loader,
         authority_state=authority_state,
         operators=operators,
@@ -1927,6 +2061,7 @@ def _dispatch_op_under_lock(
     decision_loader,
     authority_state,
     operators,
+    operation_id=None,
     now,
 ):
     if operation == 'lane-set':
@@ -1940,7 +2075,8 @@ def _dispatch_op_under_lock(
             expected_revision=payload['expected_revision'], caller=caller, is_pm=is_pm,
             caller_area=caller_area, area_store=area_store, program_store=program_store,
             link_state=link_state, link_accepted_at=link_accepted_at, native_labels=native_labels,
-            decision_loader=decision_loader, authority_state=authority_state, operators=operators, now=now,
+            decision_loader=decision_loader, authority_state=authority_state, operators=operators,
+            operation_id=operation_id, now=now,
         )
     if operation == 'start':
         return queue_start(
@@ -1948,7 +2084,7 @@ def _dispatch_op_under_lock(
             caller=caller, is_pm=is_pm, caller_area=caller_area, area_store=area_store,
             program_store=program_store, link_state=link_state, link_accepted_at=link_accepted_at,
             native_labels=native_labels, decision_loader=decision_loader, authority_state=authority_state,
-            operators=operators, now=now,
+            operators=operators, operation_id=operation_id, now=now,
         )
     if operation == 'complete':
         return queue_complete(
@@ -2096,14 +2232,11 @@ def read_board(
         overrides = [dict(v) for v in (area_snap.get('consumed_overrides') or {}).values()]
         security_clears = list(area_snap.get('security_clears') or [])
         unlinked = area_snap.get('unlinked')
-    # Program board aggregates readable areas (Note 5)
+    # Program board aggregates readable areas (Note 5 + r2-0 fail closed on corrupt area board)
     if readable_area_stores:
         unlinked_list = []
         for a_name, a_store in sorted(readable_area_stores.items()):
-            try:
-                a_snap = a_store.read_raw()
-            except PairingRefusal:
-                continue
+            a_snap = a_store.read_raw()
             if not isinstance(a_snap, dict):
                 continue
             for v in (a_snap.get('consumed_overrides') or {}).values():

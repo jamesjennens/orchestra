@@ -25,12 +25,14 @@ TAG_RE = re.compile(r'^[a-z0-9][a-z0-9_-]{0,63}\Z')
 
 
 class PairingRefusal(ValueError):
-    """Refused pairing, override, authority, or dispatch-board check. Nothing was written."""
+    """Refused pairing, override, authority, or dispatch-board check."""
 
-    def __init__(self, message, *, status=409, code='pairing_refused'):
+    def __init__(self, message, *, status=409, code='pairing_refused', partial_commit=False, committed_step=None):
         super().__init__(message)
         self.status = status
         self.code = code
+        self.partial_commit = bool(partial_commit)
+        self.committed_step = committed_step
 
 
 def normalize_vendor(value):
@@ -371,8 +373,13 @@ def is_task_security(
     queue_entry=None,
     build_attribution=None,
 ):
-    """Sticky security evaluation (PLAN r4 §3.1(2) + M1 + X1 + X7 + X8)."""
-    if any(str(lbl).strip().lower() == 'security' for lbl in (native_labels or ())):
+    """Sticky security evaluation (PLAN r4 §3.1(2) + M1 + X1 + X7 + X8 + r2-3)."""
+    if native_labels is None:
+        raise PairingRefusal(
+            'Security status cannot be verified for %s: authoritative native task labels are unreadable.' % (task_id,),
+            status=503, code='labels_unreadable',
+        )
+    if any(str(lbl).strip().lower() == 'security' for lbl in native_labels):
         return True
     if isinstance(queue_entry, dict) and queue_entry.get('security') is True:
         return True
