@@ -3553,6 +3553,7 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, revie
                     'commit': r_payload['commit'],
                     'reviewer_lane': r_payload.get('reviewer_lane'),
                     'reviewer_vendor': r_payload.get('reviewer_vendor'),
+                    'author_verified': r_payload.get('author_verified'),
                     'on_behalf_of': r_payload.get('on_behalf_of'),
                 })
             p_owners, _ = load_party_owners(owners)

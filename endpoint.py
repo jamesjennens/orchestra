@@ -1822,20 +1822,55 @@ def _verified_dispatch_web_uid(request, authority_config, project, *, capability
     return uid, True
 
 
-def _ssh_dispatch_operator_standing(path, actor, operators, key_projects=None, key_principal=None):
-    """Server-side operator/coordinator standing for SSH and direct host routes (r3-m1).
+VIA_SSH_ENV = 'ORCHESTRA_VIA_SSH'
+
+
+def _is_via_ssh(via_ssh=None, key_projects=None, key_principal=None):
+    """Whether this invocation arrived over SSH (kittrial-xugj).
+
+    ssh_forced_command.py sets ORCHESTRA_VIA_SSH=1 on EVERY SSH line (unbound, project-only,
+    or principal-bound) after stripping any caller environment. Any SSH key flag also implies SSH.
+    """
+    if via_ssh is not None:
+        return bool(via_ssh) or key_projects is not None or key_principal is not None
+    return bool(os.environ.get(VIA_SSH_ENV)) or key_projects is not None or key_principal is not None
+
+
+def _any_dispatch_board_in_root(root):
+    """Return True if any project under root/projects has a dispatch board file or directory.
+
+    Used so unpaired runtimes with zero dispatch boards perform no bd reference read on ordinary
+    reviews or bd writes (ci-red-fix-rules / T9). Fails closed (True) if root/projects cannot be read.
+    """
+    proj_root = Path(root) / 'projects'
+    try:
+        if not proj_root.is_dir():
+            return False
+        for child in proj_root.iterdir():
+            if not child.is_dir():
+                continue
+            if (child / '.dispatch-board.json').exists() or (child / '.dispatch-board').is_dir():
+                return True
+    except OSError:
+        return True
+    return False
+
+
+def _ssh_dispatch_operator_standing(path, actor, operators, key_projects=None, key_principal=None, *, via_ssh=None):
+    """Server-side operator/coordinator standing for SSH and direct host routes (r3-m1, r5 xugj).
 
     Follows the COORDINATOR_COMMANDS / _ssh_snooze_identity rule:
-    - Project-only SSH keys (key_projects set, key_principal None) have NO server-verified
-      principal; actor is caller-supplied and NEVER holds operator or coordinator standing.
+    - Any SSH key without a principal (unbound OR project-only) has NO server-verified principal;
+      actor is caller-supplied and NEVER holds operator or coordinator standing (kittrial-xugj).
     - Principal-bound SSH keys (key_principal set) must match sessions.owners(path) for actor
       and be a listed operator via review_workflow.listed_operator_actor.
-    - Direct host invocations (no SSH key flags) require listed_operator_actor.
+    - Direct host invocations (not via SSH, no SSH key flags) require listed_operator_actor.
     """
     from review_workflow import listed_operator_actor
     if not isinstance(actor, str) or not actor:
         return False
-    if key_projects is not None and key_principal is None:
+    is_ssh = _is_via_ssh(via_ssh, key_projects, key_principal)
+    if is_ssh and key_principal is None:
         return False
     owned = None
     try:
@@ -1853,13 +1888,15 @@ def _ssh_dispatch_operator_standing(path, actor, operators, key_projects=None, k
 
 def _resolve_dispatch_context(root, path, name, actor, *, authority_config=None, authority_state=None,
                               operators=None, uid=None, key_projects=None, key_principal=None,
-                              web_has_coord=False, require_authority_read=False):
-    """Server-side trusted dispatch-board context (kittrial-5bb.687.1 r2/r3/r4).
+                              web_has_coord=False, require_authority_read=False,
+                              via_ssh=None, project_path=None, area_lock_held=False):
+    """Server-side trusted dispatch-board context (kittrial-5bb.687.1 r2/r3/r4/r5).
 
     Resolves the linked program project and live link state strictly from trusted reference
     records (program.member-of and program.area.<name>), NEVER from any request body.
     Fails closed on EVERY read/parse/write error when a board or program link exists.
-    Legacy projects with NO board and NO program.member-of link never read http-state.json (r3-s2 / T9).
+    Unpaired areas in runtimes with no dispatch boards require no reference read and no
+    http-state.json read at all (ci-red-fix-rules / T9).
     """
     import dispatch_board
     import dispatch_pairing
@@ -1867,6 +1904,7 @@ def _resolve_dispatch_context(root, path, name, actor, *, authority_config=None,
     import reference_records
     from read_cache import cached_export_rows
 
+    _proj_path = project_path if callable(project_path) else (lambda other: dispatch_board.resolve_project_path(root, other))
     ops = operators if operators is not None else configured_operators(root)
     area_store = dispatch_board.HostDispatchStore(path, name)
     try:
@@ -1877,17 +1915,33 @@ def _resolve_dispatch_context(root, path, name, actor, *, authority_config=None,
             status=503, code='corrupt_board',
         ) from None
 
+    # kittrial-xugj (r5 verified-review-authors): server-verified author facts only
+    web_verified_author = bool(authority_config is not None and uid is not None)
+    verified_key_principal = None
+    if authority_config is None and key_principal is not None and isinstance(actor, str) and actor:
+        try:
+            from sessions import owners as _session_owners
+            _own = _session_owners(path)
+            if isinstance(_own, dict) and _own.get(actor) == key_principal:
+                verified_key_principal = key_principal
+        except (ValueError, OSError):
+            verified_key_principal = None
+
     def _run_proj(proj_path):
         def _r(argv):
             stdout, _ = native.split(native.run(native.argv(root, proj_path, actor, argv), environment(root)))
             return stdout
         return _r
 
+    any_board = has_area_board or _any_dispatch_board_in_root(root)
     area_ref_items = []
-    if (path / '.beads' / 'metadata.json').is_file():
+    if (any_board or require_authority_read or authority_state is not None) and (path / '.beads' / 'metadata.json').is_file():
         try:
-            with held_coordination_lock(path, shared=True):
+            if area_lock_held:
                 area_rows = cached_export_rows(root, path, _run_proj(path), name)
+            else:
+                with held_coordination_lock(path, shared=True):
+                    area_rows = cached_export_rows(root, path, _run_proj(path), name)
             area_ref_items = reference_records.links(area_rows, ops).get('items') or []
         except Exception as err:
             raise dispatch_pairing.PairingRefusal(
@@ -1902,7 +1956,7 @@ def _resolve_dispatch_context(root, path, name, actor, *, authority_config=None,
 
     def _decision_loader(dec_proj, dec_id):
         try:
-            dpath = project_dir(root, dec_proj)
+            dpath = _proj_path(dec_proj)
         except ValueError as err:
             raise dispatch_pairing.PairingRefusal(
                 'Pairing override refused: invalid decision project %r (%s)' % (dec_proj, err),
@@ -1924,7 +1978,7 @@ def _resolve_dispatch_context(root, path, name, actor, *, authority_config=None,
     # r3-s2 (T9): A legacy project with NO board and NO program.member-of link must NOT read http-state.json!
     if (authority_state is None and authority_config is None and not require_authority_read
             and not has_area_board and not has_member_ref):
-        host_op = _ssh_dispatch_operator_standing(path, actor, ops, key_projects, key_principal)
+        host_op = _ssh_dispatch_operator_standing(path, actor, ops, key_projects, key_principal, via_ssh=via_ssh)
         return {
             'program': None,
             'program_path': None,
@@ -1936,6 +1990,8 @@ def _resolve_dispatch_context(root, path, name, actor, *, authority_config=None,
             'is_area_coord': host_op,
             'authority_state': None,
             'decision_loader': _decision_loader,
+            'web_verified_author': web_verified_author,
+            'verified_key_principal': verified_key_principal,
         }
 
     st = authority_state
@@ -1962,7 +2018,7 @@ def _resolve_dispatch_context(root, path, name, actor, *, authority_config=None,
 
     def _prog_ref_loader(prog_name):
         try:
-            ppath = project_dir(root, prog_name)
+            ppath = _proj_path(prog_name)
         except ValueError as err:
             raise dispatch_pairing.PairingRefusal(
                 'Pairing refused: invalid program reference %r in %s (%s)' % (prog_name, name, err),
@@ -1991,7 +2047,7 @@ def _resolve_dispatch_context(root, path, name, actor, *, authority_config=None,
     program_store = None
     if program_id:
         try:
-            cand = project_dir(root, program_id)
+            cand = _proj_path(program_id)
         except ValueError as err:
             raise dispatch_pairing.PairingRefusal(
                 'Pairing refused: invalid linked program %r (%s)' % (program_id, err),
@@ -2005,10 +2061,15 @@ def _resolve_dispatch_context(root, path, name, actor, *, authority_config=None,
     if link_state_val == 'linked' and area_store.exists():
         cur_snap = area_store.read_raw()
         if isinstance(cur_snap, dict) and isinstance(cur_snap.get('unlinked'), dict):
-            with held_coordination_lock(path, shared=False):
+            if area_lock_held:
                 dispatch_board.retire_unlink_if_linked(
                     area_store, link_state=link_state_val, linked_program=program_id,
                 )
+            else:
+                with held_coordination_lock(path, shared=False):
+                    dispatch_board.retire_unlink_if_linked(
+                        area_store, link_state=link_state_val, linked_program=program_id,
+                    )
 
     # r3-m1 & r3-m2: Server-side authority ONLY; NO default True!
     # Pass program_id + link_state_val so has_pm_standing refuses area owners whenever any program.member-of exists.
@@ -2024,7 +2085,7 @@ def _resolve_dispatch_context(root, path, name, actor, *, authority_config=None,
             )
         )
     else:
-        host_op = _ssh_dispatch_operator_standing(path, actor, ops, key_projects, key_principal)
+        host_op = _ssh_dispatch_operator_standing(path, actor, ops, key_projects, key_principal, via_ssh=via_ssh)
         is_pm = bool(host_op)
         is_area_coord = bool(host_op)
 
@@ -2039,6 +2100,8 @@ def _resolve_dispatch_context(root, path, name, actor, *, authority_config=None,
         'is_area_coord': is_area_coord,
         'authority_state': st,
         'decision_loader': _decision_loader,
+        'web_verified_author': web_verified_author,
+        'verified_key_principal': verified_key_principal,
     }
 
 
@@ -2218,6 +2281,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
             authority_state=authority_state, operators=operators, uid=uid,
             key_projects=key_projects, key_principal=key_principal,
             web_has_coord=web_has_coord, require_authority_read=True,
+            project_path=lambda other: project_dir(root, other),
         )
         # Never let caller-supplied body['link_state'] or body['program'] override trusted server derivation!
         clean_body = dict(body)
@@ -2365,6 +2429,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                 root, path, name, actor, authority_config=authority_config,
                 authority_state=authority_state, operators=operators, uid=uid_d,
                 key_projects=key_projects, key_principal=key_principal,
+                project_path=lambda other: project_dir(root, other),
             )
         if action=='review':
             import review_standards
@@ -4473,17 +4538,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
     if _notes_over_limit(args,attachments):raise ValueError(NOTES_TOO_LONG)
     with tempfile.TemporaryDirectory(prefix='request-',dir=root) as tmp:
         final=_expand_bd_argv(args,attachments,tmp)
-        bd_dispatch_ctx=None
-        if args[0] in ('create','update'):
-            import dispatch_board
-            lbl_req = label_guard_request(args, attachments)
-            if (dispatch_board._bd_argv_adds_security_label(final)
-                    or (isinstance(lbl_req, dict) and lbl_req.get('kind') == 'inherit')):
-                bd_dispatch_ctx=_resolve_dispatch_context(
-                    root, path, name, actor, authority_config=authority_config,
-                    authority_state=authority_state, key_projects=key_projects,
-                    key_principal=key_principal,
-                )
+        inherited_labels=None
         with held_coordination_lock(path,shared=coordination_lock_shared(request,'bd',args)):
             # Refuse assignment on an assigned-mode project before reading the
             # destination roster. Both checks see the same parsed flag spellings.
@@ -4582,19 +4637,26 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
             runner=NativeRunner(bd_dispatch, project=path)
             def bd_effect():
                 answer=runner(final)
-                # kittrial-5bb.687.1 S1 (C5 / X8 / cx1): latch sticky security AFTER the native label write
-                # at the bd_dispatch call site (NOT in _guard_reserved_labels), with server-resolved program context.
+                # kittrial-5bb.687.1 S1 (C5 / X8 / cx1 / r3-s3 / r5 ci-red): latch sticky security AFTER
+                # the native label write succeeds (so refused creates/updates never run extra bd reference exports).
                 if isinstance(answer,dict) and answer.get('returncode')==0 and final and final[0] in ('create','update'):
                     import dispatch_board
-                    dctx_bd = bd_dispatch_ctx if isinstance(bd_dispatch_ctx, dict) else {}
                     inherited_sec = 'security' in {str(lbl).strip().lower() for lbl in (inherited_labels or ())}
-                    dispatch_board.latch_sticky_security_after_bd(
-                        path, name, final, answer.get('stdout') or '', actor=actor,
-                        program_store=dctx_bd.get('program_store'),
-                        link_state=dctx_bd.get('link_state'),
-                        link_accepted_at=dctx_bd.get('link_accepted_at'),
-                        inherited_security=inherited_sec,
-                    )
+                    if dispatch_board._bd_argv_adds_security_label(final) or inherited_sec:
+                        dctx_bd = _resolve_dispatch_context(
+                            root, path, name, actor, authority_config=authority_config,
+                            authority_state=authority_state, key_projects=key_projects,
+                            key_principal=key_principal,
+                            project_path=lambda other: project_dir(root, other),
+                            area_lock_held=True,
+                        )
+                        dispatch_board.latch_sticky_security_after_bd(
+                            path, name, final, answer.get('stdout') or '', actor=actor,
+                            program_store=dctx_bd.get('program_store'),
+                            link_state=dctx_bd.get('link_state'),
+                            link_accepted_at=dctx_bd.get('link_accepted_at'),
+                            inherited_security=inherited_sec,
+                        )
                 if assignment_note and isinstance(answer,dict):
                     answer=dict(answer)
                     answer['stderr']=(answer.get('stderr') or '')+assignment_note+'\n'
@@ -5015,6 +5077,8 @@ def main():
             raise ValueError('--key-project is for an SSH key line and cannot be combined with --authority-store')
         if a.key_principal is not None and a.authority_store:
             raise ValueError('--key-principal is for an SSH key line and cannot be combined with --authority-store')
+        if os.environ.get(VIA_SSH_ENV) and a.authority_store:
+            raise ValueError('ORCHESTRA_VIA_SSH is for an SSH key line and cannot be combined with --authority-store')
         from admin import validate_name
         key_projects=None if a.key_project is None else frozenset(validate_name(name) for name in a.key_project)
         if a.key_principal is not None and len(a.key_principal)>1:

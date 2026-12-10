@@ -842,6 +842,9 @@ def check_pairing(
         for rec in (standing_recommendations or ()):
             if not isinstance(rec, dict):
                 continue
+            # kittrial-xugj (r5 verified-review-authors): only server-verified authors count
+            if rec.get('author_verified') is not True:
+                continue
             if rec.get('contribution') != contribution_id:
                 continue
             if str(rec.get('commit') or '').lower() != c_commit_l:

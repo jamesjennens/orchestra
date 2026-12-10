@@ -715,7 +715,11 @@ class InProcessBackend:
             self.decision_journal_root = Path(decision_journal_root)
         else:
             store_path = getattr(getattr(service, 'store', None), 'path', None)
-            self.decision_journal_root = Path(store_path).parent if store_path is not None else None
+            self.decision_journal_root = (
+                Path(store_path).parent
+                if isinstance(store_path, (str, os.PathLike)) and store_path
+                else None
+            )
 
     @staticmethod
     def _standards_error(err):
@@ -2179,11 +2183,12 @@ class InProcessBackend:
                             'commit': srec['commit'],
                             'reviewer_lane': srec.get('reviewer_lane'),
                             'reviewer_vendor': srec.get('reviewer_vendor'),
+                            'author_verified': srec.get('author_verified'),
                             'on_behalf_of': srec.get('on_behalf_of'),
                         })
                     is_pm_caller = dispatch_board.has_pm_standing(
                         actor=actor, user_id=principal.user_id,
-                        linked_program=prog_id, link_state=link_st,
+                        linked_program=(prog_id if link_st == 'linked' else None), link_state=link_st,
                         area_project=project_id, authority_state=self.service.state,
                     )
                     pr_app = dispatch_pairing.check_pairing(
@@ -2397,8 +2402,8 @@ class InProcessBackend:
             raise forbidden('Nobody recommends their own contribution')
         if author_key(actor) in {author_key(record['actor']) for record in self._standing_recommendations(task, records)}:
             raise conflict(rec.ALREADY_RECOMMENDED % actor)
-        if 'reviewer_lane' in payload or 'reviewer_vendor' in payload:
-            raise invalid('reviewer_lane and reviewer_vendor are server-derived and may not be supplied by the caller')
+        if 'reviewer_lane' in payload or 'reviewer_vendor' in payload or 'author_verified' in payload:
+            raise invalid('reviewer_lane, reviewer_vendor, and author_verified are server-derived and may not be supplied by the caller')
         eff_op_id = operation_id or operation_key or ('inproc-rec-' + secrets.token_hex(8))
         # kittrial-5bb.687.1 S1 (M4 / S7): run pairing BEFORE standards staging!
         rec_pairing_meta = {}
@@ -2411,7 +2416,7 @@ class InProcessBackend:
             try:
                 is_pm_caller = dispatch_board.has_pm_standing(
                     actor=actor, user_id=principal.user_id,
-                    linked_program=prog_id, link_state=link_st,
+                    linked_program=(prog_id if link_st == 'linked' else None), link_state=link_st,
                     area_project=project_id, authority_state=self.service.state,
                 )
                 pr_rec = dispatch_pairing.check_pairing(
@@ -2437,6 +2442,7 @@ class InProcessBackend:
                 if pr_rec.get('active'):
                     rec_pairing_meta['reviewer_lane'] = pr_rec['reviewer_lane']
                     rec_pairing_meta['reviewer_vendor'] = pr_rec['reviewer_vendor']
+                    rec_pairing_meta['author_verified'] = bool(getattr(principal, 'user_id', None))
                     rec_override_used = pr_rec.get('override_used')
             except dispatch_pairing.PairingRefusal as err:
                 raise self._dispatch_error(err) from None
@@ -18524,7 +18530,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         prog_store = self.backend._dispatch_store(prog_id, writable=True) if prog_id else None
         is_pm = dispatch_board.has_pm_standing(
             actor=ctx.principal.actor, user_id=ctx.principal.user_id,
-            linked_program=prog_id, link_state=link_st,
+            linked_program=(prog_id if link_st == 'linked' else None), link_state=link_st,
             area_project=pid, authority_state=self.service.state,
         )
         # cx3: resolve authoritative native task labels for enqueue/start/update

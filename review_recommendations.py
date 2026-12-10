@@ -44,7 +44,7 @@ OPERATION = 'recommend'
 FIELDS = {'schema_version', 'operation', 'operation_id', 'task', 'contribution', 'commit', 'verdict', 'summary',
           'items'}
 OPTIONAL_FIELDS = frozenset({'override_decision_id'})
-SERVER_FIELDS = frozenset({'reviewer_lane', 'reviewer_vendor'})
+SERVER_FIELDS = frozenset({'reviewer_lane', 'reviewer_vendor', 'author_verified'})
 #: The only verdict. A reviewer who wants changes writes request-changes; "approve with
 #: notes" is this verdict with ``items``.
 VERDICTS = ('approve',)
@@ -96,6 +96,8 @@ def validate(payload, task, *, allow_server_fields=False):
             import dispatch_pairing
             if payload['reviewer_vendor'] not in dispatch_pairing.VENDORS:
                 raise ValueError('Invalid reviewer_vendor')
+        if 'author_verified' in payload and not isinstance(payload['author_verified'], bool):
+            raise ValueError('Invalid author_verified')
     if type(payload['schema_version']) is not int or payload['schema_version'] != 1 or payload['task'] != task:
         raise ValueError('Invalid recommendation version/task')
     if payload['operation'] != OPERATION:
@@ -364,8 +366,13 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, dispa
             operators=operators,
         )
         if pr.get('active'):
-            to_write['reviewer_lane'] = pr['reviewer_lane']
+            rev_lane = pr['reviewer_lane']
+            web_ok = bool(dctx.get('web_verified_author'))
+            vkp = dctx.get('verified_key_principal')
+            ssh_lane_ok = bool(isinstance(vkp, str) and vkp == ('lane:' + str(rev_lane)))
+            to_write['reviewer_lane'] = rev_lane
             to_write['reviewer_vendor'] = pr['reviewer_vendor']
+            to_write['author_verified'] = bool(web_ok or ssh_lane_ok)
             pairing_override_used = pr.get('override_used')
 
     result = json.loads(run(['comments', 'add', task, PREFIX + canonical_bytes(to_write).decode(), '--json']))

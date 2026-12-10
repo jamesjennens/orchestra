@@ -590,11 +590,13 @@ class DispatchBoardS1Tests(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def _link_context(self, *, link_state='linked', program_id='program', program_store=None):
+    def _link_context(self, *, link_state='linked', program_id='program', program_store=None,
+                      web_verified_author=True):
         return {
             'program': program_id,
             'link_state': link_state,
             'program_store': program_store,
+            'web_verified_author': web_verified_author,
         }
 
     # --- T1: Wrong-vendor pairing refusal (same vendor, different models) ---
@@ -1207,6 +1209,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
         self.assertEqual(ok_h['review']['kind'], 'approve')
 
     # --- T3c (C1 + C5 + X1 + X7 + X8): shared-lane sticky-first lock order, label-add post-bd_dispatch, PM-attested security clear ---
+    @unittest.skipIf(os.name == 'nt', 'endpoint imports fcntl (POSIX-only)')
     def test_T3c_sticky_security_C1_area_first_C5_label_add_and_X7_attested_clear(self):
         import dispatch_board
         import dispatch_pairing
@@ -1496,6 +1499,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
                     'on_behalf_of': 'agyrev',
                     'reviewer_lane': 'agyrev',
                     'reviewer_vendor': 'google',
+                    'author_verified': True,
                     'contribution': cid,
                     'commit': SHA1,
                 }],
@@ -1589,7 +1593,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
             rows, 'kit-1', 'hkbuild-actor',
             _recommend_payload('kit-1', cid, SHA1, op_id='op-rec-ov', override_decision_id=prog_ref),
             run, journal=self.area_dir,
-            dispatch_context=dict(base_ctx, is_pm=False),
+            dispatch_context=dict(base_ctx, is_pm=False, web_verified_author=True),
         )
 
         # Later stage 2: non-PM area coordinator calls approve (is_pm=False!) -> HONOURED!
@@ -1629,6 +1633,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
             )
 
     # --- T5 / T5b / T5c: Shared-lane CAS, head ownership, PM-only reorder, PM-only vendor/actor edits + reason, seed auth ---
+    @unittest.skipIf(os.name == 'nt', 'endpoint imports fcntl (POSIX-only)')
     def test_T5_T5b_T5c_shared_authority_cas_vendor_edits_and_seed_gate(self):
         import admin
         import dispatch_board
@@ -1762,6 +1767,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
             self.assertEqual(b2['capacity'][0]['expired'], True)
 
     # --- T7: Seed board replay & S8 in-flight attributions, work board --lane agyim --json ---
+    @unittest.skipIf(os.name == 'nt', 'endpoint imports fcntl (POSIX-only)')
     def test_T7_seed_board_replay_and_inflight_attributions(self):
         import admin
         import dispatch_board
@@ -2068,6 +2074,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
         self.assertEqual(corr_err.exception.code, 'corrupt_registry')
 
     # --- C5 end-to-end: InProcessBackend tasks.create/tasks.update label latching & endpoint.py wiring ---
+    @unittest.skipIf(os.name == 'nt', 'endpoint imports fcntl (POSIX-only)')
     def test_C5_endpoint_bd_dispatch_and_inprocess_label_latch_wiring(self):
         import dispatch_board
         import endpoint
@@ -2159,6 +2166,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
             admin.validate_coordination_files(bad)
 
     # --- cx1 (r2): production endpoint resolves program board server-side for work/review/bd C5 ---
+    @unittest.skipIf(os.name == 'nt', 'endpoint imports fcntl (POSIX-only)')
     def test_cx1_production_endpoint_resolves_shared_only_program_board_and_label_hook(self):
         import dispatch_board
         import dispatch_pairing
@@ -2282,6 +2290,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
             self.assertIn('opusw', [l['lane_id'] for l in b_data['lanes']])
 
     # --- cx2 (r2): endpoint derives program & link_state server-side (ignores spoofed body) + C3 durable unlink retirement ---
+    @unittest.skipIf(os.name == 'nt', 'endpoint imports fcntl (POSIX-only)')
     def test_cx2_endpoint_ignores_spoofed_program_and_link_state_and_C3_retires_unlink_durably(self):
         import dispatch_board
         import dispatch_pairing
@@ -2407,6 +2416,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
         self.assertEqual(ts_err.exception.code, 'non_live_link')
 
     # --- cx3 (r2): web/in-process shared queue latches area sticky_security + partial failure reports committed step ---
+    @unittest.skipIf(os.name == 'nt', 'endpoint imports fcntl (POSIX-only)')
     def test_cx3_web_inprocess_shared_queue_latches_area_security_and_partial_failure_reports_step(self):
         import dispatch_board
         import http_auth
@@ -2496,6 +2506,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
         self.assertTrue(area_host.read_raw()['sticky_security']['k-pf1']['security'])
 
     # --- cx4 (r2): in-process decision loader, shared enqueue/start override consumption, strict same-vendor approve ---
+    @unittest.skipIf(os.name == 'nt', 'endpoint imports fcntl (POSIX-only)')
     def test_cx4_override_inprocess_loader_enqueue_start_consumption_and_strict_approve(self):
         import dispatch_board
         import dispatch_pairing
@@ -2656,7 +2667,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
                 builder_actor='opusw-actor', approver_actor='coord-1',
                 standing_recommendations=[{
                     'author': 'agyneon-actor', 'contribution': cid_b, 'commit': SHA1,
-                    'reviewer_lane': 'agyneon', 'reviewer_vendor': 'google',
+                    'reviewer_lane': 'agyneon', 'reviewer_vendor': 'google', 'author_verified': True,
                 }],
                 override_decision_id=wr_ref, operation_id='op-sec-wr',
                 caller_is_pm=True, decision_loader=wr_loader, authority_state=self.auth_state,
@@ -2677,7 +2688,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
         area['build_attributions'][key] = {'builder_vendor': 'openai', 'builder_lane': 'build'}
         for vendor in ('anthropic', 'openai'):
             rec = dict(author='reviewer', contribution=contribution, commit=commit,
-                       reviewer_lane='review', reviewer_vendor=vendor)
+                       reviewer_lane='review', reviewer_vendor=vendor, author_verified=True)
             area['lanes']['review'] = dict(lane_id='review', vendor=vendor, actor='reviewer')
             args = dict(stage='approve', project=project, task_id=task, contribution_id=contribution,
                         commit=commit, builder_actor='builder', approver_actor='approver',
@@ -2728,6 +2739,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
         self.assertEqual(no_pin.exception.code, 'insufficient_reviews')
 
     # --- cx6 (r2): dispatch-seed checks existing PROGRAM shared records & digest under program lock ---
+    @unittest.skipIf(os.name == 'nt', 'endpoint imports fcntl (POSIX-only)')
     def test_cx6_seed_refuses_to_overwrite_existing_program_shared_queue_under_lock(self):
         import admin
         import dispatch_board
@@ -2765,6 +2777,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
         self.assertFalse((self.area_dir / '.dispatch-board.json').exists())
 
     # --- r2-1 (r3): area/program reference read errors and authority read errors fail closed ---
+    @unittest.skipIf(os.name == 'nt', 'endpoint imports fcntl (POSIX-only)')
     def test_r2_1_area_and_program_ref_read_errors_fail_closed(self):
         import dispatch_board
         import dispatch_pairing
@@ -2903,6 +2916,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
             self.assertEqual(auth_err.exception.code, 'authority_unreadable')
 
     # --- r2-2 (r3): PM standing requires LIVE link; durable unlink retirement write errors propagate ---
+    @unittest.skipIf(os.name == 'nt', 'endpoint imports fcntl (POSIX-only)')
     def test_r2_2_non_live_program_pm_standing_refused_and_retire_write_error_propagates(self):
         import dispatch_board
         import dispatch_pairing
@@ -3026,6 +3040,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
             self.assertIn('disk full during unlink retirement', str(ret_err.exception))
 
     # --- r2-3 (r3): unknown task labels refuse; partial-commit sets nothing_done=False consistently ---
+    @unittest.skipIf(os.name == 'nt', 'endpoint imports fcntl (POSIX-only)')
     def test_r2_3_unknown_task_labels_refuse_and_partial_commit_consistent_both_backends(self):
         import dispatch_board
         import dispatch_pairing
@@ -3172,6 +3187,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
         self.assertIn('COMMITTED', str(ep_part.exception))
 
     # --- r2-4 (r3): production-constructed InProcessBackend journal wiring & recoverable consumption ---
+    @unittest.skipIf(os.name == 'nt', 'endpoint imports fcntl (POSIX-only)')
     def test_r2_4_production_inprocess_journal_wiring_and_recoverable_override_consumption(self):
         import argparse
         import dispatch_board
@@ -3363,7 +3379,8 @@ class DispatchBoardS1Tests(unittest.TestCase):
                 linked_program='program', contribution_id='c1', commit=commit_sha,
                 builder_actor='hkbuild', approver_actor='host-op',
                 standing_recommendations=[{'author': 'hkbuild', 'contribution': 'c1', 'commit': commit_sha,
-                                           'reviewer_lane': 'hkbuild', 'reviewer_vendor': 'anthropic'}],
+                                           'reviewer_lane': 'hkbuild', 'reviewer_vendor': 'anthropic',
+                                           'author_verified': True}],
                 override_decision_id=dec_ref, operation_id='app-bad-ov', caller_is_pm=True,
                 decision_loader=lambda dp, di: (dec_row, self.program_dir),
                 authority_state=self.auth_state, operators=['host-op'],
@@ -3371,6 +3388,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
         self.assertEqual(bad_ov.exception.code, 'override_refused')
 
     # --- r2-6 (r3): dispatch-seed verifies BOTH destinations before reporting reconciliation ---
+    @unittest.skipIf(os.name == 'nt', 'endpoint imports fcntl (POSIX-only)')
     def test_r2_6_seed_reconcile_verifies_both_program_and_area_after_area_only_restore(self):
         import admin
         import dispatch_board
@@ -3417,6 +3435,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
         self.assertTrue(res3['reconciled'])
 
     # --- r3-m1 (r4, MUST-1): Server-side SSH & web dispatch authority; forged descriptor ignored ---
+    @unittest.skipIf(os.name == 'nt', 'endpoint imports fcntl (POSIX-only)')
     def test_r3_m1_ssh_dispatch_authority_real_route_and_forged_descriptor_ignored(self):
         import dispatch_board
         import dispatch_pairing
@@ -3663,6 +3682,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
         self.assertNotIn('fake-oai', area_store.read_raw()['lanes'])
 
     # --- r3-m2 (r4, MUST-2): Area owner is NOT PM in program-linked area; ONLY in standalone area (kills A03) ---
+    @unittest.skipIf(os.name == 'nt', 'endpoint imports fcntl (POSIX-only)')
     def test_r3_m2_area_owner_is_not_pm_in_linked_area_only_standalone(self):
         import dispatch_board
         import dispatch_pairing
@@ -3791,6 +3811,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
             self.assertEqual(area_store.read_raw()['lanes']['hkbuild']['vendor'], 'anthropic')
 
     # --- r3-s1 (r4, SHOULD-1): Pin the 5 untested security rules + additional opusrev mutant kills ---
+    @unittest.skipIf(os.name == 'nt', 'endpoint imports fcntl (POSIX-only)')
     def test_r3_s1_five_untested_rules_and_mutant_pins(self):
         import admin
         import dispatch_board
@@ -3851,7 +3872,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
                 builder_actor='opusw-actor', approver_actor='coord-B',
                 standing_recommendations=[{
                     'author': 'builder-alt', 'contribution': cid, 'commit': SHA1,
-                    'reviewer_lane': 'codexrev', 'reviewer_vendor': 'openai',
+                    'reviewer_lane': 'codexrev', 'reviewer_vendor': 'openai', 'author_verified': True,
                 }],
                 same_party_fn=same_fn,
             )
@@ -3995,6 +4016,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
         self.assertEqual(r02_err.exception.status, 422)
 
     # --- r3-s2 (r4, SHOULD-2, T9): Legacy project with NO board and NO link ignores unreadable http-state.json ---
+    @unittest.skipIf(os.name == 'nt', 'endpoint imports fcntl (POSIX-only)')
     def test_r3_s2_legacy_project_ssh_review_ignores_unreadable_http_state(self):
         import endpoint
         import reference_records
@@ -4035,6 +4057,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
                     os.chmod(store_path, 0o600)
 
     # --- r3-s3 (r4, SHOULD-3, C5): create --parent inheriting 'security' label latches sticky security ---
+    @unittest.skipIf(os.name == 'nt', 'endpoint imports fcntl (POSIX-only)')
     def test_r3_s3_inherited_security_label_create_parent_latches_sticky_security(self):
         import dispatch_board
         import dispatch_pairing
@@ -4253,7 +4276,30 @@ class DispatchBoardS1Tests(unittest.TestCase):
         self.assertIn('ok-direct-host', (area_store.read_raw() or {}).get('lanes') or {})
 
         # 7. opusrev's r3 10-step chain over an unbound SSH line (ORCHESTRA_VIA_SSH=1) -> ALL 10 REFUSED, approve HELD
+        dispatch_board.lane_set(
+            area_store,
+            {'lane_id': 'opusw', 'actor': 'opusw-actor', 'unix_user': 'opusw', 'account': 'acc-opusw',
+             'vendor': 'anthropic', 'model': 'opus', 'route': 'orchestra', 'snapshot_only': False,
+             'done_path_pattern': None, 'owner_scope': 'area:kittrial', 'areas': ['kittrial'],
+             'restrictions': [], 'active': True},
+            caller='usr_a000000000000001', is_pm=True, now='2026-12-09T10:00:00Z',
+        )
         commit_sha = 'a' * 40
+        for op_b, pay_b in (
+            ('enqueue', {'lane_id': 'opusw', 'expected_revision': 0,
+                         'entry': {'entry_id': 'eb-ub-1', 'area': 'kittrial', 'item': 'kit-ub',
+                                   'round': 'r1', 'role': 'build', 'security': True}}),
+            ('start', {'lane_id': 'opusw', 'expected_revision': 1}),
+            ('complete', {'lane_id': 'opusw', 'expected_revision': 2}),
+            ('attribute-build', {'task_id': 'kit-ub', 'contribution_id': 'cmt_ub1',
+                                 'commit': commit_sha, 'queue_entry_id': 'eb-ub-1'}),
+        ):
+            dispatch_board.execute_dispatch_mutation(
+                area_store=area_store, area_id='kittrial', program_store=None, program_id=None,
+                operation=op_b, payload=pay_b,
+                caller='usr_a000000000000001', is_pm=True, is_area_coord=True,
+                caller_area='kittrial', native_labels=('security',), now='2026-12-09T09:50:00Z',
+            )
         contrib_rec = _contribute_payload('kit-ub', 'op-ub-c1', commit_sha)
         rows_ub = _make_fake_bd_rows('kit-ub', assignee='opusw-actor', labels=['security'], comments=[
             {'id': 'cmt_ub1', 'author': 'opusw-actor', 'created_at': '2026-12-09T10:00:00Z',
@@ -4580,6 +4626,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
         st.state['projects']['kittrial'] = {'id': 'kittrial', 'name': 'kittrial'}
         st.state['users'].update(self.auth_state['users'])
         st.state['memberships'].update(self.auth_state['memberships'])
+        st.state['memberships'].setdefault('kittrial', {})['usr_a000000000000001'] = 'owner'
         st.save()
 
         seen = {}
@@ -4626,8 +4673,14 @@ class DispatchBoardS1Tests(unittest.TestCase):
             'id': 'usr_e000000000000001', 'name': 'disabled-user', 'disabled': True, 'superuser': False,
         }
         st.state['memberships'].update(self.auth_state['memberships'])
+        st.state['memberships']['otherproj'] = {'usr_a000000000000001': 'owner'}
         st.state['memberships']['kittrial']['usr_d000000000000001'] = 'viewer'
         st.state['memberships']['kittrial']['usr_e000000000000001'] = 'owner'
+        sh_r4x3 = 'a' * 64
+        st.state.setdefault('sessions', {})[sh_r4x3] = {
+            'user_id': 'usr_a000000000000001', 'revoked': False,
+            'absolute_expires': 9999999999, 'idle_expires': 9999999999,
+        }
         st.save()
         acfg = endpoint.AuthorityConfig(store=str(store_path))
 
@@ -4643,10 +4696,10 @@ class DispatchBoardS1Tests(unittest.TestCase):
         self.assertIsNone(uid_v)
         self.assertFalse(ok_v, 'R4X2: viewer without CAP_COORDINATE must be refused by _verified_dispatch_web_uid')
 
-        # R4X3: review branch MUST reject descriptor whose project != request project
+        # R4X3: review branch MUST reject descriptor whose project != request project (even with valid live session on otherproj)
         req_wrong_proj = {
             'project': 'kittrial', 'actor': 'pm', 'action': 'review',
-            'authority': {'user_id': 'usr_a000000000000001', 'via': 'session',
+            'authority': {'user_id': 'usr_a000000000000001', 'via': 'session', 'session_hash': sh_r4x3,
                           'project': 'otherproj', 'capability': http_authority.CAP_READ},
         }
         uid_wp, ok_wp = endpoint._verified_dispatch_web_uid(req_wrong_proj, acfg, 'kittrial', capability=None)

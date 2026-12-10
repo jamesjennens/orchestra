@@ -371,8 +371,11 @@ def main(argv=None):
             return refuse(reason)
         command = endpoint_argv(python, chosen, root, projects, principal)
         # Replace this process: the endpoint inherits the caller's stdio byte for byte, but
-        # not the caller-influenced environment (see child_environment).
-        os.execvpe(command[0], command, child_environment())
+        # not the caller-influenced environment (see child_environment). Mark every SSH launch
+        # explicitly (kittrial-xugj) so an unbound key line can never be mistaken for a host call.
+        env = child_environment()
+        env['ORCHESTRA_VIA_SSH'] = '1'
+        os.execvpe(command[0], command, env)
     except ValueError as error:
         return refuse(str(error))
     except OSError as error:

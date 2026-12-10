@@ -382,6 +382,12 @@ def has_pm_standing(
     return False
 
 
+def resolve_project_path(root, name):
+    """Resolve and validate a project directory under root (delegates to admin.project_dir)."""
+    from admin import project_dir
+    return project_dir(root, name)
+
+
 def resolve_program_link(area_id, *, area_ref_items=None, program_ref_loader=None, authority_state=None,
                          inprocess_links=None):
     """Resolve program link for area_id, including 'superseded' program.member-of (PLAN r4 X3 + cx1/cx2)."""
