@@ -1940,13 +1940,14 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
             # A reviewer's recommendation (kittrial-5bb.115) is a record beside the review
             # chain: it has its own writer and never passes through the chain's.
             from review_recommendations import execute as recommend
-            return recommend(rows,task,actor,cleaned_payload,run,operators=operators,journal=path)
+            return recommend(rows,task,actor,cleaned_payload,run,operators=operators,journal=path,
+                             dispatch_context=dispatch_context)
         from review_workflow import execute as review
         result=review(rows,task,actor,cleaned_payload,run, operators=operators, journal=path,
                       review_writes=review_writes, independent_approval=independent_approval,
                       coordinator_writes=coordinator_writes, owners=owners, verified_web_authority=verified_web_authority,
                       verifiers=verifiers, identity_names=identity_names,
-                      move_coordinator=comment_authority)
+                      move_coordinator=comment_authority, dispatch_context=dispatch_context)
         if cleaned_payload.get('operation')=='request-changes':
             # Retry repairs a label update interrupted after the durable review comment.
             run(['update',task,'--remove-label','review-ready','--json'])
@@ -1988,7 +1989,8 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
             existing_recs,_=rec_records(issue_row)
             is_exact_retry=any(
                 stored['operation_id']==cleaned_payload['operation_id']
-                and stored==cleaned_payload and comment['author']==actor
+                and {k:v for k,v in stored.items() if k not in ('reviewer_lane','reviewer_vendor')}==cleaned_payload
+                and comment['author']==actor
                 for _,stored,comment in existing_recs
             )
             if not is_exact_retry:
@@ -1996,6 +1998,33 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                 contrib=rstate.get('contribution') or {}
                 if (contrib.get('comment_id')==cleaned_payload.get('contribution')
                         and str(contrib.get('commit') or '').lower()==cleaned_payload['commit'].lower()):
+                    # kittrial-5bb.687.1 S1 (S7): run vendor-pairing BEFORE standards staging
+                    # so a pairing refusal leaves zero .staged.json files behind.
+                    import dispatch_board
+                    import dispatch_pairing
+                    dctx = dispatch_context if isinstance(dispatch_context, dict) else {}
+                    d_area = dctx.get('area_store') or dispatch_board.HostDispatchStore(path, path.name)
+                    d_prog = dctx.get('program_store')
+                    dispatch_pairing.check_pairing(
+                        stage='recommend',
+                        project=d_area.project_id,
+                        task_id=task,
+                        area_board=d_area.read_raw(),
+                        program_board=d_prog.read_raw() if d_prog is not None else None,
+                        link_state=dctx.get('link_state'),
+                        linked_program=dctx.get('program') or (d_prog.project_id if d_prog is not None else None),
+                        native_labels=issue_row.get('labels') or (),
+                        contribution_id=cleaned_payload['contribution'],
+                        commit=cleaned_payload['commit'],
+                        reviewer_actor=actor,
+                        builder_actor=contrib.get('author'),
+                        override_decision_id=cleaned_payload.get('override_decision_id'),
+                        operation_id=cleaned_payload.get('operation_id'),
+                        caller_is_pm=bool(dctx.get('is_pm')),
+                        decision_loader=dctx.get('decision_loader'),
+                        authority_state=dctx.get('authority_state'),
+                        operators=operators,
+                    )
                     valid_ids=review_standards.collect_valid_item_ids_for_contribution(
                         issue_row,contrib['comment_id'],cleaned_payload)
                     staged_rec=review_standards.validate_and_stage_recommendation_checks(
@@ -2006,7 +2035,8 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                         git_observation=git_observation,
                         active_person_checker=active_person_checker)
         try:
-            rec_res=recommend(rows,task,actor,cleaned_payload,run,operators=operators,journal=path)
+            rec_res=recommend(rows,task,actor,cleaned_payload,run,operators=operators,journal=path,
+                              dispatch_context=dispatch_context)
         except BaseException:
             if staged_rec is not None:
                 review_standards._safe_unlink(
@@ -2032,7 +2062,7 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                       review_writes=review_writes, independent_approval=independent_approval,
                       coordinator_writes=coordinator_writes, owners=owners, verified_web_authority=verified_web_authority,
                       verifiers=verifiers, identity_names=identity_names,
-                      move_coordinator=comment_authority)
+                      move_coordinator=comment_authority, dispatch_context=dispatch_context)
         if reg_status=='active' and result.get('comment_id'):
             review_standards.record_contribution_pin(
                 std_store,result['comment_id'],cleaned_payload['commit'],
@@ -2111,6 +2141,46 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                          and git_observation.get('contribution_id') in (None,contrib['comment_id'])
                          and git_observation.get('commit') in (None,ccommit) else None)
             from review_recommendations import _standing as rec_standing
+            # kittrial-5bb.687.1 S1 (S7): run vendor-pairing BEFORE evaluate_approval_signoff / stage_signoff
+            # so a pairing refusal leaves zero signoff .staged.json files behind.
+            import dispatch_board
+            import dispatch_pairing
+            dctx = dispatch_context if isinstance(dispatch_context, dict) else {}
+            d_area = dctx.get('area_store') or dispatch_board.HostDispatchStore(path, path.name)
+            d_prog = dctx.get('program_store')
+            pairing_recs = []
+            for _, r_payload, r_comment in rec_standing(issue_row, rstate):
+                pairing_recs.append({
+                    'comment_id': str(r_comment['id']),
+                    'author': r_comment['author'],
+                    'contribution': r_payload['contribution'],
+                    'commit': r_payload['commit'],
+                    'reviewer_lane': r_payload.get('reviewer_lane'),
+                    'reviewer_vendor': r_payload.get('reviewer_vendor'),
+                    'on_behalf_of': r_payload.get('on_behalf_of'),
+                })
+            dispatch_pairing.check_pairing(
+                stage='approve',
+                project=d_area.project_id,
+                task_id=task,
+                area_board=d_area.read_raw(),
+                program_board=d_prog.read_raw() if d_prog is not None else None,
+                link_state=dctx.get('link_state'),
+                linked_program=dctx.get('program') or (d_prog.project_id if d_prog is not None else None),
+                native_labels=issue_row.get('labels') or (),
+                contribution_id=contrib.get('comment_id') or cleaned_payload.get('contribution'),
+                commit=contrib.get('commit'),
+                builder_actor=contrib.get('author'),
+                approver_actor=actor,
+                standing_recommendations=pairing_recs,
+                same_party_fn=_same_party_pair,
+                override_decision_id=cleaned_payload.get('override_decision_id'),
+                operation_id=op_id,
+                caller_is_pm=bool(dctx.get('is_pm')),
+                decision_loader=dctx.get('decision_loader'),
+                authority_state=dctx.get('authority_state'),
+                operators=operators,
+            )
             standing_recs=[]
             for _,r_payload,r_comment in rec_standing(issue_row,rstate):
                 r_author=r_comment['author']
@@ -2147,7 +2217,7 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                           review_writes=review_writes, independent_approval=independent_approval,
                           coordinator_writes=coordinator_writes, owners=owners, verified_web_authority=verified_web_authority,
                           verifiers=verifiers, identity_names=identity_names,
-                          move_coordinator=comment_authority)
+                          move_coordinator=comment_authority, dispatch_context=dispatch_context)
         except BaseException:
             if staged_signoff is not None:
                 review_standards._safe_unlink(
@@ -2180,7 +2250,7 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                   review_writes=review_writes, independent_approval=independent_approval,
                   coordinator_writes=coordinator_writes, owners=owners, verified_web_authority=verified_web_authority,
                   verifiers=verifiers, identity_names=identity_names,
-                  move_coordinator=comment_authority)
+                  move_coordinator=comment_authority, dispatch_context=dispatch_context)
     if op=='request-changes':
         # Retry repairs a label update interrupted after the durable review comment.
         run(['update',task,'--remove-label','review-ready','--json'])

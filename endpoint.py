@@ -4245,6 +4245,13 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
             runner=NativeRunner(bd_dispatch, project=path)
             def bd_effect():
                 answer=runner(final)
+                # kittrial-5bb.687.1 S1 (C5 / X8): latch sticky security AFTER the native label write
+                # at the bd_dispatch call site (NOT in _guard_reserved_labels).
+                if isinstance(answer,dict) and answer.get('returncode')==0 and final and final[0] in ('create','update'):
+                    import dispatch_board
+                    dispatch_board.latch_sticky_security_after_bd(
+                        path, name, final, answer.get('stdout') or '', actor=actor
+                    )
                 if assignment_note and isinstance(answer,dict):
                     answer=dict(answer)
                     answer['stderr']=(answer.get('stderr') or '')+assignment_note+'\n'

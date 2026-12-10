@@ -119,7 +119,7 @@ MOVE_FIELDS = ('next_actor_id', 'due_at')
 OPTIONAL = {
     'contribute': {'follows'},
     'request-changes': {'summary', *MOVE_FIELDS},
-    'request-review': {'summary'},
+    'request-review': {'summary', 'override_decision_id'},
     'withdraw': {'disposition'},
     'resolve-item': {'disposition'},
     # A remote delivery has no bundle bytes, so the two observation values are
@@ -127,7 +127,7 @@ OPTIONAL = {
     # never invents a digest (kittrial-5bb.10).
     'attest': {'sha256', 'bytes'},
     # The server-recorded basis of an approval (kittrial-5bb.515); see ``APPROVAL_BASIS``.
-    'approve': {'approval_basis', *MOVE_FIELDS},
+    'approve': {'approval_basis', 'override_decision_id', *MOVE_FIELDS},
 }
 
 
@@ -774,6 +774,9 @@ def validate(p, task):
     op = p['operation']
     if op in ('request-changes', 'approve'):
         verdict_move_fields(p)
+    if 'override_decision_id' in p and p['override_decision_id'] is not None:
+        import dispatch_pairing
+        dispatch_pairing.parse_decision_ref(p['override_decision_id'])
     if op == 'contribute':
         limited(p['repository'], 'repository'); limited(p['summary'], 'summary')
         for key in ('commit', 'base_commit'):
@@ -3268,7 +3271,7 @@ def open_review_requests_by(rows, actor, operators=None, journal=None):
 
 def execute(rows, task, actor, payload, run, operators=None, journal=None, review_writes=None,
             independent_approval=False, coordinator_writes=False, owners=None, verified_web_authority=False,
-            verifiers=None, identity_names=None, move_coordinator=None):
+            verifiers=None, identity_names=None, move_coordinator=None, dispatch_context=None):
     """Validate, CAS and append once; return receipt and projected review state.
 
     ``journal`` is the project directory holding the host-issued
@@ -3328,11 +3331,37 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, revie
     party_problem = None
     if payload['operation'] in PARTY_OPERATIONS:
         owners, party_problem = load_party_owners(owners)
+    dctx = dispatch_context if isinstance(dispatch_context, dict) else {}
+    dispatch_area_store = dctx.get('area_store')
+    if dispatch_area_store is None and journal is not None:
+        from pathlib import Path
+        import dispatch_board
+        jpath = Path(journal)
+        dispatch_area_store = dispatch_board.HostDispatchStore(jpath, jpath.name)
+    dispatch_prog_store = dctx.get('program_store')
+    dispatch_link_state = dctx.get('link_state')
+    dispatch_linked_program = dctx.get('program') or (
+        dispatch_prog_store.project_id if dispatch_prog_store is not None else None
+    )
+
     # Exact retries remain recoverable after ownership changes or later revisions,
     # including after the write switch is turned off: the record already exists.
     for p, c in ordered:
         if p['operation_id'] == payload['operation_id']:
             if _retry_matches(p, payload) and c['author'] == actor:
+                # kittrial-5bb.687.1 S1 (C2): run idempotent build-attribution hook on reconciled exact-retry contribute
+                if p['operation'] == 'contribute' and dispatch_area_store is not None:
+                    import dispatch_board
+                    dispatch_board.record_contribute_attribution(
+                        dispatch_area_store,
+                        task_id=task,
+                        contribution_id=str(c['id']),
+                        commit=p['commit'],
+                        actor=actor,
+                        native_labels=issue.get('labels') or (),
+                        program_store=dispatch_prog_store,
+                        link_state=dispatch_link_state,
+                    )
                 answer = dict(comment_id=str(c['id']), reconciled=True, **receipt(state, rows, task))
                 if party_problem:
                     answer['warnings'] = list(answer.get('warnings') or []) + [party_problem]
@@ -3428,6 +3457,7 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, revie
             raise ValueError('release-hold must name an OPEN hold of this task (open holds: ' +
                              (', '.join(sorted(open_holds)) or 'none') + '); a released or unknown '
                              'hold cannot be released again')
+    pairing_override_used = None
     if payload['operation'] == 'request-review':
         # The self-approval refusal is unchanged and request-review may not route
         # around it by naming the contribution's own author as the reviewer.
@@ -3440,6 +3470,32 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, revie
             raise ValueError('request-review refused: ' + str(actor) + ' already has ' + str(open_requests) +
                              ' open review requests (the cap is ' + str(MAX_OPEN_REVIEW_REQUESTS) +
                              ' per requester, counted across every task); close or decline one first')
+        if dispatch_area_store is not None:
+            import dispatch_pairing
+            contrib = state.get('contribution') or {}
+            area_board = dispatch_area_store.read_raw()
+            prog_board = dispatch_prog_store.read_raw() if dispatch_prog_store is not None else None
+            pr = dispatch_pairing.check_pairing(
+                stage='request-review',
+                project=dispatch_area_store.project_id,
+                task_id=task,
+                area_board=area_board,
+                program_board=prog_board,
+                link_state=dispatch_link_state,
+                linked_program=dispatch_linked_program,
+                native_labels=issue.get('labels') or (),
+                contribution_id=contrib.get('comment_id') or payload.get('contribution'),
+                commit=contrib.get('commit'),
+                reviewer_actor=payload['reviewer'],
+                builder_actor=contrib.get('author'),
+                override_decision_id=payload.get('override_decision_id'),
+                operation_id=payload.get('operation_id'),
+                caller_is_pm=bool(dctx.get('is_pm')),
+                decision_loader=dctx.get('decision_loader'),
+                authority_state=dctx.get('authority_state'),
+                operators=operators,
+            )
+            pairing_override_used = pr.get('override_used')
     # The assignee an approval is judged against is recorded server-side, from the
     # task row, so a caller cannot forge it to open the follow-on gate.
     if payload['operation'] == 'approve':
@@ -3478,6 +3534,48 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, revie
                                      'or an operator turns the rule off with `admin.py coordinator-rules off --rule '
                                      'independent_approval --actor OPERATOR`.'
                                      %named_rule_actor(actor))
+        if dispatch_area_store is not None:
+            import dispatch_pairing
+            from review_recommendations import _standing as rec_standing
+            contrib = state.get('contribution') or {}
+            area_board = dispatch_area_store.read_raw()
+            prog_board = dispatch_prog_store.read_raw() if dispatch_prog_store is not None else None
+            # Note N1: call review_recommendations._standing UNCONDITIONALLY (not gated by reg_status)
+            standing_recs = []
+            for _, r_payload, r_comment in rec_standing(issue, state):
+                standing_recs.append({
+                    'comment_id': str(r_comment['id']),
+                    'author': r_comment['author'],
+                    'contribution': r_payload['contribution'],
+                    'commit': r_payload['commit'],
+                    'reviewer_lane': r_payload.get('reviewer_lane'),
+                    'reviewer_vendor': r_payload.get('reviewer_vendor'),
+                    'on_behalf_of': r_payload.get('on_behalf_of'),
+                })
+            p_owners, _ = load_party_owners(owners)
+            pr = dispatch_pairing.check_pairing(
+                stage='approve',
+                project=dispatch_area_store.project_id,
+                task_id=task,
+                area_board=area_board,
+                program_board=prog_board,
+                link_state=dispatch_link_state,
+                linked_program=dispatch_linked_program,
+                native_labels=issue.get('labels') or (),
+                contribution_id=contrib.get('comment_id') or payload.get('contribution'),
+                commit=contrib.get('commit'),
+                builder_actor=contrib.get('author'),
+                approver_actor=actor,
+                standing_recommendations=standing_recs,
+                same_party_fn=lambda l, r: same_party(l, r, p_owners),
+                override_decision_id=payload.get('override_decision_id'),
+                operation_id=payload.get('operation_id'),
+                caller_is_pm=bool(dctx.get('is_pm')),
+                decision_loader=dctx.get('decision_loader'),
+                authority_state=dctx.get('authority_state'),
+                operators=operators,
+            )
+            pairing_override_used = pr.get('override_used')
         payload = dict(payload, **{ASSIGNEE_SNAPSHOT: issue.get('assignee')})
         validate(payload, task)
     # Validate the entire transition before the sole native mutation.
@@ -3504,6 +3602,23 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, revie
     if payload['operation'] == 'contribute':
         verify_bundle_attachment(payload, journal, task)
     result = json.loads(run(['comments', 'add', task, PREFIX + canonical_bytes(payload).decode(), '--json']))
+    # kittrial-5bb.687.1 S1 (X2): post-write contribute hook inside execute() covering BOTH
+    # work.py reg_status=='none' and reg_status!='none' with result['id'] committed.
+    if payload['operation'] == 'contribute' and dispatch_area_store is not None:
+        import dispatch_board
+        dispatch_board.record_contribute_attribution(
+            dispatch_area_store,
+            task_id=task,
+            contribution_id=str(result['id']),
+            commit=payload['commit'],
+            actor=actor,
+            native_labels=issue.get('labels') or (),
+            program_store=dispatch_prog_store,
+            link_state=dispatch_link_state,
+        )
+    if pairing_override_used is not None and dispatch_area_store is not None:
+        import dispatch_board
+        dispatch_board.record_override_consumption(dispatch_area_store, pairing_override_used, caller=actor)
     answer = dict(comment_id=str(result['id']), reconciled=False, **receipt(preview, rows, task))
     if party_problem:
         answer['warnings'] = list(answer.get('warnings') or []) + [party_problem]

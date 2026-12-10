@@ -43,6 +43,8 @@ PREFIX = 'Kind: review-recommendation-v1\n'
 OPERATION = 'recommend'
 FIELDS = {'schema_version', 'operation', 'operation_id', 'task', 'contribution', 'commit', 'verdict', 'summary',
           'items'}
+OPTIONAL_FIELDS = frozenset({'override_decision_id'})
+SERVER_FIELDS = frozenset({'reviewer_lane', 'reviewer_vendor'})
 #: The only verdict. A reviewer who wants changes writes request-changes; "approve with
 #: notes" is this verdict with ``items``.
 VERDICTS = ('approve',)
@@ -79,10 +81,21 @@ def _text(value, name, limit):
         raise ValueError('%s: must not be empty (limit %d characters)' % (name, limit))
 
 
-def validate(payload, task):
-    """Shape of one recommendation record. Raises ValueError."""
-    if not isinstance(payload, dict) or set(payload) != FIELDS:
+def validate(payload, task, *, allow_server_fields=False):
+    """Shape of one recommendation record (optional-field-aware per PLAN r4 N1/M4). Raises ValueError."""
+    allowed = FIELDS | OPTIONAL_FIELDS | (SERVER_FIELDS if allow_server_fields else frozenset())
+    if not isinstance(payload, dict) or not (FIELDS <= set(payload) <= allowed):
         raise ValueError('Invalid recommendation fields: expected exactly ' + ', '.join(sorted(FIELDS)))
+    if 'override_decision_id' in payload and payload['override_decision_id'] is not None:
+        import dispatch_pairing
+        dispatch_pairing.parse_decision_ref(payload['override_decision_id'])
+    if allow_server_fields:
+        if 'reviewer_lane' in payload and (not isinstance(payload['reviewer_lane'], str) or not payload['reviewer_lane'].strip()):
+            raise ValueError('Invalid reviewer_lane')
+        if 'reviewer_vendor' in payload:
+            import dispatch_pairing
+            if payload['reviewer_vendor'] not in dispatch_pairing.VENDORS:
+                raise ValueError('Invalid reviewer_vendor')
     if type(payload['schema_version']) is not int or payload['schema_version'] != 1 or payload['task'] != task:
         raise ValueError('Invalid recommendation version/task')
     if payload['operation'] != OPERATION:
@@ -135,7 +148,7 @@ def _records(issue):
             continue
         try:
             payload = record_json.loads(raw[len(PREFIX):])
-            validate(payload, issue.get('id'))
+            validate(payload, issue.get('id'), allow_server_fields=True)
             if raw != PREFIX + canonical_bytes(payload).decode():
                 raise ValueError('not the canonical bytes of the record')
             # Stored records retain the legacy set: expanding the write rule must not hide them.
@@ -268,7 +281,7 @@ def block(issue, state, journal=None):
     return fields
 
 
-def execute(rows, task, actor, payload, run, operators=None, journal=None):
+def execute(rows, task, actor, payload, run, operators=None, journal=None, dispatch_context=None):
     """Validate and append one recommendation. Returns the receipt and the reader block.
 
     Exact retries (same operation id, same payload, same actor) answer ``reconciled``.
@@ -284,7 +297,8 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None):
     records, _ = _records(issue)
     for _, stored, comment in records:
         if stored['operation_id'] == payload['operation_id']:
-            if stored == payload and comment['author'] == actor:
+            stored_cmp = {k: v for k, v in stored.items() if k not in SERVER_FIELDS}
+            if stored_cmp == payload and comment['author'] == actor:
                 return dict(comment_id=str(comment['id']), reconciled=True, **block(issue, state, journal=journal))
             raise ValueError('Operation ID already used with different payload or actor')
     check_plain_text(payload)
@@ -312,8 +326,52 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None):
     # more than any reader did. Every standing one is looked at, not only those a read shows.
     if key in {review_workflow.author_key(comment['author']) for _, _, comment in _standing(issue, state)}:
         raise ValueError(ALREADY_RECOMMENDED % actor)
-    result = json.loads(run(['comments', 'add', task, PREFIX + canonical_bytes(payload).decode(), '--json']))
-    comment = {'id': result['id'], 'text': PREFIX + canonical_bytes(payload).decode(), 'author': actor,
+
+    # kittrial-5bb.687.1 S1: vendor-pairing check + server-derived reviewer_lane/reviewer_vendor (M4)
+    to_write = dict(payload)
+    pairing_override_used = None
+    dctx = dispatch_context if isinstance(dispatch_context, dict) else {}
+    area_store = dctx.get('area_store')
+    if area_store is None and journal is not None:
+        from pathlib import Path
+        import dispatch_board
+        jpath = Path(journal)
+        area_store = dispatch_board.HostDispatchStore(jpath, jpath.name)
+    if area_store is not None:
+        import dispatch_pairing
+        prog_store = dctx.get('program_store')
+        area_board = area_store.read_raw()
+        prog_board = prog_store.read_raw() if prog_store is not None else None
+        pr = dispatch_pairing.check_pairing(
+            stage='recommend',
+            project=area_store.project_id,
+            task_id=task,
+            area_board=area_board,
+            program_board=prog_board,
+            link_state=dctx.get('link_state'),
+            linked_program=dctx.get('program') or (prog_store.project_id if prog_store is not None else None),
+            native_labels=issue.get('labels') or (),
+            contribution_id=payload['contribution'],
+            commit=payload['commit'],
+            reviewer_actor=actor,
+            builder_actor=contribution.get('author'),
+            override_decision_id=payload.get('override_decision_id'),
+            operation_id=payload.get('operation_id'),
+            caller_is_pm=bool(dctx.get('is_pm')),
+            decision_loader=dctx.get('decision_loader'),
+            authority_state=dctx.get('authority_state'),
+            operators=operators,
+        )
+        if pr.get('active'):
+            to_write['reviewer_lane'] = pr['reviewer_lane']
+            to_write['reviewer_vendor'] = pr['reviewer_vendor']
+            pairing_override_used = pr.get('override_used')
+
+    result = json.loads(run(['comments', 'add', task, PREFIX + canonical_bytes(to_write).decode(), '--json']))
+    if pairing_override_used is not None and area_store is not None:
+        import dispatch_board
+        dispatch_board.record_override_consumption(area_store, pairing_override_used, caller=actor)
+    comment = {'id': result['id'], 'text': PREFIX + canonical_bytes(to_write).decode(), 'author': actor,
                'created_at': result.get('created_at')}
     preview = dict(issue, comments=list(issue.get('comments') or []) + [comment])
     return dict(comment_id=str(result['id']), reconciled=False, **block(preview, state, journal=journal))
