@@ -353,6 +353,9 @@ class StepFourTests(GuestCase):
         self.assertEqual('(restore)', record['revoked_by'])
         with self.store.lock:
             self.service.state['interview_links'] = restored['interview_links']
+        self.assertEqual(401, self.call('GET', '/v1/me/work', token=self.cora)[0])
+        self.cora = self.session('cora', 'cora-password-1')
+        self.cody = self.session('cody', 'cody-password-1')
         status, work = self.call('GET', '/v1/me/work', token=self.cora)
         self.assertEqual(200, status, work)
         self.assertEqual(['restore'], [notice['kind'] for notice in work['interview_notices']])
