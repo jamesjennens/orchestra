@@ -52,6 +52,8 @@ MODULES = ('actor_names.py',
            'field_limits.py',
            'delegations.py',  # kittrial-5bb.407: library-only (no __main__ block); imported by endpoint/admin/http_service
            'design_documents.py',  # kittrial-5bb.418: library-only (no __main__ block); imported by reference_records
+           'dispatch_board.py',  # kittrial-5bb.687.1 S1: library-only (no __main__ block); imported by endpoint/work/http_service/admin
+           'dispatch_pairing.py',  # kittrial-5bb.687.1 S1: library-only (no __main__ block); pure vendor-pairing rules
            'fault_clear.py',  # kittrial-5bb.398: library-only (no __main__ block); imported by endpoint/admin
            'followon.py',  # kittrial-5bb.343: library-only (no __main__ block); imported by work/endpoint
            'guidance.py', 'handoff.py',

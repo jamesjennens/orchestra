@@ -1729,7 +1729,7 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
             independent_approval=False,coordinator_writes=False,owners=None,verified_web_authority=False,
             lanes_scope='all',provenance_writes=True,identity_names=None,comment_authority=None,
             authority_state=None,git_observation=None,standards_context=None,rows=None,attention_service=False,
-            attention_now=None):
+            attention_now=None,dispatch_context=None):
     """``independent_approval``, ``coordinator_writes`` and ``owners`` are the slices
     6 and 7 settings and the project's actor -> principal map (kittrial-5bb.197),
     supplied by the endpoint; all default OFF/absent, so nothing changes for an
@@ -1843,6 +1843,54 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
             return lanes_read(rows,actor,read_registry(path),args[1:],operators=operators,
                               journal=path,scope=lanes_scope,comment_authority=comment_authority,
                               project=path.name,authority_state=authority_state)
+        if args[:1]==['board']:
+            # kittrial-5bb.687.1 S1: single-pass dispatch board read joining lanes.read() with
+            # local + linked program .dispatch-board.json (read-only; creates zero files).
+            import dispatch_board
+            from lanes import read as lanes_read
+            from sessions import read_registry
+            b_args = list(args[1:])
+            lane_filter = None
+            area_filter = None
+            lanes_args = []
+            idx = 0
+            while idx < len(b_args):
+                tok = b_args[idx]
+                if tok == '--json':
+                    idx += 1
+                elif tok == '--lane' and idx + 1 < len(b_args):
+                    lane_filter = b_args[idx + 1]
+                    idx += 2
+                elif tok.startswith('--lane='):
+                    lane_filter = tok.split('=', 1)[1]
+                    idx += 1
+                elif tok == '--area' and idx + 1 < len(b_args):
+                    area_filter = b_args[idx + 1]
+                    idx += 2
+                elif tok.startswith('--area='):
+                    area_filter = tok.split('=', 1)[1]
+                    idx += 1
+                elif tok == '--idle-minutes' and idx + 1 < len(b_args):
+                    lanes_args.extend([tok, b_args[idx + 1]])
+                    idx += 2
+                elif tok.startswith('--idle-minutes='):
+                    lanes_args.append(tok)
+                    idx += 1
+                else:
+                    raise ValueError('Unknown work board argument: ' + tok)
+            lanes_payload = lanes_read(rows, actor, read_registry(path), lanes_args, operators=operators,
+                                       journal=path, scope=lanes_scope, comment_authority=comment_authority,
+                                       project=path.name, authority_state=authority_state)
+            dctx = dispatch_context if isinstance(dispatch_context, dict) else {}
+            area_store = dctx.get('area_store') or dispatch_board.HostDispatchStore(path, path.name)
+            prog_store = dctx.get('program_store')
+            readable_area_stores = dctx.get('readable_area_stores')
+            return dispatch_board.read_board(
+                area_store, program_store=prog_store, lanes_payload=lanes_payload,
+                project_id=path.name, scope=lanes_scope, actor=actor,
+                lane_filter=lane_filter, area_filter=area_filter,
+                readable_area_stores=readable_area_stores,
+            )
         return queue(rows,actor,args,path/'.handoff-requests', operators=operators, journal=path,
                      reference_attention=True, verifiers=verifiers,
                      independent_approval=independent_approval,owners=owners,

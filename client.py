@@ -1900,6 +1900,7 @@ CONTRIBUTOR_COMMANDS = (
     ('proposal ...', 'proposal records and their review'),
     ('standards ...', 'review standards register, drafts, waivers, and delivery sign-offs'),
     ('coordinator ...', 'the coordinator reads for this project'),
+    ('dispatch ...', 'dispatch board registry, queues, attributions and overrides (coordinator/PM)'),
     ('refresh', 'refresh the cached export the reads are answered from'),
     ('view [NAME]', 'render one of the project views'),
     ('list', 'the tasks of the project'),
@@ -1935,7 +1936,7 @@ NEAREST_COMMANDS = {'briefing': 'brief TASK', 'workerguide': 'docs worker-guide'
 #: its names to a line of the table, so the help cannot fall behind the commands (kittrial-5bb.283).
 CLIENT_ACTIONS = ('brief','history','checkpoint','onboard','docs','session','handoff','review','delivery','work',
                   'wait','waiting','find','feedback','requirement','requirements','ref','capability','interface','proposal','guidance',
-                  'standards','coordinator')
+                  'standards','coordinator','dispatch')
 
 
 def contributor_command_names():
@@ -2381,7 +2382,9 @@ def main():
     if args[:1]==['refresh']:action='refresh';args=[]
     elif args[:1]==['view']:
         action='view';path=args[1] if len(args)>1 else 'CURRENT.md';args=[]
-    elif args[0] in CLIENT_ACTIONS:action=args.pop(0)
+    elif args[0] in CLIENT_ACTIONS:
+        action=args.pop(0)
+        if action=='dispatch':action='dispatch-board'
     if action=='standards' and '--out' in args:
         idx=args.index('--out')
         if idx+1>=len(args):raise ValueError('--out requires a path')

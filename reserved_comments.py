@@ -262,6 +262,18 @@ WAIT_SNOOZE_PREFIX = 'Kind: wait-snooze-v1\n'
 # kittrial-5bb.598 Slice 3. Server-side wait escalation notice written only by wait-sweep; reserved
 # here and excluded from lane wake markers (SHOULD-5).
 WAIT_ESCALATION_PREFIX = 'Kind: wait-escalation-v1\n'
+# kittrial-5bb.687.1 S1. Dispatch board records live in <project>/.dispatch-board.json and
+# <project>/.dispatch-board/<64-hex>.json; their prefixes are reserved so raw comments add
+# can never spoof dispatch, attribution, security-clear, unlink, or override records.
+LANE_REGISTRY_PREFIX = 'Kind: lane-registry-v1\n'
+LANE_QUEUE_PREFIX = 'Kind: lane-queue-v1\n'
+LANE_QUEUE_COMPLETED_PREFIX = 'Kind: lane-queue-completed-v1\n'
+DISPATCH_CAPACITY_PREFIX = 'Kind: dispatch-capacity-v1\n'
+PAIRING_OVERRIDE_PREFIX = 'Kind: pairing-override-v1\n'
+BUILD_ATTRIBUTION_PREFIX = 'Kind: build-attribution-v1\n'
+REVIEW_ATTRIBUTION_PREFIX = 'Kind: review-attribution-v1\n'
+SECURITY_CLEAR_PREFIX = 'Kind: security-clear-v1\n'
+DISPATCH_UNLINK_PREFIX = 'Kind: dispatch-unlink-v1\n'
 
 RESERVED = (
     (TASK_ASSIGNMENT_PREFIX, 'task assignment notice', 'the dedicated coordinate assignment operation'),
@@ -320,6 +332,24 @@ RESERVED = (
      'the waiting snooze route (POST /v1/projects/PID/waiting/snooze)'),
     (WAIT_ESCALATION_PREFIX, 'wait escalation record',
      'admin.py wait-sweep on the coordination host'),
+    (LANE_REGISTRY_PREFIX, 'dispatch lane registry record',
+     'dispatch lane-set (coordinator/PM dispatch-board route)'),
+    (LANE_QUEUE_PREFIX, 'dispatch lane queue record',
+     'dispatch enqueue|start|complete|update|reorder|remove (coordinator/PM dispatch-board route)'),
+    (LANE_QUEUE_COMPLETED_PREFIX, 'dispatch completed queue entry',
+     'dispatch complete (coordinator/PM dispatch-board route)'),
+    (DISPATCH_CAPACITY_PREFIX, 'dispatch capacity note',
+     'dispatch capacity-set (coordinator/PM dispatch-board route)'),
+    (PAIRING_OVERRIDE_PREFIX, 'pairing override record',
+     'an attested PM override decision on dispatch/review routes'),
+    (BUILD_ATTRIBUTION_PREFIX, 'build attribution record',
+     'contribute or dispatch attribute-build (coordinator/PM dispatch-board route)'),
+    (REVIEW_ATTRIBUTION_PREFIX, 'review attribution record',
+     'dispatch attribute-review (owning coordinator/PM dispatch-board route)'),
+    (SECURITY_CLEAR_PREFIX, 'security clear record',
+     'dispatch security-clear (PM-attested dispatch-board route)'),
+    (DISPATCH_UNLINK_PREFIX, 'dispatch unlink record',
+     'dispatch unlink (PM-attested dispatch-board route)'),
 )
 
 PREFIXES = tuple(prefix for prefix, _, _ in RESERVED)

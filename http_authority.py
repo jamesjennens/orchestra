@@ -3024,7 +3024,23 @@ def descriptor_actor_denial(request, authority_config, reserved):
 #: are not judged there at all: they carry their own exact check
 #: (``project_creation.SERVICE_ACTIONS``).
 BLOCK_CAPABILITIES = {
-    'work': {'lanes': CAP_READ, 'summary': CAP_READ},
+    'work': {'lanes': CAP_READ, 'summary': CAP_READ, 'board': CAP_READ},
+    # kittrial-5bb.687.1 S1: coordinator/PM dispatch-board writes (no 'read' and no 'seed';
+    # reads go through 'work': {'board': CAP_READ} and initial seeding is host-only admin.py).
+    'dispatch-board': {
+        'lane-set': CAP_COORDINATE,
+        'capacity-set': CAP_COORDINATE,
+        'attribute-build': CAP_COORDINATE,
+        'attribute-review': CAP_COORDINATE,
+        'security-clear': CAP_COORDINATE,
+        'unlink': CAP_COORDINATE,
+        'enqueue': CAP_COORDINATE,
+        'start': CAP_COORDINATE,
+        'complete': CAP_COORDINATE,
+        'update': CAP_COORDINATE,
+        'reorder': CAP_COORDINATE,
+        'remove': CAP_COORDINATE,
+    },
     # The HTTP coordinator read uses exactly this canonical wait form. Other
     # wait forms have no web authority entry and cannot inherit its wider view.
     'wait': {'--coordinator': CAP_COORDINATE},

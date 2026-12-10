@@ -1920,6 +1920,61 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         if authority_config is not None:
             raise ValueError('HTTP find is not implemented; use the host or confined contributor read')
         return find_read(root, path, name, request, key_projects, key_principal)
+    if action in ('dispatch-board', 'dispatch'):
+        # kittrial-5bb.687.1 S1 (S6 + C1): pre-lock scope branching BEFORE taking any project lock
+        # so shared-lane writes lock ONLY the program store (and area-first on shared security),
+        # making nested cross-project locks impossible by construction.
+        import dispatch_board
+        args = request.get('args', [])
+        if not isinstance(args, list) or not args or not isinstance(args[0], str):
+            raise ValueError('dispatch-board requires an operation name')
+        op = args[0]
+        if op in ('read', 'seed'):
+            raise ValueError('dispatch-board %s is not a valid endpoint write action' % op)
+        body = request.get('body')
+        if body is None and len(args) >= 2 and isinstance(args[1], str) and args[1].startswith('@attachment:'):
+            att = request.get('attachments', {}).get(args[1].partition(':')[2], {})
+            if not isinstance(att, dict) or not isinstance(att.get('text'), str):
+                raise ValueError('Invalid dispatch-board payload attachment')
+            body = dispatch_board.parse_request_payload(att['text'])
+        if not isinstance(body, dict):
+            raise ValueError('dispatch-board requires a JSON object payload')
+        operators = configured_operators(root)
+        st = None
+        if authority_config is not None:
+            try:
+                import http_authority
+                st = authority_state if authority_state is not None else http_authority.read_state(authority_config.store)
+            except Exception:
+                st = None
+        auth_desc = request.get('authority') if isinstance(request.get('authority'), dict) else {}
+        uid = auth_desc.get('user_id') if isinstance(auth_desc.get('user_id'), str) else None
+        program_id = body.get('program') if isinstance(body.get('program'), str) and body.get('program').strip() else None
+        link_state_val = body.get('link_state') if isinstance(body.get('link_state'), str) else None
+        program_path = project_dir(root, program_id) if program_id else None
+        is_pm = dispatch_board.has_pm_standing(
+            actor=actor, user_id=uid, linked_program=program_id, area_project=name,
+            authority_state=st, operators=operators,
+        )
+        is_area_coord = is_pm or (
+            isinstance(st, dict) and uid is not None
+            and ((st.get('memberships') or {}).get(name) or {}).get(uid) in ('owner', 'coordinator')
+        ) or (authority_config is None)
+        def _decision_loader(dec_proj, dec_id):
+            dpath = project_dir(root, dec_proj)
+            out, _ = native.split(native.run(native.argv(root, dpath, actor, ['show', dec_id, '--json', '--include-comments']), environment(root)))
+            rows_d = dispatch_board.export_requirements.parse_json(out) if out.strip() else []
+            row_d = rows_d[0] if isinstance(rows_d, list) and rows_d else (rows_d if isinstance(rows_d, dict) else None)
+            return row_d, dpath
+        result = dispatch_board.execute_locked_mutation(
+            root=root, area_path=path, area_id=name,
+            program_path=program_path, program_id=program_id,
+            operation=op, payload=body, caller=uid or actor,
+            is_pm=is_pm, is_area_coord=is_area_coord, caller_area=name,
+            link_state=link_state_val, decision_loader=_decision_loader,
+            authority_state=st, operators=operators,
+        )
+        return {'returncode': 0, 'stdout': json.dumps(result, ensure_ascii=False, indent=2) + '\n', 'stderr': ''}
     if action in ('handoff','review','work','wait','waiting') and not (action=='waiting' and isinstance(request.get('args'),list) and request.get('args')[:1]==['snooze']):
         from work import execute as work_execute
         args=request.get('args',[])
@@ -4241,6 +4296,7 @@ CONTRIBUTOR_COMMANDS = (
     ('proposal ...', 'proposal records and their review'),
     ('standards ...', 'review standards register, drafts, waivers, and delivery sign-offs'),
     ('coordinator ...', 'the coordinator reads for this project'),
+    ('dispatch ...', 'dispatch board registry, queues, attributions and overrides (coordinator/PM)'),
     ('refresh', 'refresh the cached export the reads are answered from'),
     ('view [NAME]', 'render one of the project views'),
     ('list', 'the tasks of the project'),
@@ -4276,7 +4332,7 @@ NEAREST_COMMANDS = {'briefing': 'brief TASK', 'workerguide': 'docs worker-guide'
 #: its names to a line of the table, so the help cannot fall behind the commands (kittrial-5bb.283).
 CLIENT_ACTIONS = ('brief','history','checkpoint','onboard','docs','session','handoff','review','delivery','work',
                   'wait','waiting','find','feedback','requirement','requirements','ref','capability','interface','proposal','guidance',
-                  'standards','coordinator')
+                  'standards','coordinator','dispatch')
 
 
 def contributor_command_names():
