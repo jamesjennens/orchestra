@@ -698,7 +698,7 @@ class InProcessBackend:
     lane_state_defer_writes = False
 
     def __init__(self, service, actor_namespace=None, *, delivery_roots=(), delivery_serve_max_bytes=None,
-                 serving_repos=None, serving_target_ref=None):
+                 serving_repos=None, serving_target_ref=None, decision_journal_root=None):
         import actor_names
         from review_workflow import DELIVERY_SERVE_MAX_BYTES
         self.service = service
@@ -710,6 +710,12 @@ class InProcessBackend:
         )
         self.serving_repos = dict(serving_repos or {})
         self.serving_target_ref = dict(serving_target_ref or {})
+        # r2-4: wire trusted decision attestation journal root at construction
+        if decision_journal_root is not None:
+            self.decision_journal_root = Path(decision_journal_root)
+        else:
+            store_path = getattr(getattr(service, 'store', None), 'path', None)
+            self.decision_journal_root = Path(store_path).parent if store_path is not None else None
 
     @staticmethod
     def _standards_error(err):
@@ -728,11 +734,19 @@ class InProcessBackend:
     @staticmethod
     def _dispatch_error(err):
         status = getattr(err, 'status', 409) or 409
+        is_partial = bool(getattr(err, 'partial_commit', False))
+        if is_partial:
+            failure = HttpError(status, 'partial_commit', str(err), 'PartialCommit: ' + str(err))
+            failure.nothing_done = False
+            failure.partial_commit = True
+            failure.committed_step = getattr(err, 'committed_step', None)
+            return failure
         code = {
             403: 'forbidden',
             404: 'not_found',
             409: 'conflict',
             422: 'invalid',
+            503: 'unavailable',
         }.get(status, 'conflict')
         failure = HttpError(status, code, str(err), 'PairingRefusal: ' + str(err))
         failure.nothing_done = True
@@ -776,13 +790,52 @@ class InProcessBackend:
         return info.get('link_accepted_at') if isinstance(info, dict) else None
 
     def _dispatch_decision_loader(self):
-        """kittrial-5bb.687.1 r2 (cx4): in-process decision row & attestation journal loader."""
+        """kittrial-5bb.687.1 r2/r3 (cx4 + r2-4): fail-closed in-process decision & attestation journal loader."""
         def _load(dec_proj, dec_id):
+            import decision_attest
+            import dispatch_pairing
+            if not isinstance(dec_proj, str) or not decision_attest.PROJECT.fullmatch(dec_proj):
+                raise dispatch_pairing.PairingRefusal(
+                    'Pairing override refused: invalid decision project %r' % (dec_proj,),
+                    status=409, code='override_refused',
+                )
+            jroot = getattr(self, 'decision_journal_root', None)
+            if jroot is None:
+                raise dispatch_pairing.PairingRefusal(
+                    'Pairing override refused: trusted decision attestation journal root is unavailable',
+                    status=503, code='decision_unreadable',
+                )
+            try:
+                jroot_p = Path(jroot)
+                if jroot_p.is_symlink():
+                    raise dispatch_pairing.PairingRefusal(
+                        'Pairing override refused: decision attestation journal root is a symlink',
+                        status=503, code='decision_unreadable',
+                    )
+                projects_dir = jroot_p / 'projects'
+                if projects_dir.is_symlink():
+                    raise dispatch_pairing.PairingRefusal(
+                        'Pairing override refused: decision attestation projects directory is a symlink',
+                        status=503, code='decision_unreadable',
+                    )
+                jdir = (projects_dir / dec_proj) if projects_dir.is_dir() else (jroot_p / dec_proj)
+                att_dir = jdir / decision_attest.JOURNAL_DIR
+                if jdir.is_symlink() or att_dir.is_symlink():
+                    raise dispatch_pairing.PairingRefusal(
+                        'Pairing override refused: decision attestation journal for %s is a symlink' % dec_proj,
+                        status=503, code='decision_unreadable',
+                    )
+            except dispatch_pairing.PairingRefusal:
+                raise
+            except OSError as err:
+                raise dispatch_pairing.PairingRefusal(
+                    'Pairing override refused: decision attestation journal for %s cannot be read (%s)'
+                    % (dec_proj, err),
+                    status=503, code='decision_unreadable',
+                ) from None
             row = (self.state.get('tasks') or {}).get(dec_id)
             if not isinstance(row, dict) or row.get('project_id') != dec_proj:
-                return None, None
-            jroot = getattr(self, 'decision_journal_root', None)
-            jdir = (Path(jroot) / dec_proj) if jroot is not None else None
+                return None, jdir
             return row, jdir
         return _load
 
@@ -2129,7 +2182,8 @@ class InProcessBackend:
                             'on_behalf_of': srec.get('on_behalf_of'),
                         })
                     is_pm_caller = dispatch_board.has_pm_standing(
-                        actor=actor, user_id=principal.user_id, linked_program=prog_id,
+                        actor=actor, user_id=principal.user_id,
+                        linked_program=(prog_id if link_st == 'linked' else None), link_state=link_st,
                         area_project=project_id, authority_state=self.service.state,
                     )
                     pr_app = dispatch_pairing.check_pairing(
@@ -2356,7 +2410,8 @@ class InProcessBackend:
         if area_ro.exists() or (prog_ro is not None and prog_ro.exists()) or (link_st is not None and link_st != 'linked'):
             try:
                 is_pm_caller = dispatch_board.has_pm_standing(
-                    actor=actor, user_id=principal.user_id, linked_program=prog_id,
+                    actor=actor, user_id=principal.user_id,
+                    linked_program=(prog_id if link_st == 'linked' else None), link_state=link_st,
                     area_project=project_id, authority_state=self.service.state,
                 )
                 pr_rec = dispatch_pairing.check_pairing(
@@ -4536,6 +4591,15 @@ class EndpointBackend:
                 action, said, detail, is_os_error=(reply.get('fault') == 'os-error')
             )
             if code == 2:
+                if isinstance(said, str) and 'Partial commit:' in said:
+                    clean = said[said.index('Partial commit:'):]
+                    p_status = reply.get('dispatch_status')
+                    if p_status not in (403, 404, 409, 422, 503):
+                        p_status = 503
+                    failure = HttpError(p_status, 'partial_commit', clean, detail or clean)
+                    failure.nothing_done = False
+                    failure.partial_commit = True
+                    raise failure
                 if reply.get('refused') == 'coordinator-rule' and isinstance(detail, str):
                     std_status = reply.get('standards_status')
                     if std_status in (403, 404, 409, 422, 503):
@@ -18448,7 +18512,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         prog_id, link_st, _ = self.backend._dispatch_program_context(pid)
         prog_store = self.backend._dispatch_store(prog_id, writable=True) if prog_id else None
         is_pm = dispatch_board.has_pm_standing(
-            actor=ctx.principal.actor, user_id=ctx.principal.user_id, linked_program=prog_id,
+            actor=ctx.principal.actor, user_id=ctx.principal.user_id,
+            linked_program=(prog_id if link_st == 'linked' else None), link_state=link_st,
             area_project=pid, authority_state=self.service.state,
         )
         # cx3: resolve authoritative native task labels for enqueue/start/update
@@ -18486,6 +18551,14 @@ class ApiHandler(BaseHTTPRequestHandler):
             )
         except dispatch_pairing.PairingRefusal as err:
             raise self.backend._dispatch_error(err) from None
+        except OSError as err:
+            if getattr(err, 'partial_commit', False):
+                failure = HttpError(503, 'partial_commit', str(err), 'PartialCommit: ' + str(err))
+                failure.nothing_done = False
+                failure.partial_commit = True
+                failure.committed_step = getattr(err, 'committed_step', None)
+                raise failure from None
+            raise
         return 200, res
 
     @staticmethod
@@ -20543,7 +20616,10 @@ def build_backend(service, args):
         return EndpointBackend(args.endpoint_python, args.endpoint, args.root,
                                service=service, actor_namespace=args.actor_namespace,
                                timeout=args.endpoint_timeout, create_timeout=getattr(args, 'create_timeout', 900))
-    return InProcessBackend(service, getattr(args, 'actor_namespace', None))
+    return InProcessBackend(
+        service, getattr(args, 'actor_namespace', None),
+        decision_journal_root=getattr(args, 'root', None),
+    )
 
 
 def settings_lines(service):
