@@ -140,7 +140,8 @@ class Reconciliation(Writer):
         self.port.export.append({"comment_id": "cmt_other", "task": TASK, "body": body, "author": "someone"})
         self.reconcile(event)
         self.assertEqual(self.port.posts, 1)
-        self.assertEqual(self.journal.read_entry(event)["comment_id"], "cmt_001")
+        self.assertNotEqual(self.journal.read_entry(event)["comment_id"], "cmt_other")
+        self.assertEqual(self.journal.read_entry(event)["comment_id"], self.port.export[-1]["comment_id"])
 
 
 class Reader(Writer):
