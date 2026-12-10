@@ -29,8 +29,10 @@ import hashlib
 import json
 import os
 import pwd
+import signal
 import stat
 import sys
+import time
 
 ROOTS_PATH = "/etc/jjbp-lane-file/roots.json"
 ROOTS_CAP_BYTES = 65536
@@ -237,16 +239,165 @@ def check_root(requested, entry, uid, trusted_uids):
 
 
 def scan_root(requested, entry, uid, trusted_uids, stat_hook):
+    """Walk the requested root; return (reply, descriptor for listing) or (folder-missing reply, None)."""
     try:
         fd = walk(requested, check_root(requested, entry, uid, trusted_uids), stat_hook)
     except FileNotFoundError:
-        return {"root": "/" + "/".join(requested), "status": "folder-missing"}
-    os.close(fd)
-    return {"root": "/" + "/".join(requested), "status": "ok"}
+        return {"root": "/" + "/".join(requested), "status": "folder-missing"}, None
+    try:
+        listing = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+    finally:
+        os.close(fd)
+    return {"root": "/" + "/".join(requested), "status": "ok"}, listing
+
+
+KIT_FILE_CAP_BYTES = 1 << 30
+KIT_FILE_DEADLINE_S = 300.0
+KIT_ACCOUNT_DEADLINE_S = 330.0
+KIT_ACCOUNT_BYTES = 2 << 30
+CHUNK_BYTES = 1 << 20
+
+
+class Expired(Exception):
+    def __init__(self, kind):
+        super().__init__(kind)
+        self.kind = kind
+
+
+class Budget:
+    """One account's share and clocks for one tick (4.3 step 4, 4.6)."""
+
+    def __init__(self, share, file_cap, file_seconds, account_deadline):
+        self.share = share
+        self.cap = file_cap
+        self.file_seconds = file_seconds
+        self.account_deadline = account_deadline
+        self.file_deadline = None
+        self.kind = None
+
+    def account_expired(self):
+        return time.monotonic() >= self.account_deadline
+
+
+def _alarm(signum, frame):
+    raise Expired(_ALARM_KIND[0])
+
+
+_ALARM_KIND = ["timeout-file"]
+
+
+def arm(budget):
+    """Arm the EARLIER of the file and the account deadline before a blocking read (4.6)."""
+    now = time.monotonic()
+    if budget.file_deadline is None:
+        budget.file_deadline = now + budget.file_seconds
+    if budget.account_deadline <= now:
+        raise Expired("timeout-account")
+    if budget.file_deadline <= now:
+        raise Expired("timeout-file")
+    if budget.file_deadline <= budget.account_deadline:
+        kind, limit = "timeout-file", budget.file_deadline
+    else:
+        kind, limit = "timeout-account", budget.account_deadline
+    _ALARM_KIND[0] = kind
+    signal.signal(signal.SIGALRM, _alarm)
+    signal.setitimer(signal.ITIMER_REAL, max(limit - now, 0.001))
+
+
+def disarm():
+    signal.setitimer(signal.ITIMER_REAL, 0)
+
+
+def identity_of(st):
+    return {"dev": st.st_dev, "ino": st.st_ino, "size": st.st_size,
+            "mtime_ns": st.st_mtime_ns, "ctime_ns": st.st_ctime_ns}
+
+
+def hash_candidate(root_fd, name, walk_identity, budget):
+    """4.3 steps 1-7 for one regular file. Returns a dict with a status and, when hashed, a digest."""
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=root_fd)
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            return {"status": "unreadable-link"}
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return {"status": "not-regular"}
+        ident = identity_of(st)
+        if ident != walk_identity:
+            return {"status": "identity-changed"}
+        size = st.st_size
+        if size > budget.cap:
+            return {"status": "oversize"}
+        digest = hashlib.sha256()
+        consumed = 0
+        while True:
+            if budget.share == 0:
+                return {"status": "budget"}
+            want = min(CHUNK_BYTES, budget.cap + 1 - consumed, budget.share)
+            budget.share -= want
+            try:
+                arm(budget)
+                try:
+                    data = os.read(fd, want)
+                finally:
+                    disarm()
+            except Expired as expired:
+                return {"status": expired.kind}
+            budget.share += want - len(data)
+            if not data:
+                if consumed != size:
+                    return {"status": "changed-during-read"}
+                break
+            if consumed + len(data) > budget.cap:
+                return {"status": "oversize"}
+            digest.update(data)
+            consumed += len(data)
+        if identity_of(os.fstat(fd)) != ident:
+            return {"status": "changed-during-read"}
+        return {"status": "digest", "sha256": digest.hexdigest(), "identity": ident}
+    finally:
+        os.close(fd)
+
+
+def scan_files(listing, prior, budget):
+    """List the root, select candidates (first-seen or changed), and hash them within the share (4.3 select)."""
+    prior_by_name = {item["name"]: item for item in prior}
+    files = []
+    candidates = []
+    for name in sorted(os.listdir(listing)):
+        st = os.stat(name, dir_fd=listing, follow_symlinks=False)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            kind = "directory" if stat.S_ISDIR(st.st_mode) else "not-regular"
+            files.append({"name": name, "status": kind})
+            continue
+        ident = identity_of(st)
+        before = prior_by_name.get(name)
+        if before is not None and before.get("identity") == ident:
+            files.append({"name": name, "status": "unchanged"})
+            continue
+        deferred = before.get("deferred_since") if before is not None else None
+        candidates.append((0 if deferred else 1, deferred or "", name, ident))
+    candidates.sort()
+    for _, _, name, ident in candidates:
+        if budget.account_expired():
+            files.append({"name": name, "status": "abandoned"})
+            continue
+        result = hash_candidate(listing, name, ident, budget)
+        entry = {"name": name, **result}
+        if "identity" in entry:
+            entry["identity"] = entry["identity"]
+        files.append(entry)
+        if result["status"] == "timeout-account":
+            budget.account_deadline = 0
+    return files
 
 
 def main(stdin_bytes, *, uid=None, account=None, trusted_uids=(0,),
          roots_path=ROOTS_PATH, stat_hook=None):
+    started = time.monotonic()
     if uid is None:
         uid = os.getuid()
     if account is None:
@@ -269,9 +420,7 @@ def main(stdin_bytes, *, uid=None, account=None, trusted_uids=(0,),
         return {"error": "unreadable", "detail": "malformed"}
     try:
         data = read_roots(roots_path, trusted_uids, stat_hook)
-    except Boundary:
-        return {"error": "unreadable", "detail": "boundary"}
-    except OSError:
+    except (Boundary, OSError):
         return {"error": "unreadable", "detail": "boundary"}
     if request.get("roots_sha256") != hashlib.sha256(data).hexdigest():
         return {"error": "roots-pin-mismatch"}
@@ -281,24 +430,41 @@ def main(stdin_bytes, *, uid=None, account=None, trusted_uids=(0,),
         return {"error": "unreadable", "detail": "boundary"}
     if request["verb"] == "pin":
         return {"status": "ok-pin"}
+    file_cap = min(_tighter(request.get("file_cap_bytes"), KIT_FILE_CAP_BYTES), KIT_FILE_CAP_BYTES)
+    file_seconds = min(_tighter(request.get("file_cap_s"), KIT_FILE_DEADLINE_S), KIT_FILE_DEADLINE_S)
+    account_seconds = min(_tighter(request.get("account_deadline_s"), KIT_ACCOUNT_DEADLINE_S), KIT_ACCOUNT_DEADLINE_S)
+    share = min(_tighter(request.get("account_bytes"), KIT_ACCOUNT_BYTES), KIT_ACCOUNT_BYTES)
+    budget = Budget(share, file_cap, file_seconds, started + account_seconds)
     out = []
-    for root in requested:
+    for scan, root in zip(scans, requested):
         entry = lookup_ok(root, entries)
         if entry is None:
             return {"error": "unreadable", "detail": "boundary"}
         try:
-            out.append(scan_root(root, entry, uid, trusted_uids, stat_hook))
+            reply, listing = scan_root(root, entry, uid, trusted_uids, stat_hook)
         except Link:
             return {"error": "unreadable", "detail": "link"}
-        except Boundary:
+        except (Boundary, OSError):
             return {"error": "unreadable", "detail": "boundary"}
-        except OSError:
-            return {"error": "unreadable", "detail": "boundary"}
-    return {"status": "ok", "roots": out}
+        if listing is not None:
+            try:
+                reply["files"] = scan_files(listing, scan.get("prior", []), budget)
+            except OSError:
+                return {"error": "unreadable", "detail": "boundary"}
+            finally:
+                os.close(listing)
+        out.append(reply)
+    return {"status": "ok", "roots": out,
+            "effective": {"file_cap_bytes": file_cap, "file_deadline_s": file_seconds,
+                          "account_deadline_s": account_seconds, "account_bytes": share}}
 
 
-if __name__ == "__main__":
-    sys.stdout.write(json.dumps(main(sys.stdin.buffer.read()), sort_keys=True))
+def _tighter(requested, kit):
+    """A request may only tighten a kit constant: a missing or larger value is the kit's."""
+    if isinstance(requested, bool) or not isinstance(requested, (int, float)):
+        return kit
+    return min(requested, kit)
+
 '''
 
 
