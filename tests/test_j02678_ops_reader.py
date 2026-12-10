@@ -10,6 +10,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from lanefile import ops_reader as r
 from lanefile import spool as s
@@ -364,6 +365,12 @@ class Reader(Dir):
         (self.state / "reader.json").write_text("{", encoding="utf-8")
         board = self.run_reader()
         self.assertEqual(self.route.posts, 0)
+        self.assertIn("ops-reader-state-unreadable", board["flags"])
+
+    def test_a_reader_state_that_cannot_be_saved_is_flagged_not_a_crash(self):
+        self.sp.spool("unrouted", "coordinator-without-coordinate", lane="zcrev", observed_at=NOW)
+        with mock.patch.object(r, "_save_state", side_effect=OSError("disk full")):
+            board = self.run_reader()
         self.assertIn("ops-reader-state-unreadable", board["flags"])
 
     def test_watcher_absent_is_posted_once_per_episode_and_resets_when_fresh(self):
