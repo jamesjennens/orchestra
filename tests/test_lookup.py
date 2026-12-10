@@ -800,7 +800,7 @@ class GuidanceAndFingerprintTests(unittest.TestCase):
         self.assertIn('before asking', worker_prompt.lower())
         self.assertIn('lookup', coord_prompt.lower())
         self.assertIn('before asking', coord_prompt.lower())
-        self.assertEqual(5, http_service.ApiHandler.AGENT_MD_VERSION)
+        self.assertEqual(6, http_service.ApiHandler.AGENT_MD_VERSION)
 
         node = shutil.which('node')
         if node:
@@ -813,7 +813,7 @@ class GuidanceAndFingerprintTests(unittest.TestCase):
             out = run_node_module(self, node, script, SETUP_JS.as_uri())
             self.assertEqual(0, out.returncode, out.stderr)
             got = json.loads(out.stdout)
-            self.assertTrue(got['version'].startswith('AGENT.md version 5 '))
+            self.assertTrue(got['version'].startswith('AGENT.md version 6 '))
             for text in (got['w'], got['c']):
                 self.assertIn('/v1/projects/PROJECT/lookup', text)
                 self.assertIn('before asking', text.lower())
