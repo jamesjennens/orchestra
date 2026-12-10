@@ -71,11 +71,14 @@ def open_for_task(entries, row, *, writer_actor, ack_verify=None):
     return out
 
 
-def lane_file_waiting(project_dir, rows, *, writer_actor=None, ack_verify=None):
+def lane_file_waiting(project_dir, rows, *, writer_actor=None, ack_verify=None, holds_coordinate=None):
     """``({task: {coordinator: open event}}, diagnostics)`` for one request. An unreadable journal gives NO events
-    and the diagnostic ``journal-unreadable`` (5.3; the ops notice is the watcher's, 7.1)."""
+    and the diagnostic ``journal-unreadable`` (5.3; the ops notice is lanefile.writer.check_and_report, 7.1).
+
+    ``holds_coordinate`` is the read-time recipient check (5.3, 6.1): an event whose coordinator no longer holds
+    ``coordinate`` is ``unrouted`` (diagnostic), never a move. No check, or a check that raises, routes nothing."""
     writer_actor = WRITER_ACTOR if writer_actor is None else writer_actor
-    diagnostics = {"journal-unreadable": False, "ack-unverified": ack_verify is None}
+    diagnostics = {"journal-unreadable": False, "ack-unverified": ack_verify is None, "unrouted": []}
     if project_dir is None or writer_actor is None:
         return {}, diagnostics
     journal = writer_mod.Journal.__new__(writer_mod.Journal)        # read only: never creates the directory
@@ -93,6 +96,14 @@ def lane_file_waiting(project_dir, rows, *, writer_actor=None, ack_verify=None):
         if not isinstance(row, dict) or not isinstance(row.get("id"), str) or row.get("status") == "closed":
             continue
         found = open_for_task(entries, row, writer_actor=writer_actor, ack_verify=ack_verify)
+        for coordinator in sorted(found):
+            try:
+                holds = holds_coordinate is not None and holds_coordinate(coordinator) is True
+            except Exception:
+                holds = False
+            if not holds:
+                del found[coordinator]
+                diagnostics["unrouted"].append([row["id"], coordinator])
         if found:
             out[row["id"]] = found
     return out, diagnostics

@@ -1197,7 +1197,8 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
     # kittrial-5bb.678 (PLAN-678-r7 5.3, 6.5): the lane-file event journal is read ONCE for the page, and each
     # task's open events come from the rows already in hand (no per-task comment read).
     from lanefile import routing as lane_file_routing
-    lane_file,_lane_file_diag=lane_file_routing.lane_file_waiting(journal,[r for r in rows if isinstance(r,dict)])
+    lane_file,_lane_file_diag=lane_file_routing.lane_file_waiting(journal,[r for r in rows if isinstance(r,dict)],
+                                                                 holds_coordinate=coordinator_allowed)
     malformed_named=[]
     unparseable_count=0
     for row in rows:

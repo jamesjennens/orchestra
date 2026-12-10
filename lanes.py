@@ -639,15 +639,27 @@ def read(rows, actor, registry, args, now=None, operators=None, journal=None, sc
         revert_map, revert_problems = reverts_by_task(rows, operators, journal)
     else:
         revert_map, revert_problems = {}, {}
-    # kittrial-5bb.678 (PLAN-678-r7 5.3, 6.4): one lane-file read for the page.
-    from lanefile.routing import lane_file_waiting
-    lane_file, _lane_file_diag = lane_file_waiting(journal, [r for r in rows if isinstance(r, dict)])
     names = registry_names(registry)
     live_sessions = live_session_actors(registry)
     if extra_live_sessions:
         live_sessions.update(a.strip() for a in extra_live_sessions
                              if isinstance(a, str) and a.strip())
     project_id = project or (journal.name if journal is not None else None)
+    # kittrial-5bb.678 (PLAN-678-r7 5.3, 6.1, 6.4): one lane-file read for the page; an event whose coordinator no
+    # longer holds coordinate is unrouted (no move).
+    from lanefile.routing import lane_file_waiting
+    import waits as waits_mod
+    resolver_cache = []
+
+    def holds_coordinate(who):
+        if comment_authority is not None:
+            return comment_authority(who)
+        if not resolver_cache:              # built only when an event needs routing
+            resolver_cache.append(waits_mod._AuthorityResolver(project_id, operators, (registry or {}).get('owners'),
+                                                               authority_state))
+        return resolver_cache[0].matches(who, 'coordinator')
+    lane_file, _lane_file_diag = lane_file_waiting(journal, [r for r in rows if isinstance(r, dict)],
+                                                   holds_coordinate=holds_coordinate)
     from fault_clear import host_journal as fault_journal, open_faults
     faults = open_faults([row for row in rows if isinstance(row, dict)],
                          fault_journal(journal)[0] if journal is not None else None)

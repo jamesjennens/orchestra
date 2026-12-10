@@ -69,7 +69,8 @@ class Project(unittest.TestCase):
         row["comments"].append({"id": cid, "text": "seen", "author": author, "created_at": "2026-09-15T11:30:00Z"})
 
     def waiting_of(self, rows, ack_verify=None):
-        found, _ = routing.lane_file_waiting(self.project, rows, ack_verify=ack_verify)
+        found, _ = routing.lane_file_waiting(self.project, rows, ack_verify=ack_verify,
+                                             holds_coordinate=lambda c: c in (X, Y))
         return found
 
 
@@ -133,7 +134,7 @@ class Reader(Project):
         data = briefing_rows()
         self.event(data[0])
         with mock.patch.object(routing, "WRITER_ACTOR", None):
-            self.assertEqual(routing.lane_file_waiting(self.project, data)[0], {})
+            self.assertEqual(routing.lane_file_waiting(self.project, data, holds_coordinate=lambda c: True)[0], {})
 
     def test_an_intent_without_commit_has_no_effect(self):
         data = briefing_rows()
@@ -162,7 +163,7 @@ class Reader(Project):
         data = briefing_rows()
         self.event(data[0])
         (self.journal.directory / "junk.txt").write_text("x", encoding="utf-8")
-        found, diagnostics = routing.lane_file_waiting(self.project, data)
+        found, diagnostics = routing.lane_file_waiting(self.project, data, holds_coordinate=lambda c: True)
         self.assertEqual(found, {})
         self.assertTrue(diagnostics["journal-unreadable"])
 
@@ -170,7 +171,7 @@ class Reader(Project):
         data = briefing_rows()
         self.event(data[0])
         self.ack(data[0], X)
-        found, diagnostics = routing.lane_file_waiting(self.project, data)
+        found, diagnostics = routing.lane_file_waiting(self.project, data, holds_coordinate=lambda c: True)
         self.assertIn(X, found[TASK])
         self.assertTrue(diagnostics["ack-unverified"])
 
@@ -234,23 +235,28 @@ class CallSites(Project):
         self.data[0]["assignee"] = "alice/session"
         self.event(self.data[0])
 
+    @staticmethod
+    def coordinates(who):
+        return who in (X, Y)
+
     def item(self, page):
         return [i for i in page["items"] if i["task"] == TASK][0]
 
     def test_work_queue_named_coordinator_is_you_and_carries_the_events(self):
-        page = work.queue(self.data, X, ["--owner", X], journal=self.project)
+        page = work.queue(self.data, X, ["--owner", X], journal=self.project, comment_authority=self.coordinates)
         item = self.item(page)
         self.assertEqual((item["whose_move"], item["next_actor"]), ("you", "coordinator"))
         self.assertIn(X, item["lane_file_waiting"])
 
     def test_work_queue_mine_admits_the_named_coordinator_only(self):
-        page = work.queue(self.data, X, ["--mine"], journal=self.project)
+        page = work.queue(self.data, X, ["--mine"], journal=self.project, comment_authority=self.coordinates)
         self.assertEqual([i["task"] for i in page["items"]], [TASK])
-        other = work.queue(self.data, Y, ["--mine"], journal=self.project)
+        other = work.queue(self.data, Y, ["--mine"], journal=self.project, comment_authority=self.coordinates)
         self.assertEqual([i["task"] for i in other["items"]], [])
 
     def test_work_queue_unnamed_reader_reads_coordinator(self):
-        item = self.item(work.queue(self.data, "alice/session", ["--mine"], journal=self.project))
+        item = self.item(work.queue(self.data, "alice/session", ["--mine"], journal=self.project,
+                                         comment_authority=self.coordinates))
         self.assertEqual((item["whose_move"], item["next_actor"]), ("coordinator", "coordinator"))
 
     def test_work_queue_without_a_journal_is_unchanged(self):
@@ -261,7 +267,7 @@ class CallSites(Project):
     def test_lane_board_never_says_you_for_a_lane_file_event(self):
         rows = [test_lanes.task("t1", test_lanes.A)]
         self.event(rows[0])
-        result = test_lanes.board(rows, test_lanes.A, None, journal=self.project)
+        result = test_lanes.board(rows, test_lanes.A, None, journal=self.project, comment_authority=self.coordinates)
         _lane, entry = test_lanes.entry_of(result, "t1")
         self.assertEqual((entry["whose_move"], entry["next_actor"]), ("coordinator", "coordinator"))
 
