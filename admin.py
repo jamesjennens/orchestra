@@ -4493,7 +4493,8 @@ OWNER_ANSWERS_JOURNAL='.owner-answers'
 #: ``<name>.tmp`` does not match the sweep's shape, so sweeping it is a no-op.
 ATOMIC_SWEEP_DIRECTORIES=('.',)+RESERVATION_JOURNALS+( '.handoffs','.handoff-recoveries',
     '.requirement-backfills','.integration-reverts','.assignee-followons','.lane-fault-clears','.lifecycle-voids',
-    '.web-lifecycle-marks','.history-snapshots',OWNER_ANSWERS_JOURNAL,'.delegations','.decision-attests')
+    '.web-lifecycle-marks','.history-snapshots',OWNER_ANSWERS_JOURNAL,'.delegations','.decision-attests',
+    '.dispatch-board')
 
 def sweep_project_temporaries(root,name,*,dry_run=False,min_age_seconds=None):
     """Sweep the project directory and every atomic family in it; never touches a live write.
@@ -4554,13 +4555,19 @@ def validate_coordination_files(files):
     if not isinstance(files,dict):raise ValueError('Invalid coordination files map')
     for name,record in files.items():
         quarantine = isinstance(name,str) and re.fullmatch(r'\.feedback\.jsonl\.(?:[a-f0-9]{16}|[a-f0-9]{64})\.incomplete',name)
-        journal = isinstance(name,str) and re.fullmatch(r'(?:\.coordination-requests|\.handoffs|\.handoff-requests|\.handoff-recoveries|\.requirement-requests|\.requirement-owner-requests|\.requirement-backfills|\.integration-reverts|\.assignee-followons|\.lane-fault-clears|\.delegations|\.lifecycle-voids|\.web-lifecycle-marks|\.reference-requests|\.proposal-requests|\.capability-requests|\.interface-requests|\.interface-transitions|\.open-item-requests|\.owner-answers|\.decision-attests)/[a-f0-9]{64}\.json',name)
+        journal = isinstance(name,str) and re.fullmatch(r'(?:\.coordination-requests|\.handoffs|\.handoff-requests|\.handoff-recoveries|\.requirement-requests|\.requirement-owner-requests|\.requirement-backfills|\.integration-reverts|\.assignee-followons|\.lane-fault-clears|\.delegations|\.lifecycle-voids|\.web-lifecycle-marks|\.reference-requests|\.proposal-requests|\.capability-requests|\.interface-requests|\.interface-transitions|\.open-item-requests|\.owner-answers|\.decision-attests|\.dispatch-board)/[a-f0-9]{64}\.json',name)
         baseline = isinstance(name,str) and name.startswith('.requirements-baselines/')
-        if name not in ('.merge-context.json','.claiming.json','ONBOARDING.md','GUIDANCE.md','.guidance.json','.guidance-clear.json','.sessions.json','.feedback.jsonl','.requirements-governance.json','.requirements-governance-source.json','.lifecycle-voids-manifest.json','.web-lifecycle-marks-manifest.json','.lifecycle-void-abandons.json') and not quarantine and not journal and not baseline:raise ValueError('Invalid coordination backup path')
+        if name not in ('.merge-context.json','.claiming.json','ONBOARDING.md','GUIDANCE.md','.guidance.json','.guidance-clear.json','.sessions.json','.feedback.jsonl','.requirements-governance.json','.requirements-governance-source.json','.lifecycle-voids-manifest.json','.web-lifecycle-marks-manifest.json','.lifecycle-void-abandons.json','.dispatch-board.json') and not quarantine and not journal and not baseline:raise ValueError('Invalid coordination backup path')
         if not isinstance(record,dict):raise ValueError('Invalid coordination record')
         if name=='.sessions.json':
             from sessions import validate
             validate(record)
+        if name=='.dispatch-board.json':
+            import dispatch_board
+            dispatch_board.validate_board_state(record)
+        if name.startswith('.dispatch-board/'):
+            import dispatch_board
+            dispatch_board.validate_board_journal_entry(record,name.partition('/')[2])
         if name.startswith('.handoffs/'):
             from handoff import validate_receipt
             validate_receipt(record)
@@ -5158,6 +5165,9 @@ def backup_project(root,name):
         for record in attest_journal.glob('*.json'):
             if record.is_symlink():raise ValueError('Attestation journal entry must not be a symlink')
             files['.decision-attests/'+record.name]=record_json.loads(read_regular_text(record))
+        # kittrial-5bb.687.1 S1: dispatch board snapshot + flat journal (symlink-refused, validated).
+        import dispatch_board
+        files.update(dispatch_board.backup_files(path))
         # The per-project claiming setting (kittrial-5bb.352). It lives outside the
         # tracker, so a backup that dropped it would silently open claiming again after
         # a restore. A damaged file is carried byte for byte and reads back restrictive.
@@ -8293,6 +8303,12 @@ def restore_coordination(root,source,destination,restore_operators=False,restore
         elif name.startswith('.decision-attests/'):
             from decision_attest import validate_entry as validate_attest_entry
             validate_attest_entry(record,name.partition('/')[2])
+        elif name=='.dispatch-board.json':
+            import dispatch_board
+            dispatch_board.validate_board_state(record)
+        elif name.startswith('.dispatch-board/'):
+            import dispatch_board
+            dispatch_board.validate_board_journal_entry(record,name.partition('/')[2])
         elif name.startswith(OWNER_ANSWERS_JOURNAL+'/'):
             from open_items import validate_owner_entry
             validate_owner_entry(record,name.partition('/')[2])
@@ -11511,6 +11527,197 @@ class _OnceFlag(argparse.Action):
                              'last one, silently.'%(option_string or self.dest))
         setattr(namespace,self.dest,values)
 
+def dispatch_seed(root,project,*,actor,seed_file=None,from_task=None,program=None,
+                  inflight_file=None,dry_run=False,operators=None,now=None):
+    """Host-only initial migration seed from .689 Kind: dispatch-board-v1 comment or file (kittrial-5bb.687.1 S1).
+
+    Requires a listed host operator (PM standing). Acquires program lock and area lock
+    sequentially (never nested). Idempotent on matching content digest; refuses overwrite
+    of an already-initialized board on a different digest.
+    """
+    import dispatch_board
+    import dispatch_pairing
+    import endpoint
+    import export_requirements
+    from review_workflow import listed_operator_actor
+
+    root_p=Path(root)
+    ops=operators if operators is not None else endpoint.configured_operators(root_p)
+    if not actor or not listed_operator_actor(actor,ops):
+        raise ValueError('dispatch-seed refused: --actor %r is not a listed host operator'%(actor,))
+    if bool(seed_file)==bool(from_task):
+        raise ValueError('dispatch-seed requires exactly one of --file or --from-task')
+    area_path=project_dir(root_p,project)
+    if not (area_path/'.beads'/'metadata.json').is_file():
+        raise ValueError('Unknown/uninitialized project: %s'%project)
+    prog_path=None
+    if program:
+        prog_path=project_dir(root_p,program)
+        if not (prog_path/'.beads'/'metadata.json').is_file():
+            raise ValueError('Unknown/uninitialized program project: %s'%program)
+
+    if seed_file is not None:
+        seed_text=Path(seed_file).read_text(encoding='utf-8')
+        source_label='seed:file:%s'%Path(seed_file).name
+    else:
+        out,_=native.split(native.run(native.argv(root_p,area_path,actor,['show',from_task,'--json','--include-comments']),
+                                      endpoint.environment(root_p)))
+        rows=export_requirements.parse_json(out) if out.strip() else []
+        row=rows[0] if isinstance(rows,list) and rows else (rows if isinstance(rows,dict) else None)
+        if not isinstance(row,dict):
+            raise ValueError('Task %s not found'%from_task)
+        comments=[c for c in (row.get('comments') or []) if isinstance(c,dict) and str(c.get('text') or '').lstrip().startswith('Kind: dispatch-board-v1')]
+        if not comments:
+            raise ValueError('No Kind: dispatch-board-v1 comment found on %s'%from_task)
+        seed_text=comments[-1]['text']
+        source_label='seed:%s'%from_task
+
+    parsed=dispatch_board.parse_seed_document(seed_text,default_area=project,now=now)
+    inflight=[]
+    if inflight_file is not None:
+        raw_inf=export_requirements.parse_json(Path(inflight_file).read_text(encoding='utf-8'))
+        if not isinstance(raw_inf,list):
+            raise ValueError('--seed-inflight-attributions must be a JSON list')
+        inflight=raw_inf
+
+    if dry_run:
+        return {
+            'dry_run':True,
+            'reconciled':False,
+            'project':project,
+            'program':program,
+            'digest':parsed['digest'],
+            'lanes':[l['lane_id'] for l in parsed['lanes']],
+            'capacities':len(parsed['capacities']),
+            'inflight_candidates':inflight,
+        }
+
+    now_str=dispatch_board._now_iso(now or parsed['as_of'])
+    area_store=dispatch_board.HostDispatchStore(area_path,project)
+    prog_store=dispatch_board.HostDispatchStore(prog_path,program) if prog_path is not None else None
+
+    # Check idempotency / overwrite safety BEFORE mutating
+    area_existing=area_store.read_raw()
+    prog_existing=prog_store.read_raw() if prog_store is not None else None
+    if area_existing is not None:
+        if area_existing.get('seed_digest')==parsed['digest']:
+            return {'dry_run':False,'reconciled':True,'project':project,'program':program,'digest':parsed['digest']}
+        if area_existing.get('lanes') or area_existing.get('queues'):
+            raise ValueError('dispatch-seed refused: project %s already has an initialized dispatch board with a different digest'%project)
+
+    # Validate merged uniqueness across all seeded lanes (C4: (route, unix_user) + actor + lane_id)
+    seen_ids={}
+    seen_actors={}
+    seen_route_user={}
+    for l in parsed['lanes']:
+        lid=l['lane_id']
+        if lid in seen_ids:
+            raise ValueError('Duplicate lane_id %r in seed'%lid)
+        seen_ids[lid]=lid
+        if l['actor'] is not None:
+            if l['actor'] in seen_actors:
+                raise ValueError('Duplicate actor %r in seed'%l['actor'])
+            seen_actors[l['actor']]=lid
+        ru=(l['route'],l['unix_user'])
+        if ru in seen_route_user:
+            raise ValueError('Duplicate (route, unix_user) %r in seed'%(ru,))
+        seen_route_user[ru]=lid
+
+    shared_lanes=[l for l in parsed['lanes'] if l['owner_scope']=='shared' and prog_store is not None]
+    local_lanes=[l for l in parsed['lanes'] if not (l['owner_scope']=='shared' and prog_store is not None)]
+    for l in local_lanes:
+        if l['owner_scope']=='shared' and prog_store is None:
+            l=dict(l,owner_scope='area:'+project)
+
+    # Sequential locks (NEVER nested!): program store first, then area store.
+    if prog_store is not None and shared_lanes:
+        with endpoint.held_coordination_lock(prog_path,shared=False):
+            psnap=prog_store.read_raw()
+            if psnap is None:
+                psnap=dispatch_board.empty_board(program)
+            for l in shared_lanes:
+                psnap['revision']+=1
+                lane_rec={
+                    'schema_version':1,'lane_id':l['lane_id'],'actor':l['actor'],'unix_user':l['unix_user'],
+                    'account':l['account'],'vendor':l['vendor'],'model':l['model'],'route':l['route'],
+                    'snapshot_only':l['snapshot_only'],'done_path_pattern':l['done_path_pattern'],
+                    'owner_scope':'shared','areas':list(l['areas']),'restrictions':list(l['restrictions']),
+                    'active':True,'updated_by':actor,'updated_at':now_str,'lane_revision':psnap['revision'],
+                }
+                psnap['lanes'][l['lane_id']]=lane_rec
+                psnap['queues'][l['lane_id']]={
+                    'schema_version':1,'lane_id':l['lane_id'],'revision':1,
+                    'current':l['current'],'queue':list(l['queue']),
+                }
+            psnap['seed_digest']=parsed['digest']
+            prog_store.write_snapshot_and_journal(psnap,{
+                'schema_version':1,'kind':'dispatch-seed-v1','project':program,
+                'source':source_label,'digest':parsed['digest'],'seeded_by':actor,'seeded_at':now_str,
+            })
+
+    with endpoint.held_coordination_lock(area_path,shared=False):
+        asnap=area_store.read_raw()
+        if asnap is None:
+            asnap=dispatch_board.empty_board(project)
+        for l in local_lanes:
+            asnap['revision']+=1
+            lane_rec={
+                'schema_version':1,'lane_id':l['lane_id'],'actor':l['actor'],'unix_user':l['unix_user'],
+                'account':l['account'],'vendor':l['vendor'],'model':l['model'],'route':l['route'],
+                'snapshot_only':l['snapshot_only'],'done_path_pattern':l['done_path_pattern'],
+                'owner_scope':'area:'+project,'areas':list(l['areas']),'restrictions':list(l['restrictions']),
+                'active':True,'updated_by':actor,'updated_at':now_str,'lane_revision':asnap['revision'],
+            }
+            asnap['lanes'][l['lane_id']]=lane_rec
+            asnap['queues'][l['lane_id']]={
+                'schema_version':1,'lane_id':l['lane_id'],'revision':1,
+                'current':l['current'],'queue':list(l['queue']),
+            }
+        # Sticky security for any seeded security: true entry (local or shared)
+        for l in parsed['lanes']:
+            entries=([l['current']] if isinstance(l.get('current'),dict) else [])+list(l.get('queue') or [])
+            for e in entries:
+                if isinstance(e,dict) and e.get('security') is True and e.get('item'):
+                    asnap['sticky_security'][e['item']]={
+                        'security':True,'set_at':now_str,'set_by':actor,'source':'seed','cleared':False,
+                    }
+        for cap in parsed['capacities']:
+            asnap['capacity'][cap['account']]={
+                'schema_version':1,'account':cap['account'],'note':cap['note'],
+                'expires_at':cap['expires_at'],'updated_by':actor,'updated_at':now_str,
+            }
+        # S8 in-flight carried build attributions
+        for item in inflight:
+            if not isinstance(item,dict):continue
+            t_id=str(item['task_id'])
+            c_id=str(item['contribution_id'])
+            c_sha=str(item['commit']).lower()
+            b_lane=str(item['builder_lane'])
+            b_vendor=dispatch_pairing.normalize_vendor(item['builder_vendor'])
+            b_sec=bool(item.get('security',False))
+            akey=dispatch_pairing.attribution_key(project,t_id,c_id,c_sha)
+            asnap['build_attributions'][akey]={
+                'schema_version':1,'kind':'build-attribution-v1','project':project,
+                'task_id':t_id,'contribution_id':c_id,'commit':c_sha,
+                'builder_lane':b_lane,'builder_vendor':b_vendor,'security':b_sec,
+                'queue_entry_id':None,'recorded_by':actor,'recorded_at':now_str,
+            }
+            if b_sec:
+                asnap['sticky_security'][t_id]={
+                    'security':True,'set_at':now_str,'set_by':actor,'source':'seed','cleared':False,
+                }
+        asnap['pairing_ever_active']=True
+        asnap['seed_digest']=parsed['digest']
+        asnap['pm_approvals_owed_note']=parsed.get('pm_owes_note')
+        asnap['coordinator_owes']=list(parsed.get('coordinator_owes') or [])
+        asnap['revision']+=1
+        area_store.write_snapshot_and_journal(asnap,{
+            'schema_version':1,'kind':'dispatch-seed-v1','project':project,
+            'source':source_label,'digest':parsed['digest'],'seeded_by':actor,'seeded_at':now_str,
+        })
+    return {'dry_run':False,'reconciled':False,'project':project,'program':program,'digest':parsed['digest']}
+
+
 def main():
     import interface_lock
     words=sys.argv[1:]
@@ -11995,6 +12202,15 @@ def _main():
     a.add_argument('--owner',default=None,action=_OnceFlag)
     a.add_argument('--version',type=int,default=None,action=_OnceFlag)
     a.add_argument('--expected-version',type=int,default=None,dest='expected_version',action=_OnceFlag)
+    a=sub.add_parser('dispatch-seed',allow_abbrev=False,
+                     help='host-only initial migration seed of dispatch board records from a Kind: dispatch-board-v1 task or file')
+    a.add_argument('--actor',required=True,action=_OnceFlag)
+    a.add_argument('--project',required=True,action=_OnceFlag)
+    a.add_argument('--from-task',default=None,dest='from_task',action=_OnceFlag)
+    a.add_argument('--file',default=None,dest='seed_file',action=_OnceFlag)
+    a.add_argument('--program',default=None,action=_OnceFlag)
+    a.add_argument('--seed-inflight-attributions',default=None,dest='inflight_file',action=_OnceFlag)
+    a.add_argument('--dry-run',action='store_true',dest='dry_run')
     args=p.parse_args()
     # kittrial-5bb.454 (the trust boundary): no host command acts under an HTTP-shaped actor or a look-alike. Asked
     # first, before the root or anything else is looked at, of the value of the command's own --actor option however
@@ -12092,6 +12308,11 @@ def _main():
             print('Project claiming setting set to %s; back up the project after changes.'
                   %result['claiming'])
             print(json.dumps(result,sort_keys=True))
+    elif args.command=='dispatch-seed':
+        res=dispatch_seed(root,args.project,actor=args.actor,seed_file=args.seed_file,
+                          from_task=args.from_task,program=args.program,
+                          inflight_file=args.inflight_file,dry_run=args.dry_run)
+        print(json.dumps(res,indent=2,sort_keys=True))
     elif args.command=='standards':
         import review_standards
         path=project_dir(root,args.project)
