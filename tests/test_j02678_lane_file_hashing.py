@@ -19,6 +19,11 @@ MIB = 1024 * 1024
 GIB = 1024 * MIB
 
 
+def candidate_read(fd):
+    """True for a read of a candidate file, False for the roots.json read (which the tests never inject)."""
+    return not os.readlink("/proc/self/fd/%d" % fd).endswith("roots.json")
+
+
 def identity_of(path):
     st = os.stat(path, follow_symlinks=False)
     return {"dev": st.st_dev, "ino": st.st_ino, "size": st.st_size,
@@ -95,8 +100,9 @@ class HashingWithinTheShare(Bounded):
         state = {"calls": 0}
 
         def growing_read(fd, n):
-            state["calls"] += 1
-            if state["calls"] == 1:
+            if candidate_read(fd):
+                state["calls"] += 1
+            if state["calls"] == 1 and candidate_read(fd):
                 with open(path, "ab") as handle:
                     handle.write(b"b" * 16)
             return real_read(fd, n)
@@ -111,8 +117,9 @@ class HashingWithinTheShare(Bounded):
         state = {"calls": 0}
 
         def rewriting_read(fd, n):
-            state["calls"] += 1
-            if state["calls"] == 1:
+            if candidate_read(fd):
+                state["calls"] += 1
+            if state["calls"] == 1 and candidate_read(fd):
                 with open(path, "r+b") as handle:
                     handle.write(b"d" * 40)
                     handle.flush()
@@ -177,11 +184,11 @@ class Deadlines(Bounded):
     """4.6: the earlier of the file and the account deadline is armed before every blocking read."""
 
     def blocking_read(self, seconds=5):
-        """Blocks only the reservation-sized reads (up to 1 MiB); the roots.json read is 64 KiB and passes."""
+        """Blocks only candidate reads; the roots.json read passes."""
         real_read = os.read
 
         def blocked(fd, n):
-            if n > 65536:
+            if candidate_read(fd):
                 time.sleep(seconds)
             return real_read(fd, n)
         return blocked
