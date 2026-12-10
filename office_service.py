@@ -34,7 +34,7 @@ import record_json
 import regular_file
 from version import report
 from http_auth import (session_limit_seconds, validate_agent_credential_days,
-                       validate_password_min_length)
+                       validate_agent_credential_profile, validate_password_min_length)
 
 
 def private_root(raw):
@@ -93,7 +93,7 @@ def service_config(path):
         raise ValueError('Office service configuration must have schema_version 1')
     allowed = {'schema_version', 'http_host', 'http_state', 'cert', 'key',
                'trusted_proxies', 'public_url', 'public_origin', 'endpoint_timeout', 'connections_per_address',
-               'logins_per_address', 'approval_by_another_party', 'agent_credential_days', 'password_min_length',
+               'logins_per_address', 'approval_by_another_party', 'agent_credential_profile', 'agent_credential_days', 'password_min_length',
                'session_idle_minutes', 'session_absolute_hours', 'interview_session_idle_minutes',
                'interview_session_absolute_hours', PLAINTEXT_SETTING, HSTS_SETTING}
     if set(config) - allowed:
@@ -131,6 +131,8 @@ def service_config(path):
         raise ValueError('approval_by_another_party must be true or false')
     if 'agent_credential_days' in config:
         validate_agent_credential_days(config['agent_credential_days'])
+    if 'agent_credential_profile' in config:
+        validate_agent_credential_profile(config['agent_credential_profile'])
     # The installation's password minimum (kittrial-5bb.363), refused by the same helper and
     # the same sentence as the web service's own flag. An omitted key keeps DEFAULT_PASSWORD_MIN
     # (5, kittrial-5bb.547); the 1024 maximum is a bound on work per request, not a policy.
@@ -592,6 +594,8 @@ def web_command(settings, root, port, release_python, release_script):
         command.extend(['--logins-per-address', settings['logins_per_address']])
     if 'agent_credential_days' in settings:
         command.extend(['--agent-credential-days', validate_agent_credential_days(settings['agent_credential_days'])])
+    if 'agent_credential_profile' in settings:
+        command.extend(['--agent-credential-profile', validate_agent_credential_profile(settings['agent_credential_profile'])])
     if 'password_min_length' in settings:
         command.extend(['--password-min-length', validate_password_min_length(settings['password_min_length'])])
     if 'session_idle_minutes' in settings or 'session_absolute_hours' in settings:

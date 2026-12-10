@@ -1225,30 +1225,63 @@ stopped half way through is finished or removed with the same two commands
     "retired"}`, shown on the name like any other refusal, with no link. The service
     reads that from the root itself (no endpoint process, no lock).
   - The digest is the service's own. It is not part of the project view any reader gets.
-- **The last-use stamp of a request does not wait a minute** (kittrial-5bb.156). Every
-  authenticated request stamps the session's (or credential's, and agent's) last use
-  and saves the state, because the endpoint checks a session's idle deadline against
-  the file. That save waits 5 seconds for the lock the first time; when the lock cannot
-  be had the stamp stays in memory, the request goes on, and until a save succeeds every
-  further request tries once without waiting (log: `busy: a last-use stamp was not
-  saved ...`, once, then `The state is saved again ...`). What follows from a stamp that
-  is only in memory, both ways:
-  - If the service stops before the next save, the last use is lost and the session
-    reads as idle sooner after the restart. That is the safe side. Nothing lets a
-    session live past its deadline: the service decides from its own memory first, where
-    a deadline that has passed refuses the request whatever is unsaved.
-  - A live session is not refused as idle by the endpoint because of it. A read does not
-    carry the session to the endpoint. A write that does is not sent until the state is
-    saved: the service saves first (waiting up to the full minute) and, when the lock
-    still cannot be had, answers 503 `busy`, "not completed", having sent nothing (log:
-    `busy: the state could not be saved before ACTION was sent to the endpoint, so it was
-    not sent`). So the longest a stamp stays unsaved is until the next request after the
-    lock is free, and never past a write that reaches the endpoint.
-  What this does NOT change, while the lock is held: only a read the service answers by
-  itself is answered at once. A read that needs the endpoint still waits for the
-  endpoint's own wait (up to 60 seconds) and is then answered 503 `busy`, as before.
-  And a request that arrives while a write or a log-in is itself waiting for the lock
-  queues behind it in the service (a read was seen to wait 54 seconds that way).
+- **Authentication activity is saved at most once per 60-second stamp window** for
+  each live session or credential under ordinary operation (kittrial-5bb.592).
+  A credential's first use can be saved immediately. A due activity stamp travels
+  with a state-changing route's save when one is available. A read or a successful
+  replay can try an optional save without waiting for the state file lock. Agent
+  presence in the serving process uses the latest successful in-memory observation.
+  Other processes and a restart
+  read the durable observation.
+  - The service and the canonical endpoint use the same durable session deadlines.
+    A pending observation never authorizes a request. If a stamp cannot be saved or
+    is lost in a crash, the session can expire earlier. A clean shutdown gives any
+    still-live observations one final bounded attempt and uses each observation's
+    timestamp.
+  - Linux checks a stable, pinned file generation with a stat. The generation is
+    the file's device, inode, mtime, ctime and size, so an in-place overwrite that
+    puts the mtime back is still seen (unless it lands in the same kernel clock
+    tick, a few milliseconds, as the previous write). If the file changes, the service checks the
+    new generation under the state file's lock before using it. Windows and macOS
+    read the file without the lock, one bounded read at a time, relying on the
+    atomic replace every kit writer uses (msvcrt has no shared lock, so a locked read
+    there waited on every writer). There, both sides of the "did the file change while
+    it was read" check come from the same call, an open handle's fstat: from Python
+    3.12 a Windows path stat and a handle fstat report different ctimes for the same
+    file (kittrial-5bb.592 r3). On Windows a replace that meets a reader's open
+    handle is retried for up to 2 seconds; if it is still refused the change stays in
+    memory, unsaved, and the request answers busy, so a write is never lost. A saved
+    revocation is seen by the next authentication in another service process.
+  - A request is checked against the file it began on. If another process saves
+    while a route runs, a read (GET, HEAD) loads the newer file and runs again, at
+    most twice more; a write answers busy and changes nothing (kittrial-5bb.592 r3).
+  - A save based on an older generation fails. If this process then holds unsaved
+    changes (a refusal's audit entry, or a narrowing whose save failed), the next
+    request reconciles them onto the newer file instead of answering 503 until a
+    restart (kittrial-5bb.592 r2). It carries over only appended audit entries and
+    narrowings: a flag such as revoked, disabled or archived set, enabled cleared, an
+    entry removed (a session, a credential, an invite, a reset token, a membership), a
+    role lowered, an item removed from a list. Removing a field of a record is never
+    carried (r3). Appended audit entries are this process's own objects, so two equal
+    entries are both kept; a process that started before the file existed reconciles
+    onto the first file another process wrote. A use stamp is carried
+    only onto a record the newer file still has live, and never moves a deadline past
+    the newer file's. Anything else it held, such as a session or credential the newer
+    file does not have, is dropped. One `state.reconcile` audit event and a line on
+    stderr name what was dropped. Where both changed the same value, the narrower one
+    is kept.
+  - Under failing saves an active session now ends at its durable deadline, where
+    base kept it alive in memory. A wall clock stepped back lowers the session's raw
+    last-use time in memory at once and tries to save it, also for a write request's
+    stamp; until it is saved it stays due, and a reload keeps it. So idle time counts
+    from the real use. A stamp taken before another process lowered that time only
+    ever narrows it, even once the clock has passed the stamp again (r3). A cookie write refused for its
+    CSRF token does not count as a use.
+    The private host notes adapter also checks the current generation before each
+    operation and each wait read.
+  - Authority saves and the existing audit and first-credential-write records keep
+    their own persistence rules. The canonical endpoint still checks durable live
+    authority before an effect. Login and mutation saves can wait for the state lock.
 - **The server's configuration file cannot be read** (kittrial-5bb.156). Every failure
   to read `deployment.private.json` is one fault of the server: the file is not there,
   is not a regular file (a directory, a dangling link, a FIFO: refused at once, the
@@ -3017,20 +3050,18 @@ also gets other people's deliveries). The rest of the screens are `screenPlan()`
   → *Test it* (the self-check) → *Save the agent's files* → *Set up in VS Code* → *Start the
   agent*.
 
-*Save your secret* shows the lines to paste into the credential file: `# server = ...`,
-`# server certificate sha256 = ...` (when there is a certificate), the `cacert` line (and
-`ssl-no-revoke` on Windows) for non-Bridge / `curl` agents, and the header line with the secret,
-behind one Copy button, and the file name (`kittrial-5bb.524`). When opened directly with a fresh
+*Save your secret* shows the copyable lines and the file to save. Bridge uses the server
+and optional certificate-fingerprint comments with the secret header. A curl setup with a
+custom certificate saves the header to the `.curlrc.pending` file shown on the screen. On
+macOS/Linux the wizard gives a command to prepare that file with mode `600` first. When opened directly with a fresh
 secret on a service with its own certificate and no chosen route for that agent in this tab, the
 screen first asks **How does this agent connect?** (the same three routes as the first screen:
 **VS Code with Orchestra Bridge 0.14 or later**, **VS Code with an older Bridge, or none yet**, or
 **No Bridge: Claude Code, Codex, a command-line agent**) with no preselected default before showing
-the credential lines: Orchestra Bridge 0.14+ keeps the comment lines and header line only, while
-older Bridge and no-Bridge / `curl` agents include the certificate lines (using `<your-name>`,
-never guessed from `working_directory`) and direct the person to click **Next** for **Update the
-credential options** (preceded by **Save the certificate** and **Move the certificate** on a newly
-created agent; **Update the credential options** expands the real user profile path on their
-machine and sets mode `600` on macOS/Linux without touching the secret). With the server line in
+the credential lines. The curl path leads to **Update the credential options** after saving
+and moving the certificate. The local command creates the usable curlrc with the absolute
+certificate path and removes the pending file after the save. On macOS/Linux it sets mode `600`.
+With the server line in
 the file, the Bridge's Set up proposes the server itself. Opened without a secret (the agent's
 card), that screen says in one line why (`This page cannot show the secret again. Issuing adds a
 NEW credential; the others keep working until revoked.`) with the **Issue a new secret** button
@@ -3048,13 +3079,16 @@ topmost one (`toastLayer()` in `web/js/dom.js`).
 **Move the certificate**: browsers strip the leading dot when saving `.orchestra-agent-<slug>.crt`
 into `Downloads`; the filled-in `Move-Item` / `mv` command moves it into the user profile with the
 dot restored, and with nothing in `Downloads` prints one plain sentence (`Click Save certificate
-first, then run this again.`). **Update the credential options** runs the rewrite command
-(`credentialFileCommand`), which expands the real user profile path on that machine
-(`[Environment]::GetFolderPath('UserProfile')` on Windows, double-quoted `"$HOME/..."` with `\`
-and `"` escaped on macOS/Linux so paths with spaces, backslashes or quotes work too) and writes the
-comment lines and `cacert = ...` with no `<your-name>` to edit. **Test it** gives the self-check (`checkCommands`): it looks for
-`.curlrc.txt`, a leftover `<your-name>`, or a certificate still in
-`Downloads/orchestra-agent-<slug>.crt`, then calls Orchestra; `CURL_ERROR_LINES` (behind "More
+first, then run this again.`). **Update the credential options** runs the local writer
+(`credentialFileCommand`). It expands `%USERPROFILE%` on Windows and `$HOME` on macOS/Linux,
+preserving drive letters and escaping the path inside the curl configuration. It writes the
+comment lines and `cacert` value with the actual profile path. On a repeat it can update the
+options in the saved curlrc. **Test it** uses `checkCommands` to inspect the saved file and make
+one local authenticated `GET /v1/agents/me` with normal TLS certificate verification when HTTPS
+is used. It passes a 64 KiB size limit and a 20-second timeout to curl.
+Curl versions before 8.4 cannot enforce that size limit on a chunked reply.
+The timeout still bounds the transfer. The dialog checks the matching agent’s fresh
+check-in with its existing signed-in read. See [curl's size limit](https://curl.se/docs/manpage.html#--max-filesize). `CURL_ERROR_LINES` (behind "More
 about this") covers `curl` exit codes `2`, `26`, `35`, `60`, `77` and `HTTP 401`. **Save the agent's
 files** is the **Save to agent folder…** button with the agent's recorded folder path printed beside
 it (it passes the last chosen directory handle as `startIn` to `showDirectoryPicker`); the setup
@@ -3240,6 +3274,13 @@ revoked one that was wider then seeded the next renewal once nothing worked).
   distinct projects that passed the caller's live read checks. The header also shows
   its reader the number of agent cards and authorized projects for that page.
   Timing is available on paged 200 responses only.
+- The agents page reads its projects' queues directly from the tracker's Dolt server (kittrial-5bb.592): one
+  read-only `dolt sql` process per request, for the projects with a usable `.agent-page-index.json`, and the
+  `work` path for any other. A project read the `work` way makes the response `complete: false`, and the page shows
+  a notice. The direct read is Linux-only. Its tables and row shape are pinned to bd 1.2.2 with Dolt 2.2.0 by
+  `tests/test_agent_page_direct_contract_592.py`. Before upgrading either, run that test against the new version;
+  if it fails, set `"agents_page_direct_read": false` in `deployment.private.json` (every project then takes the
+  `work` path, slower but complete) until the read is re-measured.
 - The carried `agents.renewal-keeps-scopes` revision 3 proposal's `expected_sha256`
   identifies the accepted canonical revision 2 record
   (`382ef27503f577919935912952151d5b16576db13b44ec1827d183306fa63cd7`),
@@ -4011,18 +4052,16 @@ line separately and unconfined.
   agent with changes requested, a contribution awaiting review or a blocker was told
   there was nothing to do. The agent's own tasks now come from the canonical `work`
   view. Complete unfiltered snapshots supply own states and claimable suggestions
-  with one canonical `work` command per page (100 rows), without `bd list`. On the
-  single-agent route, an incomplete snapshot falls back to paged owner-filtered
-  work so tasks beyond the project snapshot bound are recovered. When the first
-  page's total exceeds the 1,000-row bound, stop once there are enough claimable
-  suggestions to fill the 50-action list (`AGENT_ACTION_LIMIT`). If the first page
-  fills them, 250 own tasks need three owner pages, four work commands in total. A
-  first page filled by other people's review states continues paging for claimable
-  suggestions, up to ten pages (1,000 rows). When those ten pages still hold fewer
-  than 50 claimable suggestions the snapshot stays incomplete, and the single-agent
-  route adds up to ten owner-filtered pages to recover its own tasks: at most
-  twenty `work` commands in all (250 own tasks after ten unfiltered pages cost
-  thirteen). Owner-filtered recovery also stops at 1,000 rows;
+  from ONE canonical `work --whole` command per project (kittrial-5bb.592 r4), up to
+  the 1,000-row bound, without `bd list`. Each `work` command is a new endpoint
+  process that re-exports the project and recomputes its whole queue, so the earlier
+  walk of 100-row pages cost one process per page (five for a 450-row project, on
+  every Agents page, My work and next-step read). On the single-agent route, an
+  incomplete snapshot (more than 1,000 rows) falls back to one owner-filtered
+  `work --whole` read, so tasks beyond the project snapshot bound are recovered: at
+  most two `work` commands in all (250 own tasks after a full unfiltered read cost
+  two, where the page walk cost thirteen). The claimable suggestions to fill the
+  50-action list (`AGENT_ACTION_LIMIT`) come from the rows that one read carries. Owner-filtered recovery also stops at 1,000 rows;
   its counts are lower bounds when more remain. Owner lists reuse the bounded
   unfiltered snapshot and can under-count own tasks beyond it. In-process projects cost one
   snapshot read. `snapshot_truncated` marks incomplete project suggestions/counts;
@@ -4408,13 +4447,14 @@ existed.
 
 To change them, edit the private office JSON named by `--config` (or, where the web service
 is run by a unit of its own, the two flags in its `ExecStart`) and restart the service. A
-session that is already signed in is not rewritten: it keeps the deadlines it was issued
-with, and the next sign-in carries the new ones. The idle deadline is refreshed by every
-authenticated request; the absolute deadline is never extended by use.
+session that is already signed in keeps the deadlines it was issued with. The next
+sign-in carries the new ones. A successful authentication can refresh the idle
+deadline at the 60-second activity cadence, up to the absolute limit.
 
 `GET /v1/sessions/current` answers a browser session with the window and its own deadlines:
-`idle_seconds`, `absolute_seconds`, `idle_expires_at` (the idle window from this session's
-last authenticated request) and `absolute_expires_at` (which no use extends). A worker or
+`idle_seconds`, `absolute_seconds`, `idle_expires_at` (the usable durable idle deadline)
+and `absolute_expires_at` (which no use extends). During healthy use the idle deadline
+can be up to 60 seconds earlier than one computed from the latest request. A worker or
 agent credential has no browser session and the answer carries none of those fields, exactly
 as before.
 
@@ -4423,9 +4463,9 @@ session read, and `keepAliveWhileVisible({intervalMs, warnMs})` repeats it only 
 `document.visibilityState === 'visible'` (a hidden tab makes no request), stops on a
 sign-out and on an expired session's `401`, and dispatches `orchestra:session-idle-warning`
 (a `CustomEvent` on the document, with `idleSeconds`, `idleExpiresAt` and `remainingSeconds`)
-shortly before the idle deadline it last heard about. That warning is for the case where the
-touches stop reaching the service; while they do arrive, the session simply stays alive. The
-agent set-up wizard is what uses it (kittrial-5bb.329).
+shortly before the idle deadline it last heard about. The browser touches once per
+half idle window, at least 150 seconds apart, so a healthy touch can persist its stamp
+before the usable deadline. The agent set-up wizard uses this check (kittrial-5bb.329).
 
 ## Password rule
 
@@ -4481,11 +4521,38 @@ is next set.
 
 ## Agent credential lifetime
 
-The installation option `--agent-credential-days DAYS` sets future personal-agent
-credential issuance to 1 through 366 whole days, default 30. The office may choose 90;
-90 is a configuration choice, not a separate code path. Worker credentials, sessions
-and reset values retain their existing lifetimes. Changing the setting does not
-rewrite credentials already issued. Invalid values are refused before opening state.
+Choose the installation profile at launch with `http_service.py --agent-credential-profile home`
+or with `"agent_credential_profile": "home"` in the Office supervisor’s configuration. Use
+`office` for the Office-compatible policy. With no selection the service uses Office defaults.
+An installation superuser can select and save a profile in **People & access**.
+
+| Setting | Home | Office |
+| --- | --- | --- |
+| `agent_credential_days` | 365 | 30, subject to an explicit legacy launch lifetime |
+| `agent_credential_warning_days` | 14 | 7 |
+| `agent_credential_urgent_days` | 3 | 0, off |
+| `agent_credential_extend_all` | on | off |
+| `revoke_agent_credentials_on_account_change` | off | on |
+
+The saved versioned policy takes precedence. Before the first save, an explicit
+`--agent-credential-days DAYS` or Office `"agent_credential_days"` takes precedence over
+the selected profile’s lifetime. An explicit `30` is an override. A shorter legacy
+lifetime also caps its warning band. After a save, later differing launch options generate
+a startup warning. Use **People & access** or the policy PATCH to change the saved values.
+
+`GET /v1/admin/agent-credential-policy` returns the effective `policy`, including its
+profile and source. `PATCH` accepts a profile or any of the five settings with a printable
+`reason` of up to 200 characters. Only a current enabled installation superuser’s session
+can read or change the policy. Changing profile applies the selected defaults before any
+explicit settings in the same PATCH. The lifetime is a whole number from 1 through 366.
+Warnings are zero to disable or whole days up to the lifetime. An enabled urgent band
+must be below the warning band. The two switches require JSON booleans. The service saves
+each change and its actor, reason and before/after values together in the state and audit.
+
+Worker credentials, sessions, reset values and keys already issued keep their deadlines.
+The common issuance path applies the effective lifetime to agent creation, new keys,
+rotation and both invite flows. The shared switches supply the installation defaults
+for the Agents table and account-change controls.
 
 Each new agent key stores its monotone expiry and raw-clock deadline in the existing
 credential row, along with `agent_written_raw`, the raw clock of its most recent
@@ -4533,8 +4600,21 @@ stderr); an unreadable file answers the agents list with the usual 503. The page
 needs no restart. "Extend selected" is always offered: it is the per-key extend, repeated. The
 setting's admin display and its change audit come with kittrial-5bb.629.
 
-The Agents page and the owner's project settings show expiry, the final seven-day
-warning and Extend existing credential. This action keeps the existing secret.
+The Agents page and the owner’s project settings show expiry, the applicable warning
+band and **Extend existing credential**. Warnings use the earlier remaining time on the
+monotone and raw clocks. Home shows warnings at 14 days and marks them urgent at three
+days. Office retains its seven-day indicator by default. Existing credential views can
+carry `agent_credential_warning_days`, `agent_credential_urgent_days` and `expiry_warning`
+when Home, a customized saved warning policy or a shorter legacy Office lifetime is
+active. A shorter legacy Office lifetime caps the display threshold and keeps the
+Office indicator. It does not add a My work attention entry. A credential’s new
+warning fields are scoped to its own expiry. The existing owner and project-owner views carry
+their permitted expiry data in the same response.
+
+**My work** includes the current warnings for the agent’s owner and, within existing
+installation management access, the PM signed in as a superuser. One entry is shown per
+live credential. The entry clears when extension moves it outside the warning window or
+the key stops working.
 Issuing a new secret is a separate action for the agent's own account or a
 superuser; it retains the existing scope confirmation/widening rules and the
 20 working / five retained dead credential bounds. Extension makes no new key.
@@ -4552,10 +4632,44 @@ honoured; a record written before the write stamp existed falls back to its issu
 stamp and still caps. The store is never rewritten by a read. The stamp lives in the same
 store as the expiry and is exactly as editable: this stops careless or stale edits, not a
 host user who can rewrite the state, and there is deliberately no HMAC tamper evidence.
-Rolling back to the released kit removes the cap entirely, because that kit does not
-know the write stamp.
+
+A release from before the credential write stamp cannot enforce the 366-day cap.
 Project-owner credential rows expose only ID, expiry, working/revoked status and
 warning, never labels, hashes, scopes, directories, other grants or secrets.
+
+### Stopped-service operator extension
+
+Save the Home policy on the Agent credential policy page while the web service is
+running, including when Home was selected at launch. The offline command requires a
+saved installation policy for previews and new applies. Then stop the web service and
+run the fallback from the Linux operator account. The command checks the runtime lock
+and the HTTP process. Use an actor from `operators` in `deployment.private.json` and
+give the same reason for the preview and apply.
+
+```sh
+python3 admin.py --root RUNTIME agent-credentials-extend-all --actor OPERATOR --reason 'Extend the Home rollout cohort' --dry-run
+python3 admin.py --root RUNTIME agent-credentials-extend-all --actor OPERATOR --reason 'Extend the Home rollout cohort' --apply PREVIEW
+```
+
+The dry run lists the agent, key ID, current expiry and proposed expiry. Eligible and
+refused rows include `last_used`, a UTC time or null when unknown. A superseded key
+has `used_more_recently_than_selected: true` if it was used after the selected key or
+the selected key has no known use. Ordering uses the original raw issuance stamp.
+A live, otherwise eligible key with an unreadable stamp blocks the whole agent's
+selection, as does a tie for newest. Expired and revoked keys do not block selection.
+The dry run may create `office-service.lock`, create or upgrade the records SQLite
+sidecar, and advance the monotone clock there. It does not write credentials or audit.
+
+Preview and apply report `lifetime_days` and `lifetime_source`. For the Home rollout,
+verify `365` and `stored` in the dry run before applying. Apply rechecks the selected
+keys and keeps the later deadline on each clock, with the stored lifetime from that
+clock's current instant as the minimum. Repeat the dry run if the targets or lifetime
+change. One atomic save records the extensions and a separate audit entry per key.
+A replay of the same preview reports the saved audit result and leaves the deadlines
+alone. An older receipt without lifetime metadata reports `lifetime_days` as null and
+`lifetime_source` as `unrecorded`. The tool uses the installation’s configured state
+path and the same stopped-service guard as HTTP-state restore. It refuses a batch too
+large to retain all its per-key audit entries.
 
 ### A superuser creating for another account
 

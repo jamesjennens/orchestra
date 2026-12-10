@@ -31,7 +31,7 @@ ADVICE = {'endpoint.py': 'Set "python" in the client configuration to an interpr
           'tools/http_rev3_probe.py': OWN, 'tools/http_rev4_probe.py': OWN, 'tools/http_rev5_probe.py': OWN,
           'tools/http_security_probe.py': OWN, 'tools/strict_canonical_endpoint.py': OWN,
           'tools/demonstrate_review_targeting.py': OWN, 'tools/read_timing.py': OWN,
-          'tools/authority_audit_check.py': OWN}
+          'tools/authority_audit_check.py': OWN, 'tools/wake_carrier.py': OWN}
 ENTRY_POINTS = tuple(ADVICE)
 #: These libraries carry and exercise the same check without defining a command-line interface.
 GUARDED_MODULES = ('interview_links.py', 'interview_store.py')
@@ -45,7 +45,9 @@ STARTED_UNDER_3_6 = ('activity.py', 'bootstrap.py', 'export_requirements.py', 'p
 #: Library-only modules: imported by programs, never run as one. No ``__main__`` block.
 #: Five of them carry a shebang anyway (capability_verification.py, http_auth.py, http_authority.py,
 #: proposal_records.py, waiting.py) — a library can be copied beside a program — so only the ``__main__`` block is required.
-MODULES = ('actor_names.py', 'agent_prompts.py', 'artifacts.py', 'assignee_names.py', 'bd_refusals.py', 'briefing.py',
+MODULES = ('actor_names.py',
+           'agent_page_direct.py',  # kittrial-5bb.592 r5: library-only (no __main__ block); imported by http_service
+           'agent_prompts.py', 'artifacts.py', 'assignee_names.py', 'bd_refusals.py', 'briefing.py',
            'claiming.py',  # kittrial-5bb.352: library-only (no __main__ block); imported by work/waiting/endpoint/http_service
            'claim_limit.py', 'context_find.py',
            'capability_misses.py', 'capability_records.py', 'capability_verification.py', 'credential_store.py',
@@ -59,6 +61,8 @@ MODULES = ('actor_names.py', 'agent_prompts.py', 'artifacts.py', 'assignee_names
            'handover_steps.py',  # kittrial-5bb.442: library-only (no __main__ block); imported by http_service
            'host_reads.py', 'host_notes.py', 'http_auth.py', 'http_authority.py', 'interface_lock.py', 'interface_records.py',
            'interface_compatibility.py', 'interface_schema_source.py', 'interface_verification.py',
+           'tools/interfaces_manifest.py',  # kittrial-5bb.618 slice 1: library-only; imported by tools/office_release.py
+           'tools/interfaces_build.py',  # kittrial-5bb.618 slice 2: library-only; imported by office_release's build()
            'invites.py',  # kittrial-5bb.578: library-only; imported by http_service
            'keyed_entries.py', 'keyed_records.py', 'lane_state.py', 'lanes.py', 'lifecycle_audit.py', 'nudges.py', 'lifecycle_voids.py', 'native.py', 'nudge_messages.py',
            'office_dolt.py',  # kittrial-5bb.520: library-only (no __main__ block); imported by office_service and admin
@@ -77,6 +81,7 @@ MODULES = ('actor_names.py', 'agent_prompts.py', 'artifacts.py', 'assignee_names
            'rooms.py',  # kittrial-5bb.385: library-only (no __main__ block); imported by http_service/admin
            'server_address.py',  # kittrial-5bb.360: library-only; imported by office_service, http_auth, http_service
            'wake_log.py',  # kittrial-5bb.397: library-only (no __main__ block); imported by work, lanes and http_service
+           'wake_delivery.py',
            'sessions.py', 'task_assignment.py', 'version.py', 'waiting.py',
            'wait_snooze.py',
            'waits.py',  # kittrial-5bb.598 Slice 1: library-only (no __main__ block); imported by lanes/work

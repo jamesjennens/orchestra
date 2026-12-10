@@ -72,6 +72,24 @@ class HostTests(NoteCase):
     def send_host(self, to='north', key='request-one', text=TEXT, project='prog'):
         return self.host(['send', '--to', to, '--request-id', key], project=project, text=text)
 
+    def test_host_send_and_reply_keep_due_at_through_storage_and_retry(self):
+        from http_auth import now_iso
+        due = now_iso(self.clock[0] + 300)
+        send = ['send', '--to', 'north', '--request-id', 'due-send', '--due-at', due]
+        first = self.host(send, text=TEXT)
+        self.assertEqual(due, first['note'].get('due_at'))
+        retried = self.host(send, text=TEXT)
+        self.assertTrue(retried['reconciled'])
+        self.assertEqual(first['note']['id'], retried['note']['id'])
+        self.assertEqual(due, self.host(['inbox'], project='north')['items'][0]['due_at'])
+
+        reply_due = now_iso(self.clock[0] + 600)
+        reply = ['reply', first['note']['id'], '--to', 'prog', '--request-id', 'due-reply',
+                 '--due-at=' + reply_due]
+        written = self.host(reply, project='north', text='Reply.')
+        self.assertEqual(reply_due, written['note']['due_at'])
+        self.assertEqual(reply_due, self.host(['inbox'])['items'][0]['due_at'])
+
     def test_send_fetch_reply_and_noted_share_the_existing_store(self):
         sent = self.send_host(); nid = sent['note']['id']
         self.assertEqual('host', sent['note']['from']['kind'])
@@ -214,6 +232,43 @@ greeting=json.loads(f.readline());f.write((json.dumps({'request':json.loads(sys.
         # The unchanged id can be retried after every failure without inventing another identity.
         result = self.host(requests[0], text=TEXT)
         self.assertEqual(result['note']['id'], self.host(requests[0], text=TEXT)['note']['id'])
+
+    def test_host_send_preserves_a_newer_state_image(self):
+        from http_auth import Store
+
+        state_path = self.service.store.path
+        other = Store(state_path)
+        other.state['projects']['north']['name'] = 'Renamed North'
+        other.save()
+
+        sent = self.send_host()
+        disk = json.loads(state_path.read_bytes())
+        self.assertEqual('Renamed North', disk['projects']['north']['name'])
+        self.assertEqual(sent['note']['id'], disk['coordinator_notes']['notes'][0]['id'])
+
+    def test_host_send_retries_after_a_generation_conflict_rolls_back(self):
+        from http_auth import Store
+
+        store = self.service.store
+        other = Store(store.path)
+        other.state['projects']['north']['name'] = 'Renamed North'
+        save = store.save
+
+        def replace_before_save():
+            other.save()
+            save()
+
+        with mock.patch.object(store, 'save', side_effect=replace_before_save):
+            with self.assertRaises(hn.Refusal) as refused:
+                self.send_host()
+        self.assertEqual(503, refused.exception.status)
+        self.assertEqual([], self.service._notes())
+        self.assertIsNone(store.unsaved_since)
+
+        sent = self.send_host()
+        disk = json.loads(store.path.read_bytes())
+        self.assertEqual('Renamed North', disk['projects']['north']['name'])
+        self.assertEqual([sent['note']['id']], [n['id'] for n in disk['coordinator_notes']['notes']])
 
     def test_store_save_failure_does_not_leave_a_pending_note_for_a_later_save(self):
         with mock.patch.object(self.service.store, 'save', side_effect=OSError('CANARY-PRIVATE-SAVE')):

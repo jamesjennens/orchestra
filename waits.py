@@ -656,6 +656,11 @@ def _holder_delivery_origin(row, holder, review):
 def _approval_origin(row, review):
     """Anchor for Source 3 ``delivery-awaiting-integration``: approving review timestamp, else contribution."""
     contribution = review.get('contribution') if isinstance(review, dict) else None
+    approval = review.get('approval_move') if isinstance(review, dict) else None
+    if approval and approval.get('timestamp'):
+        stamp = _parse_moment(approval['timestamp'])
+        if stamp is not None:
+            return approval['source'], stamp
     contrib_id = str(contribution.get('comment_id') or '') if isinstance(contribution, dict) else ''
     best = None
     for comment in row.get('comments') or []:
@@ -796,7 +801,7 @@ def _finalize_wait_record(ep, row, project, holder, lane_name, now, resolver,
 
 
 def _task_episodes_and_waits(row, project, now, resolver, review=None, ledger=None,
-                             lane_name=None, name_map=None):
+                             lane_name=None, name_map=None, checkpoint_data=None, snapshot=None):
     """Compute ``(open_waits, all_episodes)`` for a single task row (closed tasks emit no open waits)."""
     from briefing import checkpoint_state, checkpoint_snapshot, normalize_provenance, same_activity_actor
     task = str(row['id'])
@@ -821,7 +826,7 @@ def _task_episodes_and_waits(row, project, now, resolver, review=None, ledger=No
     paired_ls_map = _paired_holder_lane_states(row, task, holder)
     fault_cids = {cid for cid, (_c, p) in paired_ls_map.items() if p.get('state') == FAULT_STATE}
     try:
-        state = checkpoint_state(row, normalize=False)
+        state = checkpoint_data if checkpoint_data is not None else checkpoint_state(row, normalize=False)
     except (ValueError, TypeError, KeyError):
         state = {'history': [], 'current': None, 'invalid': True, 'provenance': {}}
     # A detached needs-investigation checkpoint (previous=None, fault_clear channel) can fork
@@ -840,6 +845,7 @@ def _task_episodes_and_waits(row, project, now, resolver, review=None, ledger=No
             alt = checkpoint_state(filtered_row, normalize=False)
             if not alt.get('invalid') and alt.get('history'):
                 state = alt
+                snapshot = None
         except (ValueError, TypeError, KeyError):
             pass
     comments_by_id = {
@@ -859,7 +865,7 @@ def _task_episodes_and_waits(row, project, now, resolver, review=None, ledger=No
         ]
         if holder_chain:
             has_holder_chain = True
-            full = checkpoint_snapshot([row], row, state)
+            full = snapshot if snapshot is not None else checkpoint_snapshot([row], row, state)
             sel_cache = {}
             ep = None
             for hist_idx, cid, payload in holder_chain:

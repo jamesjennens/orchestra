@@ -435,6 +435,7 @@ ALL_CAPABILITIES = frozenset(ROLE_CAPABILITIES['owner'] | {CAP_PROJECT_CREATE,
 #: never rewrites the store.
 CREDENTIAL_MAX_AGE_DAYS = 366
 CREDENTIAL_MAX_AGE_SECONDS = CREDENTIAL_MAX_AGE_DAYS * 86400
+CREDENTIAL_TTL_SECONDS = 30 * 86400
 
 #: The 401 at credential expiry names who can act (kittrial-5bb.294 item 2) and says
 #: nothing about any other credential: no id, secret, label or count. A revocation keeps
@@ -455,11 +456,8 @@ def credential_issued_raw(credential):
     """
     for key in ('agent_issued_raw', 'issued_raw'):
         value = credential.get(key)
-        if type(value) is bool or not isinstance(value, (int, float)):
-            continue
-        if not math.isfinite(value):
-            continue
-        return float(value)
+        if _finite_clock(value):
+            return float(value)
     return None
 
 
@@ -472,11 +470,7 @@ def credential_written_raw(credential):
     stamp rather than failing open.
     """
     value = credential.get('agent_written_raw')
-    if type(value) is bool or not isinstance(value, (int, float)):
-        return None
-    if not math.isfinite(value):
-        return None
-    return float(value)
+    return float(value) if _finite_clock(value) else None
 
 
 def credential_expiry_cap(credential):
@@ -651,21 +645,43 @@ def agent_approval_mode(state, project_id):
 
 def _finite_clock(value):
     """Whether ``value`` is a finite real number usable as a decision clock (not a bool, NaN or inf)."""
-    return type(value) is not bool and isinstance(value, (int, float)) and math.isfinite(value)
+    if type(value) is bool or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
-def agent_grant_effective(state, agent_id, project_id, now, raw_now=None, *, credential_ids=None):
+def agent_credential_expired(credential, now, raw_now, *, legacy_ttl=CREDENTIAL_TTL_SECONDS):
+    """Apply the agent's stored deadline, read cap and real lifetime on the two clocks.
+
+    Legacy credentials without an explicit raw deadline still use their issuance
+    stamp and the legacy TTL. A record that predates both uses its stored deadline.
+    """
+    expires = credential.get('expires_at')
+    if not _finite_clock(now) or not _finite_clock(expires) or now >= expires or \
+            credential_age_expired(credential, now):
+        return True
+    if 'agent_raw_expires_at' in credential:
+        raw_expires = credential['agent_raw_expires_at']
+        return not _finite_clock(raw_expires) or not _finite_clock(raw_now) or raw_now >= raw_expires
+    issued = credential.get('issued_raw')
+    if issued is None:
+        return False
+    return (not _finite_clock(issued) or not _finite_clock(raw_now) or
+            not _finite_clock(legacy_ttl) or raw_now - issued >= legacy_ttl)
+
+
+def agent_grant_effective(state, agent_id, project_id, now, raw_now=None, *, credential_ids=None,
+                          legacy_ttl=CREDENTIAL_TTL_SECONDS):
     """Whether a live credential of the agent may approve in the project at ``now``: it holds the
     coordinator grant there and its account is a coordinator or an owner (kittrial-5bb.209).
 
     ``now`` is the caller's expiry clock (the service's ``_expiry_now``); ``raw_now`` the raw host
-    clock (``_raw_now``). Each credential is judged as the service judges it (kittrial-5bb.560 r2):
-    revoked, its stored ``expires_at`` reached or unreadable (NaN and infinity included), past the
-    366-day read cap, issued to
-    another account than the agent's owner, or an agent key whose ``agent_raw_expires_at`` has
-    passed on the raw clock (or cannot be read, or no raw clock was given) does not count. A
-    ``now`` that is not a finite number answers False: never a guessed clock. When
-    supplied, ``credential_ids`` selects candidate records from the live map.
+    clock (``_raw_now``). Count only the agent owner's credentials that have an
+    effective approval capability on those clocks. When supplied, ``credential_ids``
+    selects candidate records from the live map.
     """
     if not _finite_clock(now):
         return False
@@ -684,16 +700,11 @@ def agent_grant_effective(state, agent_id, project_id, now, raw_now=None, *, cre
                   else (credentials.get(credential_id) for credential_id in credential_ids))
     for credential in candidates:
         if not isinstance(credential, dict) or credential.get('agent_id') != agent_id or \
-                credential.get('revoked') or credential.get('user_id') != owner_id or \
-                not _finite_clock(credential.get('expires_at')) or \
-                credential_stored_expired(credential, now) or credential_age_expired(credential, now):
+                credential.get('user_id') != owner_id:
             continue
-        if 'agent_raw_expires_at' in credential:
-            raw_expires = credential['agent_raw_expires_at']
-            if not _finite_clock(raw_expires) or not _finite_clock(raw_now) or raw_now >= raw_expires:
-                continue
         try:
-            if CAP_APPROVE in credential_capabilities(state, credential, owner, project_id):
+            if CAP_APPROVE in credential_capabilities(state, credential, owner, project_id,
+                                                       now=now, raw_now=raw_now, legacy_ttl=legacy_ttl):
                 return True
         except AuthorityDenied:
             continue
@@ -767,7 +778,7 @@ def independent_of(state, names, target, project_id, *, worker_credential_ids=No
 
 
 def by_agent_approval(state, project_id, approver, author, assignee, now, names=None, raw_now=None, *,
-                      credential_ids=None, worker_credential_ids=None):
+                      credential_ids=None, worker_credential_ids=None, legacy_ttl=CREDENTIAL_TTL_SECONDS):
     """Whether the project's by-agent setting lets agent ``approver`` approve work its party rule refused.
 
     Asked only once the plain party rule has refused an agent approver. In order:
@@ -787,7 +798,7 @@ def by_agent_approval(state, project_id, approver, author, assignee, now, names=
         return ByAgentDecision(False, None, 'strict', None, None, False)
     agent_id = approver if isinstance(approver, str) else ''
     if not agent_id or not agent_grant_effective(state, agent_id, project_id, now, raw_now,
-                                                credential_ids=credential_ids):
+                                                credential_ids=credential_ids, legacy_ttl=legacy_ttl):
         return ByAgentDecision(False, None, 'no-grant', None, None, False)
     names = [approver] if names is None else list(names)
     basis = None
@@ -851,8 +862,8 @@ def _bare_account_id_of(state, agent_id, name):
 def authority_request(principal, project_id, capability, *, now=None, raw_now=None):
     """Build the durable-identity descriptor for one principal/capability decision.
 
-    ``raw_now`` (the service's raw host clock) is added only when given: the web-lifecycle
-    routes send it so integration judges an agent key's raw deadline (kittrial-5bb.560 r2).
+    ``raw_now`` is the service's raw host clock for agent credential expiry and for
+    web-lifecycle integration's approval check (kittrial-5bb.560 r2).
     """
     descriptor = {'via': principal.via, 'user_id': principal.user_id,
                   'credential_id': principal.credential_id,
@@ -864,13 +875,18 @@ def authority_request(principal, project_id, capability, *, now=None, raw_now=No
     return descriptor
 
 
-def credential_capabilities(state, credential, issuer, project_id):
+def credential_capabilities(state, credential, issuer, project_id, *, now=None, raw_now=None,
+                            legacy_ttl=CREDENTIAL_TTL_SECONDS):
     """Scopes capped by the issuer's *current* membership role.
 
     A superuser issuer has global authority, so the cap is only the credential's own
     scope set; every other issuer must still be a current member, and a demotion
-    immediately narrows the credential.
+    immediately narrows the credential. Agent credentials confer capabilities only
+    while live on the caller's trusted clocks.
     """
+    if credential.get('agent_id') and (credential.get('revoked') or
+            agent_credential_expired(credential, now, raw_now, legacy_ttl=legacy_ttl)):
+        return frozenset()
     scopes = list(credential.get('scopes') or [])
     if NUDGES_SCOPE in scopes:
         # A carrier's credential reads no task, board or comment and holds no project capability,
@@ -1206,7 +1222,7 @@ def created_projects(state, user_id):
 HOST_CREATE_REFUSED = 'This account may not create projects. A superuser grants that, or creates the project.'
 
 
-def decide(state, request, *, now=None, allow_self_user=None):
+def decide(state, request, *, now=None, allow_self_user=None, credential_ttl=CREDENTIAL_TTL_SECONDS):
     """Authorize one capability from durable state, or raise :class:`AuthorityDenied`.
 
     ``state`` is the service state document; ``request`` is a descriptor from
@@ -1236,8 +1252,16 @@ def decide(state, request, *, now=None, allow_self_user=None):
         # from issuance ON READ (item 4): a hand-edited store of years is not honoured.
         if credential.get('revoked'):
             raise deny(401, 'unauthenticated', CREDENTIAL_REVOKED_MESSAGE)
-        if credential_stored_expired(credential, moment) or \
-                credential_age_expired(credential, moment):
+        agent_id = credential.get('agent_id')
+        raw_now = None
+        if agent_id:
+            # Older canonical descriptors carry only the decision time. The endpoint
+            # supplies its local raw clock when the service did not send one.
+            raw_now = request['raw_now'] if 'raw_now' in request else time.time()
+            expired = agent_credential_expired(credential, moment, raw_now, legacy_ttl=credential_ttl)
+        else:
+            expired = credential_stored_expired(credential, moment) or credential_age_expired(credential, moment)
+        if expired:
             raise deny(401, 'unauthenticated', CREDENTIAL_EXPIRED_MESSAGE)
         issuer = state.get('users', {}).get(credential.get('user_id'))
         if not isinstance(issuer, dict) or issuer.get('disabled'):
@@ -1281,7 +1305,8 @@ def decide(state, request, *, now=None, allow_self_user=None):
             raise deny(404, 'not_found', 'Project not found')
         if project_id not in state.get('projects', {}):
             raise deny(404, 'not_found', 'Project not found')
-        if capability not in credential_capabilities(state, credential, issuer, project_id):
+        if capability not in credential_capabilities(state, credential, issuer, project_id,
+                                                     now=moment, raw_now=raw_now, legacy_ttl=credential_ttl):
             raise deny(403, 'forbidden', 'Credential scope does not permit this operation')
         return {'role': 'credential'}
 

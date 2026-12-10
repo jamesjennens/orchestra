@@ -47,7 +47,7 @@ const VIEWS = {
 // display name shows its username; one with neither says "Signed in", with no '?' avatar and no bare '@'.
 function whoBox(me) {
   const name = (me && (me.display_name || me.username)) || null;
-  const role = me && me.superuser ? 'Superuser' : me && me.username ? '@' + me.username : null;
+  const role = me && me.superuser ? 'Superuser' : me && me.username ? me.username : null;
   return h('div', { class: 'who' }, name ? h('span', { class: 'avatar', 'aria-hidden': 'true' }, initials(name)) : null,
     h('div', { style: null }, h('div', { class: 'who-name' }, name || 'Signed in'), role ? h('div', { class: 'small muted' }, role) : null));
 }

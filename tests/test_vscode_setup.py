@@ -660,6 +660,71 @@ class CredentialFileRewriteCase(unittest.TestCase):
         env = dict(os.environ, HOME=str(home))
         subprocess.run([BASH, '-c', command], check=True, env=env, capture_output=True, text=True)
 
+    def first_creation_commands(self):
+        node = shutil.which('node')
+        if not node:
+            self.skipTest('needs node to read the local credential writer')
+        script = ("const m = await import(process.argv[1]);"
+                  "const p = m.secretlessPayload({agent:{id:'a',name:'Kestrel'}},'https://office.example.invalid');"
+                  "const comments = m.credentialCommentLines(p.server, 'AB:CD:EF');"
+                  "console.log(JSON.stringify(m.credentialFileCommand(p.secretFile, comments,"
+                  "{certFile:p.certificateFile, hasCertificate:true, server:p.server, fromPending:true})))")
+        output = run_node_module(self, node, script, SETUP_JS.as_uri())
+        self.assertEqual(0, output.returncode, output.stderr)
+        return json.loads(output.stdout)
+
+    @unittest.skipUnless(os.name == 'posix' and BASH, 'needs a POSIX shell with an actual HOME')
+    def test_curlrc_writer_expands_the_posix_home(self):
+        root = unique_dir('credential-first-')
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        home = root / 'Quoted " profile'
+        home.mkdir()
+        final = home / '.orchestra-agent-kestrel.curlrc'
+        pending = final.with_name(final.name + '.pending')
+        pending.touch()
+        (home / '.orchestra-agent-kestrel.crt').write_text('Fixture certificate\n', encoding='utf-8')
+        command = self.first_creation_commands()['posix']
+        missing = subprocess.run([BASH, '-c', command], env=dict(os.environ, HOME=str(home)),
+                                 capture_output=True, text=True, timeout=120)
+        self.assertNotEqual(0, missing.returncode)
+        self.assertIn('Save the pending header first', missing.stderr)
+        self.assertFalse(final.exists())
+        pending.write_text(self.HEADER + '\n', encoding='utf-8')
+        self.run_command(command, home)
+        self.assertTrue(final.is_file(), 'the local writer did not create the usable curlrc')
+        path = str(home / '.orchestra-agent-kestrel.crt').replace('\\', '\\\\').replace('"', '\\"')
+        self.assertIn(f'cacert = "{path}"', final.read_text(encoding='utf-8'))
+        self.assert_file_shape(final)
+        self.assertFalse(pending.exists())
+        self.assertEqual(0o600, final.stat().st_mode & 0o777)
+
+    def test_curlrc_writer_expands_the_windows_userprofile(self):
+        command = self.first_creation_commands()['powershell']
+        self.assertIn('.pending', command)
+        self.assertIn("$env:USERPROFILE -replace", command)
+        self.assertIn('.orchestra-agent-kestrel.crt', command)
+        self.assertNotIn('<your-name>', command)
+        if os.name != 'nt' or not POWERSHELL:
+            return
+        home = Path(os.environ['USERPROFILE'])
+        self.assertTrue(home.drive)
+        # Run the exact creation command in an isolated directory. The configured
+        # Windows profile in the command still supplies the certificate path.
+        scratch = unique_dir('credential-first-ps-')
+        self.addCleanup(shutil.rmtree, scratch, ignore_errors=True)
+        final = scratch / '.orchestra-agent-kestrel.curlrc'
+        pending = final.with_name(final.name + '.pending')
+        pending.write_text(self.HEADER + '\n', encoding='utf-8')
+        (scratch / '.orchestra-agent-kestrel.crt').write_text('Fixture certificate\n', encoding='utf-8')
+        env = dict(os.environ, USERPROFILE=str(scratch), LOCALAPPDATA=str(scratch))
+        done = subprocess.run([POWERSHELL, '-NoProfile', '-NonInteractive', '-Command', command],
+                              check=True, env=env, cwd=scratch, capture_output=True, text=True, timeout=120)
+        self.assertEqual('', done.stderr)
+        self.assert_file_shape(final)
+        self.assertIn(f'cacert = "{scratch.as_posix()}/.orchestra-agent-kestrel.crt"',
+                      final.read_text(encoding='utf-8'))
+        self.assertFalse(pending.exists())
+
     def assert_file_shape(self, path):
         text = path.read_text(encoding='utf-8')
         # PowerShell writes CRLF; sh writes LF. Both must satisfy the same shape (review item 4).
@@ -1082,15 +1147,20 @@ class ProxyAwareSelfCheckCase(unittest.TestCase):
     HEADER = 'header = "Authorization: Bearer SECRET-XYZ-123"'
     PAGE = b'<!DOCTYPE html><html><body><h1>Network Error</h1><p>Operation timed out</p></body></html>'
 
-    def serve(self, kind):
+    def serve(self, kind, requests=None, certificate=None):
         import http.server
         page = self.PAGE
+        chunked = kind == 'chunked-oversize'
 
         class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1' if chunked else 'HTTP/1.0'
+
             def log_message(self, *args):
                 pass
 
             def do_GET(self):
+                if requests is not None:
+                    requests.append((self.path, self.headers.get('Authorization')))
                 if kind == 'silent':
                     threading.Event().wait(30)      # never answers within curl's 20 s
                     return
@@ -1098,30 +1168,54 @@ class ProxyAwareSelfCheckCase(unittest.TestCase):
                     body, status, ctype = page, 503 if kind == 'html503' else 200, 'text/html'
                 elif kind == 'kit503':
                     body, status, ctype = b'{"error": {"code": "busy", "message": "The service is busy"}}', 503, 'application/json'
+                elif kind in ('oversize', 'chunked-oversize'):
+                    body = json.dumps({'agent': {'id': 'a', 'name': 'Z' * (70 * 1024)}}).encode()
+                    status, ctype = 200, 'application/json'
                 else:
                     body, status, ctype = b'{"agent": {"id": "a", "name": "Kestrel"}}', 200, 'application/json'
                 self.send_response(status)
                 self.send_header('Content-Type', ctype)
-                self.send_header('Content-Length', str(len(body)))
+                if chunked:
+                    self.send_header('Transfer-Encoding', 'chunked')
+                else:
+                    self.send_header('Content-Length', str(len(body)))
                 self.end_headers()
-                self.wfile.write(body)
+                try:
+                    if chunked:
+                        for offset in range(0, len(body), 4096):
+                            chunk = body[offset:offset + 4096]
+                            self.wfile.write(('%x\r\n' % len(chunk)).encode('ascii') + chunk + b'\r\n')
+                        self.wfile.write(b'0\r\n\r\n')
+                    else:
+                        self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    if kind not in ('oversize', 'chunked-oversize'):
+                        raise
 
         server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
         server.daemon_threads = True
+        if certificate:
+            tls = server_context(*certificate)
+            server.socket = tls.wrap_socket(server.socket, server_side=True)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
-        return 'http://127.0.0.1:%d' % server.server_address[1]
+        scheme = 'https' if certificate else 'http'
+        return '%s://127.0.0.1:%d' % (scheme, server.server_address[1])
 
-    def commands(self, server):
+    def commands(self, server, *, custom_certificate=False):
         node = shutil.which('node')
         if not node:
             self.skipTest('node is not installed')
         script = ("const m = await import(process.argv[1]);"
                   "const p = m.secretlessPayload({agent:{id:'a',name:'Kestrel',projects:['p1']}}, process.argv[2]);"
-                  "console.log(JSON.stringify({check: m.checkCommands(p), test: m.testCommands(p),"
-                  " sentence: m.proxySentence(process.argv[2])}))")
-        out = run_node_module(self, node, script, SETUP_JS.as_uri(), server)
+                  "const hasCertificate = process.argv[3] === 'cert';"
+                  "const comments = m.credentialCommentLines(p.server, 'AB:CD:EF');"
+                  "const writer = hasCertificate ? m.credentialFileCommand(p.secretFile, comments,"
+                  "{certFile:p.certificateFile, hasCertificate, server:p.server, fromPending:true}) : null;"
+                  "console.log(JSON.stringify({check: m.checkCommands(p, {hasCertificate}), test: m.testCommands(p),"
+                  " sentence: m.proxySentence(p.server), writer}))")
+        out = run_node_module(self, node, script, SETUP_JS.as_uri(), server, 'cert' if custom_certificate else 'plain')
         self.assertEqual(0, out.returncode, out.stderr)
         return json.loads(out.stdout)
 
@@ -1175,6 +1269,71 @@ class ProxyAwareSelfCheckCase(unittest.TestCase):
         if not found:
             self.skipTest('neither Windows PowerShell nor bash with curl is installed')
         return found
+
+    @unittest.skipUnless(os.name == 'posix' and BASH and shutil.which('curl'), 'needs local bash and curl')
+    def test_setup_checks_the_generated_curlrc_with_one_local_request(self):
+        for kind in ('valid', 'oversize'):
+            with self.subTest(kind=kind):
+                requests = []
+                done, _ = self.run_check('bash', self.serve(kind, requests))
+                self.assertEqual([('/v1/agents/me', 'Bearer SECRET-XYZ-123')], requests)
+                self.assertNotIn('SECRET-XYZ-123', done.stdout + done.stderr)
+                if kind == 'valid':
+                    self.assertEqual(0, done.returncode, done.stderr)
+                    self.assertEqual('a', json.loads(done.stdout)['agent']['id'])
+                else:
+                    self.assertNotEqual(0, done.returncode)
+                    self.assertIn('curl exit 63', done.stderr)
+                    self.assertLess(len(done.stdout + done.stderr), 1024)
+
+    @unittest.skipUnless(os.name == 'posix' and BASH and shutil.which('curl'), 'needs local bash and curl')
+    def test_setup_documents_curl_limit_for_a_chunked_reply(self):
+        requests = []
+        done, _ = self.run_check('bash', self.serve('chunked-oversize', requests))
+        self.assertEqual([('/v1/agents/me', 'Bearer SECRET-XYZ-123')], requests)
+        self.assertNotIn('SECRET-XYZ-123', done.stdout + done.stderr)
+        version_line = subprocess.check_output(['curl', '--version'], text=True).splitlines()[0]
+        version = tuple(map(int, version_line.split()[1].split('.')[:2]))
+        if version >= (8, 4):
+            self.assertNotEqual(0, done.returncode)
+            self.assertIn('curl exit 63', done.stderr)
+        else:
+            self.assertEqual(0, done.returncode, done.stderr)
+            self.assertEqual(70 * 1024, len(json.loads(done.stdout)['agent']['name']))
+        docs = (ROOT / 'docs' / 'HTTP_DEPLOYMENT.md').read_text(encoding='utf-8')
+        self.assertTrue('Curl versions before 8.4 cannot enforce that size limit on a chunked reply.' in docs,
+                        'The curl diagnostic documentation must state the legacy chunked-response limit.')
+
+    @unittest.skipUnless(os.name == 'posix' and BASH and OPENSSL and shutil.which('curl'),
+                         'needs a POSIX shell, curl and OpenSSL')
+    def test_setup_creates_and_checks_a_tls_verified_curlrc(self):
+        home = unique_dir('vscode-tlscheck-')
+        self.addCleanup(shutil.rmtree, home, ignore_errors=True)
+        requests = []
+        certificate = make_cert(home, 'server', 'localhost')
+        server = self.serve('valid', requests, certificate=certificate)
+        commands = self.commands(server, custom_certificate=True)
+        local_certificate = home / '.orchestra-agent-kestrel.crt'
+        shutil.copyfile(certificate[0], local_certificate)
+        pending = home / '.orchestra-agent-kestrel.curlrc.pending'
+        pending.write_text(self.HEADER + '\n', encoding='utf-8')
+        env = dict(os.environ, HOME=str(home))
+        subprocess.run([BASH, '-c', commands['writer']['posix']], env=env, cwd=home,
+                       check=True, capture_output=True, text=True, timeout=120)
+        check = [BASH, '-c', commands['check']['posix']]
+        verified = subprocess.run(check, env=env, cwd=home, check=True,
+                                  capture_output=True, text=True, timeout=120)
+        self.assertEqual('a', json.loads(verified.stdout)['agent']['id'])
+        self.assertEqual([('/v1/agents/me', 'Bearer SECRET-XYZ-123')], requests)
+        self.assertNotIn('SECRET-XYZ-123', verified.stdout + verified.stderr)
+
+        # An unrelated certificate leaves the HTTPS connection untrusted.
+        wrong_certificate, _ = make_cert(home, 'different', 'localhost')
+        shutil.copyfile(wrong_certificate, local_certificate)
+        refused = subprocess.run(check, env=env, cwd=home, capture_output=True, text=True, timeout=120)
+        self.assertNotEqual(0, refused.returncode)
+        self.assertIn('curl exit 60', refused.stderr)
+        self.assertEqual(1, len(requests))
 
     def test_an_html_503_from_a_proxy_is_the_one_sentence(self):
         server = self.serve('html503')

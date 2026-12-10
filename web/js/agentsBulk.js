@@ -31,19 +31,22 @@ const stamp = momentOf;
 // fewer arrived than the server's total, or when the page cap stopped the walk.
 export async function loadAllAgents(api, { unconfirmed = false, maxPages = LIST_MAX_PAGES } = {}) {
   const byId = new Map();
-  let cursor = null, total = null, pages = 0, clipped = false, last = null;
+  let cursor = null, total = null, pages = 0, clipped = false, last = null, incomplete = false;
   do {
     if (pages >= maxPages) { clipped = true; break; }
     last = await api.agents({ limit: LIST_PAGE, cursor, unconfirmed: unconfirmed ? 'true' : 'false' });
     pages += 1;
     for (const item of (last && Array.isArray(last.items) ? last.items : [])) if (item && item.id && !byId.has(item.id)) byId.set(item.id, item);
     if (last && typeof last.total === 'number') total = last.total;
+    // kittrial-5bb.592 r5 (PM e): a page the server read the slower, full way says complete:false; any one says so.
+    if (last && last.complete === false) incomplete = true;
     cursor = last && last.next_cursor ? last.next_cursor : null;
   } while (cursor);
   const items = [...byId.values()];
   return { items, total: total === null ? items.length : total, pages, clipped, short: total !== null && items.length < total,
     multipleOwners: last && typeof last.multiple_owners === 'boolean' ? last.multiple_owners : null,
-    extendAllExpiring: Boolean(last && last.extend_all_expiring === true) };
+    extendAllExpiring: Boolean(last && last.extend_all_expiring === true),
+    complete: incomplete ? false : (last && typeof last.complete === 'boolean' ? last.complete : undefined) };
 }
 
 // Superseded keys (the plan's definition, with C1 of the VERIFIED conditions):

@@ -549,6 +549,8 @@ def quiet_throttle(service, source, shared_source):
 def public_view(service, token, *, source='local', shared_source=False):
     """What the signed-out invite page shows: who invited whom, the projects and the agent."""
     with service.store.lock:
+        # kittrial-5bb.592 r2 (anonymous-paths-refresh): the current image, as the authenticated paths read it.
+        service.store.refresh_authority(reload=True)
         record, moment = _lookup(service, token, source, shared_source)
         shown = view(service, record, moment, for_inviter=False)
         shown.pop('invited_by', None)
@@ -571,6 +573,8 @@ def redeem(service, token, password, *, source='local', shared_source=False, usa
     the set-up payload New agent gives.
     """
     with service.store.lock:
+        # kittrial-5bb.592 r2 (anonymous-paths-refresh): the current image, as the authenticated paths read it.
+        service.store.refresh_authority(reload=True)
         record, _moment = _lookup(service, token, source, shared_source, person=PERSON_NEW)
         _validate_password(password, service.password_min_length)
         state = service.state

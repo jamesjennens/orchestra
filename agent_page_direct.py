@@ -1,0 +1,648 @@
+"""kittrial-5bb.592 r5: the Agents page's bounded read, straight from the tracker's Dolt server.
+
+Plan v2, VERIFIED 2026-12-03 14:53Z (V1-V6), under PM decision 01a23c55-2fe9 (a-f) and ruling R1-R5 (15:33Z).
+
+The page used to run one `work` endpoint process per project, and each re-exported the WHOLE project (`bd export
+--all`: 108 MB, 5.4 s for a 9,732-task project) to keep the few open rows. This module reads only the rows the queue
+can keep, for every authorized project, in ONE read-only `dolt sql` process per request. The queue rules are not
+re-implemented: the rows it returns have the shape `bd export` writes, and they go through the same work functions.
+
+This file holds the pure parts: the SQL batch, the answer parser, and the row assembly. Running the batch, the index
+and the fallback are below them.
+
+Safety (PM a-f, V1-V6):
+- **(a) Read-only.** Every statement is inside START TRANSACTION READ ONLY ... COMMIT. A write in it is refused by
+  dolt (Error 1792, measured). The kit connects as dolt root, so this transaction is the only write guard here.
+- **(b, V2) Authorization and SQL text.** Only the caller's already-authorized projects are given, chosen before any
+  SQL. Their database names are validated here (DATABASE_NAME), and so are the index's ids and time. No request value
+  reaches the SQL text; statuses and kinds are constants.
+- **The SQL contract (PM ruling (b), 2026-12-04 23:38Z):** literals are allow-listed, not bound, because the dolt CLI
+  has no bound parameters. Every value formatted into the SQL text passes one of three ASCII-only fullmatch patterns
+  (DATABASE_NAME, ISSUE_ID, SECOND), whose characters cannot hold a quote, a backslash, ';', a newline or NUL, and it
+  is validated in the same function that formats it. A value that does not match is refused before any dolt process.
+- **(V3, f) The password** goes only through DOLT_CLI_PASSWORD in the environment, as admin.sql does: never on argv,
+  never in the SQL, never in an error or a log.
+- **(e) Any error is a fallback.** The project then takes the `work` path and the page says complete:false.
+- **Supported versions (r7).** The tables read and the row shape are pinned to bd 1.2.2 with dolt 2.2.0 by
+  tests/test_agent_page_direct_contract_592.py. Before either is upgraded that test is run; if it fails, the
+  deployment sets ``"agents_page_direct_read": false`` in deployment.private.json (``enabled``), and every project
+  takes the work path until the read is re-measured.
+"""
+import json
+import os
+import re
+
+#: A dolt database name: a lowercase letter, then 1 to 63 of [a-z0-9_] (MySQL's 64-character limit; the kit's own
+#: project names are shorter, admin.validate_name, and bd may add '_'). ASCII only (PM ruling (b)).
+DATABASE_NAME = re.compile(r'[a-z][a-z0-9_]{1,63}', re.ASCII)
+#: A tracker issue id: '<prefix>-<suffix>', the suffix one or more hyphen-separated segments (bd's own merge slot is
+#: 'pp-merge-slot'), with optional '.<n>' children (event rows are '<task>.<n>'). ASCII letters, digits, '_', '-' and
+#: '.' only, so a quote, a backslash, ';', a newline or NUL never matches.
+#: The kit's documented bound on a task id (lane_state.TASK_ID: 1 + 160 characters), applied in the pattern itself
+#: (r8, codexrev 5), so a valid-shaped id of 162 characters never reaches the SQL.
+ISSUE_ID_MAX = 161
+ISSUE_ID = re.compile(r'(?=.{1,%d}\Z)[a-z][a-z0-9_]*-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*(?:\.[0-9]+)*' % ISSUE_ID_MAX,
+                      re.ASCII)
+#: The index time as the database prints it, to the second. ASCII only: without re.ASCII, \d matches e.g. U+0663.
+SECOND = re.compile(r'\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01]) ([01]\d|2[0-3]):[0-5]\d:[0-5]\d', re.ASCII)
+#: The batch clock as dolt prints UTC_TIMESTAMP(6): a SECOND, then an optional fraction of up to six digits.
+CLOCK = re.compile(SECOND.pattern + r'(?:\.[0-9]{1,6})?', re.ASCII)
+#: The only server the direct client connects to (dolt_argv), and so the only registered host a project may name to be
+#: read directly (r7, codexrev 1); the kit registers its projects on it (admin: bd init --server-host 127.0.0.1).
+LOCAL_SERVER_HOST = '127.0.0.1'
+
+#: The columns of `issues` the rows carry: every column of bd 1.2.2's table except two internal ones that `bd export`
+#: never writes (content_hash, is_blocked). The schema contract test pins this list against the pinned bd (c).
+ISSUE_COLUMNS = (
+    'id', 'title', 'description', 'design', 'acceptance_criteria', 'notes', 'status', 'priority', 'issue_type',
+    'assignee', 'estimated_minutes', 'created_at', 'created_by', 'owner', 'updated_at', 'closed_at',
+    'closed_by_session', 'external_ref', 'spec_id', 'compaction_level', 'compacted_at', 'compacted_at_commit',
+    'original_size', 'sender', 'ephemeral', 'wisp_type', 'pinned', 'is_template', 'mol_type', 'work_type',
+    'source_system', 'metadata', 'source_repo', 'close_reason', 'event_kind', 'actor', 'target', 'payload',
+    'await_type', 'await_id', 'timeout_ns', 'waiters', 'hook_bead', 'role_bead', 'agent_state', 'last_activity',
+    'role_type', 'rig', 'due_at', 'defer_until', 'no_history', 'started_at')
+ISSUE_INTERNAL = ('content_hash', 'is_blocked')
+COMMENT_COLUMNS = ('id', 'issue_id', 'author', 'text', 'created_at')
+DEPENDENCY_COLUMNS = ('id', 'issue_id', 'type', 'created_at', 'created_by', 'metadata', 'thread_id',
+                      'depends_on_issue_id', 'depends_on_wisp_id', 'depends_on_external')
+LABEL_COLUMNS = ('issue_id', 'label')
+#: Integer columns `bd export` leaves out when they are 0 (measured against `bd export --all` at the real shape).
+#: priority is NOT here: bd export writes priority 0.
+ZERO_OMITTED = frozenset(('compaction_level', 'ephemeral', 'is_template', 'no_history', 'pinned', 'timeout_ns'))
+DATETIME_COLUMNS = frozenset(('created_at', 'updated_at', 'closed_at', 'compacted_at', 'last_activity', 'due_at',
+                              'defer_until', 'started_at'))
+
+
+def _name(value):
+    if not isinstance(value, str) or not DATABASE_NAME.fullmatch(value):
+        raise ValueError('Not a valid project database name')
+    return value
+
+
+def _ids(values):
+    """The kept closed ids, an ARRAY of valid issue ids (r7, codexrev 3): a missing, null, false or '' value is not
+    an empty selection."""
+    if not isinstance(values, list):
+        raise ValueError('The kept ids are not an array')
+    out = []
+    for value in values:
+        if not isinstance(value, str) or not ISSUE_ID.fullmatch(value):
+            raise ValueError('Not a valid issue id in the index')
+        out.append(value)
+    return out
+
+
+def _second(value):
+    if not isinstance(value, str) or not SECOND.fullmatch(value):
+        raise ValueError('Not a valid index time')
+    return value
+
+
+#: The JSON-typed columns read (bd 1.2.2: issues.metadata, dependencies.metadata). They are what others wrote and can
+#: nest, so they are read as TEXT: the answer's own nesting is then the query's (fixed and shallow) and each of these
+#: texts is parsed alone with the guard (``_json_text``).
+JSON_TEXT_COLUMNS = frozenset({'metadata'})
+
+
+def _json_object(columns, alias=''):
+    prefix = alias + '.' if alias else ''
+    return 'JSON_OBJECT(%s)' % ', '.join(
+        ("'%s', CAST(%s`%s` AS CHAR)" if c in JSON_TEXT_COLUMNS else "'%s', %s`%s`") % (c, prefix, c) for c in columns)
+
+
+def _json_text(value):
+    """A JSON-typed column's text, parsed with the guard (bounded nesting; a ValueError fails the batch and the work
+    path reads). A value that is not text is as dolt gave it."""
+    if isinstance(value, str):
+        import record_json
+        return record_json.loads(value)
+    return value
+
+
+def _project_queries(pid, db, entry):
+    """The tagged queries for one project. ``entry`` is its index ({'t', 'closed_open'}); without one, the project is
+    not read here (it takes the work path, which rebuilds the index)."""
+    pid, db = _name(pid), _name(db)
+    t = _second(entry.get('t'))
+    kept = _ids(entry.get('closed_open'))
+    kept_sql = ', '.join("'%s'" % i for i in kept) or "''"
+    d = '`%s`' % db
+    # R1: a closed row is read (and so re-judged) when it moved, or a comment came, or an event about it came, at or
+    # after T; or when the index says it is kept. One UNION of index-friendly branches, joined to the issues once
+    # (the nested IN (... OR ...) form cost 0.30 s on the 9,732-row real-shape project; this form 0.06 s, same ids).
+    # A branch may name an open row (already in) or an id with no issue (the join to the issues drops it).
+    tasks = ("SELECT `id` FROM {d}.`issues` WHERE `status` <> 'closed' "
+             "UNION SELECT `id` FROM {d}.`issues` WHERE `id` IN ({kept}) "
+             "UNION SELECT `id` FROM {d}.`issues` WHERE `status` = 'closed' AND `updated_at` >= '{t}' "
+             "UNION SELECT `issue_id` FROM {d}.`comments` WHERE `created_at` >= '{t}' "
+             "UNION SELECT x.`depends_on_issue_id` FROM {d}.`dependencies` x JOIN {d}.`issues` e ON e.`id` = x.`issue_id` "
+             "WHERE x.`type` = 'parent-child' AND e.`issue_type` = 'event' AND (e.`created_at` >= '{t}' OR e.`updated_at` >= '{t}')"
+             ).format(d=d, t=t, kept=kept_sql)
+    # The rows: the tasks, and the event rows whose parent is one of them. (dolt refuses a CTE that names an earlier
+    # CTE, so the task set is a derived table, written twice.)
+    rows = ("SELECT `id` FROM ({tasks}) a UNION SELECT e.`id` FROM {d}.`issues` e JOIN {d}.`dependencies` x "
+            "ON x.`issue_id` = e.`id` WHERE e.`issue_type` = 'event' AND x.`type` = 'parent-child' "
+            "AND x.`depends_on_issue_id` IN ({tasks})").format(d=d, tasks=tasks)
+    q = []
+    # ONE statement for the rows: each issue carries its labels, dependencies (with the other side's status),
+    # comments and dependent count, by correlated subqueries on the issue_id indexes. The candidate set is
+    # evaluated once per project, not once per kind.
+    dep = _json_object(DEPENDENCY_COLUMNS, 'x')[:-1] + ", 'depends_on_status', o.`status`)"
+    nested = (_json_object(ISSUE_COLUMNS, 'i')[:-1] +
+              ", '_labels', (SELECT JSON_ARRAYAGG(l.`label`) FROM {d}.`labels` l WHERE l.`issue_id` = i.`id`)"
+              ", '_deps', (SELECT JSON_ARRAYAGG({dep}) FROM {d}.`dependencies` x LEFT JOIN {d}.`issues` o "
+              "ON o.`id` = x.`depends_on_issue_id` WHERE x.`issue_id` = i.`id`)"
+              ", '_comments', (SELECT JSON_ARRAYAGG({com}) FROM {d}.`comments` c WHERE c.`issue_id` = i.`id`)"
+              ", '_dependents', (SELECT COUNT(*) FROM {d}.`dependencies` z WHERE z.`depends_on_issue_id` = i.`id`))"
+              ).format(d=d, dep=dep, com=_json_object(COMMENT_COLUMNS, 'c'))
+    q.append("SELECT '{p}/rows' AS q, JSON_ARRAYAGG({o}) AS j FROM {d}.`issues` i JOIN ({rows}) r ON r.`id` = i.`id`;".format(
+        p=pid, o=nested, d=d, rows=rows))
+    # R2 and R3: the guards over the CLOSED rows' comments and labels (a count alone misses a delete plus an add).
+    q.append(_guard_query(pid, db))
+    return q
+
+
+def _guard_query(pid, db):
+    """R2/R3: COUNT and BIT_XOR(CRC32) of the CLOSED rows' comments and labels. Each comment counts by the issue it is
+    on, its id AND its content (author, text, created_at): an in-place edit of an old comment (r7, codexrev 4) or a
+    comment moved between two closed issues (r8, codexrev 3) changes the guard. Each table is joined to the closed
+    issues ONCE (four IN-subqueries cost 0.48 s on the 9,732-row real-shape project; this form 0.10 s, same values)."""
+    pid, db = _name(pid), _name(db)
+    d = '`%s`' % db
+    return ("SELECT '{p}/guard' AS q, JSON_ARRAYAGG(JSON_OBJECT('cn', g.`cn`, 'cx', g.`cx`, 'ln', g.`ln`, 'lx', g.`lx`)) AS j FROM "
+            "(SELECT c.`cn`, c.`cx`, l.`ln`, l.`lx` FROM "
+            "(SELECT COUNT(*) AS `cn`, COALESCE(BIT_XOR(CRC32(CONCAT(c.`issue_id`, CHAR(0), c.`id`, CHAR(0), "
+            "COALESCE(c.`author`, ''), CHAR(0), "
+            "COALESCE(c.`text`, ''), CHAR(0), COALESCE(c.`created_at`, '')))), 0) AS `cx` FROM {d}.`comments` c "
+            "JOIN {d}.`issues` i ON i.`id` = c.`issue_id` WHERE i.`status` = 'closed') c, "
+            "(SELECT COUNT(*) AS `ln`, COALESCE(BIT_XOR(CRC32(CONCAT(l.`issue_id`, CHAR(0), l.`label`))), 0) AS `lx` "
+            "FROM {d}.`labels` l JOIN {d}.`issues` i ON i.`id` = l.`issue_id` WHERE i.`status` = 'closed') l) g;"
+            ).format(p=pid, d=d)
+
+
+#: The tables the export reads (r10, GLM MUST-1): an uncommitted change to any of them means the HEAD-keyed export cache
+#: the work path answers from is older than the guard this batch reads. bd commits its tracker writes; its own `config`
+#: table may stay uncommitted and is not exported.
+EXPORTED_TABLES = ('issues', 'comments', 'labels', 'dependencies')
+
+
+def _dirty_query(pid, db):
+    """r10: how many of the exported tables have uncommitted changes in this database's working set."""
+    pid, db = _name(pid), _name(db)
+    return ("SELECT '{p}/dirty' AS q, JSON_ARRAYAGG(JSON_OBJECT('n', s.`n`)) AS j FROM "
+            "(SELECT COUNT(*) AS `n` FROM `{d}`.`dolt_status` WHERE `table_name` IN ({t})) s;"
+            ).format(p=pid, d=db, t=', '.join("'%s'" % table for table in EXPORTED_TABLES))
+
+
+def working_set_clean(answer, pid):
+    """r10 (GLM MUST-1): True only when the batch read this project's exported tables as fully committed. A missing or
+    malformed answer is not clean: the work path's rows then must not rebuild the index."""
+    rows = answer.get('%s/dirty' % pid) if isinstance(answer, dict) else None
+    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+        return False
+    n = rows[0].get('n')
+    return isinstance(n, int) and not isinstance(n, bool) and n == 0
+
+
+def build_guard_batch(projects):
+    """The clock and each project's guard, read BEFORE a slow-path (work) read rebuilds the index: a change between
+    this moment and that read is re-judged next time (>= T), or fails the guard."""
+    lines = ['START TRANSACTION READ ONLY;',
+             "SELECT '_/clock' AS q, JSON_ARRAYAGG(JSON_OBJECT('t', UTC_TIMESTAMP(6))) AS j FROM DUAL;"]
+    lines.extend(_guard_query(pid, db) for pid, db in projects)
+    lines.extend(_dirty_query(pid, db) for pid, db in projects)
+    lines.append('COMMIT;')
+    return '\n'.join(lines) + '\n'
+
+
+def new_index(database, clock_utc, closed_open, guard_row, fingerprint):
+    """An index entry: T from the database clock (V4), the kept closed rows, the guard as integers, the host
+    fingerprints. Every value is validated as read_index would."""
+    entry = {'schema': INDEX_SCHEMA, 'database': _name(database), 't': index_time(clock_utc),
+             'closed_open': sorted(set(_ids(closed_open))),
+             'guard': {f: int(str(guard_row[f])) for f in GUARD_FIELDS},
+             'operators': fingerprint['operators'], 'standards': fingerprint['standards']}
+    if not isinstance(entry['operators'], str) or not isinstance(entry['standards'], str):
+        raise ValueError('No fingerprint for the host inputs')
+    return entry
+
+
+def build_batch(projects, index, guard_only=()):
+    """The whole read for one agents request: ``projects`` is [(project id, database name)] of the caller's
+    already-authorized projects (V1, b); ``index`` maps project id to its index entry. ``guard_only`` are the other
+    candidates, whose index must be (re)built after the work path reads them: only their guard is read, in the same
+    transaction, so a page starts ONE dolt process (r7, codexrev 9; PM a). One read-only transaction."""
+    lines = ['START TRANSACTION READ ONLY;',
+             "SELECT '_/clock' AS q, JSON_ARRAYAGG(JSON_OBJECT('t', UTC_TIMESTAMP(6))) AS j FROM DUAL;"]
+    for pid, db in projects:
+        entry = index.get(pid) if isinstance(index, dict) else None
+        if entry is None:
+            entry = {'t': '1970-01-01 00:00:00', 'closed_open': []}      # pure tests; the reader never sends this
+        lines.extend(_project_queries(pid, db, entry))
+    lines.extend(_guard_query(pid, db) for pid, db in guard_only)
+    # r10 (GLM MUST-1): every project's working set, so a fallback is prepared for an index rebuild only when the
+    # export cache it answers from can hold what this guard read.
+    lines.extend(_dirty_query(pid, db) for pid, db in list(projects) + list(guard_only))
+    lines.append('COMMIT;')
+    return '\n'.join(lines) + '\n'
+
+
+def parse_answer(text):
+    """{tag: rows} from dolt's json output: one object per answered statement, each tagged query exactly one row."""
+    found = {}
+    decoder = json.JSONDecoder()
+    i = 0
+    text = text if isinstance(text, str) else ''
+    while i < len(text):
+        while i < len(text) and text[i].isspace():
+            i += 1
+        if i >= len(text):
+            break
+        obj, i = decoder.raw_decode(text, i)        # ValueError on anything that is not json
+        rows = obj.get('rows') if isinstance(obj, dict) else None
+        if not obj:
+            continue                                # START TRANSACTION (or an empty answer, never a tagged one)
+        if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict) or 'q' not in rows[0]:
+            raise ValueError('An answer that is not one tagged row')
+        tag, value = rows[0]['q'], rows[0].get('j')
+        if isinstance(value, str):
+            # Server mode prints a JSON column as JSON text. Its nesting is the query's own (fixed and shallow): every
+            # value in it is a scalar or a string, the JSON-typed columns included (read as text, JSON_TEXT_COLUMNS),
+            # so the fast parser reads it; ValueError if it is not JSON.
+            value = json.loads(value)
+        if tag in found:
+            raise ValueError('A tag answered twice')
+        if not isinstance(value, list):
+            raise ValueError('An answer that is not an array')      # never read as empty (PM e)
+        found[tag] = value
+    return found
+
+
+def _when(value):
+    """'YYYY-MM-DD HH:MM:SS[.ffffff]' -> 'YYYY-MM-DDTHH:MM:SSZ', as bd export writes it."""
+    if not isinstance(value, str) or len(value) < 19:
+        return value
+    return value[:10] + 'T' + value[11:19] + 'Z'
+
+
+def _clean(record, columns, datetimes=DATETIME_COLUMNS):
+    out = {}
+    for column in columns:
+        value = record.get(column)
+        if value is None or value == '' or (column in ZERO_OMITTED and value in (0, '0')):
+            continue
+        out[column] = _when(value) if column in datetimes else value
+    return out
+
+
+#: The aggregates the rows statement projects for every issue (r9: each key must be present, its value may be null).
+PROJECTED_AGGREGATES = ('_labels', '_deps', '_comments', '_dependents')
+#: The fields every issue row must carry, and their types (r8, codexrev 4): a row with only an id was read as a task.
+REQUIRED_ROW_FIELDS = (('title', str), ('status', str), ('priority', int), ('issue_type', str), ('created_at', str))
+
+
+def _check_row(issue):
+    """The whole of one returned row, before it can make a page complete or replace an index (r7/r8, codexrev 3-4):
+    a usable id, the required fields with their types, and each aggregate an array (or null, as an empty aggregate
+    may come back) of the right kind."""
+    if not isinstance(issue, dict) or not isinstance(issue.get('id'), str) or not ISSUE_ID.fullmatch(issue['id']):
+        raise ValueError('A row without a usable issue id')
+    for field, kind in REQUIRED_ROW_FIELDS:
+        value = issue.get(field)
+        if not isinstance(value, kind) or isinstance(value, bool):
+            raise ValueError('A row without its %s' % field)
+    # r9 (codexrev 1): the query projects every aggregate, so each key must be PRESENT; an absent key is not an explicit
+    # SQL null (which, like [], is a legitimately empty aggregate).
+    for field in PROJECTED_AGGREGATES:
+        if field not in issue:
+            raise ValueError('A row without its %s' % field)
+    for field, element in (('_labels', str), ('_deps', dict), ('_comments', dict)):
+        value = issue[field]
+        if value is None:
+            continue
+        if not isinstance(value, list) or any(not isinstance(item, element) for item in value):
+            raise ValueError('A malformed %s aggregate' % field)
+    for comment in issue['_comments'] or ():
+        # r9 (codexrev 1): each comment carries its members; an empty object is not a comment.
+        if any(not isinstance(comment.get(member), str) for member in ('id', 'issue_id', 'text', 'created_at')) or \
+                'author' not in comment or not isinstance(comment['author'], (str, type(None))):
+            raise ValueError('A comment without its members')
+    dependents = issue['_dependents']
+    if dependents is not None and (not isinstance(dependents, int) or isinstance(dependents, bool)):
+        raise ValueError('A malformed dependent count')
+
+
+def batch_clock(answer):
+    """The batch's own clock, a database UTC time (r8, codexrev 4): a missing or malformed clock fails the read."""
+    rows = answer.get('_/clock') if isinstance(answer, dict) else None
+    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+        raise ValueError('No batch clock')
+    value = rows[0].get('t')
+    if not isinstance(value, str) or not CLOCK.fullmatch(value):
+        raise ValueError('A malformed batch clock')
+    import datetime
+    datetime.datetime.strptime(value[:19], '%Y-%m-%d %H:%M:%S')   # r9 (codexrev 2): a real calendar date, or ValueError
+    return value
+
+
+def export_rows(answer, pid):
+    """The project's rows in `bd export`'s shape, from its nested answer ('<p>/rows'). An empty inner aggregate may
+    come back as [] (dolt) or null (MySQL); both are none."""
+    out = []
+    rows = answer.get('%s/rows' % pid) if isinstance(answer, dict) else None
+    if not isinstance(rows, list):
+        # r6, Neon MUST-2 (PM e): never a silently empty project, and never an index rewritten from one.
+        raise ValueError('The answer has no rows for this project')
+    for issue in rows:
+        _check_row(issue)
+        row = {'_type': 'issue'}
+        cleaned = _clean(issue, ISSUE_COLUMNS)
+        if 'metadata' in cleaned:
+            cleaned['metadata'] = _json_text(cleaned['metadata'])
+        if cleaned.get('metadata') in ({}, '{}'):
+            cleaned.pop('metadata')
+        row.update(cleaned)
+        labels = [x for x in (issue.get('_labels') or []) if isinstance(x, str)]
+        deps = []
+        for dep_row in issue.get('_deps') or []:
+            dep = {'issue_id': dep_row.get('issue_id'), 'depends_on_id': dep_row.get('depends_on_issue_id'),
+                   'type': dep_row.get('type'), 'created_at': _when(dep_row.get('created_at')),
+                   'created_by': dep_row.get('created_by'),
+                   'metadata': json.dumps(_json_text(dep_row.get('metadata')) or {}, separators=(',', ':'))}
+            if dep_row.get('depends_on_status') is not None:
+                dep['depends_on_status'] = dep_row['depends_on_status']
+            deps.append(dep)
+        comments = [_clean(c, COMMENT_COLUMNS) for c in issue.get('_comments') or []]
+        if labels:
+            row['labels'] = sorted(labels)
+        if deps:
+            row['dependencies'] = deps
+        if comments:
+            row['comments'] = sorted(comments, key=lambda c: (c.get('created_at') or '', c.get('id') or ''))
+        row['dependency_count'] = len(deps)
+        row['dependent_count'] = int(issue.get('_dependents') or 0)
+        row['comment_count'] = len(comments)
+        out.append(row)
+    return out
+
+
+def index_time(database_utc):
+    """T for the index (V4): the database's UTC_TIMESTAMP, floored to the second, less one second (a comment's
+    created_at is stored to the second, rounded)."""
+    if not isinstance(database_utc, str) or not re.fullmatch(r'\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(\.\d+)?', database_utc):
+        raise ValueError('Not a database UTC time')
+    from datetime import datetime, timedelta
+    moment = datetime.strptime(database_utc[:19], '%Y-%m-%d %H:%M:%S') - timedelta(seconds=1)
+    return moment.strftime('%Y-%m-%d %H:%M:%S')
+
+
+# -- running the batch (V3, PM a and f) ------------------------------------------------------------------------------
+class DirectReadFailed(Exception):
+    """One fixed sentence: the reason stays out of the message, because dolt's own text can name a DSN or worse."""
+
+    def __init__(self):
+        super().__init__('The direct read failed')
+
+
+#: The longest a direct read may take before the project falls back to the work path.
+READ_TIMEOUT_SECONDS = 20
+
+
+def _named_database(root, pid):
+    """The database a project's OWN .beads/metadata.json names, valid by DATABASE_NAME, or None. A symlinked project
+    directory or .beads names nothing (r6, Neon MUST-1: projects/alpha/.beads -> projects/secret/.beads named
+    secret's database for alpha)."""
+    import admin
+    from pathlib import Path
+    root = Path(root)
+    try:
+        path = admin.project_dir(root, pid)             # validates the name; refuses a symlinked project directory
+    except (ValueError, OSError):
+        return None
+    beads = path / '.beads'
+    if beads.is_symlink() or not beads.is_dir():
+        return None
+    document = admin.project_metadata_document(root, pid)   # metadata.json itself is opened O_NOFOLLOW
+    name = document.get('dolt_database') if isinstance(document, dict) else None
+    return name if isinstance(name, str) and DATABASE_NAME.fullmatch(name) else None
+
+
+def project_database(root, pid):
+    """V2 and r6: the database the direct read may query for ``pid``, or ValueError. It is the one its own real .beads
+    names; the project is a server project (admin.server_metadata_fault None) on the deployment's own port (Neon
+    SHOULD-1), since the direct read connects to that server."""
+    import admin
+    from pathlib import Path
+    name = _named_database(root, pid)
+    if name is None:
+        raise ValueError('No valid project database')
+    document = admin.project_metadata_document(Path(root), pid)
+    if admin.server_metadata_fault(document) is not None:
+        raise ValueError('Not a server project')
+    port = str(admin.config(Path(root)).get('port') or '')
+    if not port.isdigit() or str(document.get('dolt_server_port')) != port:
+        raise ValueError('Not on the deployment\'s server')
+    if document.get('dolt_server_host') != LOCAL_SERVER_HOST:
+        raise ValueError('Not on the deployment\'s server')
+    return name
+
+
+def database_owners(root):
+    """{database: [project ids]} over EVERY project directory (symlinked ones ignored), not over a caller's projects
+    (r6, Neon MUST-3): a database two projects name is refused for every caller. Any project whose own .beads names
+    a database counts, even one the direct read would not query for other reasons."""
+    from pathlib import Path
+    projects = Path(root) / 'projects'
+    owners = {}
+    if projects.is_symlink() or not projects.is_dir():
+        return owners
+    for entry in sorted(projects.iterdir(), key=lambda p: p.name):
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        name = _named_database(root, entry.name)
+        if name is not None:
+            owners.setdefault(name, []).append(entry.name)
+    return owners
+
+
+def direct_candidates(root, project_ids):
+    """{pid: (path, database, fingerprint)} for those of ``project_ids`` (the caller's authorized projects, fixed
+    before any read) the direct read may query: a valid database of their own on the deployment's server, named by
+    no other project. A project left out takes the work path."""
+    import admin
+    from pathlib import Path
+    root = Path(root)
+    owners = database_owners(root)
+    found = {}
+    for pid in project_ids:
+        try:
+            path = admin.project_dir(root, pid)
+            database = project_database(root, pid)
+        except (ValueError, OSError):
+            continue
+        if owners.get(database) != [pid]:
+            continue
+        found[pid] = (path, database, context_fingerprint(root, path))
+    return found
+
+
+def enabled(root):
+    """Whether the deployment allows the direct read: false only when deployment.private.json says
+    ``"agents_page_direct_read": false``, the supported fallback for an unsupported bd or dolt (see the module
+    docstring). A deployment file that cannot be read leaves the default, on: the read then fails closed elsewhere."""
+    import admin
+    from pathlib import Path
+    try:
+        return admin.config(Path(root)).get('agents_page_direct_read') is not False
+    except Exception:                       # noqa: BLE001 - no deployment file (a test root): the default
+        return True
+
+
+def dolt_argv(root):
+    """The dolt client's argv, as admin.sql builds it but with json results. The password is NOT here (V3)."""
+    import admin
+    port = str(admin.config(root).get('port') or '')
+    if not port.isdigit():
+        raise ValueError('The deployment port is not a number')
+    return [str(root / 'bin' / 'dolt'), '--host', LOCAL_SERVER_HOST, '--port', port, '--no-tls', '--user', 'root',
+            'sql', '--result-format', 'json']
+
+
+def run_batch(root, sql, timeout=READ_TIMEOUT_SECONDS):
+    """Run ``sql`` (on stdin) with the kit's own credentials (admin.environment: DOLT_CLI_PASSWORD) and parse the
+    tagged answers. Any failure raises DirectReadFailed and nothing of dolt's output or the cause travels with it."""
+    import subprocess
+    from pathlib import Path
+    root = Path(root)
+    failed = False
+    answer = None
+    try:
+        import admin
+        environment = admin.environment(root)
+        # r7 (codexrev 7): the password reaches the client ONLY as DOLT_CLI_PASSWORD (admin.environment also sets
+        # BEADS_DOLT_PASSWORD for bd); any other variable that holds it is dropped.
+        secret = environment.get('DOLT_CLI_PASSWORD')
+        if secret:
+            environment = {key: value for key, value in environment.items()
+                           if key == 'DOLT_CLI_PASSWORD' or value != secret}
+        done = subprocess.run(dolt_argv(root), input=sql, env=environment, cwd=str(root),
+                              capture_output=True, text=True, timeout=timeout)
+        if done.returncode != 0:
+            failed = True
+        else:
+            answer = parse_answer(done.stdout)
+    except Exception:                       # noqa: BLE001 - every cause becomes the same fixed refusal
+        failed = True
+    if failed or answer is None:
+        raise DirectReadFailed() from None
+    return answer
+
+
+# -- the closed_open_items index (design A', ruling R1-R5) -----------------------------------------------------------
+INDEX_NAME = '.agent-page-index.json'
+INDEX_SCHEMA = 3   # r8: the comment guard covers the comment's issue too; an r7 index (schema 2) reads as none
+GUARD_FIELDS = ('cn', 'cx', 'ln', 'lx')
+#: The .standards walk stops here: a register this large is read the slow way.
+STANDARDS_MAX_ENTRIES = 20000
+
+
+def _sha(value):
+    import hashlib
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+def context_fingerprint(root, project):
+    """The host inputs that can change a CLOSED row's judgement outside the tracker (R3): the deployment's operator
+    list (admin.operators, what the endpoint gives every read) and the project's .standards register (names, sizes and
+    modification times, without following links). None for a value that cannot be read: such an index is unusable."""
+    import admin
+    from pathlib import Path
+    out = {}
+    try:
+        out['operators'] = _sha(sorted(str(x) for x in admin.operators(Path(root))))
+    except Exception:                       # noqa: BLE001 - unreadable config: no fingerprint, no direct read
+        out['operators'] = None
+    entries = []
+    base = Path(project) / '.standards'
+    try:
+        if base.is_symlink():
+            raise ValueError('a linked register is not fingerprinted')
+        if base.is_dir():
+            for top, dirs, files in os.walk(base, followlinks=False):
+                for name in sorted(dirs + files):
+                    full = Path(top) / name
+                    st = os.lstat(full)
+                    entries.append([str(full.relative_to(base)), st.st_size, st.st_mtime_ns, st.st_mode])
+                    if len(entries) > STANDARDS_MAX_ENTRIES:
+                        raise ValueError('register too large')
+        out['standards'] = _sha(sorted(entries))
+    except Exception:                       # noqa: BLE001
+        out['standards'] = None
+    return out
+
+
+def read_index(project):
+    """The project's index, or None when it is missing, unreadable, of another schema, or holds a value that would
+    not pass the batch's own validation."""
+    from pathlib import Path
+    path = Path(project) / INDEX_NAME
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        entry = json.loads(path.read_text(encoding='utf-8'))
+        if not isinstance(entry, dict) or entry.get('schema') != INDEX_SCHEMA:
+            return None
+        _name(entry.get('database'))
+        _second(entry.get('t'))
+        _ids(entry.get('closed_open'))
+        guard = entry.get('guard')
+        if not isinstance(guard, dict) or any(type(guard.get(f)) is not int for f in GUARD_FIELDS):
+            return None
+        if not isinstance(entry.get('operators'), str) or not isinstance(entry.get('standards'), str):
+            return None
+        return entry
+    except (OSError, ValueError, TypeError, UnicodeError):
+        return None
+
+
+#: How old T may grow before a direct read rolls the index forward. An older T stays correct (R1 re-judges every
+#: closed row changed since T; the guard must still match); it only widens the re-judged set. Each rewrite is an
+#: fsync'd rename (about 0.1 s), so a read that changed nothing does not rewrite.
+ROLL_SECONDS = 300
+
+
+def index_needs_write(entry, kept, clock_utc):
+    """Whether a direct read must rewrite ``entry``: its kept closed rows changed, or T is ROLL_SECONDS old."""
+    import datetime
+    if sorted(set(kept)) != list(entry.get('closed_open') or []):
+        return True
+    try:
+        then = datetime.datetime.strptime(entry['t'], '%Y-%m-%d %H:%M:%S')
+        now = datetime.datetime.strptime(index_time(clock_utc), '%Y-%m-%d %H:%M:%S')
+    except (KeyError, TypeError, ValueError):
+        return True
+    return (now - then).total_seconds() >= ROLL_SECONDS
+
+
+def write_index(project, entry):
+    """Write the index in one rename (coordination.atomic: a unique, private temporary file per writer)."""
+    from pathlib import Path
+    import coordination
+    coordination.atomic(Path(project) / INDEX_NAME, entry)
+
+
+def index_usable(entry, database, fingerprint):
+    """Whether a direct read may trust ``entry``: the same database (V2) and the same host inputs (R3)."""
+    return (isinstance(entry, dict) and entry.get('database') == database
+            and fingerprint.get('operators') is not None and entry.get('operators') == fingerprint['operators']
+            and fingerprint.get('standards') is not None and entry.get('standards') == fingerprint['standards'])
+
+
+def guard_matches(entry, guard_rows):
+    """R2/R3: the batch's guard over the closed rows' comments and labels equals the index's."""
+    if not isinstance(guard_rows, list) or len(guard_rows) != 1 or not isinstance(guard_rows[0], dict):
+        return False
+    try:
+        return all(int(str(guard_rows[0].get(f))) == entry['guard'][f] for f in GUARD_FIELDS)
+    except (TypeError, ValueError, KeyError):
+        return False

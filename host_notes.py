@@ -234,6 +234,7 @@ def parse(args, attachments):
     parser.add_argument('operation', choices=OPERATIONS)
     parser.add_argument('note', nargs='?')
     parser.add_argument('--to')
+    parser.add_argument('--due-at')
     parser.add_argument('--request-id')
     parser.add_argument('--since')
     parser.add_argument('--timeout', type=float, default=45)
@@ -263,7 +264,15 @@ def parse(args, attachments):
             raise Refusal(422, 'Supply --file with 1..4000 characters of note text')
         if not isinstance(a['to'], str) or not PROJECT.fullmatch(a['to']):
             raise Refusal(422, 'Supply --to PROJECT')
-    elif text is not None or a['to'] is not None:
+        if a['due_at'] is not None:
+            from lane_state import due_moment
+            try:
+                due_moment(a['due_at'])
+            except ValueError as error:
+                raise Refusal(422, str(error)) from None
+    elif text is not None or a['to'] is not None or a['due_at'] is not None:
+        if a['due_at'] is not None:
+            raise Refusal(422, 'Only send and reply take --due-at')
         raise Refusal(422, 'Only send and reply take --to and --file')
     if (op in ('reply', 'noted')) != (a['note'] is not None) or (a['note'] and not NOTE.fullmatch(a['note'])):
         raise Refusal(422, 'Reply and noted name one cnote id')
@@ -272,7 +281,8 @@ def parse(args, attachments):
     if a['since'] is not None and (not isinstance(a['since'], str) or len(a['since']) > 200):
         raise Refusal(422, 'Supply the returned fingerprint as --since')
     return {'operation': op, 'note': a['note'], 'to': a['to'], 'request_id': a['request_id'],
-            'since': a['since'], 'timeout': a['timeout'], 'offset': a['offset'], 'limit': a['limit'], 'text': text}
+            'since': a['since'], 'timeout': a['timeout'], 'offset': a['offset'], 'limit': a['limit'], 'text': text,
+            **({'due_at': a['due_at']} if a['due_at'] is not None else {})}
 
 
 def unique(pairs):
@@ -356,6 +366,7 @@ def state_change(service, *, audit=False, web=False):
             raise
     durable_keys = ('coordinator_notes', 'host_note_requests')
     before = {k: copy.deepcopy(service.state.get(k)) for k in durable_keys + (('audit',) if audit else ())}
+    unsaved_before = service.store.unsaved_since
     manager.local.depth = depth + 1
     try:
         yield
@@ -370,6 +381,7 @@ def state_change(service, *, audit=False, web=False):
             for k, value in before.items():
                 if value is None: service.state.pop(k, None)
                 else: service.state[k] = value
+            service.store.unsaved_since = unsaved_before
         if web and isinstance(error, Refusal) and error.status == 503:
             raise http_unavailable(error) from None
         raise
@@ -486,13 +498,14 @@ class Manager:
             raise Refusal(422, 'Invalid host notes request')
         payload = request['payload']
         expected = {'operation', 'note', 'to', 'request_id', 'since', 'timeout', 'offset', 'limit', 'text'}
-        if not isinstance(payload, dict) or set(payload) != expected or payload.get('operation') not in OPERATIONS:
+        if (not isinstance(payload, dict) or not expected <= set(payload) <= expected | {'due_at'}
+                or payload.get('operation') not in OPERATIONS):
             raise Refusal(422, 'Invalid host notes operation')
         # Validate again on the authenticated side, not merely in the CLI/parser.
         argv = [payload['operation']]
         if payload['note'] is not None: argv += [payload['note']]
-        for field in ('to', 'request_id', 'since', 'timeout', 'offset', 'limit'):
-            if payload[field] is not None: argv += ['--' + field.replace('_', '-'), str(payload[field])]
+        for field in ('to', 'request_id', 'since', 'timeout', 'offset', 'limit', 'due_at'):
+            if payload.get(field) is not None: argv += ['--' + field.replace('_', '-'), str(payload[field])]
         attachments = {}
         if payload['text'] is not None:
             attachments['0'] = {'flag': '--file', 'text': payload['text']}; argv += ['@attachment:0']
@@ -522,6 +535,7 @@ class Manager:
         if request['payload']['operation'] in ('send', 'reply'):
             with locked(self.root), self.service.store.lock:
                 authorize(self.root, request)
+                self.service.store.refresh_authority(reload=True)
                 retention_now = self.request_time()
                 replay = self.request_key(request) in self.request_history(retention_now)
             # Like the web route, tracker I/O holds neither enrollment nor web-state locks.
@@ -530,6 +544,8 @@ class Manager:
                 paired = self.pairing(request['project'], request['payload']['to'])
         with locked(self.root), self.service.store.lock:
             authorize(self.root, request)
+            # Each host pass is a request boundary, including after a store repair.
+            self.service.store.refresh_authority(reload=True)
             with state_change(self.service, audit=request['payload']['operation'] in ('send', 'reply', 'noted')):
                 return self.effect(request, paired=paired, retention_now=retention_now)
 
@@ -563,7 +579,8 @@ class Manager:
                            and note.get('settled') is not None)
             else:
                 matches = (note['from']['project'] == project and note['to']['project'] == p['to']
-                           and note['text'] == p['text'] and note.get('reply_to') == p['note'])
+                           and note['text'] == p['text'] and note.get('reply_to') == p['note']
+                           and note.get('due_at') == p.get('due_at'))
             if not matches: raise Refusal(503, UNAVAILABLE)
             self.save_history(journal)
             return {'note': copy.deepcopy(note), 'reconciled': True}
@@ -581,7 +598,8 @@ class Manager:
                 raise Refusal(503, 'Coordinator inbox is full; nothing was accepted')
             self.service.note_admit(project, p['to'])
             note, _ = self.service.write_note(identity, project, p['to'], p['text'], p['note'], True,
-                                               'No permitted coordinator note address', persist=False)
+                                               'No permitted coordinator note address', persist=False,
+                                               due_at=p.get('due_at'))
             receiver = self.active(p['to'])
             note['delivery'] = {'accepted_at': note['created_at'], 'receiver_enrolled': receiver}
             if not receiver: note['delivery']['warning'] = 'No receiver enrolled; accepted does not mean read'

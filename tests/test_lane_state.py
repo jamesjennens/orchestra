@@ -316,6 +316,49 @@ class WriterTests(unittest.TestCase):
         self.assertEqual(lane_state.newest(data[0]['comments'], TASK)[1]['state'], 'waiting-on-coordinator')
 
 
+class DeferralWriteSwitchTests(unittest.TestCase):
+    def setUp(self):
+        from datetime import timedelta
+        self.now = datetime(2026, 11, 4, 12, tzinfo=timezone.utc)
+        self.lane = dict(schema_version=1, task=TASK, state='working',
+                         not_before=(self.now + timedelta(hours=1)).isoformat())
+        self.data = rows()
+        self.store = Writes(self.data)
+
+    def save(self, payload, enabled=False):
+        options = {'defer_writes': True} if enabled else {}
+        return b.save_checkpoint(self.data, PROJECT, TASK, payload, 'alice/session',
+                                 self.store.run, now=self.now, **options)
+
+    def test_deferral_reason_is_refused_before_any_checkpoint_write_when_disabled(self):
+        payload = checkpoint(self.data, lane_state=dict(self.lane, defer_reason='Build window.'))
+        with self.assertRaisesRegex(ValueError, 'lane_state_defer_writes is off'):
+            self.save(payload)
+        self.assertEqual([], self.store.calls)
+        legacy = self.save(checkpoint(self.data, lane_state=self.lane))
+        self.assertFalse(legacy['lane_state']['reconciled'])
+
+    def test_stored_deferral_reads_and_exact_retry_reconciles_after_off(self):
+        payload = checkpoint(self.data, lane_state=dict(self.lane, defer_reason='Build window.'))
+        first = self.save(payload, enabled=True)
+        retry = self.save(payload)
+        self.assertEqual(first['lane_state']['comment_id'], retry['lane_state']['comment_id'])
+        self.assertTrue(retry['lane_state']['reconciled'])
+        self.assertEqual('Build window.', lane_state.newest(self.data[0]['comments'], TASK)[1]['defer_reason'])
+        self.assertEqual(2, len(self.store.calls))
+
+    def test_off_retry_does_not_complete_a_missing_deferral_record(self):
+        payload = checkpoint(self.data, lane_state=dict(self.lane, defer_reason='Build window.'))
+        self.save(payload, enabled=True)
+        self.data[0]['comments'].pop()
+        with self.assertRaisesRegex(ValueError, 'lane_state_defer_writes is off'):
+            self.save(payload)
+        self.assertEqual(2, len(self.store.calls))
+        completed = self.save(payload, enabled=True)
+        self.assertTrue(completed['reconciled'])
+        self.assertFalse(completed['lane_state']['reconciled'])
+
+
 class CheckpointStalenessTests(unittest.TestCase):
     """A declared wait state is part of its checkpoint, not activity written after it.
 

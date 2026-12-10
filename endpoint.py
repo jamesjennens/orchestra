@@ -77,9 +77,10 @@ def owner_loader(path,rule):
     return load
 
 
-def comment_contact_authority(root, path, operators, authority_config=None):
-    """A lazy, per-read current membership/operator view for comment attention."""
-    cached = {}
+def comment_contact_authority(root, path, operators, authority_config=None, state=None):
+    """A lazy, per-read current membership/operator view for comment attention. ``state``: the authority document the
+    caller already parsed for this read (kittrial-5bb.592 r5), used instead of reading it again."""
+    cached = {} if state is None else {'state': state}
     def ownership():
         if 'owners' not in cached:
             try:
@@ -841,7 +842,7 @@ def reserved_actors(root,path,rows=False,own=()):
         names['authors']=sorted(tracker_actors(root,path,None if rows is True else rows,own))
     return names
 
-def assignee_identities(root,path,authority_config=None,web_state=True):
+def assignee_identities(root,path,authority_config=None,web_state=True,state=None):
     """Read the identities available for display labels and operator reports.
 
     ``{'entries': [{'actor', 'name', 'kind'}, ...], 'complete': bool}``. The project's
@@ -855,8 +856,10 @@ def assignee_identities(root,path,authority_config=None,web_state=True):
         registry=read_registry(path)
     except (ValueError,OSError):
         registry=None
-    state=None
-    if web_state:
+    # ``state``: the authority document the caller already parsed for this read (kittrial-5bb.592 r5).
+    if not web_state:
+        state=None
+    elif state is None:
         store=authority_config.store if authority_config is not None else (root/'http-state.json')
         try:
             import http_authority
@@ -895,14 +898,14 @@ def _assignee_identity_entries(project, registry, state, *, include_ineligible=F
                             'name':credential.get('name'),'kind':'worker'})
     return entries
 
-def assignee_display_names(root,path,authority_config=None):
+def assignee_display_names(root,path,authority_config=None,state=None):
     """``{actor id: display name}`` for LABELS only (kittrial-5bb.333).
 
     Actor -> name. It is used to render ``NAME (ACTOR id)`` now that an assignment stores
     the actor id; it is never consulted for an ownership, claim or move decision. No
     tracker read: the identities come from the registry and the live authority document.
     """
-    found=assignee_identities(root,path,authority_config)
+    found=assignee_identities(root,path,authority_config,state=state)
     return {entry['actor']:entry['name'] for entry in found['entries']
             if isinstance(entry.get('actor'),str) and entry.get('actor')
             and isinstance(entry.get('name'),str) and entry.get('name')}
@@ -1771,19 +1774,26 @@ def find_read(root, path, name, request, key_projects=None, key_principal=None):
         return {'returncode': 0, 'stdout': output, 'stderr': warning_text(warnings)}
 
 
-def execute(root,request,authority_config=None,require_authority=False,key_projects=None,key_principal=None,frame=None):
+def execute(root,request,authority_config=None,require_authority=False,key_projects=None,key_principal=None,frame=None,rows=None,authority_state=None):
     key_project_refusal(request,key_projects)
+    # ``rows`` and ``authority_state`` (kittrial-5bb.592 r5, the Agents page's direct read) are Python-only arguments of
+    # this one path, after its gate: main's stdin loop never passes them and a request's own fields never become them.
     # kittrial-5bb.454 (the trust boundary): an HTTP-shaped actor, or a look-alike, is refused on every action of a
     # host route before any action is answered, so no native row a host route writes carries one.
     refuse_http_actor(request.get('actor') if isinstance(request,dict) else None,authority_config is not None)
     import interface_lock
     try:
-        return _execute(root,request,authority_config,require_authority,key_projects,key_principal,frame)
+        return _execute(root,request,authority_config,require_authority,key_projects,key_principal,frame,
+                        rows=rows,authority_state=authority_state)
     except interface_lock.Busy as error:
         return {'returncode':2,'stdout':'','stderr':str(error)+'\n','records_status':503}
 
 
-def _execute(root,request,authority_config=None,require_authority=False,key_projects=None,key_principal=None,frame=None):
+def _execute(root,request,authority_config=None,require_authority=False,key_projects=None,key_principal=None,frame=None,
+             rows=None,authority_state=None):
+    # kittrial-5bb.592 r5: rows the caller holds answer the `work` read only (the Agents page's direct read).
+    if rows is not None and not (isinstance(request,dict) and request.get('action')=='work'):
+        raise ValueError('Rows are given only to the work read')
     if isinstance(request,dict) and request.get('action')=='delivery':
         from review_workflow import DELIVERY_SSH_ONLY_HTTP
         raise ValueError(DELIVERY_SSH_ONLY_HTTP)
@@ -1916,6 +1926,10 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         if not isinstance(args,list) or any(not isinstance(x,str) or '\0' in x for x in args):raise ValueError('Expected argument list')
         run_warnings=[]
         def run(argv):
+            if rows is not None:
+                # kittrial-5bb.592 r5: the direct read holds its rows; a step that would read bd refuses, and the caller
+                # reads this project the work path's way instead.
+                raise ValueError('The direct read holds no native state')
             stdout,warnings=native.split(native.run(native.argv(root,path,actor,argv),environment(root)))
             if warnings:run_warnings.append(warnings)
             return stdout
@@ -1991,14 +2005,23 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         def work_effect():
             read_context = {}
             if action in ('work', 'wait', 'waiting') and args[:1] != ['summary']:
+                read_context['comment_authority'] = comment_contact_authority(root,path,operators,authority_config,
+                                                                              state=authority_state)
+                store = authority_config.store if authority_config is not None else (root / 'http-state.json')
+                try:
+                    import http_authority
+                    # kittrial-5bb.592: a document the caller already parsed (the direct read's) is the read's state
+                    # and is not read again; every other read takes the current state from the store.
+                    read_context['authority_state'] = authority_state if authority_state is not None else http_authority.read_state(store)
+                except (OSError, ValueError, http_authority.AuthorityDenied):
+                    read_context['authority_state'] = None
+                read_context['attention_service'] = authority_config is not None and (
+                    require_authority or (action == 'work' and '--wake-candidates' in args))
+                if action == 'work' and read_context['attention_service'] and 'attention_now' in request:
+                    from lane_state import due_moment
+                    read_context['attention_now'] = due_moment(request['attention_now'], 'attention_now')
+            if action == 'review':
                 read_context['comment_authority'] = comment_contact_authority(root,path,operators,authority_config)
-                if (action == 'wait' and '--coordinator' in args) or (action == 'work' and args[:1] == ['lanes']) or action == 'waiting':
-                    store = authority_config.store if authority_config is not None else (root / 'http-state.json')
-                    try:
-                        import http_authority
-                        read_context['authority_state'] = http_authority.read_state(store)
-                    except Exception:
-                        read_context['authority_state'] = None
             if action=='review' and authority_config is not None:
                 try:
                     import http_authority
@@ -2029,13 +2052,17 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                                 owners=owners,
                                 verified_web_authority=verified_web_authority(request,authority_config,CAP_APPROVE,name),
                                 lanes_scope=lanes_scope,
-                                identity_names=assignee_display_names(root,path,authority_config),
+                                identity_names=assignee_display_names(root,path,authority_config,state=authority_state),
+                                # Only the direct read passes rows: every other read's call is as it was.
+                                **({'rows':rows} if rows is not None else {}),
                                 **read_context)
             # A handoff request and a decline are recorded in the kit's handoff journal and move
             # nothing in bd, so the runner saw no write; they are writes all the same (review
             # of kittrial-5bb.97). One that was already recorded (`reconciled`) wrote nothing.
             if action=='handoff' and len(args)==2 and isinstance(result,dict) and result.get('reconciled') is False:runner.wrote=True
-            return {'returncode':0,'stdout':json.dumps(result,ensure_ascii=False,indent=2)+'\n','stderr':warning_text(run_warnings)}
+            # The direct read's caller parses the answer at once: compact (the C encoder), not indented (0.3 s a page).
+            return {'returncode':0,'stdout':json.dumps(result,ensure_ascii=False,indent=None if rows is not None else 2)+'\n',
+                    'stderr':warning_text(run_warnings)}
         with held_coordination_lock(path,shared=coordination_lock_shared(request,action,args)):
             return guarded_write(root,request,journal_path(path),work_effect,
                                authority_config=authority_config,

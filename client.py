@@ -2000,7 +2000,7 @@ _COMMAND_HELP_USAGE = {
     'find': 'find PHRASE [--kind KIND]... [--task TASK] [--state open|all] [--limit 1..20] '
             '[--author ACTOR|me] [--since DATE] [--until DATE] [--task-prefix PREFIX] '
             '[--item-kind KIND] [--cursor TOKEN] [--json]',
-    'work': 'work [--mine | --owner ACTOR] [--state STATE] [--claimable] [--limit N] [--offset N] '
+    'work': 'work [--mine | --owner ACTOR] [--state STATE] [--claimable] [--limit N | --whole] [--offset N] '
             '[--handoff-limit N] [--handoff-offset N] [--ref-limit N] [--ref-offset N] [--json]'
             ' | work lanes [--idle-minutes N] [--limit N] [--offset N] [--json]'
                 ' | work summary TASK [TASK ...] [--json]',

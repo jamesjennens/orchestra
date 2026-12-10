@@ -113,10 +113,11 @@ class CoordinatorGrantIssuerTests(IssuerCase):
     def test_the_pure_function_adds_nothing_for_a_demoted_issuer(self):
         state = self.service.state
         issuer = state['users'][self.ids['cora']]
-        caps = http_authority.credential_capabilities(state, self.credential(), issuer, self.project)
+        clocks = dict(now=self.service._expiry_now(), raw_now=self.service._raw_now())
+        caps = http_authority.credential_capabilities(state, self.credential(), issuer, self.project, **clocks)
         self.assertIn('coordinate', caps)
         self.demote_olive()
-        caps = http_authority.credential_capabilities(state, self.credential(), issuer, self.project)
+        caps = http_authority.credential_capabilities(state, self.credential(), issuer, self.project, **clocks)
         self.assertNotIn('coordinate', caps)
         self.assertNotIn('reviews.approve', caps)
 
@@ -176,7 +177,8 @@ class ReleaseGrantIssuerTests(IssuerCase):
 
     def release_caps(self):
         return http_authority.credential_capabilities(
-            self.service.state, self.credential(), self.service.state['users'][self.ids['cora']], self.project)
+            self.service.state, self.credential(), self.service.state['users'][self.ids['cora']], self.project,
+            now=self.service._expiry_now(), raw_now=self.service._raw_now())
 
     def test_the_release_grant_works_while_its_issuer_owns_the_project(self):
         self.assertIn('release', self.release_caps())
