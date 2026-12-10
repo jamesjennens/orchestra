@@ -14703,9 +14703,64 @@ class ApiHandler(BaseHTTPRequestHandler):
                             serialize=False, canonical=True,
                             audit_metadata={'task': ctx.params['tid']})
 
+    def _ops_grant_admin_actors(self, project_id):
+        """Grant-comment authors that count (PLAN-678-r7 7.1; Q-R2-1 = kittrial-yncq Q1). An author counts only
+        while it holds PM standing NOW (lanefile/pm_standing.py), read from the server's own state. Any read error
+        counts nobody (fail closed), so the writer is not admitted."""
+        from lanefile import pm_standing
+
+        def items_of(project):
+            try:
+                return {i['key']: i for i in self.backend.reference_links(project).get('items') or []
+                        if isinstance(i, dict) and isinstance(i.get('key'), str)}
+            except HttpError:
+                return {}
+        try:
+            live = pm_standing.live_program_of(project_id, items_of, self.service.standing_people)
+            memberships, users = self.service.standing_people({project_id} | set(live))
+            return pm_standing.StandingAuthors(users=users, memberships=memberships, project_id=project_id,
+                                               live_programs=live)
+        except Exception:  # fail closed: an unreadable state admits no grant author
+            return frozenset()
+
+    def _ops_task_for(self, project_id):
+        """The project's standing ops task id (PLAN-678-r7 7.1). Deployment configuration: the PM creates it and
+        the deploy record names it. Until configured there is none, so nothing is admitted."""
+        return None
+
+    def _ops_writer_admitted(self, ctx, project_id, task_id):
+        """True only for a credential (or session) whose identity tuple holds an active grant on the configured
+        ops task, in its own project. Every failure answers False, which keeps CAP_TASKS (fail closed)."""
+        from lanefile.grants import grant_active
+        principal = ctx.principal
+        if principal.via not in ('credential', 'session'):
+            return False
+        # An agent credential has no project of its own (its reach is the agent's project list, checked by
+        # _project); a credential that names a different project is refused here.
+        if principal.via == 'credential' and principal.credential_project not in (None, project_id):
+            return False
+        if self._ops_task_for(project_id) != task_id:
+            return False
+        try:
+            row = self.backend.get_task(project_id, task_id)
+        except HttpError:
+            return False
+        comments = [{'body': c.get('text') or '', 'author': c.get('author'), 'native_order': position}
+                    for position, c in enumerate(row.get('comments') or []) if isinstance(c, dict)]
+        who = {'via': principal.via, 'user_id': principal.user_id,
+               'agent_id': principal.agent_id if principal.via == 'credential' else None}
+        try:
+            return grant_active(comments, who, self._ops_grant_admin_actors(project_id))
+        except ValueError:
+            return False
+
     @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/tasks/(?P<tid>' + ID + r')/comments')
     def tasks_comment(self, ctx):
-        self._project(ctx, CAP_TASKS)
+        # PLAN-678-r7 7.1 (r7 MUST 3): an already-granted writer comments on the ops task ONLY, without
+        # project-wide CAP_TASKS. Every other request, and every other task, keeps CAP_TASKS.
+        tid_param, pid_param = ctx.params['tid'], ctx.params['pid']
+        capability = CAP_READ if self._ops_writer_admitted(ctx, pid_param, tid_param) else CAP_TASKS
+        self._project(ctx, capability)
         payload = dict(ctx.payload or {})
         refuse_unknown_fields(payload, ('text',), 'A task comment')
         text = payload.get('text')
@@ -14733,7 +14788,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         def comment():
             result = self.backend.invoke('tasks.comment', ctx.principal, pid, payload,
                                          ctx.idempotency_key, target=ctx.route_target,
-                                         authorize=ctx.authorize, capability=CAP_TASKS)
+                                         authorize=ctx.authorize, capability=capability)
             if isinstance(result, list) and len(result) == 1:
                 result = result[0]
             # Do not invent identity or time, or echo an arbitrary backend object.
@@ -14742,7 +14797,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             public = {'comment': {k: result[k] for k in ('id', 'issue_id', 'author', 'text', 'created_at') if k in result}}
             return public, public
         return self._mutate(ctx, 'tasks.comment', pid, comment, status=201,
-                            capability=CAP_TASKS, serialize=False, canonical=True,
+                            capability=capability, serialize=False, canonical=True,
                             audit_metadata={'task': tid, 'text_bytes': text_bytes})
 
     @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/tasks')

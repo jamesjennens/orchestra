@@ -5689,6 +5689,18 @@ class Service:
         with self.store.lock:
             return program_links.link_people(self.state, project_ids)
 
+    def standing_people(self, project_ids):
+        """``(memberships, users)`` for the PM-standing rule (lanefile/pm_standing.py, Q-R2-1): as
+        ``program_link_people`` plus each account's ``superuser`` flag, read in one lock. Nothing else about anyone."""
+        import program_links
+        with self.store.lock:
+            memberships, users = program_links.link_people(self.state, project_ids)
+            everyone = self.state.get('users') if isinstance(self.state.get('users'), dict) else {}
+            for uid, entry in users.items():
+                account = everyone.get(uid)
+                entry['superuser'] = isinstance(account, dict) and account.get('superuser') is True
+            return memberships, users
+
     def _may_coordinate(self, project_id, agent):
         """Whether the agent's account holds the coordinator's capabilities in the project now."""
         owner = self.state['users'].get(agent.get('owner')) or {}
