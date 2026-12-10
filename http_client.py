@@ -292,21 +292,33 @@ class Client:
     def list_accounts(self):
         return self.request('GET', '/v1/accounts')['items']
 
-    def change_password(self, user_id, new_password, current_password=None, key=None):
+    def change_password(self, user_id, new_password, current_password=None, key=None, preview=False):
+        body = {'new_password': new_password, 'current_password': current_password}
+        if preview:
+            body['preview'] = preview
         return self.request('POST', '/v1/accounts/%s/password' % quote(user_id, safe=''),
-                            {'new_password': new_password,
-                             'current_password': current_password}, key=key)
+                            body, key=key)
 
-    def issue_reset(self, user_id, key=None):
-        return self.request('POST', '/v1/accounts/%s/reset' % quote(user_id, safe=''), key=key)
+    def issue_reset(self, user_id, key=None, revoke_agent_credentials_on_account_change=None):
+        path = '/v1/accounts/%s/reset' % quote(user_id, safe='')
+        if revoke_agent_credentials_on_account_change is None:
+            return self.request('POST', path, key=key)
+        return self.request('POST', path,
+                            {'revoke_agent_credentials_on_account_change':
+                             revoke_agent_credentials_on_account_change}, key=key)
 
-    def redeem_reset(self, identifier, reset_value, new_password):
-        return self.request('POST', '/v1/accounts/reset/redeem',
-                            {'identifier': identifier, 'reset_value': reset_value,
-                             'new_password': new_password}, anonymous=True)
+    def redeem_reset(self, identifier, reset_value, new_password, preview=False):
+        body = {'identifier': identifier, 'reset_value': reset_value,
+                'new_password': new_password}
+        if preview:
+            body['preview'] = preview
+        return self.request('POST', '/v1/accounts/reset/redeem', body, anonymous=True)
 
-    def disable_account(self, user_id, key=None):
-        return self.request('POST', '/v1/accounts/%s/disable' % quote(user_id, safe=''), key=key)
+    def disable_account(self, user_id, key=None, preview=False):
+        path = '/v1/accounts/%s/disable' % quote(user_id, safe='')
+        if not preview:
+            return self.request('POST', path, key=key)
+        return self.request('POST', path, {'preview': preview}, key=key)
 
     # -- projects and membership ----------------------------------------------
     def create_project(self, name, project_id=None, key=None):

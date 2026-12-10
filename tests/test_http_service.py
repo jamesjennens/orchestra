@@ -17,10 +17,12 @@ import sys
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+import http_auth
 from http_auth import Service, Store
 from http_service import MAX_BODY_BYTES, InProcessBackend, create_server, service_identity
 
@@ -455,6 +457,165 @@ class HttpContractCase(ServerHarness):
         foreign = self.request('GET', '/v1/projects/%s/tasks?limit=2&cursor=%s'
                                % (project, first['next_cursor']), token=admin)
         self.assertEqual(409, foreign.status)
+
+    def test_reset_choice_is_superuser_only_and_replay_never_returns_secret(self):
+        admin = self.admin_token()
+        alex_id = self.create_account(admin, 'alex', 'alex-password-1')
+        alex = self.login('alex', 'alex-password-1')[0]
+        for target in (alex_id, self.admin_user['id']):
+            for choice in (False, True):
+                with self.subTest(target=target, choice=choice):
+                    refused = self.request(
+                        'POST', '/v1/accounts/%s/reset' % target,
+                        {'revoke_agent_credentials_on_account_change': choice}, token=alex)
+                    self.assertEqual(403, refused.status, refused.data)
+                    self.assertNotIn('reset_value', refused.data)
+        ordinary_principal = self.service.authenticate(alex)
+        for choice in (False, True):
+            with self.subTest(service=True, choice=choice):
+                with self.assertRaises(http_auth.HttpError) as refused:
+                    self.service.issue_reset(
+                        ordinary_principal, alex_id,
+                        revoke_agent_credentials_on_account_change=choice)
+                self.assertEqual(403, refused.exception.status)
+        self.assertEqual([], [record for record in self.store.state['reset_tokens'].values()
+                              if record['user_id'] == alex_id])
+
+        body = {'revoke_agent_credentials_on_account_change': True}
+        issued = self.request('POST', '/v1/accounts/%s/reset' % alex_id, body,
+                              token=admin, key='reset-choice-replay')
+        self.assertEqual(201, issued.status, issued.data)
+        secret = issued.data['reset_value']
+        self.assertTrue(secret)
+        self.assertIs(issued.data['revoke_agent_credentials_on_account_change'], True)
+        record = self.store.state['reset_tokens'][http_auth.token_hash(secret)]
+        self.assertIs(record['revoke_agent_credentials_on_account_change'], True)
+
+        replay = self.request('POST', '/v1/accounts/%s/reset' % alex_id, body,
+                              token=admin, key='reset-choice-replay')
+        self.assertEqual(200, replay.status, replay.data)
+        self.assertNotIn('reset_value', replay.data)
+        self.assertIs(replay.data['reset_value_available'], False)
+        self.assertNotIn(secret, replay.body.decode('utf-8'))
+        self.assertIs(replay.data['revoke_agent_credentials_on_account_change'], True)
+        self.assertEqual(1, len([item for item in self.store.state['reset_tokens'].values()
+                                 if item['user_id'] == alex_id]))
+        ordinary_replay = self.request('POST', '/v1/accounts/%s/reset' % alex_id, body,
+                                       token=alex, key='reset-choice-replay')
+        self.assertEqual(403, ordinary_replay.status, ordinary_replay.data)
+        self.assertNotIn(secret, ordinary_replay.body.decode('utf-8'))
+
+    def test_password_and_disable_previews_refresh_final_authority(self):
+        admin = self.admin_token()
+        alex_id = self.create_account(admin, 'alex', 'alex-password-1')
+        alex = self.login('alex', 'alex-password-1')[0]
+        password_before = self.store.state['users'][alex_id]['password']
+        for current in ('wrong-password', None):
+            with self.subTest(current=current):
+                body = {'new_password': 'new-password-1', 'preview': True}
+                if current is not None:
+                    body['current_password'] = current
+                refused = self.request('POST', '/v1/accounts/%s/password' % alex_id,
+                                       body, token=alex)
+                self.assertEqual(403, refused.status, refused.data)
+                self.assertEqual('Current password is incorrect', refused.data['error']['message'])
+                self.assertEqual(password_before, self.store.state['users'][alex_id]['password'])
+        preview = self.request('POST', '/v1/accounts/%s/password' % alex_id,
+                               {'current_password': 'alex-password-1',
+                                'new_password': 'new-password-1', 'preview': True}, token=alex)
+        self.assertEqual(200, preview.status, preview.data)
+        self.assertIs(preview.data['preview'], True)
+        self.assertEqual([], preview.data['agent_credentials'])
+        self.assertEqual(password_before, self.store.state['users'][alex_id]['password'])
+        admin_preview = self.request('POST', '/v1/accounts/%s/password' % alex_id,
+                                     {'new_password': 'admin-preview-password', 'preview': True},
+                                     token=admin)
+        self.assertEqual(200, admin_preview.status, admin_preview.data)
+        self.assertEqual(password_before, self.store.state['users'][alex_id]['password'])
+
+        password_id = self.create_account(admin, 'password-revoked', 'password-revoked-1')
+        password_token = self.login('password-revoked', 'password-revoked-1')[0]
+        real_refresh = self.service._refresh_authority
+
+        def revoke_password_session(principal, *args, **kwargs):
+            if principal.via == 'session' and principal.user_id == password_id:
+                self.service.state['sessions'][principal.session_hash]['revoked'] = True
+            return real_refresh(principal, *args, **kwargs)
+
+        with mock.patch.object(self.service, '_refresh_authority', side_effect=revoke_password_session):
+            refused = self.request('POST', '/v1/accounts/%s/password' % password_id,
+                                   {'current_password': 'password-revoked-1',
+                                    'new_password': 'never-set-password', 'preview': True},
+                                   token=password_token)
+        self.assertEqual(401, refused.status, refused.data)
+        self.assertTrue(http_auth.verify_password(
+            self.store.state['users'][password_id]['password'], 'password-revoked-1'))
+
+        disable_id = self.create_account(admin, 'disable-revoked', 'disable-revoked-1')
+        disable_token = self.login('disable-revoked', 'disable-revoked-1')[0]
+
+        def revoke_disable_session(principal, *args, **kwargs):
+            if principal.via == 'session' and principal.user_id == disable_id:
+                self.service.state['sessions'][principal.session_hash]['revoked'] = True
+            return real_refresh(principal, *args, **kwargs)
+
+        with mock.patch.object(self.service, '_refresh_authority', side_effect=revoke_disable_session):
+            refused = self.request('POST', '/v1/accounts/%s/disable' % disable_id,
+                                   {'preview': True}, token=disable_token)
+        self.assertEqual(401, refused.status, refused.data)
+        self.assertFalse(self.store.state['users'][disable_id]['disabled'])
+        disable_preview = self.request('POST', '/v1/accounts/%s/disable' % disable_id,
+                                       {'preview': True}, token=admin)
+        self.assertEqual(200, disable_preview.status, disable_preview.data)
+        self.assertFalse(self.store.state['users'][disable_id]['disabled'])
+
+        project = self.create_project(alex, 'Alpha')
+        final_owner = self.request('POST', '/v1/accounts/%s/disable' % alex_id,
+                                   {'preview': True}, token=admin)
+        self.assertEqual(409, final_owner.status, final_owner.data)
+        self.assertEqual(project, final_owner.data['error']['detail']['project'])
+        self.assertFalse(self.store.state['users'][alex_id]['disabled'])
+        superuser = self.request('POST', '/v1/accounts/%s/disable' % self.admin_user['id'],
+                                 {'preview': True}, token=admin)
+        self.assertEqual(409, superuser.status, superuser.data)
+        self.assertFalse(self.store.state['users'][self.admin_user['id']]['disabled'])
+
+    def test_other_user_and_credential_principal_cannot_preview(self):
+        admin = self.admin_token()
+        alex_id = self.create_account(admin, 'alex', 'alex-password-1')
+        self.create_account(admin, 'blair', 'blair-password-1')
+        alex = self.login('alex', 'alex-password-1')[0]
+        blair = self.login('blair', 'blair-password-1')[0]
+        made = self.request('POST', '/v1/agents',
+                            {'name': 'Preview authority', 'projects': [], 'scopes': ['read']},
+                            token=alex)
+        self.assertEqual(201, made.status, made.data)
+        credential = made.data['credential']['secret']
+        cid = made.data['credential']['id']
+        password_before = self.store.state['users'][alex_id]['password']
+        password_body = {'current_password': 'alex-password-1',
+                         'new_password': 'new-password-1', 'preview': True}
+        for label, token, expected in (('other-user', blair, 404),
+                                       ('credential', credential, 403)):
+            for operation, path, body in (
+                    ('password', '/v1/accounts/%s/password' % alex_id, password_body),
+                    ('disable', '/v1/accounts/%s/disable' % alex_id, {'preview': True})):
+                with self.subTest(principal=label, operation=operation):
+                    refused = self.request('POST', path, body, token=token)
+                    self.assertEqual(expected, refused.status, refused.data)
+                    self.assertNotIn('agent_credentials', refused.data)
+                    self.assertEqual(password_before, self.store.state['users'][alex_id]['password'])
+                    self.assertFalse(self.store.state['users'][alex_id]['disabled'])
+                    self.assertFalse(self.store.state['credentials'][cid]['revoked'])
+        own_password = self.request('POST', '/v1/accounts/%s/password' % alex_id,
+                                    password_body, token=alex)
+        self.assertEqual(200, own_password.status, own_password.data)
+        own_disable = self.request('POST', '/v1/accounts/%s/disable' % alex_id,
+                                   {'preview': True}, token=alex)
+        self.assertEqual(200, own_disable.status, own_disable.data)
+        self.assertEqual(password_before, self.store.state['users'][alex_id]['password'])
+        self.assertFalse(self.store.state['users'][alex_id]['disabled'])
+
 
 class SmallBodyCase(ServerHarness):
     max_body = 1024

@@ -346,6 +346,65 @@ class AgentCredentialPolicyAdminHttp(agents.AgentHarness):
                 self.assertEqual(403, self.request('PATCH', POLICY_PATH, changed, token=actor).status)
                 self.assertEqual(saved, self.service.state['agent_credential_policy'])
 
+    def test_legacy_launch_policy_shape_drives_account_change_choice(self):
+        self.tick = [self.store.now()]
+        self.store.clock = lambda: self.tick[0]
+        admin = self.admin_token()
+        field = 'revoke_agent_credentials_on_account_change'
+
+        def select(revoke):
+            self.service.state['agent_credential_policy'] = dict(
+                schema_version=1, profile='home', saved_from='legacy-launch',
+                agent_credential_days=90, agent_credential_warning_days=14,
+                agent_credential_urgent_days=3, agent_credential_extend_all=True,
+                revoke_agent_credentials_on_account_change=revoke)
+            self.store.save()
+
+        select(False)
+        self.assertIs(False, self.service.agent_credential_policy()[field])
+        keep_user = self.create_account(admin, 'legacy-launch-keep', 'legacy-launch-password-1')
+        keep_agent = self.create_agent(admin, owner=keep_user, name='Legacy launch keep', scopes=['read'])
+        self.assertEqual(201, keep_agent.status, keep_agent.data)
+        keep_credential = keep_agent.data['credential']['id']
+        kept = self.request('POST', '/v1/accounts/%s/password' % keep_user,
+                            {'new_password': 'legacy-launch-password-2'}, token=admin)
+        self.assertEqual(200, kept.status, kept.data)
+        self.assertFalse(self.service.state['credentials'][keep_credential]['revoked'])
+        select(True)
+        revoke_user = self.create_account(admin, 'legacy-launch-revoke', 'legacy-launch-password-1')
+        revoke_agent = self.create_agent(admin, owner=revoke_user, name='Legacy launch revoke', scopes=['read'])
+        self.assertEqual(201, revoke_agent.status, revoke_agent.data)
+        revoke_credential = revoke_agent.data['credential']['id']
+        revoked = self.request('POST', '/v1/accounts/%s/password' % revoke_user,
+                               {'new_password': 'legacy-launch-password-2'}, token=admin)
+        self.assertEqual(200, revoked.status, revoked.data)
+        self.assertTrue(self.service.state['credentials'][revoke_credential]['revoked'])
+
+    def test_office_policy_refuses_keep_and_normalizes_stored_legacy_choice(self):
+        self.tick = [self.store.now()]
+        self.store.clock = lambda: self.tick[0]
+        admin = self.service.authenticate(self.admin_token())
+        field = 'revoke_agent_credentials_on_account_change'
+        with self.assertRaises(http_auth.HttpError) as caught:
+            self.service.update_agent_credential_policy(
+                admin, {'profile': 'office', field: False}, 'Office cannot retain agent credentials')
+        self.assertEqual(422, caught.exception.status)
+        self.assertEqual('Office always revokes agent credentials on account change (decision kittrial-2cic)',
+                         caught.exception.message)
+        self.assertNotIn('agent_credential_policy', self.service.state)
+        self.service.state['agent_credential_policy'] = dict(
+            schema_version=1, profile='office', saved_from='legacy-launch',
+            agent_credential_days=30, agent_credential_warning_days=7,
+            agent_credential_urgent_days=0, agent_credential_extend_all=False,
+            revoke_agent_credentials_on_account_change=False)
+        self.store.save()
+        effective = self.service.agent_credential_policy()
+        self.assertEqual(('stored', 'legacy-launch'), (effective['source'], effective['saved_from']))
+        self.assertIs(True, effective[field])
+        self.assertIs(False, self.service.state['agent_credential_policy'][field])
+        reloaded = http_auth.Service(http_auth.Store(self.store.path, clock=lambda: self.tick[0]))
+        self.assertIs(True, reloaded.agent_credential_policy()[field])
+
 
 if __name__ == '__main__':
     unittest.main()

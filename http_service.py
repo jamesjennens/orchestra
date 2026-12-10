@@ -10349,47 +10349,86 @@ class ApiHandler(BaseHTTPRequestHandler):
     @route('POST', r'/v1/accounts/(?P<uid>' + ID + r')/password')
     def account_password(self, ctx):
         payload = ctx.payload or {}
+        refuse_unknown_fields(payload, ('current_password', 'new_password', 'preview'), 'A password change')
+        preview = payload.get('preview', False)
+        if type(preview) is not bool:
+            raise invalid('preview must be a boolean')
+        if preview:
+            return 200, self.service.change_password(
+                ctx.principal, ctx.params['uid'], payload.get('current_password'),
+                payload.get('new_password'), source=self._source(),
+                shared_source=self._source_is_shared(), preview=True)
+        metadata = {}
 
         def change():
-            result = self.service.change_password(ctx.principal, ctx.params['uid'],
-                                                  payload.get('current_password'),
-                                                  payload.get('new_password'),
-                                                  source=self._source(),
-                                                  shared_source=self._source_is_shared())
+            try:
+                result = self.service.change_password(ctx.principal, ctx.params['uid'],
+                                                      payload.get('current_password'),
+                                                      payload.get('new_password'),
+                                                      source=self._source(),
+                                                      shared_source=self._source_is_shared())
+            except Exception as error:
+                metadata.update(getattr(error, 'account_change_audit', {}))
+                raise
+            metadata.update(result.pop('_account_change_audit'))
             return result, result
         return self._mutate(ctx, 'accounts.password', None, change,
                             capability=CAP_ACCOUNTS_ADMIN,
                             allow_self_user=ctx.params['uid'],
-                            idempotent=bool(ctx.idempotency_key))
+                            idempotent=bool(ctx.idempotency_key), audit_metadata=metadata)
 
     @route('POST', r'/v1/accounts/(?P<uid>' + ID + r')/reset')
     def account_reset(self, ctx):
+        payload = ctx.payload or {}
+        refuse_unknown_fields(payload, ('revoke_agent_credentials_on_account_change',), 'A reset request')
+        if 'revoke_agent_credentials_on_account_change' in payload and \
+                type(payload['revoke_agent_credentials_on_account_change']) is not bool:
+            raise invalid('revoke_agent_credentials_on_account_change must be a boolean')
+        requested = payload.get('revoke_agent_credentials_on_account_change')
+        metadata = {}
+
         def issue():
-            result = self.service.issue_reset(ctx.principal, ctx.params['uid'],
-                                              request_id=ctx.request_id)
+            try:
+                result = self.service.issue_reset(
+                    ctx.principal, ctx.params['uid'], request_id=ctx.request_id,
+                    revoke_agent_credentials_on_account_change=requested)
+            except Exception as error:
+                metadata.update(getattr(error, 'account_change_audit', {}))
+                raise
+            metadata.update(result.pop('_account_change_audit'))
             # The reset value is delivered exactly once; an idempotent replay must
             # return metadata only, never the value again.
             stored = {key: value for key, value in result.items() if key != 'reset_value'}
             stored['reset_value_available'] = False
             return result, stored
         return self._mutate(ctx, 'accounts.reset', None, issue, status=201,
-                            capability=CAP_ACCOUNTS_ADMIN, replay_status=200)
+                            capability=CAP_ACCOUNTS_ADMIN, replay_status=200,
+                            audit_metadata=metadata)
 
     def _account_reset_redeem(self, ctx, identifier, exact_id):
         payload = ctx.payload or {}
-        allowed = ('reset_value', 'new_password') if exact_id else \
-            ('identifier', 'reset_value', 'new_password')
+        allowed = ('reset_value', 'new_password', 'preview') if exact_id else \
+            ('identifier', 'reset_value', 'new_password', 'preview')
+        metadata = {}
         try:
             refuse_unknown_fields(payload, allowed, 'A reset redemption')
+            preview = payload.get('preview', False)
+            if type(preview) is not bool:
+                raise invalid('preview must be a boolean')
             result = self.service.redeem_reset(identifier, payload.get('reset_value'),
                                                payload.get('new_password'), source=self._source(),
-                                               shared_source=self._source_is_shared(), exact_id=exact_id)
+                                               shared_source=self._source_is_shared(), exact_id=exact_id,
+                                               preview=preview)
+            if preview:
+                return 200, result
+            metadata.update(result.pop('_account_change_audit'))
         except Exception as error:
             if getattr(error, 'kept_narrowing', False):
                 # kittrial-5bb.487: the new password was taken back, the sessions and credentials it
                 # ended stay ended; this route is not a _mutate route, so it says so here itself.
-                self.service.audit(ctx.request_id, None, 'accounts.reset.redeem', 'committed-unsaved',
-                                   reason='account=%s' % error.reset_user_id)
+                event = self.service.audit(ctx.request_id, None, 'accounts.reset.redeem', 'committed-unsaved',
+                                           reason='account=%s' % error.reset_user_id)
+                event.update(getattr(error, 'account_change_audit', {}))
             elif isinstance(error, HttpError):
                 if error.status == 429 and invites.quiet_throttle(self.service, self._source(),
                                                                   self._source_is_shared()):
@@ -10403,8 +10442,9 @@ class ApiHandler(BaseHTTPRequestHandler):
             raise
         # Redemption is anonymous but token-authorized: record the resolved account, never the
         # supplied identifier, reset value or new password.
-        self.service.audit(ctx.request_id, None, 'accounts.reset.redeem', 'committed',
-                           reason='account=%s' % result['id'])
+        event = self.service.audit(ctx.request_id, None, 'accounts.reset.redeem', 'committed',
+                                   reason='account=%s' % result['id'])
+        event.update(metadata)
         self.service.store.save()
         return 200, result
 
@@ -10545,10 +10585,23 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     @route('POST', r'/v1/accounts/(?P<uid>' + ID + r')/disable')
     def account_disable(self, ctx):
+        payload = ctx.payload or {}
+        refuse_unknown_fields(payload, ('preview',), 'An account disable')
+        preview = payload.get('preview', False)
+        if type(preview) is not bool:
+            raise invalid('preview must be a boolean')
+        if preview:
+            return 200, self.service.disable_user(ctx.principal, ctx.params['uid'], preview=True)
         metadata = {}
+
         def disable():
-            metadata.update(self._revocation_metadata(user_id=ctx.params['uid']))
-            return self._account_disabled(ctx)
+            try:
+                result, _ = self._account_disabled(ctx)
+            except Exception as error:
+                metadata.update(getattr(error, 'account_change_audit', {}))
+                raise
+            metadata.update(result.pop('_account_change_audit'))
+            return result, result
         return self._mutate(ctx, 'accounts.disable', None,
                             disable, audit_metadata=metadata,
                             capability=CAP_ACCOUNTS_ADMIN,

@@ -2988,6 +2988,23 @@ class PasswordPageCase(unittest.TestCase):
     def test_change_password_cursor_opens_in_the_current_password(self):
         self.assertEqual('current', self._observed()['accountFocus'])
 
+    def test_agent_impact_preview_requires_confirmation(self):
+        node = shutil.which('node')
+        if not node:
+            self.skipTest('node is not installed; the static password checks still apply')
+        tests = Path(__file__).resolve().parent
+        done = run_node_module(self, node, 'await import(process.argv[1])',
+                               (tests / 'web_account_agent_policy.mjs').as_uri(),
+                               (tests / 'web_dom_shim.mjs').as_uri(),
+                               (WEB / 'js' / 'api.js').as_uri(),
+                               (WEB / 'js' / 'views' / 'admin.js').as_uri(),
+                               (WEB / 'js' / 'views' / 'auth.js').as_uri())
+        self.assertEqual(0, done.returncode, done.stderr[-3000:])
+        observed = json.loads(done.stdout.strip().splitlines()[-1])
+        self.assertIs(True, observed['ok'])
+        self.assertEqual('api defaults, redeem, password, Home reset, Office policy, disable',
+                         observed['checks'])
+
 
 class ReviewQueueWarningsTests(unittest.TestCase):
     def test_queue_row_carries_the_integration_block_and_warning(self):

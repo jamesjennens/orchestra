@@ -155,6 +155,39 @@ class ClientCase(unittest.TestCase):
         alex.login('alex', 'alex-password-1')
         self.assertEqual(created['id'], alex.whoami()['user']['id'])
 
+    def test_reset_choice_and_preview_preserve_old_request_defaults(self):
+        client = self.client()
+        with mock.patch.object(client, 'request', return_value={}) as request:
+            client.change_password('usr 1', 'new-password', 'current-password', key='key-1')
+            client.change_password('usr 1', 'new-password', 'current-password', preview=True)
+            client.issue_reset('usr 1')
+            client.issue_reset('usr 1', revoke_agent_credentials_on_account_change=False)
+            client.issue_reset('usr 1', revoke_agent_credentials_on_account_change=True)
+            client.redeem_reset('alex', 'reset-code', 'new-password')
+            client.redeem_reset('alex', 'reset-code', 'new-password', preview=True)
+            client.disable_account('usr 1')
+            client.disable_account('usr 1', preview=True)
+
+        account_path = '/v1/accounts/usr%201'
+        self.assertEqual([
+            mock.call('POST', account_path + '/password',
+                      {'new_password': 'new-password', 'current_password': 'current-password'}, key='key-1'),
+            mock.call('POST', account_path + '/password',
+                      {'new_password': 'new-password', 'current_password': 'current-password', 'preview': True}, key=None),
+            mock.call('POST', account_path + '/reset', key=None),
+            mock.call('POST', account_path + '/reset',
+                      {'revoke_agent_credentials_on_account_change': False}, key=None),
+            mock.call('POST', account_path + '/reset',
+                      {'revoke_agent_credentials_on_account_change': True}, key=None),
+            mock.call('POST', '/v1/accounts/reset/redeem',
+                      {'identifier': 'alex', 'reset_value': 'reset-code', 'new_password': 'new-password'}, anonymous=True),
+            mock.call('POST', '/v1/accounts/reset/redeem',
+                      {'identifier': 'alex', 'reset_value': 'reset-code', 'new_password': 'new-password',
+                       'preview': True}, anonymous=True),
+            mock.call('POST', account_path + '/disable', key=None),
+            mock.call('POST', account_path + '/disable', {'preview': True}, key=None),
+        ], request.call_args_list)
+
     def test_integration_check_and_ledger_are_read_only_client_reads(self):
         """kittrial-5bb.383: the check and its step ledger through the copied client and CLI."""
         self.make_user('alex', 'alex-password-1')

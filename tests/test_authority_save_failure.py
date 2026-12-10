@@ -477,6 +477,93 @@ class WideningTests(Base):
         self.assertEqual(201, self.login_status('olive', 'olive-password-2'))
         self.assertEqual(401, self.login_status('olive', 'olive-password-1'))
 
+    def test_redeem_save_failure_keeps_all_selected_narrowings_together(self):
+        agent, agent_id = self.agent_with_id('olive', 'Swift')
+        agent_credential = next(key for key, value in self.service.state['credentials'].items()
+                                if value.get('agent_id') == agent_id)
+        worker, worker_credential = self.worker_of('olive')
+        session = http_auth.token_hash(self.tokens['olive'])
+        value = self.reset('olive')
+        digest = http_auth.token_hash(value)
+        old = self.password_of('olive')
+
+        def narrowed(state):
+            return (state['sessions'][session].get('revoked') is True
+                    and state['credentials'][worker_credential].get('revoked') is True
+                    and state['credentials'][agent_credential].get('revoked') is True)
+
+        used = lambda state: state['reset_tokens'][digest]['used']
+        with self.failing(when=used) as fault:
+            failed = self.redeem('olive', value, 'olive-password-2')
+        self.failed(failed, fault)
+        self.assertEqual(old, self.password_of('olive'))
+        self.assertFalse(used(self.service.state))
+        self.assertTrue(narrowed(self.service.state))
+        self.assertIsNotNone(self.service.store.unsaved_since)
+        self.assertIn(('accounts.reset.redeem', 'committed-unsaved'), self.audit_actions())
+        self.assertNotIn(('accounts.reset.redeem', 'committed'), self.audit_actions())
+
+        disk = self.on_disk()
+        self.assertEqual(old, disk['users'][self.ids['olive']]['password'])
+        self.assertFalse(used(disk))
+        self.assertFalse(narrowed(disk))
+        self.assertNotIn(('accounts.reset.redeem', 'committed-unsaved'), self.audit_actions(disk))
+        self.assertNotIn(('accounts.reset.redeem', 'committed'), self.audit_actions(disk))
+        self.assertEqual(401, self.whoami(self.tokens['olive']))
+        self.assertEqual(401, self.tasks(worker))
+        self.assertEqual(401, self.agent_me(agent))
+
+        self.unrelated_save()
+        written = self.on_disk()
+        self.assertEqual(old, written['users'][self.ids['olive']]['password'])
+        self.assertFalse(used(written))
+        self.assertTrue(narrowed(written))
+        self.assertIn(('accounts.reset.redeem', 'committed-unsaved'), self.audit_actions(written))
+        self.assertNotIn(('accounts.reset.redeem', 'committed'), self.audit_actions(written))
+        self.assertIsNone(self.service.store.unsaved_since)
+
+    def test_change_password_save_failure_keeps_agent_worker_and_session_narrowings_together(self):
+        agent, agent_id = self.agent_with_id('olive', 'Merlin')
+        agent_credential = next(key for key, value in self.service.state['credentials'].items()
+                                if value.get('agent_id') == agent_id)
+        worker, worker_credential = self.worker_of('olive')
+        session = http_auth.token_hash(self.tokens['olive'])
+        old = self.password_of('olive')
+        committed = self.audit_actions().count(('accounts.password', 'committed'))
+        path = '/v1/accounts/%s/password' % self.ids['olive']
+        body = {'current_password': 'olive-password-1', 'new_password': 'olive-password-2'}
+
+        def narrowed(state):
+            return (state['sessions'][session].get('revoked') is True
+                    and state['credentials'][worker_credential].get('revoked') is True
+                    and state['credentials'][agent_credential].get('revoked') is True)
+
+        with self.failing(when=lambda state: self.password_of('olive') != old) as fault:
+            failed = self.request('POST', path, body, token=self.tokens['olive'])
+        self.failed(failed, fault)
+        self.assertEqual(old, self.password_of('olive'))
+        self.assertTrue(narrowed(self.service.state))
+        self.assertIsNotNone(self.service.store.unsaved_since)
+        self.assertIn(('accounts.password', 'committed-unsaved'), self.audit_actions())
+        self.assertEqual(committed, self.audit_actions().count(('accounts.password', 'committed')))
+
+        disk = self.on_disk()
+        self.assertEqual(old, disk['users'][self.ids['olive']]['password'])
+        self.assertFalse(narrowed(disk))
+        self.assertNotIn(('accounts.password', 'committed-unsaved'), self.audit_actions(disk))
+        self.assertEqual(committed, self.audit_actions(disk).count(('accounts.password', 'committed')))
+        self.assertEqual(401, self.whoami(self.tokens['olive']))
+        self.assertEqual(401, self.tasks(worker))
+        self.assertEqual(401, self.agent_me(agent))
+
+        self.unrelated_save()
+        written = self.on_disk()
+        self.assertEqual(old, written['users'][self.ids['olive']]['password'])
+        self.assertTrue(narrowed(written))
+        self.assertIn(('accounts.password', 'committed-unsaved'), self.audit_actions(written))
+        self.assertEqual(committed, self.audit_actions(written).count(('accounts.password', 'committed')))
+        self.assertIsNone(self.service.store.unsaved_since)
+
     def test_login(self):
         sessions = lambda state: len(state['sessions'])
         start, before = sessions(self.service.state), self.committed()
@@ -606,6 +693,57 @@ class NarrowingTests(Base):
                       lambda state: mode(state) == 'by-person', lambda state: mode(state) == 'by-person',
                       lambda: self.assertEqual(403, self.approve(self.agent, task, contribution).status))
 
+    def test_disable_save_failure_keeps_policy_selected_narrowings_together(self):
+        for name, profile, revoke_agents in (('olive', 'office', True), ('oscar', 'home', False)):
+            with self.subTest(profile=profile):
+                policy = self.request('PATCH', '/v1/admin/agent-credential-policy',
+                                      {'profile': profile, 'reason': 'Synthetic disable save failure'},
+                                      token=self.admin)
+                self.assertEqual(200, policy.status, policy.data)
+                agent, agent_id = self.agent_with_id(name, 'Disable ' + profile)
+                agent_credential = next(key for key, value in self.service.state['credentials'].items()
+                                        if value.get('agent_id') == agent_id)
+                worker, worker_credential = self.worker_of(name)
+                session = http_auth.token_hash(self.tokens[name])
+                user_id = self.ids[name]
+                committed = self.audit_actions().count(('accounts.disable', 'committed'))
+                unsaved = self.audit_actions().count(('accounts.disable', 'committed-unsaved'))
+
+                def selected(state):
+                    return (state['users'][user_id].get('disabled') is True
+                            and state['sessions'][session].get('revoked') is True
+                            and state['credentials'][worker_credential].get('revoked') is True
+                            and bool(state['credentials'][agent_credential].get('revoked')) is revoke_agents)
+
+                with self.failing(when=lambda state: state['users'][user_id].get('disabled') is True) as fault:
+                    failed = self.request('POST', '/v1/accounts/%s/disable' % user_id, {}, token=self.admin)
+                self.failed(failed, fault)
+                self.assertTrue(selected(self.service.state))
+                self.assertIsNotNone(self.service.store.unsaved_since)
+                self.assertEqual(committed, self.audit_actions().count(('accounts.disable', 'committed')))
+                self.assertEqual(unsaved + 1,
+                                 self.audit_actions().count(('accounts.disable', 'committed-unsaved')))
+
+                disk = self.on_disk()
+                self.assertFalse(disk['users'][user_id].get('disabled'))
+                self.assertFalse(disk['sessions'][session].get('revoked'))
+                self.assertFalse(disk['credentials'][worker_credential].get('revoked'))
+                self.assertFalse(disk['credentials'][agent_credential].get('revoked'))
+                self.assertEqual(committed, self.audit_actions(disk).count(('accounts.disable', 'committed')))
+                self.assertEqual(unsaved,
+                                 self.audit_actions(disk).count(('accounts.disable', 'committed-unsaved')))
+                self.assertEqual(401, self.whoami(self.tokens[name]))
+                self.assertEqual(401, self.tasks(worker))
+                self.assertEqual(401, self.agent_me(agent))
+
+                self.unrelated_save()
+                written = self.on_disk()
+                self.assertTrue(selected(written))
+                self.assertEqual(committed, self.audit_actions(written).count(('accounts.disable', 'committed')))
+                self.assertEqual(unsaved + 1,
+                                 self.audit_actions(written).count(('accounts.disable', 'committed-unsaved')))
+                self.assertIsNone(self.service.store.unsaved_since)
+
 
 class InterleavingAndReloadTests(Base):
 
@@ -676,6 +814,46 @@ class InterleavingAndReloadTests(Base):
         self.assertFalse(gone(self.reloaded()), 'a reload would have held the narrowing: the documented limit changed')
         self.assertNotIn(('agents.coordinator.revoke', 'committed-unsaved'), self.audit_actions(self.reloaded()))
         self.assertGreaterEqual(failed.status, 500, failed.data)
+
+    def test_committed_unsaved_redeem_reconciles_revocations_and_frozen_reset_choice(self):
+        policy = self.request('PATCH', '/v1/admin/agent-credential-policy',
+                              {'profile': 'home', 'reason': 'Synthetic reconciliation'},
+                              token=self.admin)
+        self.assertEqual(200, policy.status, policy.data)
+        _, agent_id = self.agent_with_id('olive', 'Reconciled Home agent')
+        agent_credential = next(key for key, value in self.service.state['credentials'].items()
+                                if value.get('agent_id') == agent_id)
+        _, worker_credential = self.worker_of('olive')
+        session = http_auth.token_hash(self.tokens['olive'])
+        value = self.reset('olive')
+        digest = http_auth.token_hash(value)
+        self.assertIs(False, self.service.state['reset_tokens'][digest][
+            'revoke_agent_credentials_on_account_change'])
+        used = lambda state: state['reset_tokens'][digest]['used']
+        with self.failing(when=used) as fault:
+            failed = self.redeem('olive', value, 'olive-password-2')
+        self.failed(failed, fault)
+        self.assertIsNotNone(self.service.store.unsaved_since)
+        self.assertTrue(self.service.state['sessions'][session]['revoked'])
+        self.assertTrue(self.service.state['credentials'][worker_credential]['revoked'])
+        self.assertFalse(self.service.state['credentials'][agent_credential]['revoked'])
+        self.assertIn(('accounts.reset.redeem', 'committed-unsaved'), self.audit_actions())
+
+        writer = http_auth.Store(self.service.store.path)
+        writer.state['reconcile_fixture'] = 'newer-image'
+        writer.save()
+        self.service.store.refresh_authority(reload=True)
+        for state in (self.service.state, self.on_disk()):
+            self.assertEqual('newer-image', state['reconcile_fixture'])
+            self.assertIs(True, state['sessions'][session]['revoked'])
+            self.assertIs(True, state['credentials'][worker_credential]['revoked'])
+            self.assertIs(False, state['credentials'][agent_credential]['revoked'])
+            self.assertFalse(state['reset_tokens'][digest]['used'])
+            self.assertIs(False, state['reset_tokens'][digest][
+                'revoke_agent_credentials_on_account_change'])
+            self.assertIn(('accounts.reset.redeem', 'committed-unsaved'), self.audit_actions(state))
+            self.assertNotIn(('accounts.reset.redeem', 'committed'), self.audit_actions(state))
+        self.assertIsNone(self.service.store.unsaved_since)
 
 
 class UpdateAgentTests(Base):
@@ -813,6 +991,71 @@ class AfterTheReplaceTests(Base):
             with self.assertRaises(OSError):
                 self.service.store.save()
         self.assertNotEqual('before-the-replace', self.on_disk()['cursor_key'])
+
+    def test_account_change_replace_boundary_has_old_or_complete_new_snapshot(self):
+        _, agent_id = self.agent_with_id('olive', 'Atomic account change')
+        agent_credential = next(key for key, value in self.service.state['credentials'].items()
+                                if value.get('agent_id') == agent_id)
+        _, worker_credential = self.worker_of('olive')
+        session = http_auth.token_hash(self.tokens['olive'])
+        user_id = self.ids['olive']
+        old = self.password_of('olive')
+        path = '/v1/accounts/%s/password' % user_id
+        body = {'new_password': 'olive-password-2'}
+        committed = self.audit_actions().count(('accounts.password', 'committed'))
+
+        def changed(state):
+            return state['users'][user_id]['password'] != old
+
+        def narrowed(state):
+            return (state['sessions'][session].get('revoked') is True
+                    and state['credentials'][worker_credential].get('revoked') is True
+                    and state['credentials'][agent_credential].get('revoked') is True)
+
+        real_replace = http_auth.os.replace
+        attempts = []
+
+        def fail_before_replace(source, destination):
+            if changed(self.service.state):
+                attempts.append(destination)
+                raise OSError(28, 'No space left on device')
+            return real_replace(source, destination)
+
+        with mock.patch.object(http_auth.os, 'replace', side_effect=fail_before_replace):
+            failed = self.request('POST', path, body, token=self.admin)
+        self.assertEqual(500, failed.status, failed.data)
+        self.assertEqual(1, len(attempts))
+        self.assertEqual(old, self.password_of('olive'))
+        self.assertTrue(narrowed(self.service.state))
+        self.assertIn(('accounts.password', 'committed-unsaved'), self.audit_actions())
+        self.assertEqual(committed, self.audit_actions().count(('accounts.password', 'committed')))
+        disk = self.on_disk()
+        self.assertEqual(old, disk['users'][user_id]['password'])
+        self.assertFalse(narrowed(disk))
+        self.assertNotIn(('accounts.password', 'committed-unsaved'), self.audit_actions(disk))
+        self.assertEqual(committed, self.audit_actions(disk).count(('accounts.password', 'committed')))
+
+        replaced = []
+
+        def observe_replace(source, destination):
+            real_replace(source, destination)
+            if changed(self.service.state) and not replaced:
+                replaced.append(json.loads(Path(destination).read_text(encoding='utf-8')))
+
+        with mock.patch.object(http_auth.os, 'replace', side_effect=observe_replace):
+            succeeded = self.request('POST', path, body, token=self.admin)
+        self.assertEqual(200, succeeded.status, succeeded.data)
+        self.assertEqual(1, len(replaced))
+        at_replace = replaced[0]
+        self.assertNotEqual(old, at_replace['users'][user_id]['password'])
+        self.assertTrue(narrowed(at_replace))
+        self.assertIn(('accounts.password', 'committed-unsaved'), self.audit_actions(at_replace))
+        self.assertEqual(committed, self.audit_actions(at_replace).count(('accounts.password', 'committed')))
+        written = self.on_disk()
+        self.assertNotEqual(old, written['users'][user_id]['password'])
+        self.assertTrue(narrowed(written))
+        self.assertEqual(committed + 1, self.audit_actions(written).count(('accounts.password', 'committed')))
+        self.assertIsNone(self.service.store.unsaved_since)
 
 
 class AgentCredentialRevokeTests(Base):

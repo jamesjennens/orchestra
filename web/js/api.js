@@ -464,8 +464,12 @@ export function createApi(transport, binaryTransport = fetchBinaryTransport) {
         lifecycleActor = null; lifecycleKeys = new Map();
       }
     },
-    redeemReset: (identifier, reset_value, new_password) => call('POST', '/v1/accounts/reset/redeem', { body: { identifier, reset_value, new_password }, key: newKey() }),
-    changePassword: (uid, current_password, new_password) => mutate('POST', `/v1/accounts/${uid}/password`, { current_password, new_password }),
+    async redeemReset(identifier, reset_value, new_password, preview = false) {
+      if (!preview) return call('POST', '/v1/accounts/reset/redeem', { body: { identifier, reset_value, new_password }, key: newKey() });
+      return call('POST', '/v1/accounts/reset/redeem', { body: { identifier, reset_value, new_password, preview }, key: newKey() });
+    },
+    changePassword: (uid, current_password, new_password, preview = false) => mutate('POST', `/v1/accounts/${uid}/password`,
+      preview ? { current_password, new_password, preview } : { current_password, new_password }),
     // kittrial-5bb.578: invite links. The token travels in a request body, never in a URL a server logs.
     invites: () => call('GET', '/v1/invites'),
     createInvite: (body) => mutate('POST', '/v1/invites', body),
@@ -491,8 +495,9 @@ export function createApi(transport, binaryTransport = fetchBinaryTransport) {
     agentCredentialPolicy: () => call('GET', '/v1/admin/agent-credential-policy'),
     updateAgentCredentialPolicy: (values) => mutate('PATCH', '/v1/admin/agent-credential-policy', values),
     createAccount: (username, display_name) => mutate('POST', '/v1/accounts', { username, display_name }),
-    issueReset: (uid) => mutate('POST', `/v1/accounts/${uid}/reset`, {}),
-    disableAccount: (uid) => mutate('POST', `/v1/accounts/${uid}/disable`, {}),
+    issueReset: (uid, revoke_agent_credentials_on_account_change) => mutate('POST', `/v1/accounts/${uid}/reset`,
+      revoke_agent_credentials_on_account_change === undefined ? {} : { revoke_agent_credentials_on_account_change }),
+    disableAccount: (uid, preview = false) => mutate('POST', `/v1/accounts/${uid}/disable`, preview ? { preview } : {}),
     // Exact username lookup, scoped to the project being administered (owners only).
     lookup: (username, project) => call('GET', '/v1/accounts/lookup', { params: { username, project } }),
 

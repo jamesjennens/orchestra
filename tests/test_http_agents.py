@@ -538,6 +538,35 @@ class AgentRevocationTests(AgentHarness):
         self.assertEqual(401, self.request('GET', '/v1/projects/%s/tasks' % project,
                                            token=secret).status)
 
+    def test_kept_agent_credential_of_disabled_owner_cannot_authenticate_or_refresh(self):
+        admin = self.admin_token()
+        user_id = self.create_account(admin, 'alex', 'alex-password-1')
+        self.create_account(admin, 'blair', 'blair-password-1')
+        alex = self.login('alex', 'alex-password-1')[0]
+        _, blair_user = self.login('blair', 'blair-password-1')
+        project = self.create_project(alex, 'Alpha')
+        agent_id, secret, data = self.agent_secret(alex, projects=[project])
+        credential_id = data['credential']['id']
+        principal = self.service.authenticate(secret)
+        self.assertEqual(200, self.request('GET', '/v1/agents/me', token=secret).status)
+        policy = self.request('PATCH', '/v1/admin/agent-credential-policy',
+                              {'profile': 'home', 'reason': 'Keep the synthetic credential'},
+                              token=admin)
+        self.assertEqual(200, policy.status, policy.data)
+        promoted = self.request('PUT', '/v1/projects/%s/members/%s'
+                                % (project, blair_user['id']), {'role': 'owner'}, token=admin)
+        self.assertEqual(200, promoted.status, promoted.data)
+        disabled = self.request('POST', '/v1/accounts/%s/disable' % user_id, {}, token=admin)
+        self.assertEqual(200, disabled.status, disabled.data)
+        self.assertIs(False, self.service.state['credentials'][credential_id]['revoked'])
+        self.assertTrue(self.service.state['agents'][agent_id]['enabled'])
+        self.assertEqual(401, self.request('GET', '/v1/agents/me', token=secret).status)
+        with self.service.store.lock:
+            with self.assertRaises(http_auth.HttpError) as refused:
+                self.service._refresh_authority(principal)
+        self.assertEqual(401, refused.exception.status)
+        self.assertIs(False, self.service.state['credentials'][credential_id]['revoked'])
+
     def test_removing_the_owner_membership_stops_the_agent(self):
         admin = self.admin_token()
         self.create_account(admin, 'alex', 'alex-password-1')

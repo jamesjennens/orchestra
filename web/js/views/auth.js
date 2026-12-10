@@ -1,4 +1,4 @@
-import { h, brandMark } from '../dom.js';
+import { h, brandMark, confirmDialog } from '../dom.js';
 import { field, setFieldError, formValues, describe, focusFirstEmpty,
          passwordHint, passwordTooShort, PASSWORD_MISMATCH } from '../ui.js';
 
@@ -92,6 +92,15 @@ function passwordField(ctx) {
   return box;
 }
 
+function agentImpact(preview) {
+  const credentials = Array.isArray(preview.agent_credentials) ? preview.agent_credentials : [];
+  if (!credentials.length) return 'This account has no active agent credentials.';
+  return 'Agent credential impact: ' + credentials.map((credential) => {
+    const disposition = credential.disposition === 'keep' ? 'keep' : 'revoke';
+    return `${credential.agent_name} (${credential.agent_id}), credential ${credential.credential_id}: ${disposition}`;
+  }).join('; ') + '.';
+}
+
 export function redeem(ctx) {
   const status = h('div', { class: 'banner crit', role: 'alert', hidden: true });
   const form = h('form', { class: 'form', novalidate: true },
@@ -109,7 +118,16 @@ export function redeem(ctx) {
     if (v.new_password !== v.confirm_password) return setFieldError(form, 'confirm_password', PASSWORD_MISMATCH);
     setFieldError(form, 'confirm_password', '');
     try {
-      await ctx.api.redeemReset(v.account.trim(), v.code.trim(), v.new_password);
+      const preview = await ctx.api.redeemReset(v.account.trim(), v.code.trim(), v.new_password, true);
+      if (preview && preview.preview === true) {
+        const confirmed = await confirmDialog({
+          title: 'Confirm your new password',
+          body: `The reset code is valid. ${agentImpact(preview)} All existing sessions will be signed out.`,
+          confirmLabel: 'Set password',
+        });
+        if (!confirmed) return;
+        await ctx.api.redeemReset(v.account.trim(), v.code.trim(), v.new_password);
+      }
       ctx.root.replaceChildren(login(ctx));
     } catch (error) {
       status.textContent = error.status === 401 || error.status === 404 ? 'That reset code is not valid or has expired. Ask your administrator for a new one.' : describe(error);

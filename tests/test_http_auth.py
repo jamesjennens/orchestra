@@ -269,6 +269,162 @@ class AuthCase(unittest.TestCase):
         with self.assertRaises(HttpError):
             self.service.redeem_reset(created['id'], first['reset_value'], 'alex-password-2')
 
+    def make_agent_credential_for_new_user(self, admin, username):
+        created = self.service.create_user(admin, username)
+        made = self.service.create_agent(admin, name=username + ' agent', owner=created['id'],
+                                         scopes=['read'])
+        return created['id'], made['credential']['id']
+
+    def test_reset_issue_freezes_admin_choice_on_token(self):
+        admin = self.principal_for(self.service.login(ADMIN, ADMIN_PASSWORD)['session_token'])
+        self.service.update_agent_credential_policy(admin, {'profile': 'home'}, 'Test frozen reset choices')
+        revoke_user, revoke_credential = self.make_agent_credential_for_new_user(admin, 'frozen-revoke')
+        keep_user, keep_credential = self.make_agent_credential_for_new_user(admin, 'frozen-keep')
+        field = 'revoke_agent_credentials_on_account_change'
+        revoked = self.service.issue_reset(admin, revoke_user, **{field: True})
+        kept = self.service.issue_reset(admin, keep_user, **{field: False})
+        self.assertIs(True, revoked[field])
+        self.assertIs(False, kept[field])
+        for issued, expected in ((revoked, True), (kept, False)):
+            record = self.service.state['reset_tokens'][token_hash(issued['reset_value'])]
+            self.assertIs(expected, record[field])
+        self.assertFalse(self.service.state['credentials'][revoke_credential]['revoked'])
+        self.assertFalse(self.service.state['credentials'][keep_credential]['revoked'])
+        self.service.redeem_reset(revoke_user, revoked['reset_value'], 'frozen-revoke-password')
+        self.service.redeem_reset(keep_user, kept['reset_value'], 'frozen-keep-password')
+        self.assertTrue(self.service.state['credentials'][revoke_credential]['revoked'])
+        self.assertFalse(self.service.state['credentials'][keep_credential]['revoked'])
+
+    def test_home_admin_may_revoke_but_office_keep_is_refused(self):
+        admin = self.principal_for(self.service.login(ADMIN, ADMIN_PASSWORD)['session_token'])
+        self.service.update_agent_credential_policy(admin, {'profile': 'home'}, 'Test Home administrator choice')
+        home_user, _ = self.make_agent_credential_for_new_user(admin, 'home-revoke')
+        field = 'revoke_agent_credentials_on_account_change'
+        issued = self.service.issue_reset(admin, home_user, **{field: True})
+        self.assertIs(True, issued[field])
+        record = self.service.state['reset_tokens'][token_hash(issued['reset_value'])]
+        self.assertIs(True, record[field])
+        office_user, _ = self.make_agent_credential_for_new_user(admin, 'office-keep')
+        self.service.update_agent_credential_policy(admin, {'profile': 'office'}, 'Test Office required revocation')
+        before = set(self.service.state['reset_tokens'])
+        with self.assertRaises(HttpError) as caught:
+            self.service.issue_reset(admin, office_user, **{field: False})
+        self.assertEqual(422, caught.exception.status)
+        self.assertEqual('The effective agent credential policy requires revocation on account change',
+                         caught.exception.message)
+        self.assertEqual(before, set(self.service.state['reset_tokens']))
+
+    def test_legacy_or_malformed_token_choice_revokes(self):
+        admin = self.principal_for(self.service.login(ADMIN, ADMIN_PASSWORD)['session_token'])
+        self.service.update_agent_credential_policy(admin, {'profile': 'home'}, 'Test legacy reset records')
+        field = 'revoke_agent_credentials_on_account_change'
+        missing = object()
+        choices = (('missing', missing), ('none', None), ('string', 'false'),
+                   ('zero', 0), ('one', 1), ('list', []), ('object', {}))
+        for index, (label, malformed) in enumerate(choices):
+            with self.subTest(choice=label):
+                user_id, credential_id = self.make_agent_credential_for_new_user(
+                    admin, 'legacy-reset-%d' % index)
+                issued = self.service.issue_reset(admin, user_id, **{field: False})
+                record = self.service.state['reset_tokens'][token_hash(issued['reset_value'])]
+                if malformed is missing:
+                    record.pop(field)
+                else:
+                    record[field] = malformed
+                self.store.save()
+                self.service.redeem_reset(user_id, issued['reset_value'], 'replacement-password-%d' % index)
+                self.assertTrue(self.service.state['credentials'][credential_id]['revoked'])
+
+    def test_unreadable_effective_policy_revokes_on_issue_change_redeem_and_disable(self):
+        admin = self.principal_for(self.service.login(ADMIN, ADMIN_PASSWORD)['session_token'])
+        self.service.update_agent_credential_policy(admin, {'profile': 'home'}, 'Test unreadable policy')
+        issue_user, issue_credential = self.make_agent_credential_for_new_user(admin, 'unreadable-issue')
+        change_user, change_credential = self.make_agent_credential_for_new_user(admin, 'unreadable-change')
+        redeem_user, redeem_credential = self.make_agent_credential_for_new_user(admin, 'unreadable-redeem')
+        disable_user, disable_credential = self.make_agent_credential_for_new_user(admin, 'unreadable-disable')
+        field = 'revoke_agent_credentials_on_account_change'
+        pending = self.service.issue_reset(admin, redeem_user, **{field: False})
+        self.service.state['agent_credential_policy'] = {'schema_version': 1, 'profile': 'home'}
+        self.store.save()
+        issued = self.service.issue_reset(admin, issue_user)
+        record = self.service.state['reset_tokens'][token_hash(issued['reset_value'])]
+        self.assertIs(True, record[field])
+        self.assertFalse(self.service.state['credentials'][issue_credential]['revoked'])
+        self.service.change_password(admin, change_user, None, 'unreadable-change-password')
+        self.service.redeem_reset(redeem_user, pending['reset_value'], 'unreadable-redeem-password')
+        self.service.disable_user(admin, disable_user)
+        self.assertIs(True, issued[field])
+        for credential_id in (change_credential, redeem_credential, disable_credential):
+            self.assertTrue(self.service.state['credentials'][credential_id]['revoked'])
+
+    def test_policy_change_between_issue_and_redeem_only_tightens(self):
+        admin = self.principal_for(self.service.login(ADMIN, ADMIN_PASSWORD)['session_token'])
+        field = 'revoke_agent_credentials_on_account_change'
+        self.service.update_agent_credential_policy(admin, {'profile': 'office'}, 'Issue a frozen revocation')
+        revoke_user, revoke_credential = self.make_agent_credential_for_new_user(admin, 'policy-frozen-revoke')
+        frozen_revoke = self.service.issue_reset(admin, revoke_user, **{field: True})
+        self.service.update_agent_credential_policy(admin, {'profile': 'home'}, 'Loosen after frozen revocation')
+        self.service.redeem_reset(revoke_user, frozen_revoke['reset_value'], 'policy-frozen-revoke-password')
+        self.assertTrue(self.service.state['credentials'][revoke_credential]['revoked'])
+        keep_user, keep_credential = self.make_agent_credential_for_new_user(admin, 'policy-frozen-keep')
+        frozen_keep = self.service.issue_reset(admin, keep_user, **{field: False})
+        self.service.update_agent_credential_policy(admin, {'profile': 'office'}, 'Tighten after frozen keep')
+        self.service.redeem_reset(keep_user, frozen_keep['reset_value'], 'policy-frozen-keep-password')
+        self.assertTrue(self.service.state['credentials'][keep_credential]['revoked'])
+        edited_user, edited_credential = self.make_agent_credential_for_new_user(admin, 'policy-edited-keep')
+        edited = self.service.issue_reset(admin, edited_user, **{field: True})
+        record = self.service.state['reset_tokens'][token_hash(edited['reset_value'])]
+        record[field] = False
+        self.store.save()
+        self.service.redeem_reset(edited_user, edited['reset_value'], 'policy-edited-keep-password')
+        self.assertTrue(self.service.state['credentials'][edited_credential]['revoked'])
+
+    def test_password_change_uses_current_policy_and_always_revokes_sessions_and_workers(self):
+        admin = self.principal_for(self.service.login(ADMIN, ADMIN_PASSWORD)['session_token'])
+        self.service.update_agent_credential_policy(admin, {'profile': 'home'}, 'Test password change policy')
+        home, home_principal, home_token = self.make_user('home-password', 'home-password-1')
+        office, office_principal, office_token = self.make_user('office-password', 'office-password-1')
+        home_project = self.make_project(admin, 'Home password project')
+        office_project = self.make_project(admin, 'Office password project')
+        self.service.set_member(admin, home_project, home['id'], 'owner')
+        self.service.set_member(admin, office_project, office['id'], 'owner')
+        home_worker = self.service.issue_credential(home_principal, home_project)['id']
+        office_worker = self.service.issue_credential(office_principal, office_project)['id']
+        home_agent = self.service.create_agent(home_principal, name='Home password agent', scopes=['read'])
+        office_agent = self.service.create_agent(office_principal, name='Office password agent', scopes=['read'])
+        home_agent_id = home_agent['credential']['id']
+        office_agent_id = office_agent['credential']['id']
+        home_extra = self.service.login('home-password', 'home-password-1')['session_token']
+        office_extra = self.service.login('office-password', 'office-password-1')['session_token']
+        self.service.change_password(admin, home['id'], None, 'home-password-2')
+        self.assertFalse(self.service.state['credentials'][home_agent_id]['revoked'])
+        self.assertTrue(self.service.state['credentials'][home_worker]['revoked'])
+        for token in (home_token, home_extra):
+            self.assertTrue(self.service.state['sessions'][token_hash(token)]['revoked'])
+        self.service.update_agent_credential_policy(admin, {'profile': 'office'}, 'Tighten password change policy')
+        self.service.change_password(office_principal, office['id'],
+                                     'office-password-1', 'office-password-2')
+        for credential_id in (office_agent_id, office_worker):
+            self.assertTrue(self.service.state['credentials'][credential_id]['revoked'])
+        for token in (office_token, office_extra):
+            self.assertTrue(self.service.state['sessions'][token_hash(token)]['revoked'])
+
+    def test_disable_uses_current_policy_without_a_caller_override(self):
+        admin = self.principal_for(self.service.login(ADMIN, ADMIN_PASSWORD)['session_token'])
+        field = 'revoke_agent_credentials_on_account_change'
+        self.service.update_agent_credential_policy(admin, {'profile': 'home'}, 'Test Home account disable')
+        home_user, home_credential = self.make_agent_credential_for_new_user(admin, 'home-disable')
+        self.service.disable_user(admin, home_user)
+        self.assertFalse(self.service.state['credentials'][home_credential]['revoked'])
+        self.service.update_agent_credential_policy(admin, {'profile': 'office'}, 'Test Office account disable')
+        office_user, office_credential = self.make_agent_credential_for_new_user(admin, 'office-disable')
+        with self.assertRaises(TypeError):
+            self.service.disable_user(admin, office_user, **{field: False})
+        self.assertFalse(self.service.state['users'][office_user].get('disabled'))
+        self.assertFalse(self.service.state['credentials'][office_credential]['revoked'])
+        self.service.disable_user(admin, office_user)
+        self.assertTrue(self.service.state['credentials'][office_credential]['revoked'])
+
     def test_superuser_cannot_be_disabled(self):
         admin = self.principal_for(self.service.login(ADMIN, ADMIN_PASSWORD)['session_token'])
         with self.assertRaises(HttpError) as caught:

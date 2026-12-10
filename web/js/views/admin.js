@@ -2,6 +2,29 @@ import { h, time, confirmDialog, secretDialog, initials } from '../dom.js';
 import { pageHead, empty, field, setFieldError, formValues, act, errorState, focusFirstEmpty,
          passwordHint, passwordAdvice, passwordTooShort, PASSWORD_MISMATCH } from '../ui.js';
 
+function agentImpact(preview, disabledOwner = false) {
+  const credentials = Array.isArray(preview.agent_credentials) ? preview.agent_credentials : [];
+  if (!credentials.length) return 'This account has no active agent credentials.';
+  return 'Agent credential impact: ' + credentials.map((credential) => {
+    const kept = credential.disposition === 'keep';
+    const disposition = kept && disabledOwner ? 'keep; unusable while the account is disabled' : (kept ? 'keep' : 'revoke');
+    return `${credential.agent_name} (${credential.agent_id}), credential ${credential.credential_id}: ${disposition}`;
+  }).join('; ') + '.';
+}
+
+function resetPolicy(policy) {
+  if (policy && policy.profile === 'home' && policy.revoke_agent_credentials_on_account_change === false) {
+    return { optional: true, text: 'Home policy permits keeping agent credentials. They are kept by default; you may revoke them when this reset is used.' };
+  }
+  if (policy && policy.profile === 'home') {
+    return { optional: false, text: 'The current Home policy revokes agent credentials when this reset is used.' };
+  }
+  if (policy) {
+    return { optional: false, text: 'Office policy always revokes agent credentials when this reset is used.' };
+  }
+  return { optional: false, text: 'The installation policy determines whether agent credentials are revoked when this reset is used.' };
+}
+
 function agentCredentialPolicyPanel(ctx) {
   if (typeof ctx.api.agentCredentialPolicy !== 'function') return null;
   const body = h('div', { class: 'panel-body stack' });
@@ -23,7 +46,10 @@ function agentCredentialPolicyPanel(ctx) {
     const custom = h('fieldset', { class: 'stack' }, h('legend', null, 'Effective settings'),
       h('div', { class: 'form-row' }, dayFields.map(([name, label, min]) => h('label', { class: 'field' }, label,
         h('input', { name, type: 'number', min, max: 366, step: 1, required: true, value: String(policy[name]) })))),
-      boolFields.map(([name, label]) => h('label', { class: 'toolbar' }, h('input', { name, type: 'checkbox', checked: policy[name] }), label)));
+      boolFields.map(([name, label]) => {
+        const fixed = name === 'revoke_agent_credentials_on_account_change' && policy.profile === 'office';
+        return h('label', { class: 'toolbar' }, h('input', { name, type: 'checkbox', checked: fixed ? true : policy[name], disabled: fixed }), label);
+      }));
     const button = h('button', { type: 'submit', class: 'primary' }, 'Save agent credential policy');
     const form = h('form', { class: 'form' }, profile, custom,
       field({ id: 'agent-policy-reason', label: 'Reason', required: true, maxlength: 200 }), button);
@@ -36,7 +62,9 @@ function agentCredentialPolicyPanel(ctx) {
       const changes = { profile: values['agent-policy-profile'], reason: values['agent-policy-reason'] };
       if (changes.profile === policy.profile) {
         for (const [name] of dayFields) changes[name] = Number(values[name]);
-        for (const [name] of boolFields) changes[name] = values[name] === 'on';
+        for (const [name] of boolFields) {
+          changes[name] = name === 'revoke_agent_credentials_on_account_change' && policy.profile === 'office' ? true : values[name] === 'on';
+        }
       }
       const answer = await act(button, () => ctx.api.updateAgentCredentialPolicy(changes), { success: 'Policy saved' }).catch(() => null);
       if (answer) draw(answer.policy);
@@ -64,8 +92,13 @@ export async function users(ctx) {
   const host = h('div', { class: 'panel' });
   const filter = h('input', { type: 'search', id: 'user-filter', placeholder: 'Filter by name or username', 'aria-label': 'Filter people' });
   let all = [];
+  let accountPolicy = null;
   async function load() {
     try { all = (await ctx.api.accounts()).items; } catch (error) { host.replaceChildren(errorState(error, load)); return; }
+    if (typeof ctx.api.agentCredentialPolicy === 'function') {
+      try { accountPolicy = (await ctx.api.agentCredentialPolicy()).policy; }
+      catch { accountPolicy = null; }
+    }
     draw();
   }
   function draw() {
@@ -80,13 +113,28 @@ export async function users(ctx) {
         h('td', { class: 'hide-narrow muted' }, time(u.created_at)),
         h('td', null, u.disabled ? null : h('div', { class: 'actions' },
           h('button', { type: 'button', onclick: async (e) => {
-            if (!(await confirmDialog({ title: `Issue a password reset for ${u.display_name}?`, body: 'You will see a single-use code, valid for 30 minutes, to pass to them through a trusted channel. Their current password keeps working until they use it.', confirmLabel: 'Issue reset code' }))) return;
-            const r = await act(e.currentTarget, () => ctx.api.issueReset(u.id)).catch(() => null);
-            if (r) secretDialog({ title: 'Reset code for ' + u.display_name, body: `Login name ${u.username}. They choose “Set a new password” on the sign-in page and enter the login name and this code. Account ID ${u.id} also works. Shown once.`, secret: r.reset_value });
+            const button = e.currentTarget;
+            const choice = resetPolicy(accountPolicy);
+            const revoke = choice.optional ? h('input', { type: 'checkbox', name: 'revoke_agent_credentials_on_account_change' }) : null;
+            const body = h('span', { class: 'stack' },
+              h('span', null, `You will see a single-use code, valid for 30 minutes, to pass to them through a trusted channel. Their current password keeps working until they use it. ${choice.text}`),
+              revoke ? h('label', { class: 'toolbar' }, revoke, 'Revoke agent credentials when this reset is used') : null);
+            if (!(await confirmDialog({ title: `Issue a password reset for ${u.display_name}?`, body, confirmLabel: 'Issue reset code' }))) return;
+            const r = await act(button, () => revoke ? ctx.api.issueReset(u.id, revoke.checked === true) : ctx.api.issueReset(u.id)).catch(() => null);
+            if (r) {
+              const impact = r.revoke_agent_credentials_on_account_change === false ? 'Agent credentials will be kept when the code is used.' : 'Agent credentials will be revoked when the code is used.';
+              secretDialog({ title: 'Reset code for ' + u.display_name, body: `Login name ${u.username}. They choose “Set a new password” on the sign-in page and enter the login name and this code. Account ID ${u.id} also works. Shown once. ${impact}`, secret: r.reset_value });
+            }
           } }, 'Reset password'),
           u.id === ctx.me.id ? null : h('button', { type: 'button', class: 'danger', onclick: async (e) => {
-            if (!(await confirmDialog({ title: `Disable ${u.display_name}?`, body: 'They are signed out everywhere and their worker credentials stop working immediately. Their records and past work are kept.', confirmLabel: 'Disable account', danger: true }))) return;
-            try { await act(e.currentTarget, () => ctx.api.disableAccount(u.id), { success: 'Account disabled' }); } catch { return; }
+            const button = e.currentTarget;
+            const preview = await act(button, () => ctx.api.disableAccount(u.id, true)).catch(() => null);
+            if (!preview) return;
+            if (preview.preview === true) {
+              const body = `They are signed out everywhere and their worker credentials stop working immediately. Their records and past work are kept. ${agentImpact(preview, true)}`;
+              if (!(await confirmDialog({ title: `Disable ${u.display_name}?`, body, confirmLabel: 'Disable account', danger: true }))) return;
+              try { await act(button, () => ctx.api.disableAccount(u.id), { success: 'Account disabled' }); } catch { return; }
+            }
             load();
           } }, 'Disable')))))))) : empty('No matching people', null));
     drawGrants();
@@ -186,9 +234,24 @@ export async function account(ctx) {
     setFieldError(form, 'next', '');
     if (v.next !== v.confirm) return setFieldError(form, 'confirm', PASSWORD_MISMATCH);
     setFieldError(form, 'confirm', '');
-    const done = await act(form.querySelector('button'), () => ctx.api.changePassword(ctx.me.id, v.current, v.next), {
-      onError: (e) => { if (e.status === 401) { setFieldError(form, 'current', 'That is not your current password.'); return true; } if (e.status === 422) { setFieldError(form, 'next', e.message); return true; } return false; },
-    }).catch(() => null);
+    const onError = (e) => {
+      if (e.status === 401) { setFieldError(form, 'current', 'That is not your current password.'); return true; }
+      if (e.status === 422) { setFieldError(form, 'next', e.message); return true; }
+      return false;
+    };
+    const button = form.querySelector('button');
+    const preview = await act(button, () => ctx.api.changePassword(ctx.me.id, v.current, v.next, true), { onError }).catch(() => null);
+    if (!preview) return;
+    let done = preview;
+    if (preview.preview === true) {
+      const confirmed = await confirmDialog({
+        title: 'Confirm password change',
+        body: `All sessions will be signed out. ${agentImpact(preview)}`,
+        confirmLabel: 'Change password',
+      });
+      if (!confirmed) return;
+      done = await act(button, () => ctx.api.changePassword(ctx.me.id, v.current, v.next), { onError }).catch(() => null);
+    }
     if (done) { form.reset(); status.textContent = 'Password changed. All sessions have been signed out; sign in again.'; status.hidden = false; }
   });
   // Once the form is in the page (kittrial-5bb.503).

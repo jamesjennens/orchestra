@@ -1850,7 +1850,10 @@ class Service:
         """Effective installation policy. Existing credentials keep their deadlines."""
         saved = self._stored_agent_credential_policy()
         if saved is not None:
-            return dict(saved, source='stored')
+            effective = dict(saved, source='stored')
+            if effective['profile'] == 'office':
+                effective['revoke_agent_credentials_on_account_change'] = True
+            return effective
         profile = self.agent_credential_profile
         policy = dict(_AGENT_CREDENTIAL_POLICIES[profile], profile=profile, source='profile')
         legacy = self._launch_agent_credential_ttl
@@ -1902,6 +1905,8 @@ class Service:
                 saved = dict(values, schema_version=1, profile=profile,
                              saved_from=previous.get('saved_from', previous['source']))
                 _validate_agent_credential_policy(saved)
+                if profile == 'office' and saved['revoke_agent_credentials_on_account_change'] is not True:
+                    raise ValueError('Office always revokes agent credentials on account change (decision kittrial-2cic)')
             except ValueError as error:
                 raise invalid(str(error)) from None
             edits = {field: {'before': previous[field], 'after': saved[field]}
@@ -2330,8 +2335,60 @@ class Service:
             self._save_narrowing()
             return self.project_view(principal, project_id)
 
+    def _account_change_keep_permitted(self):
+        try:
+            policy = self.agent_credential_policy()
+        except Exception:
+            return False
+        return policy.get('profile') == 'home' and \
+            policy.get('revoke_agent_credentials_on_account_change') is False
+
+    def _account_change_revocation(self, requested=None):
+        keep_permitted = self._account_change_keep_permitted()
+        if requested is None:
+            return not keep_permitted
+        if type(requested) is not bool:
+            raise invalid('revoke_agent_credentials_on_account_change must be a boolean')
+        if requested is False and not keep_permitted:
+            raise invalid('The effective agent credential policy requires revocation on account change')
+        return requested
+
+    def _reset_revocation(self, record):
+        frozen = record.get('revoke_agent_credentials_on_account_change')
+        if type(frozen) is not bool:
+            return True
+        return frozen or not self._account_change_keep_permitted()
+
+    def _account_change_impact(self, user_id, revoke):
+        items = []
+        for credential_id, credential in self.state['credentials'].items():
+            agent_id = credential.get('agent_id')
+            if credential.get('user_id') != user_id or not agent_id or credential.get('revoked'):
+                continue
+            agent = self.state['agents'].get(agent_id) or {}
+            items.append({'agent_id': agent_id, 'agent_name': agent.get('name') or agent_id,
+                          'credential_id': credential_id,
+                          'disposition': 'revoke' if revoke else 'keep'})
+        items.sort(key=lambda item: item['credential_id'])
+        return {'revoke_agent_credentials_on_account_change': revoke, 'agent_credentials': items}
+
+    def _account_change_audit(self, user_id, revoke):
+        target, kept = [], []
+        for credential_id, credential in self.state['credentials'].items():
+            if credential.get('user_id') != user_id or credential.get('revoked'):
+                continue
+            if credential.get('agent_id') and not revoke:
+                kept.append(credential_id)
+            else:
+                target.append(credential_id)
+        agent_ids = sorted(agent_id for agent_id, agent in self.state['agents'].items()
+                           if agent.get('owner') == user_id)
+        return {'agent_ids': agent_ids, 'target_credential_ids': sorted(target),
+                'kept_credential_ids': sorted(kept),
+                'revoke_agent_credentials_on_account_change': revoke}
+
     def change_password(self, principal, user_id, current_password, new_password,
-                        source='local', shared_source=False):
+                        source='local', shared_source=False, preview=False):
         if principal is None or principal.via == 'credential':
             raise forbidden('Session authority required for password changes')
         with self.store.lock:
@@ -2347,31 +2404,46 @@ class Service:
                 if not verify_password(user.get('password'), current_password or ''):
                     self._record_failure(user['username'], source, shared_source)
                     raise forbidden('Current password is incorrect')
+            _validate_password(new_password, self.password_min_length)
             if verify_password(user.get('password'), new_password):
                 raise invalid('New password must differ from the current password')
-            with self._widening() as change:
-                # The new secret is undone if it cannot be saved; the sessions and credentials it
-                # ended stay ended (a narrowing keeps its effect, kittrial-5bb.487).
-                change.remember(user, 'password')
-                change.remember(user, 'reset_token')
-                user['password'] = hash_password(new_password, minimum=self.password_min_length)
-                if user.get('reset_token'):
-                    user.pop('reset_token')
-                # A pending reset value must not outlive the password it was meant to replace
-                # (kittrial-5bb.501 F2); the same loop as issue_reset. A narrowing: a failed save
-                # keeps it deleted.
-                for existing, pending in list(self.state['reset_tokens'].items()):
-                    if pending['user_id'] == user_id and not pending['used']:
-                        del self.state['reset_tokens'][existing]
-                self._revoke_sessions_for(user_id)
-                self._revoke_credentials_for(user_id)
-                change.save(keeps_narrowing=True)
-        return {'id': user_id, 'changed': True}
+            revoke = self._account_change_revocation()
+            impact = self._account_change_impact(user_id, revoke)
+            if preview:
+                return dict(impact, id=user_id, preview=True)
+            audit = self._account_change_audit(user_id, revoke)
+            try:
+                with self._widening() as change:
+                    # The new secret is undone if it cannot be saved; the sessions and credentials it
+                    # ended stay ended (a narrowing keeps its effect, kittrial-5bb.487).
+                    change.remember(user, 'password')
+                    change.remember(user, 'reset_token')
+                    user['password'] = hash_password(new_password, minimum=self.password_min_length)
+                    if user.get('reset_token'):
+                        user.pop('reset_token')
+                    # A pending reset value must not outlive the password it was meant to replace
+                    # (kittrial-5bb.501 F2); the same loop as issue_reset. A narrowing: a failed save
+                    # keeps it deleted.
+                    for existing, pending in list(self.state['reset_tokens'].items()):
+                        if pending['user_id'] == user_id and not pending['used']:
+                            del self.state['reset_tokens'][existing]
+                    self._revoke_sessions_for(user_id)
+                    self._revoke_credentials_for(user_id, revoke_agent_credentials=revoke)
+                    change.save(keeps_narrowing=True)
+            except Exception as error:
+                if getattr(error, 'kept_narrowing', False):
+                    error.account_change_audit = audit
+                raise
+        return {'id': user_id, 'changed': True, '_account_change_audit': audit}
 
-    def issue_reset(self, principal, user_id, request_id=None):
+    def issue_reset(self, principal, user_id, request_id=None,
+                    revoke_agent_credentials_on_account_change=None):
         self._require_superuser(principal)
         with self.store.lock:
             user = self._user(user_id)
+            revoke = self._account_change_revocation(revoke_agent_credentials_on_account_change)
+            impact = self._account_change_impact(user_id, revoke)
+            audit = self._account_change_audit(user_id, revoke)
             token = new_token()
             # Issued on the monotone clock, so a value issued during a forward jump that
             # is later corrected never lives past its TTL on that same clock. The raw
@@ -2385,25 +2457,32 @@ class Service:
                 if record['user_id'] == user_id and not record['used']:
                     del self.state['reset_tokens'][existing]
                     superseded = True
-            with self._widening() as change:
-                change.created(self.state['reset_tokens'], token_hash(token))
-                self.state['reset_tokens'][token_hash(token)] = {
-                    'user_id': user_id,
-                    'issued_at': moment,
-                    'issued_raw': raw,
-                    'expires_at': moment + self.reset_ttl,
-                    'used': False,
-                    'issued_by': principal.user_id,
-                }
-                # The new value is undone if it cannot be saved; a previous one it replaced stays
-                # withdrawn (a narrowing keeps its effect, kittrial-5bb.487).
-                change.save(keeps_narrowing=superseded)
+            try:
+                with self._widening() as change:
+                    change.created(self.state['reset_tokens'], token_hash(token))
+                    self.state['reset_tokens'][token_hash(token)] = {
+                        'user_id': user_id,
+                        'issued_at': moment,
+                        'issued_raw': raw,
+                        'expires_at': moment + self.reset_ttl,
+                        'used': False,
+                        'issued_by': principal.user_id,
+                        'revoke_agent_credentials_on_account_change': revoke,
+                    }
+                    # The new value is undone if it cannot be saved; a previous one it replaced stays
+                    # withdrawn (a narrowing keeps its effect, kittrial-5bb.487).
+                    change.save(keeps_narrowing=superseded)
+            except Exception as error:
+                if getattr(error, 'kept_narrowing', False):
+                    error.account_change_audit = audit
+                raise
         # The value is returned once, to the authenticated superuser, and never stored.
-        return {'id': user_id, 'reset_value': token,
-                'expires_at': now_iso(moment + self.reset_ttl), 'single_use': True}
+        return dict(impact, id=user_id, reset_value=token,
+                    expires_at=now_iso(moment + self.reset_ttl), single_use=True,
+                    _account_change_audit=audit)
 
     def redeem_reset(self, identifier, reset_value, new_password, source='local',
-                     shared_source=False, exact_id=False):
+                     shared_source=False, exact_id=False, preview=False):
         _validate_password(new_password, self.password_min_length)
         supplied = identifier if isinstance(identifier, str) else ''
         normalized = supplied.lower()
@@ -2440,6 +2519,11 @@ class Service:
                 for throttle_name in throttle_names:
                     self._record_failure(throttle_name, source, shared_source)
                 raise unauthenticated('Invalid or expired reset value')
+            revoke = self._reset_revocation(record)
+            impact = self._account_change_impact(token_user_id, revoke)
+            if preview:
+                return dict(impact, id=token_user_id, preview=True)
+            audit = self._account_change_audit(token_user_id, revoke)
             try:
                 with self._widening() as change:
                     # The new password is undone and the reset value stays usable if this cannot be
@@ -2449,14 +2533,16 @@ class Service:
                     record['used'] = True
                     user['password'] = hash_password(new_password, minimum=self.password_min_length)
                     self._revoke_sessions_for(token_user_id)
-                    self._revoke_credentials_for(token_user_id)
+                    self._revoke_credentials_for(token_user_id, revoke_agent_credentials=revoke)
                     self._record_success(user['username'], source, shared_source)
                     change.save(keeps_narrowing=True)
             except Exception as error:
                 if getattr(error, 'kept_narrowing', False):
                     error.reset_user_id = token_user_id
+                    error.account_change_impact = impact
+                    error.account_change_audit = audit
                 raise
-        return {'id': token_user_id, 'password_set': True}
+        return {'id': token_user_id, 'password_set': True, '_account_change_audit': audit}
 
     def _assert_not_final_owner(self, user_id):
         """Refuse any change that would leave an active project with zero owners.
@@ -2472,7 +2558,7 @@ class Service:
                 raise conflict('The final active project owner cannot be removed, demoted '
                                'or disabled; assign another owner first', {'project': pid})
 
-    def disable_user(self, principal, user_id):
+    def disable_user(self, principal, user_id, preview=False):
         if principal is None or principal.via == 'credential':
             raise forbidden('Session authority required to disable an account')
         with self.store.lock:
@@ -2485,16 +2571,25 @@ class Service:
             # The final-owner invariant is enforced for every caller, including a
             # superuser disabling a project's sole owner.
             self._assert_not_final_owner(user_id)
-            user['disabled'] = True
-            # A pending reset value must not outlive the account's use either (kittrial-5bb.501 r2,
-            # review item b): the same loop as change_password and issue_reset.
-            for existing, record in list(self.state['reset_tokens'].items()):
-                if record['user_id'] == user_id and not record['used']:
-                    del self.state['reset_tokens'][existing]
-            self._revoke_sessions_for(user_id)
-            self._revoke_credentials_for(user_id)
-            self._save_narrowing()
-        return {'id': user_id, 'disabled': True}
+            revoke = self._account_change_revocation()
+            impact = self._account_change_impact(user_id, revoke)
+            if preview:
+                return dict(impact, id=user_id, preview=True)
+            audit = self._account_change_audit(user_id, revoke)
+            try:
+                user['disabled'] = True
+                # A pending reset value must not outlive the account's use either (kittrial-5bb.501 r2,
+                # review item b): the same loop as change_password and issue_reset.
+                for existing, record in list(self.state['reset_tokens'].items()):
+                    if record['user_id'] == user_id and not record['used']:
+                        del self.state['reset_tokens'][existing]
+                self._revoke_sessions_for(user_id)
+                self._revoke_credentials_for(user_id, revoke_agent_credentials=revoke)
+                self._save_narrowing()
+            except Exception as error:
+                error.account_change_audit = audit
+                raise
+        return {'id': user_id, 'disabled': True, '_account_change_audit': audit}
 
     def _require_superuser(self, principal):
         with self.store.lock:
@@ -2507,9 +2602,10 @@ class Service:
             if session['user_id'] == user_id:
                 session['revoked'] = True
 
-    def _revoke_credentials_for(self, user_id):
+    def _revoke_credentials_for(self, user_id, revoke_agent_credentials=True):
         for credential in self.state['credentials'].values():
-            if credential['user_id'] == user_id:
+            if credential['user_id'] == user_id and (
+                    revoke_agent_credentials or not credential.get('agent_id')):
                 credential['revoked'] = True
 
     # -- login, sessions and credentials ---------------------------------------
