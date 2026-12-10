@@ -5393,5 +5393,245 @@ class TestReviewCiGateR8(unittest.TestCase):
             self.assertEqual(hist_b, [(OPERATOR, 'off', 'required')])
 
 
+class TestReviewCiGateR9(unittest.TestCase):
+    """Fail-first cross-platform tests for kittrial-5bb.680 r9:
+    - r6-receipt-at-bound (MUST, inv-d): r6-derived actor/at run through the exact r7 checks
+      (length bounds <= 64 for at, <= 200 for actor, plus plain_text), so 65- and 100-char set_at
+      r6 receipts read as damage at first read, while every valid upgrade (including 64-char set_at)
+      re-reads valid after one write without archiving the store;
+    - mutant-gaps-r8m04-r8m09 (SHOULD, inv-a/inv-d): kills R8M04 (pre-replace receipt-delete fault
+      reports 'rerun to reconcile', not 'indeterminate') and R8M09 ('r6, project mismatch' reads as
+      damage);
+    - note-restore-wording (NOTE, inv-a): when post-delete sync fails and restore write succeeds
+      but restore sync fails, reports 'could not confirm the restore' instead of 'restoring the
+      receipt also failed'."""
+
+    def test_r6_receipt_at_bound_plain_text_and_project_mismatch(self):
+        """r6-receipt-at-bound (MUST) + R8M09 (SHOULD):
+        (1) Malformed r6 receipt shapes (65-char set_at, 100-char set_at, project mismatch,
+            non-plain-text set_at/set_by) MUST read as confirmed damage at first read;
+        (2) Defense-in-depth: _normalize_ci_gate_reconciled_record enforces plain_text on r6-derived
+            actor/at even if _validate_ci_gate_doc were bypassed;
+        (3) Every successful r6 upgrade (20-char and 64-char boundary set_at) MUST re-read valid
+            after one write (and a subsequent write) without archiving the audit store."""
+        from unittest.mock import patch
+
+        set_at_64 = '2026-12-10T12:00:00Z' + 'x' * 44
+        set_at_65 = '2026-12-10T12:00:00Z' + 'x' * 45
+        set_at_100 = '2026-12-10T12:00:00Z' + '-' * 80
+        self.assertEqual(len(set_at_64), 64)
+        self.assertEqual(len(set_at_65), 65)
+        self.assertEqual(len(set_at_100), 100)
+
+        # (1) Malformed r6 shapes -> confirmed damage at first read
+        with tempfile.TemporaryDirectory() as td:
+            root, projs = TestReviewCiGateR7._seed_reconciled_receipt_via_foreign_set(td)
+            audit_path = root / admin.CI_GATE_AUDIT_FILE
+            good_store = json.loads(audit_path.read_text(encoding='utf-8'))
+            live = good_store['reconciled']['projb']['proposed_doc']
+
+            bad_cases = (
+                ('r6, 65-char set_at', {'project': 'projb', 'proposed_doc': dict(live, set_at=set_at_65)}),
+                ('r6, 100-char set_at', {'project': 'projb', 'proposed_doc': dict(live, set_at=set_at_100)}),
+                ('r6, project mismatch', {'project': 'proja', 'proposed_doc': live}),
+                ('r6, non-plain-text set_at', {'project': 'projb',
+                                               'proposed_doc': dict(live, set_at='2026-12-10T12:00:00Z\u202e')}),
+                ('r6, non-plain-text set_by', {'project': 'projb',
+                                               'proposed_doc': dict(live, set_by=OPERATOR + '\x1b')}),
+            )
+            for label, rec in bad_cases:
+                with self.subTest(case=label):
+                    bad = json.loads(json.dumps(good_store))
+                    bad['reconciled']['projb'] = rec
+                    audit_path.write_text(json.dumps(bad), encoding='utf-8')
+                    _, _, _, reconciled, damage, read_error, _ = admin._ci_gate_audit_store_read_full(root)
+                    self.assertIsNotNone(damage, f'reader accepted invalid receipt ({label})')
+                    self.assertIsNone(read_error)
+                    self.assertEqual(reconciled, {})
+
+            # (2) Direct normalizer defense-in-depth plain_text check on the r6 branch
+            for field, bad_val in (('set_at', '2026-12-10T12:00:00Z\u202e'), ('set_by', OPERATOR + '\x1b')):
+                with self.subTest(normalizer_plain_text=field):
+                    bad_doc = dict(live, **{field: bad_val})
+                    with patch.object(admin, '_validate_ci_gate_doc', return_value=bad_doc):
+                        norm = admin._normalize_ci_gate_reconciled_record(
+                            'projb', {'project': 'projb', 'proposed_doc': bad_doc},
+                        )
+                    self.assertIsNone(
+                        norm,
+                        f'r6 normalizer accepted non-plain-text {field} without running plain_text check!',
+                    )
+
+        # (3) Every successful r6 upgrade (20-char and 64-char set_at) re-reads valid after one write
+        for label, set_at_val in (('20-char', '2026-12-10T12:00:00Z'), ('64-char', set_at_64)):
+            with self.subTest(valid_upgrade=label), tempfile.TemporaryDirectory() as td:
+                root, projs = TestReviewCiGateR7._seed_reconciled_receipt_via_foreign_set(td)
+                audit_path = root / admin.CI_GATE_AUDIT_FILE
+                store = json.loads(audit_path.read_text(encoding='utf-8'))
+                doc_r6 = dict(store['reconciled']['projb']['proposed_doc'], set_at=set_at_val)
+                store['reconciled']['projb'] = {'project': 'projb', 'proposed_doc': doc_r6}
+                audit_path.write_text(json.dumps(store), encoding='utf-8')
+
+                # Read 0: valid upgrade and idempotent under _normalize_ci_gate_reconciled_record
+                entries0, _, _, rec0, damage0, rerr0, _ = admin._ci_gate_audit_store_read_full(root)
+                self.assertIsNone(damage0, f'valid r6 receipt ({label}) flagged as damage: {damage0}')
+                self.assertIsNone(rerr0)
+                self.assertIn('projb', rec0)
+                self.assertEqual(
+                    admin._normalize_ci_gate_reconciled_record('projb', rec0['projb']),
+                    rec0['projb'],
+                )
+
+                # One unrelated write rewrites the store in r7 shape
+                admin.ci_gate_set(root, 'proja', 'off', OPERATOR)
+                self.assertEqual(list(root.glob(f'{admin.CI_GATE_AUDIT_FILE}.damaged*')), [])
+
+                # Read 1 after one write: MUST still read as valid with canonical r7 shape
+                entries1, _, _, rec1, damage1, rerr1, _ = admin._ci_gate_audit_store_read_full(root)
+                self.assertIsNone(damage1, f'upgraded r6 receipt ({label}) became damage after one write: {damage1}')
+                self.assertIsNone(rerr1)
+                self.assertIn('projb', rec1)
+                self.assertEqual(len(entries1), len(entries0) + 1)
+                raw_after = json.loads(audit_path.read_text(encoding='utf-8'))
+                self.assertEqual(set(raw_after['reconciled']['projb']), set(admin._CI_GATE_RECONCILED_KEYS))
+                self.assertEqual(raw_after['reconciled']['projb']['at'], set_at_val)
+
+                # Second unrelated write MUST NOT archive the store or lose projb history
+                admin.ci_gate_set(root, 'proja', 'off', OPERATOR)
+                self.assertEqual(list(root.glob(f'{admin.CI_GATE_AUDIT_FILE}.damaged*')), [])
+                self.assertEqual(len(admin.ci_gate_audit_history(root, 'projb')), 1)
+
+    def test_r8m04_pre_replace_receipt_delete_fault_reports_rerun_not_indeterminate(self):
+        """mutant-gaps-r8m04-r8m09 (SHOULD, R8M04): a single failure of the receipt-deleting write
+        BEFORE its os.replace leaves the receipt intact on disk and MUST report 'rerun to reconcile'
+        (NOT 'indeterminate' / 'restoring the receipt also failed')."""
+        import errno
+        from unittest.mock import patch
+
+        def set_b(root):
+            return admin.ci_gate_set(
+                root, 'projb', 'required', OPERATOR,
+                repository=REPO_SLUG, workflow='Build', required_jobs=['unit'],
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            root, projs = TestReviewCiGateR7._seed_reconciled_receipt_via_foreign_set(td)
+            audit_path = root / admin.CI_GATE_AUDIT_FILE
+            raw_before = json.loads(audit_path.read_bytes())
+            self.assertIn('projb', raw_before.get('reconciled', {}))
+
+            real_replace = admin.os.replace
+            fired = [0]
+
+            def fail_once_before_replace(src, dst, *args, **kwargs):
+                if Path(dst).name == admin.CI_GATE_AUDIT_FILE and fired[0] == 0:
+                    fired[0] += 1
+                    raise OSError(errno.EIO, 'injected pre-replace EIO')
+                return real_replace(src, dst, *args, **kwargs)
+
+            with patch.object(admin.os, 'replace', side_effect=fail_once_before_replace):
+                with self.assertRaises(ValueError) as ctx:
+                    set_b(root)
+
+            self.assertEqual(fired[0], 1, 'pre-replace fault did not trigger')
+            msg = str(ctx.exception)
+            self.assertIn('rerun to reconcile', msg.lower(),
+                          f'R8M04 bug: pre-replace fault should advise rerun to reconcile, got: {msg}')
+            self.assertNotIn('indeterminate', msg.lower(),
+                             f'R8M04 bug: pre-replace fault falsely reported indeterminate: {msg}')
+            self.assertNotIn('restoring the receipt', msg.lower())
+
+            # Receipt is intact on disk, and the retry consumes it cleanly with no duplicate
+            raw_mid = json.loads(audit_path.read_bytes())
+            self.assertIn('projb', raw_mid.get('reconciled', {}))
+            set_b(root)
+            raw_after = json.loads(audit_path.read_bytes())
+            self.assertNotIn('projb', raw_after.get('reconciled', {}))
+            hist = [(e['previous_mode'], e['mode']) for e in admin.ci_gate_audit_history(root, 'projb')]
+            self.assertEqual(hist, [('off', 'required')])
+
+    def test_note_restore_wording_distinguishes_write_failure_from_unconfirmed_sync(self):
+        """note-restore-wording (NOTE, opusrev NOTE-D):
+        (1) When post-delete ack sync fails AND restore write succeeds but restore sync fails,
+            the indeterminate message says 'could not confirm the restore' (NOT 'restoring the
+            receipt also failed');
+        (2) When post-delete ack sync fails AND restore write itself fails, the indeterminate
+            message still says 'restoring the receipt also failed'."""
+        import errno
+        from unittest.mock import patch
+
+        def set_b(root):
+            return admin.ci_gate_set(
+                root, 'projb', 'required', OPERATOR,
+                repository=REPO_SLUG, workflow='Build', required_jobs=['unit'],
+            )
+
+        def raw_store(root):
+            return json.loads((root / admin.CI_GATE_AUDIT_FILE).read_bytes())
+
+        # (1) Restore write succeeds, restore dir-sync fails -> 'could not confirm the restore'
+        with tempfile.TemporaryDirectory() as td:
+            root, projs = TestReviewCiGateR7._seed_reconciled_receipt_via_foreign_set(td)
+            real_sync = admin._fsync_dir
+            root_sync_calls = [0]
+
+            def fail_ack_and_restore_sync(path):
+                if Path(path).resolve() == root.resolve():
+                    root_sync_calls[0] += 1
+                    if root_sync_calls[0] >= 2:
+                        raise OSError(errno.EIO, 'persistent root sync failure')
+                return real_sync(path)
+
+            with patch.object(admin, '_fsync_dir', side_effect=fail_ack_and_restore_sync):
+                with self.assertRaises(ValueError) as ctx:
+                    set_b(root)
+
+            msg = str(ctx.exception)
+            self.assertIn('indeterminate', msg.lower())
+            self.assertIn('could not confirm the restore', msg.lower(),
+                          f'NOTE-D: expected "could not confirm the restore", got: {msg}')
+            self.assertNotIn('restoring the receipt also failed', msg.lower())
+            self.assertNotIn('rerun to reconcile', msg.lower())
+            self.assertIn('show', msg.lower())
+            self.assertIn('history', msg.lower())
+            # Receipt was written before sync failed; subsequent retry is acknowledged cleanly
+            self.assertIn('projb', raw_store(root).get('reconciled', {}))
+            set_b(root)
+            self.assertEqual(
+                [(e['previous_mode'], e['mode']) for e in admin.ci_gate_audit_history(root, 'projb')],
+                [('off', 'required')],
+            )
+
+        # (2) Restore write itself fails -> 'restoring the receipt also failed'
+        with tempfile.TemporaryDirectory() as td:
+            root, projs = TestReviewCiGateR7._seed_reconciled_receipt_via_foreign_set(td)
+            real_sync = admin._fsync_dir
+            real_apw = admin.atomic_private_write
+            ack_sync_failed = [False]
+
+            def fail_ack_sync(path):
+                if Path(path).resolve() == root.resolve() and 'projb' not in raw_store(root).get('reconciled', {}):
+                    ack_sync_failed[0] = True
+                    raise OSError(errno.EIO, 'ack root sync failed')
+                return real_sync(path)
+
+            def fail_restore_write(path, text):
+                if Path(path).name == admin.CI_GATE_AUDIT_FILE and ack_sync_failed[0]:
+                    if 'projb' in json.loads(text).get('reconciled', {}):
+                        raise OSError(errno.EIO, 'rollback write failed')
+                return real_apw(path, text)
+
+            with patch.object(admin, '_fsync_dir', side_effect=fail_ack_sync), \
+                    patch.object(admin, 'atomic_private_write', side_effect=fail_restore_write):
+                with self.assertRaises(ValueError) as ctx:
+                    set_b(root)
+
+            msg = str(ctx.exception)
+            self.assertIn('indeterminate', msg.lower())
+            self.assertIn('restoring the receipt also failed', msg.lower())
+            self.assertNotIn('could not confirm the restore', msg.lower())
+            self.assertNotIn('rerun to reconcile', msg.lower())
+
+
 if __name__ == '__main__':
     unittest.main()
