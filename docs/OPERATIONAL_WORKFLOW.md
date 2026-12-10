@@ -527,3 +527,22 @@ remains readable; other scopes with explicit positive liveness read superseded i
 release-query reports their legacy deployment as `liveness=deployed`.
 Readers use event order, not scope creation order. Membership selection uses the
 newest passing integration event contained in the requested Git release.
+
+---
+
+## Coordinator guidance: dispatch board & vendor pairing (`work board` / `dispatch`)
+
+A coordinator started cold reads the dispatch state directly from the kit without pane captures or chat memory:
+
+- **Read the board:** Run `work board [--lane LANE] [--area AREA] [--idle-minutes N] [--json]` (or `GET /v1/projects/{pid}/board`). Coordinators (`scope='all'`) see every local and linked-program lane (both Orchestra-route and file-route), `current`, `queue`, `expected_done`, manual `capacity` notes (with `expired` status — capacity notes are always hand-written with an expiry, never scraped), `overrides`, `security_clears`, `unlinked`, and the forward-compatible `pm_approvals_owed` slot. Contributors (`scope='own'`) see only their own lane row.
+- **Lane registration & identity edits:**
+  - `lane_id`, non-null `actor`, and `(route, unix_user)` are globally unique across the merged local + program registry (`409` on collision). First registration reusing an existing `unix_user` on another route requires PM standing (`403` for non-PM).
+  - After first registration, editing `vendor` or `actor` on **any** lane (area-local or shared) requires PM standing and an explicit `--reason` (`lane-identity-edit-v1`). Area coordinators continue to manage queue order and capacity notes on their own local lanes.
+- **Shared-lane queues (PM owns order):** Area coordinators may append own-area items to a shared lane's tail, edit/remove own-area entries, and `start`/`complete` only when `queue[0].area` / `current.area` belongs to their own area (always supplying `expected_revision`). Reordering a shared lane or acting on another area's entries requires PM standing (`403`). Completing an entry emits an immutable `lane-queue-completed-v1` record.
+- **Vendor pairing & `approve` rules (both backends):**
+  - Reviewers must come from a different normalized vendor (`anthropic`, `openai`, `google`, `other`) than the contribution's snapshotted builder (`build-attribution-v1`, written immediately on worker `contribute`, or bound via `dispatch attribute-build` from a completed build/plan queue entry for carried file-route builds).
+  - **Non-security items:** `approve` requires at least 1 qualifying standing review from a non-builder vendor (not `same_party` with the builder or approver; approver's own vendor does not matter).
+  - **Security items:** Triggered by native label `security` (latched immediately on label add) OR queue flag `security: true`, and **sticky** until cleared by PM-attested `dispatch security-clear` (`Clear-security: project=<p> task=<t>` + `reason`, visible on `board`). `approve` requires at least 2 qualifying standing reviews from **two different non-builder vendors**.
+  - **PM overrides:** Only a live-attested decision pin `decision:<project>/<id>@<64-hex>` carrying a single `Override-pairing: project=<p> task=<t> target=<tgt> lane=<lane> rule=<same-vendor|security-two-vendor>` line can override a pairing refusal. Initial consumption requires PM standing and is single-use per `(target, lane, rule)`; later stages (`recommend`, `approve`) of that exact same `(target, lane, rule)` honour the consumed override without needing PM standing while still re-verifying live attestation and pin equality. Every override appears on the area `board` read.
+  - **Retiring an area from pairing:** Dropping or superseding `program.member-of` refuses fail-closed; retirement requires PM-attested `dispatch unlink` (`Unlink-dispatch: project=<area> program=<program>` + `reason`), which counts only while the link is not `'linked'` and is invalidated by a live re-link or any `lane-set` listing the area.
+
