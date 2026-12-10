@@ -2,13 +2,28 @@
 
 LANE_READ_SOURCE is the kit constant that koopa's watcher runs on goomba as
 ``sudo -n -u <account> /usr/bin/python3 -I -S -c LANE_READ_SOURCE``. Its sha256
-is pinned in the koopa config (4.1) and checked before every launch. The source is
-read-only (4.3): no write flag, no rename, no remove, no subprocess. Tests execute
-it with injected uid, account, trusted uids, roots path and stat hook; the
-production entry point reads stdin and uses the kernel's uid.
+is pinned in policy.HELPER_SHA256 and checked before every launch. The source is
+read-only (4.3). Tests execute it with injected uid, account, trusted uids, roots
+path and stat hook; the production entry point reads stdin and uses the kernel's uid.
 """
+import sys
+if sys.version_info < (3, 10):
+    # Before every other import, and in syntax Python 3.6 reads: an older interpreter failed in
+    # an import further down, with a traceback that hid the cause (kittrial-5bb.191).
+    sys.stderr.write('lane_file_helper.py needs Python 3.10 or newer and was started with Python %d.%d.%d (%s). '
+                     'Nothing was carried out. Run it with Python 3.10 or newer.\n'
+                     % (sys.version_info[0], sys.version_info[1], sys.version_info[2], sys.executable))
+    sys.exit(2)
 
 LANE_READ_SOURCE = r'''
+import sys
+if sys.version_info < (3, 10):
+    # Before every other import, and in syntax Python 3.6 reads: an older interpreter failed in
+    # an import further down, with a traceback that hid the cause (kittrial-5bb.191).
+    sys.stderr.write('lane_file_helper.py needs Python 3.10 or newer and was started with Python %d.%d.%d (%s). '
+                     'Nothing was carried out. Run it with Python 3.10 or newer.\n'
+                     % (sys.version_info[0], sys.version_info[1], sys.version_info[2], sys.executable))
+    sys.exit(2)
 import errno
 import hashlib
 import json
@@ -19,6 +34,7 @@ import sys
 
 ROOTS_PATH = "/etc/jjbp-lane-file/roots.json"
 ROOTS_CAP_BYTES = 65536
+STDIN_CAP_BYTES = 1048576
 ROOTS_SCHEMA = 1
 NAME_CAP_BYTES = 255
 # Directories are opened O_PATH: search permission only, as the account is "other" on
@@ -39,6 +55,38 @@ class Malformed(Exception):
 
 class Link(Exception):
     pass
+
+
+
+def strict_loads(data, cap):
+    """Parse bytes that cross a trust boundary: capped first, duplicate keys and non-finite numbers refused inline."""
+    if len(data) > cap:
+        raise Malformed("size")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Malformed("utf8")
+
+    def no_duplicates(pairs):
+        keys = [key for key, _ in pairs]
+        if len(set(keys)) != len(keys):
+            raise ValueError("duplicate key")
+        return dict(pairs)
+
+    def no_non_finite(literal):
+        raise ValueError("non-finite number")
+
+    def finite_float(literal):
+        value = float(literal)
+        if value != value or value in (float("inf"), float("-inf")):
+            raise ValueError("non-finite number")
+        return value
+
+    try:
+        return json.loads(text, object_pairs_hook=no_duplicates, parse_constant=no_non_finite,
+                          parse_float=finite_float)
+    except ValueError:
+        raise Malformed("json")
 
 
 def component_ok(name):
@@ -143,8 +191,8 @@ def read_roots(roots_path, trusted_uids, stat_hook):
 
 def parse_entries(data, account):
     try:
-        doc = json.loads(data.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+        doc = strict_loads(data, ROOTS_CAP_BYTES)
+    except Malformed:
         raise Boundary("boundary")
     if not isinstance(doc, dict) or doc.get("schema") != ROOTS_SCHEMA or not isinstance(doc.get("accounts"), dict):
         raise Boundary("boundary")
@@ -207,8 +255,8 @@ def main(stdin_bytes, *, uid=None, account=None, trusted_uids=(0,),
         except KeyError:
             return {"error": "unreadable", "detail": "boundary"}
     try:
-        request = json.loads(stdin_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+        request = strict_loads(stdin_bytes, STDIN_CAP_BYTES)
+    except Malformed:
         return {"error": "unreadable", "detail": "malformed"}
     if not isinstance(request, dict) or request.get("verb") not in ("run", "pin"):
         return {"error": "unreadable", "detail": "malformed"}
@@ -252,3 +300,18 @@ def main(stdin_bytes, *, uid=None, account=None, trusted_uids=(0,),
 if __name__ == "__main__":
     sys.stdout.write(json.dumps(main(sys.stdin.buffer.read()), sort_keys=True))
 '''
+
+
+if __name__ == "__main__":
+    # The watcher never runs this file: it runs LANE_READ_SOURCE with `python3 -I -S -c`. This entry point
+    # only reports the pin, so a deploy can check it without reading stdin or any roots file.
+    import argparse
+    import hashlib
+    parser = argparse.ArgumentParser(
+        description="Lane-file read helper (jjbp-j02.678). The watcher runs LANE_READ_SOURCE "
+                    "as `python3 -I -S -c`; this program only prints the source's sha256.")
+    parser.add_argument("--print-source-sha256", action="store_true",
+                        help="print the sha256 of LANE_READ_SOURCE (UTF-8) and exit")
+    arguments = parser.parse_args()
+    if arguments.print_source_sha256:
+        print(hashlib.sha256(LANE_READ_SOURCE.encode("utf-8")).hexdigest())

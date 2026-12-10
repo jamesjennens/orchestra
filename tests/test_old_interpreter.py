@@ -29,6 +29,7 @@ ADVICE = {'endpoint.py': 'Set "python" in the client configuration to an interpr
           'requirement_records.py': OWN, 'setup_assistant.py': OWN, 'worker.py': OWN, 'worker_gate.py': OWN,
           'tools/http_rev3_probe.py': OWN, 'tools/http_rev4_probe.py': OWN, 'tools/http_rev5_probe.py': OWN,
           'tools/http_security_probe.py': OWN, 'tools/strict_canonical_endpoint.py': OWN,
+          'lane_file_helper.py': OWN,  # kittrial-5bb.678: runs as `python3 -I -S -c` on the lane host (PLAN-678-r7 4.3)
           'tools/demonstrate_review_targeting.py': OWN, 'tools/read_timing.py': OWN,
           'tools/authority_audit_check.py': OWN, 'tools/wake_carrier.py': OWN}
 ENTRY_POINTS = tuple(ADVICE)
@@ -43,6 +44,7 @@ STARTED_UNDER_3_6 = ('activity.py', 'bootstrap.py', 'export_requirements.py', 'p
 #: Five of them carry a shebang anyway (capability_verification.py, http_auth.py, http_authority.py,
 #: proposal_records.py, waiting.py) — a library can be copied beside a program — so only the ``__main__`` block is required.
 MODULES = ('actor_names.py',
+           'lane_file_policy.py',  # kittrial-5bb.678: library-only (no __main__ block); imported by the watcher tests
            'agent_page_direct.py',  # kittrial-5bb.592 r5: library-only (no __main__ block); imported by http_service
            'agent_prompts.py', 'artifacts.py', 'assignee_names.py', 'bd_refusals.py', 'briefing.py',
            'claiming.py',  # kittrial-5bb.352: library-only (no __main__ block); imported by work/waiting/endpoint/http_service

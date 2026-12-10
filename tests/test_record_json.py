@@ -192,6 +192,7 @@ class NoUnguardedParseTests(unittest.TestCase):
         'bootstrap.py': (2, 'bd output on the host'),
         'bd_refusals.py': (1, "bd's own answer to one command; it catches RecursionError itself"),
         'briefing.py': (1, 'bd comment-write receipt; history snapshots use the guard'),
+        'lane_file_helper.py': (1, 'standalone helper source run as `python3 -I -S -c` on the lane host, which cannot import record_json; the one call is inside strict_loads, which caps the size, refuses duplicate keys and non-finite numbers, and answers a refusal for any failure'),
         'capabilities.py': (1, "a graph.json in the caller's own checkout; it catches RecursionError itself"),
         'capability_misses.py': (1, 'the telemetry file the kit writes; any failure starts a new log'),
         'claiming.py': (2, 'the project\'s own .claiming.json, with damaged or unreadable files failing closed'),

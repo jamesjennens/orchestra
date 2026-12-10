@@ -555,5 +555,52 @@ class FailClosedSites(RootsFixture):
         self.assertEqual(reply, {"error": "unreadable", "detail": "boundary"})
 
 
+class TrustBoundaryParsing(RootsFixture):
+    """Answers to Q-B2: every parse that crosses a trust boundary caps its size first, refuses
+    duplicate keys and non-finite numbers inline, and answers a refusal (never a scan)."""
+
+    def test_an_oversize_request_is_refused_before_it_is_parsed(self):
+        huge = b'{"verb":"pin","pad":"' + b"a" * 1048576 + b'"}'
+        self.assertEqual(self.run_helper(huge), {"error": "unreadable", "detail": "malformed"})
+
+    def test_a_duplicate_key_in_the_request_is_refused(self):
+        data = self.write_roots()
+        body = b'{"verb":"run","verb":"pin","roots_sha256":"' + sha(data).encode() + b'","scan":[]}'
+        self.assertEqual(self.run_helper(body), {"error": "unreadable", "detail": "malformed"})
+
+    def test_a_nan_in_the_request_is_refused(self):
+        data = self.write_roots()
+        body = b'{"verb":"run","roots_sha256":"' + sha(data).encode() + b'","scan":[],"x":NaN}'
+        self.assertEqual(self.run_helper(body), {"error": "unreadable", "detail": "malformed"})
+
+    def test_an_infinity_in_the_request_is_refused(self):
+        data = self.write_roots()
+        body = b'{"verb":"run","roots_sha256":"' + sha(data).encode() + b'","scan":[],"x":-Infinity}'
+        self.assertEqual(self.run_helper(body), {"error": "unreadable", "detail": "malformed"})
+
+    def test_a_number_that_overflows_to_infinity_is_refused(self):
+        data = self.write_roots()
+        body = b'{"verb":"run","roots_sha256":"' + sha(data).encode() + b'","scan":[],"x":1e400}'
+        self.assertEqual(self.run_helper(body), {"error": "unreadable", "detail": "malformed"})
+
+    def test_a_duplicate_key_in_the_roots_file_is_a_boundary(self):
+        raw = b'{"schema":1,"accounts":{"' + ME.encode() + b'":["/data/scratch/' + ME.encode() + b'"]},"accounts":{}}'
+        data = self.write_roots(raw=raw)
+        self.assertEqual(self.run_helper(self.request("pin", data=data, roots=[])),
+                         {"error": "unreadable", "detail": "boundary"})
+
+    def test_a_non_finite_number_in_the_roots_file_is_a_boundary(self):
+        raw = b'{"schema":1,"accounts":{"' + ME.encode() + b'":[]},"x":NaN}'
+        data = self.write_roots(raw=raw)
+        self.assertEqual(self.run_helper(self.request("pin", data=data, roots=[])),
+                         {"error": "unreadable", "detail": "boundary"})
+
+    def test_the_helper_source_is_pinned_and_starts_with_the_version_check(self):
+        import hashlib
+        digest = hashlib.sha256(HELPER_SOURCE.encode("utf-8")).hexdigest()
+        self.assertEqual(digest, policy.HELPER_SHA256)
+        self.assertTrue(HELPER_SOURCE.lstrip().startswith("import sys\nif sys.version_info < (3, 10):"))
+
+
 if __name__ == "__main__":
     unittest.main()
