@@ -224,6 +224,9 @@ LANE_FAULT_CLEAR_PREFIX = 'Kind: lane-fault-clear-v1\n'
 # jjbp-j02.678 (PLAN-678-r7 7.1, r7 MUST 3): the writer grant on a standing ops task. Written only by the
 # host-side admin operation (PM standing or installation admin, audited); never on the raw path.
 OPS_TASK_WRITER_GRANT_PREFIX = 'Kind: ops-task-writer-grant-v1\n'
+# kittrial-5bb.678 (PLAN-678-r7 5.1, 11.3): a lane-file event. Written only by the watcher's in-process journal writer
+# (intent first, lanefile/writer.py); the raw and route paths are never legitimate, and a comment alone has no effect.
+LANE_FILE_EVENT_PREFIX = 'Kind: lane-file-event-v1\n'
 # kittrial-5bb.343. The coordinator's recorded hand-back of an integrated task to
 # its assignee. Reserved so the raw `comments add` path can never plant one; the
 # record is honoured only with its host journal entry
@@ -304,6 +307,7 @@ RESERVED = (
      'decisions record on the coordination host or in the web interface'),
     (LANE_STATE_PREFIX, 'lane state', 'checkpoint TASK --file checkpoint.json (the lane_state key)'),
     (LANE_FAULT_CLEAR_PREFIX, 'lane fault clear', 'coordinator fault-clear on the coordination host'),
+    (LANE_FILE_EVENT_PREFIX, 'lane-file event', 'the lane-file watcher on koopa (journal first; never a raw write)'),
     (OPS_TASK_WRITER_GRANT_PREFIX, 'ops task writer grant',
      'admin.py ops-grant on the coordination host (PM standing or installation admin, audited)'),
     (ASSIGNEE_FOLLOWON_PREFIX, 'assignee follow-on record',
@@ -995,7 +999,8 @@ RECORD_COMMENT_FAMILIES = ('Kind: reference-', 'Kind: requirement-proposal-',
 # matching comments from history (is_record_comment), and real delegation and attestation records
 # must stay visible as comments.
 RESERVED_LOOKALIKE_FAMILIES = ('Kind: delegation-', 'Kind: decision-attest-',
-                               'Kind: wait-snooze-', 'Kind: wait-escalation-')
+                               'Kind: wait-snooze-', 'Kind: wait-escalation-',
+                               'Kind: lane-file-event-')
 
 
 def is_wait_meta_comment(text):
@@ -2282,6 +2287,9 @@ def is_legitimate_writer(body, actor=None, task=None):
         # written by the host-side structured operation (admin.py void-record,
         # under the project lock); every raw path stays rejected, exactly like
         # handoff records.
+        return False
+    if body.startswith(LANE_FILE_EVENT_PREFIX):
+        # kittrial-5bb.678 11.3: only the watcher's journal writer; a declared writer name proves nothing.
         return False
     if body.startswith(OPS_TASK_WRITER_GRANT_PREFIX):
         # The writer grant on an ops task: only the audited host-side admin operation writes it.

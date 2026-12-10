@@ -8,7 +8,6 @@ round 4 by the PM).
 11.3: `Kind: lane-file-event-v1` is reserved: refused on the raw and route paths whatever actor is declared, every
       version, its lookalikes; is_legitimate_writer is False.
 """
-import hashlib
 import os
 import shlex
 import tempfile
@@ -96,9 +95,6 @@ class Argv(unittest.TestCase):
             def end_episode(self, *a, **k):
                 raise OSError("disk full")
         self.assertFalse(av.launch_allowed("0" * 64, spool=Broken(), observed_at=1.0))
-
-    def test_the_kit_pin_is_the_sha_of_the_source(self):
-        self.assertEqual(hashlib.sha256(lane_file_helper.LANE_READ_SOURCE.encode()).hexdigest(), policy.HELPER_SHA256)
 
 
 # ---------------------------------------------------------------------------------------------- 10

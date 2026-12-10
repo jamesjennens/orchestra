@@ -23,7 +23,7 @@ DETAIL_CODES = {
 }
 PIN_KINDS = frozenset(DETAIL_CODES)
 #: sha256 of lane_file_helper.LANE_READ_SOURCE (UTF-8). Checked by the test suite and, at deploy, by koopa (PLAN-678-r7 4.1).
-HELPER_SHA256 = "7cce412e1fff1688a0d0657601659d9ab1ce0fa9b1b88bacd16b683ecf96859a"
+HELPER_SHA256 = "40cc607649417a8a41c82384d4caf000de7ef785c7cfb6bc3f5a139fad2119d0"
 PIN_REPLY = {"roots-pin-mismatch": "roots-pin-mismatch", "helper-pin-mismatch": "helper-pin-mismatch"}
 
 

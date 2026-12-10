@@ -514,7 +514,7 @@ def main(stdin_bytes, *, uid=None, account=None, trusted_uids=(0,),
             finally:
                 os.close(listing)
         out.append(reply)
-    discover_cap = min(_tighter(request.get("discover_cap"), KIT_DISCOVER_CAP), KIT_DISCOVER_CAP)
+    discover_cap = min(_tighter(request.get("max_entries"), KIT_DISCOVER_CAP), KIT_DISCOVER_CAP)
     counter = [0]
     found = []
     for root in discover_roots:
@@ -538,7 +538,7 @@ def main(stdin_bytes, *, uid=None, account=None, trusted_uids=(0,),
     return {"status": "ok", "roots": out, "discover": found,
             "effective": {"file_cap_bytes": file_cap, "file_deadline_s": file_seconds,
                           "account_deadline_s": account_seconds, "account_bytes": share,
-                          "discover_cap": discover_cap}}
+                          "max_entries": discover_cap}}
 
 
 def _tighter(requested, kit):
