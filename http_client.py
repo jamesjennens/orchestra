@@ -621,7 +621,8 @@ class Client:
                    supersedes=None, follows=None, contribution=None, items=None, resolutions=None,
                    reason=None, reviewer=None, request=None, item=None, disposition=None,
                    verdict=None, method=None, sha256=None, bytes_=None, hold=None,
-                   checks=None, adopt_recommendation=None, declared_tool=None, declared_model=None):
+                   checks=None, adopt_recommendation=None, declared_tool=None, declared_model=None,
+                   override_decision_id=None):
         """Record one contribution/review operation.
 
         The canonical backend forwards exactly the fields the operation needs, so the
@@ -655,7 +656,8 @@ class Client:
                 'disposition': disposition, 'verdict': verdict, 'method': method,
                 'sha256': sha256, 'bytes': bytes_, 'hold': hold,
                 'checks': checks, 'adopt_recommendation': adopt_recommendation,
-                'declared_tool': declared_tool, 'declared_model': declared_model}
+                'declared_tool': declared_tool, 'declared_model': declared_model,
+                'override_decision_id': override_decision_id}
         kept_nullable = {'operation_id'}
         if operation != 'recommend':
             kept_nullable.add('previous')
