@@ -1434,24 +1434,21 @@ print(json.dumps(admin.coordination_backup(root, project)))
                 'acceptance_state': 'accepted', 'acceptance': acceptance(),
             })
 
-        # (1) OPERATOR accepts Case B with ACTOR promoted -> MUST write audit everywhere!
-        cb_acc = self._run_interface_apply(OPERATOR, {
-            'schema_version': 1, 'operation': 'accept', 'operation_id': 'r7-3-op-caseb',
-            'key': rev2_cb['key'], 'revision': 2, 'record_sha256': rev2_cb['sha256'],
-            'acceptance_state': 'accepted', 'acceptance': acceptance(),
-        }, reason='promoted Case B accept')
-        self.assertEqual(3, cb_acc['revision'])
-        audit_cb = cb_acc.get('escape_hatch_audit')
-        self.assertIsInstance(audit_cb, dict, 'r6-3 bug: missing escape_hatch_audit when coordinator promoted!')
-        self.assertEqual(OPERATOR, audit_cb['operator'])
-        self.assertEqual([1], audit_cb['bound_revisions'])
-        self.assertEqual('promoted Case B accept', audit_cb['reason'])
-        rcpt_cb = json.loads((self.project_path / '.interface-requests'
-                              / (content_hash({'operation_id': 'r7-3-op-caseb'}) + '.json')).read_text(encoding='utf-8'))
-        self.assertEqual(audit_cb, rcpt_cb.get('staging_escape_audit'))
+        # (1) C1 (AUTHORITY-670 v2.1 §4 C1 / v3.2 E5): with ACTOR promoted into operators,
+        # ACTOR is in the operator/PM party, so OPERATOR accepting Case B MUST BE REFUSED
+        # with no receipt and no audit note.
+        rcpt_cb_path = (self.project_path / '.interface-requests'
+                        / (content_hash({'operation_id': 'r7-3-op-caseb'}) + '.json'))
         row_cb = next(r for r in self.natives[PROGRAM].rows if r['id'] == rev2_cb['native_id'])
-        self.assertTrue(any('promoted Case B accept' in c['text'] and c.get('author') == OPERATOR
-                            for c in row_cb.get('comments', [])))
+        with self.assertRaisesRegex(ValueError, 'operator or PM party|same-party|cannot accept'):
+            self._run_interface_apply(OPERATOR, {
+                'schema_version': 1, 'operation': 'accept', 'operation_id': 'r7-3-op-caseb',
+                'key': rev2_cb['key'], 'revision': 2, 'record_sha256': rev2_cb['sha256'],
+                'acceptance_state': 'accepted', 'acceptance': acceptance(),
+            }, reason='promoted Case B accept')
+        self.assertFalse(rcpt_cb_path.exists())
+        self.assertFalse(any(str(c.get('text', '')).startswith('JJBP staging escape-hatch acceptance by ')
+                             for c in row_cb.get('comments', [])))
 
         # (3b) ACTOR tries to accept its OWN bound target p6 -> REFUSED!
         with self.assertRaisesRegex(ValueError, 'own staged|cannot accept'):
@@ -1461,18 +1458,53 @@ print(json.dumps(admin.coordination_backup(root, project)))
                 'acceptance_state': 'accepted', 'acceptance': acceptance(),
             })
 
-        # (2) OPERATOR accepts bound target p6 with ACTOR promoted -> MUST write audit everywhere!
+        # (2) C1: with ACTOR promoted into operators, OPERATOR accepting bound target p6 MUST BE
+        # REFUSED with no receipt and no audit note.
+        rcpt_p6_path = (self.project_path / '.interface-requests'
+                        / (content_hash({'operation_id': 'r7-3-op-p6'}) + '.json'))
+        row_p6 = next(r for r in self.natives[PROGRAM].rows if r['id'] == p6['native_id'])
+        with self.assertRaisesRegex(ValueError, 'operator or PM party|same-party|cannot accept'):
+            self._run_interface_apply(OPERATOR, {
+                'schema_version': 1, 'operation': 'accept', 'operation_id': 'r7-3-op-p6',
+                'key': key_p6, 'revision': 1, 'record_sha256': p6['sha256'],
+                'acceptance_state': 'accepted', 'acceptance': acceptance(),
+            }, reason='promoted bound target accept')
+        self.assertFalse(rcpt_p6_path.exists())
+        self.assertFalse(any(str(c.get('text', '')).startswith('JJBP staging escape-hatch acceptance by ')
+                             for c in row_p6.get('comments', [])))
+
+        # r6-3 audit coverage retained on a NON-operator staging author (ACTOR removed from operators):
+        # OPERATOR accepting both Case B and bound target p6 writes the full audit everywhere.
+        self.config['operators'] = [OPERATOR]
+        self.write_config()
+        cb_acc = self._run_interface_apply(OPERATOR, {
+            'schema_version': 1, 'operation': 'accept', 'operation_id': 'r7-3-op-caseb-nonop',
+            'key': rev2_cb['key'], 'revision': 2, 'record_sha256': rev2_cb['sha256'],
+            'acceptance_state': 'accepted', 'acceptance': acceptance(),
+        }, reason='non-operator Case B accept')
+        self.assertEqual(3, cb_acc['revision'])
+        audit_cb = cb_acc.get('escape_hatch_audit')
+        self.assertIsInstance(audit_cb, dict, 'r6-3 bug: missing escape_hatch_audit on Case B!')
+        self.assertEqual(OPERATOR, audit_cb['operator'])
+        self.assertEqual([1], audit_cb['bound_revisions'])
+        self.assertEqual('non-operator Case B accept', audit_cb['reason'])
+        rcpt_cb = json.loads((self.project_path / '.interface-requests'
+                              / (content_hash({'operation_id': 'r7-3-op-caseb-nonop'}) + '.json')).read_text(encoding='utf-8'))
+        self.assertEqual(audit_cb, rcpt_cb.get('staging_escape_audit'))
+        self.assertTrue(any('non-operator Case B accept' in c['text'] and c.get('author') == OPERATOR
+                            for c in row_cb.get('comments', [])))
+
         p6_acc = self._run_interface_apply(OPERATOR, {
-            'schema_version': 1, 'operation': 'accept', 'operation_id': 'r7-3-op-p6',
+            'schema_version': 1, 'operation': 'accept', 'operation_id': 'r7-3-op-p6-nonop',
             'key': key_p6, 'revision': 1, 'record_sha256': p6['sha256'],
             'acceptance_state': 'accepted', 'acceptance': acceptance(),
-        }, reason='promoted bound target accept')
+        }, reason='non-operator bound target accept')
         self.assertEqual(2, p6_acc['revision'])
         audit_p6 = p6_acc.get('escape_hatch_audit')
-        self.assertIsInstance(audit_p6, dict, 'r6-3 bug: missing escape_hatch_audit on promoted bound target!')
+        self.assertIsInstance(audit_p6, dict, 'r6-3 bug: missing escape_hatch_audit on bound target!')
         self.assertEqual([1], audit_p6['bound_revisions'])
-        row_p6 = next(r for r in self.natives[PROGRAM].rows if r['id'] == p6['native_id'])
-        self.assertTrue(any('promoted bound target accept' in c['text'] for c in row_p6.get('comments', [])))
+        self.assertTrue(any('non-operator bound target accept' in c['text'] and c.get('author') == OPERATOR
+                            for c in row_p6.get('comments', [])))
 
     def test_r7_4_reconcile_complete_preserves_staging_audit_verified_and_comment_idempotently(self):
         # r6-4 (opusrev SHOULD-2 / P670R6Kill crash point): kill interface-apply right at the
@@ -1818,14 +1850,21 @@ print(json.dumps(admin.coordination_backup(root, project)))
             finally:
                 reg_path.write_text(json.dumps(base_reg), encoding='utf-8')
 
-            # Independent operator still accepted with verified_staging_provenance=True.
-            acc_indep = self._run_interface_apply(indep, {
-                'schema_version': 1, 'operation': 'accept', 'operation_id': 'r9-q1-indep-bound',
-                'key': k_bound, 'revision': 1, 'record_sha256': d_bound['sha256'],
-                'acceptance_state': 'accepted', 'acceptance': acceptance(),
-            })
-            self.assertEqual(2, acc_indep['revision'])
-            self.assertTrue(acc_indep['escape_hatch_audit']['verified_staging_provenance'])
+            # Independent operator still accepted with verified_staging_provenance=True
+            # (with helper off operators so ACTOR's principal is not an operator under C1).
+            self.config['operators'] = [OPERATOR, indep]
+            self.write_config()
+            try:
+                acc_indep = self._run_interface_apply(indep, {
+                    'schema_version': 1, 'operation': 'accept', 'operation_id': 'r9-q1-indep-bound',
+                    'key': k_bound, 'revision': 1, 'record_sha256': d_bound['sha256'],
+                    'acceptance_state': 'accepted', 'acceptance': acceptance(),
+                })
+                self.assertEqual(2, acc_indep['revision'])
+                self.assertTrue(acc_indep['escape_hatch_audit']['verified_staging_provenance'])
+            finally:
+                self.config['operators'] = [OPERATOR, helper, indep]
+                self.write_config()
 
         # (2) Rollback / route absent state: jjbp-helper STILL refused with no audit and no effect;
         #     independent operator still accepted.
@@ -1846,6 +1885,8 @@ print(json.dumps(admin.coordination_backup(root, project)))
                 self.assertEqual([], audit_comments_for(d_roll['native_id']))
                 self.assertEqual([1], sorted(revisions_for(d_roll['native_id'])))
 
+                self.config['operators'] = [OPERATOR, indep]
+                self.write_config()
                 acc_roll = self._run_interface_apply(indep, {
                     'schema_version': 1, 'operation': 'accept', 'operation_id': 'r9-q1-indep-roll',
                     'key': k_roll, 'revision': 1, 'record_sha256': d_roll['sha256'],
@@ -1854,6 +1895,7 @@ print(json.dumps(admin.coordination_backup(root, project)))
                 self.assertEqual(2, acc_roll['revision'])
                 self.assertFalse(acc_roll['escape_hatch_audit']['verified_staging_provenance'])
             finally:
+                self.config['operators'] = [OPERATOR, helper, indep]
                 self.config[CONFIG] = saved_cfg
                 self.write_config()
 
@@ -1885,7 +1927,9 @@ print(json.dumps(admin.coordination_backup(root, project)))
                 self.write_config()
                 reg_path.write_text(json.dumps(base_reg), encoding='utf-8')
 
-            # Once registry is readable again, independent operator succeeds.
+            # Once registry is readable again, independent operator succeeds (helper off operators per C1).
+            self.config['operators'] = [OPERATOR, indep]
+            self.write_config()
             ok = self._run_interface_apply(OPERATOR, {
                 'schema_version': 1, 'operation': 'accept', 'operation_id': 'r9-q1-reg-recovered',
                 'key': k_reg, 'revision': 1, 'record_sha256': d_reg['sha256'],
@@ -2278,7 +2322,8 @@ print(json.dumps(admin.coordination_backup(root, project)))
             self.write_config()
             reg_path.write_text(json.dumps(base_reg), encoding='utf-8')
 
-        # Once .sessions.json is restored, same-party helper is still refused while OPERATOR succeeds.
+        # Once .sessions.json is restored, same-party helper is still refused while OPERATOR succeeds
+        # (with helper off operators so ACTOR's principal is not an operator under C1).
         _, _, _, restored_key, restored_draft = cases[0]
         with self.assertRaisesRegex(ValueError, 'own staged|same-party|cannot accept'):
             self._run_interface_apply(helper, {
@@ -2286,6 +2331,8 @@ print(json.dumps(admin.coordination_backup(root, project)))
                 'key': restored_key, 'revision': 1, 'record_sha256': restored_draft['sha256'],
                 'acceptance_state': 'accepted', 'acceptance': acceptance(),
             })
+        self.config['operators'] = [OPERATOR]
+        self.write_config()
         accepted = self._run_interface_apply(OPERATOR, {
             'schema_version': 1, 'operation': 'accept', 'operation_id': 'r10-q1-restored-op',
             'key': restored_key, 'revision': 1, 'record_sha256': restored_draft['sha256'],
@@ -2526,3 +2573,821 @@ print(json.dumps(admin.coordination_backup(root, project)))
         finally:
             self.config[CONFIG] = saved_cfg
             self.write_config()
+
+    def test_r11_m1_recreated_registry_refused_and_web_ssh_pinned(self):
+        """r10-m1-recreated-registry (AUTHORITY-670 v2.1 §1): after .sessions.json is deleted,
+        one bound-key `session register` recreates a valid registry lacking the bound staging
+        author; escape-hatch accept MUST remain refused in every setting state (enabled and
+        absent/rollback, including via the coordinator's own key) with no receipt and no note,
+        and web accept + SSH admission also stay closed."""
+        import uuid
+        import interface_records
+        import jjbp_interface_drafts as staging
+        from requirements import content_hash
+
+        helper = 'jjbp-helper'
+        self.config['operators'] = [OPERATOR, helper]
+        self.write_config()
+        reg_path = self.project_path / '.sessions.json'
+        good_reg = json.loads(reg_path.read_text(encoding='utf-8'))
+        good_reg['owners'][helper] = PRINCIPAL
+        reg_path.write_text(json.dumps(good_reg), encoding='utf-8')
+        saved_cfg = dict(self.config[CONFIG])
+
+        def receipt_for(op_id):
+            return self.project_path / '.interface-requests' / (content_hash({'operation_id': op_id}) + '.json')
+
+        def audit_comments(row_id):
+            row = next(r for r in self.natives[PROGRAM].rows if r['id'] == row_id)
+            return [c for c in row.get('comments', [])
+                    if isinstance(c, dict) and str(c.get('text', '')).startswith('JJBP staging escape-hatch acceptance by ')]
+
+        def revisions(row_id):
+            row = next(r for r in self.natives[PROGRAM].rows if r['id'] == row_id)
+            live = interface_records.KIND.live_row(row, self.config['operators'])[0]
+            return sorted(interface_records.KIND.existing_revisions(live))
+
+        for tag, state_name, key_principal in (
+            ('ra', 'absent', 'person:other-lane'),
+            ('re', 'enabled', 'person:other-lane'),
+            ('rc', 'absent', PRINCIPAL),
+        ):
+            with self.subTest(case=tag, state=state_name, principal=key_principal):
+                self.config[CONFIG] = dict(saved_cfg)
+                self.config['operators'] = [OPERATOR, helper]
+                self.write_config()
+                reg_path.write_text(json.dumps(good_reg), encoding='utf-8')
+                key = f'iface.r11m1{tag}.v1'
+                draft = self.success('propose', self.draft(key=key, operation_id=f'r11-m1-{tag}-prop'))
+                if state_name == 'absent':
+                    del self.config[CONFIG]
+                    self.write_config()
+                reg_path.unlink()
+                try:
+                    # 1) Deleted registry refuses helper and closes web + SSH admission.
+                    with self.assertRaisesRegex(ValueError, 'registry|missing|unreadable'):
+                        self._run_interface_apply(helper, {
+                            'schema_version': 1, 'operation': 'accept', 'operation_id': f'r11-m1-{tag}-del',
+                            'key': key, 'revision': 1, 'record_sha256': draft['sha256'],
+                            'acceptance_state': 'accepted', 'acceptance': acceptance(),
+                        })
+                    self.assertFalse(receipt_for(f'r11-m1-{tag}-del').exists())
+                    self.refused('accept', self.accept_body(draft, key=key, operation_id=f'r11-m1-{tag}-web-del'),
+                                 route='web', message='provenance')
+                    with patch.object(sys.modules['__main__'], '__file__', str(self.wrapper), create=True):
+                        self.assertIsNone(staging.admitted(
+                            self.root, self.project_path, self.wrapper, PROGRAM, ACTOR,
+                            PRINCIPAL, frozenset({PROGRAM, AREA}),
+                        ))
+
+                    # 2) Routine bound-key `session register` recreates a valid registry without ACTOR.
+                    reg_req = {'project': PROGRAM, 'actor': 'anything', 'action': 'session',
+                               'args': ['register', '--name', f'relaunch-{tag}',
+                                        '--request-id', str(uuid.uuid4())]}
+                    ans = self.endpoint.execute(self.root, reg_req,
+                                                key_projects=frozenset({PROGRAM, AREA}),
+                                                key_principal=key_principal)
+                    self.assertEqual(0, ans['returncode'], ans)
+                    recreated = json.loads(reg_path.read_text(encoding='utf-8'))
+                    self.assertNotIn(ACTOR, recreated.get('owners', {}))
+
+                    # 3) Hatch accept MUST remain refused for both helper and OPERATOR (no receipt, no note).
+                    for op_actor in (helper, OPERATOR):
+                        op_id = f'r11-m1-{tag}-after-{op_actor}'
+                        with self.assertRaisesRegex(ValueError, 'no longer records|bound staging author|refusing'):
+                            self._run_interface_apply(op_actor, {
+                                'schema_version': 1, 'operation': 'accept', 'operation_id': op_id,
+                                'key': key, 'revision': 1, 'record_sha256': draft['sha256'],
+                                'acceptance_state': 'accepted', 'acceptance': acceptance(),
+                            })
+                        self.assertFalse(receipt_for(op_id).exists())
+                        self.assertEqual([], audit_comments(draft['native_id']))
+                        self.assertEqual([1], revisions(draft['native_id']))
+
+                    # 4) §1 pin: web accept and SSH admission also stay closed on the recreated registry.
+                    self.refused('accept', self.accept_body(draft, key=key, operation_id=f'r11-m1-{tag}-web-rec'),
+                                 route='web', message='provenance')
+                    with patch.object(sys.modules['__main__'], '__file__', str(self.wrapper), create=True):
+                        self.assertIsNone(staging.admitted(
+                            self.root, self.project_path, self.wrapper, PROGRAM, ACTOR,
+                            PRINCIPAL, frozenset({PROGRAM, AREA}),
+                        ))
+                finally:
+                    self.config[CONFIG] = dict(saved_cfg)
+                    self.config['operators'] = [OPERATOR]
+                    self.write_config()
+                    reg_path.write_text(json.dumps(good_reg), encoding='utf-8')
+
+    def test_r11_c1_operator_party_author_refused_and_non_operator_accepted(self):
+        """r11-c1-operator-party-author (AUTHORITY-670 v2.1 §4 C1 / ANSWERS-670-r11 Q1a, Q1b, Q2):
+        - Any bound revision whose staging author is in the operator/PM party (listed operator,
+          shared principal with a listed operator, binding principal matching a listed operator, or
+          PM standing in the target program when --state is supplied) MUST be refused in EVERY
+          setting state with no receipt and no note; malformed inputs fail closed (R5).
+        - Without --state, the hatch NEVER loads http-state.json.
+        - A bound non-operator, non-PM author IS accepted by an independent operator."""
+        import http_authority
+        import interface_records
+        import jjbp_interface_drafts as staging
+        from requirements import content_hash
+
+        helper = 'jjbp-helper'
+        reg_path = self.project_path / '.sessions.json'
+        base_reg = json.loads(reg_path.read_text(encoding='utf-8'))
+        saved_cfg = dict(self.config[CONFIG])
+
+        def receipt_for(op_id):
+            return self.project_path / '.interface-requests' / (content_hash({'operation_id': op_id}) + '.json')
+
+        def audit_comments(row_id):
+            row = next(r for r in self.natives[PROGRAM].rows if r['id'] == row_id)
+            return [c for c in row.get('comments', [])
+                    if isinstance(c, dict) and str(c.get('text', '')).startswith('JJBP staging escape-hatch acceptance by ')]
+
+        def revisions(row_id):
+            row = next(r for r in self.natives[PROGRAM].rows if r['id'] == row_id)
+            live = interface_records.KIND.live_row(row, self.config['operators'])[0]
+            return sorted(interface_records.KIND.existing_revisions(live))
+
+        def set_setting(state_name):
+            if state_name == 'enabled':
+                self.config[CONFIG] = dict(saved_cfg)
+            elif state_name == 'absent':
+                self.config.pop(CONFIG, None)
+            elif state_name == 'disabled':
+                self.config[CONFIG] = dict(saved_cfg, enabled=False)
+            elif state_name == 'other-program':
+                self.config[CONFIG] = dict(saved_cfg, program='north')
+            else:
+                raise AssertionError(state_name)
+            self.write_config()
+
+        # (1) Direct operator listing (ACTOR in operators) -> refused in all 4 setting states.
+        dir_drafts = {}
+        for idx, st in enumerate(('enabled', 'absent', 'disabled', 'other-program')):
+            k = f'iface.r11c1d{idx}.v1'
+            dir_drafts[st] = (k, self.success('propose', self.draft(key=k, operation_id=f'r11-c1-dir-{idx}-prop')))
+        self.config['operators'] = [OPERATOR, ACTOR]
+        self.write_config()
+        try:
+            for st, (key_dir, d_dir) in dir_drafts.items():
+                set_setting(st)
+                op_id = f'r11-c1-dir-{st}'
+                with self.subTest(case='direct-operator', state=st):
+                    with self.assertRaisesRegex(ValueError, 'operator or PM party|same-party'):
+                        self._run_interface_apply(OPERATOR, {
+                            'schema_version': 1, 'operation': 'accept', 'operation_id': op_id,
+                            'key': key_dir, 'revision': 1, 'record_sha256': d_dir['sha256'],
+                            'acceptance_state': 'accepted', 'acceptance': acceptance(),
+                        })
+                    self.assertFalse(receipt_for(op_id).exists())
+                    self.assertEqual([], audit_comments(d_dir['native_id']))
+                    self.assertEqual([1], revisions(d_dir['native_id']))
+        finally:
+            self.config['operators'] = [OPERATOR]
+            self.config[CONFIG] = dict(saved_cfg)
+            self.write_config()
+
+        # (2) Shared principal with a listed operator (jjbp-helper in operators, same PRINCIPAL)
+        #     -> independent OPERATOR refused in all 4 setting states.
+        shr_drafts = {}
+        for idx, st in enumerate(('enabled', 'absent', 'disabled', 'other-program')):
+            k = f'iface.r11c1s{idx}.v1'
+            shr_drafts[st] = (k, self.success('propose', self.draft(key=k, operation_id=f'r11-c1-shr-{idx}-prop')))
+        key_bindp = 'iface.r11c1bp.v1'
+        d_bindp = self.success('propose', self.draft(key=key_bindp, operation_id='r11-c1-bp-prop'))
+        reg_with_helper = copy.deepcopy(base_reg)
+        reg_with_helper['owners'][helper] = PRINCIPAL
+        reg_path.write_text(json.dumps(reg_with_helper), encoding='utf-8')
+        self.config['operators'] = [OPERATOR, helper]
+        self.write_config()
+        try:
+            for st, (key_shr, d_shr) in shr_drafts.items():
+                set_setting(st)
+                op_id = f'r11-c1-shr-{st}'
+                with self.subTest(case='shared-operator-principal', state=st):
+                    with self.assertRaisesRegex(ValueError, 'operator or PM party|same-party'):
+                        self._run_interface_apply(OPERATOR, {
+                            'schema_version': 1, 'operation': 'accept', 'operation_id': op_id,
+                            'key': key_shr, 'revision': 1, 'record_sha256': d_shr['sha256'],
+                            'acceptance_state': 'accepted', 'acceptance': acceptance(),
+                        })
+                    self.assertFalse(receipt_for(op_id).exists())
+                    self.assertEqual([], audit_comments(d_shr['native_id']))
+                    self.assertEqual([1], revisions(d_shr['native_id']))
+
+            # (2b) Binding principal matches listed operator even if ACTOR was re-adopted elsewhere.
+            set_setting('absent')
+            moved = copy.deepcopy(reg_with_helper)
+            moved['owners'][ACTOR] = 'person:re-adopted-elsewhere'
+            reg_path.write_text(json.dumps(moved), encoding='utf-8')
+            with self.subTest(case='binding-principal-operator'):
+                with self.assertRaisesRegex(ValueError, 'operator or PM party|same-party'):
+                    self._run_interface_apply(OPERATOR, {
+                        'schema_version': 1, 'operation': 'accept', 'operation_id': 'r11-c1-bindp',
+                        'key': key_bindp, 'revision': 1, 'record_sha256': d_bindp['sha256'],
+                        'acceptance_state': 'accepted', 'acceptance': acceptance(),
+                    })
+                self.assertFalse(receipt_for('r11-c1-bindp').exists())
+                self.assertEqual([], audit_comments(d_bindp['native_id']))
+        finally:
+            self.config['operators'] = [OPERATOR]
+            self.config[CONFIG] = dict(saved_cfg)
+            self.write_config()
+            reg_path.write_text(json.dumps(base_reg), encoding='utf-8')
+
+        # (3) Supplied --state shows PM standing in target program (worker credential issued by PM
+        #     holding CAP_COORDINATE in PROGRAM) -> refused in both enabled and absent states;
+        #     per-target-project [Q4]: PM standing ONLY in AREA (contributor in PROGRAM) is accepted.
+        pm_drafts = {}
+        for idx, st in enumerate(('enabled', 'absent')):
+            k = f'iface.r11c1p{idx}.v1'
+            pm_drafts[st] = (k, self.success('propose', self.draft(key=k, operation_id=f'r11-c1-pm-{idx}-prop')))
+        key_q4 = 'iface.r11c1q4.v1'
+        d_q4 = self.success('propose', self.draft(key=key_q4, operation_id='r11-c1-q4-prop'))
+        pm_state = copy.deepcopy(self.state)
+        pm_state['credentials']['cred_pm_worker'] = {
+            'id': 'cred_pm_worker', 'user_id': PM, 'project_id': PROGRAM, 'actor': ACTOR,
+        }
+        pm_state_file = self.root / 'pm-state.json'
+        pm_state_file.write_text(json.dumps(pm_state), encoding='utf-8')
+        try:
+            for st, (key_pm, d_pm) in pm_drafts.items():
+                set_setting(st)
+                op_id = f'r11-c1-pm-{st}'
+                with self.subTest(case='pm-standing-via-state', state=st):
+                    with self.assertRaisesRegex(ValueError, 'operator or PM party|same-party'):
+                        self._run_interface_apply(OPERATOR, {
+                            'schema_version': 1, 'operation': 'accept', 'operation_id': op_id,
+                            'key': key_pm, 'revision': 1, 'record_sha256': d_pm['sha256'],
+                            'acceptance_state': 'accepted', 'acceptance': acceptance(),
+                        }, state_file=pm_state_file)
+                    self.assertFalse(receipt_for(op_id).exists())
+                    self.assertEqual([], audit_comments(d_pm['native_id']))
+                    self.assertEqual([1], revisions(d_pm['native_id']))
+
+            # Q4 negative control: issuer is owner in AREA only, contributor in PROGRAM (not superuser) -> accepted.
+            set_setting('enabled')
+            other_prog_state = copy.deepcopy(pm_state)
+            other_prog_state['memberships'][PROGRAM][PM] = 'contributor'
+            other_prog_state_file = self.root / 'other-prog-state.json'
+            other_prog_state_file.write_text(json.dumps(other_prog_state), encoding='utf-8')
+            ok_q4 = self._run_interface_apply(OPERATOR, {
+                'schema_version': 1, 'operation': 'accept', 'operation_id': 'r11-c1-q4-ok',
+                'key': key_q4, 'revision': 1, 'record_sha256': d_q4['sha256'],
+                'acceptance_state': 'accepted', 'acceptance': acceptance(),
+            }, state_file=other_prog_state_file)
+            self.assertEqual(2, ok_q4['revision'])
+        finally:
+            self.config[CONFIG] = dict(saved_cfg)
+            self.write_config()
+
+        # (4) Q2 R5 fail-closed on malformed supplied authority_state, AND never self-loads http-state.json.
+        with self.subTest(case='r5-malformed-supplied-state'):
+            key_bad = 'iface.r11c1bad.v1'
+            d_bad = self.success('propose', self.draft(key=key_bad, operation_id='r11-c1-bad-prop'))
+            row_bad = next(r for r in self.natives[PROGRAM].rows if r['id'] == d_bad['native_id'])
+            live_bad = interface_records.KIND.live_row(row_bad, self.config['operators'])[0]
+            revs_bad = interface_records.KIND.existing_revisions(live_bad)
+            bad_ctx = interface_records.ProgramContext(
+                PROGRAM, lambda other: list(self.natives[other].rows),
+                operators=self.config['operators'],
+                authority_state={'schema_version': 1, 'users': 'not-a-dict'},
+                host_operator=OPERATOR,
+            )
+            with interface_records.context(bad_ctx):
+                with self.assertRaisesRegex(ValueError, 'authority state|malformed|refusing'):
+                    staging.host_escape_hatch(
+                        self.root, self.project_path, self.config['operators'],
+                        live_bad, revs_bad, 1, OPERATOR,
+                    )
+        with self.subTest(case='no-self-load-without-state-flag'):
+            key_ns = 'iface.r11c1ns.v1'
+            d_ns = self.success('propose', self.draft(key=key_ns, operation_id='r11-c1-ns-prop'))
+            # Even if http-state.json on disk contains a PM credential for ACTOR, omitting --state
+            # MUST NOT call read_state or self-load http-state.json.
+            self.state_file.write_text(json.dumps(pm_state), encoding='utf-8')
+            try:
+                with patch.object(http_authority, 'read_state',
+                                  side_effect=AssertionError('hatch must not self-load http-state.json!')):
+                    acc_ns = self._run_interface_apply(OPERATOR, {
+                        'schema_version': 1, 'operation': 'accept', 'operation_id': 'r11-c1-ns-ok',
+                        'key': key_ns, 'revision': 1, 'record_sha256': d_ns['sha256'],
+                        'acceptance_state': 'accepted', 'acceptance': acceptance(),
+                    })
+                self.assertEqual(2, acc_ns['revision'])
+                self.assertTrue(acc_ns['escape_hatch_audit']['verified_staging_provenance'])
+            finally:
+                self.write_state()
+
+        # (5) Positive direction: bound non-operator, non-PM author accepted in both enabled and absent states.
+        for st, expect_verified in (('enabled', True), ('absent', False)):
+            with self.subTest(case='non-operator-accepted', state=st):
+                set_setting('enabled')
+                key_ok = f'iface.r11c1ok{st[:3]}.v1'
+                d_ok = self.success('propose', self.draft(key=key_ok, operation_id=f'r11-c1-ok-{st}-prop'))
+                set_setting(st)
+                acc = self._run_interface_apply(OPERATOR, {
+                    'schema_version': 1, 'operation': 'accept', 'operation_id': f'r11-c1-ok-{st}',
+                    'key': key_ok, 'revision': 1, 'record_sha256': d_ok['sha256'],
+                    'acceptance_state': 'accepted', 'acceptance': acceptance(),
+                }, state_file=self.state_file)
+                self.assertEqual(2, acc['revision'])
+                self.assertEqual(expect_verified, acc['escape_hatch_audit']['verified_staging_provenance'])
+                self.assertEqual(1, len(audit_comments(d_ok['native_id'])))
+        set_setting('enabled')
+
+    def test_r11_n2a_apply_retry_after_repair_or_reconcile_writes_one_note(self):
+        """r10-n2a-apply-retry-duplicate: an exact interface-apply retry after either (1) an
+        already-complete repair (staging_audit_repaired_by) or (2) a pending-branch reconcile
+        (reconciliation.actor) MUST recognise the recorded author, preserve
+        staging_audit_repaired_by on the rewritten receipt, and write ZERO duplicate notes,
+        while NEVER widening to 'any configured operator' (R8-S1)."""
+        import interface_records
+        import keyed_records
+        from requirements import content_hash
+
+        audit_prefix = 'JJBP staging escape-hatch acceptance by '
+        r1 = 'operator-first'
+        r2 = 'operator-second'
+        rogue_op = 'rogue-configured-op'
+        self.config['operators'] = [OPERATOR, r1, r2, rogue_op]
+        self.write_config()
+        saved_cfg = dict(self.config[CONFIG])
+
+        def audit_authors(row_id):
+            row = next(r for r in self.natives[PROGRAM].rows if r['id'] == row_id)
+            return [c.get('author') for c in row.get('comments', [])
+                    if isinstance(c, dict) and str(c.get('text', '')).startswith(audit_prefix)]
+
+        # (1) Complete-receipt repair by r1 -> exact retry via admin.py AND in-process apply_host -> 1 note.
+        with self.subTest(case='repair-then-exact-retry'):
+            key = 'iface.r11n2aa.v1'
+            op_id = 'r11-n2a-repair-retry'
+            draft = self.success('propose', self.draft(key=key, operation_id=op_id + '-prop'))
+            del self.config[CONFIG]
+            self.write_config()
+            try:
+                default_reason = 'operator escape-hatch acceptance of bound JJBP staging draft'
+                expected_note = ('%s%s: revision 2 (target %s %s rev 1, bound 1): %s'
+                                 % (audit_prefix, OPERATOR, draft['native_id'], key, default_reason))
+                # Pre-existing non-operator forged note (R8-S1 check).
+                self.natives[PROGRAM].add_comment(draft['native_id'], expected_note, 'pp-worker')
+                accept_body = {
+                    'schema_version': 1, 'operation': 'accept', 'operation_id': op_id,
+                    'key': key, 'revision': 1, 'record_sha256': draft['sha256'],
+                    'acceptance_state': 'accepted', 'acceptance': acceptance(),
+                }
+                with patch.object(interface_records, '_ensure_escape_hatch_audit_comment',
+                                  side_effect=RuntimeError('kill after complete receipt')):
+                    with self.assertRaisesRegex(RuntimeError, 'kill after complete receipt'):
+                        self._run_interface_apply(OPERATOR, accept_body)
+
+                rep = self._run_interface_reconcile(
+                    r1, op_id, disposition='complete', issue_id=draft['native_id'], reason='r1 repairs',
+                )
+                self.assertTrue(rep['reconciled'])
+                self.assertEqual(['pp-worker', r1], audit_authors(draft['native_id']))
+                rcpt_path = (self.project_path / '.interface-requests'
+                             / (content_hash({'operation_id': op_id}) + '.json'))
+                self.assertEqual(r1, json.loads(rcpt_path.read_text(encoding='utf-8')).get('staging_audit_repaired_by'))
+
+                # Exact retry over admin.py CLI -> MUST NOT add OPERATOR's note and MUST keep repaired_by!
+                retry1 = self._run_interface_apply(OPERATOR, accept_body)
+                self.assertEqual(2, retry1['revision'])
+                self.assertEqual(['pp-worker', r1], audit_authors(draft['native_id']))
+                rcpt_after_retry = json.loads(rcpt_path.read_text(encoding='utf-8'))
+                self.assertEqual(r1, rcpt_after_retry.get('staging_audit_repaired_by'))
+                keyed_records.validate_receipt(rcpt_after_retry)
+
+                # In-process apply_host retry -> STILL 1 operator note and repaired_by intact!
+                from jjbp_interface_drafts import host_escape_hatch
+                def read_proj(other):
+                    return list(self.natives[other].rows) if other in self.natives else None
+                def run_inproc(argv):
+                    native = self.natives[PROGRAM]
+                    native.actor = OPERATOR
+                    return native(argv)
+                ctx = interface_records.ProgramContext(
+                    PROGRAM, read_proj, operators=self.config['operators'],
+                    authority_state={}, host_operator=OPERATOR,
+                )
+                ctx.host_escape_hatch = lambda row, revs, trev, hop: host_escape_hatch(
+                    self.root, self.project_path, ctx.operators, row, revs, trev, hop,
+                )
+                ctx.prepare(accept_body)
+                with interface_records.context(ctx):
+                    inproc = interface_records.apply_host(
+                        dict(accept_body), OPERATOR, run_inproc, self.project_path,
+                        operators=self.config['operators'],
+                    )
+                self.assertEqual(2, inproc['revision'])
+                self.assertEqual(['pp-worker', r1], audit_authors(draft['native_id']))
+                self.assertEqual(r1, json.loads(rcpt_path.read_text(encoding='utf-8')).get('staging_audit_repaired_by'))
+
+                # Second reconciler after retries -> already=True, zero notes added.
+                rec2 = self._run_interface_reconcile(
+                    r2, op_id, disposition='complete', issue_id=draft['native_id'], reason='r2 check',
+                )
+                self.assertTrue(rec2.get('already'))
+                self.assertEqual(['pp-worker', r1], audit_authors(draft['native_id']))
+            finally:
+                self.config[CONFIG] = dict(saved_cfg)
+                self.write_config()
+
+        # (2) Pending-branch reconcile by r1 (reconciliation.actor) -> exact retry #1 + #2 + r2 -> 1 note.
+        with self.subTest(case='pending-reconcile-then-exact-retries'):
+            key = 'iface.r11n2ab.v1'
+            op_id = 'r11-n2a-pending-retry'
+            draft = self.success('propose', self.draft(key=key, operation_id=op_id + '-prop'))
+            del self.config[CONFIG]
+            self.write_config()
+            real_atomic = keyed_records.atomic
+
+            def kill_before_complete(path, data, *args, **kwargs):
+                if isinstance(data, dict) and data.get('status') == 'complete' and data.get('operation') == 'accept':
+                    raise RuntimeError('kill before complete receipt')
+                return real_atomic(path, data, *args, **kwargs)
+
+            try:
+                accept_body = {
+                    'schema_version': 1, 'operation': 'accept', 'operation_id': op_id,
+                    'key': key, 'revision': 1, 'record_sha256': draft['sha256'],
+                    'acceptance_state': 'accepted', 'acceptance': acceptance(),
+                }
+                with patch.object(keyed_records, 'atomic', side_effect=kill_before_complete):
+                    with self.assertRaisesRegex(RuntimeError, 'kill before complete receipt'):
+                        self._run_interface_apply(OPERATOR, accept_body)
+
+                rep = self._run_interface_reconcile(
+                    r1, op_id, disposition='complete', issue_id=draft['native_id'], reason='r1 completes pending',
+                )
+                self.assertTrue(rep['reconciled'])
+                self.assertEqual([r1], audit_authors(draft['native_id']))
+
+                # Exact retry #1 -> must recognise reconciliation.actor=r1 and persist staging_audit_repaired_by=r1.
+                self._run_interface_apply(OPERATOR, accept_body)
+                self.assertEqual([r1], audit_authors(draft['native_id']))
+                rcpt_path = (self.project_path / '.interface-requests'
+                             / (content_hash({'operation_id': op_id}) + '.json'))
+                self.assertEqual(r1, json.loads(rcpt_path.read_text(encoding='utf-8')).get('staging_audit_repaired_by'))
+
+                # Exact retry #2 and r2 reconcile -> STILL only [r1].
+                self._run_interface_apply(OPERATOR, accept_body)
+                rec2 = self._run_interface_reconcile(
+                    r2, op_id, disposition='complete', issue_id=draft['native_id'], reason='r2 check',
+                )
+                self.assertTrue(rec2.get('already'))
+                self.assertEqual([r1], audit_authors(draft['native_id']))
+            finally:
+                self.config[CONFIG] = dict(saved_cfg)
+                self.write_config()
+
+        # (3) R8-S1 guard: an unrecorded configured operator planting the note MUST NOT suppress OPERATOR's note.
+        with self.subTest(case='unrecorded-configured-operator-not-counted'):
+            key = 'iface.r11n2as1.v1'
+            op_id = 'r11-n2a-s1-guard'
+            draft = self.success('propose', self.draft(key=key, operation_id=op_id + '-prop'))
+            del self.config[CONFIG]
+            self.write_config()
+            try:
+                default_reason = 'operator escape-hatch acceptance of bound JJBP staging draft'
+                predicted = ('%s%s: revision 2 (target %s %s rev 1, bound 1): %s'
+                             % (audit_prefix, OPERATOR, draft['native_id'], key, default_reason))
+                self.natives[PROGRAM].add_comment(draft['native_id'], predicted, rogue_op)
+                self._run_interface_apply(OPERATOR, {
+                    'schema_version': 1, 'operation': 'accept', 'operation_id': op_id,
+                    'key': key, 'revision': 1, 'record_sha256': draft['sha256'],
+                    'acceptance_state': 'accepted', 'acceptance': acceptance(),
+                })
+                self.assertEqual([rogue_op, OPERATOR], audit_authors(draft['native_id']))
+            finally:
+                self.config[CONFIG] = dict(saved_cfg)
+                self.write_config()
+
+    def test_r11_n2b_interrupted_repair_and_reconcile_kill_write_one_note(self):
+        """r10-n2b-interrupted-repair (MUST + SHOULD, ANSWERS-670-r11 Q3 Option A):
+        - MUST: repair records staging_audit_repaired_by on the receipt BEFORE appending the note.
+          If killed right after write #1 (receipt written, no note), a second reconciler R2 updates
+          staging_audit_repaired_by to R2 first and appends the single note under R2; if killed
+          after write #2 (both receipt and note written), R2 reports already=True with 0 writes.
+        - SHOULD (opusrev R10-N2(b)): a pending-branch reconcile killed right after core's
+          'complete' write (before the note) can be finished by any configured reconciler (R2 via
+          interface-reconcile or record-reconcile, or R1 with a new reason), producing exactly 1 note."""
+        import admin
+        import contextlib
+        import coordination
+        import interface_records
+        import keyed_records
+        from requirements import content_hash
+
+        audit_prefix = 'JJBP staging escape-hatch acceptance by '
+        r1 = 'operator-first'
+        r2 = 'operator-second'
+        self.config['operators'] = [OPERATOR, r1, r2]
+        self.write_config()
+        saved_cfg = dict(self.config[CONFIG])
+
+        def audit_authors(row_id):
+            row = next(r for r in self.natives[PROGRAM].rows if r['id'] == row_id)
+            return [c.get('author') for c in row.get('comments', [])
+                    if isinstance(c, dict) and str(c.get('text', '')).startswith(audit_prefix)]
+
+        def run_reconcile_killed(actor, op_id, issue_id, kill_after, write_log,
+                                 reason='reconcile kill drill', command='interface-reconcile'):
+            count = [0]
+            real_kr = keyed_records.atomic
+            real_co = coordination.atomic
+
+            def tick(label):
+                count[0] += 1
+                write_log.append(label)
+                if kill_after is not None and count[0] == kill_after:
+                    raise InterruptedError(f'killed after write {count[0]} ({label})')
+
+            def kr_atomic(path, data, *args, **kwargs):
+                res = real_kr(path, data, *args, **kwargs)
+                tick('receipt-kr:' + str(data.get('status') if isinstance(data, dict) else '?'))
+                return res
+
+            def co_atomic(path, data, *args, **kwargs):
+                res = real_co(path, data, *args, **kwargs)
+                if Path(path).parent.name == '.interface-requests':
+                    tick('receipt-co:repaired_by=' + str(data.get('staging_audit_repaired_by')))
+                return res
+
+            def bd_hook(root, project, args):
+                native = self.natives[project]
+                if args[:1] == ['--actor']:
+                    native.actor, args = args[1], args[2:]
+                res = native(args)
+                if args[:2] == ['comments', 'add']:
+                    tick('native:comment')
+                return res
+
+            argv = ['admin.py', '--root', str(self.root), command, PROGRAM,
+                    '--operation-id', op_id, '--actor', actor,
+                    '--disposition', 'complete', '--issue-id', issue_id, '--reason', reason]
+            if command == 'record-reconcile':
+                argv.extend(['--kind', 'interface'])
+            out = io.StringIO()
+            with patch.object(sys, 'argv', argv), \
+                 patch.object(admin, 'run_bd', side_effect=bd_hook), \
+                 patch.object(keyed_records, 'atomic', side_effect=kr_atomic), \
+                 patch.object(coordination, 'atomic', side_effect=co_atomic), \
+                 contextlib.redirect_stdout(out):
+                admin.main()
+            return json.loads(out.getvalue())
+
+        # (1) MUST: kill R1 right after write #1 (must be receipt write BEFORE note!), then R2 finishes (Option A).
+        with self.subTest(case='must-kill-after-receipt-before-note'):
+            key = 'iface.r11n2b1.v1'
+            op_id = 'r11-n2b-kill1'
+            draft = self.success('propose', self.draft(key=key, operation_id=op_id + '-prop'))
+            del self.config[CONFIG]
+            self.write_config()
+            try:
+                accept_body = {
+                    'schema_version': 1, 'operation': 'accept', 'operation_id': op_id,
+                    'key': key, 'revision': 1, 'record_sha256': draft['sha256'],
+                    'acceptance_state': 'accepted', 'acceptance': acceptance(),
+                }
+                with patch.object(interface_records, '_ensure_escape_hatch_audit_comment',
+                                  side_effect=RuntimeError('kill after complete receipt')):
+                    with self.assertRaisesRegex(RuntimeError, 'kill after complete receipt'):
+                        self._run_interface_apply(OPERATOR, accept_body)
+
+                log_r1 = []
+                with self.assertRaises(InterruptedError):
+                    run_reconcile_killed(r1, op_id, draft['native_id'], kill_after=1, write_log=log_r1)
+                self.assertEqual([f'receipt-co:repaired_by={r1}'], log_r1,
+                                 f'R10-N2b: repair author must be recorded on receipt BEFORE appending note; got {log_r1}')
+                rcpt_path = (self.project_path / '.interface-requests'
+                             / (content_hash({'operation_id': op_id}) + '.json'))
+                self.assertEqual(r1, json.loads(rcpt_path.read_text(encoding='utf-8')).get('staging_audit_repaired_by'))
+                self.assertEqual([], audit_authors(draft['native_id']))
+
+                # R2 runs under Q3 Option A: records R2 first, then appends single note under R2.
+                log_r2 = []
+                res_r2 = run_reconcile_killed(r2, op_id, draft['native_id'], kill_after=None, write_log=log_r2)
+                self.assertTrue(res_r2['reconciled'])
+                self.assertEqual([f'receipt-co:repaired_by={r2}', 'native:comment'], log_r2)
+                self.assertEqual([r2], audit_authors(draft['native_id']))
+                self.assertEqual(r2, json.loads(rcpt_path.read_text(encoding='utf-8')).get('staging_audit_repaired_by'))
+
+                # Subsequent recoveries by R1, R2, and original OPERATOR write zero additional notes.
+                again_r1 = self._run_interface_reconcile(
+                    r1, op_id, disposition='complete', issue_id=draft['native_id'], reason='r1 after r2',
+                )
+                self.assertTrue(again_r1.get('already'))
+                self._run_interface_apply(OPERATOR, accept_body)
+                self.assertEqual([r2], audit_authors(draft['native_id']))
+            finally:
+                self.config[CONFIG] = dict(saved_cfg)
+                self.write_config()
+
+        # (2) MUST: kill R1 right after write #2 (after both receipt AND note landed), then R2 sees already=True.
+        with self.subTest(case='must-kill-after-note'):
+            key = 'iface.r11n2b2.v1'
+            op_id = 'r11-n2b-kill2'
+            draft = self.success('propose', self.draft(key=key, operation_id=op_id + '-prop'))
+            del self.config[CONFIG]
+            self.write_config()
+            try:
+                accept_body = {
+                    'schema_version': 1, 'operation': 'accept', 'operation_id': op_id,
+                    'key': key, 'revision': 1, 'record_sha256': draft['sha256'],
+                    'acceptance_state': 'accepted', 'acceptance': acceptance(),
+                }
+                with patch.object(interface_records, '_ensure_escape_hatch_audit_comment',
+                                  side_effect=RuntimeError('kill after complete receipt')):
+                    with self.assertRaisesRegex(RuntimeError, 'kill after complete receipt'):
+                        self._run_interface_apply(OPERATOR, accept_body)
+
+                log_r1 = []
+                with self.assertRaises(InterruptedError):
+                    run_reconcile_killed(r1, op_id, draft['native_id'], kill_after=2, write_log=log_r1)
+                self.assertEqual([f'receipt-co:repaired_by={r1}', 'native:comment'], log_r1)
+                self.assertEqual([r1], audit_authors(draft['native_id']))
+
+                writes_before = len(self.natives[PROGRAM].writes())
+                res_r2 = self._run_interface_reconcile(
+                    r2, op_id, disposition='complete', issue_id=draft['native_id'], reason='r2 after r1 note',
+                )
+                self.assertTrue(res_r2.get('already'))
+                self.assertFalse(res_r2.get('reconciled'))
+                self.assertEqual(writes_before, len(self.natives[PROGRAM].writes()))
+                self.assertEqual([r1], audit_authors(draft['native_id']))
+            finally:
+                self.config[CONFIG] = dict(saved_cfg)
+                self.write_config()
+
+        # (3) SHOULD (opusrev R10-N2(b)): pending-branch reconcile killed right after core's 'complete'
+        #     write, before note -> R2 (interface-reconcile & record-reconcile) and R1 (new reason)
+        #     each finish the note with exactly 1 note and receipt naming the note's author.
+        real_atomic = keyed_records.atomic
+        for tag, rec_actor, rec_reason, cmd in (
+            ('r2', r2, 'other operator finishes', 'interface-reconcile'),
+            ('r2rec', r2, 'record-reconcile finishes', 'record-reconcile'),
+            ('r1new', r1, 'different reason finishes', 'interface-reconcile'),
+        ):
+            with self.subTest(case='should-kill-after-core-complete', recovery=tag):
+                key = f'iface.r11n2bs{tag}.v1'
+                op_id = f'r11-n2b-should-{tag}'
+                draft = self.success('propose', self.draft(key=key, operation_id=op_id + '-prop'))
+                del self.config[CONFIG]
+                self.write_config()
+                try:
+                    def kill_before_complete(path, data, *args, **kwargs):
+                        if isinstance(data, dict) and data.get('status') == 'complete' and data.get('operation') == 'accept':
+                            raise RuntimeError('kill before complete receipt')
+                        return real_atomic(path, data, *args, **kwargs)
+
+                    accept_body = {
+                        'schema_version': 1, 'operation': 'accept', 'operation_id': op_id,
+                        'key': key, 'revision': 1, 'record_sha256': draft['sha256'],
+                        'acceptance_state': 'accepted', 'acceptance': acceptance(),
+                    }
+                    with patch.object(keyed_records, 'atomic', side_effect=kill_before_complete):
+                        with self.assertRaisesRegex(RuntimeError, 'kill before complete receipt'):
+                            self._run_interface_apply(OPERATOR, accept_body)
+
+                    # Kill R1 right after core.reconcile writes status='complete', before the audit note.
+                    inner_log = []
+                    with self.assertRaises(InterruptedError):
+                        run_reconcile_killed(r1, op_id, draft['native_id'], kill_after=1, write_log=inner_log,
+                                             reason='first try')
+                    self.assertEqual(['receipt-kr:complete'], inner_log)
+                    self.assertEqual([], audit_authors(draft['native_id']))
+
+                    # Recovery by rec_actor finishes the note under rec_actor and persists repaired_by=rec_actor.
+                    fin_log = []
+                    fin = run_reconcile_killed(rec_actor, op_id, draft['native_id'], kill_after=None,
+                                               write_log=fin_log, reason=rec_reason, command=cmd)
+                    self.assertEqual('complete', fin['status'])
+                    self.assertTrue(fin['reconciled'])
+                    self.assertEqual([f'receipt-co:repaired_by={rec_actor}', 'native:comment'], fin_log)
+                    self.assertEqual([rec_actor], audit_authors(draft['native_id']))
+                    rcpt_path = (self.project_path / '.interface-requests'
+                                 / (content_hash({'operation_id': op_id}) + '.json'))
+                    self.assertEqual(rec_actor, json.loads(rcpt_path.read_text(encoding='utf-8')).get('staging_audit_repaired_by'))
+
+                    # Repeat reconcile by another operator and exact retry by OPERATOR add zero notes.
+                    other = r1 if rec_actor == r2 else r2
+                    check = self._run_interface_reconcile(
+                        other, op_id, disposition='complete', issue_id=draft['native_id'], reason='post check',
+                    )
+                    self.assertTrue(check.get('already'))
+                    self._run_interface_apply(OPERATOR, accept_body)
+                    self.assertEqual([rec_actor], audit_authors(draft['native_id']))
+                finally:
+                    self.config[CONFIG] = dict(saved_cfg)
+                    self.write_config()
+
+    def test_r11_n4_kills_q1b_schema_validation_and_n2b_same_reconciler_rerun(self):
+        """r10-n4-surviving-mutants: builder pins that kill both r10 survivors from
+        opusrev's mutants670r10.py:
+        - Q1b (strict reader without validate()): a schema_version=2 registry MUST be refused in
+          all 4 setting states (enabled, absent, disabled, other-program) with no receipt and no note.
+        - N2b (same-reconciler rerun clause dropped): when R1's note already landed without
+          staging_audit_repaired_by on the receipt (legacy/interrupted state), re-running R1 MUST
+          persist staging_audit_repaired_by=R1 without adding a second note, so a subsequent R2
+          reports already=True and writes nothing."""
+        import interface_records
+        import sessions
+        from requirements import content_hash
+
+        audit_prefix = 'JJBP staging escape-hatch acceptance by '
+        r1 = 'operator-first'
+        r2 = 'operator-second'
+        self.config['operators'] = [OPERATOR, r1, r2]
+        self.write_config()
+        reg_path = self.project_path / '.sessions.json'
+        good_reg = json.loads(reg_path.read_text(encoding='utf-8'))
+        saved_cfg = dict(self.config[CONFIG])
+
+        def receipt_for(op_id):
+            return self.project_path / '.interface-requests' / (content_hash({'operation_id': op_id}) + '.json')
+
+        def audit_authors(row_id):
+            row = next(r for r in self.natives[PROGRAM].rows if r['id'] == row_id)
+            return [c.get('author') for c in row.get('comments', [])
+                    if isinstance(c, dict) and str(c.get('text', '')).startswith(audit_prefix)]
+
+        # (1) Q1b: schema_version=2 registry refused by read_existing_registry AND hatch in all 4 states.
+        key_q1b = 'iface.r11n4q1b.v1'
+        d_q1b = self.success('propose', self.draft(key=key_q1b, operation_id='r11-n4-q1b-prop'))
+        reg_path.write_text(json.dumps(dict(good_reg, schema_version=2)), encoding='utf-8')
+        try:
+            with self.assertRaisesRegex(ValueError, 'Invalid session registry'):
+                sessions.read_existing_registry(self.project_path)
+            for st in ('enabled', 'absent', 'disabled', 'other-program'):
+                if st == 'enabled':
+                    self.config[CONFIG] = dict(saved_cfg)
+                elif st == 'absent':
+                    self.config.pop(CONFIG, None)
+                elif st == 'disabled':
+                    self.config[CONFIG] = dict(saved_cfg, enabled=False)
+                else:
+                    self.config[CONFIG] = dict(saved_cfg, program='north')
+                self.write_config()
+                op_id = f'r11-n4-q1b-{st}'
+                with self.subTest(case='q1b-schema-v2', state=st):
+                    with self.assertRaisesRegex(ValueError, 'registry|missing|unreadable|refus'):
+                        self._run_interface_apply(OPERATOR, {
+                            'schema_version': 1, 'operation': 'accept', 'operation_id': op_id,
+                            'key': key_q1b, 'revision': 1, 'record_sha256': d_q1b['sha256'],
+                            'acceptance_state': 'accepted', 'acceptance': acceptance(),
+                        })
+                    self.assertFalse(receipt_for(op_id).exists())
+                    self.assertEqual([], audit_authors(d_q1b['native_id']))
+        finally:
+            self.config[CONFIG] = dict(saved_cfg)
+            self.write_config()
+            reg_path.write_text(json.dumps(good_reg), encoding='utf-8')
+
+        # (2) N2b: R1's note already present on row without staging_audit_repaired_by on receipt ->
+        #     R1 re-run persists staging_audit_repaired_by=R1 without duplicating note -> R2 sees already=True.
+        with self.subTest(case='n2b-same-reconciler-rerun'):
+            key_n2b = 'iface.r11n4n2b.v1'
+            op_id = 'r11-n4-n2b'
+            draft = self.success('propose', self.draft(key=key_n2b, operation_id=op_id + '-prop'))
+            del self.config[CONFIG]
+            self.write_config()
+            try:
+                accept_body = {
+                    'schema_version': 1, 'operation': 'accept', 'operation_id': op_id,
+                    'key': key_n2b, 'revision': 1, 'record_sha256': draft['sha256'],
+                    'acceptance_state': 'accepted', 'acceptance': acceptance(),
+                }
+                with patch.object(interface_records, '_ensure_escape_hatch_audit_comment',
+                                  side_effect=RuntimeError('kill after complete receipt')):
+                    with self.assertRaisesRegex(RuntimeError, 'kill after complete receipt'):
+                        self._run_interface_apply(OPERATOR, accept_body)
+
+                # Simulate legacy interrupted repair where R1's note landed without persisting repaired_by.
+                default_reason = 'operator escape-hatch acceptance of bound JJBP staging draft'
+                note = ('%s%s: revision 2 (target %s %s rev 1, bound 1): %s'
+                        % (audit_prefix, OPERATOR, draft['native_id'], key_n2b, default_reason))
+                self.natives[PROGRAM].add_comment(draft['native_id'], note, r1)
+                rcpt_path = receipt_for(op_id)
+                self.assertNotIn('staging_audit_repaired_by', json.loads(rcpt_path.read_text(encoding='utf-8')))
+
+                # Re-running R1 persists staging_audit_repaired_by=R1 with zero duplicate notes.
+                r1_rerun = self._run_interface_reconcile(
+                    r1, op_id, disposition='complete', issue_id=draft['native_id'], reason='r1 rerun',
+                )
+                self.assertTrue(r1_rerun.get('already'))
+                self.assertEqual([r1], audit_authors(draft['native_id']))
+                self.assertEqual(r1, json.loads(rcpt_path.read_text(encoding='utf-8')).get('staging_audit_repaired_by'))
+
+                # Subsequent R2 MUST recognise R1 via persisted repaired_by and report already=True.
+                r2_res = self._run_interface_reconcile(
+                    r2, op_id, disposition='complete', issue_id=draft['native_id'], reason='r2 check',
+                )
+                self.assertTrue(r2_res.get('already'))
+                self.assertFalse(r2_res.get('reconciled'))
+                self.assertEqual([r1], audit_authors(draft['native_id']))
+            finally:
+                self.config[CONFIG] = dict(saved_cfg)
+                self.write_config()
