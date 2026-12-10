@@ -3945,12 +3945,12 @@ line separately and unconfined.
   under a `<agent>/<label>` sub-label resolve to the owning `<agent>` record and count
   together with `<agent>`'s own claims against its `claim_limit` and `hard_cap`. For a
   claim or self-assignment of a task already assigned to the agent or its sub-label,
-  the stored assignment establishes that the request adds no held task. The gate
-  passes without reading the held set, and the tracker still decides whether the
-  operation is valid. For a new claim, a failed held read refuses it. If any
-  project's held read reports an incomplete result, one unknown row is added to
-  the active and total counts. Delivered work (awaiting review or beyond) stays
-  outside the count. A person's own session actor is exempt from the limit.
+  a fresh read under the per-agent lock establishes the current assignment.
+  The gate passes without reading the held set, and the tracker still decides
+  whether the operation is valid. For a new claim, a failed held read refuses it.
+  If any project's held read reports an incomplete result, one unknown row is
+  added to the active and total counts. Delivered work (awaiting review or beyond)
+  stays outside the count. A person's own session actor is exempt from the limit.
   The per-agent gate applies only to HTTP claims and agent self-assignments. Host
   and principal-bound SSH starts use the native bd update
   ([`bd_dispatch`](../endpoint.py#L3707-L3708)).
@@ -3964,29 +3964,27 @@ line separately and unconfined.
   without bound by writing blocker checkpoints on its own claims. A held task the agent
   releases (`POST /v1/projects/{id}/tasks/{task}/release`, kittrial-5bb.301, including a
   claim held under one of its `<agent>/<label>` sub-labels) stops counting at once, which
-  is the other half of the refusal's "Deliver or release one". A PERSON assigning a
-  task to an agent at its limit is still allowed
-  (`POST /v1/projects/{id}/tasks/{task}/assign`): that is the owner's explicit choice,
-  not the agent taking work. An AGENT assigning a task to itself (or to one of its
-  `<agent>/<label>` sub-labels) through that same route is a claim and takes the limit
-  and hard cap, because that IS the agent taking work.
+  is the other half of the refusal's "Deliver or release one". An authorized
+  person or coordinator agent can assign work to another agent at its limit
+  (`POST /v1/projects/{id}/tasks/{task}/assign`). An agent assigning to its own
+  actor or `<agent>/<label>` sub-label through that route takes the claim limit
+  and hard cap.
   `GET /v1/agents/me/next` reports the limit, `hard_cap`, how many it holds (`held` and
   `blocked`), how many are left (`available`, bounded by both `claim_limit` and the
   `claim_limit + 3` hard cap) and `raise_by` (who may raise it: the owner's account or a
-  superuser on the My agents page), from the same one counted-held rule the gate applies,
-  so the answer cannot disagree with the claim route. `GET /v1/agents/me` is a polled
+  superuser on the My agents page). It uses the same rules for counting known held
+  rows. The view reports zero available when the read is incomplete. The claim
+  calculation above can still allow a new claim on a returned partial snapshot.
+  `GET /v1/agents/me` is a polled
   whoami and stays cheap (kittrial-5bb.303): it answers from the agent record only
   (identity, `claim_limit`, `raise_by`, the calling credential's expiry) and makes no work
   read, so `held`, `blocked` and `available` are read from `/v1/agents/me/next`; each
-  agent record carries the limit. The
-  held set is read from the same bounded `work`
-  snapshot attention already reads, across every project the agent is granted, and it
-  fails closed: a held
-  set that cannot be read refuses the claim rather than reading as "no limit". A
+  agent record carries the limit. The held set comes from the same bounded
+  `work` snapshot attention reads across every project granted to the agent. A
   per-agent lock (`Service.claim_gate(agent_id)`, keyed by the agent id) spans the
-  held-set read and the claim write so concurrent claims by the same agent serialize
-  while claims by different agents do not wait for each other; one service process is the
-  supported setup. This is
+  current target read, held-set read and claim write. The lock serializes concurrent
+  claims by the same agent and lets claims by different agents proceed independently.
+  The supported setup is one service process. This is
   the service's own gate, so it covers the web page, the client and any other client of
   the route; a `bd update --claim` run by hand on the host, outside this service, is not
   gated by it.

@@ -13873,7 +13873,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         The limit is the claimed agent's own setting (``claim_limit`` on its record),
         default one undelivered claim; the hard cap over all undelivered claims
         (active plus blocked) is :func:`claim_limit.hard_cap` (``claim_limit + 3``).
-        A person is not limited. If the agent already holds the stored target,
+        A person is not limited. If the agent already holds the current target,
         including under a different sub-label, leave the decision to the tracker
         without reading the held set. The request cannot add another held row.
 
@@ -13920,9 +13920,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         # (kittrial-5bb.276 revision, review item 2b). Reading this project alone and
         # treating "the agent has another project" as an incomplete set made a phantom
         # held task, so an agent granted two projects could never claim at all while
-        # /v1/agents/me/next said it held nothing. It is the same set the attention
-        # view walks, so the gate and the read cannot disagree about held and
-        # available.
+        # /v1/agents/me/next said it held nothing. The attention view walks the
+        # same projects and shows zero availability if its snapshot is incomplete.
         projects = []
         for pid in [project_id] + list(owner.get('projects') or []):
             if isinstance(pid, str) and pid not in projects:
@@ -14375,16 +14374,16 @@ class ApiHandler(BaseHTTPRequestHandler):
     def _agent_claim_limit_view(agent, attention):
         """The per-agent claim limit and what holds it (kittrial-5bb.276/.300).
 
-        Exactly the value the claim route enforces, from the same helper and the
-        same held set the attention snapshot already counted, so /v1/agents/me/next
-        can never report a different limit or a different held set than the gate.
+        The limit and rules for counting known held rows are shared with the
+        claim route.
         The held count is ``claim_limit.held_against_limit`` over the agent's own
         rows, not the raw ``counts.claimed``: a delivered or a blocked task is not
         the agent's move and holds no active claim slot (revision, review items
         2b/3b), while ``available`` is also bounded by ``claim_limit.hard_cap`` over
         all undelivered claims (active plus blocked, kittrial-5bb.300).
-        An incomplete own read is a lower bound, so it reports no availability,
-        exactly as the gate refuses, rather than reading as "no limit".
+        An incomplete own read reports zero availability. The claim route
+        counts one unknown row when its held read returns partial results and
+        refuses when that read fails.
 
         ``raise_by`` names who may RAISE the limit (kittrial-5bb.302): the owner's account
         or a superuser on the My agents page. An agent can only lower it itself, so a
@@ -14529,12 +14528,9 @@ class ApiHandler(BaseHTTPRequestHandler):
         except ValueError as error:
             raise invalid(str(error)) from None
         payload['task_id']=ctx.params['tid']
-        # An AGENT assigning a task to ITSELF through tasks.assign is a claim and takes
-        # the same per-agent limit as the claim route (revision, review item 5a): a
-        # granted coordinator agent at its limit held a second task this way. A PERSON
-        # assigning a task to an agent stays allowed even at the limit: that is the
-        # owner's explicit choice, not the agent taking work. docs/HTTP_DEPLOYMENT.md
-        # states both.
+        # An agent assigning to its own actor or slash sub-label takes the same
+        # limit as a claim. An authorized person or coordinator agent can assign
+        # work to another agent even at the receiving agent's limit.
         claim_gate = (ctx.principal.actor if getattr(ctx.principal, 'via', None) == 'credential'
                       else None)
         def assign():
@@ -17168,8 +17164,9 @@ class ApiHandler(BaseHTTPRequestHandler):
             # inside the mutation, after the idempotency reserve, so an exact retry
             # still replays its stored answer instead of being refused again.
             #
-            # ONE per-agent lock spans the held-set read and the claim write (kittrial-5bb.276
-            # revision; per-agent in kittrial-5bb.300). The held set is a separate endpoint
+            # ONE per-agent lock spans the current target read, the held-set read and
+            # the claim write (kittrial-5bb.276 revision; per-agent in kittrial-5bb.300).
+            # The held set is a separate endpoint
             # read, so without a lock two concurrent claims by one agent both saw the set
             # before either wrote and both passed a limit of one. Keying the lock by the
             # agent id serializes one agent's claims while unrelated agents' claims do not
@@ -17178,7 +17175,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             # it may make cannot hold the claim path.
             try:
                 with self.service.claim_gate(ctx.principal.agent_id or actor):
-                    self._refuse_claim_over_limit(ctx, task, actor)
+                    current_task = self.backend.get_task(ctx.params['pid'], ctx.params['tid'])
+                    self._refuse_claim_over_limit(ctx, current_task, actor)
                     result = self.backend.invoke('tasks.claim', ctx.principal, ctx.params['pid'],
                                                  payload, ctx.idempotency_key,
                                                  target=ctx.route_target, authorize=ctx.authorize,
