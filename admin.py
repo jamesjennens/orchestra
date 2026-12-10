@@ -979,17 +979,17 @@ def _normalize_ci_gate_reconciled_record(proj_key, rec):
     else:
         actor = rec.get('actor')
         at = rec.get('at')
-        if not isinstance(actor, str) or not actor.strip() or len(actor) > 200:
-            return None
-        if not isinstance(at, str) or not at.strip() or len(at) > 64:
-            return None
-        try:
-            review_workflow.plain_text(actor, 'actor')
-            review_workflow.plain_text(at, 'at')
-        except ValueError:
-            return None
-        if actor != proposed['set_by'] or at != proposed['set_at']:
-            return None
+    if not isinstance(actor, str) or not actor.strip() or len(actor) > 200:
+        return None
+    if not isinstance(at, str) or not at.strip() or len(at) > 64:
+        return None
+    try:
+        review_workflow.plain_text(actor, 'actor')
+        review_workflow.plain_text(at, 'at')
+    except ValueError:
+        return None
+    if actor != proposed['set_by'] or at != proposed['set_at']:
+        return None
     return {
         'project': proj_key,
         'actor': actor,
@@ -2331,6 +2331,7 @@ def ci_gate_set(root, project, mode, actor, *, repository='', workflow='', requi
                         except OSError as exc:
                             reconciled_map[project] = rec
                             restored = False
+                            restore_written = False
                             if replaced:
                                 try:
                                     atomic_private_write(
@@ -2342,15 +2343,21 @@ def ci_gate_set(root, project, mode, actor, *, repository='', workflow='', requi
                                             reconciled=reconciled_map,
                                         ),
                                     )
+                                    restore_written = True
                                     _fsync_dir(root)
                                     restored = True
                                 except (OSError, ValueError):
                                     restored = False
                             if replaced and not restored:
+                                restore_detail = (
+                                    'could not confirm the restore'
+                                    if restore_written
+                                    else 'restoring the receipt also failed'
+                                )
                                 raise ValueError(
                                     f'ci-gate set outcome is indeterminate: the reconciled transition for '
                                     f'{project} is already recorded, but clearing its retry receipt failed '
-                                    f'({exc.strerror or exc}) and restoring the receipt also failed; '
+                                    f'({exc.strerror or exc}) and {restore_detail}; '
                                     f'inspect `admin.py ci-gate {project} show` and `history` before retrying'
                                 ) from None
                             raise ValueError(
