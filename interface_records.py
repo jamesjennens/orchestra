@@ -291,6 +291,13 @@ def _receipt_metadata(prior):
     return extra
 
 
+def _reconcile_metadata(prior):
+    if not isinstance(prior, dict):
+        return {}
+    return {key: prior[key] for key in ('staging_escape_audit', 'staging_provenance_verified', 'staging_accept_route')
+            if key in prior}
+
+
 KIND = keyed_entries.AnchoredKind(
     noun='interface', title='Interface', command='interface', type_label='interface',
     state_labels={'draft': 'interface:draft', 'accepted': 'interface:accepted'},
@@ -305,6 +312,8 @@ KIND = keyed_entries.AnchoredKind(
     write_time_rules=write_time_rules, pre_write=pre_write, acceptance_rules=acceptance_rules,
     extra_records={'interface-verification':interface_verification.read_record},
     receipt_metadata=_receipt_metadata)
+KIND.spec.pending_acceptance = True
+KIND.spec.reconcile_metadata = _reconcile_metadata
 
 
 def catalog(rows, operators=None):

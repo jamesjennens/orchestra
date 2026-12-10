@@ -111,6 +111,13 @@ class RecordSpec:
         self.check_accept_request = values.pop('check_accept_request', lambda *args: None)
         # AnchoredKind also needs the replay identity in its accept/retire policy.
         self.check_revision_reconciled = values.pop('check_revision_reconciled', False)
+        # Optional spec hook: write bound `acceptance` into the pending receipt before
+        # native writes (off by default so requirements and other specs keep byte-exact
+        # pending receipts and before_evidence decision binding).
+        self.pending_acceptance = bool(values.pop('pending_acceptance', False))
+        # Optional spec hook: extra receipt fields carried from pending to complete
+        # during operator reconcile (none by default).
+        self.reconcile_metadata = values.pop('reconcile_metadata', lambda prior: {})
         missing = [name for name in self.VALUES + self.HOOKS if name not in values]
         extra = sorted(set(values) - set(self.VALUES + self.HOOKS))
         if missing or extra:
@@ -613,7 +620,7 @@ def apply_native(payload, actor, run, project, spec, operator=False, operators=N
         pending_doc = {'sha256': digest, 'status': 'pending', 'actor': actor, 'id': task,
                        'created': created, 'operation': payload['operation'], 'revision': revision,
                        **spec.receipt_metadata(spec.read_receipt(receipt) if created else prior)}
-        if bound is not None:
+        if bound is not None and getattr(spec, 'pending_acceptance', False):
             pending_doc['acceptance'] = bound
         atomic(receipt, pending_doc)
     if draft_hooks is not None:
@@ -747,10 +754,15 @@ def reconcile(project, operation_id, actor, reason, disposition, run, spec, issu
                  'completed_from': 'native', 'issue': {'id': issue_id, 'title': row.get('title')}}
         updated = {'sha256': prior.get('sha256'), 'status': 'complete', 'actor': prior.get('actor') or actor,
                    'id': issue_id, 'reconciliation': audit}
-        for name in ('operation', 'revision', 'created', 'acceptance',
-                     'staging_escape_audit', 'staging_provenance_verified', 'staging_accept_route'):
+        for name in ('operation', 'revision', 'created', 'acceptance'):
             if name in prior:
                 updated[name] = prior[name]
+        reconcile_metadata = getattr(spec, 'reconcile_metadata', None)
+        if reconcile_metadata is not None:
+            extra = reconcile_metadata(prior)
+            if isinstance(extra, dict):
+                for name, value in extra.items():
+                    updated.setdefault(name, value)
         atomic(receipt, updated)
         return {'operation_id': operation_id, 'status': 'complete', 'reconciled': True, 'id': issue_id,
                 'issue': audit['issue'], 'reconciliation': audit}
