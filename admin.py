@@ -11630,33 +11630,52 @@ def dispatch_seed(root,project,*,actor,seed_file=None,from_task=None,program=Non
             l=dict(l,owner_scope='area:'+project)
 
     # Sequential locks (NEVER nested!): program store first, then area store.
+    # cx6: check existing PROGRAM shared records and digest UNDER the program lock before replacing, retry included.
+    prog_reconciled=False
     if prog_store is not None and shared_lanes:
         with endpoint.held_coordination_lock(prog_path,shared=False):
             psnap=prog_store.read_raw()
-            if psnap is None:
-                psnap=dispatch_board.empty_board(program)
-            for l in shared_lanes:
-                psnap['revision']+=1
-                lane_rec={
-                    'schema_version':1,'lane_id':l['lane_id'],'actor':l['actor'],'unix_user':l['unix_user'],
-                    'account':l['account'],'vendor':l['vendor'],'model':l['model'],'route':l['route'],
-                    'snapshot_only':l['snapshot_only'],'done_path_pattern':l['done_path_pattern'],
-                    'owner_scope':'shared','areas':list(l['areas']),'restrictions':list(l['restrictions']),
-                    'active':True,'updated_by':actor,'updated_at':now_str,'lane_revision':psnap['revision'],
-                }
-                psnap['lanes'][l['lane_id']]=lane_rec
-                psnap['queues'][l['lane_id']]={
-                    'schema_version':1,'lane_id':l['lane_id'],'revision':1,
-                    'current':l['current'],'queue':list(l['queue']),
-                }
-            psnap['seed_digest']=parsed['digest']
-            prog_store.write_snapshot_and_journal(psnap,{
-                'schema_version':1,'kind':'dispatch-seed-v1','project':program,
-                'source':source_label,'digest':parsed['digest'],'seeded_by':actor,'seeded_at':now_str,
-            })
+            if psnap is not None:
+                if psnap.get('seed_digest')==parsed['digest']:
+                    prog_reconciled=True
+                else:
+                    existing_p_lanes=psnap.get('lanes') or {}
+                    existing_p_queues=psnap.get('queues') or {}
+                    colliding=[l['lane_id'] for l in shared_lanes if l['lane_id'] in existing_p_lanes or l['lane_id'] in existing_p_queues]
+                    if colliding or (psnap.get('seed_digest') is not None and psnap.get('seed_digest')!=parsed['digest']):
+                        raise ValueError(
+                            'dispatch-seed refused: program %s already has initialized shared lane/queue records (%s) with a different digest'
+                            %(program,', '.join(colliding) or 'seed_digest mismatch'))
+            if not prog_reconciled:
+                if psnap is None:
+                    psnap=dispatch_board.empty_board(program)
+                for l in shared_lanes:
+                    psnap['revision']+=1
+                    lane_rec={
+                        'schema_version':1,'lane_id':l['lane_id'],'actor':l['actor'],'unix_user':l['unix_user'],
+                        'account':l['account'],'vendor':l['vendor'],'model':l['model'],'route':l['route'],
+                        'snapshot_only':l['snapshot_only'],'done_path_pattern':l['done_path_pattern'],
+                        'owner_scope':'shared','areas':list(l['areas']),'restrictions':list(l['restrictions']),
+                        'active':True,'updated_by':actor,'updated_at':now_str,'lane_revision':psnap['revision'],
+                    }
+                    psnap['lanes'][l['lane_id']]=lane_rec
+                    psnap['queues'][l['lane_id']]={
+                        'schema_version':1,'lane_id':l['lane_id'],'revision':1,
+                        'current':l['current'],'queue':list(l['queue']),
+                    }
+                psnap['seed_digest']=parsed['digest']
+                prog_store.write_snapshot_and_journal(psnap,{
+                    'schema_version':1,'kind':'dispatch-seed-v1','project':program,
+                    'source':source_label,'digest':parsed['digest'],'seeded_by':actor,'seeded_at':now_str,
+                })
 
     with endpoint.held_coordination_lock(area_path,shared=False):
         asnap=area_store.read_raw()
+        if asnap is not None:
+            if asnap.get('seed_digest')==parsed['digest']:
+                return {'dry_run':False,'reconciled':True,'project':project,'program':program,'digest':parsed['digest']}
+            if asnap.get('lanes') or asnap.get('queues'):
+                raise ValueError('dispatch-seed refused: project %s already has an initialized dispatch board with a different digest'%project)
         if asnap is None:
             asnap=dispatch_board.empty_board(project)
         for l in local_lanes:
