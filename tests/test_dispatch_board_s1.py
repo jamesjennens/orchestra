@@ -581,6 +581,9 @@ class DispatchBoardS1Tests(unittest.TestCase):
         for d in (self.area_dir, self.area_b_dir, self.program_dir):
             (d / '.beads').mkdir(parents=True, exist_ok=True)
             (d / '.beads' / 'metadata.json').write_text('{"schema_version": 1}\n', encoding='utf-8')
+        dep = self.root / 'deployment.private.json'
+        dep.write_text('{"port": 3307, "password": "test-password"}\n', encoding='utf-8')
+        os.chmod(dep, 0o600)
         self.auth_state = _base_authority_state()
         self.prog_link_item, self.area_link_item = _make_program_link_rows('program', 'kittrial')
 
@@ -2154,6 +2157,597 @@ class DispatchBoardS1Tests(unittest.TestCase):
         bad['.dispatch-board.json'] = {'schema_version': 999, 'project': 'kittrial'}
         with self.assertRaises(ValueError):
             admin.validate_coordination_files(bad)
+
+    # --- cx1 (r2): production endpoint resolves program board server-side for work/review/bd C5 ---
+    def test_cx1_production_endpoint_resolves_shared_only_program_board_and_label_hook(self):
+        import dispatch_board
+        import dispatch_pairing
+        import endpoint
+        import reference_records
+        import subprocess as sp
+
+        # Configure ONLY the program board (ZERO local .dispatch-board.json on kittrial!)
+        prog_store = dispatch_board.HostDispatchStore(self.program_dir, 'program')
+        dispatch_board.lane_set(
+            prog_store,
+            {'lane_id': 'opusw', 'actor': 'opusw-actor', 'unix_user': 'opusw', 'account': 'claude-opusw',
+             'vendor': 'anthropic', 'model': 'opus', 'route': 'orchestra', 'snapshot_only': False,
+             'done_path_pattern': None, 'owner_scope': 'shared', 'areas': ['kittrial'],
+             'restrictions': [], 'active': True},
+            caller='usr_a000000000000001', is_pm=True, now='2026-12-09T11:00:00Z',
+        )
+        dispatch_board.lane_set(
+            prog_store,
+            {'lane_id': 'hkbuild', 'actor': 'hkbuild-actor', 'unix_user': 'opusjj', 'account': 'claude-hk',
+             'vendor': 'anthropic', 'model': 'haiku', 'route': 'orchestra', 'snapshot_only': False,
+             'done_path_pattern': None, 'owner_scope': 'shared', 'areas': ['kittrial'],
+             'restrictions': [], 'active': True},
+            caller='usr_a000000000000001', is_pm=True, now='2026-12-09T11:00:00Z',
+        )
+        self.assertFalse((self.area_dir / '.dispatch-board.json').exists())
+
+        # Write real http-state.json at root via http_auth.Store so endpoint reads live owner/coordinator memberships
+        import http_auth
+        st_store = http_auth.Store(self.root / 'http-state.json')
+        st_store.state['users'].update(self.auth_state['users'])
+        st_store.state['memberships'].update(self.auth_state['memberships'])
+        st_store.save()
+
+        area_rows = _make_fake_bd_rows('kit-1', assignee='opusw-actor') + _make_fake_bd_rows('kit-sec-c5', assignee='opusw-actor')
+        prog_rows = []
+        area_run = _fake_runner(area_rows)
+        prog_run = _fake_runner(prog_rows)
+
+        def fake_native_run(argv, env=None):
+            # argv contains '--directory', str(path), ..., '--actor', actor, *bd_args
+            d_idx = argv.index('--directory') + 1
+            proj_p = Path(argv[d_idx])
+            a_idx = argv.index('--actor') + 1
+            act = argv[a_idx]
+            bd_args = argv[a_idx + 1:]
+            if proj_p == self.area_dir:
+                area_run._current_actor = act
+                return sp.CompletedProcess(argv, 0, stdout=area_run(bd_args), stderr='')
+            prog_run._current_actor = act
+            return sp.CompletedProcess(argv, 0, stdout=prog_run(bd_args), stderr='')
+
+        def fake_ref_links(rows_arg, ops):
+            # Distinguish area rows vs program rows
+            if any(r.get('id') == 'kit-1' for r in (rows_arg or [])):
+                return {'schema_version': 1, 'items': [{
+                    'key': 'program.member-of', 'state': 'accepted',
+                    'accepted_by': 'usr_d000000000000001', 'accepted_at': '2026-12-09T10:00:00Z',
+                    'record': {'revision': 1, 'statement': 'Program: program\nState: in',
+                               'authority': {'type': 'decision', 'id': 'dec-1'}, 'acceptance_state': 'accepted'},
+                }]}
+            return {'schema_version': 1, 'items': [{
+                'key': 'program.area.kittrial', 'state': 'accepted',
+                'accepted_by': 'usr_d000000000000001', 'accepted_at': '2026-12-09T10:00:00Z',
+                'record': {'revision': 1, 'statement': 'Area: kittrial\nState: in',
+                           'authority': {'type': 'decision', 'id': 'dec-1'}, 'acceptance_state': 'accepted'},
+            }]}
+
+        # 1. Production endpoint.execute() for `review` contribute -> writes build-attribution-v1 on area!
+        # 2. Same-vendor `recommend` via production endpoint.execute() -> REFUSED (not legacy/allowed!)
+        # 3. `bd update kit-1 --add-label security` via production endpoint.execute() -> latches sticky_security on area!
+        with mock.patch.object(endpoint.native, 'run', side_effect=fake_native_run), \
+                mock.patch.object(reference_records, 'links', side_effect=fake_ref_links):
+            # First test C5 post-label hook BEFORE any local board exists!
+            def fake_sp_run(cmd, **kw):
+                return sp.CompletedProcess(cmd, 0, stdout='[{"id": "kit-sec-c5", "labels": ["security"]}]\n', stderr='')
+            with mock.patch.object(endpoint.subprocess, 'run', side_effect=fake_sp_run), \
+                    mock.patch.object(endpoint, '_guard_named_rows', return_value=_make_fake_bd_rows('kit-sec-c5')), \
+                    mock.patch.object(endpoint, '_guard_record_anchor_status'), \
+                    mock.patch.object(endpoint, '_guard_record_anchor_title'), \
+                    mock.patch.object(endpoint, '_guard_attested_decision', return_value=None), \
+                    mock.patch.object(endpoint, '_resolved_bd_assignee', side_effect=lambda r, p, a, f: (f, None)):
+                endpoint._execute(self.root, {
+                    'project': 'kittrial', 'actor': 'ac-host', 'action': 'bd',
+                    'args': ['update', 'kit-sec-c5', '--add-label', 'security', '--json'],
+                    'request_id': 'req-c5-prog-only',
+                })
+            area_snap_after_c5 = dispatch_board.HostDispatchStore(self.area_dir, 'kittrial').read_raw()
+            self.assertIsNotNone(area_snap_after_c5, 'cx1+C5: label add with program-only board must latch area store')
+            self.assertTrue(area_snap_after_c5['sticky_security']['kit-sec-c5']['security'])
+
+            # Reset local area board so it is AGAIN absent for the review contribute + same-vendor recommend check!
+            (self.area_dir / '.dispatch-board.json').unlink()
+            shutil.rmtree(self.area_dir / '.dispatch-board')
+            self.assertFalse((self.area_dir / '.dispatch-board.json').exists())
+
+            c_resp = endpoint._execute(self.root, {
+                'project': 'kittrial', 'actor': 'opusw-actor', 'action': 'review',
+                'args': ['kit-1', '@attachment:c1'],
+                'attachments': {'c1': {'flag': '--file', 'text': json.dumps(_contribute_payload('kit-1', 'op-ep-c1', SHA1))}},
+                'request_id': 'req-ep-c1',
+            })
+            cid = json.loads(c_resp['stdout'])['comment_id']
+
+            # Same-vendor recommend by hkbuild-actor through production endpoint -> MUST raise PairingRefusal!
+            with self.assertRaises(dispatch_pairing.PairingRefusal) as rec_err:
+                endpoint._execute(self.root, {
+                    'project': 'kittrial', 'actor': 'hkbuild-actor', 'action': 'review',
+                    'args': ['kit-1', '@attachment:r1'],
+                    'attachments': {'r1': {'flag': '--file', 'text': json.dumps(_recommend_payload('kit-1', cid, SHA1, op_id='op-ep-r1'))}},
+                    'request_id': 'req-ep-r1',
+                })
+            self.assertIn('anthropic', str(rec_err.exception))
+
+            # work board through production endpoint sees shared program lanes
+            b_resp = endpoint._execute(self.root, {
+                'project': 'kittrial', 'actor': 'ac-host', 'action': 'work',
+                'args': ['board', '--json'],
+            })
+            b_data = json.loads(b_resp['stdout'])
+            self.assertIn('opusw', [l['lane_id'] for l in b_data['lanes']])
+
+    # --- cx2 (r2): endpoint derives program & link_state server-side (ignores spoofed body) + C3 durable unlink retirement ---
+    def test_cx2_endpoint_ignores_spoofed_program_and_link_state_and_C3_retires_unlink_durably(self):
+        import dispatch_board
+        import dispatch_pairing
+        import endpoint
+        import reference_records
+
+        # Set up trusted program 'program' AND an unrelated 'evilprog' where area coordinator IS a coordinator!
+        evil_dir = self.projects / 'evilprog'
+        (evil_dir / '.beads').mkdir(parents=True, exist_ok=True)
+        (evil_dir / '.beads' / 'metadata.json').write_text('{"schema_version": 1}\n', encoding='utf-8')
+        state = copy.deepcopy(self.auth_state)
+        state['memberships']['evilprog'] = {'usr_b000000000001': 'coordinator'}  # area coord is PM in evilprog!
+        import http_auth
+        st_store2 = http_auth.Store(self.root / 'http-state.json')
+        st_store2.state['users'].update(state['users'])
+        st_store2.state['memberships'].update(state['memberships'])
+        st_store2.save()
+
+        prog_store = dispatch_board.HostDispatchStore(self.program_dir, 'program')
+        area_store = dispatch_board.HostDispatchStore(self.area_dir, 'kittrial')
+        _register_standard_lanes(area_store, prog_store)
+
+        # Trusted link on server is program with State: left (NOT linked!)
+        def fake_native_run(argv, env=None):
+            return subprocess.CompletedProcess(argv, 0, stdout='[]\n', stderr='')
+
+        def fake_ref_links_left(rows_arg, ops):
+            return {'schema_version': 1, 'items': [{
+                'key': 'program.member-of', 'state': 'accepted',
+                'accepted_by': 'usr_d000000000000001', 'accepted_at': '2026-12-09T10:00:00Z',
+                'record': {'revision': 2, 'statement': 'Program: program\nState: left',
+                           'authority': {'type': 'decision', 'id': 'dec-left'}, 'acceptance_state': 'accepted'},
+            }]}
+
+        # Area coordinator tries to spoof program='evilprog' (where they hold coordinator!) to edit local lane vendor -> MUST BE 403!
+        hk = dict(area_store.read_raw()['lanes']['hkbuild'])
+        with mock.patch.object(endpoint.native, 'run', side_effect=fake_native_run), \
+                mock.patch.object(reference_records, 'links', side_effect=fake_ref_links_left):
+            with self.assertRaises(dispatch_pairing.PairingRefusal) as spoof_pm:
+                endpoint._execute(self.root, {
+                    'project': 'kittrial', 'actor': 'ac-actor', 'action': 'dispatch-board',
+                    'args': ['lane-set'],
+                    'authority': {'user_id': 'usr_b000000000000001', 'via': 'session'},
+                    'body': dict(hk, vendor='google', reason='spoofing evilprog', program='evilprog', link_state='linked'),
+                })
+            self.assertEqual(spoof_pm.exception.status, 403,
+                             'cx2: spoofed body.program must NOT grant PM standing')
+
+            # Spoofing body.link_state='linked' when trusted server link is 'left' -> MUST refuse non_live_link!
+            with self.assertRaises(dispatch_pairing.PairingRefusal) as spoof_ls:
+                endpoint._execute(self.root, {
+                    'project': 'kittrial', 'actor': 'ac-actor', 'action': 'dispatch-board',
+                    'args': ['enqueue'],
+                    'authority': {'user_id': 'usr_b000000000000001', 'via': 'session'},
+                    'body': {
+                        'lane_id': 'opusrev', 'expected_revision': 0,
+                        'program': 'program', 'link_state': 'linked',
+                        'entry': {'entry_id': 'q-spoof', 'area': 'kittrial', 'item': 'kit-1',
+                                  'round': 'r1', 'role': 'build', 'security': False},
+                    },
+                })
+            self.assertEqual(spoof_ls.exception.code, 'non_live_link',
+                             'cx2: spoofed body.link_state must NOT bypass non-live server link')
+
+        # C3 durable unlink retirement: unlink -> live re-link -> drop link again -> old unlink must NOT revive!
+        area_c3 = dispatch_board.HostDispatchStore(self.area_b_dir, 'bigblue')
+        dec_u, _, u_ref = _make_attested_decision(
+            self.program_dir, 'program', 'dec-c3-un',
+            'Unlink-dispatch: project=bigblue program=program\n',
+            author_id='usr_a000000000000001', state=self.auth_state,
+        )
+        dloader = lambda p, d: (dec_u, self.program_dir) if (p == 'program' and d == 'dec-c3-un') else (None, None)
+        dispatch_board.unlink_area(
+            area_c3,
+            {'program': 'program', 'override_decision_id': u_ref, 'reason': 'retire'},
+            caller='usr_a000000000000001', is_pm=True, program_store=prog_store,
+            authority_state=self.auth_state, decision_loader=dloader, now='2026-12-09T12:00:00Z',
+        )
+        # While still unlinked & not linked: inactive
+        self.assertFalse(dispatch_pairing.evaluate_board_activation(
+            project='bigblue', area_board=area_c3.read_raw(), program_board=prog_store.read_raw(),
+            link_state='left', link_accepted_at='2026-12-09T11:00:00Z',
+        )['active'])
+        # Observe a live re-link -> durably retires the old unlink!
+        dispatch_board.retire_unlink_if_linked(
+            area_c3, link_state='linked', linked_program='program', now='2026-12-09T13:00:00Z',
+        )
+        self.assertIsNone(area_c3.read_raw()['unlinked'], 'C3: live re-link must durably clear old unlinked record')
+        # Later link loss again -> MUST REFUSE non_live_link (old unlink cannot resurrect!)
+        with self.assertRaises(dispatch_pairing.PairingRefusal) as rev_err:
+            dispatch_pairing.evaluate_board_activation(
+                project='bigblue', area_board=area_c3.read_raw(), program_board=prog_store.read_raw(),
+                link_state='left',
+            )
+        self.assertEqual(rev_err.exception.code, 'non_live_link')
+        # Also even WITHOUT retire_unlink_if_linked write, a re-link acceptance timestamp AFTER unlinked_at invalidates it!
+        snap_stale = copy.deepcopy(area_c3.read_raw())
+        snap_stale['unlinked'] = {
+            'schema_version': 1, 'kind': 'dispatch-unlink-v1', 'project': 'bigblue', 'program': 'program',
+            'decision_ref': u_ref, 'program_revision_at_unlink': 0, 'reason': 'old',
+            'unlinked_by': 'usr_a000000000000001', 'unlinked_at': '2026-12-09T12:00:00Z',
+        }
+        with self.assertRaises(dispatch_pairing.PairingRefusal) as ts_err:
+            dispatch_pairing.evaluate_board_activation(
+                project='bigblue', area_board=snap_stale, program_board=prog_store.read_raw(),
+                link_state='left', link_accepted_at='2026-12-09T13:05:00Z',
+            )
+        self.assertEqual(ts_err.exception.code, 'non_live_link')
+
+    # --- cx3 (r2): web/in-process shared queue latches area sticky_security + partial failure reports committed step ---
+    def test_cx3_web_inprocess_shared_queue_latches_area_security_and_partial_failure_reports_step(self):
+        import dispatch_board
+        import http_auth
+        import http_service
+
+        # Part A: InProcessBackend HTTP dispatch route on shared lane latches area sticky_security
+        svc = http_service.Service(http_auth.Store(self.tmp / 'http-cx3.json'))
+        backend = http_service.InProcessBackend(svc)
+        svc.state['projects']['kittrial'] = {'id': 'kittrial', 'name': 'kittrial'}
+        svc.state['projects']['program'] = {'id': 'program', 'name': 'program'}
+        svc.state.setdefault('users', {}).update(self.auth_state['users'])
+        svc.state.setdefault('memberships', {}).update(self.auth_state['memberships'])
+        svc.state.setdefault('program_links', {})['kittrial'] = {'program': 'program', 'link_state': 'linked'}
+        in_area = backend._dispatch_store('kittrial', writable=True)
+        in_prog = backend._dispatch_store('program', writable=True)
+        _register_standard_lanes(in_area, in_prog)
+
+        ac_p = http_service.Principal('usr_b000000000000001', 'ac', False, 'session', 'ac-actor')
+        # Task 1: queue-only security=True on shared lane codexrev
+        t1 = backend._task_create(ac_p, 'kittrial', {'title': 'Queue sec shared'})
+        # Task 2: native label 'security' on task, queue entry omits security flag!
+        t2 = backend._task_create(ac_p, 'kittrial', {'title': 'Label sec shared'})
+        backend.state['tasks'][t2['id']]['labels'] = ['security']  # simulate pre-existing native label
+
+        handler = object.__new__(http_service.ApiHandler)
+        handler.service = svc
+        handler.backend = backend
+        handler._project = lambda ctx, cap: None
+        handler._lanes_actor = lambda p: p.actor
+
+        def call_dispatch(op, body):
+            ctx = type('Ctx', (), {'params': {'pid': 'kittrial', 'op': op}, 'principal': ac_p, 'query': {}})()
+            handler._json_body = lambda _c: body
+            status, res = handler.project_dispatch_write(ctx)
+            self.assertEqual(status, 200)
+            return res
+
+        call_dispatch('enqueue', {
+            'lane_id': 'codexrev', 'expected_revision': 0,
+            'entry': {'entry_id': 'q-web-s1', 'area': 'kittrial', 'item': t1['id'],
+                      'round': 'r1', 'role': 'build', 'security': True},
+        })
+        self.assertTrue(in_area.read_raw()['sticky_security'].get(t1['id'], {}).get('security'),
+                        'cx3: web/in-process shared enqueue with security=True MUST latch area sticky_security')
+
+        call_dispatch('enqueue', {
+            'lane_id': 'codexrev', 'expected_revision': 1,
+            'entry': {'entry_id': 'q-web-s2', 'area': 'kittrial', 'item': t2['id'],
+                      'round': 'r1', 'role': 'build'},
+        })
+        self.assertTrue(in_area.read_raw()['sticky_security'].get(t2['id'], {}).get('security'),
+                        'cx3: web/in-process shared enqueue MUST read authoritative task labels and latch area sticky_security')
+
+        # Removing q-web-s1 must NOT erase area sticky_security!
+        call_dispatch('remove', {'lane_id': 'codexrev', 'entry_id': 'q-web-s1', 'expected_revision': 2})
+        self.assertTrue(in_area.read_raw()['sticky_security'][t1['id']]['security'])
+
+        # Part B (codexrev's fault test): injected program write failure after area latch MUST report which step committed!
+        area_host = dispatch_board.HostDispatchStore(self.area_dir, 'kittrial')
+        prog_host = dispatch_board.HostDispatchStore(self.program_dir, 'program')
+        _register_standard_lanes(area_host, prog_host)
+        prev_prog = prog_host.read_raw()
+        orig_write = dispatch_board.HostDispatchStore.write_snapshot_and_journal
+
+        def write_or_fail(store, snapshot, event):
+            if store.project_id == 'program':
+                raise OSError('program write failed')
+            return orig_write(store, snapshot, event)
+
+        with mock.patch.object(dispatch_board.HostDispatchStore, 'write_snapshot_and_journal', write_or_fail):
+            with self.assertRaises(OSError) as err:
+                dispatch_board.execute_locked_mutation(
+                    root=self.root, area_path=self.area_dir, area_id='kittrial',
+                    program_path=self.program_dir, program_id='program',
+                    operation='enqueue',
+                    payload={'lane_id': 'codexrev', 'expected_revision': 0,
+                             'entry': {'entry_id': 'q-pf1', 'item': 'k-pf1', 'area': 'kittrial',
+                                       'role': 'build', 'round': 'r1', 'security': True}},
+                    caller='usr_a000000000000001', caller_area='kittrial', is_pm=True, is_area_coord=True,
+                    link_state='linked',
+                )
+        msg = str(err.exception).lower()
+        self.assertIn('committed', msg, 'cx3: partial failure error must state that step 1 (area latch) committed')
+        self.assertIn('sticky_security', msg)
+        self.assertIn('program write failed', msg)
+        self.assertEqual(prog_host.read_raw(), prev_prog)
+        self.assertTrue(area_host.read_raw()['sticky_security']['k-pf1']['security'])
+
+    # --- cx4 (r2): in-process decision loader, shared enqueue/start override consumption, strict same-vendor approve ---
+    def test_cx4_override_inprocess_loader_enqueue_start_consumption_and_strict_approve(self):
+        import dispatch_board
+        import dispatch_pairing
+        import http_auth
+        import http_service
+
+        # Part A: InProcessBackend verifies real attested override via in-process decision loader!
+        svc = http_service.Service(http_auth.Store(self.tmp / 'http-cx4.json'))
+        backend = http_service.InProcessBackend(svc)
+        backend.decision_journal_root = self.projects
+        svc.state['projects']['kittrial'] = {'id': 'kittrial', 'name': 'kittrial'}
+        svc.state['projects']['program'] = {'id': 'program', 'name': 'program'}
+        svc.state.setdefault('users', {}).update(self.auth_state['users'])
+        svc.state.setdefault('memberships', {}).update(self.auth_state['memberships'])
+        svc.state.setdefault('program_links', {})['kittrial'] = {'program': 'program', 'link_state': 'linked'}
+        in_area = backend._dispatch_store('kittrial', writable=True)
+        in_prog = backend._dispatch_store('program', writable=True)
+        _register_standard_lanes(in_area, in_prog)
+
+        pm_p = http_service.Principal('usr_a000000000000001', 'pm', False, 'session', 'pm-actor')
+        bld_p = http_service.Principal('usr_e000000000000001', 'opusw', False, 'agent', 'opusw-actor')
+        hk_p = http_service.Principal('usr_e000000000000002', 'hk', False, 'agent', 'hkbuild-actor')
+        ac_p = http_service.Principal('usr_b000000000000001', 'ac', False, 'session', 'ac-actor')
+
+        t = backend._task_create(pm_p, 'kittrial', {'title': 'Inproc override test'})
+        backend.state['tasks'][t['id']]['assignee'] = 'opusw-actor'
+        cid = backend._review_add(bld_p, 'kittrial', {
+            'task_id': t['id'], 'operation': 'contribute', 'operation_id': 'op-cx4-c1',
+            'commit': SHA1, 'base_commit': BASE_SHA, 'bundle_sha256': BUNDLE_SHA, 'summary': 'b',
+        })['contribution']['id']
+
+        dec_row, _, ov_ref = _make_attested_decision(
+            self.program_dir, 'program', 'dec-inproc-ov',
+            'Override-pairing: project=kittrial task=%s target=%s lane=hkbuild rule=same-vendor\n' % (t['id'], cid),
+            author_id='usr_a000000000000001', state=self.auth_state,
+        )
+        # Store decision row in InProcessBackend state['tasks']
+        backend.state['tasks']['dec-inproc-ov'] = dict(dec_row, project_id='program')
+
+        # PM consumes override at enqueue on local lane hkbuild -> persisted in consumed_overrides!
+        handler = object.__new__(http_service.ApiHandler)
+        handler.service = svc
+        handler.backend = backend
+        handler._project = lambda ctx, cap: None
+        handler._lanes_actor = lambda p: p.actor
+        ctx_pm = type('Ctx', (), {'params': {'pid': 'kittrial', 'op': 'enqueue'}, 'principal': pm_p, 'query': {}})()
+        handler._json_body = lambda _c: {
+            'lane_id': 'hkbuild', 'expected_revision': 0,
+            'entry': {'entry_id': 'q-ov-1', 'area': 'kittrial', 'item': t['id'], 'round': 'r1',
+                      'role': 'review', 'security': False, 'contribution_id': cid, 'commit': SHA1,
+                      'override_decision_id': ov_ref},
+        }
+        st, _ = handler.project_dispatch_write(ctx_pm)
+        self.assertEqual(st, 200)
+        self.assertIn(ov_ref, in_area.read_raw()['consumed_overrides'])
+        self.assertIn('enqueue', in_area.read_raw()['consumed_overrides'][ov_ref]['stages'])
+
+        # Start records 'start' stage consumption too (preserving 'enqueue' stage!)
+        ctx_st = type('Ctx', (), {'params': {'pid': 'kittrial', 'op': 'start'}, 'principal': pm_p, 'query': {}})()
+        handler._json_body = lambda _c: {'lane_id': 'hkbuild', 'expected_revision': 1}
+        st2, _ = handler.project_dispatch_write(ctx_st)
+        self.assertEqual(st2, 200)
+        self.assertIn('start', in_area.read_raw()['consumed_overrides'][ov_ref]['stages'])
+        self.assertIn('enqueue', in_area.read_raw()['consumed_overrides'][ov_ref]['stages'])
+
+        # InProcessBackend recommend & approve honour the attested override via in-process decision loader!
+        backend._review_add(hk_p, 'kittrial', {
+            'task_id': t['id'], 'operation': 'recommend', 'operation_id': 'op-cx4-rec',
+            'contribution': cid, 'commit': SHA1, 'verdict': 'approve', 'summary': 'ok', 'items': [],
+            'override_decision_id': ov_ref,
+        })
+        app_ok = backend._review_add(ac_p, 'kittrial', {
+            'task_id': t['id'], 'operation': 'approve', 'operation_id': 'op-cx4-app',
+            'contribution': cid, 'summary': 'approved with override',
+            'override_decision_id': ov_ref,
+        })
+        self.assertEqual(app_ok['review']['kind'], 'approve')
+
+        # Part B: Shared-lane enqueue & start persist override consumption into area_store (and block duplicate stage reuse)!
+        area_h = dispatch_board.HostDispatchStore(self.area_dir, 'kittrial')
+        prog_h = dispatch_board.HostDispatchStore(self.program_dir, 'program')
+        _register_standard_lanes(area_h, prog_h)
+        rows_b = _make_fake_bd_rows('kit-sh-ov', assignee='opusw-actor')
+        run_b = _fake_runner(rows_b)
+        run_b._current_actor = 'opusw-actor'
+        import review_workflow
+        cid_b = review_workflow.execute(
+            rows_b, 'kit-sh-ov', 'opusw-actor', _contribute_payload('kit-sh-ov', 'op-sh-c1', SHA1),
+            run_b, journal=self.area_dir, dispatch_context=self._link_context(program_store=prog_h),
+        )['comment_id']
+        dec_sh, _, sh_ref = _make_attested_decision(
+            self.program_dir, 'program', 'dec-sh-ov',
+            'Override-pairing: project=kittrial task=kit-sh-ov target=%s lane=opusrev rule=same-vendor\n' % cid_b,
+            author_id='usr_a000000000000001', state=self.auth_state,
+        )
+        sh_loader = lambda p, d: (dec_sh, self.program_dir) if (p == 'program' and d == 'dec-sh-ov') else (None, None)
+        dispatch_board.execute_locked_mutation(
+            root=self.root, area_path=self.area_dir, area_id='kittrial',
+            program_path=self.program_dir, program_id='program',
+            operation='enqueue',
+            payload={
+                'lane_id': 'opusrev', 'expected_revision': 0,
+                'entry': {'entry_id': 'q-sh-ov1', 'area': 'kittrial', 'item': 'kit-sh-ov', 'round': 'r1',
+                          'role': 'review', 'security': False, 'contribution_id': cid_b, 'commit': SHA1,
+                          'override_decision_id': sh_ref},
+            },
+            caller='usr_a000000000000001', is_pm=True, caller_area='kittrial', link_state='linked',
+            decision_loader=sh_loader, authority_state=self.auth_state, now='2026-12-09T12:10:00Z',
+        )
+        self.assertIn(sh_ref, area_h.read_raw()['consumed_overrides'],
+                      'cx4: shared-lane enqueue MUST persist override consumption into area store')
+        # Second enqueue reusing same sh_ref with different entry_id -> REFUSED (one use per stage)!
+        with self.assertRaises(dispatch_pairing.PairingRefusal):
+            dispatch_board.execute_locked_mutation(
+                root=self.root, area_path=self.area_dir, area_id='kittrial',
+                program_path=self.program_dir, program_id='program',
+                operation='enqueue',
+                payload={
+                    'lane_id': 'opusrev', 'expected_revision': 1,
+                    'entry': {'entry_id': 'q-sh-ov2', 'area': 'kittrial', 'item': 'kit-sh-ov', 'round': 'r1',
+                              'role': 'review', 'security': False, 'contribution_id': cid_b, 'commit': SHA1,
+                              'override_decision_id': sh_ref},
+                },
+                caller='usr_a000000000000001', is_pm=True, caller_area='kittrial', link_state='linked',
+                decision_loader=sh_loader, authority_state=self.auth_state, now='2026-12-09T12:11:00Z',
+            )
+        # Shared-lane start persists 'start' stage consumption too!
+        dispatch_board.execute_locked_mutation(
+            root=self.root, area_path=self.area_dir, area_id='kittrial',
+            program_path=self.program_dir, program_id='program',
+            operation='start',
+            payload={'lane_id': 'opusrev', 'expected_revision': 1},
+            caller='usr_a000000000000001', is_pm=True, caller_area='kittrial', link_state='linked',
+            decision_loader=sh_loader, authority_state=self.auth_state, now='2026-12-09T12:12:00Z',
+        )
+        self.assertIn('start', area_h.read_raw()['consumed_overrides'][sh_ref]['stages'])
+
+        # Part C: At approve on a security item with 1 qualifying non-builder review (agyneon, google) and NO same-vendor review,
+        # a `same-vendor` override naming `agyneon` MUST BE REFUSED (must use `security-two-vendor` for missing 2nd vendor)!
+        dec_wrong_rule, _, wr_ref = _make_attested_decision(
+            self.program_dir, 'program', 'dec-wrong-rule',
+            'Override-pairing: project=kittrial task=kit-sec-x target=%s lane=agyneon rule=same-vendor\n' % cid_b,
+            author_id='usr_a000000000000001', state=self.auth_state,
+        )
+        wr_loader = lambda p, d: (dec_wrong_rule, self.program_dir) if (p == 'program' and d == 'dec-wrong-rule') else (None, None)
+        sec_board = copy.deepcopy(area_h.read_raw())
+        sec_key = dispatch_pairing.attribution_key('kittrial', 'kit-sec-x', cid_b, SHA1)
+        sec_board['build_attributions'][sec_key] = {
+            'builder_lane': 'opusw', 'builder_vendor': 'anthropic', 'security': True,
+        }
+        with self.assertRaises(dispatch_pairing.PairingRefusal) as wr_err:
+            dispatch_pairing.check_pairing(
+                stage='approve', project='kittrial', task_id='kit-sec-x',
+                contribution_id=cid_b, commit=SHA1,
+                area_board=sec_board, program_board=prog_h.read_raw(),
+                link_state='linked', linked_program='program',
+                native_labels=['security'],
+                builder_actor='opusw-actor', approver_actor='coord-1',
+                standing_recommendations=[{
+                    'author': 'agyneon-actor', 'contribution': cid_b, 'commit': SHA1,
+                    'reviewer_lane': 'agyneon', 'reviewer_vendor': 'google',
+                }],
+                override_decision_id=wr_ref, operation_id='op-sec-wr',
+                caller_is_pm=True, decision_loader=wr_loader, authority_state=self.auth_state,
+            )
+        self.assertEqual(wr_err.exception.code, 'override_refused',
+                         'cx4: same-vendor override naming an already-qualifying non-builder lane must NOT bypass security-two-vendor')
+
+    # --- cx5 (r2): codexrev's regression pinning dispatch_pairing.py:850 builder-vendor exclusion at approve ---
+    def test_cx5_approve_excludes_builder_vendor_from_standing_recommendations(self):
+        import dispatch_board
+        import dispatch_pairing
+
+        # Unit regression (adapted from codexrev-checks/test_review_checks.py)
+        project, task, contribution, commit = 'kittrial', 'k-1', 'c1', SHA1
+        area = dispatch_board.empty_board(project)
+        area['pairing_ever_active'] = True
+        key = dispatch_pairing.attribution_key(project, task, contribution, commit)
+        area['build_attributions'][key] = {'builder_vendor': 'openai', 'builder_lane': 'build'}
+        for vendor in ('anthropic', 'openai'):
+            rec = dict(author='reviewer', contribution=contribution, commit=commit,
+                       reviewer_lane='review', reviewer_vendor=vendor)
+            area['lanes']['review'] = dict(lane_id='review', vendor=vendor, actor='reviewer')
+            args = dict(stage='approve', project=project, task_id=task, contribution_id=contribution,
+                        commit=commit, builder_actor='builder', approver_actor='approver',
+                        area_board=area, standing_recommendations=[rec])
+            if vendor == 'anthropic':
+                self.assertTrue(dispatch_pairing.check_pairing(**args)['allowed'])
+            else:
+                with self.assertRaises(dispatch_pairing.PairingRefusal) as err:
+                    dispatch_pairing.check_pairing(**args)
+                self.assertEqual('insufficient_reviews', err.exception.code)
+
+        # End-to-end reachable path: same-vendor recommend stored under attested override, then approve WITHOUT pin -> REFUSED!
+        area_store = dispatch_board.HostDispatchStore(self.area_dir, 'kittrial')
+        prog_store = dispatch_board.HostDispatchStore(self.program_dir, 'program')
+        _register_standard_lanes(area_store, prog_store)
+        import review_recommendations
+        import review_workflow
+        rows = _make_fake_bd_rows('kit-850', assignee='opusw-actor')
+        run = _fake_runner(rows)
+        run._current_actor = 'opusw-actor'
+        cid = review_workflow.execute(
+            rows, 'kit-850', 'opusw-actor', _contribute_payload('kit-850', 'op-850-c1', SHA1),
+            run, journal=self.area_dir, dispatch_context=self._link_context(program_store=prog_store),
+        )['comment_id']
+        dec, _, pin_ref = _make_attested_decision(
+            self.program_dir, 'program', 'dec-850',
+            'Override-pairing: project=kittrial task=kit-850 target=%s lane=hkbuild rule=same-vendor\n' % cid,
+            author_id='usr_a000000000000001', state=self.auth_state,
+        )
+        dloader = lambda p, d: (dec, self.program_dir) if (p == 'program' and d == 'dec-850') else (None, None)
+        dctx = {
+            'program': 'program', 'link_state': 'linked', 'program_store': prog_store,
+            'authority_state': self.auth_state, 'decision_loader': dloader, 'is_pm': True,
+        }
+        run._current_actor = 'hkbuild-actor'
+        review_recommendations.execute(
+            rows, 'kit-850', 'hkbuild-actor',
+            _recommend_payload('kit-850', cid, SHA1, op_id='op-850-r1', override_decision_id=pin_ref),
+            run, journal=self.area_dir, dispatch_context=dctx,
+        )
+        # Approve WITHOUT override pin -> MUST REFUSE (same-vendor standing recommend does not count!)
+        run._current_actor = 'coord-850'
+        with self.assertRaises(dispatch_pairing.PairingRefusal) as no_pin:
+            review_workflow.execute(
+                rows, 'kit-850', 'coord-850', _approve_payload('kit-850', cid, previous=cid, op_id='op-850-a1'),
+                run, journal=self.area_dir, dispatch_context=dict(dctx, is_pm=False),
+            )
+        self.assertEqual(no_pin.exception.code, 'insufficient_reviews')
+
+    # --- cx6 (r2): dispatch-seed checks existing PROGRAM shared records & digest under program lock ---
+    def test_cx6_seed_refuses_to_overwrite_existing_program_shared_queue_under_lock(self):
+        import admin
+        import dispatch_board
+
+        # Program already has an initialized shared lane & queue, while kittrial area board is EMPTY!
+        prog_store = dispatch_board.HostDispatchStore(self.program_dir, 'program')
+        dispatch_board.lane_set(
+            prog_store,
+            {'lane_id': 'opusrev', 'actor': None, 'unix_user': 'opusrev', 'account': 'claude-opusrev',
+             'vendor': 'anthropic', 'model': 'opus', 'route': 'file', 'snapshot_only': True,
+             'done_path_pattern': None, 'owner_scope': 'shared', 'areas': ['kittrial'],
+             'restrictions': [], 'active': True},
+            caller='usr_a000000000000001', is_pm=True, now='2026-12-09T11:00:00Z',
+        )
+        dispatch_board.queue_enqueue(
+            prog_store, lane_id='opusrev',
+            entry={'entry_id': 'q-live-shared', 'area': 'kittrial', 'item': 'kit-live', 'round': 'r1',
+                   'role': 'build', 'security': False},
+            expected_revision=0, caller='usr_a000000000000001', is_pm=True, caller_area='kittrial',
+            program_store=prog_store, link_state='linked', now='2026-12-09T11:05:00Z',
+        )
+        before_prog = prog_store.read_raw()
+        self.assertFalse((self.area_dir / '.dispatch-board.json').exists())
+
+        seed_file = self.tmp / 'seed-cx6.txt'
+        seed_file.write_text(SEED_FIXTURE, encoding='utf-8')
+        with self.assertRaises(ValueError) as seed_err:
+            admin.dispatch_seed(
+                self.root, 'kittrial', actor='host-op', seed_file=seed_file,
+                program='program', dry_run=False, operators=['host-op'], now='2026-12-09T22:35:00Z',
+            )
+        self.assertIn('program', str(seed_err.exception).lower())
+        # Neither program shared queue nor area board was overwritten!
+        self.assertEqual(prog_store.read_raw(), before_prog)
+        self.assertFalse((self.area_dir / '.dispatch-board.json').exists())
 
 
 if __name__ == '__main__':
