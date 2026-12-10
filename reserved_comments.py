@@ -221,6 +221,9 @@ LANE_STATE_PREFIX = 'Kind: lane-state-v1\n'
 # not reserved (an older kit) is inert and the flag stays shown. Not a record-anchor family:
 # every surface, an older kit included, reads it as an ordinary comment.
 LANE_FAULT_CLEAR_PREFIX = 'Kind: lane-fault-clear-v1\n'
+# jjbp-j02.678 (PLAN-678-r7 7.1, r7 MUST 3): the writer grant on a standing ops task. Written only by the
+# host-side admin operation (PM standing or installation admin, audited); never on the raw path.
+OPS_TASK_WRITER_GRANT_PREFIX = 'Kind: ops-task-writer-grant-v1\n'
 # kittrial-5bb.343. The coordinator's recorded hand-back of an integrated task to
 # its assignee. Reserved so the raw `comments add` path can never plant one; the
 # record is honoured only with its host journal entry
@@ -301,6 +304,8 @@ RESERVED = (
      'decisions record on the coordination host or in the web interface'),
     (LANE_STATE_PREFIX, 'lane state', 'checkpoint TASK --file checkpoint.json (the lane_state key)'),
     (LANE_FAULT_CLEAR_PREFIX, 'lane fault clear', 'coordinator fault-clear on the coordination host'),
+    (OPS_TASK_WRITER_GRANT_PREFIX, 'ops task writer grant',
+     'admin.py ops-grant on the coordination host (PM standing or installation admin, audited)'),
     (ASSIGNEE_FOLLOWON_PREFIX, 'assignee follow-on record',
      'coordinator followon on the coordination host or the web route'),
     (TASK_FILE_PREFIX, 'task file record', 'the task files route (PUT /v1/projects/PID/tasks/TID/files)'),
@@ -2277,6 +2282,9 @@ def is_legitimate_writer(body, actor=None, task=None):
         # written by the host-side structured operation (admin.py void-record,
         # under the project lock); every raw path stays rejected, exactly like
         # handoff records.
+        return False
+    if body.startswith(OPS_TASK_WRITER_GRANT_PREFIX):
+        # The writer grant on an ops task: only the audited host-side admin operation writes it.
         return False
     if body.startswith(REVERT_PREFIX):
         # Same reasoning for the audited integration revert record: operator
