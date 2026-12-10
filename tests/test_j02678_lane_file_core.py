@@ -534,5 +534,26 @@ class FailClosedSites(RootsFixture):
         self.assertTrue(result.halted)
 
 
+    def test_a_group_writable_roots_file_is_a_boundary(self):
+        data = self.write_roots()
+        os.chmod(self.roots_path, 0o664)
+        reply = self.run_helper(self.request("pin", data=data, roots=[]))
+        self.assertEqual(reply, {"error": "unreadable", "detail": "boundary"})
+
+    def test_an_unexpected_os_error_during_the_scan_is_a_boundary(self):
+        data = self.write_roots()
+        mkdir_mode(self.work / "job")
+        real_open = os.open
+
+        def failing_open(path, flags, *a, **k):
+            if k.get("dir_fd") is not None and path == "job":
+                raise PermissionError(13, "injected")
+            return real_open(path, flags, *a, **k)
+
+        with mock.patch("os.open", failing_open):
+            reply = self.run_helper(self.request("run", data=data, roots=[self._components(self.work / "job")]))
+        self.assertEqual(reply, {"error": "unreadable", "detail": "boundary"})
+
+
 if __name__ == "__main__":
     unittest.main()
