@@ -4008,7 +4008,12 @@ class TestReviewCiGateR6(unittest.TestCase):
             store_mid = json.loads((root / admin.CI_GATE_AUDIT_FILE).read_text(encoding='utf-8'))
             self.assertIn('other', store_mid['pending'], 'm1 bug: --discard dropped live slot during EIO!')
 
-            # Once EIO clears, resolve-pending as op2 commits once AND records op2 separately from OPERATOR
+            # Once EIO clears, --discard MUST still refuse specifically as already live (kills Z02),
+            # and resolve-pending as op2 commits once AND records op2 separately from OPERATOR
+            with self.assertRaisesRegex(ValueError, r'already live on disk'):
+                admin.ci_gate_resolve_pending(
+                    root, 'other', op2, discard=True, reason='live slot cannot be discarded',
+                )
             out = admin.ci_gate_resolve_pending(root, 'other', op2, discard=False)
             self.assertEqual(out['resolution'], 'committed')
             self.assertEqual(out.get('resolved_by'), op2)
@@ -4164,6 +4169,22 @@ class TestReviewCiGateR6(unittest.TestCase):
             self.assertIn('other', err_buf.getvalue())
             self.assertNotIn('--discard', err_buf.getvalue(),
                              'm1/d4 bug: unreadable foreign policy warning still recommended --discard!')
+
+        # (2b) Confirmed parse-damaged foreign policy ({corrupt) does NOT block A (kills Z10)
+        with tempfile.TemporaryDirectory() as td:
+            root, projs = init_deployment(td, review_writes=True, projects=('proj', 'other'))
+            self._seed_live_pending_slot(root, projs['other'], 'other', finalizing=False)
+            (projs['other'] / admin.CI_GATE_FILE).write_text('{corrupt-json', encoding='utf-8')
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                admin.ci_gate_set(
+                    root, 'proj', 'required', OPERATOR,
+                    repository=REPO_SLUG, workflow='Tests', required_jobs=[REQUIRED_JOBS[0]],
+                )
+            self.assertEqual(admin.ci_gate_config(projs['proj'])['mode'], 'required')
+            self.assertIn('other', err_buf.getvalue())
+            store = json.loads((root / admin.CI_GATE_AUDIT_FILE).read_text(encoding='utf-8'))
+            self.assertIn('other', store['pending'])
 
         # (3) Symlinked foreign project dir warns naming B WITHOUT recommending --discard
         if os.name == 'posix':
