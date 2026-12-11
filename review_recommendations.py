@@ -255,8 +255,29 @@ def _standing(issue, state):
         key = review_workflow.author_key(comment['author'])
         if key in excluded:
             continue
+        prev = newest.get(key)
+        # R8 / R5-08: never let an unverified record hide an already-verified record for the same actor
+        if prev is not None and prev[1].get('author_verified') is True and payload.get('author_verified') is not True:
+            continue
         newest[key] = (position, payload, comment)        # native order: a later one replaces an earlier one
     return sorted(newest.values(), key=lambda entry: entry[0], reverse=True)
+
+
+def pairing_projection(issue, state):
+    """ONE shared standing-recommendation projection for pre-staging, final approve, and standards (R5-01 / R8)."""
+    projected = []
+    for _, r_payload, r_comment in _standing(issue, state):
+        projected.append({
+            'comment_id': str(r_comment['id']),
+            'author': r_comment['author'],
+            'contribution': r_payload['contribution'],
+            'commit': r_payload['commit'],
+            'reviewer_lane': r_payload.get('reviewer_lane'),
+            'reviewer_vendor': r_payload.get('reviewer_vendor'),
+            'author_verified': bool(r_payload.get('author_verified') is True),
+            'on_behalf_of': r_payload.get('on_behalf_of'),
+        })
+    return projected
 
 
 def block(issue, state, journal=None):
@@ -278,8 +299,15 @@ def block(issue, state, journal=None):
         # must recognise the record an exact retry names by its operation id. The same records
         # the list above shows, only not cut. Absent when there is none, as the other
         # off-state additive fields are: a brief with nothing to add gains no bytes.
-        fields['recommendation_keys'] = [{'author': comment['author'], 'operation_id': payload['operation_id']}
-                                         for _, payload, comment in every]
+        fields['recommendation_keys'] = [
+            (
+                {'author': comment['author'], 'operation_id': payload['operation_id'],
+                 'author_verified': bool(payload['author_verified'] is True)}
+                if 'author_verified' in payload
+                else {'author': comment['author'], 'operation_id': payload['operation_id']}
+            )
+            for _, payload, comment in every
+        ]
     return fields
 
 
@@ -323,13 +351,7 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, dispa
             or key == review_workflow.author_key(issue.get('assignee')):
         raise ValueError('Nobody recommends their own contribution: %s is its author or the task\'s assignee'
                          % actor)
-    # One standing recommendation for a contribution from each actor (kittrial-5bb.154). A
-    # second one was stored and replaced the first in every reading, so the history said
-    # more than any reader did. Every standing one is looked at, not only those a read shows.
-    if key in {review_workflow.author_key(comment['author']) for _, _, comment in _standing(issue, state)}:
-        raise ValueError(ALREADY_RECOMMENDED % actor)
-
-    # kittrial-5bb.687.1 S1: vendor-pairing check + server-derived reviewer_lane/reviewer_vendor (M4)
+    # kittrial-5bb.687.1 S1: vendor-pairing check + server-derived reviewer_lane/reviewer_vendor/author_verified (M4 / R8 / R5-08)
     to_write = dict(payload)
     pairing_override_used = None
     dctx = dispatch_context if isinstance(dispatch_context, dict) else {}
@@ -339,11 +361,15 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, dispa
         import dispatch_board
         jpath = Path(journal)
         area_store = dispatch_board.HostDispatchStore(jpath, jpath.name)
+    board_active = False
+    incoming_verified = False
     if area_store is not None:
+        import dispatch_authority
         import dispatch_pairing
         prog_store = dctx.get('program_store')
         area_board = area_store.read_raw()
         prog_board = prog_store.read_raw() if prog_store is not None else None
+        caller_princ = dispatch_authority.principal_from_dispatch_context(dctx, actor=actor)
         pr = dispatch_pairing.check_pairing(
             stage='recommend',
             project=area_store.project_id,
@@ -353,27 +379,43 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, dispa
             link_state=dctx.get('link_state'),
             link_accepted_at=dctx.get('link_accepted_at'),
             linked_program=dctx.get('program') or (prog_store.project_id if prog_store is not None else None),
+            program_ref_count=dctx.get('program_ref_count'),
             native_labels=issue.get('labels') or (),
             contribution_id=payload['contribution'],
             commit=payload['commit'],
             reviewer_actor=actor,
             builder_actor=contribution.get('author'),
+            caller_principal=caller_princ,
             override_decision_id=payload.get('override_decision_id'),
             operation_id=payload.get('operation_id'),
             caller_is_pm=bool(dctx.get('is_pm')),
             decision_loader=dctx.get('decision_loader'),
             authority_state=dctx.get('authority_state'),
             operators=operators,
+            web_operators=dctx.get('web_operators'),
+            owners=dctx.get('owners'),
         )
         if pr.get('active'):
+            board_active = True
             rev_lane = pr['reviewer_lane']
-            web_ok = bool(dctx.get('web_verified_author'))
-            vkp = dctx.get('verified_key_principal')
-            ssh_lane_ok = bool(isinstance(vkp, str) and vkp == ('lane:' + str(rev_lane)))
+            incoming_verified = dispatch_authority.derive_author_verified(caller_princ, rev_lane)
             to_write['reviewer_lane'] = rev_lane
             to_write['reviewer_vendor'] = pr['reviewer_vendor']
-            to_write['author_verified'] = bool(web_ok or ssh_lane_ok)
+            to_write['author_verified'] = incoming_verified
             pairing_override_used = pr.get('override_used')
+
+    # One standing recommendation for a contribution from each actor (kittrial-5bb.154),
+    # refined by R5-08 / R8: on an active board, an earlier unverified (or pre-r5 field-less)
+    # record NEVER blocks a later verified recommendation by the same actor (both are kept);
+    # at most one verified recommendation per actor is allowed.
+    prior_same_actor = [
+        r_payload for _, r_payload, r_comment in _standing(issue, state)
+        if review_workflow.author_key(r_comment['author']) == key
+    ]
+    if prior_same_actor:
+        has_verified_prior = any(r.get('author_verified') is True for r in prior_same_actor)
+        if not (board_active and incoming_verified and not has_verified_prior):
+            raise ValueError(ALREADY_RECOMMENDED % actor)
 
     result = json.loads(run(['comments', 'add', task, PREFIX + canonical_bytes(to_write).decode(), '--json']))
     if pairing_override_used is not None and area_store is not None:

@@ -8252,6 +8252,13 @@ def restore_coordination(root,source,destination,restore_operators=False,restore
         restore_requirement_baseline_family(root,destination,{})
         restore_lifecycle_void_family(root,destination,{})
         restore_web_lifecycle_mark_family(root,destination,{})
+        import dispatch_board
+        live_store=dispatch_board.HostDispatchStore(path,destination)
+        if live_store.exists():
+            live_snap=live_store.read_raw()
+            _,board_reports=dispatch_board.merge_restored_board_state(live_snap,None,project_id=destination)
+            for rep in board_reports:
+                print(rep['message'],file=sys.stderr)
         print('Legacy backup has no coordination journal. Reconcile outstanding child requests and merge ownership before accepting writes.')
         return False
     from requirement_governance import restored_files as restored_governance_files
@@ -8345,6 +8352,10 @@ def restore_coordination(root,source,destination,restore_operators=False,restore
     import web_lifecycle_marks as marks
     restore_web_lifecycle_mark_family(root,destination,files)
     restore_requirement_baseline_family(root,destination,files)
+    import dispatch_board
+    live_board_store=dispatch_board.HostDispatchStore(path,destination)
+    live_board_snap=live_board_store.read_raw() if live_board_store.exists() else None
+    board_reports=[]
     for name,record in files.items():
         if name in (voids.MANIFEST,marks.MANIFEST,voids.ABANDON_FILE) or name.startswith((voids.DIRECTORY+'/',marks.DIRECTORY+'/', '.requirements-baselines/')):
             continue
@@ -8354,7 +8365,13 @@ def restore_coordination(root,source,destination,restore_operators=False,restore
             from handoff import validate_recovery
             validate_recovery(record)
             if name!='.handoff-recoveries/'+content_hash({'request_id':record['request_id']})+'.json':raise ValueError('Handoff recovery path mismatch')
-        if name=='ONBOARDING.md':
+        if name=='.dispatch-board.json':
+            # R10 / Q6 / [B] / E4: restore NEVER rewinds consumed_overrides, sticky_security,
+            # unlink records, or program_ever, and reports each preserved item to stderr.
+            merged_board,reports=dispatch_board.merge_restored_board_state(live_board_snap,record,project_id=destination)
+            board_reports.extend(reports)
+            atomic(target,merged_board)
+        elif name=='ONBOARDING.md':
             from onboarding import write_project
             write_project(target,record['text'])
         elif name=='GUIDANCE.md':
@@ -8388,6 +8405,11 @@ def restore_coordination(root,source,destination,restore_operators=False,restore
             from feedback import validate_quarantine_record
             _atomic_write_bytes(target,validate_quarantine_record(name,record))
         else:atomic(target,record)
+    if '.dispatch-board.json' not in files and live_board_snap is not None:
+        _,reports=dispatch_board.merge_restored_board_state(live_board_snap,None,project_id=destination)
+        board_reports.extend(reports)
+    for rep in board_reports:
+        print(rep['message'],file=sys.stderr)
     if authority:
         warning=restore_authority(root,source,restore_operators,restore_verifiers,actor,reason)
         if warning:print(warning,file=sys.stderr)
@@ -11535,16 +11557,24 @@ def dispatch_seed(root,project,*,actor,seed_file=None,from_task=None,program=Non
     sequentially (never nested). Idempotent on matching content digest; refuses overwrite
     of an already-initialized board on a different digest.
     """
+    import dispatch_authority
     import dispatch_board
     import dispatch_pairing
     import endpoint
     import export_requirements
-    from review_workflow import listed_operator_actor
 
     root_p=Path(root)
     ops=operators if operators is not None else endpoint.configured_operators(root_p)
-    if not actor or not listed_operator_actor(actor,ops):
+    seed_princ=dispatch_authority.Principal(
+        route='host',kind='host',verified_id=actor if isinstance(actor,str) and actor else None,
+        actor=actor,verified=bool(isinstance(actor,str) and actor),
+    )
+    if not actor or not dispatch_authority.has_operator_standing(seed_princ,operators=ops):
         raise ValueError('dispatch-seed refused: --actor %r is not a listed host operator'%(actor,))
+    seed_writer_auth=dispatch_authority.serialize_writer_authority(
+        dispatch_authority.Principal(route='admin',kind='admin',verified_id=actor,actor=actor,verified=True),
+        operators=ops,
+    )
     if bool(seed_file)==bool(from_task):
         raise ValueError('dispatch-seed requires exactly one of --file or --from-task')
     area_path=project_dir(root_p,project)
@@ -11657,6 +11687,7 @@ def dispatch_seed(root,project,*,actor,seed_file=None,from_task=None,program=Non
                         'snapshot_only':l['snapshot_only'],'done_path_pattern':l['done_path_pattern'],
                         'owner_scope':'shared','areas':list(l['areas']),'restrictions':list(l['restrictions']),
                         'active':True,'updated_by':actor,'updated_at':now_str,'lane_revision':psnap['revision'],
+                        'writer_authority':seed_writer_auth,
                     }
                     psnap['lanes'][l['lane_id']]=lane_rec
                     psnap['queues'][l['lane_id']]={
@@ -11686,6 +11717,7 @@ def dispatch_seed(root,project,*,actor,seed_file=None,from_task=None,program=Non
                 'snapshot_only':l['snapshot_only'],'done_path_pattern':l['done_path_pattern'],
                 'owner_scope':'area:'+project,'areas':list(l['areas']),'restrictions':list(l['restrictions']),
                 'active':True,'updated_by':actor,'updated_at':now_str,'lane_revision':asnap['revision'],
+                'writer_authority':seed_writer_auth,
             }
             asnap['lanes'][l['lane_id']]=lane_rec
             asnap['queues'][l['lane_id']]={
@@ -11718,14 +11750,18 @@ def dispatch_seed(root,project,*,actor,seed_file=None,from_task=None,program=Non
             asnap['build_attributions'][akey]={
                 'schema_version':1,'kind':'build-attribution-v1','project':project,
                 'task_id':t_id,'contribution_id':c_id,'commit':c_sha,
-                'builder_lane':b_lane,'builder_vendor':b_vendor,'security':b_sec,
+                'builder_lane':b_lane,'builder_vendor':b_vendor,
+                'builder_party':['principal','lane:'+b_lane],'security':b_sec,
                 'queue_entry_id':None,'recorded_by':actor,'recorded_at':now_str,
+                'writer_authority':seed_writer_auth,
             }
             if b_sec:
                 asnap['sticky_security'][t_id]={
                     'security':True,'set_at':now_str,'set_by':actor,'source':'seed','cleared':False,
                 }
         asnap['pairing_ever_active']=True
+        if program:
+            asnap['program_ever']=True
         asnap['seed_digest']=parsed['digest']
         asnap['pm_approvals_owed_note']=parsed.get('pm_owes_note')
         asnap['coordinator_owes']=list(parsed.get('coordinator_owes') or [])

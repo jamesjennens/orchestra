@@ -140,13 +140,16 @@ def parse_unlink_dispatch_line(description):
     return _parse_kv_pin_line(description, 'Unlink-dispatch:', ('project', 'program'))
 
 
-def _standing_role_counts(decision_project, role, *, area_project, linked_program):
-    """Explicit S2 role mapping over decision_attest.standing() roles (decision_attest.py:105-137, :381-388)."""
-    if linked_program:
-        if decision_project == linked_program:
-            return role in ('operator', 'owner', 'coordinator', 'agent-coordinator')
-        return role == 'operator'
-    return decision_project == area_project and role in ('operator', 'owner')
+def _standing_role_counts(decision_project, role, *, area_project, linked_program,
+                          r3_state=None, author=None, authority_state=None, web_operators=None):
+    """Explicit S2 / Q5 role mapping delegating to dispatch_authority.decision_attester_counts."""
+    import dispatch_authority
+    return dispatch_authority.decision_attester_counts(
+        decision_project, role, author=author,
+        area_project=area_project, linked_program=linked_program,
+        r3_state=r3_state, authority_state=authority_state,
+        web_operators=web_operators,
+    )
 
 
 def verify_attested_decision(
@@ -154,10 +157,12 @@ def verify_attested_decision(
     *,
     area_project,
     linked_program=None,
+    r3_state=None,
     decision_row=None,
     decision_journal=None,
     authority_state=None,
     operators=None,
+    web_operators=None,
     require_caller_pm=True,
     caller_is_pm=False,
     item_label='<item>',
@@ -203,7 +208,11 @@ def verify_attested_decision(
             status=409, code='override_refused',
         )
     role = found.get('role')
-    if not _standing_role_counts(dec_project, role, area_project=area_project, linked_program=linked_program):
+    if not _standing_role_counts(
+        dec_project, role, area_project=area_project, linked_program=linked_program,
+        r3_state=r3_state, author=found.get('author'), authority_state=authority_state,
+        web_operators=web_operators,
+    ):
         raise PairingRefusal(
             'Pairing override refused for %s: attester role %r in %s does not hold PM standing '
             '(PM standing, an open live-attested decision:<project>/<id>@<64-hex> matching '
@@ -231,45 +240,13 @@ def _program_lists_area(program_board, project):
     return False
 
 
-def _unlink_is_effective(project, area_board, program_board, link_state, *, link_accepted_at=None):
-    """Condition C3: dispatch-unlink-v1 counts ONLY while not 'linked', and is invalidated by
-    a live re-link (including any link acceptance timestamp after unlinked_at) or any lane-set
-    listing the area (local or shared)."""
+def _has_active_local_lane(area_board):
     if not isinstance(area_board, dict):
         return False
-    unlinked = area_board.get('unlinked')
-    if not isinstance(unlinked, dict) or unlinked.get('kind') != 'dispatch-unlink-v1':
-        return False
-    if unlinked.get('project') != project:
-        return False
-    # C3 rule 1: counts ONLY while link is not 'linked' (a live re-link invalidates it)
-    if link_state == 'linked':
-        return False
-    unlinked_at = str(unlinked.get('unlinked_at') or '')
-    # C3 / cx2: if a link acceptance occurred AFTER unlinked_at, the old unlink is permanently
-    # invalidated and cannot revive even after a later link loss!
-    if unlinked_at and isinstance(link_accepted_at, str) and link_accepted_at and link_accepted_at > unlinked_at:
-        return False
-    prog_rev_at_unlink = unlinked.get('program_revision_at_unlink')
-    # Any active local lane in the area invalidates unlink
     for lane in (area_board.get('lanes') or {}).values():
         if isinstance(lane, dict) and lane.get('active', True):
-            return False
-    # C3 rule 2: any shared lane-set listing this area AFTER unlink invalidates it!
-    if isinstance(program_board, dict):
-        for lane in (program_board.get('lanes') or {}).values():
-            if not isinstance(lane, dict):
-                continue
-            if project not in (lane.get('areas') or ()):
-                continue
-            lane_rev = lane.get('lane_revision')
-            updated_at = str(lane.get('updated_at') or '')
-            if (isinstance(prog_rev_at_unlink, int) and isinstance(lane_rev, int)
-                    and lane_rev > prog_rev_at_unlink):
-                return False
-            if unlinked_at and updated_at and updated_at > unlinked_at:
-                return False
-    return True
+            return True
+    return False
 
 
 def evaluate_board_activation(
@@ -280,13 +257,20 @@ def evaluate_board_activation(
     link_state=None,
     link_accepted_at=None,
     linked_program=None,
+    program_ref_count=None,
     corrupt_reason=None,
+    authority_state=None,
+    operators=None,
+    web_operators=None,
+    owners=None,
     item_label='<item>',
 ):
     """Determine whether pairing is active, inactive (legacy), or refused (fail closed).
 
-    Implements PLAN r4 §3.1 rules 1-4 + X3 + C3.
+    Implements AUTHORITY-MODEL-687s1.md v3.2 R3, E1, E4, R6, R12/[C] via dispatch_authority.
     """
+    import dispatch_authority
+
     if corrupt_reason:
         raise PairingRefusal(
             'Pairing refused for %s: configured dispatch board registry cannot be verified (%s); '
@@ -301,39 +285,76 @@ def evaluate_board_activation(
             % (item_label, area_board.get('project'), project),
             status=409, code='corrupt_registry',
         )
+    if isinstance(program_board, dict) and linked_program and program_board.get('project') not in (None, linked_program):
+        raise PairingRefusal(
+            'Pairing refused for %s: configured program dispatch board registry cannot be verified '
+            '(project mismatch: board is for %r, linked program is %r); '
+            'repair or re-target the registry before proceeding.'
+            % (item_label, program_board.get('project'), linked_program),
+            status=409, code='corrupt_registry',
+        )
 
-    # C3: dispatch-unlink-v1 counts only while not 'linked', invalidated by live re-link or
-    # lane-set listing area, and WINS over pairing_ever_active.
-    if _unlink_is_effective(project, area_board, program_board, link_state, link_accepted_at=link_accepted_at):
-        return {'active': False, 'retired': True, 'reason': 'dispatch-unlink-v1'}
+    r3_state = dispatch_authority.derive_r3_link_state(
+        area_project=project,
+        area_board=area_board,
+        program_board=program_board,
+        linked_program=linked_program,
+        link_state=link_state,
+        link_accepted_at=link_accepted_at,
+        program_ref_count=program_ref_count,
+        corrupt_reason=corrupt_reason,
+        authority_state=authority_state,
+        operators=operators,
+        web_operators=web_operators,
+        owners=owners,
+    )
 
     area_has_lanes = bool(isinstance(area_board, dict) and (area_board.get('lanes') or {}))
     ever_active = bool(isinstance(area_board, dict) and area_board.get('pairing_ever_active'))
     prog_lists_area = _program_lists_area(program_board, project)
     prog_has_lanes = bool(isinstance(program_board, dict) and (program_board.get('lanes') or {}))
+    program_ever = bool(isinstance(area_board, dict) and area_board.get('program_ever'))
 
-    # M2 / X3: non-live link refuses when program lists area OR area has pairing_ever_active
-    has_non_live_link = (link_state is not None and link_state != 'linked')
-    if has_non_live_link and (prog_lists_area or ever_active):
-        raise PairingRefusal(
-            'Pairing refused for %s: program link for area %s is not live (%s); '
-            'pairing cannot be bypassed by dropping the link '
-            '(retire only via PM-attested dispatch-unlink-v1).' % (item_label, project, link_state),
-            status=409, code='non_live_link',
-        )
-    # Also if a linked_program was expected via ever_active with no local lanes and link_state is broken/absent
-    if ever_active and not area_has_lanes and prog_lists_area and link_state != 'linked':
-        raise PairingRefusal(
-            'Pairing refused for %s: program link for area %s is not live (%s); '
-            'pairing cannot be bypassed by dropping the link '
-            '(retire only via PM-attested dispatch-unlink-v1).'
-            % (item_label, project, link_state or 'missing'),
-            status=409, code='non_live_link',
-        )
+    # R3 RETIRED (E1 / L01): nothing program-derived is granted; pairing is OFF except while an
+    # active local lane exists, in which case pairing stays ON over the area's own lanes ONLY.
+    if r3_state == 'RETIRED':
+        if _has_active_local_lane(area_board):
+            return {
+                'active': True, 'retired': True, 'r3_state': 'RETIRED',
+                'local_only': True, 'reason': 'dispatch-unlink-v1-local-active',
+            }
+        return {
+            'active': False, 'retired': True, 'r3_state': 'RETIRED',
+            'local_only': False, 'reason': 'dispatch-unlink-v1',
+        }
 
-    if area_has_lanes or ever_active or (link_state == 'linked' and prog_has_lanes):
-        return {'active': True, 'retired': False}
-    return {'active': False, 'retired': False}
+    # R3 INDETERMINATE: refuses every pairing-gated op when any board/program pairing marker exists
+    # or two+ program references exist.
+    if r3_state == 'INDETERMINATE':
+        has_pairing_signal = (
+            area_has_lanes or ever_active or prog_lists_area or program_ever
+            or (isinstance(area_board, dict) and (area_board.get('unlinked') is not None or bool(area_board.get('retired_unlinks'))))
+            or (isinstance(program_ref_count, int) and program_ref_count >= 2)
+            or (program_board is not None and prog_has_lanes)
+        )
+        if has_pairing_signal:
+            raise PairingRefusal(
+                'Pairing refused for %s: program link for area %s is indeterminate (%s); '
+                'pairing cannot be bypassed by dropping or breaking the link '
+                '(retire only via PM-attested dispatch-unlink-v1).' % (item_label, project, link_state or 'missing'),
+                status=409, code='non_live_link',
+            )
+        return {'active': False, 'retired': False, 'r3_state': 'INDETERMINATE', 'local_only': False}
+
+    if r3_state == 'LIVE':
+        if area_has_lanes or ever_active or prog_has_lanes:
+            return {'active': True, 'retired': False, 'r3_state': 'LIVE', 'local_only': False}
+        return {'active': False, 'retired': False, 'r3_state': 'LIVE', 'local_only': False}
+
+    # STANDALONE
+    if area_has_lanes or ever_active:
+        return {'active': True, 'retired': False, 'r3_state': 'STANDALONE', 'local_only': True}
+    return {'active': False, 'retired': False, 'r3_state': 'STANDALONE', 'local_only': False}
 
 
 def merged_lanes(area_board=None, program_board=None):
@@ -367,13 +388,20 @@ def attribution_key(project, task_id, contribution_id, commit):
 def is_task_security(
     *,
     task_id,
-    native_labels=(),
+    native_labels=None,
     area_board=None,
     program_board=None,
     queue_entry=None,
     build_attribution=None,
+    project=None,
+    linked_program=None,
+    r3_state=None,
+    authority_state=None,
+    operators=None,
+    web_operators=None,
+    owners=None,
 ):
-    """Sticky security evaluation (PLAN r4 §3.1(2) + M1 + X1 + X7 + X8 + r2-3)."""
+    """Sticky security evaluation (PLAN r4 §3.1(2) + M1 + X1 + X7 + X8 + r2-3 + R5/R9 + R12/[C])."""
     if native_labels is None:
         raise PairingRefusal(
             'Security status cannot be verified for %s: authoritative native task labels are unreadable.' % (task_id,),
@@ -385,8 +413,31 @@ def is_task_security(
         return True
     sticky = (area_board.get('sticky_security') or {}).get(task_id) if isinstance(area_board, dict) else None
     if isinstance(sticky, dict) and sticky.get('cleared') is True:
-        # Cleared by PM-attested security-clear-v1; only re-triggers if native label or a later queue entry set it again
-        return False
+        # R12 / [C]: re-check stored security-clear writer's PM standing NOW!
+        # If writer_authority is missing/invalid/P4 or writer lost standing, clear counts NOTHING (remains security=True).
+        import dispatch_authority
+        clear_rec = sticky
+        if 'writer_authority' not in clear_rec and isinstance(area_board, dict):
+            dec_ref = sticky.get('decision_ref')
+            for sc in reversed(area_board.get('security_clears') or ()):
+                if isinstance(sc, dict) and sc.get('task_id') == task_id and (not dec_ref or sc.get('decision_ref') == dec_ref):
+                    clear_rec = sc
+                    break
+        area_proj = project or (area_board.get('project') if isinstance(area_board, dict) else None)
+        clear_valid = dispatch_authority.recheck_stored_writer(
+            clear_rec, 'pm',
+            area_project=area_proj,
+            linked_program=linked_program,
+            r3_state=r3_state or ('LIVE' if linked_program else 'STANDALONE'),
+            target_project=area_proj,
+            authority_state=authority_state,
+            operators=operators,
+            web_operators=web_operators,
+            owners=owners,
+        )
+        if clear_valid:
+            return False
+        return True
     if isinstance(sticky, dict) and sticky.get('security') is True:
         return True
     if isinstance(build_attribution, dict) and build_attribution.get('security') is True:
@@ -408,12 +459,6 @@ def is_task_security(
     return False
 
 
-def _default_same_party(left, right):
-    if not left or not right:
-        return False
-    return str(left).strip().lower() == str(right).strip().lower()
-
-
 def resolve_builder_info(
     *,
     stage,
@@ -425,8 +470,35 @@ def resolve_builder_info(
     area_board=None,
     program_board=None,
     item_label=None,
+    linked_program=None,
+    r3_state=None,
+    authority_state=None,
+    operators=None,
+    web_operators=None,
+    owners=None,
 ):
-    """Contribution-bound builder vendor resolution (§3.3). Fail closed when missing."""
+    """Contribution-bound builder vendor & party resolution (§2 Verified builder, E3, R12/[C]). Fail closed when missing."""
+    import dispatch_authority
+
+    def _valid_build_attr(attr):
+        if not isinstance(attr, dict) or attr.get('builder_vendor') not in VENDORS:
+            return False
+        # R12 / [C]: re-check stored writer_authority NOW (bare name, P4, P2, lost standing, or read error -> counts nothing!)
+        if attr.get('queue_entry_id') is not None:
+            req_st = 'build_attribution_writer'
+        else:
+            req_st = 'verified_contributor'
+        return dispatch_authority.recheck_stored_writer(
+            attr, req_st,
+            area_project=project,
+            linked_program=linked_program,
+            r3_state=r3_state or ('LIVE' if linked_program else 'STANDALONE'),
+            authority_state=authority_state,
+            operators=operators,
+            web_operators=web_operators,
+            owners=owners,
+        )
+
     target_label = item_label or task_id
     if stage in ('request-review', 'recommend', 'approve'):
         if not contribution_id or not commit:
@@ -438,16 +510,20 @@ def resolve_builder_info(
             )
         key = attribution_key(project, task_id, contribution_id, commit)
         attr = (area_board.get('build_attributions') or {}).get(key) if isinstance(area_board, dict) else None
-        if not isinstance(attr, dict) or attr.get('builder_vendor') not in VENDORS:
+        if not _valid_build_attr(attr):
             raise PairingRefusal(
                 'Pairing refused for %s: builder vendor cannot be determined for %s '
-                '(no build-attribution-v1 record for %s@%s); record a trusted attribution bound to '
+                '(no valid build-attribution-v1 record for %s@%s); record a trusted attribution bound to '
                 'this contribution/commit first.' % (task_id, target_label, contribution_id, commit),
                 status=409, code='unknown_vendor',
             )
+        b_party = attr.get('builder_party')
+        if b_party is None and attr.get('builder_lane'):
+            b_party = ['principal', 'lane:' + str(attr['builder_lane'])]
         return {
             'builder_lane': attr.get('builder_lane'),
             'builder_vendor': attr['builder_vendor'],
+            'builder_party': b_party,
             'build_attribution': attr,
         }
 
@@ -455,10 +531,14 @@ def resolve_builder_info(
     if contribution_id and commit:
         key = attribution_key(project, task_id, contribution_id, commit)
         attr = (area_board.get('build_attributions') or {}).get(key) if isinstance(area_board, dict) else None
-        if isinstance(attr, dict) and attr.get('builder_vendor') in VENDORS:
+        if _valid_build_attr(attr):
+            b_party = attr.get('builder_party')
+            if b_party is None and attr.get('builder_lane'):
+                b_party = ['principal', 'lane:' + str(attr['builder_lane'])]
             return {
                 'builder_lane': attr.get('builder_lane'),
                 'builder_vendor': attr['builder_vendor'],
+                'builder_party': b_party,
                 'build_attribution': attr,
             }
     # Search trusted build/plan queue or completed entries for exact (area, item, round)
@@ -511,10 +591,12 @@ def _check_override_for_exception(
     expected_rule,
     area_board,
     linked_program,
+    r3_state=None,
     caller_is_pm,
     decision_loader,
     authority_state,
     operators,
+    web_operators=None,
 ):
     """Verify PM override per PLAN r4 §3.1(3) (S2, S3, Note S3).
 
@@ -566,10 +648,12 @@ def _check_override_for_exception(
         canon_ref,
         area_project=project,
         linked_program=linked_program,
+        r3_state=r3_state,
         decision_row=dec_row,
         decision_journal=dec_journal,
         authority_state=authority_state,
         operators=operators,
+        web_operators=web_operators,
         require_caller_pm=not already_consumed_same,
         caller_is_pm=caller_is_pm,
         item_label=task_id,
@@ -627,6 +711,32 @@ def _assigned_reviewers_for_target(area_board, program_board, project, task_id, 
     return out
 
 
+def _filter_valid_lanes(lanes, *, project, linked_program, r3_state, authority_state, operators, web_operators, owners):
+    """R12 / [C]: re-check stored PM standing on any lane whose vendor/actor was identity-edited."""
+    import dispatch_authority
+    out = {}
+    for lid, rec in lanes.items():
+        if not isinstance(rec, dict):
+            continue
+        if rec.get('identity_edited') is True:
+            ok = dispatch_authority.recheck_stored_writer(
+                {'writer_authority': rec.get('identity_writer_authority')},
+                'pm',
+                area_project=project,
+                linked_program=linked_program,
+                r3_state=r3_state,
+                target_project=(linked_program if rec.get('owner_scope') == 'shared' else project),
+                authority_state=authority_state,
+                operators=operators,
+                web_operators=web_operators,
+                owners=owners,
+            )
+            if not ok:
+                continue
+        out[lid] = rec
+    return out
+
+
 def check_pairing(
     *,
     stage,
@@ -637,6 +747,7 @@ def check_pairing(
     link_state=None,
     link_accepted_at=None,
     linked_program=None,
+    program_ref_count=None,
     corrupt_reason=None,
     native_labels=(),
     contribution_id=None,
@@ -647,6 +758,8 @@ def check_pairing(
     reviewer_actor=None,
     builder_actor=None,
     approver_actor=None,
+    caller_principal=None,
+    approver_principal=None,
     standing_recommendations=(),
     existing_reviewers=(),
     same_party_fn=None,
@@ -656,9 +769,12 @@ def check_pairing(
     decision_loader=None,
     authority_state=None,
     operators=None,
+    web_operators=None,
+    owners=None,
 ):
     """Single shared vendor-pairing evaluator for dispatch queues and both review backends."""
-    same_party = same_party_fn or _default_same_party
+    import dispatch_authority
+
     activation = evaluate_board_activation(
         project=project,
         area_board=area_board,
@@ -666,13 +782,53 @@ def check_pairing(
         link_state=link_state,
         link_accepted_at=link_accepted_at,
         linked_program=linked_program,
+        program_ref_count=program_ref_count,
         corrupt_reason=corrupt_reason,
+        authority_state=authority_state,
+        operators=operators,
+        web_operators=web_operators,
+        owners=owners,
         item_label=task_id,
     )
+    r3_state = activation.get('r3_state')
     if not activation['active']:
-        return {'active': False, 'allowed': True}
+        return {'active': False, 'allowed': True, 'r3_state': r3_state}
 
-    lanes = merged_lanes(area_board, program_board)
+    # Q7 / R4: P4 (unverified SSH key) is refused every pairing-gated op on an active board!
+    if (isinstance(caller_principal, dispatch_authority.Principal) and caller_principal.is_p4) or (
+        isinstance(approver_principal, dispatch_authority.Principal) and approver_principal.is_p4
+    ):
+        raise PairingRefusal(
+            'Pairing refused for %s: unverified SSH key (P4) is refused pairing-gated operations on an active board; '
+            'enable bound_keys_only and use a principal-bound key.' % task_id,
+            status=403, code='forbidden',
+        )
+
+    def _same_party(left, right):
+        return dispatch_authority.is_same_party(
+            left, right,
+            area_project=project,
+            linked_program=linked_program,
+            r3_state=r3_state,
+            authority_state=authority_state,
+            operators=operators,
+            web_operators=web_operators,
+            owners=owners,
+            extra_same_party_fn=same_party_fn,
+        )
+
+    # E1: when local_only (RETIRED with active local lane, or STANDALONE), never grant program-derived lanes!
+    eff_prog_board = None if activation.get('local_only') else program_board
+    lanes = _filter_valid_lanes(
+        merged_lanes(area_board, eff_prog_board),
+        project=project,
+        linked_program=linked_program,
+        r3_state=r3_state,
+        authority_state=authority_state,
+        operators=operators,
+        web_operators=web_operators,
+        owners=owners,
+    )
 
     # Restriction check (Q6) on enqueue/start for ANY role
     if stage in ('enqueue', 'start') and reviewer_lane_id:
@@ -693,12 +849,15 @@ def check_pairing(
             if not is_review_role:
                 sec = is_task_security(
                     task_id=task_id, native_labels=native_labels,
-                    area_board=area_board, program_board=program_board,
+                    area_board=area_board, program_board=eff_prog_board,
                     queue_entry=queue_entry,
+                    project=project, linked_program=linked_program, r3_state=r3_state,
+                    authority_state=authority_state, operators=operators,
+                    web_operators=web_operators, owners=owners,
                 )
-                return {'active': True, 'allowed': True, 'is_security': sec}
+                return {'active': True, 'allowed': True, 'is_security': sec, 'r3_state': r3_state}
 
-    # Resolve canonical builder vendor (contribution-bound on review ops, queue/completed on enqueue/start)
+    # Resolve canonical builder vendor & party (contribution-bound on review ops, queue/completed on enqueue/start)
     target_str = contribution_id or (commit.lower() if isinstance(commit, str) else None) or (
         '%s:%s' % (task_id, round_id) if round_id else task_id
     )
@@ -710,20 +869,30 @@ def check_pairing(
         commit=commit,
         round_id=round_id,
         area_board=area_board,
-        program_board=program_board,
+        program_board=eff_prog_board,
         item_label=target_str,
+        linked_program=linked_program,
+        r3_state=r3_state,
+        authority_state=authority_state,
+        operators=operators,
+        web_operators=web_operators,
+        owners=owners,
     )
     bld_lane = builder_info['builder_lane']
     bld_vendor = builder_info['builder_vendor']
+    bld_party = builder_info.get('builder_party')
     bld_attr = builder_info['build_attribution']
 
     is_sec = is_task_security(
         task_id=task_id,
         native_labels=native_labels,
         area_board=area_board,
-        program_board=program_board,
+        program_board=eff_prog_board,
         queue_entry=queue_entry,
         build_attribution=bld_attr,
+        project=project, linked_program=linked_program, r3_state=r3_state,
+        authority_state=authority_state, operators=operators,
+        web_operators=web_operators, owners=owners,
     )
 
     allowed_targets = set()
@@ -770,10 +939,12 @@ def check_pairing(
                 expected_rule='same-vendor',
                 area_board=area_board,
                 linked_program=linked_program,
+                r3_state=r3_state,
                 caller_is_pm=caller_is_pm,
                 decision_loader=decision_loader,
                 authority_state=authority_state,
                 operators=operators,
+                web_operators=web_operators,
             )
             if not ok_ov:
                 raise PairingRefusal(
@@ -805,10 +976,12 @@ def check_pairing(
                     expected_rule='security-two-vendor',
                     area_board=area_board,
                     linked_program=linked_program,
+                    r3_state=r3_state,
                     caller_is_pm=caller_is_pm,
                     decision_loader=decision_loader,
                     authority_state=authority_state,
                     operators=operators,
+                    web_operators=web_operators,
                 )
                 if not ok_ov:
                     raise PairingRefusal(
@@ -832,28 +1005,34 @@ def check_pairing(
             'override_used': override_used,
         }
 
-    # --- Authoritative approve gate (PM Ruling 1 / M3 / X4 / X5) ---
+    # --- Authoritative approve gate (PM Ruling 1 / M3 / X4 / X5 / E1 / E2 / E5 / R8 / R12) ---
     if stage == 'approve':
         qualifying = []
         overridden_candidates = []  # (lane_id, vendor) from same-vendor standing recommends
         c_commit_l = str(commit or '').lower()
+        approver_ref = approver_principal if approver_principal is not None else approver_actor
+        builder_ref = bld_party if bld_party is not None else builder_actor
 
         # 1. Standing recommend records (unconditional _standing on canonical; _standing_recommendations on InProcess)
         for rec in (standing_recommendations or ()):
             if not isinstance(rec, dict):
                 continue
-            # kittrial-xugj (r5 verified-review-authors): only server-verified authors count
+            # kittrial-xugj (R8): only server-verified authors count
             if rec.get('author_verified') is not True:
                 continue
+            # E2: standing recommend bound to this contribution and commit
             if rec.get('contribution') != contribution_id:
                 continue
             if str(rec.get('commit') or '').lower() != c_commit_l:
                 continue
             rec_author = rec.get('author')
-            # Party exclusion (M5): not same_party with builder or approver
-            if builder_actor and same_party(rec_author, builder_actor):
+            rec_party_ref = rec.get('author_party') or rec_author
+            # Party exclusion (E5 / M5): not same party with builder or approver
+            if builder_ref and _same_party(rec_party_ref, builder_ref):
                 continue
-            if approver_actor and same_party(rec_author, approver_actor):
+            if builder_actor and _same_party(rec_party_ref, builder_actor):
+                continue
+            if approver_ref and _same_party(rec_party_ref, approver_ref):
                 continue
             r_lane = rec.get('reviewer_lane')
             r_vendor = rec.get('reviewer_vendor')
@@ -863,7 +1042,9 @@ def check_pairing(
                 if isinstance(obo, dict):
                     r_lane = obo['lane_id']
                     r_vendor = obo['vendor']
-            if not r_lane or r_vendor not in VENDORS:
+            # E1 & R12: lane must be present in active valid lanes (excludes shared lanes in RETIRED local_only mode
+            # and excludes lanes whose identity edit lost PM standing)
+            if not r_lane or r_lane not in lanes or r_vendor not in VENDORS:
                 continue
             if r_vendor == bld_vendor:
                 overridden_candidates.append((r_lane, r_vendor))
@@ -882,11 +1063,28 @@ def check_pairing(
                     continue
                 r_lane = ra.get('reviewer_lane')
                 r_vendor = ra.get('reviewer_vendor')
-                recorded_by = ra.get('recorded_by')
-                if not r_lane or r_vendor not in VENDORS:
+                if not r_lane or r_lane not in lanes or r_vendor not in VENDORS:
                     continue
-                # X4: party of review-attribution-v1 is its recorded_by; refuse when same_party(recorded_by, approver)
-                if approver_actor and recorded_by and same_party(recorded_by, approver_actor):
+                # R12 / [C]: re-check stored writer_authority NOW (bare name, P4, P2, lost standing, read error -> skip!)
+                lane_scope = ra.get('lane_owner_scope') or (lanes.get(r_lane) or {}).get('owner_scope')
+                is_sh_lane = (lane_scope == 'shared')
+                req_ra_standing = 'review_attribution_writer_shared' if is_sh_lane else 'review_attribution_writer_local'
+                if not dispatch_authority.recheck_stored_writer(
+                    ra, req_ra_standing,
+                    area_project=project,
+                    linked_program=linked_program,
+                    r3_state=r3_state,
+                    authority_state=authority_state,
+                    operators=operators,
+                    web_operators=web_operators,
+                    owners=owners,
+                ):
+                    continue
+                # E5 / X4: compare stored verified writer party against approver AND builder across all kinds!
+                writer_ref = ra.get('writer_authority')
+                if approver_ref and writer_ref and _same_party(writer_ref, approver_ref):
+                    continue
+                if builder_ref and writer_ref and _same_party(writer_ref, builder_ref):
                     continue
                 if r_lane == bld_lane or r_vendor == bld_vendor:
                     overridden_candidates.append((r_lane, r_vendor))
@@ -936,10 +1134,12 @@ def check_pairing(
                 expected_rule=rule_to_check,
                 area_board=area_board,
                 linked_program=linked_program,
+                r3_state=r3_state,
                 caller_is_pm=caller_is_pm,
                 decision_loader=decision_loader,
                 authority_state=authority_state,
                 operators=operators,
+                web_operators=web_operators,
             )
             if ok_ov:
                 if rule_to_check == 'same-vendor' and ov_payload['lane'] in same_vendor_lanes:

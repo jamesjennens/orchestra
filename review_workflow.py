@@ -3341,9 +3341,12 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, revie
     dispatch_prog_store = dctx.get('program_store')
     dispatch_link_state = dctx.get('link_state')
     dispatch_link_accepted_at = dctx.get('link_accepted_at')
+    dispatch_program_ref_count = dctx.get('program_ref_count')
     dispatch_linked_program = dctx.get('program') or (
         dispatch_prog_store.project_id if dispatch_prog_store is not None else None
     )
+    import dispatch_authority
+    dispatch_caller_principal = dispatch_authority.principal_from_dispatch_context(dctx, actor=actor)
 
     # Exact retries remain recoverable after ownership changes or later revisions,
     # including after the write switch is turned off: the record already exists.
@@ -3363,6 +3366,12 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, revie
                         program_store=dispatch_prog_store,
                         link_state=dispatch_link_state,
                         link_accepted_at=dispatch_link_accepted_at,
+                        program_ref_count=dispatch_program_ref_count,
+                        writer_principal=dispatch_caller_principal,
+                        authority_state=dctx.get('authority_state'),
+                        operators=operators,
+                        web_operators=dctx.get('web_operators'),
+                        owners=dctx.get('owners'),
                     )
                 answer = dict(comment_id=str(c['id']), reconciled=True, **receipt(state, rows, task))
                 if party_problem:
@@ -3486,17 +3495,21 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, revie
                 link_state=dispatch_link_state,
                 link_accepted_at=dispatch_link_accepted_at,
                 linked_program=dispatch_linked_program,
+                program_ref_count=dispatch_program_ref_count,
                 native_labels=issue.get('labels') or (),
                 contribution_id=contrib.get('comment_id') or payload.get('contribution'),
                 commit=contrib.get('commit'),
                 reviewer_actor=payload['reviewer'],
                 builder_actor=contrib.get('author'),
+                caller_principal=dispatch_caller_principal,
                 override_decision_id=payload.get('override_decision_id'),
                 operation_id=payload.get('operation_id'),
                 caller_is_pm=bool(dctx.get('is_pm')),
                 decision_loader=dctx.get('decision_loader'),
                 authority_state=dctx.get('authority_state'),
                 operators=operators,
+                web_operators=dctx.get('web_operators'),
+                owners=dctx.get('owners'),
             )
             pairing_override_used = pr.get('override_used')
     # The assignee an approval is judged against is recorded server-side, from the
@@ -3513,7 +3526,13 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, revie
         # refusal writes nothing.
         if independent_approval or coordinator_writes:
             contribution=state.get('contribution') or {}
-            if coordinator_writes and not verified_web_authority and not listed_operator_actor(actor,operators,owners):
+            if coordinator_writes and not verified_web_authority and not dispatch_authority.approve_operator_allowed(
+                actor,
+                dispatch_context=dispatch_context,
+                operators=operators,
+                owners=owners,
+                target_project=(dispatch_area_store.project_id if dispatch_area_store is not None else None),
+            ):
                 raise CoordinatorRuleRefusal('approve refused: the installation setting coordinator_writes is on, so only a '
                                  'listed operator of this project may approve a contribution (or an actor of a '
                                  'listed operator\'s principal), and %s is neither. A worker still contributes, '
@@ -3539,24 +3558,14 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, revie
                                      %named_rule_actor(actor))
         if dispatch_area_store is not None:
             import dispatch_pairing
-            from review_recommendations import _standing as rec_standing
+            from review_recommendations import pairing_projection
             contrib = state.get('contribution') or {}
             area_board = dispatch_area_store.read_raw()
             prog_board = dispatch_prog_store.read_raw() if dispatch_prog_store is not None else None
-            # Note N1: call review_recommendations._standing UNCONDITIONALLY (not gated by reg_status)
-            standing_recs = []
-            for _, r_payload, r_comment in rec_standing(issue, state):
-                standing_recs.append({
-                    'comment_id': str(r_comment['id']),
-                    'author': r_comment['author'],
-                    'contribution': r_payload['contribution'],
-                    'commit': r_payload['commit'],
-                    'reviewer_lane': r_payload.get('reviewer_lane'),
-                    'reviewer_vendor': r_payload.get('reviewer_vendor'),
-                    'author_verified': r_payload.get('author_verified'),
-                    'on_behalf_of': r_payload.get('on_behalf_of'),
-                })
+            # Note N1 / R5-01 / R8: ONE shared standing-recommendation projection (carries author_verified)
+            standing_recs = pairing_projection(issue, state)
             p_owners, _ = load_party_owners(owners)
+            eff_owners = dctx.get('owners') if isinstance(dctx.get('owners'), dict) else p_owners
             pr = dispatch_pairing.check_pairing(
                 stage='approve',
                 project=dispatch_area_store.project_id,
@@ -3566,19 +3575,23 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, revie
                 link_state=dispatch_link_state,
                 link_accepted_at=dispatch_link_accepted_at,
                 linked_program=dispatch_linked_program,
+                program_ref_count=dispatch_program_ref_count,
                 native_labels=issue.get('labels') or (),
                 contribution_id=contrib.get('comment_id') or payload.get('contribution'),
                 commit=contrib.get('commit'),
                 builder_actor=contrib.get('author'),
                 approver_actor=actor,
+                approver_principal=dispatch_caller_principal,
                 standing_recommendations=standing_recs,
-                same_party_fn=lambda l, r: same_party(l, r, p_owners),
+                same_party_fn=lambda l, r: same_party(l, r, eff_owners),
                 override_decision_id=payload.get('override_decision_id'),
                 operation_id=payload.get('operation_id'),
                 caller_is_pm=bool(dctx.get('is_pm')),
                 decision_loader=dctx.get('decision_loader'),
                 authority_state=dctx.get('authority_state'),
                 operators=operators,
+                web_operators=dctx.get('web_operators'),
+                owners=eff_owners,
             )
             pairing_override_used = pr.get('override_used')
         payload = dict(payload, **{ASSIGNEE_SNAPSHOT: issue.get('assignee')})
@@ -3620,6 +3633,13 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, revie
             native_labels=issue.get('labels') or (),
             program_store=dispatch_prog_store,
             link_state=dispatch_link_state,
+            link_accepted_at=dispatch_link_accepted_at,
+            program_ref_count=dispatch_program_ref_count,
+            writer_principal=dispatch_caller_principal,
+            authority_state=dctx.get('authority_state'),
+            operators=operators,
+            web_operators=dctx.get('web_operators'),
+            owners=dctx.get('owners'),
         )
     if pairing_override_used is not None and dispatch_area_store is not None:
         import dispatch_board

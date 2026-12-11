@@ -56,6 +56,7 @@ BOARD_TOP_KEYS = frozenset({
     'project',
     'revision',
     'pairing_ever_active',
+    'program_ever',
     'lanes',
     'capacity',
     'queues',
@@ -136,6 +137,7 @@ def empty_board(project_id):
         'project': project_id,
         'revision': 0,
         'pairing_ever_active': False,
+        'program_ever': False,
         'lanes': {},
         'capacity': {},
         'queues': {},
@@ -171,6 +173,8 @@ def validate_board_state(record, *, expected_project=None):
         raise ValueError('Dispatch board snapshot must have non-negative integer revision')
     if type(record.get('pairing_ever_active')) is not bool:
         raise ValueError('Dispatch board pairing_ever_active must be boolean')
+    if 'program_ever' in record and type(record.get('program_ever')) is not bool:
+        raise ValueError('Dispatch board program_ever must be boolean')
     for dict_key in ('lanes', 'capacity', 'queues', 'completed_entries', 'sticky_security',
                      'build_attributions', 'review_attributions', 'consumed_overrides'):
         if not isinstance(record.get(dict_key), dict):
@@ -333,6 +337,150 @@ def backup_files(project_path):
     return out
 
 
+def mark_program_ever(area_store, *, program=None, now=None):
+    """E4: write-once program_ever latch on area board; never cleared, not even by restore."""
+    if area_store is None:
+        return False
+    snap = area_store.read_raw()
+    if isinstance(snap, dict) and snap.get('program_ever') is True:
+        return False
+    if snap is None:
+        snap = empty_board(area_store.project_id)
+    now_str = _now_iso(now)
+    snap['program_ever'] = True
+    snap['revision'] += 1
+    area_store.write_snapshot_and_journal(snap, {
+        'schema_version': 1,
+        'kind': 'dispatch-unlink-v1',
+        'action': 'mark-program-ever',
+        'project': area_store.project_id,
+        'program': program,
+        'recorded_at': now_str,
+    })
+    return True
+
+
+def merge_restored_board_state(live_snap, backup_snap, *, project_id):
+    """R10 / Q6 / [B] / E4: restore NEVER rewinds consumed_overrides, sticky_security,
+    unlink records, or program_ever, and reports each item it preserved."""
+    reports = []
+    if not isinstance(live_snap, dict) or live_snap.get('project') != project_id:
+        return (copy.deepcopy(backup_snap) if isinstance(backup_snap, dict) else None), reports
+    if backup_snap is None:
+        # Older backup lacked .dispatch-board.json completely: preserve live security fields in place and report
+        preserved = copy.deepcopy(live_snap)
+        for ref in sorted((live_snap.get('consumed_overrides') or {})):
+            reports.append({
+                'field': 'consumed_override', 'key': ref,
+                'message': 'WARNING: restore preserved consumed_override %s (older backup lacked board; would have re-armed override)' % ref,
+            })
+        for tid, st in sorted((live_snap.get('sticky_security') or {}).items()):
+            if isinstance(st, dict) and st.get('security') is True and not st.get('cleared'):
+                reports.append({
+                    'field': 'sticky_security', 'key': tid,
+                    'message': 'WARNING: restore preserved sticky_security for %s (older backup lacked board)' % tid,
+                })
+        if live_snap.get('unlinked') is not None or live_snap.get('retired_unlinks'):
+            reports.append({
+                'field': 'unlink', 'key': project_id,
+                'message': 'WARNING: restore preserved unlink records for %s (older backup lacked board)' % project_id,
+            })
+        if live_snap.get('program_ever') is True:
+            reports.append({
+                'field': 'program_ever', 'key': project_id,
+                'message': 'WARNING: restore preserved program_ever=true for %s (older backup lacked board)' % project_id,
+            })
+        return preserved, reports
+
+    merged = copy.deepcopy(backup_snap)
+    if merged.get('project') != project_id:
+        # Restoring a backup of another project under a new name leaves project mismatch (R3 INDETERMINATE)
+        return merged, reports
+
+    # 1. Q6: consumed_overrides never rewound (union of refs and stages)
+    live_ovs = live_snap.get('consumed_overrides') or {}
+    bak_ovs = merged.setdefault('consumed_overrides', {})
+    for ref, live_ov in sorted(live_ovs.items()):
+        if not isinstance(live_ov, dict):
+            continue
+        bak_ov = bak_ovs.get(ref)
+        if not isinstance(bak_ov, dict):
+            bak_ovs[ref] = copy.deepcopy(live_ov)
+            reports.append({
+                'field': 'consumed_override', 'key': ref,
+                'message': 'WARNING: restore preserved consumed_override %s (backup would have re-armed override)' % ref,
+            })
+        else:
+            live_stages = dict(live_ov.get('stages') or {})
+            bak_stages = dict(bak_ov.get('stages') or {})
+            missing_stages = {k: v for k, v in live_stages.items() if k not in bak_stages}
+            if missing_stages:
+                merged_stages = dict(bak_stages)
+                merged_stages.update(live_stages)
+                bak_ovs[ref] = dict(live_ov, stages=merged_stages)
+                reports.append({
+                    'field': 'consumed_override', 'key': ref,
+                    'message': 'WARNING: restore preserved consumed_override %s stages %s (backup would have re-armed)'
+                               % (ref, ', '.join(sorted(missing_stages))),
+                })
+
+    # 2. [B]: sticky_security never rewound from active security=True
+    live_sec = live_snap.get('sticky_security') or {}
+    bak_sec = merged.setdefault('sticky_security', {})
+    for tid, live_st in sorted(live_sec.items()):
+        if not isinstance(live_st, dict):
+            continue
+        if live_st.get('security') is True and not live_st.get('cleared'):
+            bak_st = bak_sec.get(tid)
+            if not (isinstance(bak_st, dict) and bak_st.get('security') is True and not bak_st.get('cleared')):
+                bak_sec[tid] = copy.deepcopy(live_st)
+                reports.append({
+                    'field': 'sticky_security', 'key': tid,
+                    'message': 'WARNING: restore preserved sticky_security for %s (backup would have rewound security state)' % tid,
+                })
+
+    # 3. [B]: unlink records (unlinked + retired_unlinks) never rewound or resurrected
+    live_retired = [r for r in (live_snap.get('retired_unlinks') or []) if isinstance(r, dict)]
+    bak_retired = [r for r in (merged.get('retired_unlinks') or []) if isinstance(r, dict)]
+    retired_by_ref = {}
+    for r in bak_retired + live_retired:
+        key = r.get('decision_ref') or json.dumps(r, sort_keys=True)
+        retired_by_ref[key] = copy.deepcopy(r)
+    if len(retired_by_ref) > len(bak_retired):
+        merged['retired_unlinks'] = list(retired_by_ref.values())
+        reports.append({
+            'field': 'unlink', 'key': 'retired_unlinks',
+            'message': 'WARNING: restore preserved %d retired unlink record(s) for %s (backup would have rewound retired_unlinks)'
+                       % (len(retired_by_ref) - len(bak_retired), project_id),
+        })
+    live_un = live_snap.get('unlinked')
+    bak_un = merged.get('unlinked')
+    # Never let backup resurrect an already-retired unlink!
+    if isinstance(bak_un, dict) and bak_un.get('decision_ref') in retired_by_ref:
+        merged['unlinked'] = copy.deepcopy(live_un) if isinstance(live_un, dict) else None
+        reports.append({
+            'field': 'unlink', 'key': bak_un.get('decision_ref') or 'unlinked',
+            'message': 'WARNING: restore refused to resurrect retired unlink %s for %s' % (bak_un.get('decision_ref'), project_id),
+        })
+    elif isinstance(live_un, dict) and bak_un != live_un:
+        merged['unlinked'] = copy.deepcopy(live_un)
+        reports.append({
+            'field': 'unlink', 'key': live_un.get('decision_ref') or 'unlinked',
+            'message': 'WARNING: restore preserved active unlink record %s for %s (backup would have rewound unlink)'
+                       % (live_un.get('decision_ref'), project_id),
+        })
+
+    # 4. [B] / E4: write-once program_ever never cleared
+    if live_snap.get('program_ever') is True and merged.get('program_ever') is not True:
+        merged['program_ever'] = True
+        reports.append({
+            'field': 'program_ever', 'key': project_id,
+            'message': 'WARNING: restore preserved program_ever=true for %s (backup would have cleared program_ever)' % project_id,
+        })
+
+    return merged, reports
+
+
 def has_pm_standing(
     *,
     actor=None,
@@ -342,44 +490,48 @@ def has_pm_standing(
     area_project=None,
     authority_state=None,
     operators=None,
+    web_operators=None,
     owners=None,
+    principal=None,
+    r3_state=None,
+    target_project=None,
 ):
-    """PM authority per kittrial-yncq Q1: live CAP_COORDINATE in a LIVE linked program, superuser, or listed operator.
+    """Compat wrapper strictly delegating to dispatch_authority.has_pm_standing (§6 AST pin)."""
+    import dispatch_authority
 
-    r2-2: a program's coordinator grant counts ONLY when link_state == 'linked' (or when no non-live
-    link_state is present on a direct legacy caller); superseded/one-sided/left/proposed links NEVER
-    grant program coordinator PM standing, and standalone area agent-coordinators never hold PM standing.
-    """
-    from review_workflow import listed_operator_actor
-
-    if actor and listed_operator_actor(actor, operators, owners):
-        return True
-    if not isinstance(authority_state, dict):
-        return False
-    users = authority_state.get('users') or {}
-    if user_id and isinstance(users.get(user_id), dict):
-        u = users[user_id]
-        if u.get('disabled'):
-            return False
-        if u.get('superuser'):
-            return True
-    live_program = linked_program if (linked_program and (link_state is None or link_state == 'linked')) else None
-    if live_program:
-        prog_memberships = (authority_state.get('memberships') or {}).get(live_program) or {}
-        if user_id and prog_memberships.get(user_id) in ('owner', 'coordinator'):
-            return True
-        if actor and isinstance((authority_state.get('agents') or {}).get(actor), dict):
-            import http_authority
-            agent = authority_state['agents'][actor]
-            if agent.get('enabled') and live_program in (agent.get('projects') or ()):
-                grant = http_authority.coordinator_grant(authority_state, live_program, actor)
-                if grant is not None and http_authority.grant_issuer_holds(authority_state, live_program, grant):
-                    return True
-    if area_project and not linked_program and link_state is None:
-        area_memberships = (authority_state.get('memberships') or {}).get(area_project) or {}
-        if user_id and area_memberships.get(user_id) == 'owner':
-            return True
-    return False
+    eff_r3 = r3_state
+    if eff_r3 is None:
+        eff_r3 = dispatch_authority.derive_r3_link_state(
+            area_project=area_project or '',
+            linked_program=linked_program,
+            link_state=link_state,
+            authority_state=authority_state,
+            operators=operators,
+            web_operators=web_operators,
+            owners=owners,
+        )
+    if principal is None:
+        if user_id is not None:
+            principal = dispatch_authority.Principal(
+                route='web', kind='session', verified_id=user_id,
+                actor=actor or user_id, user_id=user_id, verified=True,
+            )
+        elif actor:
+            principal = dispatch_authority.Principal(
+                route='host', kind='host', verified_id=actor,
+                actor=actor, verified=True,
+            )
+    return dispatch_authority.has_pm_standing(
+        principal,
+        area_project=area_project,
+        linked_program=linked_program,
+        r3_state=eff_r3,
+        target_project=target_project,
+        authority_state=authority_state,
+        operators=operators,
+        web_operators=web_operators,
+        owners=owners,
+    )
 
 
 def resolve_project_path(root, name):
@@ -401,15 +553,19 @@ def resolve_program_link(area_id, *, area_ref_items=None, program_ref_loader=Non
                 'program': info.get('program'),
                 'link_state': info.get('link_state'),
                 'link_accepted_at': info.get('link_accepted_at'),
+                'program_ref_count': info.get('program_ref_count', 1 if info.get('program') is not None else 0),
             }
 
-    member_item = None
-    for item in (area_ref_items or ()):
-        if isinstance(item, dict) and item.get('key') == program_links.MEMBER_OF:
-            member_item = item
-            break
-    if member_item is None:
-        return {'program': None, 'link_state': None, 'link_accepted_at': None}
+    member_items = [
+        item for item in (area_ref_items or ())
+        if isinstance(item, dict) and item.get('key') == program_links.MEMBER_OF
+    ]
+    if not member_items:
+        return {'program': None, 'link_state': None, 'link_accepted_at': None, 'program_ref_count': 0}
+    if len(member_items) >= 2:
+        # R3: two or more program references -> INDETERMINATE!
+        return {'program': None, 'link_state': 'ambiguous', 'link_accepted_at': None, 'program_ref_count': len(member_items)}
+    member_item = member_items[0]
     rec = member_item.get('record') if isinstance(member_item.get('record'), dict) else {}
     stmt = rec.get('statement') if isinstance(rec.get('statement'), str) else (rec.get('body') or '')
     program_name = None
@@ -418,11 +574,11 @@ def resolve_program_link(area_id, *, area_ref_items=None, program_ref_loader=Non
             program_name = line.split(':', 1)[1].strip()
             break
     if not program_name:
-        return {'program': None, 'link_state': 'not-accepted', 'link_accepted_at': None}
+        return {'program': None, 'link_state': 'not-accepted', 'link_accepted_at': None, 'program_ref_count': 1}
     memberships, users = program_links.link_people(authority_state, {program_name, area_id})
     if member_item.get('state') == 'superseded':
         return {'program': program_name, 'link_state': 'superseded',
-                'link_accepted_at': member_item.get('accepted_at')}
+                'link_accepted_at': member_item.get('accepted_at'), 'program_ref_count': 1}
     prog_item = None
     if callable(program_ref_loader):
         expected_key = 'program.area.' + area_id
@@ -433,22 +589,26 @@ def resolve_program_link(area_id, *, area_ref_items=None, program_ref_loader=Non
     if prog_item is None:
         side = program_links.side_status(member_item, area_id, program_name, memberships, users)[0]
         ls = 'left' if side == 'left' else ('one-sided' if side == 'in' else 'proposed')
-        return {'program': program_name, 'link_state': ls, 'link_accepted_at': member_item.get('accepted_at')}
+        return {'program': program_name, 'link_state': ls, 'link_accepted_at': member_item.get('accepted_at'), 'program_ref_count': 1}
     ls = program_view.link_state(program_name, area_id, prog_item, member_item, memberships, users)
     # Record newest acceptance timestamp when link sides exist (for C3 durable unlink invalidation)
     acc_times = [t for t in (member_item.get('accepted_at'), prog_item.get('accepted_at'))
                  if isinstance(t, str) and t.strip()]
     link_accepted_at = max(acc_times) if acc_times else None
-    return {'program': program_name, 'link_state': ls, 'link_accepted_at': link_accepted_at}
+    return {'program': program_name, 'link_state': ls, 'link_accepted_at': link_accepted_at, 'program_ref_count': 1}
 
 
 def retire_unlink_if_linked(area_store, *, link_state, linked_program=None, now=None):
-    """Condition C3 / cx2: durably retire an old dispatch-unlink-v1 when a live re-link is observed,
-    so the old unlink cannot revive if the link is later dropped again."""
+    """Condition C3 / cx2 / E4: durably retire an old dispatch-unlink-v1 when a live re-link is observed,
+    and set write-once program_ever=True so a later lost reference cannot revert to STANDALONE."""
     if link_state != 'linked' or area_store is None:
         return False
     snap = area_store.read_raw()
-    if not isinstance(snap, dict) or not isinstance(snap.get('unlinked'), dict):
+    if not isinstance(snap, dict):
+        return False
+    if not isinstance(snap.get('unlinked'), dict):
+        if snap.get('program_ever') is not True:
+            mark_program_ever(area_store, program=linked_program, now=now)
         return False
     now_str = _now_iso(now)
     old = dict(snap['unlinked'])
@@ -457,6 +617,7 @@ def retire_unlink_if_linked(area_store, *, link_state, linked_program=None, now=
     snap.setdefault('retired_unlinks', []).append(retired)
     snap['unlinked'] = None
     snap['pairing_ever_active'] = True
+    snap['program_ever'] = True
     snap['revision'] += 1
     area_store.write_snapshot_and_journal(snap, {
         'schema_version': 1,
@@ -528,17 +689,38 @@ def _validate_lane_record(payload, *, store_project_id, caller, now):
     }
 
 
+def _writer_auth_payload(writer_principal, *, operators=None, web_operators=None, owners=None, authority_state=None):
+    if writer_principal is None:
+        return None
+    import dispatch_authority
+    return dispatch_authority.serialize_writer_authority(
+        writer_principal, operators=operators, web_operators=web_operators,
+        owners=owners, authority_state=authority_state,
+    )
+
+
 def lane_set(
     store,
     lane_payload,
     *,
     caller,
     is_pm=False,
+    is_area_coord=None,
     reason=None,
     other_store=None,
+    writer_principal=None,
+    operators=None,
+    web_operators=None,
+    owners=None,
+    authority_state=None,
     now=None,
 ):
     """Register or update a lane (enforcing PM Ruling 2, C3, C4, M5)."""
+    if is_area_coord is False and not is_pm:
+        raise PairingRefusal(
+            'Dispatch write refused: area coordinator or PM standing is required to register or edit a lane.',
+            status=403, code='forbidden',
+        )
     now_str = _now_iso(now)
     snap = store.read_raw()
     if snap is None:
@@ -615,6 +797,16 @@ def lane_set(
 
     snap['revision'] += 1
     rec['lane_revision'] = snap['revision']
+    wa = _writer_auth_payload(
+        writer_principal, operators=operators, web_operators=web_operators,
+        owners=owners, authority_state=authority_state,
+    )
+    if identity_changed:
+        rec['identity_edited'] = True
+        rec['identity_writer_authority'] = wa
+    elif existing is not None and existing.get('identity_edited'):
+        rec['identity_edited'] = True
+        rec['identity_writer_authority'] = existing.get('identity_writer_authority')
     snap['lanes'][lane_id] = rec
     # X3: every area-store write sets pairing_ever_active = True; C3: local lane-set invalidates local unlinked
     if rec['owner_scope'] != 'shared':
@@ -634,6 +826,7 @@ def lane_set(
             'reason': reason_clean,
             'edited_by': caller,
             'edited_at': now_str,
+            'writer_authority': wa,
         }
     else:
         journal_entry = {
@@ -644,6 +837,8 @@ def lane_set(
             'recorded_by': caller,
             'recorded_at': now_str,
         }
+        if wa is not None:
+            journal_entry['writer_authority'] = wa
     store.write_snapshot_and_journal(snap, journal_entry)
     return rec
 
@@ -879,10 +1074,14 @@ def queue_enqueue(
     program_store=None,
     link_state=None,
     link_accepted_at=None,
+    program_ref_count=None,
     native_labels=(),
     decision_loader=None,
     authority_state=None,
     operators=None,
+    web_operators=None,
+    owners=None,
+    caller_principal=None,
     operation_id=None,
     now=None,
 ):
@@ -933,6 +1132,7 @@ def queue_enqueue(
         link_state=link_state,
         link_accepted_at=link_accepted_at,
         linked_program=program_store.project_id if program_store is not None else None,
+        program_ref_count=program_ref_count,
         native_labels=native_labels,
         contribution_id=entry.get('contribution_id'),
         commit=entry.get('commit'),
@@ -942,9 +1142,12 @@ def queue_enqueue(
         override_decision_id=entry.get('override_decision_id'),
         operation_id=operation_id or ('enqueue-' + str(entry.get('entry_id'))),
         caller_is_pm=is_pm,
+        caller_principal=caller_principal,
         decision_loader=decision_loader,
         authority_state=authority_state,
         operators=operators,
+        web_operators=web_operators,
+        owners=owners,
     )
     binfo = ({'builder_lane': pairing_res['builder_lane'], 'builder_vendor': pairing_res['builder_vendor']}
              if pairing_res.get('builder_vendor') else None)
@@ -993,10 +1196,14 @@ def queue_start(
     program_store=None,
     link_state=None,
     link_accepted_at=None,
+    program_ref_count=None,
     native_labels=(),
     decision_loader=None,
     authority_state=None,
     operators=None,
+    web_operators=None,
+    owners=None,
+    caller_principal=None,
     operation_id=None,
     now=None,
 ):
@@ -1032,6 +1239,7 @@ def queue_start(
         link_state=link_state,
         link_accepted_at=link_accepted_at,
         linked_program=program_store.project_id if program_store is not None else None,
+        program_ref_count=program_ref_count,
         native_labels=native_labels,
         contribution_id=head.get('contribution_id'),
         commit=head.get('commit'),
@@ -1041,9 +1249,12 @@ def queue_start(
         override_decision_id=head.get('override_decision_id'),
         operation_id=operation_id or ('start-' + head['entry_id']),
         caller_is_pm=is_pm,
+        caller_principal=caller_principal,
         decision_loader=decision_loader,
         authority_state=authority_state,
         operators=operators,
+        web_operators=web_operators,
+        owners=owners,
     )
     q['current'] = q['queue'].pop(0)
     if pairing_res.get('is_security'):
@@ -1253,8 +1464,39 @@ def _find_completed_entry(entry_id, area_store, program_store=None):
     return None, None
 
 
-def attribute_build(area_store, payload, *, caller, is_pm=False, program_store=None, now=None):
-    """Bind a carried file-route build to a contribution strictly from lane-queue-completed-v1 (S4)."""
+def attribute_build(
+    area_store,
+    payload,
+    *,
+    caller,
+    is_pm=False,
+    program_store=None,
+    writer_principal=None,
+    r3_state=None,
+    authority_state=None,
+    operators=None,
+    web_operators=None,
+    owners=None,
+    now=None,
+):
+    """Bind a carried file-route build to a contribution strictly from lane-queue-completed-v1 (S4, E3, Q3, R12)."""
+    import dispatch_authority
+    if writer_principal is not None:
+        if not dispatch_authority.has_build_attribution_writer_standing(
+            writer_principal,
+            area_project=area_store.project_id,
+            linked_program=program_store.project_id if program_store is not None else None,
+            r3_state=r3_state,
+            authority_state=authority_state,
+            operators=operators,
+            web_operators=web_operators,
+            owners=owners,
+        ):
+            raise PairingRefusal(
+                'Build attribution refused: area coordinator or PM standing as P1, P3, or P5 is required '
+                '(never a credential or unverified SSH line).',
+                status=403, code='forbidden',
+            )
     now_str = _now_iso(now)
     if not isinstance(payload, dict):
         raise PairingRefusal('attribute-build payload must be an object', status=422, code='invalid_field')
@@ -1304,6 +1546,10 @@ def attribute_build(area_store, payload, *, caller, is_pm=False, program_store=N
         (snap['sticky_security'].get(task_id) or {}).get('security')
         and not (snap['sticky_security'].get(task_id) or {}).get('cleared')
     )
+    wa = _writer_auth_payload(
+        writer_principal, operators=operators, web_operators=web_operators,
+        owners=owners, authority_state=authority_state,
+    )
     rec = {
         'schema_version': 1,
         'kind': 'build-attribution-v1',
@@ -1313,10 +1559,12 @@ def attribute_build(area_store, payload, *, caller, is_pm=False, program_store=N
         'commit': commit,
         'builder_lane': builder_lane,
         'builder_vendor': builder_vendor,
+        'builder_party': ['principal', 'lane:' + str(builder_lane)],
         'security': is_sec,
         'queue_entry_id': qid,
         'recorded_by': caller,
         'recorded_at': now_str,
+        'writer_authority': wa,
     }
     snap['build_attributions'][key] = rec
     snap['pairing_ever_active'] = True
@@ -1337,6 +1585,12 @@ def attribute_review(
     is_area_coord=False,
     is_pm=False,
     program_store=None,
+    writer_principal=None,
+    r3_state=None,
+    authority_state=None,
+    operators=None,
+    web_operators=None,
+    owners=None,
     now=None,
 ):
     """Record interim review-attribution-v1 (X5 gate, R1 owning-coordinator-only, S4 completed entry)."""
@@ -1381,8 +1635,36 @@ def attribute_review(
     lane_rec = (owner_snap.get('lanes') or {}).get(ce['lane_id'])
     is_shared_lane = isinstance(lane_rec, dict) and lane_rec.get('owner_scope') == 'shared'
 
-    # R1 (PM Ruling 1): ONLY owning area coordinator for area-local lane; ONLY PM for shared lane!
-    if is_shared_lane:
+    # R1 / [A] / Q3: ONLY owning area coordinator for area-local lane (NEVER LIVE-implied PM);
+    # ONLY PM for shared lane; NEVER a credential!
+    if writer_principal is not None:
+        import dispatch_authority
+        allowed_ra = dispatch_authority.has_review_attribution_writer_standing(
+            writer_principal,
+            is_shared_lane=is_shared_lane,
+            area_project=area_store.project_id,
+            linked_program=program_store.project_id if program_store is not None else None,
+            r3_state=r3_state,
+            authority_state=authority_state,
+            operators=operators,
+            web_operators=web_operators,
+            owners=owners,
+        )
+        if not allowed_ra:
+            if is_shared_lane:
+                raise PairingRefusal(
+                    'Review attribution refused for shared lane %s: only the PM (P1, P3, or P5, never a credential) '
+                    'owns shared lanes and may write review-attribution-v1 for them.' % ce['lane_id'],
+                    status=403, code='forbidden',
+                )
+            raise PairingRefusal(
+                'Review attribution refused for area-local lane %s: only the owning area coordinator '
+                '(own CAP_COORDINATE in %s as P1, P3, or P5; never a LIVE-only PM or credential) '
+                'may write review-attribution-v1 for an area-local lane.'
+                % (ce['lane_id'], area_store.project_id),
+                status=403, code='forbidden',
+            )
+    elif is_shared_lane:
         if not is_pm:
             raise PairingRefusal(
                 'Review attribution refused for shared lane %s: only the PM owns shared lanes and may write '
@@ -1416,6 +1698,10 @@ def attribute_review(
             raise PairingRefusal('Conflicting review-attribution-v1 for %s on lane %s' % (task_id, rev_lane),
                                  status=409, code='attribution_conflict')
 
+    wa = _writer_auth_payload(
+        writer_principal, operators=operators, web_operators=web_operators,
+        owners=owners, authority_state=authority_state,
+    )
     rec = {
         'schema_version': 1,
         'kind': 'review-attribution-v1',
@@ -1425,10 +1711,12 @@ def attribute_review(
         'commit': commit,
         'reviewer_lane': rev_lane,
         'reviewer_vendor': rev_vendor,
+        'lane_owner_scope': 'shared' if is_shared_lane else ('area:' + area_store.project_id),
         'queue_entry_id': qid,
         'report_sha256': report_sha,
         'recorded_by': caller,
         'recorded_at': now_str,
+        'writer_authority': wa,
     }
     existing_list.append(rec)
     snap['review_attributions'][key] = existing_list
@@ -1445,8 +1733,12 @@ def security_clear(
     caller,
     is_pm=False,
     linked_program=None,
+    r3_state=None,
     authority_state=None,
     operators=None,
+    web_operators=None,
+    owners=None,
+    writer_principal=None,
     decision_loader=None,
     now=None,
 ):
@@ -1481,10 +1773,12 @@ def security_clear(
         canon_ref,
         area_project=area_store.project_id,
         linked_program=linked_program,
+        r3_state=r3_state,
         decision_row=dec_row,
         decision_journal=dec_journal,
         authority_state=authority_state,
         operators=operators,
+        web_operators=web_operators,
         require_caller_pm=True,
         caller_is_pm=is_pm,
         item_label=task_id,
@@ -1497,6 +1791,10 @@ def security_clear(
             status=409, code='override_refused',
         )
 
+    wa = _writer_auth_payload(
+        writer_principal, operators=operators, web_operators=web_operators,
+        owners=owners, authority_state=authority_state,
+    )
     rec = {
         'schema_version': 1,
         'kind': 'security-clear-v1',
@@ -1506,6 +1804,7 @@ def security_clear(
         'reason': reason,
         'cleared_by': caller,
         'cleared_at': now_str,
+        'writer_authority': wa,
     }
     snap['sticky_security'][task_id] = {
         'security': False,
@@ -1515,6 +1814,7 @@ def security_clear(
         'cleared': True,
         'cleared_at': now_str,
         'decision_ref': canon_ref,
+        'writer_authority': wa,
     }
     snap['consumed_overrides'][canon_ref] = {
         'decision_ref': canon_ref,
@@ -1541,8 +1841,12 @@ def unlink_area(
     caller,
     is_pm=False,
     program_store=None,
+    r3_state=None,
     authority_state=None,
     operators=None,
+    web_operators=None,
+    owners=None,
+    writer_principal=None,
     decision_loader=None,
     now=None,
 ):
@@ -1576,10 +1880,12 @@ def unlink_area(
         canon_ref,
         area_project=area_store.project_id,
         linked_program=program,
+        r3_state=r3_state or 'INDETERMINATE',
         decision_row=dec_row,
         decision_journal=dec_journal,
         authority_state=authority_state,
         operators=operators,
+        web_operators=web_operators,
         require_caller_pm=True,
         caller_is_pm=is_pm,
         item_label=area_store.project_id,
@@ -1593,6 +1899,10 @@ def unlink_area(
         )
     prog_snap = program_store.read_raw() if program_store is not None else None
     prog_rev = prog_snap.get('revision', 0) if isinstance(prog_snap, dict) else 0
+    wa = _writer_auth_payload(
+        writer_principal, operators=operators, web_operators=web_operators,
+        owners=owners, authority_state=authority_state,
+    )
     rec = {
         'schema_version': 1,
         'kind': 'dispatch-unlink-v1',
@@ -1603,10 +1913,12 @@ def unlink_area(
         'reason': reason,
         'unlinked_by': caller,
         'unlinked_at': now_str,
+        'writer_authority': wa,
     }
     snap['unlinked'] = rec
-    # C3: unlink wins over pairing_ever_active; decision consumption lives under unlink (not a pairing write!)
+    # C3: unlink wins over pairing_ever_active; E4: program_ever stays True (write-once, never cleared!)
     snap['pairing_ever_active'] = False
+    snap['program_ever'] = True
     snap['revision'] += 1
     area_store.write_snapshot_and_journal(snap, rec)
     return rec
@@ -1624,9 +1936,22 @@ def record_contribute_attribution(
     program_store=None,
     link_state=None,
     link_accepted_at=None,
+    program_ref_count=None,
+    writer_principal=None,
+    authority_state=None,
+    operators=None,
+    web_operators=None,
+    owners=None,
     now=None,
 ):
-    """Idempotent post-write contribute hook (X2 + C2). No-op if board unconfigured or actor not a lane."""
+    """Idempotent post-write contribute hook (X2 + C2 + Finding 1 Verified builder + Q3 + R12).
+
+    Writes build-attribution-v1 ONLY for a verified contributor (P1, P3 owning actor, or P5;
+    NEVER a P2 credential or P4 unverified SSH line). Otherwise writes none so pairing refuses
+    as unknown builder until a build-attribution writer runs attribute-build.
+    """
+    import dispatch_authority
+
     retire_unlink_if_linked(area_store, link_state=link_state,
                             linked_program=program_store.project_id if program_store is not None else None, now=now)
     area_board = area_store.read_raw()
@@ -1637,11 +1962,23 @@ def record_contribute_attribution(
         program_board=prog_board,
         link_state=link_state,
         link_accepted_at=link_accepted_at,
+        linked_program=program_store.project_id if program_store is not None else None,
+        program_ref_count=program_ref_count,
+        authority_state=authority_state,
+        operators=operators,
+        web_operators=web_operators,
+        owners=owners,
         item_label=task_id,
     )
     if not activation['active']:
         return None
-    lanes = dispatch_pairing.merged_lanes(area_board, prog_board)
+    # Finding 1 & Q3: ONLY a verified contributor (P1, P3 owning actor, or P5; NEVER P2/P4) writes build-attribution-v1!
+    if not dispatch_authority.is_verified_contributor(writer_principal):
+        if any(str(lbl).strip().lower() == 'security' for lbl in (native_labels or ())):
+            latch_sticky_security(area_store, task_id, caller=actor, source='label', now=now)
+        return None
+    eff_prog = None if activation.get('local_only') else prog_board
+    lanes = dispatch_pairing.merged_lanes(area_board, eff_prog)
     lane_rec = lanes.get(on_behalf_of) if on_behalf_of else dispatch_pairing.find_lane_by_actor(lanes, actor)
     if not isinstance(lane_rec, dict):
         # Coordinator-carried build: no build-attribution-v1 written here (must use attribute-build)
@@ -1659,8 +1996,25 @@ def record_contribute_attribution(
         # Idempotent exact retry (C2)
         return dict(existing, reconciled=True)
     is_sec = dispatch_pairing.is_task_security(
-        task_id=task_id, native_labels=native_labels, area_board=snap, program_board=prog_board,
+        task_id=task_id, native_labels=native_labels, area_board=snap, program_board=eff_prog,
+        project=area_store.project_id,
+        linked_program=program_store.project_id if program_store is not None else None,
+        r3_state=activation.get('r3_state'),
+        authority_state=authority_state, operators=operators, web_operators=web_operators, owners=owners,
     )
+    wa = _writer_auth_payload(
+        writer_principal, operators=operators, web_operators=web_operators,
+        owners=owners, authority_state=authority_state,
+    )
+    bld_party = dispatch_authority.serialize_party(
+        dispatch_authority.derive_party(
+            writer_principal, operators=operators, web_operators=web_operators,
+            owners=owners, authority_state=authority_state,
+        )
+    )
+    # For P5 direct host contributor of a lane, use lane:<lane_id> party unless P5 itself is an operator?
+    # Wait: §1 says P5's party is operator party; P1 is person:<uid>; P3 lane key is principal:lane:<id>.
+    # Keep exact §1 party from derive_party!
     rec = {
         'schema_version': 1,
         'kind': 'build-attribution-v1',
@@ -1670,13 +2024,17 @@ def record_contribute_attribution(
         'commit': commit_l,
         'builder_lane': lane_rec['lane_id'],
         'builder_vendor': lane_rec['vendor'],
+        'builder_party': bld_party,
         'security': is_sec,
         'queue_entry_id': None,
         'recorded_by': actor,
         'recorded_at': now_str,
+        'writer_authority': wa,
     }
     snap['build_attributions'][key] = rec
     snap['pairing_ever_active'] = True
+    if link_state == 'linked':
+        snap['program_ever'] = True
     if is_sec:
         cur_st = snap['sticky_security'].get(task_id)
         if not (isinstance(cur_st, dict) and cur_st.get('security') and not cur_st.get('cleared')):
@@ -1750,19 +2108,31 @@ def _extract_task_ids_from_bd(argv, stdout_text):
 
 
 def latch_sticky_security_after_bd(project_path, project_id, argv, stdout_text, *, actor, program_store=None,
-                                   link_state=None, link_accepted_at=None, inherited_security=False, now=None):
-    """Condition C5 / X8 / cx1 / r3-s3: latch sticky security AFTER native bd label write if board is active."""
+                                   link_state=None, link_accepted_at=None, inherited_security=False,
+                                   activation=None, authority_state=None, operators=None, web_operators=None,
+                                   owners=None, program_ref_count=None, now=None):
+    """Condition C5 / X8 / cx1 / r3-s3 / R5-07 / R7: latch sticky security AFTER native bd label write.
+
+    When `activation` is pre-resolved BEFORE the native write (R7), performs only the area-local
+    sticky_security latch write (no program lock, no bd export). Any write failure after the native
+    write is raised with partial_commit=True (R5/R11).
+    """
     if not (_bd_argv_adds_security_label(argv) or inherited_security):
         return []
     area_store = HostDispatchStore(project_path, project_id)
-    retire_unlink_if_linked(area_store, link_state=link_state,
-                            linked_program=program_store.project_id if program_store is not None else None, now=now)
-    area_board = area_store.read_raw()
-    prog_board = program_store.read_raw() if program_store is not None else None
-    activation = dispatch_pairing.evaluate_board_activation(
-        project=project_id, area_board=area_board, program_board=prog_board,
-        link_state=link_state, link_accepted_at=link_accepted_at,
-    )
+    if activation is None:
+        retire_unlink_if_linked(area_store, link_state=link_state,
+                                linked_program=program_store.project_id if program_store is not None else None, now=now)
+        area_board = area_store.read_raw()
+        prog_board = program_store.read_raw() if program_store is not None else None
+        activation = dispatch_pairing.evaluate_board_activation(
+            project=project_id, area_board=area_board, program_board=prog_board,
+            link_state=link_state, link_accepted_at=link_accepted_at,
+            linked_program=program_store.project_id if program_store is not None else None,
+            program_ref_count=program_ref_count,
+            authority_state=authority_state, operators=operators,
+            web_operators=web_operators, owners=owners,
+        )
     if not activation['active']:
         return []
     tids = _extract_task_ids_from_bd(argv, stdout_text)
@@ -1775,7 +2145,15 @@ def latch_sticky_security_after_bd(project_path, project_id, argv, stdout_text, 
         )
     latched = []
     for tid in tids:
-        latch_sticky_security(area_store, tid, caller=actor, source='label', now=now)
+        try:
+            latch_sticky_security(area_store, tid, caller=actor, source='label', now=now)
+        except Exception as err:
+            raise PairingRefusal(
+                'Partial commit: native bd security-label write succeeded, but sticky_security latch failed for %s: %s'
+                % (tid, err),
+                status=503, code='latch_failed', partial_commit=True,
+                committed_step='native bd security-label write in %s' % project_id,
+            ) from None
         latched.append(tid)
     return latched
 
@@ -1794,11 +2172,16 @@ def execute_dispatch_mutation(
     caller_area=None,
     link_state=None,
     link_accepted_at=None,
+    program_ref_count=None,
+    r3_state=None,
+    writer_principal=None,
     native_labels=(),
     labels_error=None,
     decision_loader=None,
     authority_state=None,
     operators=None,
+    web_operators=None,
+    owners=None,
     now=None,
     area_lock=None,
     program_lock=None,
@@ -1843,13 +2226,68 @@ def execute_dispatch_mutation(
         exc.committed_step = committed_desc
         raise exc from err
 
+    import dispatch_authority
+
+    eff_r3 = r3_state
+    if eff_r3 is None:
+        eff_r3 = dispatch_authority.derive_r3_link_state(
+            area_project=area_id,
+            area_board=area_store.read_raw() if area_store is not None else None,
+            program_board=program_store.read_raw() if program_store is not None else None,
+            linked_program=program_id,
+            link_state=link_state,
+            link_accepted_at=link_accepted_at,
+            program_ref_count=program_ref_count,
+            authority_state=authority_state,
+            operators=operators,
+            web_operators=web_operators,
+            owners=owners,
+        )
+
+    lane_id = payload.get('lane_id') if isinstance(payload, dict) else None
+    owner_scope = payload.get('owner_scope') if isinstance(payload, dict) else None
+    is_shared_target = False
+    if operation == 'lane-set':
+        is_shared_target = (owner_scope == 'shared')
+    elif operation in ('enqueue', 'start', 'complete', 'update', 'reorder', 'remove') and lane_id:
+        p_snap = program_store.read_raw() if program_store is not None else None
+        if isinstance(p_snap, dict) and lane_id in (p_snap.get('lanes') or {}):
+            is_shared_target = True
+
+    # Q4: Standing is per target project! Re-derive PM standing for program_id when targeting shared lane.
+    eff_is_pm = is_pm
+    eff_is_area_coord = is_area_coord
+    if writer_principal is not None:
+        eff_target = (program_id if (is_shared_target and program_id) else area_id)
+        eff_is_pm = dispatch_authority.has_pm_standing(
+            writer_principal,
+            area_project=area_id,
+            linked_program=program_id,
+            r3_state=eff_r3,
+            target_project=eff_target,
+            authority_state=authority_state,
+            operators=operators,
+            web_operators=web_operators,
+            owners=owners,
+        )
+        eff_is_area_coord = dispatch_authority.has_area_coordinator_standing(
+            writer_principal,
+            area_project=area_id,
+            linked_program=program_id,
+            r3_state=eff_r3,
+            authority_state=authority_state,
+            operators=operators,
+            web_operators=web_operators,
+            owners=owners,
+        )
+
     if operation in ('security-clear', 'unlink'):
-        if not is_pm:
+        if not eff_is_pm:
             raise PairingRefusal(
                 'Dispatch %s refused: PM standing required.' % operation,
                 status=403, code='forbidden',
             )
-    elif not (is_area_coord or is_pm):
+    elif not (eff_is_area_coord or eff_is_pm):
         raise PairingRefusal(
             'Dispatch %s refused: area coordinator or PM authority required.' % operation,
             status=403, code='forbidden',
@@ -1865,6 +2303,11 @@ def execute_dispatch_mutation(
             link_state=link_state,
             link_accepted_at=link_accepted_at,
             linked_program=program_id,
+            program_ref_count=program_ref_count,
+            authority_state=authority_state,
+            operators=operators,
+            web_operators=web_operators,
+            owners=owners,
             item_label=area_id,
         )
         raise PairingRefusal(
@@ -1872,16 +2315,6 @@ def execute_dispatch_mutation(
             % (operation, labels_error or 'label lookup failed'),
             status=503, code='labels_unreadable',
         )
-
-    lane_id = payload.get('lane_id') if isinstance(payload, dict) else None
-    owner_scope = payload.get('owner_scope') if isinstance(payload, dict) else None
-    is_shared_target = False
-    if operation == 'lane-set':
-        is_shared_target = (owner_scope == 'shared')
-    elif operation in ('enqueue', 'start', 'complete', 'update', 'reorder', 'remove') and lane_id:
-        p_snap = program_store.read_raw() if program_store is not None else None
-        if isinstance(p_snap, dict) and lane_id in (p_snap.get('lanes') or {}):
-            is_shared_target = True
 
     has_native_sec = any(str(l).strip().lower() == 'security' for l in (native_labels or ()))
     committed_steps = []
@@ -1948,10 +2381,13 @@ def execute_dispatch_mutation(
                         reviewer_lane_id=lane_id,
                         override_decision_id=ov_ref,
                         operation_id=eff_op_id,
-                        caller_is_pm=is_pm,
+                        caller_is_pm=eff_is_pm,
+                        caller_principal=writer_principal,
                         decision_loader=decision_loader,
                         authority_state=authority_state,
                         operators=operators,
+                        web_operators=web_operators,
+                        owners=owners,
                     )
                     ov_to_record = pr_pre.get('override_used')
                 if sec_requested and sec_task_id:
@@ -1979,10 +2415,11 @@ def execute_dispatch_mutation(
             with _lock(program_lock):
                 res = _dispatch_op_under_lock(
                     store=program_store, other_store=area_store, area_store=area_store, program_store=program_store,
-                    operation=operation, payload=payload, caller=caller, is_pm=is_pm, is_area_coord=is_area_coord,
+                    operation=operation, payload=payload, caller=caller, is_pm=eff_is_pm, is_area_coord=eff_is_area_coord,
                     caller_area=caller_area or area_id, link_state=link_state, link_accepted_at=link_accepted_at,
+                    program_ref_count=program_ref_count, r3_state=eff_r3, writer_principal=writer_principal,
                     native_labels=native_labels, decision_loader=decision_loader, authority_state=authority_state,
-                    operators=operators, operation_id=eff_op_id, now=now,
+                    operators=operators, web_operators=web_operators, owners=owners, operation_id=eff_op_id, now=now,
                 )
         except Exception as err:
             if committed_steps:
@@ -2003,10 +2440,11 @@ def execute_dispatch_mutation(
     with _lock(area_lock):
         return _dispatch_op_under_lock(
             store=area_store, other_store=program_store, area_store=area_store, program_store=program_store,
-            operation=operation, payload=payload, caller=caller, is_pm=is_pm, is_area_coord=is_area_coord,
+            operation=operation, payload=payload, caller=caller, is_pm=eff_is_pm, is_area_coord=eff_is_area_coord,
             caller_area=caller_area or area_id, link_state=link_state, link_accepted_at=link_accepted_at,
+            program_ref_count=program_ref_count, r3_state=eff_r3, writer_principal=writer_principal,
             native_labels=native_labels, decision_loader=decision_loader, authority_state=authority_state,
-            operators=operators, operation_id=eff_op_id, now=now,
+            operators=operators, web_operators=web_operators, owners=owners, operation_id=eff_op_id, now=now,
         )
 
 
@@ -2025,11 +2463,16 @@ def execute_locked_mutation(
     caller_area=None,
     link_state=None,
     link_accepted_at=None,
+    program_ref_count=None,
+    r3_state=None,
+    writer_principal=None,
     native_labels=(),
     labels_error=None,
     decision_loader=None,
     authority_state=None,
     operators=None,
+    web_operators=None,
+    owners=None,
     now=None,
 ):
     """Pre-lock scope-branched host mutation runner delegating to execute_dispatch_mutation."""
@@ -2050,11 +2493,16 @@ def execute_locked_mutation(
         caller_area=caller_area,
         link_state=link_state,
         link_accepted_at=link_accepted_at,
+        program_ref_count=program_ref_count,
+        r3_state=r3_state,
+        writer_principal=writer_principal,
         native_labels=native_labels,
         labels_error=labels_error,
         decision_loader=decision_loader,
         authority_state=authority_state,
         operators=operators,
+        web_operators=web_operators,
+        owners=owners,
         now=now,
         area_lock=lambda: endpoint.held_coordination_lock(area_path, shared=False),
         program_lock=(lambda: endpoint.held_coordination_lock(program_path, shared=False)) if program_path else None,
@@ -2075,10 +2523,15 @@ def _dispatch_op_under_lock(
     caller_area,
     link_state,
     link_accepted_at=None,
+    program_ref_count=None,
+    r3_state=None,
+    writer_principal=None,
     native_labels,
     decision_loader,
     authority_state,
     operators,
+    web_operators=None,
+    owners=None,
     operation_id=None,
     now,
 ):
@@ -2095,7 +2548,9 @@ def _dispatch_op_under_lock(
         )
     if operation == 'lane-set':
         return lane_set(store, payload, caller=caller, is_pm=is_pm, reason=payload.get('reason'),
-                        other_store=other_store, now=now)
+                        other_store=other_store, writer_principal=writer_principal,
+                        operators=operators, web_operators=web_operators, owners=owners,
+                        authority_state=authority_state, now=now)
     if operation == 'capacity-set':
         return capacity_set(store, payload, caller=caller, now=now)
     if operation == 'enqueue':
@@ -2103,17 +2558,20 @@ def _dispatch_op_under_lock(
             store, lane_id=payload['lane_id'], entry=payload['entry'],
             expected_revision=payload['expected_revision'], caller=caller, is_pm=is_pm,
             caller_area=caller_area, area_store=area_store, program_store=program_store,
-            link_state=link_state, link_accepted_at=link_accepted_at, native_labels=native_labels,
-            decision_loader=decision_loader, authority_state=authority_state, operators=operators,
-            operation_id=operation_id, now=now,
+            link_state=link_state, link_accepted_at=link_accepted_at, program_ref_count=program_ref_count,
+            native_labels=native_labels, decision_loader=decision_loader, authority_state=authority_state,
+            operators=operators, web_operators=web_operators, owners=owners,
+            caller_principal=writer_principal, operation_id=operation_id, now=now,
         )
     if operation == 'start':
         return queue_start(
             store, lane_id=payload['lane_id'], expected_revision=payload['expected_revision'],
             caller=caller, is_pm=is_pm, caller_area=caller_area, area_store=area_store,
             program_store=program_store, link_state=link_state, link_accepted_at=link_accepted_at,
-            native_labels=native_labels, decision_loader=decision_loader, authority_state=authority_state,
-            operators=operators, operation_id=operation_id, now=now,
+            program_ref_count=program_ref_count, native_labels=native_labels,
+            decision_loader=decision_loader, authority_state=authority_state,
+            operators=operators, web_operators=web_operators, owners=owners,
+            caller_principal=writer_principal, operation_id=operation_id, now=now,
         )
     if operation == 'complete':
         return queue_complete(
@@ -2139,20 +2597,28 @@ def _dispatch_op_under_lock(
         )
     if operation == 'attribute-build':
         return attribute_build(area_store, payload, caller=caller, is_pm=is_pm,
-                               program_store=program_store, now=now)
+                               program_store=program_store, writer_principal=writer_principal,
+                               r3_state=r3_state, authority_state=authority_state,
+                               operators=operators, web_operators=web_operators, owners=owners, now=now)
     if operation == 'attribute-review':
         return attribute_review(area_store, payload, caller=caller, is_area_coord=is_area_coord,
-                                is_pm=is_pm, program_store=program_store, now=now)
+                                is_pm=is_pm, program_store=program_store, writer_principal=writer_principal,
+                                r3_state=r3_state, authority_state=authority_state,
+                                operators=operators, web_operators=web_operators, owners=owners, now=now)
     if operation == 'security-clear':
         return security_clear(
             area_store, payload, caller=caller, is_pm=is_pm,
             linked_program=program_store.project_id if program_store else None,
-            authority_state=authority_state, operators=operators, decision_loader=decision_loader, now=now,
+            r3_state=r3_state, authority_state=authority_state, operators=operators,
+            web_operators=web_operators, owners=owners, writer_principal=writer_principal,
+            decision_loader=decision_loader, now=now,
         )
     if operation == 'unlink':
         return unlink_area(
             area_store, payload, caller=caller, is_pm=is_pm, program_store=program_store,
-            authority_state=authority_state, operators=operators, decision_loader=decision_loader, now=now,
+            r3_state=r3_state, authority_state=authority_state, operators=operators,
+            web_operators=web_operators, owners=owners, writer_principal=writer_principal,
+            decision_loader=decision_loader, now=now,
         )
     raise PairingRefusal('Unknown dispatch-board operation %r' % (operation,), status=422, code='unknown_operation')
 
@@ -2200,6 +2666,10 @@ def read_board(
     lanes_out = []
     for lid in sorted(merged_lanes_map):
         reg = merged_lanes_map[lid]
+        # §2 Board reader 'all': an area read includes the LIVE program's shared-lane rows FOR THAT AREA and nothing else of the program.
+        if prog_snap is not None and reg.get('owner_scope') == 'shared' and project_id != (program_store.project_id if program_store else None):
+            if project_id not in (reg.get('areas') or ()):
+                continue
         if lane_filter and lid != lane_filter:
             continue
         if area_filter and area_filter not in (reg.get('areas') or ()):
