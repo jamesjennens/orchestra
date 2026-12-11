@@ -478,17 +478,128 @@ def web_draft_author(root, path, operators, state, payload, acceptor, user_id, r
     return entry is not None and entry['actor'] == author
 
 
+def _valid_authority_state(authority_state, program_name):
+    """Validate every nested record read by the PM-standing derivation (r11-c1a / v3.2 R5)."""
+    if (not isinstance(authority_state, dict)
+            or not all(isinstance(authority_state.get(key), dict)
+                       for key in ('users', 'memberships', 'agents', 'credentials'))):
+        return False
+    users = authority_state['users']
+    for uid, user in users.items():
+        if not isinstance(uid, str) or not uid or not isinstance(user, dict):
+            return False
+        if user.get('id') != uid:
+            return False
+        if 'disabled' in user and type(user['disabled']) is not bool:
+            return False
+        if 'superuser' in user and type(user['superuser']) is not bool:
+            return False
+    memberships = authority_state['memberships']
+    if program_name in memberships:
+        prog_members = memberships[program_name]
+        if not isinstance(prog_members, dict):
+            return False
+        for uid, role in prog_members.items():
+            if not isinstance(uid, str) or not uid or not isinstance(role, str) or not role:
+                return False
+    agents = authority_state['agents']
+    for aid, agent in agents.items():
+        if not isinstance(aid, str) or not aid or not isinstance(agent, dict):
+            return False
+        owner = agent.get('owner')
+        if not isinstance(owner, str) or not owner:
+            return False
+        if 'id' in agent and agent['id'] != aid:
+            return False
+        if 'enabled' in agent and type(agent['enabled']) is not bool:
+            return False
+        if 'projects' in agent:
+            projects = agent['projects']
+            if not isinstance(projects, list) or any(not isinstance(p, str) or not p for p in projects):
+                return False
+    credentials = authority_state['credentials']
+    for cred in credentials.values():
+        if not isinstance(cred, dict):
+            return False
+        user_id = cred.get('user_id')
+        if not isinstance(user_id, str) or not user_id:
+            return False
+        agent_id = cred.get('agent_id')
+        if agent_id is not None and (not isinstance(agent_id, str) or not agent_id):
+            return False
+        project_id = cred.get('project_id')
+        if agent_id is None:
+            if not isinstance(project_id, str) or not project_id:
+                return False
+        elif project_id is not None and (not isinstance(project_id, str) or not project_id):
+            return False
+        actor = cred.get('actor')
+        if actor is not None and (not isinstance(actor, str) or not actor):
+            return False
+    grants = authority_state.get('coordinator_grants')
+    if grants is not None:
+        if not isinstance(grants, dict):
+            return False
+        if program_name in grants:
+            prog_grants = grants[program_name]
+            if not isinstance(prog_grants, dict):
+                return False
+            for aid, grant in prog_grants.items():
+                if (not isinstance(aid, str) or not aid or not isinstance(grant, dict)
+                        or not isinstance(grant.get('granted_by'), str) or not grant['granted_by']):
+                    return False
+    return True
+
+
+def _validate_raw_operators(root):
+    """Validate raw configured `operators` entries from deployment.private.json before
+    recovery.configured_operators normalization silently drops invalid items (r11-c1b / R5).
+    """
+    from admin import deployment_document
+    from interface_records import DraftRefusal
+    import recovery
+
+    marker = Path(root) / 'deployment.private.json'
+    try:
+        marker.lstat()
+    except FileNotFoundError:
+        return
+    except OSError:
+        raise DraftRefusal('Operator allowlist is unreadable; refusing JJBP staging escape-hatch acceptance') from None
+    try:
+        raw = deployment_document(marker).get('operators')
+    except (OSError, ValueError, TypeError, RecursionError):
+        raise DraftRefusal('Operator allowlist is unreadable; refusing JJBP staging escape-hatch acceptance') from None
+    if raw is None:
+        return
+    if isinstance(raw, list):
+        items = raw
+    elif isinstance(raw, str):
+        items = [raw]
+    else:
+        raise DraftRefusal('Operator allowlist is malformed; refusing JJBP staging escape-hatch acceptance')
+    for item in items:
+        if not isinstance(item, str) or not item.strip():
+            raise DraftRefusal('Operator allowlist is malformed; refusing JJBP staging escape-hatch acceptance')
+        try:
+            recovery.identity(item.strip(), 'Invalid configured operator identity')
+        except ValueError:
+            raise DraftRefusal('Operator allowlist is malformed; refusing JJBP staging escape-hatch acceptance') from None
+
+
 def _author_in_operator_pm_party(rev_author, binding_principal, operators, ownership, program_name,
                                   authority_state=None):
     """Pre-S1 operator/PM-party check for a bound staging author (AUTHORITY-670 v2.1 §4 C1 / v3.2 E5).
 
     S1 swap point (kittrial-5bb.697): replace with S1's shared authority/party derivation once S1 lands.
-    Never self-loads http-state.json or deployment.private.json; uses only the supplied ``operators``,
+    the party derivation opens neither file; the pre-existing staging-provenance check reads
+    deployment.private.json via current_setting, unchanged. Uses only the supplied ``operators``,
     ``ownership``, and optional ``authority_state`` (populated only when ``--state`` was passed).
     Any unreadable or malformed input fails closed with ``DraftRefusal`` (v3.2 R5).
     """
     from http_authority import actor_parties, still_coordinates
     from interface_records import DraftRefusal
+    import recovery
     from review_workflow import listed_operator_actor
 
     if operators is None or isinstance(operators, (str, bytes)):
@@ -497,6 +608,8 @@ def _author_in_operator_pm_party(rev_author, binding_principal, operators, owner
         operator_list = tuple(operators)
         if any(not isinstance(name, str) or not name for name in operator_list):
             raise DraftRefusal('Operator allowlist is malformed; refusing JJBP staging escape-hatch acceptance')
+        for name in operator_list:
+            recovery.identity(name, 'Invalid configured operator identity')
         if listed_operator_actor(rev_author, operator_list, ownership):
             return True
     except DraftRefusal:
@@ -510,9 +623,7 @@ def _author_in_operator_pm_party(rev_author, binding_principal, operators, owner
 
     if authority_state is None or authority_state == {}:
         return False
-    if (not isinstance(authority_state, dict)
-            or not all(isinstance(authority_state.get(key), dict)
-                       for key in ('users', 'memberships', 'agents', 'credentials'))):
+    if not _valid_authority_state(authority_state, program_name):
         raise DraftRefusal('Supplied authority state is malformed; refusing JJBP staging escape-hatch acceptance')
 
     try:
@@ -545,14 +656,18 @@ def host_escape_hatch(root, path, operators, row, revisions, target_rev, host_op
     """Inspect all bound staging revisions in the current draft cycle for an `admin.py interface-apply`
     accept (r6-2 / r6-3 / NOTE 1).
 
+    For Q2 / R11-O2 scope: the party derivation opens neither file; the pre-existing staging-provenance check reads deployment.private.json via current_setting, unchanged.
+
     - Returns ``None`` when the provenance directory is genuinely absent or no revision in
       ``(floor, target_rev]`` carries a binding.
     - Refuses any invalid/unreadable provenance directory or invalid binding (including a bad MAC
       when the staging setting names this program and author).
     - Refuses any coordinator accepting its OWN staged revision (whether through the hatch or after
-      being added to ``operators``; r6-3).
-    - Refuses any recreated registry lacking the bound staging author (r10-m1) and any bound staging
-      author in the operator/PM party (r11-c1 / AUTHORITY-670 v2.1 §4 C1).
+      being added to ``operators``; r6-3), including an operator registered in the area project
+      (``jjbp``) to ``data['principal']`` (r11-m1 / decision .693).
+    - Refuses any recreated registry lacking the bound staging author (r10-m1), any malformed raw
+      configured operator entry before normalization (r11-c1b / R5), and any bound staging author
+      in the operator/PM party (r11-c1 / AUTHORITY-670 v2.1 §4 C1).
     - Computes ``hatch_eligible_target`` (True ONLY for a BOUND target or a ruled Case C
       operator-authored superseding draft, NEVER an unbound successor by a web author with standing; r6-2).
     - Computes ``verified`` (True ONLY when the route is enabled for this program, ``target_rev`` is
@@ -593,6 +708,22 @@ def host_escape_hatch(root, path, operators, row, revisions, target_rev, host_op
         ownership = require_owners(path)
     except (OSError, ValueError):
         raise DraftRefusal('Session registry is missing or unreadable; refusing JJBP staging escape-hatch acceptance') from None
+    # r11-m1-area-registry (FIX-X1 narrow): the staging key is bound to {jjbp, program}, so also
+    # read jjbp's session registry strictly (absent = no registrations; unreadable = refuse, R5).
+    area_dir = program.parent / AREA
+    try:
+        if area_dir.is_symlink():
+            raise ValueError('Area session registry directory must not be a symlink')
+        area_file = area_dir / '.sessions.json'
+        try:
+            area_file.lstat()
+        except FileNotFoundError:
+            area_ownership = {}
+        else:
+            area_ownership = require_owners(area_dir)
+    except (OSError, ValueError):
+        raise DraftRefusal('Session registry is missing or unreadable; refusing JJBP staging escape-hatch acceptance') from None
+    _validate_raw_operators(root)
     ctx = interface_records._CONTEXT.get()
     supplied_state = authority_state if authority_state is not None else getattr(ctx, 'authority_state', None)
     bound_by_author = {}
@@ -622,6 +753,8 @@ def host_escape_hatch(root, path, operators, row, revisions, target_rev, host_op
                 or same_party(host_operator, data['actor'], ownership)
                 or ownership.get(host_operator) == data['principal']):
             raise DraftRefusal('A staging coordinator or same-party operator cannot accept its own staged interface revision')
+        if area_ownership.get(host_operator) == data['principal']:
+            raise DraftRefusal('A staging coordinator or same-party operator cannot accept its own staged interface revision')
         # r10-m1-recreated-registry (AUTHORITY-670 v2.1 §1): placed AFTER the party refusal so
         # detectable same-party operators keep the party message while a recreated registry lacking
         # the bound staging author fails closed for every accepting operator.
@@ -632,6 +765,9 @@ def host_escape_hatch(root, path, operators, row, revisions, target_rev, host_op
         # staging author in the operator/PM party, in addition to the per-principal and §1 checks.
         if _author_in_operator_pm_party(
                 rev_author, data['principal'], operators, ownership, program.name, supplied_state):
+            raise DraftRefusal('A staging author in the operator or PM party cannot be accepted '
+                               'through the JJBP staging escape hatch')
+        if any(area_ownership.get(op) == data['principal'] for op in operators):
             raise DraftRefusal('A staging author in the operator or PM party cannot be accepted '
                                'through the JJBP staging escape hatch')
         bound_by_author.setdefault(rev_author, []).append(rev)

@@ -6,6 +6,7 @@ Unproved contexts stay compatibility-unverified. Reads never fetch schemas or UR
 import contextvars
 import json
 import re
+import stat
 import time
 from datetime import date, datetime, timezone
 from contextlib import contextmanager
@@ -1099,8 +1100,19 @@ def _ensure_escape_hatch_audit_comment(run, issue_id, audit, row=None, author=No
     allowed.update(a for a in extra_authors if isinstance(a, str) and a)
     current = row if row is not None else KIND.shown(run, [issue_id])[0]
     if not _has_escape_hatch_audit_comment(current, note, allowed):
+        # Residual (R11-N2, PM ruling option b): if the CLI dies while this `bd comments add`
+        # child is in flight, the CLI locks release before the child settles and a successor
+        # can write a second audit note. The worst outcome is a duplicate note from an
+        # authorised operator, with no authority gain (P2 follow-up: native idempotency key).
         run(['comments', 'add', issue_id, note, '--json'])
     return note
+
+
+def _is_regular_dir(path):
+    try:
+        return stat.S_ISDIR(path.lstat().st_mode)
+    except OSError:
+        return False
 
 
 def _confirm_accept_revision_landed(row, receipt, operation_id, operators=None):
@@ -1124,6 +1136,7 @@ def _confirm_accept_revision_landed(row, receipt, operation_id, operators=None):
 def apply_native(payload,actor,run,project,operator=False,operators=None,web_coordinator=False,
                  party_check=None,web_service=False,draft_hooks=None):
     prior_repair_authors=()
+    prior_staging_audit=None
     if isinstance(payload,dict) and payload.get('operation')=='accept' and isinstance(payload.get('operation_id'),str):
         op_id=payload['operation_id']
         try:
@@ -1132,19 +1145,23 @@ def apply_native(payload,actor,run,project,operator=False,operators=None,web_coo
             op_id=None
         if op_id is not None:
             journal=Path(project)/KIND.spec.journal
-            if journal.is_dir() and not journal.is_symlink():
+            if _is_regular_dir(journal):
                 receipt_file=core.receipt_path(journal,content_hash({'operation_id':op_id}),KIND.noun)
                 if receipt_file.exists() or receipt_file.is_symlink():
                     prior_doc=core.read_host_json(receipt_file)
-                    if isinstance(prior_doc,dict) and isinstance(prior_doc.get('staging_escape_audit'),dict):
+                    if (isinstance(prior_doc,dict)
+                            and prior_doc.get('status') not in core.RECONCILE_RELEASABLE
+                            and isinstance(prior_doc.get('staging_escape_audit'),dict)):
                         prior_repair_authors=_recorded_repair_authors(prior_doc)
+                        if isinstance(prior_doc['staging_escape_audit'].get('operator'),str):
+                            prior_staging_audit=dict(prior_doc['staging_escape_audit'])
     result=_core_apply(payload,actor,run,project,operator=operator,operators=operators,
                        web_coordinator=web_coordinator,party_check=party_check,web_service=web_service,
                        draft_hooks=draft_hooks)
     row=KIND.shown(run,[result['native_id']])[0]
     ctx=_CONTEXT.get()
     if ctx is not None and ctx.staging_escape_audit is not None and payload['operation']=='accept':
-        audit=ctx.staging_escape_audit
+        audit=prior_staging_audit if prior_staging_audit is not None else ctx.staging_escape_audit
         _ensure_escape_hatch_audit_comment(
             run,result['native_id'],audit,row=row,extra_authors=prior_repair_authors,
         )
@@ -1288,8 +1305,9 @@ def reconcile(project,operation_id,actor,reason,disposition,run,issue_id=None,op
                             'already':True,'id':issue_id,'escape_hatch_audit':dict(staging_audit)}
                     if prior_doc.get('reconciliation'):
                         result['reconciliation']=prior_doc['reconciliation']
-            elif _has_escape_hatch_audit_comment(row,note,{actor}):
-                # Legacy/pre-r11 recovery: actor's note landed before staging_audit_repaired_by
+            elif not recorded_authors and _has_escape_hatch_audit_comment(row,note,{actor}):
+                # Legacy/pre-r11 recovery (r11-n1: applies ONLY when no repairer is recorded):
+                # actor's note landed before staging_audit_repaired_by
                 # was persisted; persist the repair author without duplicating the note.
                 updated=dict(prior_doc,staging_audit_repaired_by=actor)
                 atomic(receipt_file,updated)
@@ -1302,8 +1320,10 @@ def reconcile(project,operation_id,actor,reason,disposition,run,issue_id=None,op
                 if prior_doc.get('staging_audit_repaired_by')!=actor:
                     updated=dict(prior_doc,staging_audit_repaired_by=actor)
                     atomic(receipt_file,updated)
+                # Option A (r11-n1): never certify an unrecorded pre-existing comment as actor's own;
+                # pass author=None so only the recorded authors (which already missed) can suppress write.
                 _ensure_escape_hatch_audit_comment(
-                    run,issue_id,staging_audit,row=row,author=actor,extra_authors=recorded_authors,
+                    run,issue_id,staging_audit,row=row,author=None,extra_authors=recorded_authors,
                 )
                 handled_complete_audit=True
                 result={'operation_id':operation_id,'status':'complete','reconciled':True,
