@@ -367,6 +367,14 @@ NUDGES_SCOPE = 'nudges'
 #: observations only, never combined with other scopes, and receives no baseline read or grant.
 CAP_STANDARDS_VERIFY = 'standards.verify'
 VERIFY_SCOPE = 'verify'
+#: Fenced scopes (kittrial-5bb.607): a credential that carries one is kept where an older kit's credential
+#: lookup cannot find it (``fenced_credentials`` in the state file), so on an older kit it answers 401 and reads
+#: nothing. It is an agent credential's alone, never combined with another scope, and holds no baseline read and
+#: no grant: only its own scope's capabilities, and only on the fenced routes (``http_service.FENCED_ROUTES``).
+#: ``rooms`` grants only ``rooms.post`` (VERIFIED condition 4); rooms slice 3 adds its capabilities to the same
+#: frozenset, and its review checks that none of them reads tasks, boards or comments.
+ROOMS_SCOPE = 'rooms'
+FENCED_SCOPES = frozenset({ROOMS_SCOPE})
 
 ROLES = ('viewer', 'contributor', 'coordinator', 'owner')
 RANK = {'viewer': 0, 'contributor': 1, 'coordinator': 2, 'owner': 3}
@@ -387,6 +395,8 @@ SCOPE_CAPABILITIES = {
     # Dedicated project standards verifier authority (kittrial-5bb.570). Alone on a project
     # credential, never combined, never on an agent, and never grants baseline read.
     VERIFY_SCOPE: frozenset({CAP_STANDARDS_VERIFY}),
+    # kittrial-5bb.607: fenced; see FENCED_SCOPES.
+    ROOMS_SCOPE: frozenset({CAP_ROOMS_POST}),
 }
 CREDENTIAL_SCOPES = tuple(sorted(SCOPE_CAPABILITIES))
 
@@ -429,6 +439,7 @@ ALL_CAPABILITIES = frozenset(ROLE_CAPABILITIES['owner'] | {CAP_PROJECT_CREATE,
 #: never rewrites the store.
 CREDENTIAL_MAX_AGE_DAYS = 366
 CREDENTIAL_MAX_AGE_SECONDS = CREDENTIAL_MAX_AGE_DAYS * 86400
+CREDENTIAL_TTL_SECONDS = 30 * 86400
 
 #: The 401 at credential expiry names who can act (kittrial-5bb.294 item 2) and says
 #: nothing about any other credential: no id, secret, label or count. A revocation keeps
@@ -449,11 +460,8 @@ def credential_issued_raw(credential):
     """
     for key in ('agent_issued_raw', 'issued_raw'):
         value = credential.get(key)
-        if type(value) is bool or not isinstance(value, (int, float)):
-            continue
-        if not math.isfinite(value):
-            continue
-        return float(value)
+        if _finite_clock(value):
+            return float(value)
     return None
 
 
@@ -466,11 +474,7 @@ def credential_written_raw(credential):
     stamp rather than failing open.
     """
     value = credential.get('agent_written_raw')
-    if type(value) is bool or not isinstance(value, (int, float)):
-        return None
-    if not math.isfinite(value):
-        return None
-    return float(value)
+    return float(value) if _finite_clock(value) else None
 
 
 def credential_expiry_cap(credential):
@@ -645,21 +649,43 @@ def agent_approval_mode(state, project_id):
 
 def _finite_clock(value):
     """Whether ``value`` is a finite real number usable as a decision clock (not a bool, NaN or inf)."""
-    return type(value) is not bool and isinstance(value, (int, float)) and math.isfinite(value)
+    if type(value) is bool or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
-def agent_grant_effective(state, agent_id, project_id, now, raw_now=None, *, credential_ids=None):
+def agent_credential_expired(credential, now, raw_now, *, legacy_ttl=CREDENTIAL_TTL_SECONDS):
+    """Apply the agent's stored deadline, read cap and real lifetime on the two clocks.
+
+    Legacy credentials without an explicit raw deadline still use their issuance
+    stamp and the legacy TTL. A record that predates both uses its stored deadline.
+    """
+    expires = credential.get('expires_at')
+    if not _finite_clock(now) or not _finite_clock(expires) or now >= expires or \
+            credential_age_expired(credential, now):
+        return True
+    if 'agent_raw_expires_at' in credential:
+        raw_expires = credential['agent_raw_expires_at']
+        return not _finite_clock(raw_expires) or not _finite_clock(raw_now) or raw_now >= raw_expires
+    issued = credential.get('issued_raw')
+    if issued is None:
+        return False
+    return (not _finite_clock(issued) or not _finite_clock(raw_now) or
+            not _finite_clock(legacy_ttl) or raw_now - issued >= legacy_ttl)
+
+
+def agent_grant_effective(state, agent_id, project_id, now, raw_now=None, *, credential_ids=None,
+                          legacy_ttl=CREDENTIAL_TTL_SECONDS):
     """Whether a live credential of the agent may approve in the project at ``now``: it holds the
     coordinator grant there and its account is a coordinator or an owner (kittrial-5bb.209).
 
     ``now`` is the caller's expiry clock (the service's ``_expiry_now``); ``raw_now`` the raw host
-    clock (``_raw_now``). Each credential is judged as the service judges it (kittrial-5bb.560 r2):
-    revoked, its stored ``expires_at`` reached or unreadable (NaN and infinity included), past the
-    366-day read cap, issued to
-    another account than the agent's owner, or an agent key whose ``agent_raw_expires_at`` has
-    passed on the raw clock (or cannot be read, or no raw clock was given) does not count. A
-    ``now`` that is not a finite number answers False: never a guessed clock. When
-    supplied, ``credential_ids`` selects candidate records from the live map.
+    clock (``_raw_now``). Count only the agent owner's credentials that have an
+    effective approval capability on those clocks. When supplied, ``credential_ids``
+    selects candidate records from the live map.
     """
     if not _finite_clock(now):
         return False
@@ -678,16 +704,11 @@ def agent_grant_effective(state, agent_id, project_id, now, raw_now=None, *, cre
                   else (credentials.get(credential_id) for credential_id in credential_ids))
     for credential in candidates:
         if not isinstance(credential, dict) or credential.get('agent_id') != agent_id or \
-                credential.get('revoked') or credential.get('user_id') != owner_id or \
-                not _finite_clock(credential.get('expires_at')) or \
-                credential_stored_expired(credential, now) or credential_age_expired(credential, now):
+                credential.get('user_id') != owner_id:
             continue
-        if 'agent_raw_expires_at' in credential:
-            raw_expires = credential['agent_raw_expires_at']
-            if not _finite_clock(raw_expires) or not _finite_clock(raw_now) or raw_now >= raw_expires:
-                continue
         try:
-            if CAP_APPROVE in credential_capabilities(state, credential, owner, project_id):
+            if CAP_APPROVE in credential_capabilities(state, credential, owner, project_id,
+                                                       now=now, raw_now=raw_now, legacy_ttl=legacy_ttl):
                 return True
         except AuthorityDenied:
             continue
@@ -761,7 +782,7 @@ def independent_of(state, names, target, project_id, *, worker_credential_ids=No
 
 
 def by_agent_approval(state, project_id, approver, author, assignee, now, names=None, raw_now=None, *,
-                      credential_ids=None, worker_credential_ids=None):
+                      credential_ids=None, worker_credential_ids=None, legacy_ttl=CREDENTIAL_TTL_SECONDS):
     """Whether the project's by-agent setting lets agent ``approver`` approve work its party rule refused.
 
     Asked only once the plain party rule has refused an agent approver. In order:
@@ -781,7 +802,7 @@ def by_agent_approval(state, project_id, approver, author, assignee, now, names=
         return ByAgentDecision(False, None, 'strict', None, None, False)
     agent_id = approver if isinstance(approver, str) else ''
     if not agent_id or not agent_grant_effective(state, agent_id, project_id, now, raw_now,
-                                                credential_ids=credential_ids):
+                                                credential_ids=credential_ids, legacy_ttl=legacy_ttl):
         return ByAgentDecision(False, None, 'no-grant', None, None, False)
     names = [approver] if names is None else list(names)
     basis = None
@@ -845,8 +866,8 @@ def _bare_account_id_of(state, agent_id, name):
 def authority_request(principal, project_id, capability, *, now=None, raw_now=None):
     """Build the durable-identity descriptor for one principal/capability decision.
 
-    ``raw_now`` (the service's raw host clock) is added only when given: the web-lifecycle
-    routes send it so integration judges an agent key's raw deadline (kittrial-5bb.560 r2).
+    ``raw_now`` is the service's raw host clock for agent credential expiry and for
+    web-lifecycle integration's approval check (kittrial-5bb.560 r2).
     """
     descriptor = {'via': principal.via, 'user_id': principal.user_id,
                   'credential_id': principal.credential_id,
@@ -858,13 +879,18 @@ def authority_request(principal, project_id, capability, *, now=None, raw_now=No
     return descriptor
 
 
-def credential_capabilities(state, credential, issuer, project_id):
+def credential_capabilities(state, credential, issuer, project_id, *, now=None, raw_now=None,
+                            legacy_ttl=CREDENTIAL_TTL_SECONDS):
     """Scopes capped by the issuer's *current* membership role.
 
     A superuser issuer has global authority, so the cap is only the credential's own
     scope set; every other issuer must still be a current member, and a demotion
-    immediately narrows the credential.
+    immediately narrows the credential. Agent credentials confer capabilities only
+    while live on the caller's trusted clocks.
     """
+    if credential.get('agent_id') and (credential.get('revoked') or
+            agent_credential_expired(credential, now, raw_now, legacy_ttl=legacy_ttl)):
+        return frozenset()
     scopes = list(credential.get('scopes') or [])
     if NUDGES_SCOPE in scopes:
         # A carrier's credential reads no task, board or comment and holds no project capability,
@@ -884,6 +910,18 @@ def credential_capabilities(state, credential, issuer, project_id):
         if role in ('coordinator', 'owner'):
             return frozenset({CAP_STANDARDS_VERIFY})
         return frozenset()
+    fenced = FENCED_SCOPES.intersection(credential.get('scopes') or [])
+    if fenced:
+        # kittrial-5bb.607: a fenced credential holds its own scope's capabilities and nothing else: no baseline
+        # read and no coordinator or release grant, whatever else a damaged record lists beside it. The issuer's
+        # role still bounds it, as for any credential.
+        own = frozenset().union(*(SCOPE_CAPABILITIES[scope] for scope in fenced)) - CREDENTIAL_FORBIDDEN_CAPABILITIES
+        if issuer.get('superuser'):
+            return own
+        role = state.get('memberships', {}).get(project_id, {}).get(issuer['id'])
+        if role is None:
+            raise deny(403, 'forbidden', 'The credential issuer is no longer a member of this project')
+        return frozenset(cap for cap in own if cap in ROLE_CAPABILITIES.get(role, frozenset()))
     caps = {CAP_READ}
     for scope in credential.get('scopes') or []:
         caps |= SCOPE_CAPABILITIES.get(scope, frozenset())
@@ -1200,7 +1238,7 @@ def created_projects(state, user_id):
 HOST_CREATE_REFUSED = 'This account may not create projects. A superuser grants that, or creates the project.'
 
 
-def decide(state, request, *, now=None, allow_self_user=None):
+def decide(state, request, *, now=None, allow_self_user=None, credential_ttl=CREDENTIAL_TTL_SECONDS):
     """Authorize one capability from durable state, or raise :class:`AuthorityDenied`.
 
     ``state`` is the service state document; ``request`` is a descriptor from
@@ -1230,8 +1268,19 @@ def decide(state, request, *, now=None, allow_self_user=None):
         # from issuance ON READ (item 4): a hand-edited store of years is not honoured.
         if credential.get('revoked'):
             raise deny(401, 'unauthenticated', CREDENTIAL_REVOKED_MESSAGE)
-        if credential_stored_expired(credential, moment) or \
-                credential_age_expired(credential, moment):
+        if credential.get('suspended'):
+            # kittrial-5bb.607 condition 2: a fenced credential suspended after another kit wrote the state.
+            raise deny(401, 'unauthenticated', CREDENTIAL_SUSPENDED_MESSAGE)
+        agent_id = credential.get('agent_id')
+        raw_now = None
+        if agent_id:
+            # Older canonical descriptors carry only the decision time. The endpoint
+            # supplies its local raw clock when the service did not send one.
+            raw_now = request['raw_now'] if 'raw_now' in request else time.time()
+            expired = agent_credential_expired(credential, moment, raw_now, legacy_ttl=credential_ttl)
+        else:
+            expired = credential_stored_expired(credential, moment) or credential_age_expired(credential, moment)
+        if expired:
             raise deny(401, 'unauthenticated', CREDENTIAL_EXPIRED_MESSAGE)
         issuer = state.get('users', {}).get(credential.get('user_id'))
         if not isinstance(issuer, dict) or issuer.get('disabled'):
@@ -1257,6 +1306,9 @@ def decide(state, request, *, now=None, allow_self_user=None):
             if not credential.get('agent_id'):
                 raise deny(403, 'forbidden',
                            'An agent credential is required to change its own claim limit')
+            if FENCED_SCOPES.intersection(credential.get('scopes') or []):
+                # kittrial-5bb.607: a fenced credential holds nothing but its scope, not even its own record.
+                raise deny(403, 'forbidden', 'Credential scope does not permit this operation')
             agent = state.get('agents', {}).get(credential.get('agent_id'))
             if not isinstance(agent, dict) or not agent.get('enabled'):
                 raise deny(401, 'unauthenticated', 'Agent is disabled')
@@ -1275,7 +1327,8 @@ def decide(state, request, *, now=None, allow_self_user=None):
             raise deny(404, 'not_found', 'Project not found')
         if project_id not in state.get('projects', {}):
             raise deny(404, 'not_found', 'Project not found')
-        if capability not in credential_capabilities(state, credential, issuer, project_id):
+        if capability not in credential_capabilities(state, credential, issuer, project_id,
+                                                     now=moment, raw_now=raw_now, legacy_ttl=credential_ttl):
             raise deny(403, 'forbidden', 'Credential scope does not permit this operation')
         return {'role': 'credential'}
 
@@ -1404,23 +1457,198 @@ def file_lock(path, timeout=60.0, poll=0.02, shared=False):
         handle.close()
 
 
-def read_state(path):
-    """Read the durable authority/state document, or raise :class:`AuthorityDenied`."""
+# ------------------------------------------------------- fenced credentials and the writer record
+#: kittrial-5bb.607 r2. Beside the state file while it holds fenced credentials: what this kit last wrote, as the
+#: file's bytes AND its identity on disk. Every kit writer replaces the state file atomically, so even an older
+#: kit's restore of byte-equal content gives a new inode and mtime, which an older kit cannot reproduce. A loaded
+#: file is trusted only when one entry matches its sha256, device, size, mtime and inode (st_ino 0, which some
+#: filesystems report, compares sha256, device, size and mtime only). Unkeyed: it stops an unaware older kit, not a
+#: person who can already write the state file.
+WRITER_SUFFIX = '.writer.json'
+WRITER_SCHEMA = 2
+WRITER_KIT = 'kittrial-5bb.607'
+WRITER_MAX_ENTRIES = 2
+WRITER_RECORD_LIMIT = 4096
+_WRITER_ENTRY_KEYS = frozenset({'sha256', 'dev', 'ino', 'mtime_ns', 'size'})
+_SHA256_HEX = re.compile(r'[0-9a-f]{64}')
+CREDENTIAL_SUSPENDED_MESSAGE = (
+    'This credential is suspended: the web service state was written or restored by another kit since it was '
+    'issued. An operator confirms or revokes it with admin.py fenced-credentials.')
+SUSPEND_REASON = 'written or restored by another kit'
+
+
+def is_fenced(credential):
+    """Whether a credential record carries a fenced scope (kittrial-5bb.607)."""
+    return isinstance(credential, dict) and bool(FENCED_SCOPES.intersection(credential.get('scopes') or []))
+
+
+def writer_entry(raw, info):
+    """The writer-record entry for file bytes ``raw`` whose ``os.stat``/``os.fstat`` result is ``info``."""
+    return {'sha256': hashlib.sha256(raw).hexdigest(), 'dev': int(info.st_dev), 'ino': int(info.st_ino),
+            'mtime_ns': int(info.st_mtime_ns), 'size': int(info.st_size)}
+
+
+def _writer_int(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def parse_writer_record(text):
+    """The entries of a writer record, or None for anything but exactly the schema-2 shape (None suspends)."""
     try:
-        from admin import read_regular_text
-        text = read_regular_text(Path(os.path.realpath(str(path))))
+        record = json.loads(text)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    if not isinstance(record, dict) or set(record) != {'schema_version', 'kit', 'entries'} or \
+            record['schema_version'] != WRITER_SCHEMA or isinstance(record['schema_version'], bool) or \
+            not isinstance(record['kit'], str):
+        return None
+    entries = record['entries']
+    if not isinstance(entries, list) or not 1 <= len(entries) <= WRITER_MAX_ENTRIES:
+        return None
+    for entry in entries:
+        if not isinstance(entry, dict) or set(entry) != _WRITER_ENTRY_KEYS or \
+                not isinstance(entry['sha256'], str) or not _SHA256_HEX.fullmatch(entry['sha256']) or \
+                not all(_writer_int(entry[key]) for key in ('dev', 'ino', 'mtime_ns', 'size')):
+            return None
+    return entries
+
+
+def read_writer_record(path):
+    """The entries of the writer record beside ``path``, or None when there is none or it is not exactly valid."""
+    try:
+        from regular_file import read_regular_text as read
+        text = read(Path(str(path) + WRITER_SUFFIX), limit=WRITER_RECORD_LIMIT)
+    except (OSError, ValueError):
+        return None
+    return parse_writer_record(text)
+
+
+def writer_entries_match(entry, recorded):
+    """Whether a loaded file's entry is the recorded one: bytes and identity, never the bytes alone."""
+    if entry is None or recorded is None:
+        return False
+    if any(entry[key] != recorded[key] for key in ('sha256', 'dev', 'mtime_ns', 'size')):
+        return False
+    # Some filesystems report st_ino 0 for every file; there the identity is device, size and mtime. That accepts a
+    # copy that preserves the mtime on a filesystem whose mtime is coarse (docs/OPERATIONS.md, "Fenced credentials").
+    return entry['ino'] == recorded['ino'] or (entry['ino'] == 0 and recorded['ino'] == 0)
+
+
+def writer_trusted_entry(path, entry):
+    """The record's entry that ``entry`` matches, or None (no record, a damaged one, or no match)."""
+    for recorded in read_writer_record(path) or ():
+        if writer_entries_match(entry, recorded):
+            return recorded
+    return None
+
+
+def merge_fenced(data):
+    """Move a state document's fenced collections into its credentials, in place. Returns their ids.
+
+    Refuses (ValueError, never TypeError) anything but a map of id to record and a map of token to id whose
+    every token targets a record on its own side, and an id or token on both sides.
+    """
+    credentials, tokens_ordinary = data.get('credentials'), data.get('credential_tokens')
+    if not isinstance(credentials, dict) or not isinstance(tokens_ordinary, dict):
+        raise ValueError('Unsupported or corrupt service store schema: the credentials are damaged')
+    fenced = data.pop('fenced_credentials', None)
+    tokens = data.pop('fenced_credential_tokens', None)
+    fenced = {} if fenced is None else fenced
+    tokens = {} if tokens is None else tokens
+    damaged = ValueError('Unsupported or corrupt service store schema: the fenced credentials are damaged')
+    if not isinstance(fenced, dict) or not isinstance(tokens, dict):
+        raise damaged
+    for key, record in fenced.items():
+        if not isinstance(key, str) or not isinstance(record, dict):
+            raise damaged
+    for digest, key in tokens.items():
+        if not isinstance(digest, str) or not isinstance(key, str) or key not in fenced:
+            raise damaged
+    if set(fenced) & set(credentials) or set(tokens) & set(tokens_ordinary):
+        raise ValueError('A credential is recorded both fenced and unfenced in the service store; nothing was loaded')
+    for digest, key in tokens_ordinary.items():
+        if isinstance(key, str) and key in fenced:
+            raise ValueError('An ordinary credential token names a fenced credential in the service store; '
+                             'nothing was loaded')
+    credentials.update(fenced)
+    tokens_ordinary.update(tokens)
+    return set(fenced)
+
+
+def mark_suspended(credentials, ids, at):
+    """Suspend each named fenced credential that is not revoked, in memory. Returns the ids it suspended."""
+    marked = []
+    for key in sorted(ids):
+        record = credentials.get(key)
+        if isinstance(record, dict) and not record.get('revoked') and not record.get('suspended'):
+            record['suspended'] = {'at': at, 'reason': SUSPEND_REASON}
+            marked.append(key)
+    return marked
+
+
+def load_state_document(path, at=None):
+    """Read the state file read-only, the one way every reader of the authority does (kittrial-5bb.607 r2, item 7).
+
+    Returns ``(state, info)``. ``state`` holds one set of credentials (the fenced partition merged in); when the
+    file holds fenced credentials and the writer record does not name its bytes and identity, each live one is
+    marked suspended IN MEMORY (``at`` is the time written into the mark). Nothing is written: the service's
+    Store saves a suspension; an endpoint or an admin read only refuses. ``info`` has ``entry`` (the file's
+    writer entry), ``trusted`` (the matched recorded entry or None), ``fenced`` (ids) and ``suspended`` (ids).
+    Raises OSError when the file cannot be read and ValueError when it is not a state document.
+    """
+    from regular_file import read_regular_text as read
+    seen = []
+    raw = read(Path(os.path.realpath(str(path))), raw=True, validate=seen.append)
+    if not seen or len(raw) != seen[0].st_size:
+        raise ValueError('The service state changed while reading')
+    return parse_state_document(path, raw, seen[0], at=at)
+
+
+class StateUnsupported(ValueError):
+    """The state file is JSON but not this kit's state document (another schema, or not an object)."""
+
+
+def parse_state_document(path, raw, info, at=None):
+    """:func:`load_state_document` for bytes already read through a descriptor whose fstat is ``info``."""
+    state = json.loads(raw.decode('utf-8'))
+    if not isinstance(state, dict) or state.get('schema_version') != SCHEMA_VERSION:
+        raise StateUnsupported('Unsupported or corrupt service store schema')
+    state.setdefault('credentials', {})
+    state.setdefault('credential_tokens', {})
+    fenced = merge_fenced(state)
+    entry = writer_entry(raw, info)
+    trusted = writer_trusted_entry(path, entry)
+    suspended = []
+    if fenced and trusted is None:
+        stamp = at if at is not None else time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+        suspended = mark_suspended(state['credentials'], fenced, stamp)
+    return state, {'entry': entry, 'trusted': trusted, 'fenced': fenced, 'suspended': suspended}
+
+
+def read_state(path):
+    """Read the durable authority/state document, or raise :class:`AuthorityDenied`.
+
+    Through :func:`load_state_document` (kittrial-5bb.607 r2, item 7): the same credentials the service sees, the
+    fenced partition merged in, and a file another kit wrote leaves its fenced credentials suspended (refused).
+    """
+    from regular_file import read_regular_text as read
+    seen = []
+    try:
+        raw = read(Path(os.path.realpath(str(path))), raw=True, validate=seen.append)
     except OSError:
         raise deny(401, 'unauthenticated', 'Service authority state is unavailable')
-    except ValueError as error:
-        if isinstance(error, UnicodeError):
-            raise
+    except ValueError:
+        raise deny(401, 'unauthenticated', 'Service authority state is unavailable')
+    if not seen or len(raw) != seen[0].st_size:
         raise deny(401, 'unauthenticated', 'Service authority state is unavailable')
     try:
-        state = json.loads(text)
-    except ValueError:
-        raise deny(401, 'unauthenticated', 'Service authority state is unreadable')
-    if not isinstance(state, dict) or state.get('schema_version') != SCHEMA_VERSION:
+        state, _info = parse_state_document(path, raw, seen[0])
+    except UnicodeError:
+        raise                                   # as before (kittrial-5bb.426): not a denial
+    except StateUnsupported:
         raise deny(401, 'unauthenticated', 'Service authority state is unsupported')
+    except (ValueError, RecursionError):
+        raise deny(401, 'unauthenticated', 'Service authority state is unreadable')
     return state
 
 

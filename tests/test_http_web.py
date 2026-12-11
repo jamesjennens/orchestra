@@ -2082,10 +2082,10 @@ console.log(JSON.stringify({
         self.assertEqual('header = "Authorization: Bearer S3"', result['real'])
         self.assertEqual({
             # kittrial-5bb.348: past a command-line proxy for this host only, and never hanging.
-            'powershell': 'curl.exe -fsS --noproxy 127.0.0.1 --max-time 20 -K "$env:USERPROFILE\\.orchestra-agent-kestrel.curlrc" '
+            'powershell': 'curl.exe -fsS --noproxy 127.0.0.1 --max-time 20 --max-filesize 65536 -K "$env:USERPROFILE\\.orchestra-agent-kestrel.curlrc" '
                           "'http://127.0.0.1:1/v1/agents/me'",   # kittrial-5bb.360: single-quoted
             'posixChmod': 'chmod 600 ~/.orchestra-agent-kestrel.curlrc',
-            'posix': "curl -fsS --noproxy 127.0.0.1 --max-time 20 -K ~/.orchestra-agent-kestrel.curlrc 'http://127.0.0.1:1/v1/agents/me'"},
+            'posix': "curl -fsS --noproxy 127.0.0.1 --max-time 20 --max-filesize 65536 -K ~/.orchestra-agent-kestrel.curlrc 'http://127.0.0.1:1/v1/agents/me'"},
             result['tests'])
         self.assertEqual([
             {'path': 'C:\\Users\\james\\zcode-x\\.orchestra\\agent.json', 'relative': False},
@@ -2358,6 +2358,10 @@ console.log(JSON.stringify({
             'olderBridgeGuideHasNoExtraWatch',
             'noBridgeChoiceExplainsWatch',
             'noBridgeSavedGuideHasWatch',
+            'wokenExternallyHiddenOnBridge',
+            'wokenExternallyOffByDefaultOnNoBridge',
+            'wokenExternallyStoredWithoutSecret',
+            'wokenExternallyOmitsWatchAndAddsBatchedReads',
             'proxyChoiceIsOffByDefault',
             'proxyChoiceStoredWithoutSecret',
             'proxyChoiceReachesRewrite',
@@ -2370,6 +2374,8 @@ console.log(JSON.stringify({
             'backHiddenOnTheFirstScreen',
             'backRetracesTheShortPath',
             'checkHoldsNextUntilSeen',
+            'checkKeepsExpectedAgent',
+            'earlierScreenCheckCannotAdvance',
             'checkPassesOnceSeen',
             'choiceKeepsTheSameRadioSoFocusStays',
             'confirmationIsAboveTheWizard',
@@ -2502,18 +2508,18 @@ console.log(JSON.stringify({
             'clickingMakeCoordinatorGrantsAndShowsHeldReadOnly',
             'clickingMakeCoordinatorUpdatesGuideAndPromptFromStart',
             # kittrial-5bb.524: rotating a curl agent's secret keeps cacert and Windows ssl-no-revoke.
-            'rotationCurlWindowsKeepsCacertAndSslNoRevoke',
+            'rotationCurlWindowsStagesPrivateHeader',
             'rotationWindowsSpacePathExactQuoting',
             'rotationWizardSecretOnlyInsideSecretBlock',
             'rotationAndSetupProduceIdenticalNonSecretLinesWindows',
             'curlExit77ErrorLinePresent',
             'rotationCurlWindowsWithNoProxyMatchesSetup',
-            'rotationCurlPosixKeepsCacertAndOmitsSslNoRevoke',
-            'rotationCurlMacosUsesUsersPlaceholder',
+            'rotationCurlPosixStagesPrivateHeader',
+            'rotationCurlMacosUsesProfile',
             'rotationBridgeAgentByteIdentical',
-            'cardNewSecretPathKeepsCacert',
-            'cardNewSecretFreshTabAsksAndCurlKeepsCacert',
-            'cardNewSecretFreshTabOlderBridgeKeepsCacert',
+            'cardNewSecretPathUsesPendingFile',
+            'cardNewSecretFreshTabAsksAndCurlStagesHeader',
+            'cardNewSecretFreshTabOlderBridgeStagesHeader',
             'cardNewSecretFreshTabBridgeChoiceByteIdentical',
             'cardNewSecretOtherAgentStoredStillAsks',
             'storedDefaultBridgeNeverSuppressesQuestion',
@@ -2862,6 +2868,27 @@ def work_row(warnings=(WARNING,)):
 
 _PASSWORD_FORMS_RUN = {}
 FOCUS_KEYS = ('signInFocus', 'signInFocusKeptWhenTyping', 'redeemFocus', 'accountFocus')
+
+
+class LoginNameCopyCase(unittest.TestCase):
+    def assert_bare_usernames(self, name):
+        text = (WEB / 'js' / name).read_text(encoding='utf-8')
+        self.assertIsNone(re.search(r"(?:['\"]@['\"]\s*\+|@\$\{)", text), name)
+
+    def test_admin_view_shows_bare_usernames(self):
+        self.assert_bare_usernames('views/admin.js')
+
+    def test_app_shell_shows_a_bare_username(self):
+        self.assert_bare_usernames('app.js')
+
+    def test_project_view_shows_bare_usernames(self):
+        self.assert_bare_usernames('views/project.js')
+
+    def test_invite_views_show_bare_usernames(self):
+        self.assert_bare_usernames('views/invites.js')
+
+    def test_work_view_shows_bare_usernames(self):
+        self.assert_bare_usernames('views/work.js')
 
 
 class PasswordPageCase(unittest.TestCase):

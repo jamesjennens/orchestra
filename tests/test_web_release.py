@@ -154,9 +154,9 @@ class ReleaseCapabilityTests(unittest.TestCase):
         return state
 
     def caps(self, state, agent='agent-1'):
-        credential = {'user_id': 'agent-owner', 'agent_id': agent, 'scopes': []}
+        credential = {'user_id': 'agent-owner', 'agent_id': agent, 'scopes': [], 'expires_at': 200}
         return authority.credential_capabilities(state, credential,
-                                                 state['users']['agent-owner'], 'pp')
+                                                 state['users']['agent-owner'], 'pp', now=100, raw_now=100)
 
     def test_only_the_owner_role_holds_release_by_default(self):
         self.assertIn(authority.CAP_RELEASE, authority.ROLE_CAPABILITIES['owner'])

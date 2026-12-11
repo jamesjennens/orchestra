@@ -6871,12 +6871,49 @@ def prepare_http_state_restore(root,credentials):
     if not isinstance(document,dict) or document.get('schema_version')!=SCHEMA_VERSION:
         raise ValueError('The HTTP state in %s cannot be restored: it is not a web service state document of '
                          'schema %s; nothing was changed'%(source_json,SCHEMA_VERSION))
-    for key in ('sessions','credentials','reset_tokens'):
+    for key in ('sessions','credentials','reset_tokens','fenced_credentials'):
         value=document.get(key,{})
         if not isinstance(value,dict) or not all(isinstance(item,dict) for item in value.values()):
             raise ValueError('The HTTP state in %s cannot be restored: its %s are not a map of records; '
                              'nothing was changed'%(source_json,key))
+    # kittrial-5bb.607 condition 1: the fenced token index is checked as the credentials are.
+    tokens=document.get('fenced_credential_tokens',{})
+    if not isinstance(tokens,dict) or not all(isinstance(k,str) and isinstance(v,str) for k,v in tokens.items()):
+        raise ValueError('The HTTP state in %s cannot be restored: its fenced_credential_tokens are not a map of '
+                         'token digests to credential ids; nothing was changed'%source_json)
+    fenced_restore_fault=restore_fenced_fault(document)
+    if fenced_restore_fault:
+        raise ValueError('The HTTP state in %s cannot be restored: %s; nothing was changed'
+                         %(source_json,fenced_restore_fault))
     return document
+
+def restore_fenced_fault(document):
+    """Why the fenced partition of a backed-up state document cannot be restored, or None (kittrial-5bb.607 r2,
+    item 6 and condition 3). The same merge the service's load runs, on a copy, then the partition's own rules:
+    each side holds only its own kind of credential, and a fenced credential is an agent's."""
+    import copy
+    from http_authority import is_fenced,merge_fenced
+    trial=copy.deepcopy(document)
+    trial.setdefault('credentials',{});trial.setdefault('credential_tokens',{})
+    if not isinstance(trial['credential_tokens'],dict):
+        return 'its credential_tokens are not a map of token digests to credential ids'
+    try:
+        merge_fenced(trial)
+    except ValueError as error:
+        return str(error).rstrip('.').replace('; nothing was loaded','')
+    fenced=document.get('fenced_credentials') or {}
+    for key,record in (document.get('credentials') or {}).items():
+        if is_fenced(record):
+            return 'credential %s carries a fenced scope but is not under fenced_credentials'%ascii(key)[:80]
+    for key,record in fenced.items():
+        if not is_fenced(record):
+            return 'credential %s is under fenced_credentials but carries no fenced scope'%ascii(key)[:80]
+        if not record.get('agent_id'):
+            return 'fenced credential %s belongs to no agent; a fenced credential is an agent\'s alone'%ascii(key)[:80]
+    for digest,key in (document.get('fenced_credential_tokens') or {}).items():
+        if key not in fenced:
+            return 'a fenced credential token names no fenced credential'
+    return None
 
 def restore_http_state(root, named=None, credentials='keep', now=None):
     """Restore the backed-up HTTP state pair to the live path; the text to print.
@@ -6924,6 +6961,8 @@ def _restore_http_state(root, named=None, credentials='keep', now=None):
     revoked_before=sum(1 for record in stored.values() if record.get('revoked'))
     if credentials=='revoke':
         for record in stored.values():record['revoked']=True
+        # kittrial-5bb.607 condition 1: the fenced credentials too, which an older kit's restore cannot see.
+        for record in (document.get('fenced_credentials') or {}).values():record['revoked']=True
     live,origin=resolve_http_state_path(root,named)
     if live is None:
         # The disaster this restores from is exactly the live file being GONE, so the
@@ -6965,19 +7004,26 @@ def _write_restored_http_state(root,live,records,records_live,document,aside,cha
                                when,how,disagreement,now,sessions,stored,revoked_before,unused,credentials):
     import shutil
     import tempfile
-    handle,temp=tempfile.mkstemp(dir=str(live.parent),prefix='.http-state-restore-')
+    from http_auth import write_state_bytes
+    from http_authority import writer_entry,writer_trusted_entry
+    data=(json.dumps(document,ensure_ascii=False,indent=2)+'\n').encode('utf-8')
+    # kittrial-5bb.607 r2: the same writer as the service's Store (http_auth.write_state_bytes): exact bytes (no
+    # newline translation), the pending record (the live file's entry, only when the record already trusted it,
+    # and the restored one) before the replace, and the restored file's identity alone after it.
+    trusted=None
     try:
-        with os.fdopen(handle,'w',encoding='utf-8') as stream:
-            stream.write(json.dumps(document,ensure_ascii=False,indent=2)+'\n')
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.chmod(temp,0o600)
+        seen=[]
+        current=read_regular_text(live,raw=True,validate=seen.append)
+        if seen:trusted=writer_trusted_entry(live,writer_entry(current,seen[0]))
+    except (OSError,ValueError):
+        trusted=None
+    def replace(temporary):
+        os.chmod(str(temporary),0o600)
         # Review R1: a plain http_service started while the project restored (it takes no lock) is
         # looked for again here, immediately before the replace, while the office lock is still held.
         refuse_running_http_service(root,live,tail='The live HTTP state was not changed.',again='')
-        os.replace(temp,str(live))
-    finally:
-        if os.path.exists(temp):os.unlink(temp)
+        os.replace(str(temporary),str(live))
+    write_state_bytes(live,data,trusted,bool(document.get('fenced_credentials')),replace=replace)
     restored=[HTTP_STATE_JSON]
     if records.is_file():
         handle,temp=tempfile.mkstemp(dir=str(live.parent),prefix='.http-state-records-restore-')
@@ -7012,10 +7058,18 @@ def _write_restored_http_state(root,live,records,records_live,document,aside,cha
     lines.append('Every session in it was revoked (%d): users and agents must sign in again.'%len(sessions))
     if credentials=='revoke':
         lines.append('Every worker and agent credential in it was revoked (%d); issue new ones.'%len(stored))
+        if document.get('fenced_credentials'):
+            lines.append('Every fenced credential in it was revoked too (%d).'%len(document['fenced_credentials']))
     else:
         lines.append('Worker and agent credentials revoked since %s UTC are live again (%d of the %d in it were '
                      'revoked in the backup and stay revoked); credentials issued after that time are not in it.'
                      %(stamp,revoked_before,len(stored)))
+        fenced=document.get('fenced_credentials') or {}
+        if fenced:
+            # kittrial-5bb.607 r2 (Neon NOTE-1c): the fenced ones are counted on their own line.
+            lines.append('Fenced credentials in it: %d (%d revoked in the backup and stay revoked); this kit wrote '
+                         'the restored file, so they are not suspended.'
+                         %(len(fenced),sum(1 for record in fenced.values() if record.get('revoked'))))
     if unused:lines.append('Unused password-reset values in it were revoked (%d).'%len(unused))
     lines.append('Passwords changed since %s UTC are back to their values at that time.'%stamp)
     lines.extend(changes)
@@ -7035,9 +7089,10 @@ def http_state_changes(live,document):
                 %(live,(' The live records file %s WAS there and is replaced (a copy is kept, below).'%records_live)
                        if records_live.is_file() else '')]
     try:
-        current=record_json.loads(read_regular_text(live))
-        if not isinstance(current,dict):raise ValueError('not a state document')
-    except (OSError,ValueError) as error:
+        # kittrial-5bb.607 r2 (condition 5): the same read-only loader as the service and the endpoint.
+        from http_authority import load_state_document
+        current,_info=load_state_document(live)
+    except (OSError,ValueError,RecursionError) as error:
         return ['The live HTTP state at %s could not be read to compare with the backup (%s): what it held that '
                 'the backup does not is not listed here; the copy kept beside it holds it.'%(live,str(error)[:120])]
     def table(doc,key):
@@ -7111,7 +7166,8 @@ def keep_live_http_state(live,records_live):
             if os.path.exists(temp):os.unlink(temp)
     return kept
 
-def office_service_lock(root):
+def office_service_lock(root, *, command='--restore-http-state', again=None):
+    # ``again`` (kittrial-5bb.607): the way out a caller names; main's messages for another command need none.
     """The office lock ``<root>/office-service.lock``, held exclusively and without waiting; the fd.
 
     The same file and the same flock the supervisor (``office_service.py run``) holds for its whole life
@@ -7121,6 +7177,8 @@ def office_service_lock(root):
     try:
         import fcntl
     except ImportError:
+        if command != '--restore-http-state':
+            raise ValueError(command + ' needs the POSIX runtime lock. Nothing was changed.') from None
         raise ValueError('--restore-http-state needs the runtime lock to know no web service is running, and '
                          'this host has no fcntl; run restore-new on the POSIX host that runs the service. '
                          'Nothing was changed.') from None
@@ -7129,6 +7187,15 @@ def office_service_lock(root):
         fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
     except OSError:
         os.close(fd)
+        if command != '--restore-http-state' and again is not None:
+            # kittrial-5bb.607 r6: a caller that names its way out (fenced-credentials) keeps r4's whole instruction.
+            raise ValueError('Refusing %s: a web service is running for this runtime (it holds %s). '
+                             'Stop the service first, then %s: a running service keeps the state in '
+                             'memory and writes it back over the file, so the change would be silently undone. '
+                             'Nothing was changed.' % (command, root / 'office-service.lock', again)) from None
+        if command != '--restore-http-state':
+            raise ValueError('Refusing %s: the runtime lock is held. Stop the service first. Nothing was changed.'
+                             % command) from None
         raise ValueError('Refusing --restore-http-state: a web service is running for this runtime (it holds %s). '
                          'Stop the service first, then run restore-new again: a running service keeps the state in '
                          'memory and writes it back over the restored file, so the restore would be silently undone. '
@@ -7138,10 +7205,43 @@ def office_service_lock(root):
 #: What ``http_service_processes`` looks for in a process's arguments: the script, or the module of ``-m``.
 HTTP_SERVICE_NAMES=('http_service.py','http_service')
 
-def refuse_running_http_service(root,live,tail='Nothing was changed.',again=', then run restore-new again'):
+FENCED_CREDENTIAL_ACTIONS=('confirm','revoke')
+
+def fenced_credentials(path,action):
+    """Decide the suspended fenced credentials of the state file at ``path`` (kittrial-5bb.607 condition 2).
+
+    The web service suspends every fenced credential when it loads a state file it did not write (an older kit's
+    restore or save). ``confirm`` lifts the suspension; ``revoke`` revokes them. Run with the service stopped: a
+    running service would write its own copy back. Returns the text to print."""
+    if action not in FENCED_CREDENTIAL_ACTIONS:
+        raise ValueError('fenced-credentials takes confirm or revoke')
+    from http_auth import Store,is_fenced,now_iso
+    store=Store(path)
+    with store.lock:
+        held=[record for record in store.state['credentials'].values() if is_fenced(record) and record.get('suspended')]
+        # kittrial-5bb.607 r2 (item 7): nothing suspended, nothing written; otherwise one audit event per action.
+        if not held:
+            return 'No fenced credential is suspended in %s; nothing was changed.'%path
+        for record in held:
+            record.pop('suspended',None)
+            if action=='revoke':record['revoked']=True
+        ids=sorted(str(record.get('id')) for record in held)
+        store.state['audit'].append({'time':now_iso(store.clock()),'request_id':None,'user_id':None,'actor':'admin.py',
+                                     'credential_id':None,'project_id':None,'action':'credential.fenced_'+action,
+                                     'outcome':'committed','reason':('%d: %s'%(len(ids),', '.join(ids[:10])+
+                                                                            (' ...' if len(ids)>10 else '')))[:200]})
+        store.save()
+    return '%d fenced credential(s) %s in %s.'%(len(held),'confirmed: they work again' if action=='confirm'
+                                                else 'revoked: issue new ones',path)
+
+def refuse_running_http_service(root, live, tail='Nothing was changed.', again=', then run restore-new again',
+                                *, command='--restore-http-state'):
     """Raise the refusal of ``--restore-http-state`` when an http_service process serves ``live``."""
     pids=http_service_processes(root,live)
     if pids:
+        if command != '--restore-http-state':
+            raise ValueError('Refusing %s: an HTTP service is running. Stop the service first%s. %s'
+                             % (command, again, tail))
         raise ValueError('Refusing --restore-http-state: an http_service.py process (pid %s) is serving this '
                          'runtime\'s HTTP state. Stop the service first%s: a running '
                          'service keeps the state in memory and writes it back over the restored file, so the '
@@ -7203,6 +7303,169 @@ def http_restore_hold(root,args):
         import fcntl
         try:fcntl.flock(fd,fcntl.LOCK_UN)
         finally:os.close(fd)
+
+
+def _agent_credential_bulk_plan(service, moment, raw, days):
+    """Group eligible keys by agent and select only an unambiguous raw issuance winner."""
+    from http_auth import AGENT_CREDENTIAL_DAYS_MAX, HttpError, now_iso
+
+    candidates = {}
+    blocked = set()
+    refused = []
+    for credential_id, key in sorted(service.state['credentials'].items()):
+        if not isinstance(key, dict) or not key.get('agent_id'):
+            continue
+        agent_id = key['agent_id']
+        last_used = key.get('last_used')
+        last_used_iso = None
+        if type(last_used) in (int, float) and last_used > 0:
+            try:
+                service._validate_agent_expiry_stamps(last_used)
+                last_used_iso = now_iso(last_used)
+            except HttpError:
+                pass
+        row = {'agent_id': agent_id if isinstance(agent_id, str) else None,
+               'credential_id': credential_id, 'last_used': last_used_iso}
+        if not isinstance(agent_id, str):
+            refused.append(dict(row, reason='ineligible'))
+            continue
+        agent = service.state['agents'].get(agent_id)
+        owner = service.state['users'].get(agent.get('owner')) if isinstance(agent, dict) else None
+        if (not isinstance(agent, dict) or agent.get('id') != agent_id or not agent.get('enabled')
+                or not isinstance(owner, dict) or owner.get('disabled') or key.get('id') != credential_id
+                or key.get('user_id') != agent.get('owner') or key.get('project_id') is not None):
+            refused.append(dict(row, reason='ineligible'))
+            continue
+        row['agent_name'] = agent['name']
+        if key.get('revoked'):
+            refused.append(dict(row, reason='revoked'))
+            continue
+        if key.get('suspended'):
+            # kittrial-5bb.607 r6 (a semantic resolution of the merge): r4's suspended state is not live, but it is not
+            # expired either; main's generic not-live branch below would call it 'expired'.
+            refused.append(dict(row, reason='suspended'))
+            continue
+        try:
+            live = service._credential_live(key, moment)
+        except (ValueError, TypeError, OverflowError):
+            refused.append(dict(row, reason='ineligible'))
+            continue
+        if not live:
+            refused.append(dict(row, reason='expired'))
+            continue
+        issued_raw = service._credential_age(key)[0]
+        try:
+            if type(issued_raw) not in (int, float) or issued_raw <= 0:
+                raise ValueError('Missing or invalid raw issuance time')
+            service._validate_agent_expiry_stamps(issued_raw)
+        except (ValueError, HttpError):
+            blocked.add(agent_id)
+            refused.append(dict(row, reason='cannot-order'))
+            continue
+        candidates.setdefault(agent_id, []).append((issued_raw, key, row))
+
+    eligible, updates, bindings = [], {}, []
+    for agent_id, keys in sorted(candidates.items()):
+        newest = max(issued for issued, _, _ in keys)
+        winners = [(key, row) for issued, key, row in keys if issued == newest]
+        if agent_id in blocked or len(winners) != 1:
+            refused.extend(dict(row, reason='cannot-order') for _, _, row in keys)
+            continue
+        key, row = winners[0]
+        selected_last_used = key['last_used'] if row['last_used'] is not None else 0
+        for issued, older_key, older_row in keys:
+            if issued != newest:
+                used_more_recently = (older_row['last_used'] is not None
+                                      and older_key['last_used'] > selected_last_used)
+                refused.append(dict(older_row, reason='superseded',
+                                    used_more_recently_than_selected=used_more_recently))
+        try:
+            update = service.agent_credential_extension(key, moment=moment, raw=raw, days=days)
+            max_lifetime = AGENT_CREDENTIAL_DAYS_MAX * 86400
+            if update['expires_at'] > moment + max_lifetime or update['agent_raw_expires_at'] > raw + max_lifetime:
+                raise ValueError('Expiry exceeds the agent lifetime cap')
+            view = dict(row, current_expiry=now_iso(key['expires_at']), proposed_expiry=now_iso(update['expires_at']))
+        except (ValueError, TypeError, HttpError, OverflowError, OSError):
+            refused.append(dict(row, reason='expiry-out-of-range'))
+            continue
+        eligible.append(view)
+        updates[key['id']] = update
+        bindings.append((agent_id, row['agent_name'], key['user_id'], key['id'], newest, key['expires_at'],
+                         key.get('agent_raw_expires_at'), key.get('agent_written_raw')))
+    return eligible, refused, updates, bindings
+
+
+def extend_all_agent_credentials(root, actor, reason, *, apply=None):
+    """Preview or apply one extension batch under the saved policy while the installation is stopped."""
+    from http_auth import AUDIT_LIMIT, Service, Store, request_hash
+    from recovery import identity
+
+    actor = identity(actor, 'Invalid operator identity')
+    if actor not in operators(root, strict=True):
+        raise ValueError('The actor must be on the deployment operator allowlist')
+    if not isinstance(reason, str) or not reason.strip() or len(reason) > 200 or not reason.isprintable():
+        raise ValueError('Give an extension reason of at most 200 printable characters')
+    if apply is not None and not re.fullmatch(r'[0-9a-f]{64}', apply):
+        raise ValueError('Supply the complete preview value from --dry-run')
+    live, _ = resolve_http_state_path(root)
+    if live is None or not live.is_file():
+        raise ValueError('The configured HTTP state file could not be read. Nothing was changed.')
+
+    if not Path('/proc/self/cmdline').is_file():
+        raise ValueError('This command needs the Linux process check to verify the service is stopped.')
+    command = 'agent-credentials-extend-all'
+    fd = office_service_lock(root, command=command)
+    try:
+        retry = ', then rerun ' + command
+        refuse_running_http_service(root, live, again=retry, command=command)
+        try:
+            store = Store(live, migrate=False)
+            service = Service(store)
+        except (ValueError, OSError) as error:
+            raise ValueError('The configured HTTP state could not be opened. Nothing was changed.') from error
+        with store.lock:
+            action = 'agents.credentials.bulk-extended'
+            if apply is not None:
+                replay = [event for event in store.state['audit'] if event.get('action') == action
+                          and event.get('request_id') == apply and event.get('actor') == actor
+                          and event.get('reason') == reason]
+                if replay:
+                    if len(replay) != replay[0].get('bulk_total'):
+                        raise ValueError('The earlier batch is recorded, but its audit tail is incomplete. Nothing was changed.')
+                    return {'preview': apply, 'replayed': True, 'extended': [event['bulk_result'] for event in replay],
+                            'lifetime_days': replay[0].get('lifetime_days'),
+                            'lifetime_source': replay[0].get('lifetime_source', 'unrecorded')}
+            policy = service.agent_credential_policy()
+            if policy['source'] != 'stored':
+                raise ValueError('Save the agent credential policy while the web service is running, then stop it '
+                                 'and run a new dry run. No credentials were changed.')
+            days = policy['agent_credential_days']
+            lifetime = {'lifetime_days': days, 'lifetime_source': policy['source']}
+            moment, raw = service._expiry_now(), service._raw_now()
+            eligible, refused, updates, bindings = _agent_credential_bulk_plan(service, moment, raw, days)
+            if len(eligible) > AUDIT_LIMIT:
+                raise ValueError('The batch exceeds the retained audit limit. Nothing was changed.')
+            # Bind the actor, reason and the exact targets and original deadlines. The UTC
+            # proposal is an estimate at preview time. Apply rechecks eligibility and dates
+            # the new expiry from the current clocks, with the same arithmetic as the web route.
+            preview = request_hash({'actor': actor, 'reason': reason, 'targets': bindings, 'lifetime': lifetime})
+            if apply is None:
+                return {'preview': preview, 'eligible': eligible, 'refused': refused, **lifetime}
+            if apply != preview:
+                raise ValueError('The credential targets changed. Run a new dry run. Nothing was changed.')
+            if eligible:
+                for row in eligible:
+                    cid = row['credential_id']
+                    store.state['credentials'][cid] = updates[cid]
+                    event = service.audit(preview, None, action, 'committed', actor=actor, reason=reason)
+                    event.update(agent_id=row['agent_id'], target_credential_id=cid,
+                                 expires_before=row['current_expiry'], expires_after=row['proposed_expiry'],
+                                 bulk_total=len(eligible), bulk_result=row, **lifetime)
+                refuse_running_http_service(root, live, again=retry, command=command)
+                store.save()
+            return {'preview': preview, 'replayed': False, 'extended': eligible, **lifetime}
+    finally:
+        os.close(fd)
 
 
 def _temporary_dolt_lock(root):
@@ -11366,6 +11629,9 @@ def _main():
     sub=p.add_subparsers(dest='command',required=True)
     a=sub.add_parser('install');a.add_argument('--port',type=int,default=13317);a.add_argument('--unit',default='beads-team.service')
     a=sub.add_parser('add-project');a.add_argument('project')
+    a=sub.add_parser('fenced-credentials',help='confirm or revoke the fenced credentials the web service suspended '
+                     'after another kit wrote or restored its state (kittrial-5bb.607); run with the service stopped')
+    a.add_argument('action',choices=FENCED_CREDENTIAL_ACTIONS);a.add_argument('--state',default=None,metavar='PATH')
     a=sub.add_parser('finish-project',help='complete a project creation the web interface started and that stopped half way')
     a.add_argument('project')
     a=sub.add_parser('project-creations',help='list the project creations the web interface started (JSON), or set the limit of project databases on this server')
@@ -11717,6 +11983,13 @@ def _main():
                    help='also refuse when any project is recorded degraded; without it a degraded project is '
                         'copied and named')
     a=sub.add_parser('backup-repoint');a.add_argument('project')
+    a=sub.add_parser('agent-credentials-extend-all',allow_abbrev=False,
+                     help='preview or apply an agent credential extension under the saved policy while HTTP is stopped')
+    a.add_argument('--actor',required=True,help='an actor on the deployment operator allowlist')
+    a.add_argument('--reason',required=True,help='operator reason recorded with every applied extension')
+    mode=a.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--dry-run',action='store_true',help='list eligible and refused credentials without extending them')
+    mode.add_argument('--apply',metavar='PREVIEW',help='recheck and apply the targets from this dry run')
     a=sub.add_parser('restore-new',allow_abbrev=False,
                      help='restore a backup into a new project; --restore-operators/--restore-verifiers '
                           're-grant the authority the backup records, recorded in the authority-changes audit')
@@ -11835,6 +12108,16 @@ def _main():
     root=root_path(args.root)
     if args.command=='install':install(root,args.port,args.unit)
     elif args.command=='add-project':add_project(root,args.project)
+    elif args.command=='fenced-credentials':
+        live,_origin=resolve_http_state_path(root,args.state)
+        if live is None:raise SystemExit('No web service state file was found; nothing was changed.')
+        # kittrial-5bb.607 r2 (item 7): the office lock as restore-new takes it, and a refusal that names this command.
+        fd=office_service_lock(root,command='fenced-credentials',again='run fenced-credentials again')
+        try:
+            refuse_running_http_service(root,live,again=', then run fenced-credentials again',command='fenced-credentials')
+            print(fenced_credentials(live,args.action))
+        finally:
+            os.close(fd)
     elif args.command=='finish-project':
         import project_creation
         result=project_creation.finish(root,args.project)
@@ -13068,6 +13351,8 @@ def _main():
                   'anchor+24h and reclaim waits, and suspicion clears by itself. --reset-high-water sets '
                   'high_water to now and clears suspicion (use it after correcting a wrong clock).',
                   file=__import__('sys').stderr)
+    elif args.command=='agent-credentials-extend-all':
+        print(json.dumps(extend_all_agent_credentials(root,args.actor,args.reason,apply=args.apply),sort_keys=True))
     elif args.command=='restore-new':
         validate_name(args.project);validate_name(args.destination)
         # kittrial-5bb.500 F1: --credentials is checked HERE, before the lock or anything is created.

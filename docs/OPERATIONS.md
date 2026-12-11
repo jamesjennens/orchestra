@@ -392,6 +392,24 @@ its lifecycle report reflects the correction. Upgrade to a restore-capable kit t
 recover the retained complete generation.
 
 
+### Fenced credentials: restore and rollback (kittrial-5bb.607)
+
+- **Rolling back** below the fenced credentials leaves them in the state file under their own keys. The
+  older kit cannot use them (401), and it keeps them as they are.
+- **Rolling forward** again: the new kit sees that another kit wrote the state, and suspends every fenced
+  credential. With the service stopped, decide them: `admin.py fenced-credentials confirm` to keep them, or
+  `admin.py fenced-credentials revoke` to end them. Revoke them if anything was revoked, disabled or
+  restored on the older kit that should also apply to them: the older kit could not see them, so it changed
+  nothing in them.
+- **Restoring** with `--credentials revoke` on the new kit revokes them too. A restore made by an older kit
+  cannot, but the roll-forward suspension above catches it, even when the restored bytes are identical to the
+  live ones: the new kit's record names the file's identity (inode, mtime, size and device) as well as its
+  sha256, and an older kit's restore always writes a new file. (An earlier note said a content hash was enough;
+  it is not, for exactly that byte-equal case.)
+- **Hand copies fail closed:** a state file put in place by `install`, `cp -a` or `rsync -a`, or an office
+  copied to a new disk, is a new file, so its fenced credentials are suspended until you confirm or revoke them.
+  A `mv` within one filesystem keeps them trusted.
+
 ### Web integration marks: restore and rollback
 
 `restore-new SRC DST` requires an unused destination with a DIFFERENT project
@@ -2109,6 +2127,26 @@ when) remains the authority for those.
 the sentence is ordinary text. Then `_contains_same_person_approval` and its uses can go, together with the
 `SAME_PERSON_APPROVAL` constant in the writer (it must stay as the fallback for an older endpoint until then).
 It needs its own release after B; it is filed as a task, not built here.
+
+### Named verdicts and lane deferrals
+
+Named `approve` and `request-changes` writes use the review-workflow write
+switch above. Installations that already have `review_workflow_writes` enabled
+must turn it off before upgrading if the rollback target still has the earlier,
+exact verdict field set.
+
+For a checkpoint lane state, `lane_state_defer_writes` in
+`deployment.private.json` independently allows a new `defer_reason` paired
+with `not_before`. It defaults off. Only the JSON boolean `true` enables it.
+An operator can enable it through deployment configuration after the rollback
+target accepts the new field. This setting leaves ordinary `not_before` writes
+available. Exact retries of existing lane records reconcile while the switch
+is off. Completing a missing lane record after a partial checkpoint still
+requires the switch if the lane record carries `defer_reason`.
+
+Both settings govern new writes. Stored records still carry the added fields
+after disabling their switch, so use a compatible reader when rolling back
+after an opt-in write.
 
 ### Checkpoint provenance write switch
 
@@ -4074,7 +4112,7 @@ coverage rules continue to govern lifecycle changes.
 
 ## Waiting list unreadable-task handling (`waits-unreadable`)
 
-- **Shared fail-visible reporting across `work lanes` and `waiting` (kittrial-5bb.613):** When a single task holds a comment with an unparseable `created_at` or a missing comment `id`, neither `work lanes` nor `waiting` / `waiting --metrics` fails the whole project read. Both surfaces use the same flag (`waits-unreadable`) and sanitized reason (`<task> comment <cid>: created_at is not ISO-8601` or `<task>: waits could not be read`, one printable line <=240 chars, never emitting the raw malformed timestamp). On `waiting` and `waiting --metrics`, unreadable tasks appear in the additive top-level `unreadable` list (`unreadable_count`, each entry carrying `task`, `title`, `status`, `lane`, `actor`, `flags`, and `waits_unreadable_reason`) outside `items`, `total`, `silent`, and metrics buckets; `waiting` excludes closed tasks while `waiting --metrics` includes closed tasks in `unreadable` because daily metrics span closed episodes. `own` scope sees only its own tasks (not broken tasks held by another lane), `--on-me` surfaces them to coordinators, the lane's owner, and the holder, `--all`/`--metrics` show all in scope, and `--role coordinator` shows them while other roles return `[]`.
+- **Shared fail-visible reporting across `work lanes` and `waiting` (kittrial-5bb.613, reconciled in kittrial-5bb.644):** When a single task holds a comment with an unparseable `created_at` or a missing comment `id`, neither `work lanes` nor `waiting` / `waiting --metrics` fails the whole project read. Both surfaces use the same flag (`waits-unreadable`) and sanitized reason (`<task> comment <cid>: created_at is not ISO-8601` or `<task>: waits could not be read`, one printable line <=240 chars, never emitting the raw malformed timestamp; `waits.unreadable_wait_reason`). The lanes board keeps the row on its declared state, flagged. `waiting` lists the row (kittrial-5bb.644): it is recomputed tolerantly and its wait or silent-lane record carries `warnings: ["waits-unreadable"]` with the reason; the read reports the task in the additive top-level `unreadable_tasks` list (`unreadable_tasks_count`, each entry carrying `task`, `lane`, `actor`, and `reason`), and a wait whose start does not parse is served under `stale` with `timestamp_unparseable` true. Only a task that cannot be read even tolerantly is dropped - excluded from `items`, `total`, `silent`, and metrics buckets - and then reported in the additive top-level `unreadable` list (`unreadable_count`, each entry carrying `task`, `title`, `status`, `lane`, `actor`, `flags`, and `waits_unreadable_reason`). For both lists, `waiting` excludes closed tasks while `waiting --metrics` includes closed tasks because daily metrics span closed episodes; `own` scope sees only its own tasks (not broken tasks held by another lane), `--on-me` surfaces them to coordinators, the lane's owner, and the holder, `--all`/`--metrics` show all in scope, and `--role coordinator` shows them while other roles return `[]`. A delivered contribution whose review record carries a blank native stamp keeps a fail-visible wait flagged `review_history_damaged` (kittrial-5bb.644); operator reconciliation (`admin.py void-record`) is the remedy.
 
 ## Native `bd` environment and `git >= 2.31` (`beads.role`)
 

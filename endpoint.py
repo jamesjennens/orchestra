@@ -2007,13 +2007,21 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
             if action in ('work', 'wait', 'waiting') and args[:1] != ['summary']:
                 read_context['comment_authority'] = comment_contact_authority(root,path,operators,authority_config,
                                                                               state=authority_state)
-                if (action == 'wait' and '--coordinator' in args) or (action == 'work' and args[:1] == ['lanes']) or action == 'waiting':
-                    store = authority_config.store if authority_config is not None else (root / 'http-state.json')
-                    try:
-                        import http_authority
-                        read_context['authority_state'] = http_authority.read_state(store)
-                    except Exception:
-                        read_context['authority_state'] = None
+                store = authority_config.store if authority_config is not None else (root / 'http-state.json')
+                try:
+                    import http_authority
+                    # kittrial-5bb.592: a document the caller already parsed (the direct read's) is the read's state
+                    # and is not read again; every other read takes the current state from the store.
+                    read_context['authority_state'] = authority_state if authority_state is not None else http_authority.read_state(store)
+                except (OSError, ValueError, http_authority.AuthorityDenied):
+                    read_context['authority_state'] = None
+                read_context['attention_service'] = authority_config is not None and (
+                    require_authority or (action == 'work' and '--wake-candidates' in args))
+                if action == 'work' and read_context['attention_service'] and 'attention_now' in request:
+                    from lane_state import due_moment
+                    read_context['attention_now'] = due_moment(request['attention_now'], 'attention_now')
+            if action == 'review':
+                read_context['comment_authority'] = comment_contact_authority(root,path,operators,authority_config)
             if action=='review' and authority_config is not None:
                 try:
                     import http_authority

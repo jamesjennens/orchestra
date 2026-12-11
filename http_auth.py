@@ -59,7 +59,7 @@ import nudges
 from http_authority import (ALL_CAPABILITIES, CAP_ACCOUNTS_ADMIN, CAP_AGENT_SELF, CAP_AGENTS, CAP_APPROVE,
                             CAP_CHECKPOINTS, CAP_FEEDBACK, CAP_NUDGE_CARRY, CAP_PROJECT_ADMIN, CAP_PROPOSALS, NUDGES_SCOPE,
                             CAP_STANDARDS_VERIFY, VERIFY_SCOPE,
-                            CAP_ROOMS_POST,
+                            CAP_ROOMS_POST, FENCED_SCOPES,
                             CAP_PROJECT_CREATE, CAP_PROJECT_HOST_CREATE, CAP_READ, CAP_RECORDS,
                             CAP_REVIEWS, CAP_TASKS,
                             CAP_COORDINATE, CAP_RELEASE, still_coordinates, account_in_project, coordinator_grant, release_grant, grant_issuer_holds,
@@ -68,7 +68,7 @@ from http_authority import (ALL_CAPABILITIES, CAP_ACCOUNTS_ADMIN, CAP_AGENT_SELF
                             ROLE_CAPABILITIES, ROLES, SCOPE_CAPABILITIES, SCHEMA_VERSION,
                             JOURNAL_MAX_SKEW_SECONDS, JOURNAL_SUSPECT_SETTLE_SECONDS,
                             CREDENTIAL_EXPIRED_MESSAGE, CREDENTIAL_MAX_AGE_DAYS,
-                            CREDENTIAL_REVOKED_MESSAGE,
+                            CREDENTIAL_REVOKED_MESSAGE, CREDENTIAL_TTL_SECONDS,
                             credential_age_expired, credential_expiry_cap,
                             AuthorityDenied, authority_request, clock_advance,
                             clock_persist, clock_report, clock_state,
@@ -110,11 +110,29 @@ SESSION_LIMIT_SENTENCE = (
     '%d (5 minutes to 24 hours), the absolute limit a whole number of hours from %d to %d '
     '(1 hour to 7 days), and the absolute limit must not be shorter than the idle limit '
     '(got idle %r and absolute %r).')
-CREDENTIAL_TTL_SECONDS = 30 * 24 * 60 * 60
 AGENT_CREDENTIAL_DAYS_DEFAULT = 30
 #: The same ceiling the shared read cap applies (kittrial-5bb.294 item 4): one source.
 AGENT_CREDENTIAL_DAYS_MAX = CREDENTIAL_MAX_AGE_DAYS
 _AGENT_LIFETIME_DEFAULT = object()
+_AGENT_CREDENTIAL_POLICIES = {
+    'office': {
+        'agent_credential_days': 30,
+        'agent_credential_warning_days': 7,
+        'agent_credential_urgent_days': 0,
+        'agent_credential_extend_all': False,
+        'revoke_agent_credentials_on_account_change': True,
+    },
+    'home': {
+        'agent_credential_days': 365,
+        'agent_credential_warning_days': 14,
+        'agent_credential_urgent_days': 3,
+        'agent_credential_extend_all': True,
+        'revoke_agent_credentials_on_account_change': False,
+    },
+}
+AGENT_CREDENTIAL_POLICY_FIELDS = tuple(_AGENT_CREDENTIAL_POLICIES['office'])
+AGENT_CREDENTIAL_PROFILES = tuple(_AGENT_CREDENTIAL_POLICIES)
+_RAW_READING_UNSET = object()
 RESET_TTL_SECONDS = 30 * 60
 IDEMPOTENCY_TTL_SECONDS = 24 * 60 * 60
 LOGIN_WINDOW_SECONDS = 5 * 60
@@ -156,6 +174,115 @@ RESULT_RETENTION_SECONDS = 24 * 60 * 60
 #: service state document. Both used to live inside the JSON document with a count/byte
 #: eviction (results) or unbounded growth (idempotency).
 RECORD_STORE_SUFFIX = '.records.sqlite3'
+#: kittrial-5bb.607: the fenced credentials. On disk a credential with a fenced scope is kept only under these two
+#: keys, never under ``credentials`` / ``credential_tokens``, so an older kit's one lookup cannot find it. In memory
+#: the store merges them back, so every reader of the credentials sees one set.
+FENCED_KEYS = ('fenced_credentials', 'fenced_credential_tokens')
+# kittrial-5bb.607 r2: the writer record and the one read-only state loader live in http_authority, which the
+# endpoint shares; the Store adds the writes (the record before and after each replace) and saves a suspension.
+from http_authority import (CREDENTIAL_SUSPENDED_MESSAGE, WRITER_KIT, WRITER_SCHEMA, WRITER_SUFFIX,  # noqa: E402
+                            is_fenced, mark_suspended, merge_fenced, parse_state_document, read_writer_record,
+                            writer_entries_match, writer_entry, writer_trusted_entry)
+
+
+def split_fenced(state):
+    """The document to write: fenced credentials under their own keys. ``state`` is not changed."""
+    fenced = {key: value for key, value in state['credentials'].items() if is_fenced(value)}
+    if not fenced:
+        return state, False
+    document = dict(state)
+    document['credentials'] = {key: value for key, value in state['credentials'].items() if key not in fenced}
+    document['credential_tokens'] = {digest: key for digest, key in state['credential_tokens'].items()
+                                     if key not in fenced}
+    document['fenced_credentials'] = fenced
+    document['fenced_credential_tokens'] = {digest: key for digest, key in state['credential_tokens'].items()
+                                            if key in fenced}
+    return document, True
+
+
+def write_writer_record(path, entries):
+    """Write the schema-2 writer record beside ``path`` atomically, mode 0600 (kittrial-5bb.607 r2)."""
+    target = Path(str(path) + WRITER_SUFFIX)
+    temporary = target.with_name('%s.%d.%s.tmp' % (target.name, os.getpid(), secrets.token_hex(4)))
+    text = json.dumps({'schema_version': WRITER_SCHEMA, 'kit': WRITER_KIT,
+                       'entries': [dict(entry) for entry in entries if entry]}) + '\n'
+    try:
+        # r4 (Neon NOTE-1): binary where the platform has text-mode descriptors (Windows), so no newline is changed.
+        descriptor = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0), 0o600)
+        with os.fdopen(descriptor, 'w', encoding='utf-8', newline='\n') as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(str(temporary), str(target))
+    except BaseException:
+        try:
+            os.unlink(str(temporary))
+        except OSError:
+            pass
+        raise
+
+
+def settled_entry(path, data):
+    """The writer entry of the file at ``path`` holding ``data``, stat'ed now: after its handle is closed and,
+    for the confirm, after the replace (VERIFIED condition 1: NTFS may move LastWriteTime at close).
+
+    kittrial-5bb.607 r3 (.592 r3 condition 8): the identity is an open handle's fstat, the same call a load checks it
+    with (Store._read_image), because from Python 3.12 a Windows path stat and a handle fstat can disagree."""
+    handle = open_regular(Path(os.path.realpath(str(path))))
+    try:
+        return writer_entry(data, os.fstat(handle.fileno()))
+    finally:
+        handle.close()
+
+
+def write_state_bytes(path, data, trusted, fenced, replace=None):
+    """Replace the state file at ``path`` with ``data`` the way every kit writer of this kit does (r2, items 1-2).
+
+    1. write a unique temporary and fsync it, and close it; 2. stat it (its identity survives the rename);
+    3. while there are fenced credentials, write the pending record: ``trusted`` (the current file's entry when
+    the caller trusted it) and the new entry, so a stop anywhere is no alarm; 4. replace; 5. confirm the record
+    to the new entry alone, stat'ed after the replace. Nothing after the replace raises: a failed confirm keeps
+    the pending record, which still names the new file. Returns the new entry (None when no record is kept).
+    """
+    path = Path(path)
+    temporary = path.with_name('%s.%d.%s.tmp' % (path.name, os.getpid(), secrets.token_hex(4)))
+    replace = replace or (lambda source: os.replace(str(source), str(path)))
+    try:
+        # r4 (Neon NOTE-1): binary where the platform has text-mode descriptors (Windows), so no newline is changed.
+        descriptor = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0), 0o600)
+        with os.fdopen(descriptor, 'wb') as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        pending = settled_entry(temporary, data) if fenced else None
+        if fenced:
+            write_writer_record(path, [trusted, pending] if trusted and trusted != pending else [pending])
+        replace(temporary)
+    except BaseException:
+        try:
+            os.unlink(str(temporary))
+        except OSError:
+            pass
+        raise
+    if not fenced:
+        return None
+    return confirm_writer_record(path, data, pending)
+
+
+def confirm_writer_record(path, data, pending):
+    """Step 5: the record names the replaced file alone. Never raises; returns the entry the record now trusts."""
+    try:
+        written = settled_entry(path, data)
+        write_writer_record(path, [written])
+        return written
+    except Exception as error:                     # the pending pair stays; it names this file too
+        try:
+            print('The writer record of %s was not confirmed (%s); the pending record names the new file.'
+                  % (ascii(str(path)), ascii(str(error)[:200])), file=sys.stderr, flush=True)
+        except (OSError, ValueError):
+            pass
+        return pending
+
 
 # Personal-agent bounds and defaults (kittrial-5bb.22). An agent is a personal
 # identity owned by one user, not a project role; every field is a bounded,
@@ -938,14 +1065,17 @@ class _ActivityExpired(Exception):
 # kittrial-5bb.592 r2 (review item unsaved-wedge, VERIFIED condition 1): what a reconcile may carry from this
 # process's unsaved memory onto a newer image another writer committed. An explicit list, never a general merge.
 #: A flag whose setting narrows: carried when set to True.
-RECONCILE_TRUE_NARROWS = frozenset({'revoked', 'disabled', 'archived', 'used', 'suspended'})
+RECONCILE_TRUE_NARROWS = frozenset({'revoked', 'disabled', 'archived', 'used'})
+#: kittrial-5bb.607 r4 (Neon): a marker whose setting narrows: carried when set to a non-empty map (mark_suspended's
+#: {"at", "reason"}), and never over the marker the newer image already has.
+RECONCILE_MARKER_NARROWS = frozenset({'suspended'})
 #: A flag whose clearing narrows: carried when set to False.
 RECONCILE_FALSE_NARROWS = frozenset({'enabled'})
 #: The time and actor of a narrowing just carried, set only where the newer image has none.
 RECONCILE_NARROWING_NOTES = frozenset({'revoked_at', 'revoked_by', 'used_at', 'disabled_at', 'disabled_by',
                                        'archived_at', 'archived_by'})
 #: A field whose removal would WIDEN (a flag, a deadline): a removal is carried only for other keys.
-RECONCILE_KEEP_ON_REMOVAL = RECONCILE_TRUE_NARROWS | RECONCILE_FALSE_NARROWS | frozenset(
+RECONCILE_KEEP_ON_REMOVAL = RECONCILE_TRUE_NARROWS | RECONCILE_MARKER_NARROWS | RECONCILE_FALSE_NARROWS | frozenset(
     {'expires_at', 'idle_expires', 'absolute_expires', 'expires'})
 #: A use stamp: carried only onto a record theirs still has live, and never past its own absolute deadline.
 RECONCILE_STAMPS = frozenset({'last_used', 'last_used_raw', 'idle_expires', 'last_seen_at'})
@@ -1002,6 +1132,9 @@ def reconcile_states(base, mine, theirs, appended=None):
         """Carry one changed value into ``record`` (theirs), or say it is dropped."""
         if key in RECONCILE_TRUE_NARROWS and new is True:
             record[key] = True
+        elif key in RECONCILE_MARKER_NARROWS and isinstance(new, dict) and new:
+            if not record.get(key):
+                record[key] = copy.deepcopy(new)
         elif key in RECONCILE_FALSE_NARROWS and new is False:
             record[key] = False
         elif key in RECONCILE_NARROWING_NOTES and old is None and new is not None:
@@ -1052,7 +1185,8 @@ def reconcile_states(base, mine, theirs, appended=None):
                 continue
             if key not in old:
                 if isinstance(theirs_here, dict) and theirs_here is not None and (
-                        key in RECONCILE_TRUE_NARROWS | RECONCILE_FALSE_NARROWS | RECONCILE_NARROWING_NOTES) \
+                        key in RECONCILE_TRUE_NARROWS | RECONCILE_FALSE_NARROWS | RECONCILE_NARROWING_NOTES
+                        | RECONCILE_MARKER_NARROWS) \
                         and len(path) >= 2:
                     leaf(key, here, None, new[key], theirs_here, False)
                 else:
@@ -1101,7 +1235,7 @@ class Store:
 
     GENERATION_WAIT = 5.0
 
-    def __init__(self, path, clock=time.time):
+    def __init__(self, path, clock=time.time, *, migrate=True):
         self.path = Path(path)
         self.clock = clock
         self.lock = threading.RLock()
@@ -1123,14 +1257,29 @@ class Store:
         #: kittrial-5bb.592 r3 (audit-multiplicity): the audit event objects of the image this store last loaded or
         #: wrote. Held, so no object id is reused; an event in memory that is not among them is this process's own.
         self._audit_known = []
+        #: kittrial-5bb.607 r2: the writer-record entry of the file this store last loaded and trusted, or wrote;
+        #: None after a load it did not trust (a suspending load never carries the foreign entry forward).
+        self._trusted_entry = None
+        #: The fenced credentials a load just suspended, to be saved at once (VERIFIED condition 6).
+        self._suspended_unsaved = []
+        #: r4 (zcrev S1): the entry a load trusted out of a two-entry (pending) record, to be confirmed alone.
+        self._confirm_pending = None
         self.state = self._load()
         if self.state['cursor_key'] is None:
             self.state['cursor_key'] = secrets.token_hex(32)
-            self.save()
+            if migrate:
+                self.save()
+        if migrate:
+            # kittrial-5bb.607 r5 (merge onto 1207a): a Store opened with migrate=False (admin's dry-run extension,
+            # "Nothing was changed") writes nothing, so a load's suspension and the pair's confirmation wait for the
+            # next writing Store; the suspension still holds in memory, so it fails closed.
+            self._save_suspension()
+            self._confirm_trusted()
         self.records = RecordStore(
             self.path.with_name(self.path.name + RECORD_STORE_SUFFIX),
             clock=lambda: self.clock())
-        self._migrate_records()
+        if migrate:
+            self._migrate_records()
 
     def now(self):
         return self.clock()
@@ -1164,16 +1313,19 @@ class Store:
         except FileNotFoundError:
             if self._path_identity() is not None:
                 raise ValueError('The service state changed while opening') from None
-            return None, None, None
+            return None, None, None, None
         try:
-            identity = self._identity(os.fstat(handle.fileno()))
+            info = os.fstat(handle.fileno())
+            identity = self._identity(info)
             raw = handle.read()
             if identity != self._path_identity() or len(raw) != identity[-1]:
                 raise ValueError('The service state changed while reading')
+            # kittrial-5bb.607 r2: the file's bytes and identity, from the descriptor the bytes were read from.
+            entry = writer_entry(raw, info)
             if self._stat_fast_path:
                 pin, handle = handle, None
-                return identity, raw, pin
-            return hashlib.sha256(raw).digest(), raw, None
+                return identity, raw, pin, entry
+            return hashlib.sha256(raw).digest(), raw, None, entry
         finally:
             if handle is not None:
                 handle.close()
@@ -1208,14 +1360,17 @@ class Store:
                 raise ValueError('Corrupt service store field: ' + key)
         if not isinstance(cursor_key, str) or len(cursor_key) < 32:
             data['cursor_key'] = None
+        # kittrial-5bb.607: one set of credentials in memory; the writer-record check is r2's (load_state_document).
+        merge_fenced(data)
         return data
 
     def _load(self, image=None):
-        generation, raw, pin = self._read_image() if image is None else image
+        generation, raw, pin, entry = self._read_image() if image is None else image
         if raw is None:
             # r3 (first-publication): a known, empty base, so a later reconcile onto the first file is possible.
             self._durable = b''
             self._audit_known = []
+            self._trusted_entry = None
             return _blank_state()
         try:
             data = self._parse(raw)
@@ -1227,7 +1382,85 @@ class Store:
         self._pin_generation(generation, held)
         self._durable = raw
         self._audit_known = list(data['audit'])
+        self._check_writer(data, entry)
         return data
+
+    def _check_writer(self, data, entry):
+        """kittrial-5bb.607 r2: trust the loaded file only when the writer record names its bytes AND identity.
+
+        Otherwise every live fenced credential is suspended, with one ``credential.suspend`` audit event, and the
+        store saves it at once (:meth:`_save_suspension`), so the suspension and its audit are durable. A load
+        that suspends trusts nothing, so its own save records only its own new file, never the foreign one.
+        """
+        trusted = writer_trusted_entry(self.path, entry)
+        fenced = {key for key, record in data['credentials'].items() if is_fenced(record)}
+        self._trusted_entry = trusted
+        # r4 (zcrev S1): a stop between a replace and its confirm leaves [old, new], and a later load would trust
+        # either; the one this load trusted is confirmed alone once the load is done (_confirm_trusted).
+        self._confirm_pending = trusted if trusted is not None and len(read_writer_record(self.path) or ()) > 1 \
+            else None
+        if not fenced or trusted is not None:
+            return []
+        marked = mark_suspended(data['credentials'], fenced, now_iso(self.clock()))
+        if marked:
+            data['audit'].append({
+                'time': now_iso(self.clock()), 'request_id': None, 'user_id': None, 'actor': None,
+                'credential_id': None, 'project_id': None, 'action': 'credential.suspend', 'outcome': 'committed',
+                'reason': ('%d fenced: %s; %s' % (len(marked), ', '.join(marked[:10]) + (' ...' if len(marked) > 10
+                                                                                       else ''),
+                                                    'the state file was written or restored by another kit'))[:200]})
+            self._suspended_unsaved = marked
+            try:
+                print('The service state was written or restored by another kit: %d fenced credential(s) are '
+                      'suspended until an operator confirms or revokes them (admin.py fenced-credentials).'
+                      % len(marked), file=sys.stderr, flush=True)
+            except (OSError, ValueError):
+                pass
+        return marked
+
+    def _confirm_trusted(self):
+        """r4 (zcrev S1): name the file a load trusted out of a pending pair alone, so the other entry (a file a
+        stop left behind, or one moved back) is never trusted again. Under the exclusive lock, and only while the
+        file is still that entry and the record still the pair; never raises (a pair left as it was is r3's state).
+        A read-only loader (load_state_document) does not come here and writes nothing."""
+        trusted, self._confirm_pending = self._confirm_pending, None
+        if trusted is None:
+            return
+        try:
+            with file_lock(str(self.path) + '.lock', timeout=self.GENERATION_WAIT):
+                entries = read_writer_record(self.path) or []
+                if len(entries) < 2 or trusted not in entries:
+                    return
+                handle = open_regular(Path(os.path.realpath(str(self.path))))
+                try:
+                    current = writer_entry(handle.read(), os.fstat(handle.fileno()))
+                finally:
+                    handle.close()
+                if not writer_entries_match(current, trusted):
+                    return
+                write_writer_record(self.path, [trusted])
+        except Exception as error:                  # (TimeoutError, OSError, ValueError): the pair stays
+            try:
+                print('The writer record of %s was not confirmed after a load (%s); the pair stays.'
+                      % (ascii(str(self.path)), ascii(str(error)[:200])), file=sys.stderr, flush=True)
+            except (OSError, ValueError):
+                pass
+
+    def _save_suspension(self):
+        """Save a suspension a load just made (condition 6). A save that cannot run now leaves it in memory, unsaved,
+        and refused all the same; the next save writes it."""
+        if not self._suspended_unsaved:
+            return
+        try:
+            self.save()
+        except (TimeoutError, OSError) as error:
+            try:
+                print('busy: the suspension was not saved yet (%s); it holds in memory.' % ascii(str(error)[:200]),
+                      file=sys.stderr, flush=True)
+            except (OSError, ValueError):
+                pass
+            return
+        self._suspended_unsaved = []
 
     def _read_unlocked(self):
         """One bounded read without <state>.lock, where the fast path is off (Windows, macOS).
@@ -1276,31 +1509,41 @@ class Store:
             if self._warm_generation():
                 return
             try:
-                if self._stat_fast_path:
-                    with file_lock(str(self.path) + '.lock', timeout=timeout, shared=True):
-                        current = self._path_identity()
-                        if current == self._generation:
-                            return
-                        if current is None or not reload:
-                            raise busy()
-                        if self.unsaved_since is None:
-                            self._adopt(self._read_image())
-                            return
-                else:
-                    # kittrial-5bb.592 r2 (windows-read-lock): msvcrt has no shared lock, so a read here takes
-                    # none and relies on the atomic replace instead, as the Linux fast path does.
-                    image = self._read_unlocked()
-                    if image[0] == self._generation:
-                        return
-                    if image[0] is None or not reload:
-                        raise busy()
-                    if self.unsaved_since is None:
-                        self._adopt(image)
-                        return
-                # A newer image, and memory holds what the file does not: reconcile, never refuse for good.
-                self._reconcile(timeout)
+                self._refresh_locked(reload, timeout)
             except (OSError, ValueError, RecursionError):
                 raise busy() from None
+            finally:
+                # kittrial-5bb.607 r2 (condition 6): a reload that suspended saves it at once, after the shared
+                # file lock above is released.
+                if self._suspended_unsaved:
+                    self._save_suspension()
+                self._confirm_trusted()
+
+    def _refresh_locked(self, reload, timeout):
+        """The body of :meth:`refresh_authority`, under ``self.lock``."""
+        if self._stat_fast_path:
+            with file_lock(str(self.path) + '.lock', timeout=timeout, shared=True):
+                current = self._path_identity()
+                if current == self._generation:
+                    return
+                if current is None or not reload:
+                    raise busy()
+                if self.unsaved_since is None:
+                    self._adopt(self._read_image())
+                    return
+        else:
+            # kittrial-5bb.592 r2 (windows-read-lock): msvcrt has no shared lock, so a read here takes
+            # none and relies on the atomic replace instead, as the Linux fast path does.
+            image = self._read_unlocked()
+            if image[0] == self._generation:
+                return
+            if image[0] is None or not reload:
+                raise busy()
+            if self.unsaved_since is None:
+                self._adopt(image)
+                return
+        # A newer image, and memory holds what the file does not: reconcile, never refuse for good.
+        self._reconcile(timeout)
 
     def _reconcile(self, timeout):
         """Carry this process's unsaved narrowings and audit onto the newer image, and write it (r2, unsaved-wedge).
@@ -1311,7 +1554,7 @@ class Store:
         was, so the next request boundary tries again.
         """
         with file_lock(str(self.path) + '.lock', timeout=timeout):
-            generation, raw, pin = self._read_image()
+            generation, raw, pin, entry = self._read_image()
             if pin is not None:
                 self._close_pin(pin)
             if generation is None or self._durable is None:
@@ -1321,6 +1564,10 @@ class Store:
                 return
             theirs = self._parse(raw)
             mine = self.state
+            trusted_before = self._trusted_entry
+            suspended_before = list(self._suspended_unsaved)   # r4 (Neon SHOULD-1): restored with the rest
+            # kittrial-5bb.607 r2: another kit's file is checked here too; a suspension rides on this write.
+            self._check_writer(theirs, entry)
             base = self._parse(self._durable) if self._durable else _blank_state()
             known = {id(event) for event in self._audit_known}
             appended = [event for event in mine.get('audit') or [] if id(event) not in known]
@@ -1336,7 +1583,10 @@ class Store:
                 self._write()
             except BaseException:
                 self.state = mine
+                self._trusted_entry = trusted_before
+                self._suspended_unsaved = suspended_before
                 raise
+            self._suspended_unsaved = []
             try:
                 print('Another writer changed the service state while this process held unsaved changes; '
                       'they were reconciled onto it: %s' % ascii(reason[:2000]), file=sys.stderr, flush=True)
@@ -1488,13 +1738,22 @@ class Store:
         state = self.state if activity is None else activity.state
         if len(state['audit']) > AUDIT_LIMIT:
             state = dict(state, audit=state['audit'][-AUDIT_LIMIT:])
-        text = json.dumps(state, ensure_ascii=False, indent=2) + '\n'
+        # kittrial-5bb.607: fenced credentials go under their own keys. While there are any, the writer record names
+        # the file this store trusted and the new one before the replace, and the new one alone after it (r2): the
+        # bytes are hashed exactly as written, and each identity is stat'ed after its handle is closed.
+        state, fenced = split_fenced(state)
+        data = (json.dumps(state, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
         pin = held = None
+        pending = None
         try:
-            with open(temporary, 'w', encoding='utf-8', newline='\n') as handle:
-                handle.write(text)
+            with open(temporary, 'wb') as handle:
+                handle.write(data)
                 handle.flush()
                 os.fsync(handle.fileno())
+            if fenced:
+                pending = settled_entry(temporary, data)
+                trusted = self._trusted_entry
+                write_writer_record(self.path, [trusted, pending] if trusted and trusted != pending else [pending])
             pinned = None
             if self._stat_fast_path:
                 pin = open_regular(temporary)
@@ -1502,7 +1761,7 @@ class Store:
                 held = self._hold_pin(pin)
                 pinned, pin = pin, None
             else:
-                generation = hashlib.sha256(text.encode('utf-8')).digest()
+                generation = hashlib.sha256(data).digest()
             if activity is not None:
                 activity.check()
             self._replace(temporary)
@@ -1523,8 +1782,10 @@ class Store:
             except (OSError, ValueError):
                 pass
         self._pin_generation(generation, held)
-        self._durable = text.encode('utf-8')
+        self._durable = data
         self._audit_known = list(self.state['audit'])
+        # The record names the replaced file alone (confirm_writer_record never raises).
+        self._trusted_entry = confirm_writer_record(self.path, data, pending) if fenced else None
         # Saved. Nothing after the replace may raise (review of kittrial-5bb.487 F2): a log stream
         # that is closed or broken must not turn a written state into a failed save.
         if self.unsaved_since is not None:
@@ -1569,6 +1830,26 @@ def validate_agent_credential_days(value):
     if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= AGENT_CREDENTIAL_DAYS_MAX:
         raise ValueError('agent_credential_days must be a whole number from 1 to 366')
     return value
+
+
+def validate_agent_credential_profile(value):
+    if not isinstance(value, str) or value not in AGENT_CREDENTIAL_PROFILES:
+        raise ValueError('agent_credential_profile must be home or office')
+    return value
+
+
+def _validate_agent_credential_policy(policy):
+    validate_agent_credential_profile(policy['profile'])
+    days = validate_agent_credential_days(policy['agent_credential_days'])
+    warning = policy['agent_credential_warning_days']
+    urgent = policy['agent_credential_urgent_days']
+    if type(warning) is not int or not 0 <= warning <= days:
+        raise ValueError('agent_credential_warning_days must be zero or a whole number up to the lifetime')
+    if type(urgent) is not int or urgent < 0 or (urgent and urgent >= warning):
+        raise ValueError('agent_credential_urgent_days must be zero or a whole number below the warning threshold')
+    for field in ('agent_credential_extend_all', 'revoke_agent_credentials_on_account_change'):
+        if type(policy[field]) is not bool:
+            raise ValueError('%s must be a boolean' % field)
 
 
 def session_limit_refusal(idle_minutes=None, absolute_hours=None):
@@ -1719,7 +2000,8 @@ class Service:
                  login_max_attempts=LOGIN_MAX_ATTEMPTS, public_url=None,
                  lookup_max=LOOKUP_MAX_PER_WINDOW, lookup_window=LOOKUP_WINDOW_SECONDS,
                  approval_by_another_party=False, agent_credential_days=_AGENT_LIFETIME_DEFAULT,
-                 password_min_length=DEFAULT_PASSWORD_MIN):
+                 agent_credential_profile='office',
+                 password_min_length=DEFAULT_PASSWORD_MIN, desktop_wakes_enabled=False):
         self.store = store
         self._pending_activity = OrderedDict()
         self._agent_activity = {}
@@ -1746,6 +2028,8 @@ class Service:
         #: docs/WEB_COORDINATOR_DESIGN.md, kittrial-5bb.199). OFF unless the operator turns it
         #: on: with it off every review rule is exactly what it was.
         self.approval_by_another_party = approval_by_another_party is True
+        self.desktop_wakes_enabled = desktop_wakes_enabled is True
+        self._idle_wake_feeds = {}
         self.session_idle = session_idle
         self.session_absolute = session_absolute
         #: The installation's password minimum (kittrial-5bb.363), default 5 (kittrial-5bb.547). Every
@@ -1753,10 +2037,10 @@ class Service:
         #: cannot drift between the bootstrap prompt and the web forms.
         self.password_min_length = validate_password_min_length(password_min_length)
         self.credential_ttl = credential_ttl
-        # Preserve the existing test/embedding injection of credential_ttl when no new
-        # option was supplied. The command line always supplies the installation days.
-        self.agent_credential_ttl = (credential_ttl if agent_credential_days is _AGENT_LIFETIME_DEFAULT
-                                     else validate_agent_credential_days(agent_credential_days) * 86400)
+        self.agent_credential_profile = validate_agent_credential_profile(agent_credential_profile)
+        self._launch_agent_credential_ttl = (None if agent_credential_days is _AGENT_LIFETIME_DEFAULT
+                                             else validate_agent_credential_days(agent_credential_days) * 86400)
+        self._stored_agent_credential_policy()
         self.reset_ttl = reset_ttl
         self.idempotency_ttl = idempotency_ttl
         self.result_retention = result_retention
@@ -1818,6 +2102,87 @@ class Service:
     def state(self):
         return self.store.state
 
+    def _stored_agent_credential_policy(self):
+        if 'agent_credential_policy' not in self.state:
+            return None
+        policy = self.state['agent_credential_policy']
+        fields = {'schema_version', 'profile', 'saved_from'} | set(AGENT_CREDENTIAL_POLICY_FIELDS)
+        if (not isinstance(policy, dict) or set(policy) != fields or type(policy['schema_version']) is not int
+                or policy['schema_version'] != 1 or policy['saved_from'] not in ('profile', 'legacy-launch')):
+            raise ValueError('Stored agent credential policy is unreadable')
+        _validate_agent_credential_policy(policy)
+        return policy
+
+    def agent_credential_policy(self):
+        """Effective installation policy. Existing credentials keep their deadlines."""
+        saved = self._stored_agent_credential_policy()
+        if saved is not None:
+            return dict(saved, source='stored')
+        profile = self.agent_credential_profile
+        policy = dict(_AGENT_CREDENTIAL_POLICIES[profile], profile=profile, source='profile')
+        legacy = self._launch_agent_credential_ttl
+        if legacy is not None:
+            policy['source'] = 'legacy-launch'
+            policy['agent_credential_days'] = legacy // 86400
+        days = policy['agent_credential_days']
+        warning = min(policy['agent_credential_warning_days'], days)
+        policy['agent_credential_warning_days'] = warning
+        policy['agent_credential_urgent_days'] = min(policy['agent_credential_urgent_days'], max(0, warning - 1))
+        return policy
+
+    @property
+    def agent_credential_ttl(self):
+        saved = self._stored_agent_credential_policy()
+        if saved is not None:
+            return saved['agent_credential_days'] * 86400
+        if self._launch_agent_credential_ttl is not None:
+            return self._launch_agent_credential_ttl
+        if self.agent_credential_profile == 'home':
+            return _AGENT_CREDENTIAL_POLICIES['home']['agent_credential_days'] * 86400
+        return self.credential_ttl
+
+    @agent_credential_ttl.setter
+    def agent_credential_ttl(self, value):
+        self._launch_agent_credential_ttl = value
+
+    def _require_agent_credential_policy_admin(self, principal):
+        if principal is None or principal.via != 'session':
+            raise forbidden('A superuser session is required for the agent credential policy')
+        if not self._refresh_authority(principal).get('superuser'):
+            raise forbidden('A superuser session is required for the agent credential policy')
+
+    def read_agent_credential_policy(self, principal):
+        with self.store.lock:
+            self._require_agent_credential_policy_admin(principal)
+            return self.agent_credential_policy()
+
+    def update_agent_credential_policy(self, principal, changes, reason, request_id=None):
+        with self.store.lock:
+            self._require_agent_credential_policy_admin(principal)
+            if not isinstance(reason, str) or not reason.strip() or len(reason) > 200 or not reason.isprintable():
+                raise invalid('Give a policy change reason of at most 200 printable characters')
+            previous = self.agent_credential_policy()
+            try:
+                profile = validate_agent_credential_profile(changes.get('profile', previous['profile']))
+                baseline = previous if profile == previous['profile'] else _AGENT_CREDENTIAL_POLICIES[profile]
+                values = {field: changes.get(field, baseline[field]) for field in AGENT_CREDENTIAL_POLICY_FIELDS}
+                saved = dict(values, schema_version=1, profile=profile,
+                             saved_from=previous.get('saved_from', previous['source']))
+                _validate_agent_credential_policy(saved)
+            except ValueError as error:
+                raise invalid(str(error)) from None
+            edits = {field: {'before': previous[field], 'after': saved[field]}
+                     for field in ('profile',) + AGENT_CREDENTIAL_POLICY_FIELDS if previous[field] != saved[field]}
+            if edits or previous['source'] != 'stored':
+                with self._widening() as change:
+                    change.remember(self.state, 'agent_credential_policy')
+                    self.state['agent_credential_policy'] = saved
+                    event = self.audit(request_id, principal, 'agent-credential-policy.update', 'committed',
+                                       actor=principal.actor, reason=reason)
+                    event.update(changes=edits, source_before=previous['source'], source_after='stored')
+                    change.save()
+            return self.agent_credential_policy()
+
     def cursor_key(self):
         """The per-installation HMAC key for pagination cursors (kept in service state, never in a cursor or response)."""
         with self.store.lock:
@@ -1870,8 +2235,7 @@ class Service:
     def _raw_now(self):
         """The raw host clock (:meth:`Store.now`).
 
-        It is *not* a decision clock on its own: only :meth:`_expired` may use it, as the
-        real-lifetime half of an expiry comparison.
+        Auth expiry combines this real-lifetime clock with the monotone decision clock.
         """
         return self.store.now()
 
@@ -1923,38 +2287,34 @@ class Service:
         the field falls back to its issuance stamp. The same shared cap is applied by the
         canonical endpoint.
         """
+        if credential.get('agent_id'):
+            return http_authority.agent_credential_expired(credential, moment, self._raw_now(),
+                                                           legacy_ttl=self.credential_ttl)
         if credential_age_expired(credential, moment):
             return True
-        if credential.get('agent_id') and 'agent_raw_expires_at' in credential:
-            values = (credential.get('expires_at'), credential['agent_raw_expires_at'])
-            try:
-                if any(isinstance(x, bool) or not isinstance(x, (int, float)) or
-                       not math.isfinite(x) for x in values):
-                    return True
-                return moment >= values[0] or self._raw_now() >= values[1]
-            except (TypeError, ValueError, OverflowError):
-                return True
         return self._expired(moment, expires_at=credential.get('expires_at'),
                              issued_raw=credential.get('issued_raw'), lifetime=self.credential_ttl)
 
-    def _agent_expiry_metadata(self, moment=None):
-        """Calculate representable deadlines before any agent/credential write."""
-        moment = self._expiry_now() if moment is None else moment
-        raw = self._raw_now()
-        expires = moment + self.agent_credential_ttl
-        raw_expires = raw + self.agent_credential_ttl
+    @staticmethod
+    def _validate_agent_expiry_stamps(*stamps):
         try:
-            for stamp in (expires, raw_expires):
-                if not math.isfinite(stamp):
-                    raise ValueError('non-finite expiry')
-                if not 1 <= time.gmtime(stamp).tm_year <= 9999:
-                    raise ValueError('expiry year is outside RFC3339')
+            for stamp in stamps:
+                if not math.isfinite(stamp) or not 1 <= time.gmtime(stamp).tm_year <= 9999:
+                    raise ValueError('unrepresentable expiry')
                 now_iso(stamp)
         except (ValueError, OverflowError, OSError):
             raise invalid('Agent credential expiry is outside the representable timestamp range') from None
+
+    def _agent_expiry_metadata(self, moment=None, *, raw=None, lifetime=None):
+        """Calculate representable deadlines before any agent/credential write."""
+        moment = self._expiry_now() if moment is None else moment
+        raw = self._raw_now() if raw is None else raw
+        lifetime = self.agent_credential_ttl if lifetime is None else lifetime
+        expires, raw_expires = moment + lifetime, raw + lifetime
+        self._validate_agent_expiry_stamps(expires, raw_expires)
         result = {'expires_at': expires, 'agent_raw_expires_at': raw_expires,
                   'agent_issued_raw': raw, 'agent_written_raw': raw}
-        if self.agent_credential_ttl <= self.credential_ttl:
+        if lifetime <= self.credential_ttl:
             result['issued_raw'] = raw
         return result
 
@@ -2329,8 +2689,11 @@ class Service:
                     throttle_names.append(candidate['username'])
             if not throttle_names:
                 throttle_names.append(normalized)
+            pending_slots = []
             for throttle_name in throttle_names:
-                self._check_throttle(throttle_name, source, shared_source)
+                self._check_throttle(throttle_name, source, shared_source, deferred_slots=pending_slots)
+            for slots, key, now, interval in pending_slots:
+                self._take_slot(slots, key, now, interval)
             record = self.state['reset_tokens'].get(digest)
             token_user_id = record.get('user_id') if isinstance(record, dict) else None
             user = self.state['users'].get(token_user_id) if token_user_id else None
@@ -2457,7 +2820,7 @@ class Service:
                 del slots[min(slots, key=slots.get)]
         slots[key] = now
 
-    def _check_throttle(self, username, source, shared_source=False):
+    def _check_throttle(self, username, source, shared_source=False, deferred_slots=None):
         """Refuse with 429 when this attempt is over a limit; raises nothing when it may be checked.
 
         The pair count (account, source group) refuses outright, as it always did, with a
@@ -2469,8 +2832,9 @@ class Service:
         slow too: over its limit a count lets one checked attempt through per slot and
         answers 429 with Retry-After for the rest. Every wait is worked out first and the
         slots are taken only when the attempt goes through, all under the store's lock, so
-        two at once cannot both take a slot and a refused attempt takes none. A source that
-        signed in to this account in the last 30 days skips both aggregates: someone failing
+        two at once cannot both take a slot and a refused attempt takes none. A caller checking
+        several names can defer the exact writes to one commit after every name passes. A source
+        that signed in to this account in the last 30 days skips both aggregates: someone failing
         against the name elsewhere cannot lock its user out.
         """
         with self.store.lock:
@@ -2502,12 +2866,18 @@ class Service:
                 error = throttled('Too many sign-in attempts. Try again in %d seconds.' % wait)
                 error.retry_after = wait
                 raise error
+            writes = []
             if pair_over:
-                self._take_slot(self._slot_pair, pair, now, PAIR_SLOT_SECONDS)
+                writes.append((self._slot_pair, pair, now, PAIR_SLOT_SECONDS))
             if account_over:
-                self._take_slot(self._slot_account, account, now, ACCOUNT_SLOT_SECONDS)
+                writes.append((self._slot_account, account, now, ACCOUNT_SLOT_SECONDS))
             if source_over:
-                self._take_slot(self._slot_source, group, now, SOURCE_SLOT_SECONDS)
+                writes.append((self._slot_source, group, now, SOURCE_SLOT_SECONDS))
+            if deferred_slots is not None:
+                deferred_slots.extend(writes)
+                return
+            for slots, key, checked_at, interval in writes:
+                self._take_slot(slots, key, checked_at, interval)
 
     def _record_failure(self, username, source, shared_source=False):
         """One failure feeds all three counts, from a known source too."""
@@ -3121,6 +3491,8 @@ class Service:
                 # can act without naming any other credential (kittrial-5bb.294 item 2).
                 if credential['revoked']:
                     raise unauthenticated(CREDENTIAL_REVOKED_MESSAGE)
+                if credential.get('suspended'):
+                    raise unauthenticated(CREDENTIAL_SUSPENDED_MESSAGE)
                 if self._credential_expired(credential, moment):
                     raise unauthenticated(CREDENTIAL_EXPIRED_MESSAGE)
                 user = self.state['users'].get(credential['user_id'])
@@ -3193,6 +3565,9 @@ class Service:
                 raise unauthenticated(CREDENTIAL_EXPIRED_MESSAGE)
             if credential['revoked']:
                 raise unauthenticated(CREDENTIAL_REVOKED_MESSAGE)
+            if credential.get('suspended'):
+                # kittrial-5bb.607 r2 (item 3d): the same refusal as authenticate, at every request boundary.
+                raise unauthenticated(CREDENTIAL_SUSPENDED_MESSAGE)
             if self._credential_expired(credential, moment):
                 raise unauthenticated(CREDENTIAL_EXPIRED_MESSAGE)
             user = self.state['users'].get(credential['user_id'])
@@ -3228,17 +3603,16 @@ class Service:
         moment = self._expiry_now()
         if self._live_item_expired(moment, principal):
             return frozenset()
+        request = authority_request(principal, project_id, CAP_READ, now=moment, raw_now=self._raw_now())
         try:
-            decide(self.state, authority_request(principal, project_id, CAP_READ),
-                   now=moment)
+            decide(self.state, request, credential_ttl=self.credential_ttl)
         except AuthorityDenied:
             return frozenset()
         caps = set()
         for capability in (CAP_READ, CAP_TASKS, CAP_CHECKPOINTS, CAP_REVIEWS, CAP_FEEDBACK,
                            CAP_PROPOSALS, CAP_APPROVE, CAP_PROJECT_ADMIN):
             try:
-                decide(self.state, authority_request(principal, project_id, capability),
-                       now=moment)
+                decide(self.state, dict(request, capability=capability), credential_ttl=self.credential_ttl)
                 caps.add(capability)
             except AuthorityDenied:
                 continue
@@ -3277,8 +3651,8 @@ class Service:
         try:
             decision = decide(self.state,
                               authority_request(principal, project_id, capability,
-                                                now=moment),
-                              allow_self_user=allow_self_user)
+                                                now=moment, raw_now=self._raw_now()),
+                              allow_self_user=allow_self_user, credential_ttl=self.credential_ttl)
         except AuthorityDenied as denied:
             raise HttpError(denied.status, denied.code, denied.message, denied.detail)
         if allow_self_user is not None and principal.user_id == allow_self_user:
@@ -3728,6 +4102,9 @@ class Service:
                 project, role = self.require_project(principal, project_id, 'owner')
             if NUDGES_SCOPE in requested:
                 raise invalid('The nudges scope belongs to an agent credential, not a project worker credential')
+            if FENCED_SCOPES.intersection(requested):
+                raise invalid('A fenced scope (%s) belongs to an agent credential, not a project worker credential'
+                              % ', '.join(sorted(FENCED_SCOPES.intersection(requested))))
             label = self._credential_label(label)
             if actor is not None and (not isinstance(actor, str) or not re.fullmatch(
                     r'[A-Za-z0-9][A-Za-z0-9_.@/-]{0,63}', actor)):
@@ -3835,9 +4212,17 @@ class Service:
             return raw
         return min(float(raw), cap)
 
-    def agent_credential_expiry_view(self, credential, moment=None):
+    @staticmethod
+    def _extended_agent_warning_policy(policy):
+        return (policy['profile'] == 'home' or policy['source'] == 'stored'
+                and (policy['agent_credential_warning_days'], policy['agent_credential_urgent_days']) != (7, 0))
+
+    AGENT_CREDENTIAL_WARNING_FIELDS = ('agent_credential_warning_days', 'agent_credential_urgent_days', 'expiry_warning')
+
+    def agent_credential_expiry_view(self, credential, moment=None, *, policy=None):
         """Secret-free expiry metadata, also safe for a project's owner controls."""
         moment = self._expiry_now() if moment is None else moment
+        policy = self.agent_credential_policy() if policy is None else policy
         working = self._credential_live(credential, moment)
         expires = self.credential_effective_expiry(credential)
         deadline = expires if isinstance(expires, (int, float)) and \
@@ -3848,10 +4233,44 @@ class Service:
             if isinstance(raw, (int, float)) and not isinstance(raw, bool):
                 raw_remaining = raw - self._raw_now()
                 remaining = raw_remaining if remaining is None else min(remaining, raw_remaining)
-        return {'id': credential['id'],
-                'expires_at': now_iso(deadline) if deadline is not None else None,
-                'working': bool(working), 'revoked': bool(credential.get('revoked')),
-                'expires_soon': bool(working and remaining is not None and remaining <= 7 * 86400)}
+        warning = policy['agent_credential_warning_days']
+        urgent = policy['agent_credential_urgent_days']
+        soon = bool(working and remaining is not None and warning and remaining <= warning * 86400)
+        view = {'id': credential['id'], 'expires_at': now_iso(deadline) if deadline is not None else None,
+                'working': bool(working), 'revoked': bool(credential.get('revoked')), 'expires_soon': soon}
+        attention = self._extended_agent_warning_policy(policy)
+        if attention or warning != 7:
+            level = None
+            if attention and soon:
+                level = 'urgent' if urgent and remaining <= urgent * 86400 else 'warning'
+            view.update(agent_credential_warning_days=warning, agent_credential_urgent_days=urgent,
+                        expiry_warning=level)
+        # kittrial-5bb.607 r2 (item 3b): suspended is its own state, never shown as expired.
+        if isinstance(credential.get('suspended'), dict):
+            view['suspended'] = {'at': credential['suspended'].get('at'), 'reason': credential['suspended'].get('reason')}
+        return view
+
+    def agent_credential_warnings(self, agents):
+        """Project current warnings from My work's authorized agent snapshot."""
+        warnings = []
+        with self.store.lock:
+            for agent in agents:
+                owner = self.state['users'].get(agent['owner'])
+                if not agent['enabled'] or not owner or owner.get('disabled'):
+                    continue
+                for credential in agent['credentials']:
+                    if credential['agent'] != agent['id'] or credential['project'] is not None:
+                        continue
+                    if credential.get('expiry_warning'):
+                        warnings.append({
+                            'agent_id': agent['id'], 'agent_name': agent['name'],
+                            'credential_id': credential['id'], 'expires_at': credential['expires_at'],
+                            'expiry_warning': credential['expiry_warning'],
+                            'agent_credential_warning_days': credential['agent_credential_warning_days'],
+                            'agent_credential_urgent_days': credential['agent_credential_urgent_days'],
+                        })
+        return sorted(warnings, key=lambda item: (item['expiry_warning'] != 'urgent', item['expires_at'],
+                                                   item['agent_id'], item['credential_id']))
 
     def credential_view(self, credential, moment=None):
         stamp = self._pending_activity.get(('credential', credential['id']))
@@ -4126,7 +4545,7 @@ class Service:
     # agent on its next request. ``working_directory`` is a free-text hint for the
     # owner's own machine; the server stores it and never reads it, and only the owner
     # (or a superuser) ever receives it in a response.
-    def agent_approves(self, agent_id, project_id, moment=None, *, credential_ids=None):
+    def agent_approves(self, agent_id, project_id, moment=None, *, credential_ids=None, raw_now=_RAW_READING_UNSET):
         """Whether a live credential of the agent may approve in the project now: it holds the
         coordinator grant there and its account is a coordinator or an owner (kittrial-5bb.209).
 
@@ -4135,23 +4554,26 @@ class Service:
         is the grant step of the by-agent decision, which the approve route and integration ask
         (kittrial-5bb.560), so it is a gate there."""
         with self.store.lock:
-            # Candidate 1112a: .521's one request moment (``moment``), judged by .560's agent_grant_effective.
-            return http_authority.agent_grant_effective(self.state, agent_id, project_id,
-                                                        self._expiry_now() if moment is None else moment,
-                                                        self._raw_now(), credential_ids=credential_ids)
+            moment = self._expiry_now() if moment is None else moment
+            raw_now = self._raw_now() if raw_now is _RAW_READING_UNSET else raw_now
+            return http_authority.agent_grant_effective(
+                self.state, agent_id, project_id, moment, raw_now,
+                credential_ids=credential_ids, legacy_ttl=self.credential_ttl,
+            )
 
-    def agent_review_standing(self, agent_id, project_id, moment=None, *, credential_ids=None):
+    def agent_review_standing(self, agent_id, project_id, moment=None, *, credential_ids=None,
+                              raw_now=_RAW_READING_UNSET):
         """``(may_review, owner_approves)`` for one agent in one project, from live state.
 
         ``may_review``: a live credential of the agent holds the reviews capability there
         (its scope, capped by its owner's current role). ``owner_approves``: the agent's
         owner can approve in that project. Used to decide which review work an agent is
-        shown (kittrial-5bb.115); it grants nothing.
+        shown (kittrial-5bb.115); it grants nothing. The caller may share both expiry
+        readings with the approval projection. An explicit unavailable reading stays unavailable.
 
         The page can supply candidate IDs from its roster scan. Their records are
         resolved under the same lock as the live agent and owner.
         """
-        from http_authority import credential_capabilities
         with self.store.lock:
             agent = self.state['agents'].get(agent_id)
             if not isinstance(agent, dict) or not agent.get('enabled') or \
@@ -4163,14 +4585,17 @@ class Service:
             role = self.state.get('memberships', {}).get(project_id, {}).get(owner['id'])
             approves = bool(owner.get('superuser')) or CAP_APPROVE in ROLE_CAPABILITIES.get(role, frozenset())
             moment = self._expiry_now() if moment is None else moment
+            raw_now = self._raw_now() if raw_now is _RAW_READING_UNSET else raw_now
             credentials = (self.state.get('credentials', {}).values() if credential_ids is None
                            else self._roster_credentials(agent, credential_ids))
             for credential in credentials:
                 if not isinstance(credential, dict) or credential.get('agent_id') != agent_id or \
-                        credential.get('revoked') or credential.get('expires_at', 0) <= moment:
+                        credential.get('user_id') != owner['id']:
                     continue
                 try:
-                    if CAP_REVIEWS in credential_capabilities(self.state, credential, owner, project_id):
+                    if CAP_REVIEWS in http_authority.credential_capabilities(
+                            self.state, credential, owner, project_id, now=moment, raw_now=raw_now,
+                            legacy_ttl=self.credential_ttl):
                         return True, approves
                 except AuthorityDenied:
                     continue
@@ -4444,9 +4869,12 @@ class Service:
                      if isinstance(credential := live.get(cid), dict) and credential.get('agent_id') == agent['id'])
 
     def _credential_live(self, credential, moment=None):
-        """Whether a credential still works: not revoked, and not expired on either clock."""
+        """Whether a credential still works: not revoked, not suspended (kittrial-5bb.607 r2), and not expired on
+        either clock. A suspended one is therefore not extended, not counted toward AGENT_MAX_CREDENTIALS and not
+        read for an agent's inferred scopes, until an operator confirms it."""
         moment = self._expiry_now() if moment is None else moment
-        return not credential.get('revoked') and not self._credential_expired(credential, moment)
+        return not credential.get('revoked') and not credential.get('suspended') and \
+            not self._credential_expired(credential, moment)
 
     def _scope_names(self, scopes):
         """A caller's list of scopes as a tuple in the order given, or None when none was sent.
@@ -4468,6 +4896,10 @@ class Service:
             raise invalid('The nudges scope is the nudge carrier\'s alone and is never combined with another scope')
         if VERIFY_SCOPE in names and names != [VERIFY_SCOPE]:
             raise invalid('The verify scope is a standalone verifier credential scope and is never combined with another scope')
+        fenced = [name for name in names if name in FENCED_SCOPES]
+        if fenced and len(names) > 1:
+            raise invalid('The %s scope is fenced: it is never combined with another scope (kittrial-5bb.607)'
+                          % fenced[0])
         return tuple(names)
 
     def agent_scopes(self, agent, moment=None, *, credentials=None):
@@ -4513,6 +4945,11 @@ class Service:
         return (credential.get('agent_issued_raw', credential.get('issued_raw')) or 0,
                 credential.get('created_at') or '', credential.get('id') or '')
 
+    @staticmethod
+    def _suspended_kept(credential):
+        """A suspended credential that is not revoked: it waits for an operator (kittrial-5bb.607 r2)."""
+        return isinstance(credential.get('suspended'), dict) and not credential.get('revoked')
+
     def _prune_agent_credentials(self, agent, moment=None):
         """Delete all but the newest few credentials of the agent that no longer work.
 
@@ -4523,7 +4960,9 @@ class Service:
         fixed AUDIT_LIMIT retention evicts it.
         """
         moment = self._expiry_now() if moment is None else moment
-        dead = sorted((c for c in self._agent_credentials(agent) if not self._credential_live(c, moment)),
+        # A suspended credential is kept, however old, until an operator confirms or revokes it (r2, item 3c).
+        dead = sorted((c for c in self._agent_credentials(agent)
+                       if not self._credential_live(c, moment) and not self._suspended_kept(c)),
                       key=self._credential_age)
         for credential in dead[:max(0, len(dead) - AGENT_DEAD_CREDENTIALS_KEPT)]:
             self.state['credentials'].pop(credential['id'], None)
@@ -4535,9 +4974,18 @@ class Service:
         moment = self._expiry_now() if moment is None else moment
         rows = sorted(self._agent_credentials(agent) if credentials is None else credentials, key=self._credential_age)
         live = [c for c in rows if self._credential_live(c, moment)]
-        dead = [c for c in rows if not self._credential_live(c, moment)][-AGENT_DEAD_CREDENTIALS_KEPT:]
-        shown = sorted(live + dead, key=self._credential_age)
-        return [dict(self.credential_view(c, moment=moment), working=self._credential_live(c, moment)) for c in shown]
+        # kittrial-5bb.607 r2 (condition 4): a suspended credential is always shown, never cut by the dead tail.
+        held = [c for c in rows if self._suspended_kept(c)]
+        dead = [c for c in rows if not self._credential_live(c, moment) and not self._suspended_kept(c)]
+        shown = sorted(live + held + dead[-AGENT_DEAD_CREDENTIALS_KEPT:], key=self._credential_age)
+        views = []
+        for credential in shown:
+            view = self.credential_view(credential, moment=moment)
+            if credential.get('user_id') != agent['owner'] or credential.get('project_id') is not None:
+                for field in self.AGENT_CREDENTIAL_WARNING_FIELDS:
+                    view.pop(field, None)
+            views.append(view)
+        return views
 
     # -- an agent's history (kittrial-5bb.365) ---------------------------------------
     #: The audit actions that make an agent's history, and the word each is shown as.
@@ -4731,6 +5179,11 @@ class Service:
             # an account may have narrowed its agent on purpose and left the older credential.
             'scopes_differ': self.agent_scope_differences(agent, moment=moment, **credential_args),
         }
+        if principal.via == 'credential':
+            for credential in view['credentials']:
+                if credential['id'] != principal.credential_id:
+                    for field in self.AGENT_CREDENTIAL_WARNING_FIELDS:
+                        credential.pop(field, None)
         if agent.get('created_by'):
             view['created_by'] = agent['created_by']
             view['created_by_display_name'] = self._owner_name(agent['created_by'])
@@ -4815,7 +5268,7 @@ class Service:
         ``working_directory`` hint never appears - and neither does
         ``working_directory_hidden``, which would still disclose that a path exists -
         nor do the agent's other project grants or its machine/notes. Credential rows
-        expose only id, expiry, working/revoked and seven-day warning, so this owner
+        expose only id, expiry, working/revoked and the effective warning band, so this owner
         can extend a live key without seeing its label, scopes, path, hash or secret.
         """
         moment = self._expiry_now()
@@ -5063,6 +5516,12 @@ class Service:
         settled = note.get('settled')
         if not (settled is None or (isinstance(settled, dict) and settled.get('how') in self.NOTE_SETTLED)):
             return False
+        if 'due_at' in note:
+            from lane_state import due_moment
+            try:
+                due_moment(note['due_at'])
+            except ValueError:
+                return False
         if 'kind' in note:
             # A member note (kittrial-5bb.508): written inside one project, to its coordinator role, or back to
             # the one member whose thread it is. Any other shape is damage and reads as no note.
@@ -5188,6 +5647,7 @@ class Service:
         settled = note.get('settled')
         return {'id': note['id'], 'kind': 'member', 'project': note['to']['project'], 'thread': note['thread'],
                 'reply_to': note.get('reply_to'), 'created_at': note['created_at'], 'text': note['text'],
+                **({'due_at': note['due_at']} if 'due_at' in note else {}),
                 'from': {'kind': sender.get('kind') if sender.get('kind') in ('person', 'agent') else 'person',
                          'name': sender.get('name'), 'project': sender['project'],
                          'you': sender.get('kind') == 'person' and sender.get('user_id') == user_id},
@@ -5195,7 +5655,8 @@ class Service:
                 'settled': {'how': settled['how'], 'at': settled.get('at')} if settled else None,
                 'unread': note['to']['role'] == 'member' and settled is None}
 
-    def write_member_note(self, principal, project, text, reply_to, mode, *, throttle=True, allow_any_member=False):
+    def write_member_note(self, principal, project, text, reply_to, mode, *, throttle=True, allow_any_member=False,
+                          due_at=None):
         """Keep one member note in ``project`` (kittrial-5bb.508). Returns ``(note, dropped)``.
 
         ``mode='coordinators'``: a PERSON's session (never an agent's credential) holding contributor, coordinator
@@ -5269,6 +5730,8 @@ class Service:
                                  'installation': None}),
                     'text': text, 'reply_to': reply_to, 'thread': parent['thread'] if parent else None,
                     'created_at': now, 'settled': None}
+            if due_at is not None:
+                note['due_at'] = due_at
             note['thread'] = note['thread'] or note['id']
             settling = []
             if parent is not None and mode == 'member':
@@ -5352,7 +5815,8 @@ class Service:
             return any(n['id'] == note_id and n['to']['project'] == project_id and n['to'].get('role') == 'member'
                        and n['to'].get('user_id') == user_id for n in self._notes())
 
-    def write_note(self, principal, from_project, to_project, text, reply_to, linked, unlinked_sentence, *, persist=True):
+    def write_note(self, principal, from_project, to_project, text, reply_to, linked, unlinked_sentence, *,
+                   persist=True, due_at=None):
         """Keep one note from ``from_project``'s coordinator to ``to_project``'s coordinator role.
 
         The route holds CAP_COORDINATE in ``from_project`` and passes ``linked``, its live program-link check.
@@ -5396,6 +5860,8 @@ class Service:
                     'to': {'project': to_project, 'role': 'coordinator', 'installation': None},
                     'text': text, 'reply_to': reply_to, 'thread': parent['thread'] if parent else None,
                     'created_at': now, 'settled': None}
+            if due_at is not None:
+                note['due_at'] = due_at
             note['thread'] = note['thread'] or note['id']
             if parent is not None and parent['settled'] is None:
                 parent['settled'] = {'by': principal.user_id or getattr(principal, 'principal', None), 'actor': principal.actor, 'at': now, 'how': 'replied',
@@ -5885,7 +6351,8 @@ class Service:
                     http_authority.by_agent_approval(self.state, project_id, agent_id, author, assignee,
                                                      self._expiry_now(), names=names, raw_now=self._raw_now(),
                                                      credential_ids=credential_ids,
-                                                     worker_credential_ids=worker_credential_ids))
+                                                     worker_credential_ids=worker_credential_ids,
+                                                     legacy_ttl=self.credential_ttl))
 
     def _end_coordinator_grants(self, agent, project_ids, principal, request_id, reason):
         """Delete the agent's coordinator AND release grants in each of ``project_ids``.
@@ -6104,6 +6571,65 @@ class Service:
         if list(principal.scopes) != [NUDGES_SCOPE] or not isinstance(agent, dict) or not agent.get('enabled'):
             raise forbidden('A carrier credential is required')
         return agent
+
+    def wake_transport_enabled(self, kind):
+        """Only the service operator can enable Desktop delivery after its canary."""
+        return kind == 'parked' or (kind == 'desktop' and self.desktop_wakes_enabled)
+
+    def wake_recipient_live(self, enrollment, role=None):
+        """A registered actor and carrier still held by their one live project member."""
+        pid, actor, owner = (enrollment[key] for key in ('project', 'recipient', 'owner'))
+        user = self.state['users'].get(owner)
+        carrier = self.state['agents'].get(enrollment['carrier'])
+        member = self._project_role(pid, owner)
+        if (not isinstance(user, dict) or user.get('disabled') or member not in ROLE_CAPABILITIES
+                or not isinstance(carrier, dict) or not carrier.get('enabled') or carrier.get('owner') != owner
+                or pid not in (carrier.get('projects') or [])):
+            return False
+        if actor != owner:
+            recipient = self.state['agents'].get(actor)
+            if (not isinstance(recipient, dict) or not recipient.get('enabled')
+                    or recipient.get('owner') != owner or pid not in (recipient.get('projects') or [])):
+                return False
+        if role in ('coordinator', 'reviewer'):
+            from waits import _AuthorityResolver
+            return _AuthorityResolver(pid, authority_state=self.state).matches(actor, role)
+        return role not in ('assignee', 'member') or member != 'viewer'
+
+    def live_wake_enrollments(self):
+        """Current enrollment bindings, called under the authority store lock."""
+        return {key: entry for key, entry in (self.state.get('wake_enrollments') or {}).items()
+                if self.wake_recipient_live(entry)}
+
+    def wake_enrollment(self, principal, project, payload):
+        import wake_delivery
+        self._refresh_authority(principal)
+        if not self._is_person_session(principal):
+            raise forbidden('A signed-in person manages their own wake enrollment')
+        actor, carrier, kind = (payload.get(key) for key in ('recipient', 'carrier', 'kind'))
+        if (not isinstance(actor, str) or len(actor) > 160 or not isinstance(carrier, str)
+                or len(carrier) > 160 or kind not in ('desktop', 'parked', 'off')):
+            raise invalid('Supply a recipient actor, carrier agent and kind desktop, parked or off')
+        self.check_authority(principal, project, CAP_READ)
+        key = wake_delivery.identity(project, actor, 'enrollment', None, 'recipient')
+        entry = {'project': project, 'recipient': actor, 'carrier': carrier, 'owner': principal.user_id, 'kind': kind}
+        old = (self.state.get('wake_enrollments') or {}).get(key)
+        if not self.wake_recipient_live(entry) or (old is not None and old['owner'] != principal.user_id):
+            raise not_found('Wake enrollment not found')
+        enrollments = self.live_wake_enrollments()
+        if kind == 'off':
+            if old is not None:
+                queue = wake_delivery.Queue(self.state, self._expiry_now())
+                queue.observe(project, {actor}, [], allowed=set())
+                queue.heartbeats.pop(wake_delivery.identity(project, actor, 'heartbeat', None, 'carrier'), None)
+                enrollments.pop(key, None)
+        else:
+            project_size = sum(binding['project'] == project for binding in enrollments.values())
+            if key not in enrollments and project_size >= wake_delivery.MAX_ENROLLMENTS:
+                raise HttpError(503, 'unavailable', 'Wake enrollment quota exhausted')
+            enrollments[key] = entry
+        self.state['wake_enrollments'] = enrollments
+        return {'project': project, 'recipient': actor, 'kind': kind}
 
     def _carrier_sees(self, principal, agent, record):
         """A record this carrier may handle: in a project the agent is granted, for a lane of its own account only."""
@@ -7237,6 +7763,8 @@ class Service:
             if not isinstance(credential, dict) or credential.get('agent_id') != agent['id'] or \
                     credential.get('user_id') != agent['owner'] or credential.get('project_id') is not None:
                 raise not_found('Credential not found')
+            if credential.get('suspended') and not credential.get('revoked'):
+                raise conflict(CREDENTIAL_SUSPENDED_MESSAGE)
             if not self._credential_live(credential):
                 raise conflict('An expired or revoked credential cannot be extended; issue a new secret')
             return agent, credential
@@ -7255,38 +7783,39 @@ class Service:
         """
         with self.store.lock:
             agent, credential = self.agent_extension_target(principal, agent_id, credential_id, project_id)
-            moment = self._expiry_now()
-            expiry = self._agent_expiry_metadata(moment)
             previous = credential['expires_at']
-            expires = max(previous, expiry['expires_at'])
-            raw = self._raw_now()
-            old_raw = credential.get('agent_raw_expires_at')
-            if old_raw is None:
-                issued = credential.get('issued_raw')
-                old_raw = float(issued) + self.credential_ttl if issued is not None else raw + previous - moment
-            raw_expires = max(old_raw, raw + expires - moment)
-            try:
-                for stamp in (expires, raw_expires):
-                    if not math.isfinite(stamp) or not 1 <= time.gmtime(stamp).tm_year <= 9999:
-                        raise ValueError('unrepresentable expiry')
-                    now_iso(stamp)
-            except (ValueError, OverflowError, OSError):
-                raise invalid('Agent credential expiry is outside the representable timestamp range') from None
-            credential.update(expires_at=expires, agent_raw_expires_at=raw_expires,
-                              agent_written_raw=raw)
-            if 'agent_issued_raw' not in credential:
-                credential['agent_issued_raw'] = credential.get('issued_raw', raw)
-            # An older kit has a fixed raw-age cap: beyond that cap it must use its
-            # existing stored-expiry reader. Never forge a later issuance timestamp.
-            if 'issued_raw' in credential and raw_expires > float(credential['issued_raw']) + self.credential_ttl:
-                del credential['issued_raw']
+            updated = self.agent_credential_extension(credential, moment=self._expiry_now(), raw=self._raw_now())
+            credential.update(updated)
+            if 'issued_raw' not in updated:
+                credential.pop('issued_raw', None)
             event = self.audit(request_id, principal, 'agents.credentials.extended', 'committed',
                                actor=self.agent_actor(agent), project_id=project_id)
             event.update(agent_id=agent_id, target_credential_id=credential_id,
-                         expires_before=now_iso(previous), expires_after=now_iso(expires))
+                         expires_before=now_iso(previous), expires_after=now_iso(updated['expires_at']))
             return {'operation': 'agents.credentials.extend', 'agent': agent_id,
                     'credential': self.agent_credential_expiry_view(credential),
                     'secret_available': False}
+
+    def agent_credential_extension(self, credential, *, moment, raw, days=None):
+        """The deadline change shared by the human route and stopped-service operator command."""
+        lifetime = None if days is None else validate_agent_credential_days(days) * 86400
+        expiry = self._agent_expiry_metadata(moment, raw=raw, lifetime=lifetime)
+        previous = credential['expires_at']
+        expires = max(previous, expiry['expires_at'])
+        old_raw = credential.get('agent_raw_expires_at')
+        issued = credential.get('issued_raw')
+        if old_raw is None:
+            old_raw = float(issued) + self.credential_ttl if issued is not None else raw + previous - moment
+        raw_expires = max(old_raw, expiry['agent_raw_expires_at'])
+        self._validate_agent_expiry_stamps(expires, raw_expires)
+        updated = dict(credential, expires_at=expires, agent_raw_expires_at=raw_expires, agent_written_raw=raw)
+        if 'agent_issued_raw' not in updated and issued is not None:
+            updated['agent_issued_raw'] = issued
+        # A legacy record without either issuance stamp still has no known issuance instant.
+        # Older kits use their stored deadline when the fixed raw-age cap would cut a new extension short.
+        if issued is not None and raw_expires > float(issued) + self.credential_ttl:
+            del updated['issued_raw']
+        return updated
 
     def revoke_agent_credential(self, principal, agent_id, credential_id,
                                 request_id=None, keep=None):
@@ -7494,5 +8023,9 @@ class Service:
 
     # -- HTTP-facing copies (never expose secrets) -----------------------------
     def export_state(self):
-        """A backup-safe snapshot with no plaintext secret is ever stored anyway."""
-        return json.loads(json.dumps(self.state))
+        """A backup-safe snapshot (no plaintext secret is ever stored anyway), in the document shape the Store
+        writes (kittrial-5bb.607 r2, item 4): fenced credentials under their own keys, so an older kit that
+        restores this export still cannot find them."""
+        with self.store.lock:
+            document, _fenced = split_fenced(self.state)
+            return json.loads(json.dumps(document))
