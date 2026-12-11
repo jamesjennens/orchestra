@@ -10303,11 +10303,8 @@ class AuthorityModelR8Tests(unittest.TestCase):
         (self.area_dir / '.sessions.json').write_text(
             json.dumps({
                 'schema_version': 1,
-                'records': {
-                    'agyneon-actor': {
-                        'actor': 'agyneon-actor', 'principal': 'lane:agyneon', 'status': 'active',
-                    }
-                },
+                'records': {},
+                'owners': {'agyneon-actor': 'lane:agyneon'},
             }) + '\n',
             encoding='utf-8',
         )
