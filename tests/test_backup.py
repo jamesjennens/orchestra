@@ -245,6 +245,7 @@ class BackupTests(unittest.TestCase):
         fresh_dest = self.root / 'projects' / 'nevercreated'
         # Kills M72: restore-new CLI path must refuse BEFORE calling add_project / creating destination.
         with patch.object(sys, 'argv', ['admin.py', '--root', str(self.root), 'restore-new', 'source', 'nevercreated']), \
+                patch.object(admin, 'root_path', return_value=self.root), \
                 patch.object(admin, 'add_project') as mocked_add, \
                 patch.object(admin, 'native_restore') as mocked_native:
             with self.assertRaises(ValueError) as raised:
