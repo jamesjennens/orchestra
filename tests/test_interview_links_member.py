@@ -1348,5 +1348,143 @@ class ConfirmBindingTests(MemberInterviewCase):
         self.assertIsNone(self.service.state['interview_links'][digest]['binding_confirmed_at'])
 
 
+class ReplayAuthorityTests(MemberInterviewCase):
+    """Gemini M1: every member interview write route checks live authority on keyed replay."""
+
+    def remove_member(self, username):
+        status, body = self.call('DELETE', '/v1/projects/north/members/%s' % self.ids[username],
+                                 {}, token=self.olive)
+        self.assertEqual(status, 200, body)
+
+    def test_m1_replay_create_refused_after_demotion_and_removal(self):
+        key = 'replay-create-1'
+        body = {'label': 'Replay create', 'intro': 'Topic.'}
+        status, made = self.call('POST', '/v1/projects/north/interviews', body, token=self.cora, key=key)
+        self.assertEqual(status, 201, made)
+        self.demote('cora')
+        status, denied = self.call('POST', '/v1/projects/north/interviews', body, token=self.cora, key=key)
+        self.assertEqual(status, 403, denied)
+        self.assertNotIn('interview', denied)
+        self.remove_member('cora')
+        status, gone = self.call('POST', '/v1/projects/north/interviews', body, token=self.cora, key=key)
+        self.assertEqual(status, 404, gone)
+        self.assertNotIn('interview', gone)
+
+    def test_m1_replay_post_refused_after_demotion_and_removal(self):
+        made = self.create(token=self.cora, label='Replay post', check_code=False)
+        path = '/v1/projects/north/interviews/%s/posts' % made['interview']['id']
+        body = {'kind': 'question', 'text': 'What changed?'}
+        key = 'replay-post-1'
+        status, posted = self.call('POST', path, body, token=self.cora, key=key)
+        self.assertEqual(status, 201, posted)
+        self.demote('cora')
+        status, denied = self.call('POST', path, body, token=self.cora, key=key)
+        self.assertEqual(status, 403, denied)
+        self.assertNotIn('line', denied)
+        self.remove_member('cora')
+        status, gone = self.call('POST', path, body, token=self.cora, key=key)
+        self.assertEqual(status, 404, gone)
+        self.assertNotIn('line', gone)
+
+    def test_m1_replay_revoke_refused_after_demotion_and_removal(self):
+        made = self.create(token=self.cora, label='Replay revoke', check_code=False)
+        path = '/v1/projects/north/interviews/%s/revoke' % made['interview']['id']
+        body = {'link_id': made['link']['id']}
+        key = 'replay-revoke-cody'
+        status, res = self.call('POST', path, body, token=self.cody, key=key)
+        self.assertEqual(status, 200, res)
+        self.demote('cody')
+        status, denied = self.call('POST', path, body, token=self.cody, key=key)
+        self.assertIn(status, (403, 404), denied)
+        self.assertNotIn('link', denied)
+        self.remove_member('cody')
+        status, gone = self.call('POST', path, body, token=self.cody, key=key)
+        self.assertEqual(status, 404, gone)
+        self.assertNotIn('link', gone)
+        # Inviter revoking their own link and then being removed from the project.
+        made2 = self.create(token=self.cora, label='Replay revoke own', check_code=False)
+        path2 = '/v1/projects/north/interviews/%s/revoke' % made2['interview']['id']
+        body2 = {'link_id': made2['link']['id']}
+        key2 = 'replay-revoke-cora'
+        status, res2 = self.call('POST', path2, body2, token=self.cora, key=key2)
+        self.assertEqual(status, 200, res2)
+        self.remove_member('cora')
+        status, gone2 = self.call('POST', path2, body2, token=self.cora, key=key2)
+        self.assertEqual(status, 404, gone2)
+        self.assertNotIn('link', gone2)
+
+    def test_m1_replay_not_them_refused_after_demotion_and_removal(self):
+        made = self.create(token=self.cora, label='Replay not-them', check_code=False)
+        self.mark_bound(made['token'])
+        path = '/v1/projects/north/interviews/%s/not-them' % made['interview']['id']
+        body = {'link_id': made['link']['id']}
+        key = 'replay-notthem-cody'
+        status, res = self.call('POST', path, body, token=self.cody, key=key)
+        self.assertEqual(status, 200, res)
+        self.demote('cody')
+        status, denied = self.call('POST', path, body, token=self.cody, key=key)
+        self.assertIn(status, (403, 404), denied)
+        self.assertNotIn('link', denied)
+        self.remove_member('cody')
+        status, gone = self.call('POST', path, body, token=self.cody, key=key)
+        self.assertEqual(status, 404, gone)
+        self.assertNotIn('link', gone)
+
+    def test_m1_replay_reissue_refused_after_demotion_and_removal(self):
+        made = self.create(token=self.cora, label='Replay reissue', check_code=False)
+        path = '/v1/projects/north/interviews/%s/reissue' % made['interview']['id']
+        body = {'link_id': made['link']['id']}
+        key = 'replay-reissue-1'
+        status, res = self.call('POST', path, body, token=self.cora, key=key)
+        self.assertEqual(status, 201, res)
+        self.demote('cora')
+        status, denied = self.call('POST', path, body, token=self.cora, key=key)
+        self.assertEqual(status, 403, denied)
+        self.assertNotIn('interview', denied)
+        self.remove_member('cora')
+        status, gone = self.call('POST', path, body, token=self.cora, key=key)
+        self.assertEqual(status, 404, gone)
+        self.assertNotIn('interview', gone)
+
+    def test_m1_replay_start_again_refused_after_demotion_and_removal(self):
+        made = self.create(token=self.cora, label='Replay start-again', check_code=False)
+        self.mark_bound(made['token'])
+        self.act('not-them', made)
+        path = '/v1/projects/north/interviews/%s/start-again' % made['interview']['id']
+        body = {}
+        key = 'replay-start-again-1'
+        status, res = self.call('POST', path, body, token=self.cora, key=key)
+        self.assertEqual(status, 201, res)
+        self.demote('cora')
+        status, denied = self.call('POST', path, body, token=self.cora, key=key)
+        self.assertEqual(status, 403, denied)
+        self.assertNotIn('interview', denied)
+        self.remove_member('cora')
+        status, gone = self.call('POST', path, body, token=self.cora, key=key)
+        self.assertEqual(status, 404, gone)
+        self.assertNotIn('interview', gone)
+
+    def test_m1_replay_confirm_binding_refused_after_demotion_and_removal(self):
+        made = self.create(token=self.cora, label='Replay confirm', check_code=False)
+        self.mark_bound(made['token'])
+        path = '/v1/projects/north/interviews/%s/confirm-binding' % made['interview']['id']
+        body = {'link_id': made['link']['id']}
+        key = 'replay-confirm-1'
+        status, res = self.call('POST', path, body, token=self.cora, key=key)
+        self.assertEqual(status, 200, res)
+        # Replaying while still authorized succeeds even if the link is later revoked.
+        self.act('revoke', made)
+        status, replay_ok = self.call('POST', path, body, token=self.cora, key=key)
+        self.assertEqual(status, 200, replay_ok)
+        self.demote('cora')
+        status, denied = self.call('POST', path, body, token=self.cora, key=key)
+        self.assertEqual(status, 403, denied)
+        self.assertNotIn('link', denied)
+        self.remove_member('cora')
+        status, gone = self.call('POST', path, body, token=self.cora, key=key)
+        self.assertEqual(status, 404, gone)
+        self.assertNotIn('link', gone)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -10654,8 +10654,15 @@ class ApiHandler(BaseHTTPRequestHandler):
             metadata.update(reason='interview=%s link=%s' % (public['interview']['id'], public['link']['id']),
                             interview_id=public['interview']['id'], link_id=public['link']['id'])
             return public, stored
+        def replay():
+            interview_links._person(self.service, ctx.principal)
+            with self.service.store.lock:
+                self.service._refresh_authority(ctx.principal)
+                self.service._check_authority_locked(ctx.principal, ctx.params['pid'], CAP_INTERVIEWS_INVITE)
+
         return self._mutate(ctx, 'interviews.create', ctx.params['pid'], create, status=201,
-                            capability=CAP_INTERVIEWS_INVITE, replay_status=200, audit_metadata=metadata)
+                            capability=CAP_INTERVIEWS_INVITE, replay_status=200,
+                            replay_check=replay, audit_metadata=metadata)
 
     @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/interviews/(?P<ivid>' + ID + r')')
     def interviews_read(self, ctx):
@@ -10708,8 +10715,10 @@ class ApiHandler(BaseHTTPRequestHandler):
             return result, result
 
         def replay():
+            interview_links._person(self.service, ctx.principal)
             with self.service.store.lock:
-                authorize()
+                self.service._refresh_authority(ctx.principal)
+                self.service._check_authority_locked(ctx.principal, pid, CAP_INTERVIEWS_INVITE)
 
         return self._mutate(ctx, 'interviews.post', pid, post, capability=CAP_INTERVIEWS_INVITE,
                             serialize=False, status=201, replay_status=200, replay_check=replay,
@@ -10731,8 +10740,18 @@ class ApiHandler(BaseHTTPRequestHandler):
             metadata.update(reason='interview=%s link=%s' % (ctx.params['ivid'], result['link']['id']),
                             interview_id=ctx.params['ivid'], link_id=result['link']['id'])
             return result, result
+        def replay():
+            interview_links._person(self.service, ctx.principal)
+            with self.service.store.lock:
+                self.service._refresh_authority(ctx.principal)
+                self.service._check_authority_locked(ctx.principal, ctx.params['pid'], CAP_READ)
+                _digest, record = interview_links._find_link(
+                    self.service, ctx.params['pid'], ctx.params['ivid'], payload.get('link_id'))
+                interview_links._may_end(self.service, ctx.principal, ctx.params['pid'], record)
+
         return self._mutate(ctx, 'interviews.revoke', ctx.params['pid'], revoke, capability=CAP_READ,
-                            reason='interview=%s' % ctx.params['ivid'][:40], audit_metadata=metadata)
+                            replay_check=replay, reason='interview=%s' % ctx.params['ivid'][:40],
+                            audit_metadata=metadata)
 
     @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/interviews/(?P<ivid>' + ID + r')/not-them')
     def interviews_not_them(self, ctx):
@@ -10750,8 +10769,18 @@ class ApiHandler(BaseHTTPRequestHandler):
             metadata.update(reason='interview=%s link=%s' % (ctx.params['ivid'], result['link']['id']),
                             interview_id=ctx.params['ivid'], link_id=result['link']['id'])
             return result, result
+        def replay():
+            interview_links._person(self.service, ctx.principal)
+            with self.service.store.lock:
+                self.service._refresh_authority(ctx.principal)
+                self.service._check_authority_locked(ctx.principal, ctx.params['pid'], CAP_READ)
+                _digest, record = interview_links._find_link(
+                    self.service, ctx.params['pid'], ctx.params['ivid'], payload.get('link_id'))
+                interview_links._may_end(self.service, ctx.principal, ctx.params['pid'], record)
+
         return self._mutate(ctx, 'interviews.not_them', ctx.params['pid'], refuse, capability=CAP_READ,
-                            reason='interview=%s' % ctx.params['ivid'][:40], audit_metadata=metadata)
+                            replay_check=replay, reason='interview=%s' % ctx.params['ivid'][:40],
+                            audit_metadata=metadata)
 
     @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/interviews/(?P<ivid>' + ID + r')/reissue')
     def interviews_reissue(self, ctx):
@@ -10773,8 +10802,15 @@ class ApiHandler(BaseHTTPRequestHandler):
             metadata.update(reason='interview=%s link=%s' % (ctx.params['ivid'], public['link']['id']),
                             interview_id=ctx.params['ivid'], link_id=public['link']['id'])
             return public, stored
+        def replay():
+            interview_links._person(self.service, ctx.principal)
+            with self.service.store.lock:
+                self.service._refresh_authority(ctx.principal)
+                self.service._check_authority_locked(ctx.principal, ctx.params['pid'], CAP_INTERVIEWS_INVITE)
+
         return self._mutate(ctx, 'interviews.reissue', ctx.params['pid'], reissue, status=201,
-                            capability=CAP_INTERVIEWS_INVITE, replay_status=200, audit_metadata=metadata)
+                            capability=CAP_INTERVIEWS_INVITE, replay_status=200,
+                            replay_check=replay, audit_metadata=metadata)
 
     @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/interviews/(?P<ivid>' + ID + r')/start-again')
     def interviews_start_again(self, ctx):
@@ -10796,8 +10832,15 @@ class ApiHandler(BaseHTTPRequestHandler):
             metadata.update(reason='interview=%s link=%s' % (public['interview']['id'], public['link']['id']),
                             interview_id=public['interview']['id'], link_id=public['link']['id'])
             return public, stored
+        def replay():
+            interview_links._person(self.service, ctx.principal)
+            with self.service.store.lock:
+                self.service._refresh_authority(ctx.principal)
+                self.service._check_authority_locked(ctx.principal, ctx.params['pid'], CAP_INTERVIEWS_INVITE)
+
         return self._mutate(ctx, 'interviews.start_again', ctx.params['pid'], again, status=201,
-                            capability=CAP_INTERVIEWS_INVITE, replay_status=200, audit_metadata=metadata)
+                            capability=CAP_INTERVIEWS_INVITE, replay_status=200,
+                            replay_check=replay, audit_metadata=metadata)
 
     @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/interviews/(?P<ivid>' + ID + r')/confirm-binding')
     def interviews_confirm_binding(self, ctx):
@@ -10818,9 +10861,19 @@ class ApiHandler(BaseHTTPRequestHandler):
             metadata.update(reason='interview=%s link=%s' % (ctx.params['ivid'], result['link']['id']),
                             interview_id=ctx.params['ivid'], link_id=result['link']['id'])
             return result, result
+        def replay():
+            interview_links._person(self.service, ctx.principal)
+            with self.service.store.lock:
+                self.service._refresh_authority(ctx.principal)
+                self.service._check_authority_locked(ctx.principal, ctx.params['pid'], CAP_INTERVIEWS_INVITE)
+                _digest, record = interview_links._find_link(
+                    self.service, ctx.params['pid'], ctx.params['ivid'], payload.get('link_id'))
+                if record['inviter'] != ctx.principal.user_id:
+                    raise forbidden(interview_links.NOT_YOURS_TO_CONFIRM)
+
         return self._mutate(ctx, 'interviews.confirm_binding', ctx.params['pid'], confirm,
                             capability=CAP_INTERVIEWS_INVITE, serialize=False,
-                            reason='interview=%s' % ctx.params['ivid'][:40],
+                            replay_check=replay, reason='interview=%s' % ctx.params['ivid'][:40],
                             audit_metadata=metadata)
 
     # -- the guest's routes (kittrial-5bb.672, slice 1, step 3) -------------------------------------------
