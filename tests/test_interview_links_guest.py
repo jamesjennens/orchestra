@@ -930,32 +930,39 @@ class GuestRouteTests(GuestCase):
     def test_m3_p3b_duplicate_origin_fetch_site_csrf_and_authorization_refused_with_no_write(self):
         pending = self.create(check_code=False, label='Split origin')
         with self.counting() as writes:
-            status, body = self.raw_request('POST', '/v1/interview/bind',
-                                            ['Origin: ' + ORIGIN, 'Origin: https://evil.example'],
-                                            self.bind_body(pending))
-            self.assertEqual(403, status, body)
-            self.assertEqual('pending', self.record(pending)['state'])
-
-            status, body = self.raw_request('POST', '/v1/interview/bind',
-                                            ['Sec-Fetch-Site: same-origin', 'Sec-Fetch-Site: cross-site'],
-                                            self.bind_body(pending))
-            self.assertEqual(403, status, body)
-            self.assertEqual('pending', self.record(pending)['state'])
+            for header_lines in (
+                ['Origin: ' + ORIGIN, 'Origin: https://evil.example'],
+                ['Origin: https://evil.example', 'Origin: ' + ORIGIN],
+                ['Sec-Fetch-Site: same-origin', 'Sec-Fetch-Site: cross-site'],
+                ['Sec-Fetch-Site: cross-site', 'Sec-Fetch-Site: same-origin'],
+            ):
+                with self.subTest(bind_headers=header_lines):
+                    status, body = self.raw_request('POST', '/v1/interview/bind',
+                                                    header_lines, self.bind_body(pending))
+                    self.assertEqual(403, status, body)
+                    self.assertEqual('duplicate_header', body['error']['code'], body)
+                    self.assertEqual('pending', self.record(pending)['state'])
 
             self.question(self.made, 'Any question?', 'op-q-m3')
             good = guest_header(self.ilid, self.token)
-            status, body = self.raw_request('POST', '/v1/interview/%s/answer' % self.ilid,
-                                            ['Cookie: ' + good,
-                                             'X-CSRF-Token: ' + self.answer['csrf'],
-                                             'X-CSRF-Token: bogus'],
-                                            {'text': 'Answer.', 'operation_id': 'op-m3-ans'})
-            self.assertEqual(403, status, body)
+            for csrf_lines in (
+                ['X-CSRF-Token: ' + self.answer['csrf'], 'X-CSRF-Token: bogus'],
+                ['X-CSRF-Token: bogus', 'X-CSRF-Token: ' + self.answer['csrf']],
+                ['X-CSRF-Token: ' + self.answer['csrf'], 'X-CSRF-Token: ' + self.answer['csrf']],
+            ):
+                with self.subTest(csrf_headers=csrf_lines):
+                    status, body = self.raw_request('POST', '/v1/interview/%s/answer' % self.ilid,
+                                                    ['Cookie: ' + good] + csrf_lines,
+                                                    {'text': 'Answer.', 'operation_id': 'op-m3-ans'})
+                    self.assertEqual(403, status, body)
+                    self.assertEqual('duplicate_header', body['error']['code'], body)
 
             status, body = self.raw_request('GET', '/v1/interview/%s/me' % self.ilid,
                                             ['Cookie: ' + good,
                                              'Authorization: Bearer one',
                                              'Authorization: Bearer two'])
             self.assertEqual(403, status, body)
+            self.assertEqual('duplicate_header', body['error']['code'], body)
         self.assertEqual(0, len(writes))
         self.assertEqual(['question'], [line['kind'] for line in self.lines(self.made)])
 
