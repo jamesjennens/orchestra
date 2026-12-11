@@ -549,5 +549,186 @@ class StepFourTests(GuestCase):
         return token_hash(made['token'])
 
 
+class RateAndRetention(GuestCase):
+    """Fable SHOULD-3: forget pacing, 500-ended cap, incomplete-receipt sparing, rollback guards & audit."""
+
+    def test_an_interrupted_forget_is_limited_for_one_minute_before_its_retry(self):
+        made = self.create(label='Interrupted forget', check_code=False)
+        answer, morsel, _headers = self.start(made)
+        csrf = answer['csrf']
+        # Simulate an interrupted forget where the folder pause fails after taking the forget slot.
+        with patch.object(interview_store, 'guest_post',
+                          side_effect=interview_store.Refusal(500, 'damaged', 'disk full')):
+            status, _body, _hdrs = self.write(made, morsel.value, 'forget',
+                                              {'operation_id': 'op-forget-fail'}, csrf=csrf)
+            self.assertEqual(500, status)
+        # Immediate retry within 60 seconds is rate-limited (kills M37 / forget-pace).
+        limited = self.write(made, morsel.value, 'forget', {'operation_id': 'op-forget-retry'}, csrf=csrf)
+        self.assertEqual(429, limited[0])
+        self.assertEqual(['60'], limited[2]['retry-after'])
+        self.clock.advance(60)
+        ok = self.write(made, morsel.value, 'forget', {'operation_id': 'op-forget-retry'}, csrf=csrf)
+        self.assertEqual(200, ok[0], ok[1])
+        self.assertTrue(ok[1]['forgotten'])
+
+    def test_the_prunable_cap_counts_ended_links_but_exempts_the_incomplete_receipt(self):
+        from http_auth import token_hash
+        incomplete = self.create(label='Incomplete old receipt', check_code=False)
+        self.start(incomplete)
+        complete_old = self.create(label='Complete old receipt', check_code=False)
+        self.start(complete_old)
+        old_iso = now_iso(self.clock() - 95 * 86400)
+        with self.store.lock:
+            inc_rec = self.record(incomplete)
+            inc_rec.update(state='finished', finished_at=old_iso, bound_session_hash=None,
+                           bound_csrf=None, bind_nonce_hash=None, bind_nonce_until=None,
+                           confirmed_summary_sequence=1, confirmed_drafts_digest='0' * 64,
+                           items_complete_at=None)
+            interview_links.check_record(inc_rec)
+            done_rec = self.record(complete_old)
+            done_rec.update(state='finished', finished_at=old_iso, bound_session_hash=None,
+                            bound_csrf=None, bind_nonce_hash=None, bind_nonce_until=None,
+                            confirmed_summary_sequence=1, confirmed_drafts_digest='0' * 64,
+                            items_complete_at=old_iso)
+            interview_links.check_record(done_rec)
+            # Plant 505 recent revoked links (within 90 days) so ONLY the 500 cap prunes the oldest 5 (kills M38).
+            base_rec = copy.deepcopy(inc_rec)
+            base_rec.update(state='revoked', finished_at=None, confirmed_summary_sequence=None,
+                            confirmed_drafts_digest=None, items_complete_at=None,
+                            revoked_by=self.ids['cora'])
+            planted = []
+            for idx in range(interview_links.ENDED_KEEP_LIMIT + 5):
+                rec = copy.deepcopy(base_rec)
+                rec['id'] = 'il-%012x' % (idx + 1)
+                rec['revoked_at'] = now_iso(self.clock() - 1000 + idx)
+                digest = token_hash('planted-token-%04d' % idx)
+                self.service.state['interview_links'][digest] = rec
+                planted.append((digest, rec['id']))
+            self.store.save()
+        # Trigger pruning via a fresh create.
+        self.create(label='Prune trigger', check_code=False)
+        kept = self.service.state['interview_links']
+        # Incomplete receipt older than 90 days MUST be spared (kills M36).
+        self.assertIn(token_hash(incomplete['token']), kept)
+        # Complete receipt older than 90 days MUST be pruned.
+        self.assertNotIn(token_hash(complete_old['token']), kept)
+        # Of the 505 recent revoked links, exactly ENDED_KEEP_LIMIT (500) newest remain (kills M38).
+        kept_planted = [digest for digest, _ in planted if digest in kept]
+        self.assertEqual(interview_links.ENDED_KEEP_LIMIT, len(kept_planted))
+        for old_digest, _ in planted[:5]:
+            self.assertNotIn(old_digest, kept)
+
+    def test_restore_and_rollback_revoke_credentials_in_document_and_audit_link_revocations(self):
+        # Kills M18, M62, M65: assert actual credential mutation in document and interviews.revoked audit lines.
+        made = self.create(label='Audit restore link', check_code=False)
+        self.start(made)
+        flagged = 'agent_' + 'a' * 16
+        stray_cred = 'cred_' + 'a' * 16
+        fenced_cred = 'cred_' + 'b' * 16
+        rooms_cred = 'cred_' + 'c' * 16
+        self.record(made)['interviewer_credential_id'] = fenced_cred
+        document = copy.deepcopy(self.service.state)
+        document['agents'][flagged] = {'interviews': True, 'enabled': True, 'projects': ['north']}
+        document['credentials'][stray_cred] = {'agent_id': flagged, 'revoked': False}
+        document['fenced_credentials'] = {
+            fenced_cred: {'scopes': ['interview'], 'interview_id': made['interview']['id'], 'revoked': False},
+            rooms_cred: {'scopes': ['rooms'], 'interview_id': None, 'revoked': False},
+        }
+        # M18: prepare_downgrade actually sets revoked=True on the flagged agent's ordinary credential.
+        down_doc = copy.deepcopy(document)
+        down_res = interview_links.prepare_downgrade(down_doc)
+        self.assertEqual([stray_cred], down_res['credentials'])
+        self.assertIs(down_doc['credentials'][stray_cred]['revoked'], True)
+        # M62 + M65: restore actually sets revoked=True on fenced interview credential AND writes audit line.
+        audit_before = len(document.get('audit', []))
+        res = interview_links.revoke_unfinished(document, now=self.clock())
+        self.assertEqual([made['link']['id']], res['links'])
+        self.assertEqual([fenced_cred], res['credentials'])
+        self.assertIs(document['fenced_credentials'][fenced_cred]['revoked'], True)
+        self.assertIs(document['fenced_credentials'][rooms_cred]['revoked'], False)
+        added = [ev for ev in document['audit'][audit_before:] if ev.get('action') == 'interviews.revoked']
+        self.assertEqual(1, len(added))
+        self.assertIn(made['link']['id'], added[0]['reason'])
+        self.assertIn(interview_links.RESTORE, added[0]['reason'])
+        # M18 on rollback revoke-unfinished too: ordinary credential revoked=True in document.
+        roll_doc = copy.deepcopy(self.service.state)
+        roll_doc['agents'][flagged] = {'interviews': True, 'enabled': True, 'projects': ['north']}
+        roll_doc['credentials'][stray_cred] = {'agent_id': flagged, 'revoked': False}
+        roll_res = interview_links.revoke_unfinished(roll_doc, now=self.clock(), reason=interview_links.ROLLBACK)
+        self.assertIn(stray_cred, roll_res['credentials'])
+        self.assertIs(roll_doc['credentials'][stray_cred]['revoked'], True)
+
+    def test_rollback_revoke_unfinished_requires_exact_reason(self):
+        # Kills M44: omitting or mistyping --reason refuses without modifying the state file.
+        made = self.create(label='Reason guard', check_code=False)
+        self.start(made)
+        before = self.state_path.read_bytes()
+        for bad_reason in (None, '', 'rollback', 'wrong reason'):
+            with self.subTest(reason=bad_reason):
+                with self.assertRaisesRegex(ValueError, 'upgrade after rollback'):
+                    admin.interview_link_maintenance(self.tmp, str(self.state_path), 'revoke-unfinished',
+                                                     reason=bad_reason)
+        self.assertEqual(before, self.state_path.read_bytes())
+
+    @unittest.skipUnless(os.name == 'posix', 'The stopped-office lock needs POSIX fcntl')
+    def test_rollback_commands_refuse_when_office_lock_is_held(self):
+        # Kills M43: an actually held office-service.lock refuses both rollback commands without writing.
+        import fcntl
+        made = self.create(label='Lock guard', check_code=False)
+        self.start(made)
+        before = self.state_path.read_bytes()
+        lock_fd = os.open(str(self.tmp / 'office-service.lock'), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with patch.object(admin, 'http_service_processes', return_value=[]):
+                with self.assertRaisesRegex(ValueError, 'Stop the service first'):
+                    admin.interview_link_maintenance(self.tmp, str(self.state_path), 'prepare-downgrade')
+                with self.assertRaisesRegex(ValueError, 'Stop the service first'):
+                    admin.interview_link_maintenance(self.tmp, str(self.state_path), 'revoke-unfinished',
+                                                     reason='upgrade after rollback')
+        finally:
+            os.close(lock_fd)
+        self.assertEqual(before, self.state_path.read_bytes())
+
+
+class OlderKitInterviewTests(GuestCase):
+    """Section 7 rollback boundary against a real previous-release checkout when configured."""
+
+    def test_older_kit_preserves_interview_links_and_ignores_interviews_folder(self):
+        import subprocess
+        import sys
+        previous = os.environ.get('ORCHESTRA_INTERVIEWS_PREVIOUS_KIT') or os.environ.get('ORCHESTRA_POINTER_PREVIOUS_KIT')
+        if not previous:
+            self.skipTest('set ORCHESTRA_INTERVIEWS_PREVIOUS_KIT to an isolated pre-interviews checkout')
+        made = self.create(label='Old kit check', check_code=False)
+        self.start(made)
+        links_before = copy.deepcopy(self.service.state['interview_links'])
+        folder_before = sorted(str(p.relative_to(self.files_root / 'north' / '.interviews'))
+                               for p in (self.files_root / 'north' / '.interviews').rglob('*'))
+        probe = (
+            'import json, sys\n'
+            'from pathlib import Path\n'
+            'sys.path.insert(0, sys.argv[1])\n'
+            'import http_auth, rooms\n'
+            'store = http_auth.Store(Path(sys.argv[2]))\n'
+            'assert store.state["schema_version"] == 1\n'
+            'assert "interview_links" in store.state\n'
+            'store.save()\n'
+            'proj = Path(sys.argv[3])\n'
+            'assert rooms.list_rooms(proj) == []\n'
+            'assert rooms.backup_record(proj) is None\n'
+        )
+        done = subprocess.run([sys.executable, '-c', probe, previous,
+                               str(self.state_path), str(self.files_root / 'north')],
+                              capture_output=True, text=True, timeout=60)
+        self.assertEqual(0, done.returncode, done.stderr)
+        reloaded = record_json.loads(self.state_path.read_text(encoding='utf-8'))
+        self.assertEqual(1, reloaded['schema_version'])
+        self.assertEqual(links_before, reloaded['interview_links'])
+        folder_after = sorted(str(p.relative_to(self.files_root / 'north' / '.interviews'))
+                              for p in (self.files_root / 'north' / '.interviews').rglob('*'))
+        self.assertEqual(folder_before, folder_after)
+
+
 if __name__ == '__main__':
     unittest.main()

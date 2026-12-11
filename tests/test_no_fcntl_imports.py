@@ -193,6 +193,82 @@ class NoFcntlImportTests(unittest.TestCase):
     def test_http_service_imports_without_fcntl(self):
         self.assert_imports_without_fcntl('http_service')
 
+    def test_interview_modules_collect_without_fcntl_and_only_the_host_cases_skip(self):
+        source = BLOCK + '''
+import importlib
+import json
+import os
+import pathlib
+import sys
+import unittest
+from pathlib import Path
+
+kit = Path.cwd()
+sys.path.insert(0, str(kit))
+sys.path.insert(0, str(kit / "tests"))
+
+import interview_links
+import interview_store
+
+modules = [
+    "test_interview_links_records",
+    "test_interview_store",
+    "test_interview_links_member",
+    "test_interview_links_guest",
+    "test_interview_links_step4",
+    "test_interview_links_step5",
+    "test_web_interview_guest",
+]
+
+if os.name == "posix":
+    pathlib.WindowsPath = pathlib.PosixPath
+os.name = "nt"
+loader = unittest.TestLoader()
+counts = {}
+skipped = []
+
+def walk(suite):
+    for item in suite:
+        if isinstance(item, unittest.TestSuite):
+            yield from walk(item)
+        else:
+            yield item
+
+for name in modules:
+    mod = importlib.import_module(name)
+    cases = list(walk(loader.loadTestsFromModule(mod)))
+    counts[name] = len(cases)
+    for case in cases:
+        method = getattr(case, case._testMethodName)
+        if getattr(case.__class__, "__unittest_skip__", False) or getattr(method, "__unittest_skip__", False):
+            skipped.append("%s.%s.%s" % (name, case.__class__.__name__, case._testMethodName))
+
+print(json.dumps({"counts": counts, "skipped": sorted(skipped)}))
+'''
+        result = parse_result('interview collection without fcntl', run_source('interview collection', source))
+        counts = result['counts']
+        for name in ('test_interview_links_records', 'test_interview_store', 'test_interview_links_member',
+                     'test_interview_links_guest', 'test_interview_links_step4', 'test_interview_links_step5',
+                     'test_web_interview_guest'):
+            self.assertGreater(counts.get(name, 0), 0, (name, counts))
+        # No interview module may be blanket-skipped on Windows; only the POSIX host/lock cases skip.
+        skipped = set(result['skipped'])
+        self.assertIn(
+            'test_interview_links_guest.OfficeSettingsTests.'
+            'test_the_office_configuration_reads_and_forwards_the_public_origin_and_the_session_life',
+            skipped)
+        self.assertIn(
+            'test_interview_links_guest.OfficeSettingsTests.'
+            'test_the_office_configuration_refuses_what_the_flags_refuse',
+            skipped)
+        self.assertIn(
+            'test_interview_links_step4.StepFourTests.'
+            'test_rollback_commands_hold_stopped_office_guard_and_report_revocations',
+            skipped)
+        for name, total in counts.items():
+            mod_skips = sum(1 for item in skipped if item.startswith(name + '.'))
+            self.assertLess(mod_skips, total, (name, mod_skips, total))
+
 
 class NoFcntlObserveTests(unittest.TestCase):
     """With fcntl unavailable the log is UNAVAILABLE, not broken.
