@@ -1966,13 +1966,6 @@ def guest_request(service, link_id, cookie_token, action, payload, *, secure, en
     limits = traffic_limits(limits)
     with _guest_post_lock(service, link_id, cookie_token, action, enabled, csrf, folder_of), service.store.lock:
         record, held = _bound_guest(service, link_id, cookie_token)
-        # The nonce is used up by the first request the session's token authenticates (1.3): one
-        # narrowing, and none after it.
-        if record['bind_nonce_hash'] is not None:
-            record['bind_nonce_hash'] = None
-            record['bind_nonce_until'] = None
-            check_record(record)
-            _narrowing(service)
         decision = interview_decision(service, record['project'], record, enabled=enabled, unusable=unusable,
                                       request_id=request_id)
         if decision == 'suspended':
@@ -1987,6 +1980,12 @@ def guest_request(service, link_id, cookie_token, action, payload, *, secure, en
             raise HttpError(410, 'guest_session_expired', SESSION_ENDED % _ask(service, record))
         if action == 'me':
             _take_slots(service, (('guest-read', link_id, held), limits['read_interval_seconds'], 1))
+            # The nonce is used up only once the session is open, unexpired and accepted (G4, G19).
+            if record['bind_nonce_hash'] is not None:
+                record['bind_nonce_hash'] = None
+                record['bind_nonce_until'] = None
+                check_record(record)
+                _narrowing(service)
             return 200, _me(record, interview, _lines(folder, record)), False
         if not guest_csrf_ok(csrf, record):
             raise HttpError(403, 'guest_csrf_refused', CSRF_REFUSED)
@@ -2012,6 +2011,12 @@ def guest_request(service, link_id, cookie_token, action, payload, *, secure, en
             check_record(record)
             _narrowing(service)
             return 200, {'link': record['id'], 'state': 'bound', 'forgotten': True}, True
+        # Non-forget write after decision, open interview, expiry and CSRF all passed: spend the bind nonce.
+        if record['bind_nonce_hash'] is not None:
+            record['bind_nonce_hash'] = None
+            record['bind_nonce_until'] = None
+            check_record(record)
+            _narrowing(service)
         if action == 'pause' and _paused(lines):
             # Already paused: no line, and the idle limit is not refreshed (G15).
             return 200, {'line': None, 'paused': True, 'replayed': False}, False

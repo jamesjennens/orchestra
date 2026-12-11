@@ -1283,6 +1283,52 @@ class WritesTests(GuestCase):
         self.assertEqual([], self.denied())
         self.assertEqual([], self.audit('interviews.revoked'))
 
+    def test_m2_p2a_switch_off_refusal_writes_nothing_and_keeps_bind_nonce(self):
+        made = self.create(check_code=False)
+        nonce = self.nonce()
+        _answer, morsel, _headers = self.start(made, nonce=nonce)
+        self.backend.interview_links_enabled = False
+        with self.counting() as writes:
+            self.assertRefused(self.me(made, morsel.value), 403, 'interview_links_disabled')
+        self.assertEqual(0, len(writes))
+        self.assertIsNotNone(self.record(made)['bind_nonce_hash'])
+        self.backend.interview_links_enabled = True
+        status, retried, _headers = self.guest('POST', '/v1/interview/bind', self.bind_body(made, nonce=nonce))
+        self.assertEqual(200, status, retried)
+
+    def test_m2_p2b_bad_csrf_refusal_writes_nothing_and_keeps_bind_nonce(self):
+        made = self.create(check_code=False)
+        nonce = self.nonce()
+        _answer, morsel, _headers = self.start(made, nonce=nonce)
+        with self.counting() as writes:
+            self.assertRefused(
+                self.write(made, morsel.value, 'answer', {'text': 'hello', 'operation_id': 'op-bad-csrf'},
+                           csrf='wrong-' + 'x' * 30),
+                403, 'guest_csrf_refused')
+        self.assertEqual(0, len(writes))
+        self.assertIsNotNone(self.record(made)['bind_nonce_hash'])
+        status, retried, _headers = self.guest('POST', '/v1/interview/bind', self.bind_body(made, nonce=nonce))
+        self.assertEqual(200, status, retried)
+
+    def test_m2_p2c_expired_or_closed_refusal_writes_nothing_and_keeps_bind_nonce(self):
+        made = self.create(check_code=False)
+        made2 = self.create(check_code=False, label='Closed desk')
+        nonce = self.nonce()
+        _answer, morsel, _headers = self.start(made, nonce=nonce)
+        nonce2 = self.nonce()
+        _answer2, morsel2, _headers2 = self.start(made2, nonce=nonce2)
+        interview_store.close(self.files_root / 'north', made2['interview']['id'])
+        with self.counting() as writes:
+            self.assertRefused(self.me(made2, morsel2.value), 410, 'interview_closed')
+        self.assertEqual(0, len(writes))
+        self.assertIsNotNone(self.record(made2)['bind_nonce_hash'])
+
+        self.clock.advance(25 * HOUR)
+        with self.counting() as writes:
+            self.assertRefused(self.me(made, morsel.value), 410, 'guest_session_expired')
+        self.assertEqual(0, len(writes))
+        self.assertIsNotNone(self.record(made)['bind_nonce_hash'])
+
 
 class CsrfTests(GuestCase):
     def test_g20_the_csrf_value_is_each_links_own_and_a_refusal_or_a_closed_link_returns_nothing(self):
