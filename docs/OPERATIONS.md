@@ -418,7 +418,17 @@ with the mark-capable kit and honor the renamed-destination warning above.
 ### Interview links and web-state rollback
 
 Interview links are off unless `interview_links_enabled` is `true` in
-`deployment.private.json`. An optional `interview_rate_limits` object changes
+`deployment.private.json`. Binding a link also requires HTTPS (TLS) and a
+configured HTTPS public origin (`public_origin` in the private office JSON,
+forwarded as `--public-origin` to `http_service.py`): without both, the
+inviter's Interviews page reports the missing prerequisite and every guest bind
+is refused (`503` without `public_origin`, `403` over plain HTTP). Guest
+session lifetimes are configured in the same private office JSON (or web
+service flags): `interview_session_idle_minutes` /
+`--interview-session-idle-minutes` (60 to 4320 whole minutes, default 1440 =
+24 hours) and `interview_session_absolute_hours` /
+`--interview-session-absolute-hours` (24 to 336 whole hours, default 168 =
+7 days; never shorter than the idle limit). An optional `interview_rate_limits` object changes
 the guest traffic budgets. Its keys and defaults are `misses` (30),
 `miss_window_seconds` (900), `miss_interval_seconds` (10),
 `view_interval_seconds` (3), `views_per_hour` (60), `read_interval_seconds`

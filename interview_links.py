@@ -902,7 +902,7 @@ def create(service, principal, project_id, folder, payload, *, enabled, usable=N
         return shown, _answer(service, interview, record, token, code, shown=False)
 
 
-def list_for(service, principal, project_id, folder, *, enabled):
+def list_for(service, principal, project_id, folder, *, enabled, secure=None):
     """The project's interviews the caller may read, newest first, and what the panel needs to know.
 
     Open while the switch is off (``off_sentence`` says so): a coordinator or owner lists every
@@ -942,8 +942,18 @@ def list_for(service, principal, project_id, folder, *, enabled):
     # Newest first: by the interview's newest link, then by the interview's own time; an interview
     # without any link record is older than every interview that has one.
     items.sort(key=lambda view: (newest.get(view['id'], -1), view['created_at']), reverse=True)
+    not_ready_sentence = None
+    bind_ready = False
+    if enabled is True:
+        if expected_public_origin(service) is None:
+            not_ready_sentence = NO_PUBLIC_ORIGIN
+        elif secure is False:
+            not_ready_sentence = HTTPS_REQUIRED
+        else:
+            bind_ready = True
     return {
         'enabled': enabled is True, 'off_sentence': None if enabled is True else INTERVIEW_LINKS_OFF,
+        'bind_ready': bind_ready, 'not_ready_sentence': not_ready_sentence,
         'items': items, 'damaged': damaged if may_invite else [], 'may_invite': may_invite,
         'check_code_default': CHECK_CODE_DEFAULT,
         'default_ttl_hours': DEFAULT_TTL_HOURS, 'min_ttl_hours': MIN_TTL_HOURS,

@@ -4437,6 +4437,9 @@ takes the two settings `office_service.py` forwards as those flags:
 | --- | --- | --- | --- | --- |
 | idle window | `--session-idle-minutes MINUTES` | `"session_idle_minutes": N` | 5 to 1440 whole minutes (5 minutes to 24 hours) | 30 |
 | absolute limit | `--session-absolute-hours HOURS` | `"session_absolute_hours": N` | 1 to 168 whole hours (1 hour to 7 days) | 12 |
+| interview public origin | `--public-origin ORIGIN` | `"public_origin": "https://host[:port]"` | HTTPS origin only, no path/query/fragment (required with HTTPS before interview links can bind) | unset |
+| interview guest idle window | `--interview-session-idle-minutes MINUTES` | `"interview_session_idle_minutes": N` | 60 to 4320 whole minutes (1 to 72 hours) | 1440 |
+| interview guest absolute limit | `--interview-session-absolute-hours HOURS` | `"interview_session_absolute_hours": N` | 24 to 336 whole hours (1 to 14 days; `>=` idle) | 168 |
 
 The absolute limit must not be shorter than the idle window. A value outside its bounds, a
 value that is not a whole number, and an absolute limit shorter than the idle window are

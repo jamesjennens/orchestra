@@ -1742,6 +1742,29 @@ class ServiceSettingsTests(GuestCase):
         self.assertIn('https://host:port', help_text)
         self.assertIn('Origin header', help_text)
 
+    def test_f_should4_member_list_names_missing_public_origin_or_https_prerequisite(self):
+        # Without public_origin configured, the inviter's list reports bind_ready=False and names --public-origin.
+        self.service.public_origin = None
+        status, listed, _ = self.guest('GET', '/v1/projects/north/interviews',
+                                       extra={'Cookie': 'orchestra_session=' + self.cora})
+        self.assertEqual(200, status, listed)
+        self.assertIs(listed['bind_ready'], False)
+        self.assertEqual(interview_links.NO_PUBLIC_ORIGIN, listed['not_ready_sentence'])
+        self.assertIn('--public-origin', listed['not_ready_sentence'])
+        # With public_origin set but over plain HTTP, it names HTTPS.
+        self.service.public_origin = ORIGIN
+        status, plain_listed, _ = self.guest('GET', '/v1/projects/north/interviews', secure=False,
+                                             extra={'Cookie': 'orchestra_session=' + self.cora})
+        self.assertEqual(200, status, plain_listed)
+        self.assertIs(plain_listed['bind_ready'], False)
+        self.assertEqual(interview_links.HTTPS_REQUIRED, plain_listed['not_ready_sentence'])
+        # With both public_origin and HTTPS, bind_ready=True and not_ready_sentence is None.
+        status, ready_listed, _ = self.guest('GET', '/v1/projects/north/interviews',
+                                             extra={'Cookie': 'orchestra_session=' + self.cora})
+        self.assertEqual(200, status, ready_listed)
+        self.assertIs(ready_listed['bind_ready'], True)
+        self.assertIsNone(ready_listed['not_ready_sentence'])
+
 
 @unittest.skipUnless(os.name == 'posix', 'The office supervisor imports POSIX fcntl')
 class OfficeSettingsTests(GuestCase):

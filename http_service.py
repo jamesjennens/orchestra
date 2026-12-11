@@ -10631,7 +10631,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         self._project(ctx, CAP_READ)
         folder = self._interviews_project(ctx)
         return 200, interview_links.list_for(self.service, ctx.principal, ctx.params['pid'], folder,
-                                             enabled=self._interview_links_enabled())
+                                             enabled=self._interview_links_enabled(), secure=ctx.secure)
 
     @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/interviews')
     def interviews_create(self, ctx):

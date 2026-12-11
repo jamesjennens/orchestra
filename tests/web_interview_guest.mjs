@@ -98,6 +98,25 @@ async function type(root, text) {
   assert.deepEqual([...localStorage.entries], []);
 }
 
+if (scenario === 'member-not-ready') {
+  const { list } = await import(new URL('./views/interviews.js', appFile));
+  const ctx = {
+    projects: [{ id: 'north', archived: false }],
+    href: (value) => '#' + value,
+    api: {
+      interviews: async () => ({
+        enabled: true, off_sentence: null, bind_ready: false,
+        not_ready_sentence: 'Interview links are not ready on this installation: the operator starts the service with its public origin (--public-origin) first.',
+        may_invite: true, check_code_default: true, default_ttl_hours: 72, min_ttl_hours: 1, max_ttl_hours: 168,
+        items: [],
+      }),
+    },
+  };
+  const page = await list(ctx, { pid: 'north' });
+  assert.match(page.textContent, /--public-origin/);
+  process.exit(0);
+}
+
 if (scenario === 'member-finished-binding') {
   const { detail } = await import(new URL('./views/interviews.js', appFile));
   const actions = [];

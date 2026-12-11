@@ -36,6 +36,9 @@ class InterviewGuestPageTests(unittest.TestCase):
     def test_g12_the_inviter_can_confirm_after_the_guest_finished(self):
         self.run_page('member-finished-binding')
 
+    def test_f_should4_inviter_page_shows_not_ready_prerequisite_banner(self):
+        self.run_page('member-not-ready')
+
 
 if __name__ == '__main__':
     unittest.main()

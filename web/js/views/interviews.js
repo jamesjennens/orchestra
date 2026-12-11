@@ -85,6 +85,7 @@ export async function list(ctx, { pid }) {
 
   return h('div', { class: 'stack' }, h('h1', { tabindex: '-1' }, 'Interviews'),
     data.off_sentence ? h('p', { class: 'banner' }, data.off_sentence) : null,
+    data.not_ready_sentence ? h('p', { class: 'banner' }, data.not_ready_sentence) : null,
     actions, rows);
 }
 
