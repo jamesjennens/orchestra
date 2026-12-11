@@ -1739,7 +1739,7 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
             independent_approval=False,coordinator_writes=False,owners=None,verified_web_authority=False,
             lanes_scope='all',provenance_writes=True,identity_names=None,comment_authority=None,
             authority_state=None,git_observation=None,standards_context=None,rows=None,attention_service=False,
-            attention_now=None,waiting_now=None):
+            attention_now=None,waiting_now=None,ci_gate=None):
     """``independent_approval``, ``coordinator_writes`` and ``owners`` are the slices
     6 and 7 settings and the project's actor -> principal map (kittrial-5bb.197),
     supplied by the endpoint; all default OFF/absent, so nothing changes for an
@@ -1885,7 +1885,8 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
     if len(args)!=2 or not args[1].startswith('@attachment:'):raise ValueError('A JSON file attachment is required')
     item=attachments.get(args[1].partition(':')[2],{})
     if not isinstance(item,dict) or item.get('flag') not in ('--file','-f') or not isinstance(item.get('text'),str):raise ValueError('Invalid attachment')
-    payload=record_json.loads(item['text'])
+    from export_requirements import _unique
+    payload=record_json.loads(item['text'],object_pairs_hook=_unique)
     if not isinstance(payload,dict) or payload.get('task')!=task:raise ValueError('Payload task mismatch')
     if action=='handoff':
         from handoff import execute as handoff
@@ -1902,6 +1903,9 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
     rows=host_snapshot(rows, run=run, project=path)
     import review_standards
     cleaned_payload,std_extracted=review_standards.strip_standards_fields(payload)
+    # kittrial-5bb.680 (G2): missing/None ci_gate fails closed on approve; never means 'off'.
+    if cleaned_payload.get('operation')=='approve' and ci_gate is None:
+        raise ValueError('approve refused: project CI gate configuration was not supplied; a missing gate fails closed')
     std_store=review_standards.HostStandardsStore(path,path.name,shared_loader=review_standards.host_shared_loader_for(path))
     reg_status,_,_=std_store.inspect_register_raw()
     if reg_status=='none':
@@ -1915,7 +1919,7 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                       review_writes=review_writes, independent_approval=independent_approval,
                       coordinator_writes=coordinator_writes, owners=owners, verified_web_authority=verified_web_authority,
                       verifiers=verifiers, identity_names=identity_names,
-                      move_coordinator=comment_authority)
+                      move_coordinator=comment_authority, ci_gate=ci_gate)
         if cleaned_payload.get('operation')=='request-changes':
             # Retry repairs a label update interrupted after the durable review comment.
             run(['update',task,'--remove-label','review-ready','--json'])
@@ -2001,7 +2005,7 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                       review_writes=review_writes, independent_approval=independent_approval,
                       coordinator_writes=coordinator_writes, owners=owners, verified_web_authority=verified_web_authority,
                       verifiers=verifiers, identity_names=identity_names,
-                      move_coordinator=comment_authority)
+                      move_coordinator=comment_authority, ci_gate=ci_gate)
         if reg_status=='active' and result.get('comment_id'):
             review_standards.record_contribution_pin(
                 std_store,result['comment_id'],cleaned_payload['commit'],
@@ -2055,7 +2059,7 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                       review_writes=review_writes, independent_approval=independent_approval,
                       coordinator_writes=coordinator_writes, owners=owners, verified_web_authority=verified_web_authority,
                       verifiers=verifiers, identity_names=identity_names,
-                      move_coordinator=comment_authority)
+                      move_coordinator=comment_authority, ci_gate=ci_gate)
         run(['update',task,'--remove-label','review-ready','--json'])
         return result
 
@@ -2116,7 +2120,7 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                           review_writes=review_writes, independent_approval=independent_approval,
                           coordinator_writes=coordinator_writes, owners=owners, verified_web_authority=verified_web_authority,
                           verifiers=verifiers, identity_names=identity_names,
-                          move_coordinator=comment_authority)
+                          move_coordinator=comment_authority, ci_gate=ci_gate)
         except BaseException:
             if staged_signoff is not None:
                 review_standards._safe_unlink(
@@ -2149,7 +2153,7 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                   review_writes=review_writes, independent_approval=independent_approval,
                   coordinator_writes=coordinator_writes, owners=owners, verified_web_authority=verified_web_authority,
                   verifiers=verifiers, identity_names=identity_names,
-                  move_coordinator=comment_authority)
+                  move_coordinator=comment_authority, ci_gate=ci_gate)
     if op=='request-changes':
         # Retry repairs a label update interrupted after the durable review comment.
         run(['update',task,'--remove-label','review-ready','--json'])

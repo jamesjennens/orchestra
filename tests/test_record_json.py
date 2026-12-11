@@ -230,7 +230,7 @@ class NoUnguardedParseTests(unittest.TestCase):
     GUARDED_ONLY = ('artifacts.py', 'capability_records.py', 'capability_verification.py', 'context_find.py', 'feedback.py', 'guidance.py',
                     'keyed_entries.py', 'project_creation.py', 'recovery.py', 'requirement_baseline_records.py',
                     'requirement_baselines.py', 'reserved_comments.py', 'review_standards.py', 'rooms.py', 'task_assignment.py',
-                    'decision_attest.py', 'delegations.py', 'host_notes.py', 'owner_ledger.py', 'work.py')
+                    'decision_attest.py', 'delegations.py', 'host_notes.py', 'lookup.py', 'lookup_metrics.py', 'owner_ledger.py', 'work.py')
 
     def bare(self, path):
         return len(re.findall(r'(?<![A-Za-z_.])json\.loads\(', path.read_text(encoding='utf-8')))
@@ -290,7 +290,9 @@ class NoUnguardedParseTests(unittest.TestCase):
             # The seventeenth (kittrial-5bb.500 r2), which read the LIVE state to name what the restore changes, now
             # reads it through http_authority.load_state_document, the one loader the service and the endpoint share
             # (kittrial-5bb.607 r2, condition 5); an unreadable one (RecursionError included) is still said so.
-            'admin.py': 16,
+            # The next (kittrial-5bb.680) reads per-project `.ci-gate.json` with duplicate-key
+            # rejection so a malformed or deeply nested gate file fails closed as damaged.
+            'admin.py': 17,
             'context_find.py': 1,  # bounded, duplicate-field-refusing continuation token
             # D2: bounded native history, review VOID and preserved target payload.
             'lifecycle_audit.py': 3,
@@ -338,6 +340,8 @@ class NoUnguardedParseTests(unittest.TestCase):
             # and listener.socket (stale Unix socket cleanup) through the guard.
             'office_dolt.py': 1,
             'owner_ledger.py': 1,  # durable routing lists and operation outcomes
+            'lookup.py': 2,  # signed lookup cursor and transported CLI query file
+            'lookup_metrics.py': 1,  # durable project metrics ledger and CLI JSON payload
             'task_files.py': 9,
             # kittrial-5bb.592 r5: the JSON-typed columns of the Agents page's direct read (metadata), one by one.
             'agent_page_direct.py': 1,

@@ -124,7 +124,7 @@ def chain(task, commit=COMMIT_1, sha256=SHA_1, base=BASE, kind='bundle', approve
     def send(p, actor):
         holder['actor'] = actor
         return w.execute(rows, task, actor, p, run, operators=list(operators),
-                         verifiers=list(verifiers), review_writes=True)
+                         verifiers=list(verifiers), review_writes=True, ci_gate={'mode': 'off'})
 
     delivery = (dict(kind='remote', remote='ssh://git.example/project', branch='contrib/x')
                 if kind == 'remote' else
@@ -197,7 +197,7 @@ class Harness(unittest.TestCase):
         self.actor = actor
         return w.execute(self.rows, TASK, actor, p, self.run_native, operators=list(operators),
                          verifiers=list(verifiers), review_writes=review_writes,
-                         verified_web_authority=verified_web_authority, owners=owners)
+                         verified_web_authority=verified_web_authority, owners=owners, ci_gate={'mode': 'off'})
 
     def review_count(self):
         return len([c for c in self.issue['comments'] if c['text'].startswith(w.PREFIX)])
