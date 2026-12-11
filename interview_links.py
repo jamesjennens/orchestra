@@ -681,6 +681,15 @@ def _file_link(service, principal, project_id, label, interview_id, *, ttl_hours
     return record, token, code
 
 
+def _bound_session_expired_absolute(service, record, moment=None):
+    """Whether a bound link's guest session has passed its absolute life on either clock."""
+    if record.get('state') != 'bound':
+        return False
+    moment = service._expiry_now() if moment is None else moment
+    return service._expired(moment, expires_at=record['bound_issued_at'] + record['bound_ttl'],
+                            issued_raw=record['bound_issued_raw'], lifetime=record['bound_ttl'])
+
+
 def _prune_links(service, *, change=None):
     """Prune old ended links without opening an interview or discarding an incomplete receipt."""
     ended = []
@@ -694,6 +703,8 @@ def _prune_links(service, *, change=None):
             age_from = datetime.fromisoformat(stamp.replace('Z', '+00:00')).timestamp()
         elif state == 'expired':
             age_from = min(raw, record['issued_raw'] + record['ttl'])
+        elif state == 'bound' and _bound_session_expired_absolute(service, record, moment):
+            age_from = min(raw, record['bound_issued_raw'] + record['bound_ttl'])
         else:
             continue
         ended.append((age_from, digest))
@@ -964,7 +975,25 @@ def list_for(service, principal, project_id, folder, *, enabled, secure=None):
     }
 
 
-def _notices(service, record, enabled, interview=None, lines=()):
+def _restarted_interviews(folder):
+    """Interview ids in ``folder`` that have already been superseded by a 'Start again' interview."""
+    restarted = set()
+    try:
+        ids = interview_store.list_ids(folder)
+    except interview_store.Refusal:
+        return restarted
+    for interview_id in ids:
+        try:
+            meta = interview_store.read_interview(folder, interview_id)
+        except interview_store.Refusal:
+            continue
+        origin = meta.get('reissued_from')
+        if isinstance(origin, str):
+            restarted.add(origin)
+    return restarted
+
+
+def _notices(service, record, enabled, interview=None, lines=(), *, restarted=False):
     """Notices carry identifiers and a display sentence, for the inviter only."""
     label = record['label']
     link = record['id']
@@ -976,6 +1005,8 @@ def _notices(service, record, enabled, interview=None, lines=()):
     cause = record['revoked_by']
     state = status(service, record)
     if state != 'finished' and interview is not None and interview['state'] == 'closed':
+        if restarted:
+            return []
         return [notice('not_them', '%s’s interview was closed because the link was used by someone else. '
                        'Start again for %s?' % (label, label))]
     if cause == RESTORE:
@@ -995,16 +1026,17 @@ def _notices(service, record, enabled, interview=None, lines=()):
         return [notice('expired', '%s’s link expired unused.' % label)]
     if state == 'revoked' or (state == 'finished' and record['binding_confirmed_at'] is not None):
         return []
+    if state == 'bound' and _bound_session_expired_absolute(service, record):
+        return []
     if enabled is not True:
         return [notice('suspended', INTERVIEW_LINKS_OFF)]
     if state not in ('bound', 'finished'):
         return []
     output = []
-    browser = (record['bound_from'] or {}).get('browser_family', 'unknown browser')
-    binding = '%s’s link was used at %s (%s).' % (label, record['bound_at'], browser)
-    if not record['binding_confirmed_at']:
-        binding += ' Was that them?'
-    output.append(notice('bound', binding, needs_confirmation=record['binding_confirmed_at'] is None))
+    if record['binding_confirmed_at'] is None:
+        browser = (record['bound_from'] or {}).get('browser_family', 'unknown browser')
+        binding = '%s’s link was used at %s (%s). Was that them?' % (label, record['bound_at'], browser)
+        output.append(notice('bound', binding, needs_confirmation=True))
     recent = _traffic_window(service, ('refused-bind', link), service._now(), AUDIT_WINDOW)
     if recent:
         first = now_iso(recent[0])
@@ -1020,28 +1052,59 @@ def _notices(service, record, enabled, interview=None, lines=()):
 
 
 def notices_for(service, principal, folder_of, *, enabled, limit):
-    """The inviter's notices on My work, from projects they can still read."""
+    """The inviter's notices on My work, from projects they can still read.
+
+    Only the newest link of each interview produces notices, so acting on a notice (re-issue,
+    start-again, confirm-binding) clears it, and ended/superseded records avoid disk reads.
+    """
     if principal.via != 'session':
         return []
     with service.store.lock:
         service._refresh_authority(principal)
+        moment = service._expiry_now()
         result = []
+        seen_interviews = set()
+        restarted_by_project = {}
+        special_causes = (RESTORE, ROLLBACK, CHECK_CODE, RECHECK_ARCHIVED, RECHECK_UNUSABLE, RECHECK_INVITER)
         for record in reversed(list(links(service).values())):
+            iv_key = (record['project'], record['interview_id'])
+            if iv_key in seen_interviews:
+                continue
+            seen_interviews.add(iv_key)
             if record['inviter'] != principal.user_id:
+                continue
+            state = status(service, record, moment)
+            cause = record['revoked_by']
+            # Fast-skip links that cannot yield a notice before touching disk.
+            if state == 'pending' and enabled is True:
+                continue
+            if state == 'finished' and record['binding_confirmed_at'] is not None:
+                continue
+            if state == 'bound' and _bound_session_expired_absolute(service, record, moment):
+                continue
+            if state == 'revoked' and cause not in special_causes and record['bound_at'] is None:
                 continue
             try:
                 service._check_authority_locked(principal, record['project'], CAP_READ)
             except HttpError:
                 continue
-            interview, lines = None, ()
-            try:
-                folder = folder_of(record['project'])
-                interview = _meta(folder, record['interview_id'])
-                if record['state'] == 'bound':
-                    lines = _lines(folder, record)
-            except HttpError:
-                pass
-            result.extend(_notices(service, record, enabled, interview, lines))
+            interview, lines, restarted = None, (), False
+            needs_disk = (state == 'bound'
+                          or (state == 'revoked' and record['bound_at'] is not None))
+            if needs_disk:
+                try:
+                    folder = folder_of(record['project'])
+                    interview = _meta(folder, record['interview_id'])
+                    if state == 'bound':
+                        lines = _lines(folder, record)
+                    if interview['state'] == 'closed':
+                        restarted_set = restarted_by_project.get(record['project'])
+                        if restarted_set is None:
+                            restarted_set = restarted_by_project[record['project']] = _restarted_interviews(folder)
+                        restarted = record['interview_id'] in restarted_set
+                except HttpError:
+                    pass
+            result.extend(_notices(service, record, enabled, interview, lines, restarted=restarted))
             if len(result) >= limit:
                 break
         return result[:limit]
@@ -1065,6 +1128,8 @@ def read(service, principal, project_id, folder, interview_id, since, limit, *, 
         except interview_store.Refusal as error:
             raise _refused(error) from None
         moment = service._expiry_now()
+        restarted = (interview['state'] == 'closed'
+                     and interview_id in _restarted_interviews(folder))
         return {
             'interview': interview_view(service, interview, records, moment),
             'lines': lines[since:since + limit],
@@ -1072,7 +1137,7 @@ def read(service, principal, project_id, folder, interview_id, since, limit, *, 
             'last_sequence': interview['last_sequence'],
             'enabled': enabled is True,
             'may_invite': _holds_invite(service, principal, project_id),
-            'notices': _notices(service, matching[0], enabled, interview, lines)
+            'notices': _notices(service, matching[0], enabled, interview, lines, restarted=restarted)
             if matching and matching[0]['inviter'] == principal.user_id else [],
         }
 
@@ -1698,10 +1763,10 @@ def interview_decision(service, project_id, record, *, enabled, unusable=None, r
 
 
 def _open_count(service, project_id, moment):
-    """(Lock held.) The project's open interviews: its links that are bound and not finished (the cap
-    of 1.1 is held where a link binds)."""
+    """(Lock held.) The project's open interviews: its links that are bound and within their session life."""
     return sum(1 for record in links(service).values()
-               if record['project'] == project_id and status(service, record, moment) == 'bound')
+               if record['project'] == project_id and status(service, record, moment) == 'bound'
+               and not _bound_session_expired_absolute(service, record, moment))
 
 
 def _nonce_live(record, nonce, moment):

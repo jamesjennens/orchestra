@@ -362,6 +362,58 @@ class StepFourTests(GuestCase):
         self.assertNotIn(made['token'], json.dumps(work))
         self.assertEqual([], self.call('GET', '/v1/me/work', token=self.cody)[1]['interview_notices'])
 
+    def test_f_should6_my_work_notices_clear_after_action_confirmation_or_session_expiry(self):
+        # 1. Five wrong codes -> notice appears -> re-issue -> notice clears.
+        wrong = self.create(label='Wrong code desk')
+        for step in range(5):
+            bad = str((int(wrong['check_code']) + step + 1) % 1000000).zfill(6)
+            self.guest('POST', '/v1/interview/bind', self.bind_body(wrong, code=bad))
+        notices = self.call('GET', '/v1/me/work', token=self.cora)[1]['interview_notices']
+        self.assertEqual(['check_code'], [n['kind'] for n in notices])
+        self.act('reissue', wrong, expect=201)
+        self.assertEqual([], self.call('GET', '/v1/me/work', token=self.cora)[1]['interview_notices'])
+
+        # 2. Not-them -> notice appears -> start-again -> notice clears from My work and detail.
+        nt = self.create(label='Not them notice desk', check_code=False)
+        self.start(nt)
+        self.act('not-them', nt)
+        notices = self.call('GET', '/v1/me/work', token=self.cora)[1]['interview_notices']
+        self.assertEqual(['not_them'], [n['kind'] for n in notices])
+        self.assertEqual(201, self.call('POST', '/v1/projects/north/interviews/%s/start-again'
+                                        % nt['interview']['id'], {}, token=self.cora)[0])
+        self.assertEqual([], self.call('GET', '/v1/me/work', token=self.cora)[1]['interview_notices'])
+        self.assertEqual([], self.call('GET', '/v1/projects/north/interviews/' + nt['interview']['id'],
+                                       token=self.cora)[1]['notices'])
+
+        # 3. Unconfirmed bound link -> notice appears -> confirm-binding -> 'bound' notice clears.
+        bound = self.create(label='Confirm notice desk', check_code=False)
+        self.start(bound)
+        notices = self.call('GET', '/v1/me/work', token=self.cora)[1]['interview_notices']
+        self.assertEqual(['bound'], [n['kind'] for n in notices])
+        self.act('confirm-binding', bound)
+        self.assertEqual([], self.call('GET', '/v1/me/work', token=self.cora)[1]['interview_notices'])
+
+        # 4. Expired link -> notice appears -> re-issue -> notice clears.
+        exp = self.create(label='Expired notice desk', check_code=False, ttl_hours=1)
+        self.clock.advance(3601)
+        self.cora = self.session('cora', 'cora-password-1')
+        notices = self.call('GET', '/v1/me/work', token=self.cora)[1]['interview_notices']
+        self.assertEqual(['expired'], [n['kind'] for n in notices])
+        self.act('reissue', exp, expect=201)
+        self.assertEqual([], self.call('GET', '/v1/me/work', token=self.cora)[1]['interview_notices'])
+
+        # 5. Bound link past its 7-day absolute life leaves My work and open count.
+        aged = self.create(label='Aged bound desk', check_code=False)
+        self.start(aged)
+        with self.store.lock:
+            self.assertGreaterEqual(interview_links._open_count(self.service, 'north', self.service._expiry_now()), 1)
+        self.clock.advance(8 * 86400)
+        self.cora = self.session('cora', 'cora-password-1')
+        work_after = self.call('GET', '/v1/me/work', token=self.cora)[1]['interview_notices']
+        self.assertEqual([], [n for n in work_after if n['link_id'] == aged['link']['id']])
+        with self.store.lock:
+            self.assertEqual(0, interview_links._open_count(self.service, 'north', self.service._expiry_now()))
+
     @unittest.skipUnless(os.name == 'posix', 'The stopped-office lock needs POSIX fcntl')
     def test_rollback_commands_hold_stopped_office_guard_and_report_revocations(self):
         made = self.create()
