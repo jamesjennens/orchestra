@@ -7811,7 +7811,45 @@ class AuthorityModelR7Tests(unittest.TestCase):
             writer_principal=p5, operators=['host-op'], now='2026-12-09T10:00:00Z',
         )
 
-        # (1) Inter-phase state corruption between Phase 2 and Phase 3 refuses BEFORE running bd update!
+        # (1a) Inter-phase valid board revision change between Phase 2 and Phase 3 MUST refuse concurrent_state_change BEFORE bd update!
+        bd_ran_rev = []
+        orig_eval_r = dispatch_pairing.evaluate_board_activation
+        eval_calls_r = {'n': 0}
+        def _bump_rev_after_phase2(*args, **kwargs):
+            res = orig_eval_r(*args, **kwargs)
+            eval_calls_r['n'] += 1
+            if eval_calls_r['n'] == 1:
+                dispatch_board.lane_set(
+                    area_store, self._sample_local_lane('concurrent-lane', 'conc-act', 'openai'),
+                    caller='host-op', is_pm=True, is_area_coord=True,
+                    writer_principal=p5, operators=['host-op'], now='2026-12-09T10:01:00Z',
+                )
+            return res
+
+        def _fake_subproc_r(cmd, **kw):
+            bd_ran_rev.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, '{"id":"kit-1"}\n', '')
+
+        req_upd = {'project': 'kittrial', 'actor': 'host-op', 'action': 'bd',
+                   'args': ['update', 'kit-1', '--add-label', 'security']}
+        with mock.patch.object(dispatch_pairing, 'evaluate_board_activation', side_effect=_bump_rev_after_phase2), \
+             mock.patch.object(endpoint.subprocess, 'run', side_effect=_fake_subproc_r), \
+             mock.patch.object(endpoint, '_guard_claiming_on_assignment', return_value=None), \
+             mock.patch.object(endpoint, '_guard_named_rows', return_value=[]), \
+             mock.patch.object(endpoint, '_guard_record_anchor_status', return_value=None), \
+             mock.patch.object(endpoint, '_guard_record_anchor_title', return_value=None), \
+             mock.patch.object(endpoint, '_guard_attested_decision', return_value=None), \
+             mock.patch.object(endpoint, '_guard_reserved_labels', return_value=[]), \
+             mock.patch.object(endpoint, '_resolved_bd_assignee', side_effect=lambda r, p, a, argv: (argv, None)), \
+             mock.patch.object(endpoint, 'cached_export_rows', return_value=[], create=True), \
+             mock.patch.object(endpoint.native, 'run', return_value=subprocess.CompletedProcess(['bd'], 0, '', '')):
+            with self.assertRaises(dispatch_pairing.PairingRefusal) as rev_err:
+                endpoint.execute(self.root, req_upd)
+        self.assertEqual(rev_err.exception.code, 'concurrent_state_change',
+                         'C05: Phase 3 must detect inter-phase board revision change before running bd update')
+        self.assertEqual(bd_ran_rev, [], 'C05: native bd update must NOT run when Phase 3 detects revision change')
+
+        # (1b) Inter-phase state corruption between Phase 2 and Phase 3 refuses BEFORE running bd update!
         bd_ran = []
         orig_eval = dispatch_pairing.evaluate_board_activation
         eval_calls = {'n': 0}
@@ -7827,8 +7865,6 @@ class AuthorityModelR7Tests(unittest.TestCase):
             bd_ran.append(cmd)
             return subprocess.CompletedProcess(cmd, 0, '{"id":"kit-1"}\n', '')
 
-        req_upd = {'project': 'kittrial', 'actor': 'host-op', 'action': 'bd',
-                   'args': ['update', 'kit-1', '--add-label', 'security']}
         with mock.patch.object(dispatch_pairing, 'evaluate_board_activation', side_effect=_corrupt_after_phase2), \
              mock.patch.object(endpoint.subprocess, 'run', side_effect=_fake_subproc), \
              mock.patch.object(endpoint, '_guard_claiming_on_assignment', return_value=None), \
@@ -8158,10 +8194,14 @@ class AuthorityModelR7Tests(unittest.TestCase):
         self.assertEqual(def_err.exception.status, 403,
                          'C07/R9: lane_set omitting is_area_coord must fail closed (403)')
 
-        # (2) approve_operator_allowed with empty dispatch_context={} MUST NOT manufacture a host principal!
+        # (2) approve_operator_allowed with empty dispatch_context={} OR None MUST NOT manufacture a host principal!
         self.assertFalse(
             da.approve_operator_allowed('host-op', dispatch_context={}, operators=['host-op']),
             'C07/R9: approve_operator_allowed must fail closed when dispatch_context carries no principal',
+        )
+        self.assertFalse(
+            da.approve_operator_allowed('host-op', dispatch_context=None, operators=['host-op']),
+            'C07/R9: approve_operator_allowed must fail closed by default when dispatch_context is None',
         )
 
         # (3) review_standards.inspect_review_git_prelock with P4 SSH dispatch_context claiming operator name
@@ -8478,27 +8518,43 @@ class AuthorityModelR7Tests(unittest.TestCase):
         self.assertEqual(dctx_w.get('owners'), {'agyneon-actor': 'lane:agyneon'},
                          'C10: canonical web context must load owners map for R12 P3 revalidation')
 
-        # (3) Credential check rejects missing credential_id AND expired credential
+        # (3) Credential check accepts live credential (positive control) and rejects missing & expired credentials
         st_cred = copy.deepcopy(self.auth_state)
+        st_cred['memberships']['program']['usr_a000000000000001'] = 'owner'
         st_cred['agents']['agent_pm'] = {
             'id': 'agent_pm', 'owner': 'usr_a000000000000001', 'actor': 'agent_pm',
             'enabled': True, 'projects': ['program', 'kittrial'],
         }
         st_cred.setdefault('coordinator_grants', {}).setdefault('program', {})['agent_pm'] = {
-            'agent_id': 'agent_pm', 'granted_by': 'usr_a000000000000001',
+            'granted_by': 'usr_a000000000000001', 'granted_at': '2026-12-09T09:00:00Z',
         }
+        import time as _time_c10
+        _now_c10 = _time_c10.time()
         st_cred['credentials'] = {
+            'cred_live': {
+                'id': 'cred_live', 'agent_id': 'agent_pm', 'user_id': 'usr_a000000000000001',
+                'revoked': False, 'expires_at': _now_c10 + 3600.0, 'issued_raw': _now_c10 - 10.0,
+                'last_used_raw': _now_c10 - 5.0,
+            },
             'cred_expired': {
                 'id': 'cred_expired', 'agent_id': 'agent_pm', 'user_id': 'usr_a000000000000001',
                 'revoked': False, 'expires_at': 100.0, 'issued_raw': 50.0,
             },
         }
+        p2_live = da.Principal('web', 'credential', 'agent_pm', 'agent_pm',
+                               user_id='usr_a000000000000001', agent_id='agent_pm',
+                               credential_id='cred_live', verified=True)
         p2_missing = da.Principal('web', 'credential', 'agent_pm', 'agent_pm',
                                   user_id='usr_a000000000000001', agent_id='agent_pm',
                                   credential_id='cred_deleted', verified=True)
         p2_expired = da.Principal('web', 'credential', 'agent_pm', 'agent_pm',
                                   user_id='usr_a000000000000001', agent_id='agent_pm',
                                   credential_id='cred_expired', verified=True)
+        self.assertTrue(
+            da.has_pm_standing(p2_live, area_project='kittrial', linked_program='program',
+                               r3_state='LIVE', authority_state=st_cred),
+            'C10 positive control: live non-expired credential with LIVE program coord grant must hold PM standing',
+        )
         self.assertFalse(
             da.has_pm_standing(p2_missing, area_project='kittrial', linked_program='program',
                                r3_state='LIVE', authority_state=st_cred),
