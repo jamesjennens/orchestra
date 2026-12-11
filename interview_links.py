@@ -1238,9 +1238,21 @@ def reissue(service, principal, project_id, folder, interview_id, payload, *, en
         if old is not None and status(service, old) in ('pending', 'bound'):
             _ended(service, old, principal)
             service._save_narrowing()
-        record, token, code = _file_link(service, principal, project_id, label, interview_id,
-                                         ttl_hours=ttl_hours, with_code=True,
-                                         link_from=old['id'] if old is not None else None)
+        try:
+            prior_interview, interview = interview_store.clear_binding_confirmation(folder, interview_id)
+        except interview_store.Refusal as error:
+            raise _refused(error) from None
+        try:
+            record, token, code = _file_link(service, principal, project_id, label, interview_id,
+                                             ttl_hours=ttl_hours, with_code=True,
+                                             link_from=old['id'] if old is not None else None)
+        except BaseException:
+            if prior_interview is not None:
+                try:
+                    interview_store.write_interview(folder, prior_interview)
+                except Exception:
+                    pass
+            raise
         shown = _answer(service, interview, record, token, code, shown=True)
         return shown, _answer(service, interview, record, token, code, shown=False)
 
@@ -1316,7 +1328,7 @@ def confirm_binding(service, principal, project_id, folder, interview_id, link_i
             confirmed_at = now_iso(service._now())
             try:
                 prior, _updated = interview_store.confirm_binding(folder, interview_id, principal.user_id,
-                                                                  confirmed_at)
+                                                                  confirmed_at, replace=True)
             except interview_store.Refusal as error:
                 raise _refused(error) from None
             try:
@@ -1908,7 +1920,8 @@ def bind(service, payload, *, folder_of, source, user_agent, enabled, unusable, 
                 if record['binding_confirmed_at'] is not None:
                     try:
                         prior, _updated = interview_store.confirm_binding(
-                            folder, record['interview_id'], record['inviter'], record['bound_at'], 'check code')
+                            folder, record['interview_id'], record['inviter'], record['bound_at'], 'check code',
+                            replace=True)
                     except interview_store.Refusal as error:
                         raise _refused(error) from None
                 _audit_bound(service, record, request_id, change)

@@ -1134,6 +1134,28 @@ class SessionEndTests(GuestCase):
 
 
 class ReissueTests(GuestCase):
+    def test_g_should4_reissue_resets_and_updates_interview_binding_confirmation(self):
+        first = self.create(check_code=False, label='Reissue confirm desk')
+        self.start(first)
+        self.act('confirm-binding', first, token=self.cora)
+        self.assertEqual((self.ids['cora'], 'button'),
+                         (self.folder_record(first)['binding_confirmed_by'],
+                          self.folder_record(first)['binding_confirmed_how']))
+        # Olive re-issues the interview: interview.json clears the earlier link's confirmation.
+        status, reissued = self.act('reissue', first, token=self.olive, expect=201)
+        self.assertIsNone(self.folder_record(first)['binding_confirmed_at'])
+        self.assertIsNone(self.folder_record(first)['binding_confirmed_by'])
+        self.assertIsNone(self.folder_record(first)['binding_confirmed_how'])
+        # Guest binds the re-issued link with its check code: interview.json holds Olive's check-code confirmation.
+        self.start(reissued)
+        updated = self.folder_record(first)
+        self.assertEqual((self.ids['olive'], 'check code'),
+                         (updated['binding_confirmed_by'], updated['binding_confirmed_how']))
+        self.assertIsNotNone(updated['binding_confirmed_at'])
+        # Link 1 keeps its historical button confirmation by Cora on its link record.
+        self.assertEqual((self.ids['cora'], 'button'),
+                         (self.record(first)['binding_confirmed_by'], self.record(first)['binding_confirmed_how']))
+
     def test_g14_a_re_issued_link_needs_the_new_code_and_sees_no_earlier_answers(self):
         one = self.create()
         ilid1, ivid = one['link']['id'], one['interview']['id']

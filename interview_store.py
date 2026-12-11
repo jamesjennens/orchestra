@@ -668,12 +668,29 @@ def close(project, interview_id):
     return record
 
 
-def confirm_binding(project, interview_id, who, confirmed_at, how='button'):
+def clear_binding_confirmation(project, interview_id):
+    """Clear the interview folder's current binding confirmation (used on link re-issue).
+
+    Returns ``(prior_copy, updated)``; when already unconfirmed, returns ``(None, record)``.
+    """
+    record = read_interview(project, interview_id)
+    if record['binding_confirmed_at'] is None:
+        return None, record
+    prior = dict(record)
+    record['binding_confirmed_by'] = None
+    record['binding_confirmed_at'] = None
+    record['binding_confirmed_how'] = None
+    _check_record(record, interview_id)
+    write_interview(project, record)
+    return prior, record
+
+
+def confirm_binding(project, interview_id, who, confirmed_at, how='button', *, replace=False):
     """Record on the interview folder who confirmed the binding, when, and how.
 
-    Returns ``(prior_copy, updated)``; when the folder is already confirmed, returns ``(None, record)``
-    without overwriting it. The caller keeps ``prior_copy`` to restore the folder if the companion
-    web-state save fails.
+    Returns ``(prior_copy, updated)``; when the folder is already confirmed and ``replace`` is
+    false, returns ``(None, record)`` without overwriting it. The caller keeps ``prior_copy`` to
+    restore the folder if the companion web-state save fails.
     """
     if how not in BINDING_HOW:
         raise Refusal(422, 'invalid', 'Invalid binding confirmation method')
@@ -685,7 +702,7 @@ def confirm_binding(project, interview_id, who, confirmed_at, how='button'):
     except ValueError as error:
         raise Refusal(422, 'invalid', str(error)) from None
     record = read_interview(project, interview_id)
-    if record['binding_confirmed_at'] is not None:
+    if not replace and record['binding_confirmed_at'] is not None:
         return None, record
     prior = dict(record)
     record['binding_confirmed_by'] = who
