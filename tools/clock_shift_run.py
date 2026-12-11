@@ -340,6 +340,53 @@ class _StructuredTestResult(unittest.TextTestResult):
                 self.failed_ids.add(owner_id)
 
 
+def _iter_suite_tests(suite):
+    for item in suite:
+        if isinstance(item, unittest.TestSuite):
+            for sub in _iter_suite_tests(item):
+                yield sub
+        else:
+            yield item
+
+
+class _ModuleTrackingTestLoader(unittest.TestLoader):
+    """TestLoader tracking _FailedTest IDs produced by a failed direct load of requested_module."""
+
+    def __init__(self, requested_module):
+        super(_ModuleTrackingTestLoader, self).__init__()
+        self._requested_module = requested_module
+        self._load_depth = 0
+        self._entered_requested_module = False
+        self.direct_load_failed_ids = set()
+
+    def loadTestsFromModule(self, module, *args, **kws):
+        if self._load_depth == 1:
+            self._entered_requested_module = True
+        return super(_ModuleTrackingTestLoader, self).loadTestsFromModule(
+            module, *args, **kws
+        )
+
+    def loadTestsFromName(self, name, module=None):
+        is_direct = (
+            self._load_depth == 0
+            and module is None
+            and name == self._requested_module
+        )
+        self._load_depth += 1
+        try:
+            suite = super(_ModuleTrackingTestLoader, self).loadTestsFromName(
+                name, module=module
+            )
+        finally:
+            self._load_depth -= 1
+        if is_direct and not self._entered_requested_module:
+            for test in _iter_suite_tests(suite):
+                tid = _own_result_test_id(test)
+                if tid.startswith('unittest.loader._FailedTest.'):
+                    self.direct_load_failed_ids.add(tid)
+        return suite
+
+
 def _run_module_child(result_path, module):
     """Run one unittest module directly and atomically emit its structured result JSON."""
     script_dir_key = _realpath_key(str(Path(__file__).resolve().parent))
@@ -349,11 +396,13 @@ def _run_module_child(result_path, module):
         else:
             sys.path[0] = ''
     sys.argv = ['unittest', '-v', module]
+    loader = _ModuleTrackingTestLoader(module)
     runner = unittest.TextTestRunner(verbosity=2, resultclass=_StructuredTestResult)
     program = unittest.TestProgram(
         module=None,
         argv=['unittest', '-v', module],
         testRunner=runner,
+        testLoader=loader,
         exit=False,
     )
     res = program.result
@@ -397,6 +446,7 @@ def _run_module_child(result_path, module):
         'succeeded': terminal_success,
         'succeeded_modules': succeeded_modules,
         'succeeded_classes': succeeded_classes,
+        'direct_load_failed': sorted(loader.direct_load_failed_ids),
         'failures': sorted(res.failed_ids),
         'skipped': sorted(res.skipped_ids),
         'subtest_skipped': sorted(res.subtest_skipped_ids),
@@ -481,6 +531,7 @@ def run_module_once(module, env, timeout_seconds, python_flags=None, cwd=None):
         succeeded = list(structured.get('succeeded', []))
         succeeded_modules = list(structured.get('succeeded_modules', []))
         succeeded_classes = list(structured.get('succeeded_classes', []))
+        direct_load_failed = list(structured.get('direct_load_failed', []))
         raw_shift_days = structured.get('shift_days')
         shift_days = (
             float(raw_shift_days)
@@ -511,6 +562,7 @@ def run_module_once(module, env, timeout_seconds, python_flags=None, cwd=None):
         succeeded = []
         succeeded_modules = []
         succeeded_classes = []
+        direct_load_failed = []
         shift_days = None
         activation_proof = None
         exit_contradicts_result = False
@@ -539,6 +591,7 @@ def run_module_once(module, env, timeout_seconds, python_flags=None, cwd=None):
         'succeeded': succeeded,
         'succeeded_modules': succeeded_modules,
         'succeeded_classes': succeeded_classes,
+        'direct_load_failed': direct_load_failed,
     }
 
 
@@ -781,7 +834,7 @@ def _effective_failures(run_result, module):
     return set()
 
 
-def _has_affirmative_success(run_result, tid, module):
+def _has_affirmative_success(run_result, tid, module, direct_load_failed=None):
     """Return True only when the direct runner completed and recorded terminal SUCCESS for tid."""
     if not run_result.get('suite_completed') or run_result.get('exit_contradicts_result'):
         return False
@@ -805,6 +858,8 @@ def _has_affirmative_success(run_result, tid, module):
     if tid.startswith('unittest.loader._FailedTest.'):
         if tid in failures or failures or run_result['returncode'] != 0:
             return False
+        if direct_load_failed and tid in direct_load_failed:
+            return bool(module) and module in succeeded_modules
         target = tid[len('unittest.loader._FailedTest.'):]
         return bool(target) and target in succeeded_modules
     return tid in succeeded and tid not in failures
@@ -1034,9 +1089,12 @@ def run_guarded_module(module, days, module_timeout, deadline, allowlist, repo_r
         record['detail'] = ', '.join(sorted(both))
         return record
 
+    s1_direct_load_failed = set(s1.get('direct_load_failed', ()))
     u1_unverified = [
         tid for tid in sorted(remaining_s1)
-        if not _has_affirmative_success(u1, tid, module)
+        if not _has_affirmative_success(
+            u1, tid, module, direct_load_failed=s1_direct_load_failed
+        )
     ]
     if u1_unverified:
         record['status'] = 'CONFIRMATION_FAILED'
@@ -1099,7 +1157,9 @@ def run_guarded_module(module, days, module_timeout, deadline, allowlist, repo_r
         for tid in sorted(shift_only):
             if tid in f_si:
                 continue
-            if not _has_affirmative_success(si, tid, module):
+            if not _has_affirmative_success(
+                si, tid, module, direct_load_failed=s1_direct_load_failed
+            ):
                 missing_completion.append(tid)
         if missing_completion:
             record['activated_pids'] = sorted(all_pids)

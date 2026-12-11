@@ -2030,6 +2030,180 @@ class ClockShiftGuardTests(unittest.TestCase):
             self.assertEqual(rep['modules'][0]['status'], 'CONFIRMATION_FAILED', rep)
             self.assertNotEqual(rep['modules'][0]['status'], 'FLAKY', rep)
 
+    def test_r5_1_dotted_module_direct_import_recovery(self):
+        """R5-1 pin (probe manifest_cli): direct import recovery of a dotted module gives FLAKY while sibling/nested targets fail closed."""
+        with tempfile.TemporaryDirectory(prefix='cs-r5-1-') as tmp:
+            allow_path = Path(tmp) / 'allowlist.json'
+            _write_file(allow_path, '{}')
+
+            # (a) Direct load of a dotted module fails with ImportError in S1 and passes in U1/S2 -> FLAKY (exit 0).
+            d_ok = Path(tmp) / 'dotted_ok'
+            stage_ok = d_ok / 'stage'
+            _write_file(d_ok / 'r5_1_pkg' / '__init__.py', '')
+            _write_file(
+                d_ok / 'r5_1_dep.py',
+                'from pathlib import Path\n'
+                'STAGE = Path(%r)\n'
+                'stage = 1 + (int(STAGE.read_text(encoding="utf-8")) if STAGE.exists() else 0)\n'
+                'STAGE.write_text(str(stage), encoding="utf-8")\n'
+                'if stage == 1:\n'
+                '    raise ImportError("dependency unavailable on first import")\n'
+                'VALUE = 42\n' % str(stage_ok),
+            )
+            _write_file(
+                d_ok / 'r5_1_pkg' / 'test_wait_backoff.py',
+                'import unittest\n'
+                'import r5_1_dep\n\n'
+                'class DottedRecoveryTests(unittest.TestCase):\n'
+                '    def test_dep_loaded(self):\n'
+                '        self.assertEqual(r5_1_dep.VALUE, 42)\n',
+            )
+            with self.subTest(case='dotted_manifest_import_recovery'):
+                proc_ok = _run_runner(
+                    ['--days', '30', '--portable', '--allowlist', str(allow_path),
+                     '--json', 'r5_1_pkg.test_wait_backoff'],
+                    extra_pythonpath=d_ok,
+                )
+                self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr + proc_ok.stdout)
+                rep_ok = json.loads(proc_ok.stdout)
+                rec_ok = rep_ok['modules'][0]
+                self.assertEqual(rec_ok['status'], 'FLAKY', rec_ok)
+                self.assertIn('S1', rec_ok['runs'])
+                self.assertIn('U1', rec_ok['runs'])
+                self.assertIn('S2', rec_ok['runs'])
+                self.assertEqual(rec_ok['runs']['U1']['returncode'], 0, rec_ok)
+                self.assertEqual(rec_ok['runs']['S2']['returncode'], 0, rec_ok)
+                self.assertEqual(rec_ok['runs']['U1']['ran_tests'], 1, rec_ok)
+                self.assertEqual(rec_ok['runs']['S2']['ran_tests'], 1, rec_ok)
+                self.assertEqual(
+                    rec_ok['flaky_tests'],
+                    ['unittest.loader._FailedTest.test_wait_backoff'],
+                    rec_ok,
+                )
+
+            # (b) Negative control: direct dotted import fails in S1; in U1/S2 requested module skips while sibling passes -> CONFIRMATION_FAILED (exit 1).
+            d_sib = Path(tmp) / 'dotted_sib'
+            stage_sib = d_sib / 'stage'
+            _write_file(d_sib / 'r5_1_sib_pkg' / '__init__.py', '')
+            _write_file(
+                d_sib / 'r5_1_sib_pkg' / 'target.py',
+                'from pathlib import Path\n'
+                'import unittest\n'
+                'STAGE = Path(%r)\n'
+                'stage = 1 + (int(STAGE.read_text(encoding="utf-8")) if STAGE.exists() else 0)\n'
+                'STAGE.write_text(str(stage), encoding="utf-8")\n'
+                'if stage == 1:\n'
+                '    raise ImportError("transient import failure")\n\n'
+                'class TargetCase(unittest.TestCase):\n'
+                '    def test_target(self):\n'
+                '        self.skipTest("skipped on rerun")\n\n'
+                'def load_tests(loader, tests, pattern):\n'
+                '    return unittest.TestSuite([tests, loader.loadTestsFromName("r5_1_sib_pkg.sibling")])\n'
+                % str(stage_sib),
+            )
+            _write_file(
+                d_sib / 'r5_1_sib_pkg' / 'sibling.py',
+                'import unittest\n\n'
+                'class SiblingCase(unittest.TestCase):\n'
+                '    def test_sibling(self):\n'
+                '        self.assertTrue(True)\n',
+            )
+            with self.subTest(case='dotted_direct_import_sibling_only_fails_closed'):
+                proc_sib = _run_runner(
+                    ['--days', '30', '--portable', '--allowlist', str(allow_path),
+                     '--json', 'r5_1_sib_pkg.target'],
+                    extra_pythonpath=d_sib,
+                )
+                self.assertEqual(proc_sib.returncode, 1, proc_sib.stderr + proc_sib.stdout)
+                rep_sib = json.loads(proc_sib.stdout)
+                self.assertEqual(rep_sib['modules'][0]['status'], 'CONFIRMATION_FAILED', rep_sib)
+                self.assertNotEqual(rep_sib['modules'][0]['status'], 'FLAKY', rep_sib)
+
+            # (c) Negative control: requested dotted module loads cleanly and passes its own test,
+            # while a nested dotted module with the SAME basename fails import in S1 and skips in U1/S2 -> CONFIRMATION_FAILED (exit 1).
+            d_nested = Path(tmp) / 'dotted_nested'
+            stage_nested = d_nested / 'stage'
+            _write_file(d_nested / 'r5_1_outer' / '__init__.py', '')
+            _write_file(d_nested / 'r5_1_other' / '__init__.py', '')
+            _write_file(
+                d_nested / 'r5_1_outer' / 'target.py',
+                'from pathlib import Path\n'
+                'import unittest\n'
+                'STAGE = Path(%r)\n'
+                'stage = 1 + (int(STAGE.read_text(encoding="utf-8")) if STAGE.exists() else 0)\n'
+                'STAGE.write_text(str(stage), encoding="utf-8")\n\n'
+                'class OwnCase(unittest.TestCase):\n'
+                '    def test_own(self):\n'
+                '        self.assertTrue(True)\n\n'
+                'def load_tests(loader, tests, pattern):\n'
+                '    return unittest.TestSuite([tests, loader.loadTestsFromName("r5_1_other.target")])\n'
+                % str(stage_nested),
+            )
+            _write_file(
+                d_nested / 'r5_1_other' / 'target.py',
+                'from pathlib import Path\n'
+                'import unittest\n'
+                'stage = Path(%r).read_text(encoding="utf-8")\n'
+                'if stage == "1":\n'
+                '    raise ImportError("nested target unavailable")\n\n'
+                'class OtherCase(unittest.TestCase):\n'
+                '    def test_other(self):\n'
+                '        self.skipTest("skipped on rerun")\n' % str(stage_nested),
+            )
+            with self.subTest(case='nested_same_basename_fails_closed'):
+                proc_nested = _run_runner(
+                    ['--days', '30', '--portable', '--allowlist', str(allow_path),
+                     '--json', 'r5_1_outer.target'],
+                    extra_pythonpath=d_nested,
+                )
+                self.assertEqual(proc_nested.returncode, 1, proc_nested.stderr + proc_nested.stdout)
+                rep_nested = json.loads(proc_nested.stdout)
+                self.assertEqual(rep_nested['modules'][0]['status'], 'CONFIRMATION_FAILED', rep_nested)
+                self.assertNotEqual(rep_nested['modules'][0]['status'], 'FLAKY', rep_nested)
+
+            # (d) Negative control: nested dotted module with ambiguous bare _FailedTest target fails closed even if nested module passes.
+            d_amb = Path(tmp) / 'dotted_amb'
+            stage_amb = d_amb / 'stage'
+            _write_file(d_amb / 'r5_1_amb' / '__init__.py', '')
+            _write_file(
+                d_amb / 'r5_1_amb' / 'loader_mod.py',
+                'from pathlib import Path\n'
+                'STAGE = Path(%r)\n'
+                'stage = 1 + (int(STAGE.read_text(encoding="utf-8")) if STAGE.exists() else 0)\n'
+                'STAGE.write_text(str(stage), encoding="utf-8")\n\n'
+                'def load_tests(loader, tests, pattern):\n'
+                '    return loader.loadTestsFromNames(["r5_1_amb.affected", "r5_1_amb.sibling"])\n'
+                % str(stage_amb),
+            )
+            _write_file(
+                d_amb / 'r5_1_amb' / 'affected.py',
+                'from pathlib import Path\n'
+                'import unittest\n'
+                'stage = Path(%r).read_text(encoding="utf-8")\n'
+                'if stage == "1":\n'
+                '    raise ImportError("nested dotted import error")\n\n'
+                'class AffectedCase(unittest.TestCase):\n'
+                '    def test_affected(self):\n'
+                '        self.assertTrue(True)\n' % str(stage_amb),
+            )
+            _write_file(
+                d_amb / 'r5_1_amb' / 'sibling.py',
+                'import unittest\n\n'
+                'class SiblingCase(unittest.TestCase):\n'
+                '    def test_sibling(self):\n'
+                '        self.assertTrue(True)\n',
+            )
+            with self.subTest(case='nested_dotted_ambiguous_target_fails_closed'):
+                proc_amb = _run_runner(
+                    ['--days', '30', '--portable', '--allowlist', str(allow_path),
+                     '--json', 'r5_1_amb.loader_mod'],
+                    extra_pythonpath=d_amb,
+                )
+                self.assertEqual(proc_amb.returncode, 1, proc_amb.stderr + proc_amb.stdout)
+                rep_amb = json.loads(proc_amb.stdout)
+                self.assertEqual(rep_amb['modules'][0]['status'], 'CONFIRMATION_FAILED', rep_amb)
+                self.assertNotEqual(rep_amb['modules'][0]['status'], 'FLAKY', rep_amb)
+
 
 if __name__ == '__main__':
     unittest.main()
