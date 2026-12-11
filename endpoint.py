@@ -1791,7 +1791,8 @@ def execute(root,request,authority_config=None,require_authority=False,key_proje
     key_project_refusal(request,key_projects)
     import dispatch_authority
     dispatch_authority.check_route_exclusivity(
-        authority_config=authority_config, key_projects=key_projects, key_principal=key_principal,
+        authority_config=authority_config,
+        via_ssh=bool(os.environ.get(dispatch_authority.VIA_SSH_ENV)),
     )
     # ``rows`` and ``authority_state`` (kittrial-5bb.592 r5, the Agents page's direct read) are Python-only arguments of
     # this one path, after its gate: main's stdin loop never passes them and a request's own fields never become them.
@@ -4784,6 +4785,27 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         dctx_bd = None
         activation_bd = None
 
+        def _run_guarded_bd(checked_argv, assign_note, *, sec_ctx=None, sec_act=None, sec_inherited=False):
+            runner=_make_bd_runner()
+            def bd_effect():
+                answer=runner(checked_argv)
+                if sec_ctx is not None and isinstance(answer,dict) and answer.get('returncode')==0:
+                    dispatch_board.latch_sticky_security_after_bd(
+                        path, name, checked_argv, answer.get('stdout') or '', actor=actor,
+                        program_store=sec_ctx.get('program_store'),
+                        link_state=sec_ctx.get('link_state'),
+                        link_accepted_at=sec_ctx.get('link_accepted_at'),
+                        inherited_security=sec_inherited,
+                        activation=sec_act,
+                    )
+                if assign_note and isinstance(answer,dict):
+                    answer=dict(answer)
+                    answer['stderr']=(answer.get('stderr') or '')+assign_note+'\n'
+                return answer
+            return guarded_write(root,request,journal_path(path),bd_effect,
+                               authority_config=authority_config,
+                               require_authority=require_authority,runner=runner)
+
         with held_coordination_lock(path,shared=bd_lock_shared):
             denied,inherited_labels,final_checked,assignment_note=_run_bd_guards(final)
             if denied is not None:return denied
@@ -4793,16 +4815,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                 and (dispatch_board._bd_argv_adds_security_label(final_checked) or inherited_sec)
             )
             if not needs_sec_latch:
-                runner=_make_bd_runner()
-                def bd_effect_plain():
-                    answer=runner(final_checked)
-                    if assignment_note and isinstance(answer,dict):
-                        answer=dict(answer)
-                        answer['stderr']=(answer.get('stderr') or '')+assignment_note+'\n'
-                    return answer
-                return guarded_write(root,request,journal_path(path),bd_effect_plain,
-                                   authority_config=authority_config,
-                                   require_authority=require_authority,runner=runner)
+                return _run_guarded_bd(final_checked, assignment_note)
 
         # Phase 2 (area lock RELEASED): sequential locks only — resolve link context & activation BEFORE native write!
         dctx_bd = _resolve_dispatch_context(
@@ -4833,25 +4846,8 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
             denied,inherited_labels,final_checked,assignment_note=_run_bd_guards(final)
             if denied is not None:return denied
             inherited_sec = 'security' in {str(lbl).strip().lower() for lbl in (inherited_labels or ())}
-            runner=_make_bd_runner()
-            def bd_effect_sec():
-                answer=runner(final_checked)
-                if isinstance(answer,dict) and answer.get('returncode')==0:
-                    dispatch_board.latch_sticky_security_after_bd(
-                        path, name, final_checked, answer.get('stdout') or '', actor=actor,
-                        program_store=dctx_bd.get('program_store'),
-                        link_state=dctx_bd.get('link_state'),
-                        link_accepted_at=dctx_bd.get('link_accepted_at'),
-                        inherited_security=inherited_sec,
-                        activation=activation_bd,
-                    )
-                if assignment_note and isinstance(answer,dict):
-                    answer=dict(answer)
-                    answer['stderr']=(answer.get('stderr') or '')+assignment_note+'\n'
-                return answer
-            return guarded_write(root,request,journal_path(path),bd_effect_sec,
-                               authority_config=authority_config,
-                               require_authority=require_authority,runner=runner)
+            return _run_guarded_bd(final_checked, assignment_note,
+                                   sec_ctx=dctx_bd, sec_act=activation_bd, sec_inherited=inherited_sec)
 
 # --- the commands a contributor may run (kittrial-5bb.283) --------------------------------
 # This is a COPY of the table in client.py, kept byte-for-byte equal by tests/test_endpoint_help.py:
