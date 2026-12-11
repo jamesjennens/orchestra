@@ -366,7 +366,7 @@ class NoUnguardedParseTests(unittest.TestCase):
             # .462 also reads an unhonoured comment's time through the guard;
             # that untrusted data can only remove authority, never grant it.
             'delegations.py': 5,
-            'host_notes.py': 4,  # enrollment, private frames, durable-store preflight and save reconciliation
+            'host_notes.py': 5,  # enrollment, private frames, preflight, reconciliation and owner to-do input
             # kittrial-5bb.454 r2: a comment's record, a journal entry and the comment-write receipt.
             # endpoint.py's seventeenth is the same action's request body. r6: the time a comment no journal
             # honours states, which is text nobody has validated.

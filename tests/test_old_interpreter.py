@@ -67,7 +67,7 @@ MODULES = ('actor_names.py',
            'lookup.py', 'lookup_sources.py',
            'keyed_entries.py', 'keyed_records.py', 'lane_state.py', 'lanes.py', 'lifecycle_audit.py', 'nudges.py', 'lifecycle_voids.py', 'native.py', 'nudge_messages.py',
            'office_dolt.py',  # kittrial-5bb.520: library-only (no __main__ block); imported by office_service and admin
-           'onboarding.py', 'open_items.py', 'owner_facts.py', 'owner_ledger.py',
+           'onboarding.py', 'open_items.py', 'owner_facts.py', 'owner_ledger.py', 'owner_todos.py',
            'program_links.py',  # kittrial-5bb.446: library-only (no __main__ block); imported by reference_records and http_service
            'decision_attest.py',  # kittrial-5bb.454 r2: library-only
            'program_decisions.py',  # kittrial-5bb.454: library-only (no __main__ block); imported by program_view's callers and trace_read
