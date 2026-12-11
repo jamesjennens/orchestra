@@ -258,6 +258,121 @@ class BackupTests(unittest.TestCase):
         self.assertIn('NOT restored (--without-interviews)', line)
         self.assertFalse((self.destination / interview_store.FOLDER).exists())
 
+    def _run_failed_gen2_interviews_backup(self):
+        import interview_store
+        (self.source / '.beads').mkdir(exist_ok=True)
+        (self.source / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
+        actor = {'id': 'usr_' + '1' * 16, 'name': 'Coordinator'}
+        first = interview_store.create(self.source, actor, 'Gen 1 desk', 'Gen 1 intro.')
+        with patch.object(admin, 'run_bd', return_value='native synced'), contextlib.redirect_stdout(io.StringIO()):
+            admin.backup_projects(self.root, ['source'])
+        canonical = self.root / 'backups' / 'source.interviews.json'
+        last_complete = admin.last_complete_interviews_path(self.root, 'source')
+        gen1_bytes = canonical.read_bytes()
+        # Add a second interview and damage the first so gen 2 fails the interviews backup step.
+        second = interview_store.create(self.source, actor, 'Gen 2 desk', 'Gen 2 intro.')
+        damaged = self.source / '.interviews' / first['id'] / interview_store.RECORD
+        damaged.write_text('{broken', encoding='utf-8')
+        with patch.object(admin, 'run_bd', return_value='native synced'), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            admin.backup_projects(self.root, ['source'])
+        return first, second, canonical, last_complete, gen1_bytes
+
+    def test_r4_s2_failed_interviews_backup_moves_canonical_aside_and_restore_names_previous_generation(self):
+        import interview_store
+        first, _second, canonical, last_complete, gen1_bytes = self._run_failed_gen2_interviews_backup()
+        status = admin.read_backup_status(self.root)['projects'][0]
+        self.assertEqual('complete', status['status'])
+        self.assertEqual('failed', status['interviews']['status'])
+        self.assertIn(first['id'] + '/interview.json', status['interviews']['reason'])
+        # Gen 1's canonical file must be moved aside on failure so it never pretends to be gen 2;
+        # last-complete remains the durable gen-1 fallback.
+        self.assertFalse(canonical.exists())
+        self.assertTrue(last_complete.is_file())
+        self.assertEqual(gen1_bytes, last_complete.read_bytes())
+        line = admin.restore_interviews(self.root, 'source', 'destination')
+        self.assertIn('backups/source.interviews.last-complete.json', line)
+        self.assertIn('previous complete generation', line)
+        self.assertIn(first['id'] + '/interview.json', line)
+        self.assertEqual([first['id']], interview_store.list_ids(self.destination))
+        # When no last-complete exists either, restore_interviews still reports the recorded failure.
+        last_complete.unlink()
+        empty_dest = self.root / 'projects' / 'desttwo'
+        empty_dest.mkdir()
+        absent_line = admin.restore_interviews(self.root, 'source', 'desttwo')
+        self.assertIsNotNone(absent_line)
+        self.assertIn('failed', absent_line)
+        self.assertIn(first['id'] + '/interview.json', absent_line)
+        # A subsequent successful backup restores canonical and labels it as the current generation.
+        (self.source / '.interviews' / first['id'] / interview_store.RECORD).write_text(
+            json.dumps(dict(interview_store.read_interview(self.destination, first['id']), project='source')),
+            encoding='utf-8')
+        with patch.object(admin, 'run_bd', return_value='native synced'), contextlib.redirect_stdout(io.StringIO()):
+            admin.backup_projects(self.root, ['source'])
+        self.assertTrue(canonical.is_file())
+        cur_dest = self.root / 'projects' / 'destcur'
+        cur_dest.mkdir()
+        cur_line = admin.restore_interviews(self.root, 'source', 'destcur')
+        self.assertIn('backups/source.interviews.json', cur_line)
+        self.assertIn('current generation', cur_line)
+
+    def test_r4_s2_restore_new_precheck_uses_last_complete_and_warns_after_failed_interviews_backup(self):
+        first, _second, canonical, last_complete, _gen1_bytes = self._run_failed_gen2_interviews_backup()
+        self.assertFalse(canonical.exists())
+        outcome, chosen, _data, problem = admin.interviews_backup_outcome(self.root, 'source')
+        self.assertEqual(('answer', last_complete, None), (outcome, chosen, problem))
+        stderr = io.StringIO()
+        stdout = io.StringIO()
+        argv = ['admin.py', '--root', str(self.root), 'restore-new', 'source', 'freshclone']
+        with patch.object(sys, 'argv', argv), \
+                patch.object(admin, 'root_path', return_value=self.root), \
+                patch.object(admin, 'add_project', side_effect=RuntimeError('stop-at-create')) as mocked_add, \
+                contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(stdout):
+            with self.assertRaisesRegex(RuntimeError, 'stop-at-create'):
+                admin.main()
+        mocked_add.assert_called_once()
+        warned = stderr.getvalue()
+        self.assertIn('backups/source.interviews.last-complete.json', warned)
+        self.assertIn('previous complete generation', warned)
+        self.assertIn(first['id'] + '/interview.json', warned)
+
+    def test_r4_s2_backup_copy_omits_canonical_interviews_and_clears_stale_copy_after_failed_generation(self):
+        import hashlib
+        import interview_store
+        (self.source / '.beads').mkdir(exist_ok=True)
+        (self.source / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
+        actor = {'id': 'usr_' + '1' * 16, 'name': 'Coordinator'}
+        first = interview_store.create(self.source, actor, 'Copy gen 1', 'Copy gen 1 intro.')
+        with patch.object(admin, 'run_bd', return_value='native synced'), contextlib.redirect_stdout(io.StringIO()):
+            admin.backup_projects(self.root, ['source'])
+        gen1_sha = hashlib.sha256((self.root / 'backups' / 'source.interviews.json').read_bytes()).hexdigest()
+        offbox_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(offbox_tmp.cleanup)
+        offbox = Path(offbox_tmp.name) / 'offmachine'
+        with contextlib.redirect_stdout(io.StringIO()):
+            admin.backup_copy(self.root, str(offbox))
+        self.assertTrue((offbox / 'source.interviews.json').is_file())
+        # Gen 2 fails interviews backup: canonical is moved aside on disk.
+        interview_store.create(self.source, actor, 'Copy gen 2', 'Copy gen 2 intro.')
+        (self.source / '.interviews' / first['id'] / interview_store.RECORD).write_text('{broken', encoding='utf-8')
+        with patch.object(admin, 'run_bd', return_value='native synced'), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            admin.backup_projects(self.root, ['source'])
+        # Repeat backup-copy to existing offbox AND to a fresh offbox2: neither carries canonical gen 1 as gen 2.
+        for label, dest in (('existing', offbox), ('fresh', Path(offbox_tmp.name) / 'offmachine2')):
+            with self.subTest(dest=label):
+                stdout = io.StringIO()
+                with contextlib.redirect_stdout(stdout):
+                    admin.backup_copy(self.root, str(dest))
+                self.assertFalse((dest / 'source.interviews.json').exists())
+                self.assertTrue((dest / 'source.interviews.last-complete.json').is_file())
+                self.assertNotIn('Copied source interviews:', stdout.getvalue())
+                self.assertIn('Copied source interviews last-complete:', stdout.getvalue())
+                run_record = json.loads((dest / admin.BACKUP_COPY_RUN_NAME).read_text(encoding='utf-8'))
+                gen = run_record['copied'][0]['generation']
+                self.assertNotIn('interviews_sha256', gen)
+                self.assertEqual(gen1_sha, gen['interviews_last_complete_sha256'])
+
     def test_onboarding_is_captured_in_backup_and_restored_as_text(self):
         (self.source/'ONBOARDING.md').write_text('Private project instructions 漢',encoding='utf-8')
         with patch.object(admin,'run_bd',return_value='synced'):
