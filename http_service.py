@@ -10956,7 +10956,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             shown = interview_links.public_view(self.service, ctx.payload.get('token'),
                                                 enabled=self._interview_links_enabled(), secure=ctx.secure,
                                                 folder_of=self._interviews_folder, source=self._source(),
-                                                request_id=ctx.request_id, limits=self._interview_rate_limits())
+                                                request_id=ctx.request_id, limits=self._interview_rate_limits(),
+                                                unusable=self._unusable)
             if self._member_cookie():
                 shown['member_cookie'] = True
             return 200, shown

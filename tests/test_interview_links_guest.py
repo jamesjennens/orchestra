@@ -310,10 +310,10 @@ class ViewTests(GuestCase):
                          (interview_links.status(self.service, self.record(coded)),
                           interview_links.status(self.service, self.record(coded), asked),
                           interview_links.status(self.service, self.record(plain), asked)))
-        # the switch hides no end
+        # When the switch is off, every guest route including view is refused (design 1.1, g-m4-view-leaks).
         self.backend.interview_links_enabled = False
-        self.assertRefused(self.view(plain), 410, 'link_ended')
-        self.assertRefused(self.view(coded), 410, 'link_ended')
+        self.assertRefused(self.view(plain), 403, 'interview_links_disabled')
+        self.assertRefused(self.view(coded), 403, 'interview_links_disabled')
 
     def test_a_bound_link_views_as_bound_whatever_the_switch_and_a_pending_one_waits(self):
         made = self.create(check_code=False)
@@ -324,11 +324,64 @@ class ViewTests(GuestCase):
         with self.counting() as writes:
             message = self.assertRefused(self.view(other), 403, 'interview_links_disabled')
             self.clock.advance(3)
-            self.assertEqual({'link': made['link']['id'], 'state': 'bound'}, self.view(made)[1])
+            self.assertRefused(self.view(made), 403, 'interview_links_disabled')
         self.assertEqual(interview_links.PAUSED, message)
         self.assertEqual('Interviews are switched off on this installation: this one waits until they are '
                          'on again.', message)
         self.assertEqual(0, len(writes))
+
+    def test_m4_p4a_bound_link_view_is_refused_when_switch_is_off(self):
+        made = self.create(check_code=False)
+        self.start(made)
+        self.backend.interview_links_enabled = False
+        with self.counting() as writes:
+            answer = self.view(made)
+            self.assertRefused(answer, 403, 'interview_links_disabled')
+        self.assertEqual(0, len(writes))
+        raw = json.dumps(answer[1])
+        for secret in (LABEL, 'Cora Lee', INTRO, made['link']['id']):
+            self.assertNotIn(secret, raw)
+
+    def test_m4_p4b_pending_view_refuses_and_hides_metadata_after_inviter_demotion_or_disable(self):
+        made = self.create(check_code=False)
+        self.demote('cora', 'viewer')
+        with self.counting() as writes:
+            answer = self.view(made)
+            self.assertRefused(answer, 410, 'link_ended')
+        self.assertEqual(0, len(writes))
+        raw = json.dumps(answer[1])
+        for text in (LABEL, 'Cora Lee', INTRO):
+            self.assertNotIn(text, raw)
+        # Re-promote then disable inviter: also refused without metadata.
+        self.demote('cora', 'coordinator')
+        self.assertEqual(200, self.call('POST', '/v1/accounts/%s/disable' % self.ids['cora'], {}, self.admin)[0])
+        self.clock.advance(3)
+        with self.counting() as writes:
+            answer2 = self.view(made)
+            self.assertRefused(answer2, 410, 'link_ended')
+        self.assertEqual(0, len(writes))
+        raw2 = json.dumps(answer2[1])
+        for text in (LABEL, 'Cora Lee', INTRO):
+            self.assertNotIn(text, raw2)
+
+    def test_m4_p4c_pending_view_refuses_and_hides_metadata_when_project_archived_or_interview_closed(self):
+        made = self.create(check_code=False)
+        closed_one = self.create(check_code=False, label='Closed pending desk')
+        interview_store.close(self.files_root / 'north', closed_one['interview']['id'])
+        with self.counting() as writes:
+            ans_closed = self.view(closed_one)
+            self.assertRefused(ans_closed, 410, 'link_ended')
+        self.assertEqual(0, len(writes))
+        for text in ('Closed pending desk', 'Cora Lee', INTRO):
+            self.assertNotIn(text, json.dumps(ans_closed[1]))
+
+        self.assertEqual(200, self.call('POST', '/v1/projects/north/archive', {}, token=self.olive)[0])
+        with self.counting() as writes:
+            ans_arch = self.view(made)
+            self.assertRefused(ans_arch, 410, 'link_ended')
+        self.assertEqual(0, len(writes))
+        for text in (LABEL, 'Cora Lee', INTRO):
+            self.assertNotIn(text, json.dumps(ans_arch[1]))
 
 
 class BindTransportTests(GuestCase):
@@ -954,8 +1007,8 @@ class SessionEndTests(GuestCase):
                          lambda: self.view(pending),
                          lambda: self.guest('POST', '/v1/interview/bind', self.bind_body(pending))):
                 self.assertEqual(interview_links.PAUSED, self.assertRefused(send(), 403, 'interview_links_disabled'))
-            # a bound link's view is the one read the switch does not hide
-            self.assertEqual({'link': made['link']['id'], 'state': 'bound'}, self.view(made)[1])
+            # When the switch is off, viewing a bound link is refused too (design 1.1, g-m4-view-leaks).
+            self.assertRefused(self.view(made), 403, 'interview_links_disabled')
         self.assertEqual(0, len(writes))
         record = self.record(made)
         self.assertEqual(('bound', token_hash(morsel.value), answer['csrf']),

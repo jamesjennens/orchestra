@@ -1564,17 +1564,20 @@ def _by_id(service, link_id):
     raise HttpError(404, 'link_not_found', LINK_UNKNOWN)
 
 
-def public_view(service, token, *, enabled, secure, folder_of, source=None, request_id=None, limits=None):
+def public_view(service, token, *, enabled, secure, folder_of, source=None, request_id=None, limits=None,
+                unusable=None):
     """What the signed-out interview page shows for a token (1.3 step 2). Nothing is written (G2).
 
     The link id, its state and whether a check code is needed; the inviter's name, the label and the
     intro only when no code is needed, so a holder without the code learns neither the project nor
     the topic (1.9). For a bound link the link id and ``bound``, and nothing else: the page then reads
-    ``GET me`` with the cookie it holds. An ended link is a 410 that says which end. TLS is required,
-    as it is for a bind: the token would cross the network in clear.
+    ``GET me`` with the cookie it holds. An ended link is a 410 that says which end. TLS and the
+    installation switch are checked before anything of a link is revealed (design 1.1, G7).
     """
     if secure is not True:
         raise HttpError(403, 'https_required', HTTPS_REQUIRED)
+    if enabled is not True:
+        raise _guest_off()
     limits = traffic_limits(limits)
     with service.store.lock:
         group, misses = _guest_attempt(service, source, limits)
@@ -1593,14 +1596,20 @@ def public_view(service, token, *, enabled, secure, folder_of, source=None, requ
             if state_now == 'expired':
                 _guest_audit(service, record, 'expired', request_id)
             raise HttpError(410, 'link_ended', LINK_ENDED % (state_now, _ask(service, record)))
-        if enabled is not True:
-            raise _guest_off()
+        project = (service.state.get('projects') or {}).get(record['project'])
+        if (not isinstance(project, dict) or project.get('archived')
+                or (unusable is not None and unusable(record['project']) is not None)
+                or not _inviter_holds(service, record)):
+            _guest_miss(service, misses, limits)
+            raise HttpError(410, 'link_ended', LINK_ENDED % ('revoked', THE_SENDER))
         _take_slots(service, (('view-link', record['id']), limits['view_interval_seconds'], 1),
                     (('view-source', group), AUDIT_WINDOW, limits['views_per_hour']))
         shown = {'link': record['id'], 'state': 'pending',
                  'check_code_needed': record['check_code_hash'] is not None}
         if not shown['check_code_needed']:
             interview = _meta(folder_of(record['project']), record['interview_id'])
+            if interview['state'] != 'open':
+                raise HttpError(410, 'link_ended', LINK_ENDED % ('closed', THE_SENDER))
             shown.update(label=record['label'], inviter=str(_name_of(service, record['inviter']))[:ID_MAX],
                          intro=interview['intro'])
         _guest_audit(service, record, 'viewed', request_id)
