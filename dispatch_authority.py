@@ -11,6 +11,7 @@ in-process http_service.py).
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import time
 from typing import Optional
 
 import dispatch_pairing
@@ -19,6 +20,13 @@ import recovery
 
 VIA_SSH_ENV = 'ORCHESTRA_VIA_SSH'
 R3_STATES = ('LIVE', 'STANDALONE', 'RETIRED', 'INDETERMINATE')
+VALID_ROUTE_KINDS = frozenset({
+    ('web', 'session'),
+    ('web', 'credential'),
+    ('ssh', 'key'),
+    ('host', 'host'),
+    ('admin', 'admin'),
+})
 
 PARTY_OPERATOR = ('operator',)
 PARTY_UNKNOWN = ('unknown',)
@@ -133,6 +141,117 @@ def configured_web_operators(root, *, strict=False):
         return frozenset()
 
 
+def _verify_web_identity(authority_state, descriptor, *, now=None, raw_now=None):
+    """Verify live session or credential liveness against authority_state (C11, C10, R2).
+
+    Returns (ok, via, info_dict). Enforces session revocation/expiry, user disabled,
+    credential existence/revocation/expiry, issuer disabled, and agent enabled.
+    """
+    if not isinstance(authority_state, dict) or not isinstance(descriptor, dict):
+        return False, None, {}
+    import http_authority
+    moment = descriptor.get('now') if descriptor.get('now') is not None else (
+        now if now is not None else time.time()
+    )
+    via = descriptor.get('via')
+    uid = descriptor.get('user_id') if isinstance(descriptor.get('user_id'), str) else None
+    if via == 'session':
+        if not uid:
+            return False, 'session', {}
+        sh = descriptor.get('session_hash')
+        sessions = authority_state.get('sessions')
+        if not isinstance(sh, str) or not sh or not isinstance(sessions, dict):
+            return False, 'session', {}
+        session = sessions.get(sh)
+        if not isinstance(session, dict) or session.get('revoked'):
+            return False, 'session', {}
+        abs_exp = session.get('absolute_expires', 0)
+        idle_exp = session.get('idle_expires', 0)
+        if (type(abs_exp) is bool or not isinstance(abs_exp, (int, float)) or abs_exp <= moment
+                or type(idle_exp) is bool or not isinstance(idle_exp, (int, float)) or idle_exp <= moment):
+            return False, 'session', {}
+        if session.get('user_id') != uid:
+            return False, 'session', {}
+        user = _user_record(authority_state, uid)
+        if user is None:
+            return False, 'session', {}
+        return True, 'session', {'user_id': uid}
+    if via == 'credential':
+        cred_id = descriptor.get('credential_id') if isinstance(descriptor.get('credential_id'), str) else None
+        creds = authority_state.get('credentials')
+        if not cred_id or not isinstance(creds, dict) or cred_id not in creds:
+            return False, 'credential', {}
+        cred = creds[cred_id]
+        if not isinstance(cred, dict) or cred.get('revoked'):
+            return False, 'credential', {}
+        agent_id = cred.get('agent_id') if isinstance(cred.get('agent_id'), str) else None
+        rnow = descriptor.get('raw_now') if 'raw_now' in descriptor else (raw_now if raw_now is not None else time.time())
+        if agent_id:
+            if http_authority.agent_credential_expired(cred, moment, rnow):
+                return False, 'credential', {}
+            agents = authority_state.get('agents')
+            agent = agents.get(agent_id) if isinstance(agents, dict) else None
+            if not isinstance(agent, dict) or not agent.get('enabled'):
+                return False, 'credential', {}
+        else:
+            if (http_authority.credential_stored_expired(cred, moment)
+                    or http_authority.credential_age_expired(cred, moment)):
+                return False, 'credential', {}
+        issuer_uid = cred.get('user_id') if isinstance(cred.get('user_id'), str) else None
+        if not issuer_uid or _user_record(authority_state, issuer_uid) is None:
+            return False, 'credential', {}
+        return True, 'credential', {
+            'user_id': issuer_uid,
+            'agent_id': agent_id,
+            'credential_id': cred_id,
+            'actor': cred.get('actor') if isinstance(cred.get('actor'), str) else None,
+        }
+    return False, None, {}
+
+
+def verify_inprocess_principal_live(principal, authority_state, *, now=None, raw_now=None):
+    """Verify an in-process http_auth.Principal's live session/credential under lock (C11)."""
+    if principal is None or not isinstance(authority_state, dict):
+        return False
+    via = getattr(principal, 'via', None)
+    moment = now if now is not None else time.time()
+    rnow = raw_now if raw_now is not None else moment
+    if via == 'session':
+        uid = getattr(principal, 'user_id', None)
+        if not isinstance(uid, str) or not uid or _user_record(authority_state, uid) is None:
+            return False
+        sh = getattr(principal, 'session_hash', None)
+        if isinstance(sh, str) and sh:
+            sessions = authority_state.get('sessions')
+            if not isinstance(sessions, dict) or sh not in sessions:
+                return False
+            ok, _, _ = _verify_web_identity(
+                authority_state, {'via': 'session', 'user_id': uid, 'session_hash': sh, 'now': moment},
+                now=moment, raw_now=rnow,
+            )
+            return ok
+        return True
+    if via == 'credential':
+        cred_id = getattr(principal, 'credential_id', None)
+        if isinstance(cred_id, str) and cred_id:
+            ok, _, _ = _verify_web_identity(
+                authority_state, {'via': 'credential', 'credential_id': cred_id, 'now': moment, 'raw_now': rnow},
+                now=moment, raw_now=rnow,
+            )
+            return ok
+        uid = getattr(principal, 'user_id', None)
+        agent_id = getattr(principal, 'agent_id', None)
+        if not isinstance(uid, str) or _user_record(authority_state, uid) is None:
+            return False
+        if isinstance(agent_id, str) and agent_id:
+            agents = authority_state.get('agents')
+            agent = agents.get(agent_id) if isinstance(agents, dict) else None
+            if not isinstance(agent, dict) or not agent.get('enabled'):
+                return False
+        return True
+    return False
+
+
 def resolve_endpoint_principal(
     *,
     actor=None,
@@ -147,10 +266,14 @@ def resolve_endpoint_principal(
     owners_loader=None,
     capability=None,
     fallback_uid=None,
+    verify_project_capability=True,
 ):
     """Resolve the server-verified Principal for a canonical endpoint call (§1, R1, R4).
 
     Never reads request['authority'] when authority_config is None.
+    When verify_project_capability=False (C11: dispatch-board/board S1 boundary where
+    dispatch_authority enforces Q1/Q2 target-scoped standing), verifies live session/credential
+    identity via _verify_web_identity without requiring direct area CAP_COORDINATE first.
     """
     check_route_exclusivity(
         authority_config=authority_config,
@@ -185,10 +308,22 @@ def resolve_endpoint_principal(
             descriptor = dict(descriptor, capability=capability)
             if project is not None:
                 descriptor['project'] = project
-        try:
-            http_authority.decide(st, descriptor)
-        except (http_authority.AuthorityDenied, ValueError, OSError):
-            return Principal(route='web', kind='session', verified_id=None, actor=actor, verified=False)
+        if verify_project_capability or capability is not None:
+            try:
+                http_authority.decide(st, descriptor)
+            except (http_authority.AuthorityDenied, ValueError, OSError):
+                return Principal(route='web', kind='session', verified_id=None, actor=actor, verified=False)
+        else:
+            if project is not None and project not in (st.get('projects') or {}):
+                return Principal(route='web', kind='session', verified_id=None, actor=actor, verified=False)
+            ok_id, _, _ = _verify_web_identity(st, descriptor)
+            if not ok_id:
+                via_fail = auth_desc.get('via')
+                return Principal(
+                    route='web',
+                    kind=('credential' if via_fail == 'credential' else 'session'),
+                    verified_id=None, actor=actor, verified=False,
+                )
         via = auth_desc.get('via')
         if via == 'session':
             uid = auth_desc.get('user_id') if isinstance(auth_desc.get('user_id'), str) else None
@@ -319,19 +454,38 @@ def _user_record(authority_state, user_id):
     return u
 
 
-def _credential_holds_live_coord_grant(authority_state, project_id, principal):
-    """R2: whether P2 credential holds its OWN live CAP_COORDINATE grant in project_id."""
+def _credential_record_live(authority_state, cred_id, *, expected_agent_id=None, expected_user_id=None, now=None):
+    """Verify a credential entry exists in authority_state, is not revoked, and is not expired (C10)."""
+    if not isinstance(authority_state, dict) or not isinstance(cred_id, str) or not cred_id:
+        return False
+    creds = authority_state.get('credentials')
+    if not isinstance(creds, dict) or cred_id not in creds:
+        return False
+    cred = creds[cred_id]
+    if not isinstance(cred, dict) or cred.get('revoked'):
+        return False
+    if expected_agent_id is not None and cred.get('agent_id') is not None and cred.get('agent_id') != expected_agent_id:
+        return False
+    if expected_user_id is not None and cred.get('user_id') is not None and cred.get('user_id') != expected_user_id:
+        return False
+    import http_authority
+    moment = now if now is not None else time.time()
+    if cred.get('agent_id'):
+        if http_authority.agent_credential_expired(cred, moment, moment):
+            return False
+    else:
+        if (http_authority.credential_stored_expired(cred, moment)
+                or http_authority.credential_age_expired(cred, moment)):
+            return False
+    return True
+
+
+def _credential_holds_live_coord_grant(authority_state, project_id, principal, *, now=None):
+    """R2 / C10: whether P2 credential holds its OWN live CAP_COORDINATE grant in project_id."""
     if not isinstance(authority_state, dict) or not project_id or principal is None:
         return False
     if not principal.is_p2 or not principal.agent_id:
         return False
-    # Check credential not revoked if present in state
-    if principal.credential_id:
-        creds = authority_state.get('credentials')
-        if isinstance(creds, dict) and principal.credential_id in creds:
-            cred = creds[principal.credential_id]
-            if not isinstance(cred, dict) or cred.get('revoked'):
-                return False
     agents = authority_state.get('agents')
     agent = agents.get(principal.agent_id) if isinstance(agents, dict) else None
     if not isinstance(agent, dict) or not agent.get('enabled'):
@@ -342,6 +496,13 @@ def _credential_holds_live_coord_grant(authority_state, project_id, principal):
     owner = _user_record(authority_state, owner_uid)
     if owner is None:
         return False
+    # C10: when credential_id is carried, the live credential record MUST exist, not be revoked, and not be expired!
+    if principal.credential_id:
+        if not _credential_record_live(
+            authority_state, principal.credential_id,
+            expected_agent_id=principal.agent_id, expected_user_id=owner_uid, now=now,
+        ):
+            return False
     # Agent's account must still hold CAP_COORDINATE in project_id (issuer bounds its grants)
     if not owner.get('superuser'):
         members = (authority_state.get('memberships') or {}).get(project_id)
@@ -404,15 +565,24 @@ def has_operator_standing(
     return False
 
 
-def approve_operator_allowed(actor, *, dispatch_context=None, operators=None, owners=None, target_project=None):
-    """Single shared operator check for coordinator_writes approval (R5-04, R4, §2 Operator)."""
+def approve_operator_allowed(
+    actor, *, dispatch_context=None, operators=None, owners=None, target_project=None,
+    allow_unscoped_host=False,
+):
+    """Single shared operator check for coordinator_writes approval (R5-04, R4, R9, C07, §2 Operator).
+
+    Fails closed (returns False) when dispatch_context carries no verified principal.
+    Only explicit allow_unscoped_host=True (for pre-S1 direct host library calls without
+    dispatch_context and without ORCHESTRA_VIA_SSH) derives a host principal from actor.
+    """
     dctx = dispatch_context if isinstance(dispatch_context, dict) else None
     princ = principal_from_dispatch_context(dctx, actor=actor) if dctx is not None else None
     if princ is None:
-        if dctx is not None and dctx.get('via_ssh'):
-            princ = Principal(route='ssh', kind='key', verified_id=None, actor=actor, key_principal=None, verified=False)
-        else:
-            princ = Principal(route='host', kind='host', verified_id=actor, actor=actor, verified=bool(actor))
+        if dctx is not None:
+            return False
+        if not allow_unscoped_host or os.environ.get(VIA_SSH_ENV):
+            return False
+        princ = Principal(route='host', kind='host', verified_id=actor, actor=actor, verified=bool(actor))
     owners_resolved = owners
     if callable(owners_resolved):
         from review_workflow import owner_map
@@ -923,7 +1093,7 @@ def serialize_writer_authority(
 
 
 def deserialize_writer_authority(raw):
-    """Reconstruct Principal from a stored R12 writer_authority dict, or None if invalid/P4/bare."""
+    """Reconstruct Principal from a stored R12 writer_authority dict, or None if invalid/P4/bare (C10)."""
     if not isinstance(raw, dict):
         return None
     if raw.get('verified') is not True:
@@ -931,28 +1101,40 @@ def deserialize_writer_authority(raw):
     kind = raw.get('kind')
     route = raw.get('route')
     vid = raw.get('verified_id')
-    if kind not in ('session', 'credential', 'key', 'host', 'admin'):
-        return None
-    if route not in ('web', 'ssh', 'host', 'admin'):
+    if (route, kind) not in VALID_ROUTE_KINDS:
         return None
     if not isinstance(vid, str) or not vid.strip():
         return None
     kp = raw.get('key_principal')
-    if kind == 'key' and (not isinstance(kp, str) or not kp.strip()):
+    uid = raw.get('user_id') if isinstance(raw.get('user_id'), str) and raw.get('user_id').strip() else None
+    aid = raw.get('agent_id') if isinstance(raw.get('agent_id'), str) and raw.get('agent_id').strip() else None
+    cid = raw.get('credential_id') if isinstance(raw.get('credential_id'), str) and raw.get('credential_id').strip() else None
+    if kind == 'key':
+        if not isinstance(kp, str) or not kp.strip() or vid != kp:
+            return None
+    elif kp is not None:
         return None
-    uid = raw.get('user_id') if isinstance(raw.get('user_id'), str) else None
-    if kind == 'session' and not uid:
-        return None
+    if kind == 'session':
+        if not uid or vid != uid:
+            return None
+    if kind == 'credential':
+        if not aid or not uid:
+            return None
     kprojs_raw = raw.get('key_projects')
-    kprojs = frozenset(kprojs_raw) if isinstance(kprojs_raw, list) else None
+    if kprojs_raw is None:
+        kprojs = None
+    elif isinstance(kprojs_raw, list) and all(isinstance(x, str) and x.strip() == x and x for x in kprojs_raw):
+        kprojs = frozenset(kprojs_raw)
+    else:
+        return None
     return Principal(
         route=route,
         kind=kind,
         verified_id=vid,
         actor=raw.get('actor') if isinstance(raw.get('actor'), str) else vid,
         user_id=uid,
-        agent_id=raw.get('agent_id') if isinstance(raw.get('agent_id'), str) else None,
-        credential_id=raw.get('credential_id') if isinstance(raw.get('credential_id'), str) else None,
+        agent_id=aid,
+        credential_id=cid,
         key_principal=kp if isinstance(kp, str) else None,
         key_projects=kprojs,
         verified=True,
@@ -972,10 +1154,10 @@ def recheck_stored_writer(
     web_operators=None,
     owners=None,
 ):
-    """R12 & [C]: Re-derive a stored record's writer standing NOW through the shared functions.
+    """R12 & [C] (C10): Re-derive a stored record's writer standing NOW through the shared functions.
 
     Bare-name records (missing writer_authority), P4 records, writers who lost standing,
-    and read/state errors all return False (count nothing, R5).
+    missing owners/credentials, expired credentials, and read/state errors all return False.
     """
     if not isinstance(record, dict):
         return False
@@ -983,17 +1165,25 @@ def recheck_stored_writer(
     princ = deserialize_writer_authority(wa)
     if princ is None or not princ.verified or princ.is_p4:
         return False
+    eff_target = target_project or area_project
     # Live binding checks by kind
     if princ.kind == 'session':
         if not isinstance(authority_state, dict) or _user_record(authority_state, princ.user_id) is None:
             return False
     elif princ.kind == 'credential':
-        if not isinstance(authority_state, dict):
+        if not isinstance(authority_state, dict) or not princ.agent_id or not princ.credential_id:
+            return False
+        if not _credential_record_live(
+            authority_state, princ.credential_id,
+            expected_agent_id=princ.agent_id, expected_user_id=princ.user_id,
+        ):
             return False
     elif princ.kind == 'key':
-        if owners is not None:
-            if not isinstance(owners, dict) or owners.get(princ.actor) != princ.key_principal:
-                return False
+        # C10: NEVER skip live binding check when owners is None (fail closed!)
+        if not isinstance(owners, dict) or owners.get(princ.actor) != princ.key_principal:
+            return False
+        if eff_target is not None and princ.key_projects is not None and eff_target not in princ.key_projects:
+            return False
     elif princ.kind in ('host', 'admin'):
         # R12: P5/P7 must be verified on the live operators allowlist (not bare name on another route!)
         ops = normalize_operators(operators)
@@ -1058,6 +1248,15 @@ def _unlink_c3_not_voided(area_project, unlinked, program_board, link_state, lin
         return False
     prog_rev_at_unlink = unlinked.get('program_revision_at_unlink')
     if isinstance(program_board, dict):
+        # C08 / C3: check durable c3_area_invalidations ledger FIRST (survives later area removal from lane!)
+        c3_inv = (program_board.get('c3_area_invalidations') or {}).get(area_project)
+        if isinstance(c3_inv, dict):
+            inv_rev = c3_inv.get('last_listed_revision')
+            inv_at = str(c3_inv.get('last_listed_at') or '')
+            if isinstance(prog_rev_at_unlink, int) and isinstance(inv_rev, int) and inv_rev > prog_rev_at_unlink:
+                return False
+            if unlinked_at and inv_at and inv_at > unlinked_at:
+                return False
         for lane in (program_board.get('lanes') or {}).values():
             if not isinstance(lane, dict):
                 continue
@@ -1090,7 +1289,8 @@ def derive_r3_link_state(
     """R3 Link state derivation: returns EXACTLY ONE of 'LIVE', 'STANDALONE', 'RETIRED', 'INDETERMINATE'.
 
     Implements E1 (RETIRED even with active local lane), E4 (write-once program_ever),
-    C3 (live re-link or shared lane-set voids unlink), Q5 + R12/[C] (unlink writer re-checked NOW).
+    C3 (live re-link or shared lane-set voids unlink), Q5 + R12/[C] (unlink writer re-checked NOW),
+    and C02 (LIVE requires exact program_ref_count == 1).
     """
     if corrupt_reason:
         return 'INDETERMINATE'
@@ -1098,10 +1298,13 @@ def derive_r3_link_state(
         return 'INDETERMINATE'
     if isinstance(program_board, dict) and linked_program and program_board.get('project') not in (None, linked_program):
         return 'INDETERMINATE'
-    if isinstance(program_ref_count, int) and program_ref_count >= 2:
+    if type(program_ref_count) is bool or (program_ref_count is not None and type(program_ref_count) is not int):
+        return 'INDETERMINATE'
+    if isinstance(program_ref_count, int) and (program_ref_count < 0 or program_ref_count >= 2):
         return 'INDETERMINATE'
 
-    if link_state == 'linked' and isinstance(linked_program, str) and linked_program:
+    if (link_state == 'linked' and isinstance(linked_program, str) and linked_program
+            and type(program_ref_count) is int and program_ref_count == 1):
         return 'LIVE'
 
     # Check RETIRED: link is not 'linked', valid PM unlink exists that C3 has not voided,
@@ -1126,7 +1329,7 @@ def derive_r3_link_state(
     # Check STANDALONE: no program ref exists AND write-once program_ever is unset
     program_ever = bool(isinstance(area_board, dict) and area_board.get('program_ever'))
     has_retired_unlinks = bool(isinstance(area_board, dict) and (area_board.get('retired_unlinks') or ()))
-    ref_zero = (program_ref_count in (None, 0))
+    ref_zero = (program_ref_count is None or (type(program_ref_count) is int and program_ref_count == 0))
     if (ref_zero and linked_program is None and link_state is None
             and not program_ever and not has_retired_unlinks and unlinked is None):
         return 'STANDALONE'

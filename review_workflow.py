@@ -3356,13 +3356,14 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, revie
                 # kittrial-5bb.687.1 S1 (C2): run idempotent build-attribution hook on reconciled exact-retry contribute
                 if p['operation'] == 'contribute' and dispatch_area_store is not None:
                     import dispatch_board
+                    import dispatch_pairing
                     dispatch_board.record_contribute_attribution(
                         dispatch_area_store,
                         task_id=task,
                         contribution_id=str(c['id']),
                         commit=p['commit'],
                         actor=actor,
-                        native_labels=issue.get('labels') or (),
+                        native_labels=dispatch_pairing.extract_native_labels(issue),
                         program_store=dispatch_prog_store,
                         link_state=dispatch_link_state,
                         link_accepted_at=dispatch_link_accepted_at,
@@ -3496,7 +3497,7 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, revie
                 link_accepted_at=dispatch_link_accepted_at,
                 linked_program=dispatch_linked_program,
                 program_ref_count=dispatch_program_ref_count,
-                native_labels=issue.get('labels') or (),
+                native_labels=dispatch_pairing.extract_native_labels(issue),
                 contribution_id=contrib.get('comment_id') or payload.get('contribution'),
                 commit=contrib.get('commit'),
                 reviewer_actor=payload['reviewer'],
@@ -3532,6 +3533,7 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, revie
                 operators=operators,
                 owners=owners,
                 target_project=(dispatch_area_store.project_id if dispatch_area_store is not None else None),
+                allow_unscoped_host=(dispatch_context is None and dispatch_area_store is None),
             ):
                 raise CoordinatorRuleRefusal('approve refused: the installation setting coordinator_writes is on, so only a '
                                  'listed operator of this project may approve a contribution (or an actor of a '
@@ -3576,7 +3578,7 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, revie
                 link_accepted_at=dispatch_link_accepted_at,
                 linked_program=dispatch_linked_program,
                 program_ref_count=dispatch_program_ref_count,
-                native_labels=issue.get('labels') or (),
+                native_labels=dispatch_pairing.extract_native_labels(issue),
                 contribution_id=contrib.get('comment_id') or payload.get('contribution'),
                 commit=contrib.get('commit'),
                 builder_actor=contrib.get('author'),
@@ -3624,13 +3626,14 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, revie
     # work.py reg_status=='none' and reg_status!='none' with result['id'] committed.
     if payload['operation'] == 'contribute' and dispatch_area_store is not None:
         import dispatch_board
+        import dispatch_pairing
         dispatch_board.record_contribute_attribution(
             dispatch_area_store,
             task_id=task,
             contribution_id=str(result['id']),
             commit=payload['commit'],
             actor=actor,
-            native_labels=issue.get('labels') or (),
+            native_labels=dispatch_pairing.extract_native_labels(issue),
             program_store=dispatch_prog_store,
             link_state=dispatch_link_state,
             link_accepted_at=dispatch_link_accepted_at,

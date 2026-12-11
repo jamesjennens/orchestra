@@ -2590,6 +2590,7 @@ def put_register(
     known_person_checker=None,
     active_person_checker=None,
     known_ref_keys=None,
+    require_verified_recommendation=False,
     now=None,
 ):
     """Create or replace a project's standards register version (R1, R2, R3, R3a, R5)."""
@@ -2932,6 +2933,7 @@ def _commit_new_register_version(
     accepted_draft_id,
     active_person_checker=None,
     known_ref_keys=None,
+    require_verified_recommendation=False,
     now=None,
 ):
     next_ver = 1 if prev_ver_obj is None else (prev_ver_obj['version'] + 1)
@@ -5382,6 +5384,7 @@ def evaluate_approval_signoff(
     git_observation=None,
     active_person_checker=None,
     known_ref_keys=None,
+    require_verified_recommendation=False,
     now=None,
 ):
     """Validate and evaluate ``approve`` against the standards register, gate, CI, and waivers.
@@ -5504,6 +5507,10 @@ def evaluate_approval_signoff(
                 matched_rec = srec
                 break
         if matched_rec is None:
+            raise StandardsRefusal(
+                refusal_invalid_adopt_recommendation(adopt_id, cid, commit), status=422
+            )
+        if require_verified_recommendation and matched_rec.get('author_verified') is not True:
             raise StandardsRefusal(
                 refusal_invalid_adopt_recommendation(adopt_id, cid, commit), status=422
             )
@@ -6865,6 +6872,7 @@ def inspect_review_git_prelock(
     coordinator_writes=False,
     owners=None,
     verified_web_authority=False,
+    dispatch_context=None,
 ):
     """Inspect verified bundle / serving_repo OUTSIDE ``.coordination.lock`` before ``review`` write."""
     clean_args = [tok for tok in (args or []) if tok != '--json']
@@ -6888,9 +6896,17 @@ def inspect_review_git_prelock(
         and coordinator_writes
         and not verified_web_authority
         and actor is not None
-        and not review_workflow.listed_operator_actor(actor, operators, owners)
     ):
-        return None
+        import dispatch_authority
+        if not dispatch_authority.approve_operator_allowed(
+            actor,
+            dispatch_context=dispatch_context,
+            operators=operators,
+            owners=owners,
+            target_project=name,
+            allow_unscoped_host=(dispatch_context is None),
+        ):
+            return None
     if isinstance(payload.get('checks'), list) and len(payload['checks']) > CHECKS_MAX:
         return None
 

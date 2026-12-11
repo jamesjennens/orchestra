@@ -44,7 +44,7 @@ OPERATION = 'recommend'
 FIELDS = {'schema_version', 'operation', 'operation_id', 'task', 'contribution', 'commit', 'verdict', 'summary',
           'items'}
 OPTIONAL_FIELDS = frozenset({'override_decision_id'})
-SERVER_FIELDS = frozenset({'reviewer_lane', 'reviewer_vendor', 'author_verified'})
+SERVER_FIELDS = frozenset({'reviewer_lane', 'reviewer_vendor', 'author_verified', 'author_party'})
 #: The only verdict. A reviewer who wants changes writes request-changes; "approve with
 #: notes" is this verdict with ``items``.
 VERDICTS = ('approve',)
@@ -98,6 +98,11 @@ def validate(payload, task, *, allow_server_fields=False):
                 raise ValueError('Invalid reviewer_vendor')
         if 'author_verified' in payload and not isinstance(payload['author_verified'], bool):
             raise ValueError('Invalid author_verified')
+        if 'author_party' in payload:
+            ap = payload['author_party']
+            if (not isinstance(ap, list) or len(ap) not in (1, 2)
+                    or not all(isinstance(x, str) and x for x in ap)):
+                raise ValueError('Invalid author_party')
     if type(payload['schema_version']) is not int or payload['schema_version'] != 1 or payload['task'] != task:
         raise ValueError('Invalid recommendation version/task')
     if payload['operation'] != OPERATION:
@@ -264,7 +269,7 @@ def _standing(issue, state):
 
 
 def pairing_projection(issue, state):
-    """ONE shared standing-recommendation projection for pre-staging, final approve, and standards (R5-01 / R8)."""
+    """ONE shared standing-recommendation projection for pre-staging, final approve, and standards (R5-01 / R8 / C06)."""
     projected = []
     for _, r_payload, r_comment in _standing(issue, state):
         projected.append({
@@ -272,10 +277,33 @@ def pairing_projection(issue, state):
             'author': r_comment['author'],
             'contribution': r_payload['contribution'],
             'commit': r_payload['commit'],
+            'operation_id': r_payload.get('operation_id'),
             'reviewer_lane': r_payload.get('reviewer_lane'),
             'reviewer_vendor': r_payload.get('reviewer_vendor'),
             'author_verified': bool(r_payload.get('author_verified') is True),
+            'author_party': r_payload.get('author_party'),
             'on_behalf_of': r_payload.get('on_behalf_of'),
+        })
+    return projected
+
+
+def inprocess_pairing_projection(records):
+    """Same shared standing-recommendation projection shape for InProcessBackend pairing and standards (R8 / C06)."""
+    projected = []
+    for srec in records or ():
+        if not isinstance(srec, dict):
+            continue
+        projected.append({
+            'comment_id': str(srec['id']),
+            'author': srec['actor'],
+            'contribution': srec['contribution_id'],
+            'commit': srec['commit'],
+            'operation_id': srec.get('operation_id'),
+            'reviewer_lane': srec.get('reviewer_lane'),
+            'reviewer_vendor': srec.get('reviewer_vendor'),
+            'author_verified': bool(srec.get('author_verified') is True),
+            'author_party': srec.get('author_party'),
+            'on_behalf_of': srec.get('on_behalf_of'),
         })
     return projected
 
@@ -380,7 +408,7 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, dispa
             link_accepted_at=dctx.get('link_accepted_at'),
             linked_program=dctx.get('program') or (prog_store.project_id if prog_store is not None else None),
             program_ref_count=dctx.get('program_ref_count'),
-            native_labels=issue.get('labels') or (),
+            native_labels=dispatch_pairing.extract_native_labels(issue),
             contribution_id=payload['contribution'],
             commit=payload['commit'],
             reviewer_actor=actor,
@@ -402,6 +430,15 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, dispa
             to_write['reviewer_lane'] = rev_lane
             to_write['reviewer_vendor'] = pr['reviewer_vendor']
             to_write['author_verified'] = incoming_verified
+            to_write['author_party'] = dispatch_authority.serialize_party(
+                dispatch_authority.derive_party(
+                    caller_princ,
+                    operators=operators,
+                    web_operators=dctx.get('web_operators'),
+                    owners=dctx.get('owners'),
+                    authority_state=dctx.get('authority_state'),
+                )
+            )
             pairing_override_used = pr.get('override_used')
 
     # One standing recommendation for a contribution from each actor (kittrial-5bb.154),

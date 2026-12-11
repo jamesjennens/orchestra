@@ -1790,10 +1790,19 @@ def find_read(root, path, name, request, key_projects=None, key_principal=None):
 def execute(root,request,authority_config=None,require_authority=False,key_projects=None,key_principal=None,frame=None,rows=None,authority_state=None):
     key_project_refusal(request,key_projects)
     import dispatch_authority
-    dispatch_authority.check_route_exclusivity(
-        authority_config=authority_config,
-        via_ssh=bool(os.environ.get(dispatch_authority.VIA_SSH_ENV)),
-    )
+    try:
+        dispatch_authority.check_route_exclusivity(
+            authority_config=authority_config,
+            via_ssh=bool(os.environ.get(dispatch_authority.VIA_SSH_ENV)),
+            key_projects=key_projects,
+            key_principal=key_principal,
+        )
+    except dispatch_authority.PairingRefusal as error:
+        if (isinstance(request,dict) and request.get('action')=='coordinator'
+                and isinstance(request.get('args'),list)
+                and request['args'][:1] in (['notes'],['owner-facts'])):
+            return {'returncode':2,'stdout':'','stderr':str(error)+'\n','host_notes_status':error.status}
+        raise
     # ``rows`` and ``authority_state`` (kittrial-5bb.592 r5, the Agents page's direct read) are Python-only arguments of
     # this one path, after its gate: main's stdin loop never passes them and a request's own fields never become them.
     # kittrial-5bb.454 (the trust boundary): an HTTP-shaped actor, or a look-alike, is refused on every action of a
@@ -1850,89 +1859,9 @@ def _is_via_ssh(via_ssh=None, key_projects=None, key_principal=None):
 
 
 def _area_may_have_board(root, path, name):
-    """R5-06 / R6: Area-scoped dispatch-board discovery using full HostDispatchStore.exists() marker semantics.
-
-    Returns True iff:
-    (1) This area's own HostDispatchStore has any marker (.dispatch-board.json or .dispatch-board,
-        including symlinks); OR
-    (2) Another project under root/projects has a board marker that lists this area OR is corrupt/
-        symlinked/unreadable (so a shared-only area linked to a program with a dangling snapshot is
-        ALWAYS discovered and refused corrupt_registry).
-    An UNRELATED project's valid board or board journal that does NOT mention this area NEVER
-    pulls this unpaired area into reference reads.
-    Any OSError inspecting markers raises PairingRefusal (INDETERMINATE, fail closed).
-    """
+    """R5-06 / R6 / C04: Delegate to portable dispatch_board.area_may_have_board."""
     import dispatch_board
-    import dispatch_pairing
-    import export_requirements
-    from regular_file import read_regular_text
-
-    area_store = dispatch_board.HostDispatchStore(path, name)
-    try:
-        if area_store.exists():
-            return True
-    except OSError as err:
-        raise dispatch_pairing.PairingRefusal(
-            'Pairing refused: dispatch board path for %s cannot be verified (%s)' % (name, err),
-            status=503, code='corrupt_board',
-        ) from None
-
-    proj_root = Path(root) / 'projects'
-    try:
-        if not proj_root.is_dir():
-            return False
-        children = list(proj_root.iterdir())
-    except OSError as err:
-        raise dispatch_pairing.PairingRefusal(
-            'Pairing refused: projects directory cannot be verified for %s (%s)' % (name, err),
-            status=503, code='corrupt_board',
-        ) from None
-
-    for child in children:
-        try:
-            if child == path or not child.is_dir():
-                continue
-            c_store = dispatch_board.HostDispatchStore(child, child.name)
-            if not c_store.exists():
-                continue
-            # Dangling or symlinked snapshot/journal in another project could be our program's corrupt board!
-            if c_store.board_path.is_symlink() or c_store.journal_dir.is_symlink():
-                return True
-            if c_store.board_path.exists():
-                try:
-                    snap = c_store.read_raw()
-                except dispatch_pairing.PairingRefusal:
-                    # Corrupt snapshot in another project -> cannot prove unrelated
-                    return True
-                if isinstance(snap, dict):
-                    if snap.get('project') == name:
-                        return True
-                    for lane in (snap.get('lanes') or {}).values():
-                        if isinstance(lane, dict) and name in (lane.get('areas') or ()):
-                            return True
-                continue
-            # Journal dir without snapshot: inspect valid journal files; skip if none mentions this area
-            if c_store.journal_dir.exists():
-                for jf in c_store.journal_dir.glob('*.json'):
-                    if jf.is_symlink():
-                        return True
-                    try:
-                        rec = export_requirements.parse_json(read_regular_text(jf))
-                    except Exception:
-                        return True
-                    if not isinstance(rec, dict):
-                        return True
-                    if rec.get('project') == name or rec.get('area') == name:
-                        return True
-                    lane_rec = rec.get('lane')
-                    if isinstance(lane_rec, dict) and name in (lane_rec.get('areas') or ()):
-                        return True
-        except OSError as err:
-            raise dispatch_pairing.PairingRefusal(
-                'Pairing refused: dispatch board discovery failed for %s (%s)' % (name, err),
-                status=503, code='corrupt_board',
-            ) from None
-    return False
+    return dispatch_board.area_may_have_board(root, path, name)
 
 
 def _ssh_dispatch_operator_standing(path, actor, operators, key_projects=None, key_principal=None, *, via_ssh=None):
@@ -1961,7 +1890,8 @@ def _ssh_dispatch_operator_standing(path, actor, operators, key_projects=None, k
 def _resolve_dispatch_context(root, path, name, actor, *, authority_config=None, authority_state=None,
                               operators=None, uid=None, key_projects=None, key_principal=None,
                               web_has_coord=False, require_authority_read=False,
-                              via_ssh=None, project_path=None, area_lock_held=False, request=None):
+                              via_ssh=None, project_path=None, area_lock_held=False, request=None,
+                              verify_project_capability=True):
     """Server-side trusted dispatch-board context (AUTHORITY-MODEL-687s1.md v3.2, R1-R12).
 
     Resolves the Principal, linked program, R3 link state, and all §2 standings strictly through
@@ -1996,19 +1926,19 @@ def _resolve_dispatch_context(root, path, name, actor, *, authority_config=None,
             status=503, code='corrupt_board',
         ) from None
 
-    # Load session owners map (R5: fail closed when key_principal is bound and registry unreadable)
+    # Load session owners map on BOTH SSH/host AND canonical web routes (C10 / R12: needed to
+    # revalidate stored P3 key writers at read time; R5: fail closed when key_principal is bound)
     owned = None
-    if authority_config is None:
-        try:
-            from sessions import owners as _session_owners
-            owned = _session_owners(path)
-        except (ValueError, OSError) as err:
-            if key_principal is not None:
-                raise dispatch_pairing.PairingRefusal(
-                    'Pairing refused: session owners map for %s cannot be verified (%s)' % (name, err),
-                    status=503, code='owners_unreadable',
-                ) from None
-            owned = None
+    try:
+        from sessions import owners as _session_owners
+        owned = _session_owners(path)
+    except (ValueError, OSError) as err:
+        if key_principal is not None:
+            raise dispatch_pairing.PairingRefusal(
+                'Pairing refused: session owners map for %s cannot be verified (%s)' % (name, err),
+                status=503, code='owners_unreadable',
+            ) from None
+        owned = None
 
     def _run_proj(proj_path):
         def _r(argv):
@@ -2018,20 +1948,31 @@ def _resolve_dispatch_context(root, path, name, actor, *, authority_config=None,
 
     may_have_board = has_area_board or _area_may_have_board(root, path, name)
     area_ref_items = []
-    if (may_have_board or require_authority_read or authority_state is not None) and (path / '.beads' / 'metadata.json').is_file():
-        try:
-            if area_lock_held:
-                area_rows = cached_export_rows(root, path, _run_proj(path), name)
-            else:
-                with held_coordination_lock(path, shared=True):
+    area_refs_checked = False
+    if may_have_board or require_authority_read or authority_state is not None:
+        if (path / '.beads' / 'metadata.json').is_file():
+            try:
+                if area_lock_held:
                     area_rows = cached_export_rows(root, path, _run_proj(path), name)
-            area_ref_items = reference_records.links(area_rows, ops).get('items') or []
-        except Exception as err:
+                else:
+                    with held_coordination_lock(path, shared=True):
+                        area_rows = cached_export_rows(root, path, _run_proj(path), name)
+                area_ref_items = reference_records.links(area_rows, ops).get('items') or []
+                area_refs_checked = True
+            except Exception as err:
+                raise dispatch_pairing.PairingRefusal(
+                    'Pairing refused: area program link references for %s cannot be verified (%s); '
+                    'repair reference state before proceeding.' % (name, err),
+                    status=503, code='link_unreadable',
+                ) from None
+        elif may_have_board and not has_area_board:
+            # C04 / R6: discovery flagged a sibling board/damaged marker, and we cannot read this
+            # area's own references to prove it is unrelated -> MUST fail closed, never return STANDALONE!
             raise dispatch_pairing.PairingRefusal(
-                'Pairing refused: area program link references for %s cannot be verified (%s); '
-                'repair reference state before proceeding.' % (name, err),
+                'Pairing refused: area %s lacks readable beads metadata to verify link status after board discovery.'
+                % (name,),
                 status=503, code='link_unreadable',
-            ) from None
+            )
 
     has_member_ref = any(
         isinstance(it, dict) and it.get('key') == program_links.MEMBER_OF for it in area_ref_items
@@ -2154,35 +2095,46 @@ def _resolve_dispatch_context(root, path, name, actor, *, authority_config=None,
             program_path = cand
             program_store = dispatch_board.HostDispatchStore(program_path, program_id)
 
-    # C3 / cx2 / r2-2 / E4: durably retire an old unlink & set write-once program_ever on observed live link!
-    if link_state_val == 'linked' and area_store.exists():
-        cur_snap = area_store.read_raw()
-        if isinstance(cur_snap, dict) and (isinstance(cur_snap.get('unlinked'), dict) or cur_snap.get('program_ever') is not True):
-            if area_lock_held:
-                dispatch_board.retire_unlink_if_linked(
-                    area_store, link_state=link_state_val, linked_program=program_id,
-                )
-            else:
-                with held_coordination_lock(path, shared=False):
-                    dispatch_board.retire_unlink_if_linked(
-                        area_store, link_state=link_state_val, linked_program=program_id,
-                    )
-
     # Resolve single Principal + R3 state + §2 standings strictly through dispatch_authority!
     princ = dispatch_authority.resolve_endpoint_principal(
         actor=actor, project=name, authority_config=authority_config,
         request=request, authority_state=st, via_ssh=via_ssh,
         key_projects=key_projects, key_principal=key_principal,
         owners=owned, fallback_uid=uid,
+        verify_project_capability=verify_project_capability,
     )
     area_snap_ro = area_store.read_raw() if area_store.exists() else None
     prog_snap_ro = None
+    prog_corrupt_reason = None
     if program_store is not None and program_store.exists():
         try:
             prog_snap_ro = program_store.read_raw()
-        except dispatch_pairing.PairingRefusal:
-            # Corrupt program board stays None here so callers checking program_store.read_raw() surface corrupt_registry
+        except dispatch_pairing.PairingRefusal as err:
+            # C02 / R5: NEVER map corrupt program board to None before standing derivation!
+            # Record corrupt_reason so derive_r3_link_state returns INDETERMINATE and withholds PM/coord.
             prog_snap_ro = None
+            prog_corrupt_reason = str(err)
+
+    # C02 / C3 / cx2 / r2-2 / E4: durably retire an old unlink & set write-once program_ever on
+    # observed valid LIVE link — INCLUDING shared-only areas whose local board does not exist yet!
+    if (link_state_val == 'linked' and program_ref_count == 1 and prog_corrupt_reason is None
+            and (area_store.exists() or prog_snap_ro is not None)):
+        need_unlink_retire = isinstance(area_snap_ro, dict) and isinstance(area_snap_ro.get('unlinked'), dict)
+        need_prog_ever = (area_snap_ro is None) or (isinstance(area_snap_ro, dict) and area_snap_ro.get('program_ever') is not True)
+        if need_unlink_retire or need_prog_ever:
+            def _do_live_link_markers():
+                if need_unlink_retire:
+                    dispatch_board.retire_unlink_if_linked(
+                        area_store, link_state=link_state_val, linked_program=program_id,
+                    )
+                elif need_prog_ever:
+                    dispatch_board.mark_program_ever(area_store, program=program_id)
+            if area_lock_held:
+                _do_live_link_markers()
+            else:
+                with held_coordination_lock(path, shared=False):
+                    _do_live_link_markers()
+            area_snap_ro = area_store.read_raw() if area_store.exists() else None
     r3_state = dispatch_authority.derive_r3_link_state(
         area_project=name,
         area_board=area_snap_ro,
@@ -2191,6 +2143,7 @@ def _resolve_dispatch_context(root, path, name, actor, *, authority_config=None,
         link_state=link_state_val,
         link_accepted_at=link_accepted_at,
         program_ref_count=program_ref_count,
+        corrupt_reason=prog_corrupt_reason,
         authority_state=st,
         operators=ops,
         web_operators=web_ops,
@@ -2213,6 +2166,7 @@ def _resolve_dispatch_context(root, path, name, actor, *, authority_config=None,
         'link_state': link_state_val,
         'link_accepted_at': link_accepted_at,
         'program_ref_count': program_ref_count,
+        'corrupt_reason': prog_corrupt_reason,
         'r3_state': r3_state,
         'principal': princ,
         'via_ssh': dispatch_authority.is_via_ssh(via_ssh, key_projects, key_principal),
@@ -2314,8 +2268,33 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
     key_principal_refusal(request,path,key_principal)
     # Launched by the HTTP service, an HTTP-shaped actor still needs the verified
     # descriptor on every action, with or without --require-authority (review 01a10262).
-    denied=http_actor_denial(request,authority_config)
-    if denied is not None:return denied
+    # C11: For dispatch-board, verify live session/credential identity and actor binding here
+    # without requiring direct area CAP_COORDINATE so Q1 web_operators and Q2 LIVE program PMs
+    # reach dispatch_authority's unified S1 standing check inside action == 'dispatch-board'.
+    if request.get('action') in ('dispatch-board', 'dispatch') and authority_config is not None:
+        import http_authority as _ha_db
+        import dispatch_authority as _da_db
+        _head_db = _ha_db.http_actor_id(request.get('actor'))
+        if _head_db is not None:
+            _auth_db = request.get('authority')
+            if not isinstance(_auth_db, dict):
+                return {'returncode': 126, 'stdout': '', 'stderr': 'Live authority descriptor required\n', 'authority_status': 401}
+            _desc_db = {k: v for k, v in _auth_db.items() if k not in ('store', 'lock')}
+            try:
+                _st_db = _ha_db.read_state(authority_config.store)
+            except _ha_db.AuthorityDenied as _den_db:
+                return {'returncode': 126, 'stdout': '', 'stderr': '%s\n' % _den_db.message, 'authority_status': _den_db.status}
+            _ok_id, _, _info_db = _da_db._verify_web_identity(_st_db, _desc_db)
+            if not _ok_id:
+                return {'returncode': 126, 'stdout': '', 'stderr': 'Authentication is no longer valid\n', 'authority_status': 401}
+            _allowed_db = {_info_db.get('user_id')}
+            if _info_db.get('agent_id'):
+                _allowed_db.add(_info_db['agent_id'])
+            if _head_db not in _allowed_db:
+                return {'returncode': 126, 'stdout': '', 'stderr': 'The actor is not the account or agent the live-authority descriptor names\n', 'authority_status': 403}
+    else:
+        denied=http_actor_denial(request,authority_config)
+        if denied is not None:return denied
     # And a name WITHOUT that shape, sent by the web service with a descriptor, is written only
     # by a worker credential inside a namespace that is nobody else's (kittrial-5bb.184).
     denied=descriptor_actor_denial(request,authority_config,lambda rows=False,own=():reserved_actors(root,path,rows,own))
@@ -2380,12 +2359,10 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         if not isinstance(body, dict):
             raise ValueError('dispatch-board requires a JSON object payload')
         operators = configured_operators(root)
-        # r3-m1 / v3.2: Authority MUST come ONLY from server-side Principal via dispatch_authority!
-        uid_w = None
-        web_has_coord = False
-        if authority_config is not None:
-            uid_w, web_has_coord = _verified_dispatch_web_uid(request, authority_config, name, capability=None)
-        else:
+        # C11 / r3-m1 / v3.2: Authority MUST come ONLY from server-side Principal via dispatch_authority!
+        # Verify live session/credential identity WITHOUT requiring direct area CAP_COORDINATE first so
+        # Q1 web_operators and Q2 LIVE program coordinators get identical S1 standing on both web backends.
+        if authority_config is None:
             # SSH/host dispatch-board writes require operator standing; refuse non-operator keys
             # immediately (403) before reading program link references or bd!
             if not _ssh_dispatch_operator_standing(path, actor, operators, key_projects, key_principal):
@@ -2396,11 +2373,12 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                 )
         dctx = _resolve_dispatch_context(
             root, path, name, actor, authority_config=authority_config,
-            authority_state=authority_state, operators=operators, uid=uid_w,
+            authority_state=authority_state, operators=operators, uid=None,
             key_projects=key_projects, key_principal=key_principal,
-            web_has_coord=web_has_coord, require_authority_read=True,
+            web_has_coord=False, require_authority_read=True,
             project_path=lambda other: project_dir(root, other),
             request=request,
+            verify_project_capability=False,
         )
         if not (dctx['is_pm'] or dctx['is_area_coord']):
             from dispatch_pairing import PairingRefusal
@@ -2454,16 +2432,75 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                 if not isinstance(row_t, dict):
                     native_labels = None
                     labels_error = 'task %s not found or unreadable' % task_hint
-                elif isinstance(row_t.get('labels'), list):
-                    native_labels = tuple(row_t['labels'])
-                elif row_t.get('labels') is None:
-                    native_labels = ()
                 else:
-                    native_labels = None
-                    labels_error = 'task %s labels field malformed' % task_hint
+                    import dispatch_pairing as _dp_lbl
+                    extracted_lbls = _dp_lbl.extract_native_labels(row_t)
+                    if extracted_lbls is None:
+                        native_labels = None
+                        labels_error = 'task %s labels field missing or malformed' % task_hint
+                    else:
+                        native_labels = extracted_lbls
             except Exception as err:
                 native_labels = None
                 labels_error = str(err)
+        def _recheck_web_dispatch_under_lock():
+            if authority_config is None:
+                return
+            import dispatch_authority
+            import http_authority
+            from dispatch_pairing import PairingRefusal
+            try:
+                fresh_state = http_authority.read_state(Path(authority_config.store))
+            except Exception as err:
+                raise PairingRefusal(
+                    'Dispatch %s refused: authority store unreadable under lock (%s).' % (op, err),
+                    status=503, code='authority_unreadable',
+                ) from None
+            if not isinstance(fresh_state, dict):
+                raise PairingRefusal(
+                    'Dispatch %s refused: authority store unreadable under lock.' % op,
+                    status=503, code='authority_unreadable',
+                )
+            fresh_p = dispatch_authority.resolve_endpoint_principal(
+                actor=actor,
+                project=name,
+                authority_config=authority_config,
+                authority_state=fresh_state,
+                request=request,
+                via_ssh=False,
+                key_projects=key_projects,
+                key_principal=key_principal,
+                owners=dctx.get('owners'),
+                verify_project_capability=False,
+            )
+            if not fresh_p.verified:
+                raise PairingRefusal(
+                    'Dispatch %s refused: authentication is no longer valid under lock.' % op,
+                    status=401, code='unauthenticated',
+                )
+            fresh_web_ops = dispatch_authority.configured_web_operators(root, strict=True)
+            fresh_pm = dispatch_authority.has_pm_standing(
+                fresh_p, area_project=name, linked_program=dctx['program'],
+                r3_state=dctx.get('r3_state'), authority_state=fresh_state,
+                operators=operators, web_operators=fresh_web_ops, owners=dctx.get('owners'),
+            )
+            fresh_ac = dispatch_authority.has_area_coordinator_standing(
+                fresh_p, area_project=name, linked_program=dctx['program'],
+                r3_state=dctx.get('r3_state'), authority_state=fresh_state,
+                operators=operators, web_operators=fresh_web_ops, owners=dctx.get('owners'),
+            )
+            if op in ('security-clear', 'unlink'):
+                if not fresh_pm:
+                    raise PairingRefusal(
+                        'Dispatch %s refused: PM standing no longer valid under lock.' % op,
+                        status=403, code='forbidden',
+                    )
+            elif not (fresh_pm or fresh_ac):
+                raise PairingRefusal(
+                    'Dispatch %s refused: coordinator or PM standing no longer valid under lock.' % op,
+                    status=403, code='forbidden',
+                )
+
         result = dispatch_board.execute_locked_mutation(
             root=root, area_path=path, area_id=name,
             program_path=dctx['program_path'], program_id=dctx['program'],
@@ -2477,6 +2514,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
             decision_loader=dctx['decision_loader'],
             authority_state=dctx['authority_state'], operators=operators,
             web_operators=dctx.get('web_operators'), owners=dctx.get('owners'),
+            authority_recheck=_recheck_web_dispatch_under_lock if authority_config is not None else None,
         )
         return {'returncode': 0, 'stdout': json.dumps(result, ensure_ascii=False, indent=2) + '\n', 'stderr': ''}
     if action in ('handoff','review','work','wait','waiting') and not (action=='waiting' and isinstance(request.get('args'),list) and request.get('args')[:1]==['snooze']):
@@ -2574,6 +2612,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                     link_accepted_at=dispatch_ctx.get('link_accepted_at'),
                     linked_program=dispatch_ctx.get('program'),
                     program_ref_count=dispatch_ctx.get('program_ref_count'),
+                    corrupt_reason=dispatch_ctx.get('corrupt_reason'),
                     authority_state=dispatch_ctx.get('authority_state'),
                     operators=operators, web_operators=dispatch_ctx.get('web_operators'),
                     owners=dispatch_ctx.get('owners'),
@@ -2600,7 +2639,8 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                 root,path,name,args,request.get('attachments',{}),_show_single_prelock,
                 actor=actor,operators=operators,
                 coordinator_writes=rules['coordinator_writes'],owners=owners,
-                verified_web_authority=verified_web_authority(request,authority_config,CAP_APPROVE,name))
+                verified_web_authority=verified_web_authority(request,authority_config,CAP_APPROVE,name),
+                dispatch_context=dispatch_ctx)
         def work_effect():
             read_context = {}
             if action in ('work', 'wait', 'waiting') and args[:1] != ['summary']:
@@ -4785,19 +4825,76 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         dctx_bd = None
         activation_bd = None
 
+        def _bd_parent_id(argv_tokens):
+            for idx_t, tok in enumerate(argv_tokens or ()):
+                if tok == '--parent' and idx_t + 1 < len(argv_tokens):
+                    return argv_tokens[idx_t + 1]
+                if tok.startswith('--parent='):
+                    return tok.split('=', 1)[1]
+            return None
+
+        def _parent_sticky_security(parent_tid, area_snap_cur):
+            if not parent_tid or not isinstance(area_snap_cur, dict):
+                return False
+            st_p = (area_snap_cur.get('sticky_security') or {}).get(parent_tid)
+            return isinstance(st_p, dict) and st_p.get('security') is True and not st_p.get('cleared')
+
         def _run_guarded_bd(checked_argv, assign_note, *, sec_ctx=None, sec_act=None, sec_inherited=False):
             runner=_make_bd_runner()
             def bd_effect():
+                pending_key = None
+                pre_latched_update = False
+                if sec_ctx is not None and isinstance(sec_act, dict) and sec_act.get('active'):
+                    area_store_eff = sec_ctx['area_store']
+                    if checked_argv and checked_argv[0] == 'update':
+                        # C05 / R7: task IDs are known BEFORE native bd update; latch sticky_security
+                        # BEFORE executing native bd so a latch failure leaves ZERO native mutation!
+                        upd_tids = dispatch_board._extract_task_ids_from_bd(checked_argv, '')
+                        for tid_u in upd_tids:
+                            try:
+                                dispatch_board.latch_sticky_security(area_store_eff, tid_u, caller=actor, source='label')
+                            except dispatch_pairing.PairingRefusal:
+                                raise
+                            except Exception as err:
+                                raise dispatch_pairing.PairingRefusal(
+                                    'Pre-effect sticky_security latch failed for %s: %s' % (tid_u, err),
+                                    status=503, code='latch_failed',
+                                ) from None
+                        pre_latched_update = bool(upd_tids)
+                    elif checked_argv and checked_argv[0] == 'create':
+                        # C05 / R7: persist recoverable pending latch BEFORE native bd create so if
+                        # ID extraction or post-create latch fails, readers fail closed (security=True)!
+                        import secrets as _sec_mod
+                        pending_key = 'create-' + _sec_mod.token_hex(8)
+                        try:
+                            dispatch_board.record_pending_security_latch(
+                                area_store_eff, pending_key, caller=actor,
+                                parent=_bd_parent_id(checked_argv), source='label',
+                            )
+                        except dispatch_pairing.PairingRefusal:
+                            raise
+                        except Exception as err:
+                            raise dispatch_pairing.PairingRefusal(
+                                'Pre-effect pending sticky_security latch failed for %s: %s' % (name, err),
+                                status=503, code='latch_failed',
+                            ) from None
                 answer=runner(checked_argv)
-                if sec_ctx is not None and isinstance(answer,dict) and answer.get('returncode')==0:
-                    dispatch_board.latch_sticky_security_after_bd(
-                        path, name, checked_argv, answer.get('stdout') or '', actor=actor,
-                        program_store=sec_ctx.get('program_store'),
-                        link_state=sec_ctx.get('link_state'),
-                        link_accepted_at=sec_ctx.get('link_accepted_at'),
-                        inherited_security=sec_inherited,
-                        activation=sec_act,
-                    )
+                if sec_ctx is not None and isinstance(answer,dict):
+                    if answer.get('returncode')==0:
+                        if not pre_latched_update:
+                            dispatch_board.latch_sticky_security_after_bd(
+                                path, name, checked_argv, answer.get('stdout') or '', actor=actor,
+                                program_store=sec_ctx.get('program_store'),
+                                link_state=sec_ctx.get('link_state'),
+                                link_accepted_at=sec_ctx.get('link_accepted_at'),
+                                inherited_security=sec_inherited,
+                                activation=sec_act,
+                                pending_key=pending_key,
+                            )
+                    elif pending_key is not None:
+                        dispatch_board.clear_pending_security_latch(
+                            sec_ctx['area_store'], pending_key, caller=actor,
+                        )
                 if assign_note and isinstance(answer,dict):
                     answer=dict(answer)
                     answer['stderr']=(answer.get('stderr') or '')+assign_note+'\n'
@@ -4810,6 +4907,12 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
             denied,inherited_labels,final_checked,assignment_note=_run_bd_guards(final)
             if denied is not None:return denied
             inherited_sec = 'security' in {str(lbl).strip().lower() for lbl in (inherited_labels or ())}
+            if not inherited_sec and final_checked and final_checked[0] == 'create':
+                p_tid = _bd_parent_id(final_checked)
+                if p_tid:
+                    a_st_p1 = dispatch_board.HostDispatchStore(path, name)
+                    if a_st_p1.exists():
+                        inherited_sec = _parent_sticky_security(p_tid, a_st_p1.read_raw())
             needs_sec_latch = bool(
                 final_checked and final_checked[0] in ('create','update')
                 and (dispatch_board._bd_argv_adds_security_label(final_checked) or inherited_sec)
@@ -4828,26 +4931,51 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         area_board_pre = dctx_bd['area_store'].read_raw() if dctx_bd['area_store'].exists() else None
         prog_store_pre = dctx_bd.get('program_store')
         prog_board_pre = prog_store_pre.read_raw() if (prog_store_pre is not None and prog_store_pre.exists()) else None
+        ops_bd = configured_operators(root)
         activation_bd = dispatch_pairing.evaluate_board_activation(
             project=name, area_board=area_board_pre, program_board=prog_board_pre,
             link_state=dctx_bd.get('link_state'),
             link_accepted_at=dctx_bd.get('link_accepted_at'),
             linked_program=dctx_bd.get('program'),
             program_ref_count=dctx_bd.get('program_ref_count'),
+            corrupt_reason=dctx_bd.get('corrupt_reason'),
             authority_state=dctx_bd.get('authority_state'),
-            operators=configured_operators(root),
+            operators=ops_bd,
             web_operators=dctx_bd.get('web_operators'),
             owners=dctx_bd.get('owners'),
             item_label=name,
         )
 
-        # Phase 3 (re-acquire area write lock, REVALIDATE guards, run native write + area-only latch!)
+        # Phase 3 (re-acquire area write lock, REVALIDATE guards AND area board / activation, run native write + latch!)
         with held_coordination_lock(path,shared=bd_lock_shared):
             denied,inherited_labels,final_checked,assignment_note=_run_bd_guards(final)
             if denied is not None:return denied
+            area_board_now = dctx_bd['area_store'].read_raw() if dctx_bd['area_store'].exists() else None
+            activation_now = dispatch_pairing.evaluate_board_activation(
+                project=name, area_board=area_board_now, program_board=prog_board_pre,
+                link_state=dctx_bd.get('link_state'),
+                link_accepted_at=dctx_bd.get('link_accepted_at'),
+                linked_program=dctx_bd.get('program'),
+                program_ref_count=dctx_bd.get('program_ref_count'),
+                corrupt_reason=dctx_bd.get('corrupt_reason'),
+                authority_state=dctx_bd.get('authority_state'),
+                operators=ops_bd,
+                web_operators=dctx_bd.get('web_operators'),
+                owners=dctx_bd.get('owners'),
+                item_label=name,
+            )
+            pre_rev = area_board_pre.get('revision') if isinstance(area_board_pre, dict) else None
+            now_rev = area_board_now.get('revision') if isinstance(area_board_now, dict) else None
+            if (area_board_pre is None) != (area_board_now is None) or pre_rev != now_rev or activation_now != activation_bd:
+                raise dispatch_pairing.PairingRefusal(
+                    'Dispatch board state changed between lock phases for %s; retry the operation.' % name,
+                    status=409, code='concurrent_state_change',
+                )
             inherited_sec = 'security' in {str(lbl).strip().lower() for lbl in (inherited_labels or ())}
+            if not inherited_sec and final_checked and final_checked[0] == 'create':
+                inherited_sec = _parent_sticky_security(_bd_parent_id(final_checked), area_board_now)
             return _run_guarded_bd(final_checked, assignment_note,
-                                   sec_ctx=dctx_bd, sec_act=activation_bd, sec_inherited=inherited_sec)
+                                   sec_ctx=dctx_bd, sec_act=activation_now, sec_inherited=inherited_sec)
 
 # --- the commands a contributor may run (kittrial-5bb.283) --------------------------------
 # This is a COPY of the table in client.py, kept byte-for-byte equal by tests/test_endpoint_help.py:

@@ -2392,11 +2392,13 @@ class AnchoredRouteReplayTests(unittest.TestCase):
         from types import SimpleNamespace
         from unittest.mock import patch
         actor = actor or self.uid
+        is_key_route = (key_principal is not None or key_projects is not None)
         req = {
             'project': project, 'actor': actor, 'action': action, 'args': list(args),
             'attachments': {'p': {'flag': '--file', 'text': json.dumps(body)}},
-            'authority': {'user_id': actor, 'via': 'session', 'session_hash': 'sess-route'},
         }
+        if not is_key_route:
+            req['authority'] = {'user_id': actor, 'via': 'session', 'session_hash': 'sess-route'}
 
         def fake_native_run(cmd, env, timeout=60):
             # cmd = [root/bin/bd, --directory, path, --sandbox, (--actor, actor,)? *argv]
@@ -2406,22 +2408,22 @@ class AnchoredRouteReplayTests(unittest.TestCase):
             stdout = self._run_bd(self.root, proj, rest)
             return subprocess.CompletedProcess(cmd, 0, stdout, '')
 
-        auth_cfg = SimpleNamespace(store=str(self.state_file), lock=str(self.state_file) + '.lock')
+        auth_cfg = None if is_key_route else SimpleNamespace(store=str(self.state_file), lock=str(self.state_file) + '.lock')
         with ExitStack() as stack:
             stack.enter_context(patch.object(endpoint.native, 'run', side_effect=fake_native_run))
             stack.enter_context(patch.object(endpoint, 'guarded_write', lambda root, r, j, fn, **kw: fn()))
             for fn_name in ('http_actor_denial', 'descriptor_actor_denial', 'block_mismatch_denial'):
                 stack.enter_context(patch.object(endpoint, fn_name, return_value=None))
-            if key_principal is not None:
+            if is_key_route:
                 stack.enter_context(patch.object(endpoint, 'key_principal_refusal', return_value=None))
                 stack.enter_context(patch.object(endpoint, 'coordinator_refusal', return_value=None))
-            stack.enter_context(patch.object(endpoint, 'verified_web_authority', return_value=True))
+            stack.enter_context(patch.object(endpoint, 'verified_web_authority', return_value=not is_key_route))
             stack.enter_context(patch.object(endpoint, 'configured_coordinator_rules',
                                              return_value={'coordinator_writes': True, 'independent_approval': False}))
             stack.enter_context(patch.object(http_authority, 'read_state', return_value=copy.deepcopy(self.state)))
             try:
                 return endpoint.execute(self.root, req, authority_config=auth_cfg,
-                                        require_authority=True, key_projects=key_projects,
+                                        require_authority=not is_key_route, key_projects=key_projects,
                                         key_principal=key_principal)
             except ValueError as err:
                 return {'returncode': 2, 'stdout': '', 'stderr': str(err)}

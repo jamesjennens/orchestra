@@ -328,31 +328,24 @@ def evaluate_board_activation(
             'local_only': False, 'reason': 'dispatch-unlink-v1',
         }
 
-    # R3 INDETERMINATE: refuses every pairing-gated op when any board/program pairing marker exists
-    # or two+ program references exist.
+    # R3 INDETERMINATE (C02, R3, R6): ALWAYS refuses every pairing-gated op (no allowed inactive path).
     if r3_state == 'INDETERMINATE':
-        has_pairing_signal = (
-            area_has_lanes or ever_active or prog_lists_area or program_ever
-            or (isinstance(area_board, dict) and (area_board.get('unlinked') is not None or bool(area_board.get('retired_unlinks'))))
-            or (isinstance(program_ref_count, int) and program_ref_count >= 2)
-            or (program_board is not None and prog_has_lanes)
+        raise PairingRefusal(
+            'Pairing refused for %s: program link for area %s is indeterminate (%s); '
+            'pairing cannot be bypassed by dropping or breaking the link '
+            '(retire only via PM-attested dispatch-unlink-v1).' % (item_label, project, link_state or 'missing'),
+            status=409, code='non_live_link',
         )
-        if has_pairing_signal:
-            raise PairingRefusal(
-                'Pairing refused for %s: program link for area %s is indeterminate (%s); '
-                'pairing cannot be bypassed by dropping or breaking the link '
-                '(retire only via PM-attested dispatch-unlink-v1).' % (item_label, project, link_state or 'missing'),
-                status=409, code='non_live_link',
-            )
-        return {'active': False, 'retired': False, 'r3_state': 'INDETERMINATE', 'local_only': False}
 
+    # C02 / R6: Active = not proven unpaired. An initialized registry (even with no lanes or
+    # pairing_ever_active=False) lacks proof of non-pairing and MUST be active.
     if r3_state == 'LIVE':
-        if area_has_lanes or ever_active or prog_has_lanes:
+        if area_board is not None or program_board is not None:
             return {'active': True, 'retired': False, 'r3_state': 'LIVE', 'local_only': False}
         return {'active': False, 'retired': False, 'r3_state': 'LIVE', 'local_only': False}
 
-    # STANDALONE
-    if area_has_lanes or ever_active:
+    # STANDALONE: active whenever an area registry exists; inactive ONLY when proven unpaired (area_board is None).
+    if area_board is not None:
         return {'active': True, 'retired': False, 'r3_state': 'STANDALONE', 'local_only': True}
     return {'active': False, 'retired': False, 'r3_state': 'STANDALONE', 'local_only': False}
 
@@ -385,6 +378,19 @@ def attribution_key(project, task_id, contribution_id, commit):
     return '%s|%s|%s|%s' % (project, task_id, contribution_id, str(commit or '').lower())
 
 
+def extract_native_labels(row):
+    """C04 / R5: Extract validated native task labels tuple from a task row, or None if missing/malformed.
+
+    Never collapses a missing 'labels' field or non-list/non-string value into ().
+    """
+    if not isinstance(row, dict) or 'labels' not in row:
+        return None
+    raw = row['labels']
+    if not isinstance(raw, (list, tuple)) or any(not isinstance(x, str) for x in raw):
+        return None
+    return tuple(raw)
+
+
 def is_task_security(
     *,
     task_id,
@@ -401,16 +407,20 @@ def is_task_security(
     web_operators=None,
     owners=None,
 ):
-    """Sticky security evaluation (PLAN r4 §3.1(2) + M1 + X1 + X7 + X8 + r2-3 + R5/R9 + R12/[C])."""
-    if native_labels is None:
+    """Sticky security evaluation (PLAN r4 §3.1(2) + M1 + X1 + X7 + X8 + r2-3 + R5/R9 + R12/[C] + C04/C05)."""
+    if (native_labels is None
+            or not isinstance(native_labels, (list, tuple, set, frozenset))
+            or any(not isinstance(lbl, str) for lbl in native_labels)):
         raise PairingRefusal(
             'Security status cannot be verified for %s: authoritative native task labels are unreadable.' % (task_id,),
             status=503, code='labels_unreadable',
         )
-    if any(str(lbl).strip().lower() == 'security' for lbl in native_labels):
+    if any(lbl.strip().lower() == 'security' for lbl in native_labels):
         return True
     if isinstance(queue_entry, dict) and queue_entry.get('security') is True:
         return True
+    pending_latches = (area_board.get('pending_security_latches') or {}) if isinstance(area_board, dict) else {}
+    has_pending_latch = bool(isinstance(pending_latches, dict) and pending_latches)
     sticky = (area_board.get('sticky_security') or {}).get(task_id) if isinstance(area_board, dict) else None
     if isinstance(sticky, dict) and sticky.get('cleared') is True:
         # R12 / [C]: re-check stored security-clear writer's PM standing NOW!
@@ -436,7 +446,18 @@ def is_task_security(
             owners=owners,
         )
         if clear_valid:
+            if has_pending_latch:
+                clear_at = str(clear_rec.get('cleared_at') or '')
+                latest_pending = max(
+                    (str(p.get('recorded_at') or '') for p in pending_latches.values() if isinstance(p, dict)),
+                    default='',
+                )
+                if not clear_at or (latest_pending and latest_pending >= clear_at):
+                    return True
             return False
+        return True
+    if has_pending_latch:
+        # C05 / R7: unresolved pending security latch fails closed (counts as security=True)
         return True
     if isinstance(sticky, dict) and sticky.get('security') is True:
         return True
@@ -1026,7 +1047,7 @@ def check_pairing(
             if str(rec.get('commit') or '').lower() != c_commit_l:
                 continue
             rec_author = rec.get('author')
-            rec_party_ref = rec.get('author_party') or rec_author
+            rec_party_ref = rec.get('author_party') if rec.get('author_party') is not None else rec_author
             # Party exclusion (E5 / M5): not same party with builder or approver
             if builder_ref and _same_party(rec_party_ref, builder_ref):
                 continue

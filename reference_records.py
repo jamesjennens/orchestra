@@ -803,6 +803,33 @@ def _apply_native(payload, actor, run, project, operator, operators, web_coordin
         raise
     if stored is not None:
         _write_document(payload, actor, run, project, outcome, stored)
+    # C02 / E4 / R3: establish write-once program_ever at the trusted program.member-of link acceptance
+    # transition whenever the area OR the named program has a dispatch board (so shared-only areas
+    # record program_ever even before any local board or dispatch op occurs).
+    if isinstance(payload, dict) and payload.get('key') == program_links.MEMBER_OF:
+        op_m = payload.get('operation')
+        if op_m in ('accept', 'draft'):
+            rec_m = seen.get('record') if op_m == 'accept' else payload
+            stmt_m = rec_m.get('statement') if isinstance(rec_m, dict) else None
+            if isinstance(stmt_m, str):
+                prog_name = None
+                state_val = None
+                for ln in stmt_m.splitlines():
+                    s_ln = ln.strip()
+                    if s_ln.startswith('Program:'):
+                        prog_name = s_ln.split(':', 1)[1].strip()
+                    elif s_ln.startswith('State:'):
+                        state_val = s_ln.split(':', 1)[1].strip()
+                if prog_name and state_val == 'in' and project is not None:
+                    import dispatch_board
+                    proj_p = Path(project)
+                    area_store = dispatch_board.HostDispatchStore(proj_p, proj_p.name)
+                    prog_has_board = False
+                    prog_cand = proj_p.parent / prog_name
+                    if prog_cand.is_dir() and not prog_cand.is_symlink():
+                        prog_has_board = dispatch_board.HostDispatchStore(prog_cand, prog_name).exists()
+                    if area_store.exists() or prog_has_board:
+                        dispatch_board.mark_program_ever(area_store, program=prog_name)
     if web_coordinator or web_service:
         op = payload.get('operation') if isinstance(payload, dict) else None
         if op in ('accept', 'retire'):

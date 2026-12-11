@@ -1884,13 +1884,20 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                                        journal=path, scope=eff_board_scope, comment_authority=comment_authority,
                                        project=path.name, authority_state=authority_state)
             area_store = dctx.get('area_store') or dispatch_board.HostDispatchStore(path, path.name)
-            prog_store = dctx.get('program_store')
+            r3_b = dctx.get('r3_state')
+            prog_store = dctx.get('program_store') if (r3_b is None or r3_b == 'LIVE') else None
             readable_area_stores = dctx.get('readable_area_stores')
             return dispatch_board.read_board(
                 area_store, program_store=prog_store, lanes_payload=lanes_payload,
                 project_id=path.name, scope=eff_board_scope, actor=actor,
                 lane_filter=lane_filter, area_filter=area_filter,
                 readable_area_stores=readable_area_stores,
+                r3_state=r3_b,
+                linked_program=dctx.get('program'),
+                authority_state=dctx.get('authority_state') or authority_state,
+                operators=operators,
+                web_operators=dctx.get('web_operators'),
+                owners=dctx.get('owners') or (owners() if callable(owners) else owners),
             )
         return queue(rows,actor,args,path/'.handoff-requests', operators=operators, journal=path,
                      reference_attention=True, verifiers=verifiers,
@@ -2144,7 +2151,8 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                 and not (coordinator_writes and not verified_web_authority
                          and not dispatch_authority.approve_operator_allowed(
                              actor, dispatch_context=dispatch_context, operators=operators,
-                             owners=owners, target_project=path.name))
+                             owners=owners, target_project=path.name,
+                             allow_unscoped_host=(dispatch_context is None)))
                 and review_standards._is_valid_identity(op_id)
                 and not rstate.get('pending_requests')
                 and not rstate.get('withdrawal')
@@ -2155,9 +2163,9 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
             eff_git_obs=(git_observation if isinstance(git_observation,dict)
                          and git_observation.get('contribution_id') in (None,contrib['comment_id'])
                          and git_observation.get('commit') in (None,ccommit) else None)
-            from review_recommendations import _standing as rec_standing, pairing_projection
-            # kittrial-5bb.687.1 S1 (S7 / R5-01 / R8): run vendor-pairing BEFORE evaluate_approval_signoff / stage_signoff
-            # using the ONE shared recommendation projection (carries author_verified).
+            from review_recommendations import pairing_projection
+            # kittrial-5bb.687.1 S1 (S7 / R5-01 / R8 / C06): run vendor-pairing BEFORE evaluate_approval_signoff / stage_signoff
+            # using the ONE shared recommendation projection (carries author_verified and author_party) for BOTH pairing AND standards!
             import dispatch_board
             import dispatch_pairing
             dctx = dispatch_context if isinstance(dispatch_context, dict) else {}
@@ -2165,7 +2173,7 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
             d_prog = dctx.get('program_store')
             pairing_recs = pairing_projection(issue_row, rstate)
             approver_princ = dispatch_authority.principal_from_dispatch_context(dctx, actor=actor)
-            dispatch_pairing.check_pairing(
+            pr_pre = dispatch_pairing.check_pairing(
                 stage='approve',
                 project=d_area.project_id,
                 task_id=task,
@@ -2175,7 +2183,7 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                 link_accepted_at=dctx.get('link_accepted_at'),
                 linked_program=dctx.get('program') or (d_prog.project_id if d_prog is not None else None),
                 program_ref_count=dctx.get('program_ref_count'),
-                native_labels=issue_row.get('labels') or (),
+                native_labels=dispatch_pairing.extract_native_labels(issue_row),
                 contribution_id=contrib.get('comment_id') or cleaned_payload.get('contribution'),
                 commit=contrib.get('commit'),
                 builder_actor=contrib.get('author'),
@@ -2192,20 +2200,15 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                 web_operators=dctx.get('web_operators'),
                 owners=dctx.get('owners') or owners_map,
             )
+            pairing_active = bool(pr_pre.get('active'))
             standing_recs=[]
-            for _,r_payload,r_comment in rec_standing(issue_row,rstate):
-                r_author=r_comment['author']
+            for p_rec in pairing_recs:
+                r_author=p_rec['author']
                 if _same_party_pair(r_author,contrib.get('author')):
                     continue
                 if issue_row.get('assignee') and _same_party_pair(r_author,issue_row.get('assignee')):
                     continue
-                standing_recs.append({
-                    'comment_id':str(r_comment['id']),
-                    'author':r_author,
-                    'contribution':r_payload['contribution'],
-                    'commit':r_payload['commit'],
-                    'operation_id':r_payload['operation_id'],
-                })
+                standing_recs.append(dict(p_rec))
             valid_ids=review_standards.collect_valid_item_ids_for_contribution(
                 issue_row,contrib['comment_id'],cleaned_payload)
             staged_signoff=review_standards.evaluate_approval_signoff(
@@ -2220,7 +2223,8 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                 same_party_with_recommender=_same_party_pair,
                 same_party_pair=_same_party_pair,
                 git_observation=eff_git_obs,
-                active_person_checker=active_person_checker)
+                active_person_checker=active_person_checker,
+                require_verified_recommendation=pairing_active)
             if staged_signoff is not None:
                 std_store.stage_signoff(contrib['comment_id'],op_id,staged_signoff)
         try:

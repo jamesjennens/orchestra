@@ -763,12 +763,18 @@ class InProcessBackend:
 
     def _dispatch_store(self, project_id, *, writable=False):
         import dispatch_board
+        import dispatch_pairing
+        raw = self.state.get('dispatch_boards')
+        if raw is not None and not isinstance(raw, dict):
+            raise dispatch_pairing.PairingRefusal(
+                'Pairing refused: configured dispatch board registry cannot be verified (malformed dispatch_boards state); '
+                'repair or re-target the registry before proceeding.',
+                status=409, code='corrupt_registry',
+            )
         if writable:
             root_dict = self.state.setdefault('dispatch_boards', {})
         else:
-            root_dict = self.state.get('dispatch_boards')
-            if not isinstance(root_dict, dict):
-                root_dict = {}
+            root_dict = raw if isinstance(raw, dict) else {}
         return dispatch_board.DictDispatchStore(root_dict, project_id)
 
     def _dispatch_principal(self, principal):
@@ -787,46 +793,92 @@ class InProcessBackend:
             return dispatch_authority.configured_web_operators(root)
         return frozenset()
 
+    def _dispatch_link_info(self, project_id):
+        """C02 / R3 / R5: Derive program link state from two accepted references via reference_links
+        through dispatch_board.resolve_program_link (same validation as canonical endpoint.py).
+        Falls back to service.state['program_links'] only when reference_links has no member-of items."""
+        import dispatch_board
+        import dispatch_pairing
+        import program_links
+
+        try:
+            ref_doc = self.reference_links(project_id)
+        except Exception as err:
+            raise dispatch_pairing.PairingRefusal(
+                'Pairing refused: area program link references for %s cannot be verified (%s)' % (project_id, err),
+                status=503, code='link_unreadable',
+            ) from None
+        if not isinstance(ref_doc, dict) or not isinstance(ref_doc.get('items'), list):
+            raise dispatch_pairing.PairingRefusal(
+                'Pairing refused: area program link references for %s are malformed' % (project_id,),
+                status=503, code='link_unreadable',
+            )
+        area_items = ref_doc['items']
+        has_ref_member = any(
+            isinstance(it, dict) and it.get('key') == program_links.MEMBER_OF for it in area_items
+        )
+        if has_ref_member:
+            def _prog_loader(prog_name):
+                try:
+                    pdoc = self.reference_links(prog_name)
+                except Exception as err:
+                    raise dispatch_pairing.PairingRefusal(
+                        'Pairing refused: program link references for %s cannot be verified (%s)' % (prog_name, err),
+                        status=503, code='link_unreadable',
+                    ) from None
+                if not isinstance(pdoc, dict) or not isinstance(pdoc.get('items'), list):
+                    raise dispatch_pairing.PairingRefusal(
+                        'Pairing refused: program link references for %s are malformed' % (prog_name,),
+                        status=503, code='link_unreadable',
+                    )
+                return pdoc['items']
+            return dispatch_board.resolve_program_link(
+                project_id, area_ref_items=area_items, program_ref_loader=_prog_loader,
+                authority_state=self.service.state,
+            )
+        raw_links = self.service.state.get('program_links')
+        if raw_links is not None and not isinstance(raw_links, dict):
+            return {'program': None, 'link_state': 'malformed', 'link_accepted_at': None, 'program_ref_count': None}
+        if isinstance(raw_links, dict) and project_id in raw_links:
+            return dispatch_board.resolve_program_link(
+                project_id, inprocess_links=raw_links, authority_state=self.service.state,
+            )
+        return {'program': None, 'link_state': None, 'link_accepted_at': None, 'program_ref_count': 0}
+
     def _dispatch_program_ref_count(self, project_id):
-        links = self.service.state.get('program_links')
-        info = links.get(project_id) if isinstance(links, dict) else None
-        if not isinstance(info, dict):
-            return None
-        val = info.get('program_ref_count')
-        return val if isinstance(val, int) else None
+        info = self._dispatch_link_info(project_id)
+        return info.get('program_ref_count')
 
     def _dispatch_program_context(self, project_id):
-        links = self.service.state.get('program_links')
-        info = links.get(project_id) if isinstance(links, dict) else None
-        if not isinstance(info, dict):
-            return None, None, None
+        info = self._dispatch_link_info(project_id)
         prog_id = info.get('program')
         link_st = info.get('link_state')
         prog_store = self._dispatch_store(prog_id, writable=False) if isinstance(prog_id, str) and prog_id else None
-        # C3 / cx2 / E4: durably retire an old unlink and latch program_ever on live link in InProcessBackend too
-        if link_st == 'linked' and isinstance(prog_id, str) and prog_id:
+        # C02 / C3 / cx2 / E4: durably retire an old unlink and latch program_ever on live link —
+        # INCLUDING shared-only areas where area_store did not exist yet!
+        if (link_st == 'linked' and isinstance(prog_id, str) and prog_id
+                and info.get('program_ref_count') == 1):
             area_ro = self._dispatch_store(project_id, writable=False)
-            if area_ro.exists():
-                cur_snap = area_ro.read_raw()
-                if isinstance(cur_snap, dict):
-                    import dispatch_board
-                    if isinstance(cur_snap.get('unlinked'), dict):
-                        dispatch_board.retire_unlink_if_linked(
-                            self._dispatch_store(project_id, writable=True),
-                            link_state=link_st, linked_program=prog_id,
-                            now=now_iso(self.service._now()),
-                        )
-                    elif cur_snap.get('program_ever') is not True:
-                        dispatch_board.mark_program_ever(
-                            self._dispatch_store(project_id, writable=True),
-                            program=prog_id, now=now_iso(self.service._now()),
-                        )
+            prog_has_b = bool(prog_store is not None and prog_store.exists())
+            if area_ro.exists() or prog_has_b:
+                cur_snap = area_ro.read_raw() if area_ro.exists() else None
+                import dispatch_board
+                if isinstance(cur_snap, dict) and isinstance(cur_snap.get('unlinked'), dict):
+                    dispatch_board.retire_unlink_if_linked(
+                        self._dispatch_store(project_id, writable=True),
+                        link_state=link_st, linked_program=prog_id,
+                        now=now_iso(self.service._now()),
+                    )
+                elif cur_snap is None or cur_snap.get('program_ever') is not True:
+                    dispatch_board.mark_program_ever(
+                        self._dispatch_store(project_id, writable=True),
+                        program=prog_id, now=now_iso(self.service._now()),
+                    )
         return prog_id, link_st, prog_store
 
     def _dispatch_link_accepted_at(self, project_id):
-        links = self.service.state.get('program_links')
-        info = links.get(project_id) if isinstance(links, dict) else None
-        return info.get('link_accepted_at') if isinstance(info, dict) else None
+        info = self._dispatch_link_info(project_id)
+        return info.get('link_accepted_at')
 
     def _dispatch_decision_loader(self):
         """kittrial-5bb.687.1 r2/r3 (cx4 + r2-4): fail-closed in-process decision & attestation journal loader."""
@@ -879,14 +931,22 @@ class InProcessBackend:
         return _load
 
     def _dispatch_task_labels(self, project_id, task_id):
-        """kittrial-5bb.687.1 r2 (cx3): read authoritative native labels for a task in InProcessBackend."""
+        """kittrial-5bb.687.1 r2/r7 (cx3 / C04 / R5): read authoritative native labels in InProcessBackend.
+
+        Returns None (unknown -> fails closed as security) when task_id is missing/invalid,
+        task is not found in project_id, or labels are malformed.
+        """
         if not isinstance(task_id, str) or not task_id:
-            return ()
+            return None
         row = (self.state.get('tasks') or {}).get(task_id)
         if not isinstance(row, dict) or row.get('project_id') != project_id:
+            return None
+        if 'labels' not in row:
             return ()
-        lbls = row.get('labels')
-        return tuple(lbls) if isinstance(lbls, list) else ()
+        lbls = row['labels']
+        if not isinstance(lbls, (list, tuple)) or any(not isinstance(x, str) for x in lbls):
+            return None
+        return tuple(lbls)
 
     def _standards_store(self, project_id, *, writable=False):
         import review_standards
@@ -1651,7 +1711,10 @@ class InProcessBackend:
         if not needs_sec_latch and parent_id:
             parent_row = (self.state.get('tasks') or {}).get(parent_id)
             if isinstance(parent_row, dict) and parent_row.get('project_id') == project_id:
-                if any(str(l).strip().lower() == 'security' for l in (parent_row.get('labels') or ())):
+                p_raw_lbls = parent_row.get('labels')
+                if 'labels' in parent_row and (not isinstance(p_raw_lbls, (list, tuple)) or any(not isinstance(x, str) for x in p_raw_lbls)):
+                    needs_sec_latch = True
+                elif isinstance(p_raw_lbls, (list, tuple)) and any(l.strip().lower() == 'security' for l in p_raw_lbls):
                     needs_sec_latch = True
             if not needs_sec_latch:
                 area_ro_p = self._dispatch_store(project_id, writable=False)
@@ -1660,7 +1723,7 @@ class InProcessBackend:
                     st_p = (snap_p.get('sticky_security') or {}).get(parent_id) if isinstance(snap_p, dict) else None
                     if isinstance(st_p, dict) and st_p.get('security') is True and not st_p.get('cleared'):
                         needs_sec_latch = True
-        # R7 / R7a: resolve dispatch activation BEFORE mutating native task state!
+        # R7 / R7a / C05: resolve dispatch activation AND persist sticky_security latch BEFORE mutating task state!
         latch_active = False
         if needs_sec_latch:
             import dispatch_pairing
@@ -1691,17 +1754,17 @@ class InProcessBackend:
             task['parent'] = parent_id
         if labels:
             task['labels'] = list(dict.fromkeys(labels))
-        self.state['tasks'][task_id] = task
-        self.state.setdefault('checkpoints', {})[task_id] = []
-        self.state.setdefault('contributions', {})[task_id] = []
-        self._event(project_id, task_id, 'task-created', principal)
-        # kittrial-5bb.687.1 S1 (C5 / X8 / R7): latch sticky_security AFTER task creation when board active
+        # C05 / R7: latch sticky_security BEFORE inserting task into self.state['tasks']!
         if needs_sec_latch and latch_active:
             import dispatch_board
             dispatch_board.latch_sticky_security(
                 self._dispatch_store(project_id, writable=True),
                 task_id, caller=principal.actor, source='label', now=now_iso(self.service._now()),
             )
+        self.state['tasks'][task_id] = task
+        self.state.setdefault('checkpoints', {})[task_id] = []
+        self.state.setdefault('contributions', {})[task_id] = []
+        self._event(project_id, task_id, 'task-created', principal)
         return dict(task)
 
     def _task_update(self, principal, project_id, payload):
@@ -1737,6 +1800,7 @@ class InProcessBackend:
                     latch_active = bool(act_u.get('active'))
                 except dispatch_pairing.PairingRefusal as err:
                     raise self._dispatch_error(err) from None
+        validated_updates = {}
         for field in ('title', 'description', 'status', 'priority'):
             if field in payload and payload[field] is not None:
                 value = payload[field]
@@ -1748,7 +1812,16 @@ class InProcessBackend:
                     raise invalid('Task status must be open or closed')
                 if field == 'priority' and (type(value) is not int or not 0 <= value <= 4):
                     raise invalid('Task priority must be an integer 0-4')
-                task[field] = value.strip() if isinstance(value, str) else value
+                validated_updates[field] = value.strip() if isinstance(value, str) else value
+        # C05 / R7: latch sticky_security AFTER field validation and BEFORE mutating task fields!
+        if added_security and latch_active:
+            import dispatch_board
+            dispatch_board.latch_sticky_security(
+                self._dispatch_store(project_id, writable=True),
+                task['id'], caller=principal.actor, source='label', now=now_iso(self.service._now()),
+            )
+        for field, value in validated_updates.items():
+            task[field] = value
         if isinstance(payload.get('set_labels'), list):
             cur_labels = list(dict.fromkeys(str(l).strip() for l in payload['set_labels'] if isinstance(l, str) and l.strip()))
             task['labels'] = cur_labels
@@ -1766,13 +1839,6 @@ class InProcessBackend:
                 task['labels'] = [l for l in task['labels'] if l not in to_rm]
         task['version'] += 1
         self._event(project_id, task['id'], 'task-updated', principal)
-        # kittrial-5bb.687.1 S1 (C5 / X8 / R7): latch sticky_security AFTER label write when board active
-        if added_security and latch_active:
-            import dispatch_board
-            dispatch_board.latch_sticky_security(
-                self._dispatch_store(project_id, writable=True),
-                task['id'], caller=principal.actor, source='label', now=now_iso(self.service._now()),
-            )
         return dict(task)
 
     def _task_claim(self, principal, project_id, payload):
@@ -2058,13 +2124,15 @@ class InProcessBackend:
                       'created_at': now_iso(self.service._now())}
             if isinstance(operation_id, str) and operation_id:
                 record['operation_id'] = operation_id
-            contributions.append(record)
+            # C09 / R11: run attribution hook BEFORE appending contribution so a pre-effect
+            # PairingRefusal leaves nothing_done=True with ZERO mutation to service state!
             if contrib_board_active:
                 try:
+                    c_labels = self._dispatch_task_labels(project_id, task['id'])
                     dispatch_board.record_contribute_attribution(
                         self._dispatch_store(project_id, writable=True),
                         task_id=task['id'], contribution_id=con_id, commit=commit,
-                        actor=actor, native_labels=task.get('labels') or (),
+                        actor=actor, native_labels=c_labels,
                         program_store=prog_ro, link_state=link_st,
                         link_accepted_at=self._dispatch_link_accepted_at(project_id),
                         program_ref_count=ref_cnt,
@@ -2073,6 +2141,7 @@ class InProcessBackend:
                     )
                 except dispatch_pairing.PairingRefusal as err:
                     raise self._dispatch_error(err) from None
+            contributions.append(record)
             # Like the canonical projection, a new revision does not resolve requests
             # that need a respond record: they stay open until the contributor responds.
             still_open = self._requests(contributions, True)
@@ -2264,10 +2333,17 @@ class InProcessBackend:
             from review_workflow import unresolved_changes_approval_refusal
             raise conflict(unresolved_changes_approval_refusal(task.get('assignee')))
         pairing_override_used = None
+        pairing_active_for_std = False
+        shared_standing_proj = None
         if operation == 'approve':
-            # kittrial-5bb.687.1 S1 (M3 / S7 / X4 / X5 / R2 / R3 / R4 / R8 / R12): run pairing BEFORE standards staging!
+            # kittrial-5bb.687.1 S1 (M3 / S7 / X4 / X5 / R2 / R3 / R4 / R8 / R12 / C06):
+            # ONE shared projection for pairing AND standards; run pairing BEFORE standards staging!
             import dispatch_authority
             import dispatch_pairing
+            import review_recommendations as rec_mod
+            shared_standing_proj = rec_mod.inprocess_pairing_projection(
+                self._standing_recommendations(task, contributions)
+            )
             area_ro = self._dispatch_store(project_id, writable=False)
             prog_id, link_st, prog_ro = self._dispatch_program_context(project_id)
             ref_cnt = self._dispatch_program_ref_count(project_id)
@@ -2278,18 +2354,6 @@ class InProcessBackend:
                     _, _, same_party_pair = review_standards._build_state_person_helpers(
                         self.service.state, project_id
                     )
-                    standing_for_pairing = []
-                    for srec in self._standing_recommendations(task, contributions):
-                        standing_for_pairing.append({
-                            'comment_id': srec['id'],
-                            'author': srec['actor'],
-                            'contribution': srec['contribution_id'],
-                            'commit': srec['commit'],
-                            'reviewer_lane': srec.get('reviewer_lane'),
-                            'reviewer_vendor': srec.get('reviewer_vendor'),
-                            'author_verified': srec.get('author_verified'),
-                            'on_behalf_of': srec.get('on_behalf_of'),
-                        })
                     area_snap_a = area_ro.read_raw()
                     prog_snap_a = prog_ro.read_raw() if prog_ro is not None else None
                     r3_a = dispatch_authority.derive_r3_link_state(
@@ -2312,14 +2376,14 @@ class InProcessBackend:
                         link_accepted_at=self._dispatch_link_accepted_at(project_id),
                         linked_program=prog_id,
                         program_ref_count=ref_cnt,
-                        native_labels=task.get('labels') or (),
+                        native_labels=self._dispatch_task_labels(project_id, task['id']),
                         contribution_id=current[-1]['id'],
                         commit=current[-1]['commit'],
                         builder_actor=current[-1]['actor'],
                         approver_actor=actor,
                         approver_principal=princ,
                         caller_principal=princ,
-                        standing_recommendations=standing_for_pairing,
+                        standing_recommendations=shared_standing_proj,
                         same_party_fn=lambda l, r: (
                             same_party_pair(l, r)
                             or (l == actor and bool(principal.user_id) and same_party_pair(principal.user_id, r))
@@ -2333,6 +2397,7 @@ class InProcessBackend:
                         web_operators=web_ops,
                     )
                     pairing_override_used = pr_app.get('override_used')
+                    pairing_active_for_std = bool(pr_app.get('active'))
                 except dispatch_pairing.PairingRefusal as err:
                     raise self._dispatch_error(err) from None
         if operation == 'approve' and reg_status != 'none':
@@ -2354,19 +2419,18 @@ class InProcessBackend:
                     and prelock_git.get('contribution_id') == cid
                     and prelock_git.get('commit') == ccommit else None
                 )
+                if shared_standing_proj is None:
+                    import review_recommendations as rec_mod
+                    shared_standing_proj = rec_mod.inprocess_pairing_projection(
+                        self._standing_recommendations(task, contributions)
+                    )
                 standing_recs = []
-                for srec in self._standing_recommendations(task, contributions):
-                    if same_party_pair(srec['actor'], current[-1]['actor']):
+                for p_rec in shared_standing_proj:
+                    if same_party_pair(p_rec['author'], current[-1]['actor']):
                         continue
-                    if task.get('assignee') and same_party_pair(srec['actor'], task.get('assignee')):
+                    if task.get('assignee') and same_party_pair(p_rec['author'], task.get('assignee')):
                         continue
-                    standing_recs.append({
-                        'comment_id': srec['id'],
-                        'author': srec['actor'],
-                        'contribution': srec['contribution_id'],
-                        'commit': srec['commit'],
-                        'operation_id': srec.get('operation_id'),
-                    })
+                    standing_recs.append(dict(p_rec))
                 valid_ids = frozenset(
                     review_standards.collect_valid_item_ids_for_contribution(issue_view, cid)
                 )
@@ -2391,6 +2455,7 @@ class InProcessBackend:
                     same_party_pair=same_party_pair,
                     git_observation=eff_git,
                     active_person_checker=active_person,
+                    require_verified_recommendation=pairing_active_for_std,
                     now=self.service._now(),
                 )
                 if staged_signoff is not None:
@@ -2423,13 +2488,19 @@ class InProcessBackend:
             record['operation_id'] = eff_op_id
         if operation == 'respond':
             record['resolutions'] = resolutions
-        contributions.append(record)
+        # C09 / R10 / R11: record override consumption BEFORE appending the review record and
+        # advancing task['review_state'] so a failed override write leaves ZERO partial mutation!
         if pairing_override_used is not None:
             import dispatch_board
-            dispatch_board.record_override_consumption(
-                self._dispatch_store(project_id, writable=True),
-                pairing_override_used, caller=actor, now=now_iso(self.service._now()),
-            )
+            import dispatch_pairing
+            try:
+                dispatch_board.record_override_consumption(
+                    self._dispatch_store(project_id, writable=True),
+                    pairing_override_used, caller=actor, now=now_iso(self.service._now()),
+                )
+            except dispatch_pairing.PairingRefusal as err:
+                raise self._dispatch_error(err) from None
+        contributions.append(record)
         if operation == 'approve':
             task['review_state'] = 'approved'
         else:
@@ -2553,7 +2624,7 @@ class InProcessBackend:
                     link_accepted_at=self._dispatch_link_accepted_at(project_id),
                     linked_program=prog_id,
                     program_ref_count=ref_cnt,
-                    native_labels=task.get('labels') or (),
+                    native_labels=self._dispatch_task_labels(project_id, task['id']),
                     contribution_id=contribution['id'],
                     commit=contribution['commit'],
                     reviewer_actor=actor,
@@ -2571,6 +2642,11 @@ class InProcessBackend:
                     rec_pairing_meta['reviewer_vendor'] = pr_rec['reviewer_vendor']
                     rec_pairing_meta['author_verified'] = dispatch_authority.derive_author_verified(
                         princ, pr_rec['reviewer_lane'],
+                    )
+                    rec_pairing_meta['author_party'] = dispatch_authority.serialize_party(
+                        dispatch_authority.derive_party(
+                            princ, web_operators=web_ops, authority_state=self.service.state,
+                        )
                     )
                     rec_override_used = pr_rec.get('override_used')
             except dispatch_pairing.PairingRefusal as err:
@@ -2634,10 +2710,14 @@ class InProcessBackend:
             committed_rec = dict(staged_rec, status='committed', recommendation_id=record['id'])
             std_w.commit_recommendation(eff_op_id, record['id'], committed_rec)
         if rec_override_used is not None:
-            dispatch_board.record_override_consumption(
-                self._dispatch_store(project_id, writable=True),
-                rec_override_used, caller=actor, now=now_iso(self.service._now()),
-            )
+            import dispatch_pairing
+            try:
+                dispatch_board.record_override_consumption(
+                    self._dispatch_store(project_id, writable=True),
+                    rec_override_used, caller=actor, now=now_iso(self.service._now()),
+                )
+            except dispatch_pairing.PairingRefusal as err:
+                raise self._dispatch_error(err) from None
         self.state.setdefault('recommendations', {}).setdefault(task['id'], []).append(record)
         self._event(project_id, task['id'], 'recommend', principal, actor)
         return {'recommendation': self._recommendation_view(record, project_id), 'task_version': task['version']}
@@ -3541,16 +3621,35 @@ class InProcessBackend:
 
     def board_read(self, project_id, principal, args, actor, scope='own', *, lane_filter=None, area_filter=None,
                    scope_basis=None):
-        """kittrial-5bb.687.1 S1: dispatch board read on InProcessBackend (read-only)."""
+        """kittrial-5bb.687.1 S1 (C03 / C10): dispatch board read on InProcessBackend (read-only)."""
+        import dispatch_authority
         import dispatch_board
+        import dispatch_pairing
         lanes_payload = self.lanes_read(project_id, principal, list(args), actor, scope=scope)
-        area_ro = self._dispatch_store(project_id, writable=False)
-        _, _, prog_ro = self._dispatch_program_context(project_id)
-        return dispatch_board.read_board(
-            area_ro, program_store=prog_ro, lanes_payload=lanes_payload,
-            project_id=project_id, scope=scope, scope_basis=scope_basis, actor=actor,
-            lane_filter=lane_filter, area_filter=area_filter, now=now_iso(self.service._now()),
-        )
+        try:
+            area_ro = self._dispatch_store(project_id, writable=False)
+            prog_id, link_st, prog_ro = self._dispatch_program_context(project_id)
+            ref_cnt = self._dispatch_program_ref_count(project_id)
+            web_ops = self._dispatch_web_operators()
+            area_snap = area_ro.read_raw() if area_ro.exists() else None
+            prog_snap = prog_ro.read_raw() if (prog_ro is not None and prog_ro.exists()) else None
+            r3_state = dispatch_authority.derive_r3_link_state(
+                area_project=project_id, area_board=area_snap, program_board=prog_snap,
+                linked_program=prog_id, link_state=link_st,
+                link_accepted_at=self._dispatch_link_accepted_at(project_id),
+                program_ref_count=ref_cnt, authority_state=self.service.state, web_operators=web_ops,
+            )
+            eff_prog_ro = prog_ro if r3_state == 'LIVE' else None
+            return dispatch_board.read_board(
+                area_ro, program_store=eff_prog_ro, lanes_payload=lanes_payload,
+                project_id=project_id, scope=scope, scope_basis=scope_basis, actor=actor,
+                lane_filter=lane_filter, area_filter=area_filter,
+                r3_state=r3_state, linked_program=prog_id,
+                authority_state=self.service.state, web_operators=web_ops,
+                now=now_iso(self.service._now()),
+            )
+        except dispatch_pairing.PairingRefusal as err:
+            raise self._dispatch_error(err) from None
 
     def _memory_wait_inputs(self, project_id):
         from sessions import read_registry
@@ -5562,7 +5661,11 @@ class EndpointBackend:
 
     def board_read(self, project_id, principal, args, actor, scope='own', *, lane_filter=None, area_filter=None,
                    scope_basis=None):
-        """kittrial-5bb.687.1 S1: dispatch board read through endpoint's ``work board`` action."""
+        """kittrial-5bb.687.1 S1 (C03): dispatch board read through endpoint's ``work board`` action.
+
+        Does NOT send link-blind HTTP-adapter scope='own' as a mandatory narrowing, so endpoint.py
+        can derive legitimate 'all' scope for Q1 web_operators and Q2 LIVE program coordinators.
+        """
         authority = (authority_request(principal, project_id, CAP_READ, now=self.service._expiry_now())
                      if principal is not None else None)
         b_args = ['board'] + list(args)
@@ -5572,7 +5675,7 @@ class EndpointBackend:
             b_args.extend(['--area', area_filter])
         reply = self._endpoint('work', project_id, actor, b_args,
                                authority=authority,
-                               require_authority=principal is not None, extra={'lanes_scope': scope})
+                               require_authority=principal is not None)
         payload = self._checked(reply, reading=True)
         if not isinstance(payload, dict):
             raise uncertain('The canonical board read returned an unexpected shape')
@@ -5581,6 +5684,8 @@ class EndpointBackend:
                 payload['scope_basis'] = scope_basis
             else:
                 payload['scope_basis'] = 'project-role' if payload.get('scope') == 'all' else 'own'
+        elif 'scope' in payload and not payload.get('scope_basis'):
+            payload['scope_basis'] = 'project-role' if payload.get('scope') == 'all' else 'own'
         return payload
 
     def dispatch_write(self, project_id, principal, op, body, actor):
@@ -18012,9 +18117,9 @@ class ApiHandler(BaseHTTPRequestHandler):
                             if has_b or has_l:
                                 allow_verified_supersede = True
                         elif getattr(self.backend, 'root', None) is not None:
-                            import endpoint as _ep_b
+                            import dispatch_board as _db_b
                             _root_p = Path(self.backend.root)
-                            if _ep_b._area_may_have_board(_root_p, _root_p / 'projects' / pid, pid):
+                            if _db_b.area_may_have_board(_root_p, _root_p / 'projects' / pid, pid):
                                 allow_verified_supersede = True
                 if own and not retrying and not allow_verified_supersede:
                     shown = self.service.actor_names(own[:1]).get(own[0]) or own[0]
@@ -18653,9 +18758,10 @@ class ApiHandler(BaseHTTPRequestHandler):
         return 200, body
 
     def _board_scope(self, principal, project_id):
-        """AUTHORITY-MODEL-687s1.md §2 Board reader 'all' / Q1 / Q2 / R5-04: derive board read scope
-        strictly via dispatch_authority (NEVER by host-operator name matching!)."""
+        """AUTHORITY-MODEL-687s1.md §2 Board reader 'all' / Q1 / Q2 / R5-04 / C03: derive board read scope
+        strictly via dispatch_authority (NEVER by host-operator name matching!) and refuse INDETERMINATE."""
         import dispatch_authority
+        import dispatch_pairing
         princ = dispatch_authority.resolve_inprocess_principal(
             principal, authority_state=self.service.state,
         )
@@ -18668,29 +18774,45 @@ class ApiHandler(BaseHTTPRequestHandler):
             web_ops = frozenset()
         prog_id = None
         r3_state = None
+        board_active = True
         if hasattr(self.backend, '_dispatch_program_context'):
-            prog_id, link_st, prog_ro = self.backend._dispatch_program_context(project_id)
-            area_ro = self.backend._dispatch_store(project_id, writable=False)
-            r3_state = dispatch_authority.derive_r3_link_state(
+            try:
+                prog_id, link_st, prog_ro = self.backend._dispatch_program_context(project_id)
+                area_ro = self.backend._dispatch_store(project_id, writable=False)
+                area_snap = area_ro.read_raw() if area_ro.exists() else None
+                prog_snap = prog_ro.read_raw() if (prog_ro is not None and prog_ro.exists()) else None
+                ref_cnt = self.backend._dispatch_program_ref_count(project_id)
+                link_acc = self.backend._dispatch_link_accepted_at(project_id)
+                act = dispatch_pairing.evaluate_board_activation(
+                    project=project_id,
+                    area_board=area_snap,
+                    program_board=prog_snap,
+                    linked_program=prog_id,
+                    link_state=link_st,
+                    link_accepted_at=link_acc,
+                    program_ref_count=ref_cnt,
+                    authority_state=self.service.state,
+                    web_operators=web_ops,
+                    item_label=project_id,
+                )
+                r3_state = act.get('r3_state')
+                board_active = bool(act.get('active'))
+            except dispatch_pairing.PairingRefusal as err:
+                raise self.backend._dispatch_error(err) from None
+        try:
+            scope = dispatch_authority.derive_board_read_scope(
+                princ,
+                board_active=board_active,
                 area_project=project_id,
-                area_board=area_ro.read_raw() if area_ro.exists() else None,
-                program_board=prog_ro.read_raw() if (prog_ro is not None and prog_ro.exists()) else None,
                 linked_program=prog_id,
-                link_state=link_st,
-                link_accepted_at=self.backend._dispatch_link_accepted_at(project_id),
-                program_ref_count=self.backend._dispatch_program_ref_count(project_id),
+                r3_state=r3_state,
                 authority_state=self.service.state,
                 web_operators=web_ops,
             )
-        scope = dispatch_authority.derive_board_read_scope(
-            princ,
-            board_active=True,
-            area_project=project_id,
-            linked_program=prog_id,
-            r3_state=r3_state,
-            authority_state=self.service.state,
-            web_operators=web_ops,
-        )
+        except dispatch_pairing.PairingRefusal as err:
+            if hasattr(self.backend, '_dispatch_error'):
+                raise self.backend._dispatch_error(err) from None
+            raise forbidden(str(err)) from None
         if scope == 'all':
             if dispatch_authority.has_operator_standing(
                 princ, authority_state=self.service.state, web_operators=web_ops,
@@ -18705,11 +18827,15 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/board')
     def project_board(self, ctx):
-        """kittrial-5bb.687.1 S1: dispatch board read joining lanes.read() with dispatch-board records."""
+        """kittrial-5bb.687.1 S1 (C03): dispatch board read joining lanes.read() with dispatch-board records."""
         self._project(ctx, CAP_READ)
         refuse_ambiguous_query(urlsplit(self.path).query, ('lane', 'area', 'idle_minutes'))
         idle_minutes = self._lanes_idle_minutes(ctx.query.get('idle_minutes'))
-        scope, basis, _role = self._board_scope(ctx.principal, ctx.params['pid'])
+        if hasattr(self.backend, '_dispatch_program_context'):
+            scope, basis, _role = self._board_scope(ctx.principal, ctx.params['pid'])
+        else:
+            # Canonical EndpointBackend derives scope inside endpoint.py with full canonical link context (C03).
+            scope, basis = None, None
         lane_filter = ctx.query.get('lane')
         area_filter = ctx.query.get('area')
         body = self.backend.board_read(
@@ -18721,7 +18847,13 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/dispatch/(?P<op>[a-z-]+)')
     def project_dispatch_write(self, ctx):
-        """kittrial-5bb.687.1 S1: coordinator/PM dispatch-board write route (no 'read', no 'seed')."""
+        """kittrial-5bb.687.1 S1 (C09 / C11): coordinator/PM dispatch-board write route (no 'read', no 'seed').
+
+        Honors identical S1 standing (including Q1 web_operators and Q2 LIVE program PM without
+        direct area CAP_COORDINATE) on BOTH web backends, re-verifies live identity and S1 standing
+        under lock at the mutation boundary, and persists via store.save() on InProcessBackend.
+        """
+        import dispatch_authority
         op = ctx.params['op']
         valid_ops = ('lane-set', 'capacity-set', 'attribute-build', 'attribute-review',
                      'security-clear', 'unlink', 'enqueue', 'start', 'complete',
@@ -18729,36 +18861,6 @@ class ApiHandler(BaseHTTPRequestHandler):
         if op not in valid_ops:
             raise HttpError(404, 'not_found', 'Unknown dispatch operation %r' % (op,))
         pid = ctx.params['pid']
-        try:
-            self._project(ctx, CAP_COORDINATE)
-        except HttpError as first_err:
-            # Q1 / Q2: allow web_operators or LIVE program PM even without direct area CAP_COORDINATE
-            if first_err.status == 403 and not hasattr(self.backend, 'dispatch_write'):
-                import dispatch_authority
-                with self.service.store.lock:
-                    if pid not in (self.service.state.get('projects') or {}):
-                        raise first_err
-                    princ_chk = self.backend._dispatch_principal(ctx.principal)
-                    web_ops_chk = self.backend._dispatch_web_operators()
-                    prog_id_chk, link_st_chk, prog_ro_chk = self.backend._dispatch_program_context(pid)
-                    area_ro_chk = self.backend._dispatch_store(pid, writable=False)
-                    r3_chk = dispatch_authority.derive_r3_link_state(
-                        area_project=pid,
-                        area_board=area_ro_chk.read_raw() if area_ro_chk.exists() else None,
-                        program_board=prog_ro_chk.read_raw() if (prog_ro_chk is not None and prog_ro_chk.exists()) else None,
-                        linked_program=prog_id_chk, link_state=link_st_chk,
-                        link_accepted_at=self.backend._dispatch_link_accepted_at(pid),
-                        program_ref_count=self.backend._dispatch_program_ref_count(pid),
-                        authority_state=self.service.state, web_operators=web_ops_chk,
-                    )
-                    allowed_q = dispatch_authority.has_area_coordinator_standing(
-                        princ_chk, area_project=pid, linked_program=prog_id_chk, r3_state=r3_chk,
-                        authority_state=self.service.state, web_operators=web_ops_chk,
-                    )
-                if not allowed_q:
-                    raise first_err
-            else:
-                raise
         body = self._json_body(ctx)
         if not isinstance(body, dict):
             raise invalid('Dispatch request body must be a JSON object')
@@ -18767,84 +18869,113 @@ class ApiHandler(BaseHTTPRequestHandler):
         clean_body.pop('link_state', None)
         if op != 'unlink':
             clean_body.pop('program', None)
+
+        # Canonical EndpointBackend: verify project existence and live identity, then let endpoint.py
+        # enforce the unified S1 standing derivation (including Q1 web_operators & Q2 LIVE program PM)!
         if hasattr(self.backend, 'dispatch_write'):
-            res = self.backend.dispatch_write(ctx.params['pid'], ctx.principal, op, clean_body,
+            with self.service.store.lock:
+                if pid not in (self.service.state.get('projects') or {}):
+                    raise not_found('Project not found')
+                if not dispatch_authority.verify_inprocess_principal_live(
+                    ctx.principal, self.service.state, now=self.service._expiry_now(), raw_now=self.service._raw_now(),
+                ):
+                    raise HttpError(401, 'unauthenticated', 'Authentication is no longer valid')
+            res = self.backend.dispatch_write(pid, ctx.principal, op, clean_body,
                                               self._lanes_actor(ctx.principal))
             return 200, res
-        import dispatch_authority
+
+        # InProcessBackend (C09 / C11): authorize, mutate, and persist atomically inside store.lock!
         import dispatch_board
         import dispatch_pairing
-        try:
-            area_store = self.backend._dispatch_store(pid, writable=True)
-            prog_id, link_st, prog_ro = self.backend._dispatch_program_context(pid)
-            ref_cnt = self.backend._dispatch_program_ref_count(pid)
-            prog_store = self.backend._dispatch_store(prog_id, writable=True) if prog_id else None
-            princ = self.backend._dispatch_principal(ctx.principal)
-            web_ops = self.backend._dispatch_web_operators()
-            area_snap_w = area_store.read_raw()
-            prog_snap_w = prog_ro.read_raw() if prog_ro is not None else None
-            r3_state = dispatch_authority.derive_r3_link_state(
-                area_project=pid,
-                area_board=area_snap_w,
-                program_board=prog_snap_w,
-                linked_program=prog_id, link_state=link_st,
-                link_accepted_at=self.backend._dispatch_link_accepted_at(pid),
-                program_ref_count=ref_cnt, authority_state=self.service.state, web_operators=web_ops,
-            )
-            is_pm = dispatch_authority.has_pm_standing(
-                princ, area_project=pid, linked_program=prog_id, r3_state=r3_state,
-                authority_state=self.service.state, web_operators=web_ops,
-            )
-            is_area_coord = dispatch_authority.has_area_coordinator_standing(
-                princ, area_project=pid, linked_program=prog_id, r3_state=r3_state,
-                authority_state=self.service.state, web_operators=web_ops,
-            )
-            # cx3: resolve authoritative native task labels for enqueue/start/update
-            task_hint = None
-            if op == 'enqueue' and isinstance(clean_body.get('entry'), dict):
-                task_hint = clean_body['entry'].get('item')
-            elif op == 'update' and clean_body.get('lane_id') and clean_body.get('entry_id'):
-                for st_cand in (prog_store, area_store):
-                    snap_c = st_cand.read_raw() if st_cand is not None else None
-                    if isinstance(snap_c, dict):
-                        q_c = (snap_c.get('queues') or {}).get(clean_body['lane_id']) or {}
-                        for e_c in ([q_c['current']] if q_c.get('current') else []) + list(q_c.get('queue') or []):
-                            if isinstance(e_c, dict) and e_c.get('entry_id') == clean_body['entry_id']:
-                                task_hint = e_c.get('item')
+        with self.service.store.lock:
+            if pid not in (self.service.state.get('projects') or {}):
+                raise not_found('Project not found')
+            if not dispatch_authority.verify_inprocess_principal_live(
+                ctx.principal, self.service.state, now=self.service._expiry_now(), raw_now=self.service._raw_now(),
+            ):
+                raise HttpError(401, 'unauthenticated', 'Authentication is no longer valid')
+            try:
+                area_store = self.backend._dispatch_store(pid, writable=True)
+                prog_id, link_st, prog_ro = self.backend._dispatch_program_context(pid)
+                ref_cnt = self.backend._dispatch_program_ref_count(pid)
+                link_acc = self.backend._dispatch_link_accepted_at(pid)
+                prog_store = self.backend._dispatch_store(prog_id, writable=True) if prog_id else None
+                princ = self.backend._dispatch_principal(ctx.principal)
+                web_ops = self.backend._dispatch_web_operators()
+                area_snap_w = area_store.read_raw()
+                prog_snap_w = prog_ro.read_raw() if prog_ro is not None else None
+                r3_state = dispatch_authority.derive_r3_link_state(
+                    area_project=pid,
+                    area_board=area_snap_w,
+                    program_board=prog_snap_w,
+                    linked_program=prog_id, link_state=link_st,
+                    link_accepted_at=link_acc,
+                    program_ref_count=ref_cnt, authority_state=self.service.state, web_operators=web_ops,
+                )
+                is_pm = dispatch_authority.has_pm_standing(
+                    princ, area_project=pid, linked_program=prog_id, r3_state=r3_state,
+                    authority_state=self.service.state, web_operators=web_ops,
+                )
+                is_area_coord = dispatch_authority.has_area_coordinator_standing(
+                    princ, area_project=pid, linked_program=prog_id, r3_state=r3_state,
+                    authority_state=self.service.state, web_operators=web_ops,
+                )
+                if not (is_pm or is_area_coord):
+                    raise forbidden('Dispatch %s refused: verified coordinator or PM standing required.' % op)
+                # R1: cross-check unlink body['program'] against trusted server link program when known
+                if op == 'unlink' and prog_id and clean_body.get('program') != prog_id:
+                    raise dispatch_pairing.PairingRefusal(
+                        'Unlink refused: body program %r does not match trusted server link program %r'
+                        % (clean_body.get('program'), prog_id),
+                        status=409, code='override_refused',
+                    )
+                # cx3: resolve authoritative native task labels for enqueue/start/update
+                task_hint = None
+                if op == 'enqueue' and isinstance(clean_body.get('entry'), dict):
+                    task_hint = clean_body['entry'].get('item')
+                elif op == 'update' and clean_body.get('lane_id') and clean_body.get('entry_id'):
+                    for st_cand in (prog_store, area_store):
+                        snap_c = st_cand.read_raw() if st_cand is not None else None
+                        if isinstance(snap_c, dict):
+                            q_c = (snap_c.get('queues') or {}).get(clean_body['lane_id']) or {}
+                            for e_c in ([q_c['current']] if q_c.get('current') else []) + list(q_c.get('queue') or []):
+                                if isinstance(e_c, dict) and e_c.get('entry_id') == clean_body['entry_id']:
+                                    task_hint = e_c.get('item')
+                                    break
+                elif op == 'start' and clean_body.get('lane_id'):
+                    for st_cand in (prog_store, area_store):
+                        snap_c = st_cand.read_raw() if st_cand is not None else None
+                        if isinstance(snap_c, dict):
+                            q_c = (snap_c.get('queues') or {}).get(clean_body['lane_id']) or {}
+                            if q_c.get('queue'):
+                                task_hint = q_c['queue'][0].get('item')
                                 break
-            elif op == 'start' and clean_body.get('lane_id'):
-                for st_cand in (prog_store, area_store):
-                    snap_c = st_cand.read_raw() if st_cand is not None else None
-                    if isinstance(snap_c, dict):
-                        q_c = (snap_c.get('queues') or {}).get(clean_body['lane_id']) or {}
-                        if q_c.get('queue'):
-                            task_hint = q_c['queue'][0].get('item')
-                            break
-            native_labels = self.backend._dispatch_task_labels(pid, task_hint)
-            caller_id = (princ.user_id if princ.is_p1 else None) or ctx.principal.actor
-            # cx3 + cx4 + v3.2: use the SAME area-first execute_dispatch_mutation as host!
-            res = dispatch_board.execute_dispatch_mutation(
-                area_store=area_store, program_store=prog_store,
-                area_id=pid, program_id=prog_id,
-                operation=op, payload=clean_body, caller=caller_id,
-                is_pm=is_pm, is_area_coord=is_area_coord, caller_area=pid,
-                link_state=link_st, link_accepted_at=self.backend._dispatch_link_accepted_at(pid),
-                program_ref_count=ref_cnt, r3_state=r3_state,
-                writer_principal=princ,
-                native_labels=native_labels, decision_loader=self.backend._dispatch_decision_loader(),
-                authority_state=self.service.state, operators=None, web_operators=web_ops,
-                now=now_iso(self.service._now()),
-            )
-        except dispatch_pairing.PairingRefusal as err:
-            raise self.backend._dispatch_error(err) from None
-        except OSError as err:
-            if getattr(err, 'partial_commit', False):
-                failure = HttpError(503, 'partial_commit', str(err), 'PartialCommit: ' + str(err))
-                failure.nothing_done = False
-                failure.partial_commit = True
-                failure.committed_step = getattr(err, 'committed_step', None)
-                raise failure from None
-            raise
+                native_labels = self.backend._dispatch_task_labels(pid, task_hint) if task_hint is not None else ()
+                caller_id = (princ.user_id if princ.is_p1 else None) or ctx.principal.actor
+                # cx3 + cx4 + v3.2: use the SAME area-first execute_dispatch_mutation as host!
+                res = dispatch_board.execute_dispatch_mutation(
+                    area_store=area_store, program_store=prog_store,
+                    area_id=pid, program_id=prog_id,
+                    operation=op, payload=clean_body, caller=caller_id,
+                    is_pm=is_pm, is_area_coord=is_area_coord, caller_area=pid,
+                    link_state=link_st, link_accepted_at=link_acc,
+                    program_ref_count=ref_cnt, r3_state=r3_state,
+                    writer_principal=princ,
+                    native_labels=native_labels, decision_loader=self.backend._dispatch_decision_loader(),
+                    authority_state=self.service.state, operators=None, web_operators=web_ops,
+                    now=now_iso(self.service._now()),
+                )
+                self.service.store.save()
+            except dispatch_pairing.PairingRefusal as err:
+                raise self.backend._dispatch_error(err) from None
+            except OSError as err:
+                if getattr(err, 'partial_commit', False):
+                    failure = HttpError(503, 'partial_commit', str(err), 'PartialCommit: ' + str(err))
+                    failure.nothing_done = False
+                    failure.partial_commit = True
+                    failure.committed_step = getattr(err, 'committed_step', None)
+                    raise failure from None
+                raise
         return 200, res
 
     @staticmethod
