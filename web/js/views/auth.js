@@ -126,17 +126,23 @@ export function redeem(ctx) {
       if (unchanged) {
         await finalRedeem();
       } else {
+        confirmedRedemption = null;
         const preview = await ctx.api.redeemReset(inputs.account, inputs.code, inputs.password, true);
-        if (preview && preview.preview === true) {
-          const confirmed = await confirmDialog({
-            title: 'Confirm your new password',
-            body: `The reset code is valid. ${agentImpact(preview)} All existing sessions will be signed out.`,
-            confirmLabel: 'Set password',
-          });
-          if (!confirmed) return;
-          confirmedRedemption = inputs;
-          await finalRedeem();
+        if (!preview) return;
+        if (preview.preview !== true) {
+          status.textContent = 'The password preview response was not valid. Your password has not been changed.';
+          status.hidden = false;
+          return;
         }
+        status.hidden = true;
+        const confirmed = await confirmDialog({
+          title: 'Confirm your new password',
+          body: `The reset code is valid. ${agentImpact(preview)} All existing sessions will be signed out.`,
+          confirmLabel: 'Set password',
+        });
+        if (!confirmed) return;
+        confirmedRedemption = inputs;
+        await finalRedeem();
       }
       confirmedRedemption = null;
       ctx.root.replaceChildren(login(ctx));

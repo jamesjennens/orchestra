@@ -41,6 +41,7 @@ function agentCredentialPolicyPanel(ctx, onPolicy) {
     ['revoke_agent_credentials_on_account_change', 'Revoke agent credentials by default on account changes'],
   ];
 
+  let revision = 0;
   function draw(policy) {
     const profile = field({ id: 'agent-policy-profile', label: 'Profile', type: 'select', value: policy.profile,
       options: [['office', 'Office'], ['home', 'Home']], hint: 'Changing the profile applies its defaults.' });
@@ -59,6 +60,7 @@ function agentCredentialPolicyPanel(ctx, onPolicy) {
     selector.addEventListener('change', () => { custom.disabled = selector.value !== policy.profile; });
     form.addEventListener('submit', async (event) => {
       event.preventDefault();
+      const submitted = ++revision;
       const values = formValues(form);
       const changes = { profile: values['agent-policy-profile'], reason: values['agent-policy-reason'] };
       if (changes.profile === policy.profile) {
@@ -68,7 +70,7 @@ function agentCredentialPolicyPanel(ctx, onPolicy) {
         }
       }
       const answer = await act(button, () => ctx.api.updateAgentCredentialPolicy(changes), { success: 'Policy saved' }).catch(() => null);
-      if (answer) {
+      if (answer && submitted === revision) {
         onPolicy(answer.policy);
         draw(answer.policy);
       }
@@ -78,9 +80,14 @@ function agentCredentialPolicyPanel(ctx, onPolicy) {
   }
 
   async function load() {
-    try { draw((await ctx.api.agentCredentialPolicy()).policy); }
-    catch (error) {
-      if (error.status === 404) return;
+    const loading = ++revision;
+    try {
+      const policy = (await ctx.api.agentCredentialPolicy()).policy;
+      if (loading !== revision) return;
+      onPolicy(policy);
+      draw(policy);
+    } catch (error) {
+      if (loading !== revision || error.status === 404) return;
       panel.hidden = false;
       body.replaceChildren(errorState(error, load));
     }
@@ -97,12 +104,18 @@ export async function users(ctx) {
   const filter = h('input', { type: 'search', id: 'user-filter', placeholder: 'Filter by name or username', 'aria-label': 'Filter people' });
   let all = [];
   let accountPolicy = null;
+  let accountPolicyRevision = 0;
   const disableConfirmations = new Map();
   async function load() {
     try { all = (await ctx.api.accounts()).items; } catch (error) { host.replaceChildren(errorState(error, load)); return; }
     if (typeof ctx.api.agentCredentialPolicy === 'function') {
-      try { accountPolicy = (await ctx.api.agentCredentialPolicy()).policy; }
-      catch { accountPolicy = null; }
+      const reading = accountPolicyRevision;
+      try {
+        const policy = (await ctx.api.agentCredentialPolicy()).policy;
+        if (reading === accountPolicyRevision) accountPolicy = policy;
+      } catch {
+        if (reading === accountPolicyRevision) accountPolicy = null;
+      }
     }
     draw();
   }
@@ -230,7 +243,10 @@ export async function users(ctx) {
     host,
     h('section', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', { class: 'small' }, 'New account')), h('div', { class: 'panel-body' }, form)),
     h('section', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', { class: 'small' }, 'Who may create projects')), grants),
-    agentCredentialPolicyPanel(ctx, (policy) => { accountPolicy = policy; }));
+    agentCredentialPolicyPanel(ctx, (policy) => {
+      accountPolicyRevision += 1;
+      accountPolicy = policy;
+    }));
 }
 
 export async function account(ctx) {
@@ -263,19 +279,23 @@ export async function account(ctx) {
       if (unchanged) {
         done = await act(button, finalChange, { onError });
       } else {
+        confirmedPassword = null;
         const preview = await act(button, () => ctx.api.changePassword(ctx.me.id, v.current, v.next, true), { onError });
         if (!preview) return;
-        done = preview;
-        if (preview.preview === true) {
-          const confirmed = await confirmDialog({
-            title: 'Confirm password change',
-            body: `All sessions will be signed out. ${agentImpact(preview)}`,
-            confirmLabel: 'Change password',
-          });
-          if (!confirmed) return;
-          confirmedPassword = { current: v.current, next: v.next };
-          done = await act(button, finalChange, { onError });
+        if (preview.preview !== true) {
+          status.textContent = 'The password preview response was not valid. Your password has not been changed.';
+          status.hidden = false;
+          return;
         }
+        status.hidden = true;
+        const confirmed = await confirmDialog({
+          title: 'Confirm password change',
+          body: `All sessions will be signed out. ${agentImpact(preview)}`,
+          confirmLabel: 'Change password',
+        });
+        if (!confirmed) return;
+        confirmedPassword = { current: v.current, next: v.next };
+        done = await act(button, finalChange, { onError });
       }
       if (!done) { confirmedPassword = null; return; }
       confirmedPassword = null;

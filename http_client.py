@@ -227,6 +227,9 @@ class Client:
     def request(self, method, path, body=None, *, key=None, anonymous=False, headers=None):
         preview_path = path == '/v1/accounts/reset/redeem' or (
             path.startswith('/v1/accounts/') and path.endswith(('/password', '/disable')))
+        if method == 'POST' and preview_path and isinstance(body, dict) and 'preview' in body \
+                and type(body['preview']) is not bool:
+            raise TypeError('preview must be a boolean')
         if method == 'POST' and preview_path and isinstance(body, dict) and body.get('preview') is True:
             # Legacy preview calls must never reach a released server's mutation route.
             path += '/preview'
@@ -300,9 +303,11 @@ class Client:
         return self.request('GET', '/v1/accounts')['items']
 
     def change_password(self, user_id, new_password, current_password=None, key=None, preview=False):
+        if type(preview) is not bool:
+            raise TypeError('preview must be a boolean')
         body = {'new_password': new_password, 'current_password': current_password}
-        if preview:
-            body['preview'] = preview
+        if preview is True:
+            body['preview'] = True
         return self.request('POST', '/v1/accounts/%s/password' % quote(user_id, safe=''),
                             body, key=key)
 
@@ -315,17 +320,21 @@ class Client:
                              revoke_agent_credentials_on_account_change}, key=key)
 
     def redeem_reset(self, identifier, reset_value, new_password, preview=False):
+        if type(preview) is not bool:
+            raise TypeError('preview must be a boolean')
         body = {'identifier': identifier, 'reset_value': reset_value,
                 'new_password': new_password}
-        if preview:
-            body['preview'] = preview
+        if preview is True:
+            body['preview'] = True
         return self.request('POST', '/v1/accounts/reset/redeem', body, anonymous=True)
 
     def disable_account(self, user_id, key=None, preview=False):
+        if type(preview) is not bool:
+            raise TypeError('preview must be a boolean')
         path = '/v1/accounts/%s/disable' % quote(user_id, safe='')
-        if not preview:
+        if preview is False:
             return self.request('POST', path, key=key)
-        return self.request('POST', path, {'preview': preview}, key=key)
+        return self.request('POST', path, {'preview': True}, key=key)
 
     # -- projects and membership ----------------------------------------------
     def create_project(self, name, project_id=None, key=None):

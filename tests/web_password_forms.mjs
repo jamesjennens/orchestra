@@ -6,7 +6,9 @@
 // Python test asserts on it. The fake api records every call, so "sends nothing" is a
 // counted fact, not an absence of a visible message.
 const [shimUrl, adminUrl, authUrl] = process.argv.slice(2);
-await import(shimUrl);
+const { Element } = await import(shimUrl);
+Element.prototype.showModal = function () { this.open = true; };
+Element.prototype.close = function () { this.open = false; };
 globalThis.window = globalThis.window || { isSecureContext: false };
 const admin = await import(adminUrl);
 const auth = await import(authUrl);
@@ -22,7 +24,7 @@ function context(minimum) {
       superuser: false, password_min_length: minimum },
     options: {},
     api: {
-      changePassword: async (...args) => { calls.push(['change', ...args]); return { id: 'usr_alex', changed: true }; },
+      changePassword: async (...args) => { calls.push(['change', ...args]); return { id: 'usr_alex', changed: true, preview: true }; },
       redeemReset: async (...args) => { calls.push(['redeem', ...args]); return { id: 'usr_alex', password_set: true }; },
     },
     root: document.createElement('div'),
@@ -59,6 +61,15 @@ const out = {};
 // The views schedule the focus after the form is in the page, so each case waits one tick.
 // These run first: a timer left by a form earlier in this script would fire inside a later case.
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+const button = (root, label) => root.all((e) => e.tagName === 'BUTTON' && e.textContent === label)[0];
+async function submitAccount(form, answer) {
+  const pending = form.dispatch('submit');
+  await settle();
+  const dialog = document.body.all((e) => e.tagName === 'DIALOG').at(-1);
+  if (!dialog) throw new Error('Expected password-change confirmation');
+  await button(dialog, answer).dispatch('click');
+  await pending;
+}
 const focusedId = () => {
   const active = document.activeElement;
   return active && active !== document.body ? (active.attributes.id || null) : null;
@@ -109,8 +120,13 @@ const elementWithId = (id) => { const el = document.createElement('input'); el.s
   out.accountWhitespace = errorOf(form, 'next');
   out.accountWhitespaceCalls = calls.length - before;
   fill(form, { current: 'old', next: 'x', confirm: 'x' });
-  await form.dispatch('submit');
+  await submitAccount(form, 'Cancel');
   out.accountOneCharCalls = calls.length - before;
+  out.accountOneCharCancel = {
+    next: form.querySelector('#next').value,
+    statusHidden: form.querySelector('#account-status').hidden,
+    status: form.querySelector('#account-status').textContent,
+  };
 }
 {
   const { form, before } = await accountPage(5);
@@ -120,7 +136,7 @@ const elementWithId = (id) => { const el = document.createElement('input'); el.s
   out.accountFourChars = errorOf(form, 'next');
   out.accountFourCharsCalls = calls.length - before;
   fill(form, { current: 'old', next: 'abcde', confirm: 'abcde' });
-  await form.dispatch('submit');
+  await submitAccount(form, 'Change password');
   out.accountFiveCharsCalls = calls.length - before;
   out.accountFiveCharsMessage = form.querySelector('#account-status').textContent;
 }
@@ -132,7 +148,7 @@ const elementWithId = (id) => { const el = document.createElement('input'); el.s
   out.accountTooShort = errorOf(form, 'next');
   out.accountTooShortCalls = calls.length - before;
   fill(form, { current: 'old', next: 'longenough', confirm: 'longenough' });
-  await form.dispatch('submit');
+  await submitAccount(form, 'Cancel');
   out.accountAtMinimumCalls = calls.length - before;
 }
 

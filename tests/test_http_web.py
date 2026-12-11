@@ -2867,7 +2867,7 @@ def work_row(warnings=(WARNING,)):
 
 
 _PASSWORD_FORMS_RUN = {}
-FOCUS_KEYS = ('signInFocus', 'signInFocusKeptWhenTyping', 'redeemFocus', 'accountFocus')
+FOCUS_KEYS = ('signInFocus', 'signInFocusKeptWhenTyping', 'redeemFocus', 'accountFocus', 'accountOneCharCancel')
 
 
 class LoginNameCopyCase(unittest.TestCase):
@@ -2940,7 +2940,7 @@ class PasswordPageCase(unittest.TestCase):
             'accountHintFive': 'At least 5 characters.',
             'accountFourChars': 'Use at least 5 characters.',
             'accountFourCharsCalls': 0,
-            'accountFiveCharsCalls': 1,
+            'accountFiveCharsCalls': 2,
             'accountFiveCharsMessage': 'Password changed. All sessions have been signed out; sign in again.',
             'accountHintRaised': 'At least 8 characters. A short sentence is easier to remember.',
             'accountTooShort': 'Use at least 8 characters.',
@@ -2975,6 +2975,10 @@ class PasswordPageCase(unittest.TestCase):
             'redeemSignedOutMismatchCalls': 0,
             'redeemSignedOutOneCharCalls': 1,
         }, {k: v for k, v in observed.items() if k not in FOCUS_KEYS})
+
+    def test_change_password_cancel_leaves_form_without_success(self):
+        self.assertEqual({'next': 'x', 'statusHidden': True, 'status': ''},
+                         self._observed()['accountOneCharCancel'])
 
     def test_sign_in_cursor_opens_in_the_username_box(self):
         self.assertEqual('username', self._observed()['signInFocus'])
@@ -3260,6 +3264,22 @@ class CanonicalReadCostCase(EndpointCase):
         self.assertEqual(200, work.status, work.data)
         self.assertEqual(http_service.ME_WORK_DETAIL_MAX, self.backend.calls.count('brief'))
         self.assertEqual(http_service.ME_WORK_DETAIL_MAX + 3, len(work.data['assigned']))
+
+
+class AccountChangeReviewR6NodeTests(unittest.TestCase):
+    def test_policy_order_confirmation_lifetime_and_preview_markers(self):
+        node = shutil.which('node')
+        if not node:
+            self.skipTest('node is not installed')
+        tests = Path(__file__).resolve().parent
+        done = run_node_module(self, node, 'await import(process.argv[1])',
+                               (tests / 'web_account_change_review_r6.mjs').as_uri(),
+                               (tests / 'web_dom_shim.mjs').as_uri(),
+                               (WEB / 'js' / 'views' / 'admin.js').as_uri(),
+                               (WEB / 'js' / 'views' / 'auth.js').as_uri())
+        self.assertEqual(0, done.returncode, done.stderr[-3000:])
+        observed = json.loads(done.stdout.strip().splitlines()[-1])
+        self.assertEqual({'ok': True, 'checks': 'policy order, confirmation lifetime, preview markers'}, observed)
 
 
 if __name__ == '__main__':
