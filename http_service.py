@@ -10697,6 +10697,9 @@ class ApiHandler(BaseHTTPRequestHandler):
             interview = interview_links._meta(folder, iid)
             if not interview_links.can_read_interview(self.service, ctx.principal, pid, interview):
                 raise forbidden(interview_links.NOT_A_READER)
+            if any(interview_links.status(self.service, rec) == 'finished'
+                   for rec in interview_links._of_interview(interview_links.links(self.service), pid, iid)):
+                raise conflict(interview_links.FINISHED_LINK)
             return role
 
         def post():

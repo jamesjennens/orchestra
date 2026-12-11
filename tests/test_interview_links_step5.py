@@ -43,3 +43,20 @@ class HandInterviewTests(GuestCase):
             self.assertEqual(200, self.write(made, cookie.value, 'pause', {'operation_id': 'op-lock-check'},
                                             csrf=answer['csrf'])[0])
             self.assertEqual(1, lock.call_count)
+
+    def test_g_should5_member_question_refused_on_finished_interview(self):
+        from http_auth import now_iso
+        made = self.create(check_code=False)
+        self.start(made)
+        with self.store.lock:
+            record = self.record(made)
+            record.update(state='finished', finished_at=now_iso(self.clock()),
+                          confirmed_summary_sequence=1, confirmed_drafts_digest='0' * 64,
+                          bound_session_hash=None, bound_csrf=None, bind_nonce_hash=None, bind_nonce_until=None)
+            interview_links.check_record(record)
+            self.store.save()
+        path = '/v1/projects/north/interviews/' + made['interview']['id'] + '/posts'
+        status, body = self.call('POST', path, {'kind': 'question', 'text': 'Too late?'},
+                                 self.cora, key='post-after-finish')
+        self.assertEqual(409, status, body)
+        self.assertEqual([], self.lines(made))
