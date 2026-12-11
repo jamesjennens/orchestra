@@ -446,9 +446,16 @@ the interview page, where they can re-issue them if needed.
 
 When `restore-new --restore-http-state` restores a backed-up web state, it revokes
 unfinished interview links before publishing the state. It also revokes their
-fenced interview credentials and any without a matching finished link, even
-with `--credentials keep`. The restore report lists the affected links and
+fenced interview credentials and any unrevoked interview-scoped fenced credential,
+even with `--credentials keep`. The restore report lists the affected links and
 credentials. Inviters see a restore notice in Orchestra when the service returns.
+
+Each project with interviews also writes a private `backups/PROJECT.interviews.json`
+and durable `backups/PROJECT.interviews.last-complete.json` (mode `0600`) beside the
+project backup. `backup-status.json` and `backup-copy-run.json` record their SHA-256
+digests, and `backup-copy` copies both files off-machine. `restore-new` verifies the
+interviews backup before creating the destination; pass `--without-interviews` to
+restore the tracker and coordination data when both interviews copies are unusable.
 
 ### Assignee hand-backs: restore and rollback
 
@@ -3751,7 +3758,8 @@ first host-operator `revise` is written in a program:
    only the exact directory `backups/PROGRAM` and its exact dot-suffixed
    sidecars (whichever of `.coordination.json`,
    `.coordination.last-complete.json`, `.http-operations.sqlite3`,
-   `.rooms.json`, `.rooms.last-complete.json`, `.standards.json`,
+   `.rooms.json`, `.rooms.last-complete.json`, `.interviews.json`,
+   `.interviews.last-complete.json`, `.standards.json`,
    `.standards.last-complete.json`, and `.task-files` exist) — **never** use
    `backups/PROGRAM*`, which also matches any sibling project whose name starts
    with `PROGRAM` (for example `PROGRAM2`):
@@ -3760,6 +3768,7 @@ first host-operator `revise` is written in a program:
    cp -a "$ROOT/backups/$PROGRAM" "$SAVED_DIR/"
    for suf in .coordination.json .coordination.last-complete.json \
               .http-operations.sqlite3 .rooms.json .rooms.last-complete.json \
+              .interviews.json .interviews.last-complete.json \
               .standards.json .standards.last-complete.json .task-files; do
      [ -e "$ROOT/backups/$PROGRAM$suf" ] && cp -a "$ROOT/backups/$PROGRAM$suf" "$SAVED_DIR/"
    done
@@ -3796,12 +3805,14 @@ first host-operator `revise` is written in a program:
         mv "$ROOT/backups/$PROGRAM" "$POST_REVISE_ASIDE/"
         for suf in .coordination.json .coordination.last-complete.json \
                    .http-operations.sqlite3 .rooms.json .rooms.last-complete.json \
+                   .interviews.json .interviews.last-complete.json \
                    .standards.json .standards.last-complete.json .task-files; do
           [ -e "$ROOT/backups/$PROGRAM$suf" ] && mv "$ROOT/backups/$PROGRAM$suf" "$POST_REVISE_ASIDE/"
         done
         cp -a "$SAVED_DIR/$PROGRAM" "$ROOT/backups/"
         for suf in .coordination.json .coordination.last-complete.json \
                    .http-operations.sqlite3 .rooms.json .rooms.last-complete.json \
+                   .interviews.json .interviews.last-complete.json \
                    .standards.json .standards.last-complete.json .task-files; do
           [ -e "$SAVED_DIR/$PROGRAM$suf" ] && cp -a "$SAVED_DIR/$PROGRAM$suf" "$ROOT/backups/"
         done

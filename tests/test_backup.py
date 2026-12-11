@@ -167,6 +167,97 @@ class BackupTests(unittest.TestCase):
         self.assertIn('Restored', admin.restore_interviews(self.root, 'source', 'destination'))
         self.assertEqual('destination', interview_store.read_interview(self.destination, interview['id'])['project'])
 
+    def test_f_should5_backup_refreshes_interviews_last_complete_and_records_status(self):
+        import hashlib
+        import interview_store
+        (self.source / '.beads').mkdir(exist_ok=True)
+        (self.source / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
+        actor = {'id': 'usr_' + '1' * 16, 'name': 'Coordinator'}
+        first = interview_store.create(self.source, actor, 'First desk', 'First intro.')
+        with patch.object(admin, 'run_bd', return_value='native synced'), contextlib.redirect_stdout(io.StringIO()):
+            admin.backup_projects(self.root, ['source'])
+        canonical = self.root / 'backups' / 'source.interviews.json'
+        last_complete = admin.last_complete_interviews_path(self.root, 'source')
+        self.assertTrue(canonical.is_file())
+        self.assertTrue(last_complete.is_file())
+        if os.name != 'nt':
+            self.assertEqual(0o600, last_complete.stat().st_mode & 0o777)
+        first_bytes = last_complete.read_bytes()
+        # Add a second interview and re-run backup: last-complete MUST refresh (kills M71).
+        second = interview_store.create(self.source, actor, 'Second desk', 'Second intro.')
+        with patch.object(admin, 'run_bd', return_value='native synced'), contextlib.redirect_stdout(io.StringIO()):
+            admin.backup_projects(self.root, ['source'])
+        second_bytes = last_complete.read_bytes()
+        self.assertNotEqual(first_bytes, second_bytes)
+        self.assertIn(second['id'], second_bytes.decode('utf-8'))
+        status = admin.read_backup_status(self.root)
+        entry = status['projects'][0]['interviews']
+        self.assertEqual('backups/source.interviews.json', entry['file'])
+        self.assertEqual(hashlib.sha256(canonical.read_bytes()).hexdigest(), entry['sha256'])
+        self.assertEqual('backups/source.interviews.last-complete.json', entry['last_complete']['file'])
+        self.assertEqual(hashlib.sha256(second_bytes).hexdigest(), entry['last_complete']['sha256'])
+        # Fallback to last-complete when canonical is absent.
+        canonical.unlink()
+        outcome, chosen, _data, problem = admin.interviews_backup_outcome(self.root, 'source')
+        self.assertEqual(('answer', last_complete, None), (outcome, chosen, problem))
+
+    def test_f_should5_backup_copy_carries_interviews_prints_lines_and_records_digests(self):
+        import hashlib
+        import interview_store
+        (self.source / '.beads').mkdir(exist_ok=True)
+        (self.source / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
+        actor = {'id': 'usr_' + '1' * 16, 'name': 'Coordinator'}
+        interview_store.create(self.source, actor, 'Offbox desk', 'Carry me off-machine.')
+        with patch.object(admin, 'run_bd', return_value='native synced'), contextlib.redirect_stdout(io.StringIO()):
+            admin.backup_projects(self.root, ['source'])
+        offbox_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(offbox_tmp.cleanup)
+        offbox = Path(offbox_tmp.name) / 'offmachine'
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            admin.backup_copy(self.root, str(offbox))
+        copied = offbox / 'source.interviews.json'
+        copied_last = offbox / 'source.interviews.last-complete.json'
+        # Kills M70: both interviews files must be copied off-machine with lines and digests recorded.
+        self.assertTrue(copied.is_file())
+        self.assertTrue(copied_last.is_file())
+        if os.name != 'nt':
+            self.assertEqual(0o600, copied.stat().st_mode & 0o777)
+            self.assertEqual(0o600, copied_last.stat().st_mode & 0o777)
+        self.assertIn('Copied source interviews:', stdout.getvalue())
+        self.assertIn('Copied source interviews last-complete:', stdout.getvalue())
+        run_record = json.loads((offbox / admin.BACKUP_COPY_RUN_NAME).read_text(encoding='utf-8'))
+        gen = run_record['copied'][0]['generation']
+        self.assertEqual(hashlib.sha256(copied.read_bytes()).hexdigest(), gen['interviews_sha256'])
+        self.assertEqual(hashlib.sha256(copied_last.read_bytes()).hexdigest(), gen['interviews_last_complete_sha256'])
+
+    def test_f_should5_restore_new_checks_interviews_before_creating_destination_and_supports_without_interviews(self):
+        import interview_store
+        (self.source / '.beads').mkdir(exist_ok=True)
+        (self.source / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
+        actor = {'id': 'usr_' + '1' * 16, 'name': 'Coordinator'}
+        interview_store.create(self.source, actor, 'Check before create', 'Check me first.')
+        with patch.object(admin, 'run_bd', return_value='native synced'), contextlib.redirect_stdout(io.StringIO()):
+            admin.backup_projects(self.root, ['source'])
+        # Corrupt both interviews backup copies.
+        (self.root / 'backups' / 'source.interviews.json').write_text('{broken', encoding='utf-8')
+        admin.last_complete_interviews_path(self.root, 'source').write_text('{broken', encoding='utf-8')
+        fresh_dest = self.root / 'projects' / 'nevercreated'
+        # Kills M72: restore-new CLI path must refuse BEFORE calling add_project / creating destination.
+        with patch.object(sys, 'argv', ['admin.py', '--root', str(self.root), 'restore-new', 'source', 'nevercreated']), \
+                patch.object(admin, 'add_project') as mocked_add, \
+                patch.object(admin, 'native_restore') as mocked_native:
+            with self.assertRaises(ValueError) as raised:
+                admin.main()
+            mocked_add.assert_not_called()
+            mocked_native.assert_not_called()
+        self.assertIn('--without-interviews', str(raised.exception))
+        self.assertFalse(fresh_dest.exists())
+        # With --without-interviews, restore_interviews skips the bad file cleanly and reports it.
+        line = admin.restore_interviews(self.root, 'source', 'destination', without_interviews=True)
+        self.assertIn('NOT restored (--without-interviews)', line)
+        self.assertFalse((self.destination / interview_store.FOLDER).exists())
+
     def test_onboarding_is_captured_in_backup_and_restored_as_text(self):
         (self.source/'ONBOARDING.md').write_text('Private project instructions 漢',encoding='utf-8')
         with patch.object(admin,'run_bd',return_value='synced'):

@@ -6218,15 +6218,17 @@ def backup_copy_skips(root,record):
     return sorted(reasons.items())
 
 def backup_copy_generation(entry,sidecar_bytes,rooms_bytes=None,rooms_last_bytes=None,
-                           standards_bytes=None,standards_last_bytes=None):
+                           standards_bytes=None,standards_last_bytes=None,
+                           interviews_bytes=None,interviews_last_bytes=None):
     """The generation of the pair a copy run wrote, named from what the destination holds.
 
     Native directory, complete sidecar, operation-journal snapshot and—when the project
-    has rooms—the separate ``.rooms.json`` and its last-complete copy are one generation
-    (review s1). The complete sidecar is the small file that identifies it, so the SHA-256
-    of the sidecar bytes copied is the generation's own name at the destination; the rooms
-    file digests travel alongside so a destination reader can tell the rooms came from the
-    same run. Never raises: the caller has the bytes it just copied.
+    has rooms or interviews—the separate ``.rooms.json`` / ``.interviews.json`` and their
+    last-complete copies are one generation (review s1). The complete sidecar is the small
+    file that identifies it, so the SHA-256 of the sidecar bytes copied is the generation's
+    own name at the destination; the sidecar file digests travel alongside so a destination
+    reader can tell they came from the same run. Never raises: the caller has the bytes it
+    just copied.
     """
     generation={'completed_at':entry.get('completed_at'),
                 'coordination_sha256':hashlib.sha256(sidecar_bytes).hexdigest()}
@@ -6234,6 +6236,10 @@ def backup_copy_generation(entry,sidecar_bytes,rooms_bytes=None,rooms_last_bytes
         generation['rooms_sha256']=hashlib.sha256(rooms_bytes).hexdigest()
     if rooms_last_bytes is not None:
         generation['rooms_last_complete_sha256']=hashlib.sha256(rooms_last_bytes).hexdigest()
+    if interviews_bytes is not None:
+        generation['interviews_sha256']=hashlib.sha256(interviews_bytes).hexdigest()
+    if interviews_last_bytes is not None:
+        generation['interviews_last_complete_sha256']=hashlib.sha256(interviews_last_bytes).hexdigest()
     if standards_bytes is not None:
         generation['standards_sha256']=hashlib.sha256(standards_bytes).hexdigest()
     if standards_last_bytes is not None:
@@ -6586,15 +6592,19 @@ def backup_copy(root,destination,require_clean=False,all_or_nothing=False):
                     if rooms_last.is_file():
                         staged_rooms_last=staging/(name+ROOMS_LAST_COMPLETE_SUFFIX)
                         _atomic_copy(rooms_last,staged_rooms_last)
-                    interview_copies=[]
+                    staged_interviews_file=staged_interviews_last=None
                     for suffix in (INTERVIEWS_SUFFIX,INTERVIEWS_LAST_COMPLETE_SUFFIX):
                         member=backups/(name+suffix)
                         if member.is_symlink() or (member.exists() and not member.is_file()):
                             raise ValueError('The interviews backup %s must be a regular file or absent'%member.name)
                         if member.is_file():
-                            _atomic_copy(member,staging/member.name)
-                            interview_copies.append(staging/member.name)
-                    staged_interviews[name]=interview_copies
+                            target=staging/member.name
+                            atomic_private_write(target,read_regular_text(member))
+                            if suffix==INTERVIEWS_SUFFIX:
+                                staged_interviews_file=target
+                            else:
+                                staged_interviews_last=target
+                    staged_interviews[name]=(staged_interviews_file,staged_interviews_last)
                     staged_standards=staged_standards_last=None
                     if standards_file.is_file():
                         staged_standards=staging/(name+STANDARDS_SUFFIX)
@@ -6629,7 +6639,9 @@ def backup_copy(root,destination,require_clean=False,all_or_nothing=False):
                                                   read_regular_text(staged_rooms,raw=True) if staged_rooms is not None else None,
                                                   read_regular_text(staged_rooms_last,raw=True) if staged_rooms_last is not None else None,
                                                   read_regular_text(staged_standards,raw=True) if staged_standards is not None else None,
-                                                  read_regular_text(staged_standards_last,raw=True) if staged_standards_last is not None else None),
+                                                  read_regular_text(staged_standards_last,raw=True) if staged_standards_last is not None else None,
+                                                  read_regular_text(staged_interviews_file,raw=True) if staged_interviews_file is not None else None,
+                                                  read_regular_text(staged_interviews_last,raw=True) if staged_interviews_last is not None else None),
                            staged_rooms,staged_rooms_last,staged_standards,staged_standards_last))
         # Every project staged: move each pair into place, replacing (not merging) the
         # destination, then publish the completeness record last.
@@ -6647,8 +6659,16 @@ def backup_copy(root,destination,require_clean=False,all_or_nothing=False):
                 print('Copied %s rooms last-complete: %s -> %s'%(
                     name,backups/(name+ROOMS_LAST_COMPLETE_SUFFIX),
                     destination/(name+ROOMS_LAST_COMPLETE_SUFFIX)))
-            for interview_copy in staged_interviews[name]:
-                _replace_with(interview_copy,destination/interview_copy.name)
+            interviews_staged,interviews_last_staged=staged_interviews[name]
+            if interviews_staged is not None:
+                _replace_with(interviews_staged,destination/(name+INTERVIEWS_SUFFIX))
+                print('Copied %s interviews: %s -> %s'%(name,backups/(name+INTERVIEWS_SUFFIX),
+                                                        destination/(name+INTERVIEWS_SUFFIX)))
+            if interviews_last_staged is not None:
+                _replace_with(interviews_last_staged,destination/(name+INTERVIEWS_LAST_COMPLETE_SUFFIX))
+                print('Copied %s interviews last-complete: %s -> %s'%(
+                    name,backups/(name+INTERVIEWS_LAST_COMPLETE_SUFFIX),
+                    destination/(name+INTERVIEWS_LAST_COMPLETE_SUFFIX)))
             if std_staged is not None:
                 _replace_with(std_staged,destination/(name+STANDARDS_SUFFIX))
                 print('Copied %s standards: %s -> %s'%(name,backups/(name+STANDARDS_SUFFIX),
@@ -8105,35 +8125,73 @@ def interviews_status_entry(root,name,*,outcome=None):
         entry['ignored_temp_files']=list(outcome['ignored_temp_files'])
     return entry
 
+def complete_interviews_backup(path,source):
+    """The complete, digest-verified interviews record at ``path``, or ``(None, problem)``."""
+    path=Path(path)
+    if path.is_symlink():return None,'it is a symlink'
+    if not path.is_file():return None,None
+    try:
+        import interview_store
+        data=record_json.loads(read_regular_text(path))
+        interview_store.validate_backup(data)
+        if data['project']!=source:
+            raise ValueError('the file is for a different project')
+        return data,None
+    except (OSError,ValueError,UnicodeDecodeError) as error:
+        return None,str(error) or 'it cannot be read'
+
+def interviews_backup_outcome(root,source):
+    """What the separate interviews file allows: ('answer',path,data,None), ('absent',...), ('refuse',...,problem)."""
+    validate_name(source)
+    canonical=root/'backups'/(source+INTERVIEWS_SUFFIX)
+    fallback=last_complete_interviews_path(root,source)
+    problems=[]
+    for path in (canonical,fallback):
+        data,problem=complete_interviews_backup(path,source)
+        if data is not None:return 'answer',path,data,None
+        if problem is not None:problems.append((path,problem))
+    if problems:
+        return 'refuse',None,None,'; '.join('%s: %s'%(path.relative_to(root).as_posix(),problem)
+                                            for path,problem in problems)
+    return 'absent',None,None,None
+
+def unusable_interviews_message(root,source,problem):
+    return ('The interviews backup of %s cannot be used (%s). Nothing was changed: repair or remove '
+            'backups/%s and backups/%s, or restore the tracker alone with '
+            '`restore-new %s DEST --without-interviews`.'
+            %(source,problem,source+INTERVIEWS_SUFFIX,source+INTERVIEWS_LAST_COMPLETE_SUFFIX,source))
+
 def interview_backup_data(root,source):
     """A verified interview snapshot and its path, preferring the canonical copy."""
-    import interview_store
-    validate_name(source)
-    problems=[]
-    for suffix in (INTERVIEWS_SUFFIX,INTERVIEWS_LAST_COMPLETE_SUFFIX):
-        path=root/'backups'/(source+suffix)
-        if not path.exists() and not path.is_symlink():
-            continue
-        try:
-            record=record_json.loads(read_regular_text(path))
-            interview_store.validate_backup(record)
-            if record['project']!=source:
-                raise ValueError('the file is for a different project')
-        except (OSError,ValueError) as error:
-            problems.append('%s (%s)'%(path.name,error))
-        else:
-            return record,path
-    if problems:
-        raise ValueError('The interviews backup cannot be restored: %s.'%', '.join(problems))
+    outcome,path,data,problem=interviews_backup_outcome(root,source)
+    if outcome=='answer':
+        return data,path
+    if outcome=='refuse':
+        raise ValueError(unusable_interviews_message(root,source,problem))
     return None,None
 
-def restore_interviews(root,source,destination):
+def restore_interviews(root,source,destination,without_interviews=False):
     """Restore the project interview files without touching web-state links."""
-    import interview_store
-    record,path=interview_backup_data(root,source)
-    if record is None:
+    outcome,path,data,problem=interviews_backup_outcome(root,source)
+    if without_interviews:
+        if outcome=='absent':
+            return None
+        if outcome=='answer':
+            return ('NOT restored (--without-interviews): the interviews backup %s and its last-complete copy; '
+                    'the tracker and coordination data restored without interviews.'
+                    %path.relative_to(root).as_posix())
+        return ('NOT restored (--without-interviews): the interviews backup of %s (%s); the tracker and '
+                'coordination data restored without interviews.'%(source,problem))
+    if outcome=='absent':
         return None
-    count=interview_store.restore_files(project_dir(root,destination),record,project_id=destination)
+    if outcome=='refuse':
+        raise ValueError(unusable_interviews_message(root,source,problem))
+    import interview_store
+    try:
+        count=interview_store.restore_files(project_dir(root,destination),data,project_id=destination)
+    except ValueError as error:
+        raise ValueError('Cannot restore the interviews backup %s: %s'
+                         %(path.relative_to(root).as_posix(),error)) from None
     return 'Restored %d interview files from %s.'%(count,path.relative_to(root).as_posix())
 
 def last_complete_standards_path(root,name):
@@ -12154,6 +12212,10 @@ def _main():
                    help='do not restore this backup set\'s separate rooms file (backups/PROJECT.rooms.json); '
                         'the tracker, coordination sidecar and journals restore as usual, without rooms. '
                         'A damaged rooms file otherwise refuses the restore before anything is created')
+    a.add_argument('--without-interviews',action='store_true',dest='without_interviews',
+                   help='do not restore this backup set\'s separate interviews file (backups/PROJECT.interviews.json); '
+                        'the tracker, coordination sidecar and journals restore as usual, without interviews. '
+                        'A damaged interviews file otherwise refuses the restore before anything is created')
     a.add_argument('--without-standards',action='store_true',dest='without_standards',
                    help='do not restore this backup set\'s separate standards file (backups/PROJECT.standards.json); '
                         'the tracker, coordination sidecar and journals restore as usual, without standards. '
@@ -13546,7 +13608,11 @@ def _main():
                 raise ValueError(unusable_rooms_message(root,args.project,rooms_problem))
             if args.without_rooms and rooms_outcome=='answer':
                 args.rooms_skipped=rooms_path
-            interview_backup_data(root,args.project)
+            interviews_outcome,interviews_path,interviews_data,interviews_problem=interviews_backup_outcome(root,args.project)
+            if interviews_outcome=='refuse' and not getattr(args,'without_interviews',False):
+                raise ValueError(unusable_interviews_message(root,args.project,interviews_problem))
+            if getattr(args,'without_interviews',False) and interviews_outcome=='answer':
+                args.interviews_skipped=interviews_path
             standards_outcome,standards_path,standards_data,standards_problem=standards_backup_outcome(root,args.project)
             if standards_outcome=='refuse' and not getattr(args,'without_standards',False):
                 raise ValueError(unusable_standards_message(root,args.project,standards_problem))
@@ -13822,7 +13888,8 @@ def finish_restore(root,args,snapshot,step=None):
     rooms_line=restore_rooms(root,args.project,args.destination,
                              without_rooms=getattr(args,'without_rooms',False))
     if rooms_line:print(rooms_line)
-    interviews_line=restore_interviews(root,args.project,args.destination)
+    interviews_line=restore_interviews(root,args.project,args.destination,
+                                       without_interviews=getattr(args,'without_interviews',False))
     if interviews_line:print(interviews_line)
     standards_line=restore_standards(root,args.project,args.destination,
                                      without_standards=getattr(args,'without_standards',False))
