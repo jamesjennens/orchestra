@@ -130,9 +130,9 @@ class NewReader(unittest.TestCase):
 class Advertised(unittest.TestCase):
     def test_the_review_help_lists_the_optional_fields_per_operation(self):
         fields = work.help_payload('review')['optional_fields']
-        self.assertEqual(['approval_basis', 'ci', 'due_at', 'next_actor_id'], fields['approve'])
-        self.assertEqual(['ci', 'due_at', 'next_actor_id', 'summary'], fields['request-changes'])
-        self.assertEqual(['follows'], fields['contribute'])
+        self.assertEqual(['approval_basis', 'ci', 'due_at', 'next_actor_id', 'reviewer_lane'], fields['approve'])
+        self.assertEqual(['ci', 'due_at', 'next_actor_id', 'reviewer_lane', 'summary'], fields['request-changes'])
+        self.assertEqual(['carried_for', 'follows'], fields['contribute'])
 
     def test_a_kit_without_the_field_does_not_list_it(self):
         # kittrial-5bb.515 r2 (N5): the help is derived from OPTIONAL, so a kit whose approve allows no

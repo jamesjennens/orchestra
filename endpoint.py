@@ -1962,6 +1962,46 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
         # failing every work/review action (kittrial-5bb.110 item 2).
         switch_warnings=[]
         review_writes=configured_review_writes(root,warnings=switch_warnings)
+        # kittrial-5bb.668: carried contributions (external file-route builder lanes), OFF by default.
+        from admin import external_builder_contributions
+        external_builder=external_builder_contributions(root,warnings=switch_warnings)
+        def known_names():
+            # kittrial-5bb.668 (C3), r2 (Neon 2): EVERY account's id, user name and display name and EVERY agent's id and
+            # name, enabled or not and member or not, as the web route reads them; read only when a carried
+            # contribution asks. An authority document that is there (even as a dangling link) but cannot be read
+            # refuses: it fails closed. None at all is a host with no web service: no accounts or agents to be.
+            # r2 (combined RC, cli-known-actors d): the store the deployment names, as _assignment_rosters resolves it
+            # (admin.resolve_http_state_path, strict). Nothing resolved and nothing at the default path is a host
+            # with no web service; anything AT the default path that did not resolve (a dangling link, a directory)
+            # fails closed, and so does a named store that is missing.
+            if authority_config is not None:
+                store=authority_config.store
+            else:
+                from admin import resolve_http_state_path
+                store,_=resolve_http_state_path(root,strict=True)
+                if store is None:
+                    if os.path.lexists(str(root/'http-state.json')):
+                        raise ValueError('the authority document at the default path could not be read')
+                    return set()
+            if not os.path.lexists(str(store)):
+                raise ValueError('the authority document %s is not there'%Path(store).name)
+            try:
+                import http_authority
+                state=http_authority.read_state(store)
+            except Exception as error:      # noqa: BLE001 - any failure to read is a refusal, never a pass
+                raise ValueError('the authority document could not be read (%s)'%type(error).__name__) from None
+            if not isinstance(state,dict):
+                raise ValueError('the authority document could not be read')
+            users=state.get('users') or {}
+            agents=state.get('agents') or {}
+            names=set(users)|set(agents)
+            for user in users.values():
+                if isinstance(user,dict):
+                    names|={user.get('username'),user.get('display_name')}
+            for agent in agents.values():
+                if isinstance(agent,dict):
+                    names|={agent.get('name')}
+            return {name for name in names if isinstance(name,str) and name}
         # kittrial-5bb.284: the direction readers must not report an outstanding direction
         # that no reader could ever disposition. The installation switch is read here, once,
         # exactly as review_workflow_writes is.
@@ -2069,6 +2109,8 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                                 operators=operators,
                                 verifiers=configured_verifiers(root),
                                 review_writes=review_writes,
+                                external_builder=external_builder,
+                                known_names=known_names,
                                 provenance_writes=provenance_writes,
                                 independent_approval=rules['independent_approval'],
                                 coordinator_writes=rules['coordinator_writes'],

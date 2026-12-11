@@ -2148,6 +2148,49 @@ Both settings govern new writes. Stored records still carry the added fields
 after disabling their switch, so use a compatible reader when rolling back
 after an opt-in write.
 
+### Contributions carried for an external builder lane (kittrial-5bb.668)
+
+Some builders work from file briefs and have no kit actor in the project: external file-route lanes such as
+`fablerev`, `zcbuild` or `agyim`. A listed operator can CARRY such a lane's delivery as a structured
+contribution. The contribution's author is still the carrier, the actor who wrote it. The builder lane is
+recorded beside it in `carried_for`, with the lane's vendor and model family taken from the operator-kept list.
+
+**The lane list.** Each project keeps one file, `external-lanes.json`, holding each lane's name, vendor and model
+family. Only an operator changes it, and every change is audited in the file with what it was before and after:
+
+```sh
+python3 admin.py external-lanes list   --project P --actor OPERATOR
+python3 admin.py external-lanes set    --project P --name zcbuild --vendor zai --model-family glm --actor OPERATOR
+python3 admin.py external-lanes remove --project P --name zcbuild --actor OPERATOR
+```
+
+**The setting.** `external_builder_contributions` is OFF by default. A kit built before this one fails closed on
+a task carrying a carried contribution ("Malformed contribution-review history"), so turn it on only when every kit
+that reads this tracker understands it. It is operator-only and audited:
+
+```sh
+python3 admin.py external-builder-contributions status|on|off --actor OPERATOR
+```
+
+**The rules.**
+
+- **Who may carry.** A carried contribution (`"carried_for": {"lane": NAME}` on `contribute`) needs the setting
+  on AND `independent_approval` on.
+  - The carrier must be the task's assignee and a listed operator.
+  - The lane must be on the list, and must not be a known actor. On the CLI route that means the session registry
+    and the accounts and agents; on the web route, the accounts and agents. A lane with an actor contributes itself.
+  - An unreadable list or registry refuses.
+  - The vendor is never sent: the server stamps it from the list.
+  - A follow-on names the same lane.
+- **Approval.** Approving a carried contribution names the reviewer lane from the same list
+  (`"reviewer_lane": {"lane": NAME}`).
+  - It is REFUSED when the reviewer lane's vendor is the builder lane's vendor.
+  - It is refused when `independent_approval` is off.
+  - It is refused for the carrier's, the assignee's or the builder lane's party.
+  - The gates after approval (reviewed, integrated, the merge slot) apply the same rules.
+- **Uncarried contributions are unchanged.** The cross-model note stays advisory for them.
+- **The web service's own project store** (no tracker) does not record carried contributions.
+
 ### Checkpoint provenance write switch
 
 kittrial-5bb.1 lets a checkpoint record which activity it incorporated (per-entry
