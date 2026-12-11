@@ -94,6 +94,8 @@ When it does not hold:
 - With no `timeout`, with `timeout=0`, or without a usable `since`, the answer is exactly today's: it
   never sleeps and the body is unchanged. An unusable `since` is still ignored, as before.
 - A malformed `timeout` (not whole seconds, above 25, with a leading zero, or given twice) is a 400.
+- An agent with no eligible project (no readable, unarchived project) gets the same ordinary empty answer at
+  once: no hold, no wait place. A hold whose last eligible project goes answers that way at its next pass.
 
 A held answer carries `wait`: `blocked`, `timed_out`, `seconds`, `deadline_kind: "soft"`,
 `scan_floor_seconds` and `read_budget_seconds`.
@@ -101,13 +103,28 @@ A held answer carries `wait`: `blocked`, `timed_out`, `seconds`, `deadline_kind:
 Timing:
 - The deadline is SOFT. A pass that has begun finishes, so a reply can come after the timeout;
   `wait.seconds` says how long it really held.
-- Passes are at least 5 seconds apart, or four times the cost of the slowest pass when that is longer.
-- Each pass has a 30 second read budget, checked between projects. A pass past its budget, or one whose
-  project read was incomplete (beyond the bounded snapshot), ends the hold with
-  `503 unavailable` and `Retry-After: 5`. It carries no task data and is never an "unchanged" answer.
-  Read `/v1/agents/me/next`, or poll without `timeout`, instead. A read that is already running is not
-  interrupted.
-- Give the client's own transport timeout a margin; 90 seconds is enough.
+- Passes START at least 5 seconds apart, or four times the cost of the slowest pass when that is longer,
+  counted from the previous pass's start. When the deadline leaves no room for another pass, the hold
+  answers without one (a 1 second hold makes one pass).
+- Each pass has a 30 second read budget, checked before every read and again before the pass is
+  accepted. A canonical (endpoint) read started inside it is given only the time that is left, and its
+  process group is stopped when that runs out. A read inside the service process is not interrupted, so a
+  pass can overrun its budget by that one read.
+- These end the hold with `503 unavailable` and `Retry-After: 5`, carrying no task data and never an
+  "unchanged" answer: a pass past its budget, a read that could not finish, a failed guidance read, and a
+  project read past the bounded snapshot that the owner-filtered read below cannot settle. Read
+  `/v1/agents/me/next`, or poll without `timeout`, instead.
+- Give the client's own transport timeout a margin over 25 + 30 seconds; 90 seconds is enough when the
+  canonical endpoint serves the reads.
+
+Coverage:
+- The hold wakes a NAMED reviewer (a review requested of this agent on a task someone else holds), and an
+  own move past the bounded snapshot. Both come from one owner-filtered `work --owner` read per project,
+  made only when the snapshot leaves one of them open: an incomplete snapshot, or a delivery awaiting
+  review that someone else holds. A plain poll without `timeout` is unchanged and makes no such read.
+- If the caller's authority changes but stays valid before the reply leaves, a held answer is rebuilt as
+  one pass of the same hold. A refusal, a busy answer or a malformed request is not rebuilt: it keeps its
+  status and `Retry-After`.
 
 Authority:
 - Each pass decides the caller's authority afresh, in one read-only phase. A revoked credential, or a
