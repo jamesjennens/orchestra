@@ -6976,7 +6976,7 @@ class AuthorityMatrixV32Tests(unittest.TestCase):
             dispatch_board.record_override_consumption(
                 _fail_store(base_snap_clean),
                 {'decision_ref': 'decision:kittrial/d1@' + '1' * 64, 'stage': 'approve', 'operation_id': 'op1',
-                 'project': 'kittrial', 'task_id': 't1', 'contribution_id': 'c1', 'commit': 'a' * 40},
+                 'project': 'kittrial', 'task_id': 't1', 'target': 'c1', 'lane': 'agyneon', 'rule': 'same-vendor'},
                 caller='host-op',
             )
         # (iii) security latch write error propagates
