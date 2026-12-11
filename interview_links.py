@@ -199,9 +199,9 @@ def check_record(record):
                            ('confirmed_drafts_digest', SHA256_HEX), ('bound_csrf', CSRF_VALUE),
                            ('reissued_from', LINK_ID)):
         require(record[field] is None or _matches(record[field], pattern), field)
-    # The kit's floor for a password verifier holds for a check code: six digits need the slow form.
-    require(record['check_code_hash'] is None or
-            (_matches(record['check_code_hash'], CHECK_CODE_HASH) and not needs_rehash(record['check_code_hash'])),
+    # Check only the stored scrypt form at read time: raising the kit's hash floor must not make
+    # existing check-code links unreadable (new_record still holds freshly issued codes to the floor).
+    require(record['check_code_hash'] is None or _matches(record['check_code_hash'], CHECK_CODE_HASH),
             'check_code_hash')
     require(record['bound_from'] is None or _bound_from(record['bound_from']), 'bound_from')
     require(record['binding_confirmed_by'] is None or _matches(record['binding_confirmed_by'], USER_ID),
@@ -753,10 +753,35 @@ def validate_maintenance(document):
     """Validate the maps an offline interview operation may narrow, before a restore begins."""
     for key in ('agents', 'credentials', 'fenced_credentials', 'coordinator_grants', 'release_grants'):
         _offline_map(document, key)
-    for record in _offline_map(document, 'interview_links').values():
-        check_record(record)
+    links_map = document.get('interview_links', {})
+    if not isinstance(links_map, dict):
+        raise ValueError('The HTTP state has a damaged interview_links map. Nothing was changed.')
     if not isinstance(document.get('audit', []), list):
         raise ValueError('The HTTP state has a damaged audit list. Nothing was changed.')
+
+
+def _quarantine_unreadable_links(document, result, *, when=None):
+    """Remove unreadable link records so they never block restore or rollback, naming each one."""
+    records = document.get('interview_links', {})
+    valid = {}
+    for digest, record in list(records.items()):
+        try:
+            valid[digest] = check_record(record)
+        except ValueError as error:
+            del records[digest]
+            link_id = (record.get('id') if isinstance(record, dict) and isinstance(record.get('id'), str)
+                       and record['id'].strip() else None)
+            entry = {'key': str(digest), 'id': link_id, 'reason': str(error)}
+            result['quarantined'].append(entry)
+            if when is not None:
+                document.setdefault('audit', []).append({
+                    'time': when, 'action': 'interviews.quarantined', 'outcome': 'committed',
+                    'project_id': None, 'request_id': None, 'user_id': None, 'actor': None,
+                    'credential_id': None,
+                    'reason': 'key=%s id=%s %s' % (str(digest)[:12], link_id or 'unknown', str(error)[:120])})
+    if when is not None and result['quarantined']:
+        del document['audit'][:-AUDIT_LIMIT]
+    return valid
 
 
 def _narrow_interviewers(document, result, *, clear_grants):
@@ -785,10 +810,11 @@ def _narrow_interviewers(document, result, *, clear_grants):
                     del grants[project]
 
 
-def prepare_downgrade(document):
+def prepare_downgrade(document, *, now=None):
     """Disable flagged agents and revoke their ordinary credentials before running an older kit."""
     validate_maintenance(document)
-    result = {'links': [], 'credentials': [], 'agents': [], 'grants': []}
+    result = {'links': [], 'credentials': [], 'agents': [], 'grants': [], 'quarantined': []}
+    _quarantine_unreadable_links(document, result, when=now_iso(now) if now is not None else None)
     _narrow_interviewers(document, result, clear_grants=False)
     return result
 
@@ -796,9 +822,9 @@ def prepare_downgrade(document):
 def revoke_unfinished(document, *, now, reason=RESTORE, revoke_credentials=False):
     """End unfinished links and unsafe fenced credentials in an offline web-state document."""
     validate_maintenance(document)
-    records = document.get('interview_links', {})
     when = now_iso(now)
-    result = {'links': [], 'credentials': [], 'agents': [], 'grants': []}
+    result = {'links': [], 'credentials': [], 'agents': [], 'grants': [], 'quarantined': []}
+    records = _quarantine_unreadable_links(document, result, when=when)
     finished = {(row['interview_id'], row['interviewer_credential_id']) for row in records.values()
                 if row['state'] == 'finished'}
     assigned = {row['interviewer_credential_id'] for row in records.values() if row['state'] != 'finished'}

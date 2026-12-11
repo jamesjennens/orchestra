@@ -459,6 +459,91 @@ class StepFourTests(GuestCase):
         self.assertEqual([user_revoked['link']['id']], stray_res['links'])
         self.assertIsNone(stray_rec['bound_session_hash'])
 
+    def test_f_should1_raised_hash_floor_keeps_coded_links_readable_and_restorable(self):
+        import http_auth
+        pending = self.create(label='Floor pending')
+        bound = self.create(label='Floor bound')
+        _answer, morsel, _headers = self.start(bound)
+        backup_bytes = self.state_path.read_bytes()
+        with patch.object(http_auth, 'SCRYPT_N', http_auth.SCRYPT_N * 2):
+            # Issue time still enforces the raised floor.
+            with self.assertRaises(http_auth.HttpError):
+                interview_links.new_record(
+                    self.service, project='north', inviter=self.ids['cora'], inviter_name='Cora Lee',
+                    label='Low floor', interview_id=pending['interview']['id'],
+                    check_code_hash='scrypt$1$1$1$' + 'a' * 32 + '$' + 'b' * 64)
+            # Existing check-code links remain readable, viewable, usable, and restorable.
+            self.assertEqual(200, self.view(pending)[0])
+            self.assertEqual(200, self.me(bound, morsel.value)[0])
+            directory = self.tmp / 'backups'
+            directory.mkdir(exist_ok=True)
+            (directory / admin.HTTP_STATE_JSON).write_bytes(backup_bytes)
+            with patch.object(admin, 'http_service_processes', return_value=[]):
+                restored_text = admin.restore_http_state(self.tmp, named=str(self.state_path), now=self.clock())
+                self.assertIn(bound['link']['id'], restored_text)
+                self.assertIn(pending['link']['id'], restored_text)
+                # Both rollback commands also succeed on the pre-restore state under the raised floor.
+                doc_prep = record_json.loads(backup_bytes.decode('utf-8'))
+                self.assertEqual([], interview_links.prepare_downgrade(doc_prep)['links'])
+                doc_rev = record_json.loads(backup_bytes.decode('utf-8'))
+                self.assertEqual({pending['link']['id'], bound['link']['id']},
+                                 set(interview_links.revoke_unfinished(doc_rev, now=self.clock(),
+                                                                       reason=interview_links.ROLLBACK)['links']))
+                if os.name == 'posix':
+                    self.state_path.write_bytes(backup_bytes)
+                    prepared = admin.interview_link_maintenance(self.tmp, str(self.state_path), 'prepare-downgrade')
+                    self.assertEqual([], prepared['links'])
+                    revoked = admin.interview_link_maintenance(self.tmp, str(self.state_path), 'revoke-unfinished',
+                                                               reason='upgrade after rollback', now=self.clock())
+                    self.assertEqual({pending['link']['id'], bound['link']['id']}, set(revoked['links']))
+
+    def test_f_should1_unreadable_link_record_is_quarantined_and_never_blocks_restore_or_rollback(self):
+        bound = self.create(label='Healthy bound', check_code=False)
+        self.start(bound)
+        bad_key = 'deadbeef' * 8
+        with self.store.lock:
+            self.service.state['interview_links'][bad_key] = {'broken': True}
+            self.store.save()
+        broken_bytes = self.state_path.read_bytes()
+        directory = self.tmp / 'backups'
+        directory.mkdir(exist_ok=True)
+        (directory / admin.HTTP_STATE_JSON).write_bytes(broken_bytes)
+        with patch.object(admin, 'http_service_processes', return_value=[]):
+            report = admin.restore_http_state(self.tmp, named=str(self.state_path), now=self.clock())
+            self.assertIn(bound['link']['id'], report)
+            self.assertIn(bad_key[:12], report)
+            restored = record_json.loads(self.state_path.read_text(encoding='utf-8'))
+            self.assertNotIn(bad_key, restored['interview_links'])
+            self.assertEqual('(restore)', restored['interview_links'][self.digest(bound)]['revoked_by'])
+
+            doc_prep = record_json.loads(broken_bytes.decode('utf-8'))
+            prep_res = interview_links.prepare_downgrade(doc_prep, now=self.clock())
+            self.assertTrue(any(bad_key[:12] in item['key'] for item in prep_res['quarantined']), prep_res)
+            self.assertNotIn(bad_key, doc_prep['interview_links'])
+
+            doc_roll = record_json.loads(broken_bytes.decode('utf-8'))
+            roll_res = interview_links.revoke_unfinished(doc_roll, now=self.clock(),
+                                                         reason=interview_links.ROLLBACK)
+            self.assertEqual([bound['link']['id']], roll_res['links'])
+            self.assertTrue(any(bad_key[:12] in item['key'] for item in roll_res['quarantined']), roll_res)
+            self.assertNotIn(bad_key, doc_roll['interview_links'])
+
+            if os.name == 'posix':
+                self.state_path.write_bytes(broken_bytes)
+                prepared = admin.interview_link_maintenance(self.tmp, str(self.state_path), 'prepare-downgrade')
+                self.assertTrue(any(bad_key[:12] in item['key'] for item in prepared['quarantined']), prepared)
+                after_prep = record_json.loads(self.state_path.read_text(encoding='utf-8'))
+                self.assertNotIn(bad_key, after_prep['interview_links'])
+
+                self.state_path.write_bytes(broken_bytes)
+                rolled = admin.interview_link_maintenance(self.tmp, str(self.state_path), 'revoke-unfinished',
+                                                          reason='upgrade after rollback', now=self.clock())
+                self.assertEqual([bound['link']['id']], rolled['links'])
+                self.assertTrue(any(bad_key[:12] in item['key'] for item in rolled['quarantined']), rolled)
+                after_roll = record_json.loads(self.state_path.read_text(encoding='utf-8'))
+                self.assertNotIn(bad_key, after_roll['interview_links'])
+                self.assertIsNone(after_roll['interview_links'][self.digest(bound)]['bound_session_hash'])
+
     def digest(self, made):
         from http_auth import token_hash
         return token_hash(made['token'])

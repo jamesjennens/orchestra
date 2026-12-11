@@ -7094,6 +7094,9 @@ def _write_restored_http_state(root,live,records,records_live,document,aside,cha
         lines.append('Unfinished interview links revoked: %s.'%', '.join(interviews['links']))
     if interviews['credentials']:
         lines.append('Fenced credentials revoked: %s.'%', '.join(interviews['credentials']))
+    if interviews.get('quarantined'):
+        lines.append('Unreadable interview link records quarantined: %s.'%', '.join(
+            '%s (%s)'%(item.get('id') or item['key'][:12],item['reason']) for item in interviews['quarantined']))
     lines.append('Passwords changed since %s UTC are back to their values at that time.'%stamp)
     lines.extend(changes)
     if aside:
@@ -7120,7 +7123,7 @@ def interview_link_maintenance(root,named,action,*,reason=None,now=None):
             if not isinstance(document,dict) or document.get('schema_version')!=SCHEMA_VERSION:
                 raise ValueError('The file is not a supported HTTP state document. Nothing was changed.')
             if action=='prepare-downgrade':
-                result=interview_links.prepare_downgrade(document)
+                result=interview_links.prepare_downgrade(document,now=time.time() if now is None else now)
             else:
                 result=interview_links.revoke_unfinished(document,now=time.time() if now is None else now,
                                                           reason=interview_links.ROLLBACK)

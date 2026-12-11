@@ -153,7 +153,7 @@ class CheckRecordTest(LinkRecordCase):
         'issued_raw': [0, float('nan'), False, None],
         'ttl': [0, -1, True, 3600.5, '3600', None],
         'expires_at': [0, float('inf'), True, None],
-        'check_code_hash': ['', 'b' * 64, 'scrypt$1$1$1$' + 'a' * 32 + '$' + 'b' * 64, 5],
+        'check_code_hash': ['', 'b' * 64, 'scrypt$0$8$1$' + 'a' * 32 + '$' + 'b' * 64, 5],
         'check_code_misses': [-1, True, 1.5, '0', None],
         'state': ['', 'open', 'BOUND', None, 1],
         'bound_at': ['', '2026-12-08T09:30:00', 5],
