@@ -135,6 +135,15 @@ class AccountMap(unittest.TestCase):
             with self.assertRaises(am.LaneMapRefused, msg=entry):
                 am.load_lane_map(doc)
 
+    def test_uid_0_is_refused_for_an_account_used_nowhere_else(self):
+        # The uid 0 entry above shares codext's account, so the two-uid check would refuse it on its own.
+        doc = lane_map()
+        doc["extra-lane"] = {"account": "zeroacct", "uid": 0, "scan_roots": ["/home/zeroacct/work"]}
+        with self.assertRaises(am.LaneMapRefused):
+            am.load_lane_map(doc)
+        doc["extra-lane"]["uid"] = 1099
+        self.assertIn("zeroacct", am.accounts(am.load_lane_map(doc)))
+
     def test_one_account_with_two_uids_is_refused(self):
         doc = lane_map()
         doc["codexrev"]["uid"] = 1012
