@@ -549,6 +549,17 @@ class CreateAndLabelTests(MemberInterviewCase):
         self.assertFalse(self.service.state.get('interview_links'))
         self.assertEqual(interview_store.list_ids(self.files_root / 'north'), [])
 
+    def test_g_should2_fullwidth_admin_fullwidth_username_and_punctuation_labels_refused_while_substrings_pass(self):
+        for bad in ('\uff41\uff44\uff4d\uff49\uff4e', '\uff43\uff4f\uff52\uff41', '---', '\uff20cora'):
+            with self.subTest(bad=bad):
+                status, body = self.call('POST', '/v1/projects/north/interviews',
+                                         {'label': bad, 'intro': 'Hello'}, token=self.cora)
+                self.assertEqual(422, status, (bad, body))
+        for good in ('Magenta desk', 'Cooperator', 'Badminton club'):
+            with self.subTest(good=good):
+                made = self.create(token=self.cora, label=good, check_code=False)
+                self.assertEqual(good, made['interview']['label'])
+
     def test_unknown_fields_reserved_key_and_archived_project_refused(self):
         status, body = self.call('POST', '/v1/projects/north/interviews',
                                  {'label': 'Trader', 'intro': 'Hi', 'extra': 1}, token=self.cora)

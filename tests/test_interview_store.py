@@ -101,6 +101,16 @@ class InterviewStoreTests(unittest.TestCase):
         self.assertEqual('Hello.\nSecond line.',
                          store.create(self.project, OWNER, 'Kim', '  Hello.\nSecond line.  ')['intro'])
 
+    def test_g_should2_nfkc_folding_empty_fold_refusal_and_whole_word_role_matching(self):
+        for bad in ('\uff41\uff44\uff4d\uff49\uff4e', '\uff20robin', '---', ' . - , ', '\uff21\uff44\uff0d\uff4d\uff49\uff4e'):
+            with self.subTest(bad=bad):
+                with self.assertRaises(store.Refusal) as caught:
+                    store.check_label_form(bad)
+                self.assertEqual(422, caught.exception.status)
+        for allowed in ('Magenta desk', 'Downer', 'Remember Tuesday', 'Badminton club', 'Cooperator', 'رها'):
+            with self.subTest(allowed=allowed):
+                self.assertEqual(allowed, store.check_label_form(allowed))
+
     def test_the_folder_refuses_symlinks_unknown_entries_and_bad_ids(self):
         record = self.make_interview()
         root = self.project / '.interviews'

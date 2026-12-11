@@ -435,7 +435,11 @@ the guest traffic budgets. Its keys and defaults are `misses` (30),
 (3), `write_interval_seconds` (2), `writes_per_interview` (300), and
 `forget_interval_seconds` (60). Values are whole numbers from 1 to 3600.
 Invalid settings use the defaults and are reported to the service log. The
-check code still permits five wrong attempts per link.
+check code still permits five wrong attempts per link. Guest labels are
+NFKC-normalized and case-folded before comparing with account names or
+whole-word role names, and must contain at least one letter or digit;
+cross-script confusables (such as Cyrillic lookalikes) are an explicit non-goal
+so non-Latin names remain usable without restricting scripts.
 
 Stop the office service before changing versions. On the interview-capable kit,
 run `python3 admin.py --root ROOT interview-links prepare-downgrade` before

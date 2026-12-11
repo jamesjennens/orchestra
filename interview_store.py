@@ -26,6 +26,7 @@ import os
 import re
 import secrets
 import shutil
+import unicodedata
 from pathlib import Path
 
 import record_json
@@ -103,15 +104,33 @@ def check_link_id(value):
 
 
 def fold(text):
-    """A name folded for comparison: lower case, without spaces or punctuation."""
-    return re.sub(r'[^0-9a-z]', '', text.casefold())
+    """A name folded for comparison: NFKC-normalized, case-folded, without spaces or punctuation."""
+    return ''.join(ch for ch in unicodedata.normalize('NFKC', text).casefold() if ch.isalnum())
+
+
+def _label_has_reserved_word(norm_cf, folded):
+    """Match reserved role/system words as whole words (and adjacent pairs like 'invited by')."""
+    reserved = set(LABEL_WORDS)
+    ws_tokens = [tok for tok in (fold(part) for part in norm_cf.split()) if tok]
+    candidates = set(ws_tokens)
+    candidates.add(folded)
+    candidates.update(part for part in re.split(r'[^0-9a-z]+', norm_cf) if part)
+    for index in range(len(ws_tokens) - 1):
+        candidates.add(ws_tokens[index] + ws_tokens[index + 1])
+    expanded = set(candidates)
+    for tok in candidates:
+        stripped = re.sub(r'[0-9]+', '', tok)
+        if stripped:
+            expanded.add(stripped)
+    return bool(expanded & reserved)
 
 
 def check_label_form(value):
     """The form of a guest label, before the service compares it with the names it knows.
 
-    One line of 1-60 characters, not starting with ``@``, by the kit's plain-text rule, and
-    holding none of the role and system words (whatever their case or spacing).
+    One line of 1-60 characters, not starting with ``@`` (after NFKC), containing at least one
+    letter or digit, by the kit's plain-text rule, and holding none of the role and system words
+    as whole words.
     """
     if not isinstance(value, str):
         raise Refusal(422, 'invalid', 'A label must be text')
@@ -120,11 +139,14 @@ def check_label_form(value):
     text = value.strip()
     if not text or len(text) > LABEL_MAX:
         raise Refusal(422, 'invalid', 'A label must be 1-%d characters' % LABEL_MAX)
-    if text.startswith('@'):
+    norm = unicodedata.normalize('NFKC', text)
+    if text.startswith('@') or norm.startswith('@'):
         raise Refusal(422, 'invalid', 'A label must not start with @')
     _plain_text(text, 'A label')
     folded = fold(text)
-    if any(word in folded for word in LABEL_WORDS):
+    if not folded:
+        raise Refusal(422, 'invalid', 'A label must contain at least one letter or digit')
+    if _label_has_reserved_word(norm.casefold(), folded):
         raise Refusal(422, 'label_reserved',
                       'A label must not read like a role or a system part; use a plain first name or nickname.')
     return text
