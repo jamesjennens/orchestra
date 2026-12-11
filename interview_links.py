@@ -836,15 +836,11 @@ def revoke_unfinished(document, *, now, reason=RESTORE, revoke_credentials=False
     when = now_iso(now)
     result = {'links': [], 'credentials': [], 'agents': [], 'grants': [], 'quarantined': []}
     records = _quarantine_unreadable_links(document, result, when=when)
-    finished = {(row['interview_id'], row['interviewer_credential_id']) for row in records.values()
-                if row['state'] == 'finished'}
     assigned = {row['interviewer_credential_id'] for row in records.values() if row['state'] != 'finished'}
     for credential, row in document.get('fenced_credentials', {}).items():
         scopes = row.get('scopes')
         interview = isinstance(scopes, list) and 'interview' in scopes
-        interview_id = row.get('interview_id')
-        paired = isinstance(interview_id, str) and (interview_id, credential) in finished
-        if (revoke_credentials or credential in assigned or (interview and not paired)) and row.get('revoked') is not True:
+        if (revoke_credentials or credential in assigned or interview) and row.get('revoked') is not True:
             row['revoked'] = True
             result['credentials'].append(credential)
     if reason == ROLLBACK:

@@ -297,11 +297,33 @@ class StepFourTests(GuestCase):
         }
         kept = copy.deepcopy(document)
         changes = interview_links.revoke_unfinished(kept, now=self.clock())
-        self.assertEqual({assigned, orphan}, set(changes['credentials']))
-        self.assertFalse(kept['fenced_credentials'][retained]['revoked'])
+        # g-should3-fenced-cred: every unrevoked interview-scoped fenced credential is revoked fail-closed,
+        # even when paired with a finished link; other scopes (rooms) stay unrevoked under --credentials keep.
+        self.assertEqual({assigned, orphan, retained}, set(changes['credentials']))
+        self.assertTrue(kept['fenced_credentials'][assigned]['revoked'])
+        self.assertTrue(kept['fenced_credentials'][orphan]['revoked'])
+        self.assertTrue(kept['fenced_credentials'][retained]['revoked'])
         self.assertFalse(kept['fenced_credentials'][rooms]['revoked'])
         changes = interview_links.revoke_unfinished(document, now=self.clock(), revoke_credentials=True)
         self.assertEqual({assigned, orphan, retained, rooms}, set(changes['credentials']))
+
+    def test_g_should3_restore_revokes_unrevoked_interview_fenced_credential_on_finished_link(self):
+        finished = self.create(label='Finished cred sweep', check_code=False)
+        self.start(finished)
+        self.finish_link(finished)
+        cred_id = 'cred_' + '9' * 16
+        rooms_id = 'cred_' + '8' * 16
+        with self.store.lock:
+            self.record(finished)['interviewer_credential_id'] = cred_id
+        document = copy.deepcopy(self.service.state)
+        document['fenced_credentials'] = {
+            cred_id: {'scopes': ['interview'], 'interview_id': finished['interview']['id'], 'revoked': False},
+            rooms_id: {'scopes': ['rooms'], 'interview_id': None, 'revoked': False},
+        }
+        result = interview_links.revoke_unfinished(document, now=self.clock(), revoke_credentials=False)
+        self.assertEqual([cred_id], result['credentials'])
+        self.assertIs(document['fenced_credentials'][cred_id]['revoked'], True)
+        self.assertIs(document['fenced_credentials'][rooms_id]['revoked'], False)
 
     def test_rollback_cleans_flagged_agents_only_and_clears_grants_on_reupgrade(self):
         flagged, ordinary = 'agent_' + '1' * 16, 'agent_' + '2' * 16
