@@ -1062,6 +1062,11 @@ class _ActivityExpired(Exception):
     """A staged observation no longer has a live durable source."""
 
 
+class StateLockBusy(TimeoutError):
+    """kittrial-5bb.207 (v4 MUST-4 b): <state>.lock could not be had within the save's wait: another writer holds it.
+    A TimeoutError, so every existing handler still sees it; only acquiring the lock raises it, never a write."""
+
+
 # kittrial-5bb.592 r2 (review item unsaved-wedge, VERIFIED condition 1): what a reconcile may carry from this
 # process's unsaved memory onto a newer image another writer committed. An explicit list, never a general merge.
 #: A flag whose setting narrows: carried when set to True.
@@ -1653,6 +1658,22 @@ class Store:
                           file=sys.stderr, flush=True)
                 return False
 
+    @contextmanager
+    def _state_file_lock(self, wait):
+        """<state>.lock for one save; a timeout ACQUIRING it is StateLockBusy (a write's own TimeoutError is not)."""
+        try:
+            lock = file_lock(str(self.path) + '.lock', timeout=wait)
+            lock.__enter__()
+        except TimeoutError as busy:
+            raise StateLockBusy(str(busy)) from None
+        try:
+            yield
+        except BaseException:
+            if not lock.__exit__(*sys.exc_info()):
+                raise
+        else:
+            lock.__exit__(None, None, None)
+
     def save(self, wait=60.0, *, activity_only=False, force_activity=False):
         # kittrial-5bb.592 r8 (codexrev 1): every save ATTEMPT of authority state moves the revision, saved or not: a
         # narrowing that stays in memory after a failed save is still a change a page built before it must not show.
@@ -1671,7 +1692,7 @@ class Store:
         with self.lock:
             written = False
             try:
-                with file_lock(str(self.path) + '.lock', timeout=wait):
+                with self._state_file_lock(wait):
                     self._require_write_generation()
                     fold_activity = self._fold_activity() if self._fold_activity is not None else None
                     stamps = fold_activity(force=force_activity) if fold_activity is not None else nullcontext(None)
@@ -3318,6 +3339,11 @@ class Service:
         unsaved = self.store.unsaved_since
         try:
             self.store.save(wait=wait, activity_only=True, force_activity=force)
+        except StateLockBusy:
+            # v4 MUST-4 b, the busy class: another writer holds <state>.lock. Every entry stays for the next save;
+            # counted, and silent here as base was (the offer's own try-lock prints the busy line).
+            self.store.unsaved_since = unsaved
+            self.activity_counters['skipped_busy'] += 1
         except Exception as error:
             # Optional use stamps never change a user's authority or schedule a
             # pre-effect save. Preserve any earlier real mutation or audit mark.
