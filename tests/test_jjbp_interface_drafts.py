@@ -4877,9 +4877,9 @@ print(json.dumps(admin.coordination_backup(root, project)))
 
     def test_r14_opus_s1_reconcile_damaged_audit_and_receipt_lstat_eio(self):
         """r13-opus-s1-killing-pins (opusrev R13-S1, tests only):
-        - Kills N6a (interface_records.py:1351-1356 dropped): R1 reconciling a PENDING (and complete)
-          receipt with a damaged staging_escape_audit across all 10 damage shapes MUST refuse before
-          any write with receipt bytes unchanged and zero audit notes.
+        - Kills N6a (interface_records.py:1352-1357 dropped): R1 reconciling a PENDING landed
+          receipt (disposition='complete') with a damaged staging_escape_audit across all 10 damage
+          shapes MUST refuse before any write with receipt bytes unchanged and zero audit notes.
         - Kills N3a (interface_records.py:1200-1205 treating any OSError as absent): one-shot EIO on
           apply_native's own receipt_file.lstat() (AFTER core.receipt_path completes) MUST raise
           OSError(EIO) before any write, leaving receipt bytes unchanged and one note."""
@@ -5011,6 +5011,237 @@ print(json.dumps(admin.coordination_backup(root, project)))
                 notes = audit_comments(draft['native_id'])
                 self.assertEqual(1, len(notes), notes)
                 self.assertIn('reason A', notes[0]['text'])
+        finally:
+            self.config['operators'] = [OPERATOR]
+            self.config[CONFIG] = dict(saved_cfg)
+            self.write_config()
+
+    def test_r15_opus_s1_zm6a_old_shape_apply_retry_excludes_pre_receipt_operator_comment(self):
+        """r14-opus-s1-zm6a-pin (opusrev R14 finding 1 / H4-apply & H5-apply, tests only):
+        - Kills Z-M6a (interface_records.py:1233 apply_excluded=None): on an old-shape receipt
+          (reconciliation.actor or staging_audit_repaired_by recorded, with
+          staging_audit_excluded_comment_ids absent or malformed), an operator's apply retry MUST
+          NOT certify a matching OPERATOR comment that predates the receipt (decision-670-r12-n1
+          Bound 3). With [OPERATOR(pre), R1(pre)] planted while pending, apply retry MUST dispatch
+          a fresh OPERATOR note, yielding [OPERATOR(pre), R1(pre), OPERATOR(fresh)]."""
+        import interface_records
+        import keyed_records
+        from requirements import content_hash
+
+        r1 = 'operator-first'
+        self.config['operators'] = [OPERATOR, r1]
+        self.write_config()
+        saved_cfg = dict(self.config[CONFIG])
+        audit_prefix = 'JJBP staging escape-hatch acceptance by '
+        journal_dir = self.project_path / '.interface-requests'
+
+        def receipt_for(op_id):
+            return journal_dir / (content_hash({'operation_id': op_id}) + '.json')
+
+        def audit_comments(row_id):
+            row = next(r for r in self.natives[PROGRAM].rows if r['id'] == row_id)
+            return [c for c in row.get('comments', [])
+                    if isinstance(c, dict) and str(c.get('text', '')).startswith(audit_prefix)]
+
+        real_atomic = keyed_records.atomic
+
+        def setup_pending_with_pre_op_and_r1(key, op_id):
+            self.config[CONFIG] = dict(saved_cfg)
+            self.write_config()
+            draft = self.success('propose', self.draft(key=key, operation_id=op_id + '-prop'))
+            self.config.pop(CONFIG, None)
+            self.write_config()
+            accept_body = {
+                'schema_version': 1, 'operation': 'accept', 'operation_id': op_id,
+                'key': key, 'revision': 1, 'record_sha256': draft['sha256'],
+                'acceptance_state': 'accepted', 'acceptance': acceptance(),
+            }
+
+            def kill_before_complete(path, data, *a, **kw):
+                if isinstance(data, dict) and data.get('status') == 'complete' and data.get('operation') == 'accept':
+                    raise RuntimeError('kill before complete receipt')
+                return real_atomic(path, data, *a, **kw)
+
+            with patch.object(keyed_records, 'atomic', side_effect=kill_before_complete):
+                with self.assertRaisesRegex(RuntimeError, 'kill before complete receipt'):
+                    self._run_interface_apply(OPERATOR, accept_body)
+
+            rcpt_path = receipt_for(op_id)
+            rcpt = json.loads(rcpt_path.read_text(encoding='utf-8'))
+            self.assertEqual('pending', rcpt['status'])
+            note = interface_records._escape_hatch_audit_note(rcpt['staging_escape_audit'])
+            pre_op = self.natives[PROGRAM].add_comment(draft['native_id'], note, OPERATOR)
+            pre_r1 = self.natives[PROGRAM].add_comment(draft['native_id'], note, r1)
+            return draft, accept_body, rcpt_path, pre_op, pre_r1
+
+        def assert_fresh_operator_note(row_id, pre_op, pre_r1):
+            notes = audit_comments(row_id)
+            self.assertEqual([OPERATOR, r1, OPERATOR], [c['author'] for c in notes], notes)
+            self.assertEqual(pre_op['id'], notes[0]['id'])
+            self.assertEqual(pre_r1['id'], notes[1]['id'])
+            self.assertNotIn(notes[2]['id'], {pre_op['id'], pre_r1['id']})
+
+        try:
+            # H4-apply: old-shape core-reconcile receipt (reconciliation.actor=r1,
+            # no staging_audit_repaired_by, no staging_audit_excluded_comment_ids).
+            with self.subTest(shape='old-shape-core-reconcile'):
+                key, op_id = 'iface.r15zm6a.v1', 'r15-s1-zm6a-core'
+                draft, accept_body, rcpt_path, pre_op, pre_r1 = setup_pending_with_pre_op_and_r1(key, op_id)
+                with patch.object(interface_records, '_ensure_escape_hatch_audit_comment',
+                                  side_effect=RuntimeError('cut after core complete')):
+                    with self.assertRaisesRegex(RuntimeError, 'cut after core complete'):
+                        self._run_interface_reconcile(
+                            r1, op_id, disposition='complete', issue_id=draft['native_id'], reason='zm6a core',
+                        )
+                old_rcpt = json.loads(rcpt_path.read_text(encoding='utf-8'))
+                old_rcpt.pop('staging_audit_repaired_by', None)
+                old_rcpt.pop('staging_audit_excluded_comment_ids', None)
+                self.assertEqual(r1, (old_rcpt.get('reconciliation') or {}).get('actor'))
+                rcpt_path.write_text(json.dumps(old_rcpt, ensure_ascii=False, sort_keys=True), encoding='utf-8')
+
+                self._run_interface_apply(OPERATOR, accept_body)
+                assert_fresh_operator_note(draft['native_id'], pre_op, pre_r1)
+                rewritten = json.loads(rcpt_path.read_text(encoding='utf-8'))
+                self.assertEqual(r1, rewritten.get('staging_audit_repaired_by'))
+                self.assertNotIn('staging_audit_excluded_comment_ids', rewritten)
+
+            # Old-shape takeover receipt (staging_audit_repaired_by=r1, no excluded field).
+            with self.subTest(shape='old-shape-takeover'):
+                key, op_id = 'iface.r15zm6b.v1', 'r15-s1-zm6a-takeover'
+                draft, accept_body, rcpt_path, pre_op, pre_r1 = setup_pending_with_pre_op_and_r1(key, op_id)
+                with patch.object(interface_records, '_ensure_escape_hatch_audit_comment',
+                                  side_effect=RuntimeError('cut after core complete')):
+                    with self.assertRaisesRegex(RuntimeError, 'cut after core complete'):
+                        self._run_interface_reconcile(
+                            r1, op_id, disposition='complete', issue_id=draft['native_id'], reason='zm6a takeover',
+                        )
+                old_rcpt = json.loads(rcpt_path.read_text(encoding='utf-8'))
+                old_rcpt.pop('reconciliation', None)
+                old_rcpt['staging_audit_repaired_by'] = r1
+                old_rcpt.pop('staging_audit_excluded_comment_ids', None)
+                rcpt_path.write_text(json.dumps(old_rcpt, ensure_ascii=False, sort_keys=True), encoding='utf-8')
+
+                self._run_interface_apply(OPERATOR, accept_body)
+                assert_fresh_operator_note(draft['native_id'], pre_op, pre_r1)
+                rewritten = json.loads(rcpt_path.read_text(encoding='utf-8'))
+                self.assertEqual(r1, rewritten.get('staging_audit_repaired_by'))
+                self.assertNotIn('staging_audit_excluded_comment_ids', rewritten)
+
+            # H5-apply: malformed staging_audit_excluded_comment_ids shapes treated as old-shape.
+            malformed_shapes = (
+                ('empty-str', ['']),
+                ('int-item', [5]),
+                ('bare-str', 'c-1'),
+                ('null', None),
+                ('dict', {}),
+                ('nested-list', [['c-1']]),
+                ('bool-item', [True]),
+            )
+            for idx, (tag, bad_val) in enumerate(malformed_shapes):
+                with self.subTest(shape=f'malformed-{tag}'):
+                    key, op_id = f'iface.r15zm6m{idx}.v1', f'r15-s1-zm6a-malformed-{idx}'
+                    draft, accept_body, rcpt_path, pre_op, pre_r1 = setup_pending_with_pre_op_and_r1(key, op_id)
+                    with patch.object(interface_records, '_ensure_escape_hatch_audit_comment',
+                                      side_effect=RuntimeError('cut after core complete')):
+                        with self.assertRaisesRegex(RuntimeError, 'cut after core complete'):
+                            self._run_interface_reconcile(
+                                r1, op_id, disposition='complete', issue_id=draft['native_id'], reason=f'zm6a {tag}',
+                            )
+                    bad_rcpt = json.loads(rcpt_path.read_text(encoding='utf-8'))
+                    bad_rcpt.pop('staging_audit_repaired_by', None)
+                    bad_rcpt['staging_audit_excluded_comment_ids'] = bad_val
+                    rcpt_path.write_text(json.dumps(bad_rcpt, ensure_ascii=False, sort_keys=True), encoding='utf-8')
+
+                    self._run_interface_apply(OPERATOR, accept_body)
+                    assert_fresh_operator_note(draft['native_id'], pre_op, pre_r1)
+        finally:
+            self.config['operators'] = [OPERATOR]
+            self.config[CONFIG] = dict(saved_cfg)
+            self.write_config()
+
+    def test_r15_zm1_reconcile_excluded_ids_contextvar_reset(self):
+        """ci-r15-green optional hygiene pin (kills Z-M1: dropping reset(token) at
+        interface_records.py:1443): _RECONCILE_EXCLUDED_IDS MUST be None after reconcile
+        returns normally AND after core.reconcile raises following confirm()."""
+        import interface_records
+        import keyed_records
+        from requirements import content_hash
+
+        r1 = 'operator-first'
+        self.config['operators'] = [OPERATOR, r1]
+        self.write_config()
+        saved_cfg = dict(self.config[CONFIG])
+        journal_dir = self.project_path / '.interface-requests'
+
+        def receipt_for(op_id):
+            return journal_dir / (content_hash({'operation_id': op_id}) + '.json')
+
+        real_atomic = keyed_records.atomic
+
+        def setup_pending_with_r1(key, op_id):
+            self.config[CONFIG] = dict(saved_cfg)
+            self.write_config()
+            draft = self.success('propose', self.draft(key=key, operation_id=op_id + '-prop'))
+            self.config.pop(CONFIG, None)
+            self.write_config()
+            accept_body = {
+                'schema_version': 1, 'operation': 'accept', 'operation_id': op_id,
+                'key': key, 'revision': 1, 'record_sha256': draft['sha256'],
+                'acceptance_state': 'accepted', 'acceptance': acceptance(),
+            }
+
+            def kill_before_complete(path, data, *a, **kw):
+                if isinstance(data, dict) and data.get('status') == 'complete' and data.get('operation') == 'accept':
+                    raise RuntimeError('kill before complete receipt')
+                return real_atomic(path, data, *a, **kw)
+
+            with patch.object(keyed_records, 'atomic', side_effect=kill_before_complete):
+                with self.assertRaisesRegex(RuntimeError, 'kill before complete receipt'):
+                    self._run_interface_apply(OPERATOR, accept_body)
+
+            rcpt_path = receipt_for(op_id)
+            rcpt = json.loads(rcpt_path.read_text(encoding='utf-8'))
+            self.assertEqual('pending', rcpt['status'])
+            note = interface_records._escape_hatch_audit_note(rcpt['staging_escape_audit'])
+            pre = self.natives[PROGRAM].add_comment(draft['native_id'], note, r1)
+            return draft, pre
+
+        try:
+            with self.subTest(outcome='return'):
+                tok = interface_records._RECONCILE_EXCLUDED_IDS.set(None)
+                try:
+                    draft, pre = setup_pending_with_r1('iface.r15zm1a.v1', 'r15-zm1-return')
+                    self.assertIsNone(interface_records._RECONCILE_EXCLUDED_IDS.get())
+                    rep = self._run_interface_reconcile(
+                        r1, 'r15-zm1-return', disposition='complete', issue_id=draft['native_id'], reason='zm1 return',
+                    )
+                    self.assertTrue(rep.get('reconciled'))
+                    self.assertIsNone(interface_records._RECONCILE_EXCLUDED_IDS.get())
+                finally:
+                    interface_records._RECONCILE_EXCLUDED_IDS.reset(tok)
+
+            with self.subTest(outcome='raise'):
+                tok = interface_records._RECONCILE_EXCLUDED_IDS.set(None)
+                try:
+                    draft, pre = setup_pending_with_r1('iface.r15zm1b.v1', 'r15-zm1-raise')
+                    self.assertIsNone(interface_records._RECONCILE_EXCLUDED_IDS.get())
+                    seen_in_write = []
+
+                    def fail_core_complete_write(path, data, *a, **kw):
+                        if isinstance(data, dict) and data.get('status') == 'complete' and data.get('operation') == 'accept':
+                            seen_in_write.append(interface_records._RECONCILE_EXCLUDED_IDS.get())
+                            raise RuntimeError('core complete write failed')
+                        return real_atomic(path, data, *a, **kw)
+
+                    with patch.object(keyed_records, 'atomic', side_effect=fail_core_complete_write):
+                        with self.assertRaisesRegex(RuntimeError, 'core complete write failed'):
+                            self._run_interface_reconcile(
+                                r1, 'r15-zm1-raise', disposition='complete', issue_id=draft['native_id'], reason='zm1 raise',
+                            )
+                    self.assertEqual([[pre['id']]], seen_in_write)
+                    self.assertIsNone(interface_records._RECONCILE_EXCLUDED_IDS.get())
+                finally:
+                    interface_records._RECONCILE_EXCLUDED_IDS.reset(tok)
         finally:
             self.config['operators'] = [OPERATOR]
             self.config[CONFIG] = dict(saved_cfg)
