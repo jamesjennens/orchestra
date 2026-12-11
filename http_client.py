@@ -99,7 +99,10 @@ def _lifecycle_body_file(path):
         raw = stream.read(1024 * 1024 + 1)
     if len(raw) > 1024 * 1024:
         raise ValueError('Lifecycle request file exceeds 1 MiB')
-    text = raw.decode('utf-8-sig')
+    return _lifecycle_body_text(raw.decode('utf-8-sig'))
+
+
+def _lifecycle_body_text(text):
     depth = 0
     quoted = escaped = False
     for char in text:
@@ -1153,6 +1156,22 @@ def _build_parser():
     facts.add_argument('--cursor')
     facts.add_argument('--file', help='JSON request body, including the manifest for import')
     facts.add_argument('--idempotency-key')
+    lkp = sub.add_parser('lookup', help='search project decisions, requirements and available owner facts')
+    lkp.add_argument('project')
+    lkp.add_argument('--file', help='UTF-8 JSON lookup query file (keeps query text out of argv)')
+    lkp.add_argument('--stdin', action='store_true', help='read JSON lookup query body from stdin')
+    lkp.add_argument('--q', help='search text (1..160 Unicode characters, up to 8 terms)')
+    lkp.add_argument('--id', dest='record_id', help='explicit record ID or key')
+    lkp.add_argument('--kind', action='append', choices=('decision', 'requirement', 'owner-statement'), dest='kinds')
+    lkp.add_argument('--subject-id', help='filter owner statements by stable owner subject ID')
+    lkp.add_argument('--status', action='append', help='filter by status (repeatable)')
+    lkp.add_argument('--stated-after', help='lower ISO date or UTC timestamp bound')
+    lkp.add_argument('--stated-before', help='upper ISO date or UTC timestamp bound')
+    lkp.add_argument('--history', action='store_true', help='include historical/withdrawn tombstones where supported')
+    lkp.add_argument('--limit', type=int)
+    lkp.add_argument('--cursor')
+    lkp.add_argument('--credential',
+                     help='use this worker/agent credential for the call; pass it as --credential=VALUE')
     ref = sub.add_parser('ref', help='read or mutate project reference records')
     ref.add_argument('project')
     ref.add_argument('operation', choices=('list', 'find', 'get', 'propose', 'revise', 'accept', 'retire'))
@@ -1359,6 +1378,44 @@ def main(argv=None):
                         if not args.idempotency_key and not (op == 'import' and body.get('dry_run') is True):
                             parser.error('owner-facts %s requires --idempotency-key' % op)
                         result = client.request('POST', base, body, key=args.idempotency_key)
+            print(json.dumps(result, indent=2))
+            return 0
+        if args.command == 'lookup':
+            if args.file and args.stdin:
+                parser.error('lookup takes at most one of --file or --stdin')
+            if args.file:
+                body = _lifecycle_body_file(args.file)
+            elif args.stdin:
+                raw_in = sys.stdin.read(65537)
+                if len(raw_in.encode('utf-8')) > 65536:
+                    parser.error('lookup stdin body exceeds 64 KiB')
+                try:
+                    body = _lifecycle_body_text(raw_in)
+                except ValueError as exc:
+                    parser.error(str(exc))
+            else:
+                body = {}
+                if args.q is not None:
+                    body['q'] = args.q
+                if args.record_id is not None:
+                    body['id'] = args.record_id
+                if args.kinds:
+                    body['kinds'] = args.kinds
+                if args.subject_id is not None:
+                    body['subject_id'] = args.subject_id
+                if args.status:
+                    body['status'] = args.status
+                if args.stated_after is not None:
+                    body['stated_after'] = args.stated_after
+                if args.stated_before is not None:
+                    body['stated_before'] = args.stated_before
+                if args.history:
+                    body['history'] = True
+                if args.limit is not None:
+                    body['limit'] = args.limit
+                if args.cursor is not None:
+                    body['cursor'] = args.cursor
+            result = client.request('POST', '/v1/projects/%s/lookup' % quote(args.project, safe=''), body)
             print(json.dumps(result, indent=2))
             return 0
         if args.command == 'ref':

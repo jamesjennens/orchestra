@@ -48,7 +48,7 @@ class StaleReviewPreviousTests(unittest.TestCase):
         return json.dumps({'id': cid})
 
     def send(self, p, actor='worker'):
-        return w.execute([self.issue], 'task-1', actor, p, self.run_native)
+        return w.execute([self.issue], 'task-1', actor, p, self.run_native, ci_gate={'mode': 'off'})
 
     def chain_with_request(self):
         """contribute -> request-changes; returns the stale pre-request head."""

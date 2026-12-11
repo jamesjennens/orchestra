@@ -30,7 +30,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from admin import ConfigurationUnreadable,deployment_document,deployment_password,environment,project_dir,root_path,operators as configured_operators,verifiers as configured_verifiers,review_workflow_writes as configured_review_writes,coordinator_rules as configured_coordinator_rules
+from admin import ConfigurationUnreadable,deployment_document,deployment_password,environment,project_dir,root_path,operators as configured_operators,verifiers as configured_verifiers,review_workflow_writes as configured_review_writes,coordinator_rules as configured_coordinator_rules,ci_gate_config as configured_ci_gate
 import bd_refusals
 import native
 import raw_lifecycle
@@ -1048,7 +1048,7 @@ def _resolved_bd_assignee(root,path,authority_config,args):
 #: may name it.
 SERVICE_ONLY_ACTIONS=('create-project','project-creations','creation-standing','web-merge-slot','web-lifecycle','web-release','web-guidance',
                       'web-standards','assignee-followon','host-coordination','host-projects','assignment-roster','task-assign','task-release',
-                      'task-file','room-decision','delegation','decision-attest','web-switches','wait-snooze')
+                      'task-file','room-decision','delegation','decision-attest','lookup-sources','web-switches','wait-snooze')
 
 def key_project_refusal(request,key_projects):
     """Refuse, for a key bound to projects, a request that is not for one of them.
@@ -1341,6 +1341,8 @@ READ_ONLY_ACTIONS={
     # kittrial-5bb.598 Slice 1/2: waiting reads take SHARED lock; waiting snooze takes EXCLUSIVE lock.
     'waiting':lambda args,operation:not (isinstance(args,list) and bool(args) and args[0]=='snooze'),
     'find':_read_only_always,
+    'lookup':_read_only_always,
+    'lookup-sources':_read_only_always,
     'bd':lambda args,operation:not is_mutating_invocation(args),
     # The integration check (kittrial-5bb.374) is a read with no identity: it must never
     # take the project lock exclusively or write.
@@ -1844,7 +1846,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
     # Host notes repeat registry ownership at the private service before any read/effect.
     # Slot requests bind the block before project, tracker, or authority reads.
     # The shared table is the sole endpoint action/operation capability mapping.
-    if request.get('action') in ('coordinate','web-merge-slot','web-lifecycle','web-release','web-guidance','web-standards','standards','assignee-followon','task-assign','assignment-roster','task-release','task-file','room-decision','delegation','decision-attest','wait-snooze'):
+    if request.get('action') in ('coordinate','web-merge-slot','web-lifecycle','web-release','web-guidance','web-standards','standards','assignee-followon','task-assign','assignment-roster','task-release','task-file','room-decision','delegation','decision-attest','lookup-sources','wait-snooze'):
         denied=block_mismatch_denial(request,authority_config)
         if denied is not None:return denied
     # Two actions exist only for the web service and name no existing project
@@ -1886,6 +1888,26 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
     # project, and the capability it names is the one this action needs. Before any action.
     denied=block_mismatch_denial(request,authority_config)
     if denied is not None:return denied
+    if request.get('action') == 'lookup':
+        import host_notes
+        import lookup as lookup_mod
+        try:
+            if authority_config is not None or key_principal is None or key_projects is None:
+                raise host_notes.Refusal(403, host_notes.LOOKUP_FORBIDDEN)
+            if set(request) - {'project', 'actor', 'action', 'args', 'attachments'}:
+                raise host_notes.Refusal(422, 'Host lookup identity comes from the confined launcher')
+            args = request.get('args', [])
+            if not isinstance(args, list):
+                raise host_notes.Refusal(422, 'Invalid host lookup arguments')
+            payload = lookup_mod.parse_host_args(args, request.get('attachments', {}))
+            forwarded = dict(project=name, actor=actor, principal=key_principal,
+                             projects=sorted(key_projects), scope=host_notes.LOOKUP_SCOPE, payload=payload)
+            host_notes.authorize(root, forwarded, scope=host_notes.LOOKUP_SCOPE)
+            result = host_notes.call(root, forwarded)
+            return {'returncode': 0, 'stdout': json.dumps(result, ensure_ascii=False) + '\n', 'stderr': ''}
+        except host_notes.Refusal as error:
+            message = host_notes.LOOKUP_FORBIDDEN if error.status == 403 else str(error)
+            return {'returncode': 2, 'stdout': '', 'stderr': message + '\n', 'lookup_status': error.status}
     if request.get('action')=='session':
         from sessions import execute as session_execute
         args=request.get('args',[])
@@ -2042,6 +2064,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                     pass
             if git_obs is not None:
                 read_context['git_observation']=git_obs
+            ci_gate=configured_ci_gate(path) if action=='review' else None
             result=work_execute(path,actor,action,args,request.get('attachments',{}),runner,
                                 operators=operators,
                                 verifiers=configured_verifiers(root),
@@ -2053,6 +2076,7 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                                 verified_web_authority=verified_web_authority(request,authority_config,CAP_APPROVE,name),
                                 lanes_scope=lanes_scope,
                                 identity_names=assignee_display_names(root,path,authority_config,state=authority_state),
+                                ci_gate=ci_gate,
                                 # Only the direct read passes rows: every other read's call is as it was.
                                 **({'rows':rows} if rows is not None else {}),
                                 **read_context)
@@ -3627,6 +3651,32 @@ def _execute(root,request,authority_config=None,require_authority=False,key_proj
                                      runner=runner,identity_check=delegation_authority)
             except delegations.DelegationRefusal as error:
                 return refused(error)
+    if action=='lookup-sources':
+        import lookup_sources
+        from http_authority import AuthorityDenied, CAP_READ, read_state
+        args=request.get('args',[])
+        def _require_read_authority():
+            try:
+                if not verified_web_authority(request,authority_config,CAP_READ,name):
+                    return {'returncode':2,'stdout':'','stderr':'Verified read authority required in this project\n','lookup_status':403}
+            except AuthorityDenied as error:
+                return {'returncode':2,'stdout':'','stderr':str(error)+'\n','lookup_status':error.status}
+            return None
+        denied=_require_read_authority()
+        if denied is not None:
+            return denied
+        if not isinstance(args,list) or not args or any(k not in lookup_sources.KINDS for k in args) or len(set(args))!=len(args):
+            return {'returncode':2,'stdout':'','stderr':'Select the decision or requirement lookup sources\n','lookup_status':422}
+        def bounded_run(argv,max_bytes,timeout):
+            return native.run_bounded(native.argv(root,path,actor,argv),environment(root),max_bytes,timeout=timeout)
+        # Export and receipt scan run outside the project coordination lock; re-check live authority post-read.
+        answer=lookup_sources.read(path,name,run=bounded_run,
+                                   state=read_state(authority_config.store),
+                                   operators=configured_operators(root),kinds=tuple(args))
+        denied=_require_read_authority()
+        if denied is not None:
+            return denied
+        return {'returncode':0,'stdout':json.dumps(answer,ensure_ascii=False)+'\n','stderr':''}
     if action=='decision-attest':
         # An author's attestation of a decision row's exact text (kittrial-5bb.454 r2). `read` is for any member; `attest`
         # only for the author's own web session or agent, its standing checked in the library call under the lock.
@@ -4217,6 +4267,8 @@ CONTRIBUTOR_COMMANDS = (
     ('waiting ...', 'open waits, silent lanes and wait metrics, oldest first (--on-me, --all, --role, --metrics)'),
     ('find PHRASE [--kind KIND] [--task TASK] [--state open|all] [--limit N] [--cursor TOKEN] [--json]',
      'bounded, permission-first topic search in this project'),
+    ('lookup [--file FILE | --stdin | --q TEXT | --id ID] [--kind KIND] [--limit N] [--cursor TOKEN] [--json]',
+     'search project decisions, requirements and available owner facts before asking a person'),
     ('ready', 'the tasks nobody holds that you may claim'),
     ('files list|get|put ...', "a task's files over SSH: list them, get one by its sha256 into a folder, put one"),
     ('session register|resume|end', 'the actor session the endpoint keeps for you'),
@@ -4275,7 +4327,7 @@ NEAREST_COMMANDS = {'briefing': 'brief TASK', 'workerguide': 'docs worker-guide'
 #: endpoint. The dispatch in main() is written in terms of this tuple, and a test holds every one of
 #: its names to a line of the table, so the help cannot fall behind the commands (kittrial-5bb.283).
 CLIENT_ACTIONS = ('brief','history','checkpoint','onboard','docs','session','handoff','review','delivery','work',
-                  'wait','waiting','find','feedback','requirement','requirements','ref','capability','interface','proposal','guidance',
+                  'wait','waiting','find','lookup','feedback','requirement','requirements','ref','capability','interface','proposal','guidance',
                   'standards','coordinator')
 
 
@@ -4532,6 +4584,19 @@ def framed_files(root,path,actor,header,frame):
     except task_files.Refusal as error:
         return {'returncode':2,'stdout':'','stderr':str(error)+'\n','task_file_status':error.status}
 
+class _DuplicateEnvelopeKey(ValueError):
+    """Duplicate JSON key in an endpoint stdin envelope or framed header (kittrial-5bb.680 r3, r8)."""
+
+
+def _unique_envelope_object(pairs):
+    out={}
+    for key,value in pairs:
+        if key in out:
+            raise _DuplicateEnvelopeKey('duplicate JSON field in request envelope: %r'%key)
+        out[key]=value
+    return out
+
+
 def read_request(fd):
     """``(request, frame, refusal)``: the request on ``fd``, read as the old reader did unless it is a framed header.
 
@@ -4555,7 +4620,9 @@ def read_request(fd):
         if FRAME_SNIFF.match(head):return None,None,task_files.Refusal(413,'payload_too_large','The request header is over its %s limit; nothing was read or stored.'%task_files.size_text(task_files.HEADER_LIMIT))
     else:
         try:
-            header=record_json.loads(line.decode('utf-8'))
+            header=record_json.loads(line.decode('utf-8'),object_pairs_hook=_unique_envelope_object)
+        except _DuplicateEnvelopeKey as dup:
+            raise ValueError(str(dup)) from None
         except (ValueError,UnicodeDecodeError):
             header=None
         if isinstance(header,dict) and header.get('action') in task_files.FRAMED_ACTIONS:
@@ -4568,7 +4635,10 @@ def read_request(fd):
             text+=decoder.decode(b'',True);break
         text+=decoder.decode(chunk)
     if len(text)>2_000_000:raise ValueError('Request exceeds 2 MB')
-    return record_json.loads(text),None,None
+    try:
+        return record_json.loads(text,object_pairs_hook=_unique_envelope_object),None,None
+    except _DuplicateEnvelopeKey as dup:
+        raise ValueError(str(dup)) from None
 
 def main():
     # Keep stdin/stdout/stderr UTF-8 regardless of host locale or Windows legacy codepage:
@@ -4625,7 +4695,10 @@ def main():
         if descriptor is None:
             text=sys.stdin.read(2_000_001)
             if len(text)>2_000_000:raise ValueError('Request exceeds 2 MB')
-            request,frame,refusal=record_json.loads(text),None,None
+            try:
+                request,frame,refusal=record_json.loads(text,object_pairs_hook=_unique_envelope_object),None,None
+            except _DuplicateEnvelopeKey as dup:
+                raise ValueError(str(dup)) from None
         else:
             request,frame,refusal=read_request(descriptor)
         if refusal is not None:
@@ -4649,7 +4722,10 @@ def main():
         import raw_lifecycle
         if isinstance(e,raw_lifecycle.Refusal):
             answer['stderr']=f'ValueError: {e}\n'
-        from review_workflow import CoordinatorRuleRefusal, SameCommitChangesRequested
+        from review_workflow import CiGateRefusal, CoordinatorRuleRefusal, SameCommitChangesRequested
+        if isinstance(e,CiGateRefusal):
+            answer['stderr']=f'ValueError: {e}\n'
+            answer['refused']='ci-gate'
         if isinstance(e,CoordinatorRuleRefusal):
             # Preserve the host's ValueError sentence while identifying a kit rule
             # refusal explicitly. HTTP never decides this from words in stderr.
