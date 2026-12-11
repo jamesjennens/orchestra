@@ -1776,7 +1776,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
         # admin.py dispatch-seed refuses non-operator actor
         seed_file = self.tmp / 'seed.txt'
         seed_file.write_text(SEED_FIXTURE, encoding='utf-8')
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, 'not a listed host operator'):
             admin.dispatch_seed(
                 self.root, 'kittrial', actor='random-non-operator',
                 seed_file=seed_file, operators=['host-op'],
@@ -6540,15 +6540,21 @@ class AuthorityMatrixV32Tests(unittest.TestCase):
                   web_operators=self.web_operators, owners=self.owners)
         ac_p1 = P('web', 'session', 'usr_b000000000000001', 'usr_b000000000000001', user_id='usr_b000000000000001', verified=True)
         pm_p1 = P('web', 'session', 'usr_a000000000000001', 'usr_a000000000000001', user_id='usr_a000000000000001', verified=True)
-        ag_ac = P('web', 'credential', 'agent_area_only_pm', 'agent_area_only_pm', user_id='usr_a000000000000001', agent_id='agent_area_only_pm', verified=True)
+        # Q3: credentials holding LIVE area-coordinator or LIVE PM grants STILL never write attributions!
+        ag_ac_live = P('web', 'credential', 'agent_area_only_su', 'agent_area_only_su', user_id='usr_f000000000000001', agent_id='agent_area_only_su', verified=True)
+        ag_pm_live = P('web', 'credential', 'agent_pm_live', 'agent_pm_live', user_id='usr_a000000000000001', agent_id='agent_pm_live', verified=True)
+        self.assertTrue(da.has_area_coordinator_standing(ag_ac_live, **kw))
+        self.assertTrue(da.has_pm_standing(ag_pm_live, **kw))
         self.assertTrue(da.has_build_attribution_writer_standing(ac_p1, **kw))
         self.assertTrue(da.has_build_attribution_writer_standing(pm_p1, **kw))
-        self.assertFalse(da.has_build_attribution_writer_standing(ag_ac, **kw))
+        self.assertFalse(da.has_build_attribution_writer_standing(ag_ac_live, **kw))  # [Q3]
+        self.assertFalse(da.has_build_attribution_writer_standing(ag_pm_live, **kw))  # [Q3]
         self.assertTrue(da.has_review_attribution_writer_standing(ac_p1, is_shared_lane=False, **kw))
         self.assertFalse(da.has_review_attribution_writer_standing(pm_p1, is_shared_lane=False, **kw))  # [A]
         self.assertTrue(da.has_review_attribution_writer_standing(pm_p1, is_shared_lane=True, **kw))
         self.assertFalse(da.has_review_attribution_writer_standing(ac_p1, is_shared_lane=True, **kw))
-        self.assertFalse(da.has_review_attribution_writer_standing(ag_ac, is_shared_lane=False, **kw))  # [Q3]
+        self.assertFalse(da.has_review_attribution_writer_standing(ag_ac_live, is_shared_lane=False, **kw))  # [Q3]
+        self.assertFalse(da.has_review_attribution_writer_standing(ag_pm_live, is_shared_lane=True, **kw))   # [Q3]
 
     def test_r6_matrix_group5_board_read_scope_and_q7(self):
         """§6 Paired Matrix Group 5: Board reader 'all' vs 'own' vs P4 refused on active board (10 cases)."""
