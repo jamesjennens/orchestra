@@ -690,6 +690,11 @@ class BindTests(GuestCase):
         folder = self.folder_record(made)
         self.assertEqual((None, 'open'), (folder['binding_confirmed_by'], folder['state']))
         self.assertEqual([], self.audit('interviews.bound'))
+        # N2: when bind's save raises, service.audit is never called (no phantom event before save).
+        with SaveFails(self.store, when=bound), mock.patch.object(self.service, 'audit', wraps=self.service.audit) as spy:
+            status_again, _body_again, _hdrs_again = self.guest('POST', '/v1/interview/bind', self.bind_body(made))
+        self.assertEqual(500, status_again)
+        self.assertFalse(any(call.args[2] == 'interviews.bound' for call in spy.call_args_list))
         # the link is whole: it binds once the disk takes the save
         _answer, morsel, _headers = self.start(made)
         self.assertEqual('bound', self.record(made)['state'])
@@ -1224,6 +1229,22 @@ class IdleTests(GuestCase):
                                                csrf=answer['csrf'])
         self.assertEqual(200, status, written)
         return written
+
+    def test_n1_activity_tie_on_monotone_clock_ignores_earlier_raw_stamp(self):
+        made, _answer, _morsel = self.opened()
+        record = self.record(made)
+        folder = self.files_root / 'north'
+        key = ('north', made['interview']['id'])
+        # Simulate a pinned monotone high-water tie where last_activity_at == bound_issued_at
+        # but last_activity_raw is older than bound_issued_raw.
+        with self.store.lock:
+            interview_links._stamps(self.service)[key] = {
+                'last_activity_at': record['bound_issued_at'],
+                'last_activity_raw': record['bound_issued_raw'] - 3600,
+                'saved_at': None, 'saved_raw': None,
+            }
+            got = interview_links._activity(self.service, folder, record)
+        self.assertEqual((record['bound_issued_at'], record['bound_issued_raw']), got)
 
     def test_g15_the_session_idles_after_24_hours_of_reads_alone(self):
         made, _answer, morsel = self.opened()

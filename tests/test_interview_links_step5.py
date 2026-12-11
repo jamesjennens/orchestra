@@ -1,5 +1,12 @@
 """The member's hand-run interview through HTTP."""
+import sys
+from pathlib import Path
 from unittest.mock import patch
+
+_KIT = Path(__file__).resolve().parents[1]
+for _entry in (str(_KIT), str(_KIT / 'tests')):
+    if _entry not in sys.path:
+        sys.path.insert(0, _entry)
 
 import interview_links
 from test_interview_links_guest import GuestCase

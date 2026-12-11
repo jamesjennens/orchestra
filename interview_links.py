@@ -1543,8 +1543,8 @@ def _remember_refused_bind(service, record):
         recent[-1] = now
 
 
-def _audit_bound(service, record, request_id, change):
-    """Record the first bind of an interview per hour in the bind's own transaction."""
+def _audit_bound(service, record, request_id):
+    """Record the first bind of an interview per hour, called only after the bind's save commits."""
     prefix = 'interview=%s ' % record['interview_id']
     now = service._now()
     for event in reversed(service.state['audit']):
@@ -1557,7 +1557,6 @@ def _audit_bound(service, record, request_id, change):
         when = datetime.fromisoformat(event['time'].replace('Z', '+00:00')).timestamp()
         if 0 <= now - when < AUDIT_WINDOW:
             repeats = event.get('repeats_omitted')
-            change.remember(event, 'repeats_omitted')
             event['repeats_omitted'] = repeats + 1 if type(repeats) is int else 1
             return
     service.audit(request_id, None, 'interviews.bound', 'committed', project_id=record['project'],
@@ -1924,7 +1923,6 @@ def bind(service, payload, *, folder_of, source, user_agent, enabled, unusable, 
                             replace=True)
                     except interview_store.Refusal as error:
                         raise _refused(error) from None
-                _audit_bound(service, record, request_id, change)
                 change.save()
         except BaseException:
             if prior is not None:
@@ -1933,6 +1931,7 @@ def bind(service, payload, *, folder_of, source, user_agent, enabled, unusable, 
                 except Exception:
                     pass
             raise
+        _audit_bound(service, record, request_id)
         return _bind_answer(service, record, interview), guest_token
 
 
@@ -1970,7 +1969,8 @@ def _activity(service, folder, record):
             return record['bound_issued_at'], record['bound_issued_raw']
         entry = dict(saved, saved_raw=service._raw_now())
         _stamps(service)[key] = entry
-    if entry['last_activity_at'] < record['bound_issued_at']:
+    if (entry['last_activity_at'] < record['bound_issued_at']
+            or entry['last_activity_raw'] < record['bound_issued_raw']):
         return record['bound_issued_at'], record['bound_issued_raw']
     return entry['last_activity_at'], entry['last_activity_raw']
 

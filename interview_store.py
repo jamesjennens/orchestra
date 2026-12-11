@@ -1016,4 +1016,3 @@ def restore_files(project, record, *, project_id=None):
     for name, content in restored:
         _atomic_write(root / name, content)
     return len(items)
-

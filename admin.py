@@ -7180,13 +7180,14 @@ def interview_link_maintenance(root,named,action,*,reason=None,now=None):
         raise ValueError('revoke-unfinished requires --reason "upgrade after rollback"')
     if action not in ('prepare-downgrade','revoke-unfinished') or (action=='prepare-downgrade' and reason is not None):
         raise ValueError('Choose prepare-downgrade or revoke-unfinished with its rollback reason')
+    command='interview-links '+action
     with signal_termination_guard():
-        lock=office_service_lock(root)
+        lock=office_service_lock(root,command=command)
         try:
             live,_origin=resolve_http_state_path(root,named,strict=True)
             if live is None or not live.is_file() or live.is_symlink():
                 raise ValueError('An existing regular HTTP state file is required. Nothing was changed.')
-            refuse_running_http_service(root,live,again='')
+            refuse_running_http_service(root,live,again='',command=command)
             document=record_json.loads(read_regular_text(live))
             if not isinstance(document,dict) or document.get('schema_version')!=SCHEMA_VERSION:
                 raise ValueError('The file is not a supported HTTP state document. Nothing was changed.')
@@ -7196,7 +7197,7 @@ def interview_link_maintenance(root,named,action,*,reason=None,now=None):
                 result=interview_links.revoke_unfinished(document,now=time.time() if now is None else now,
                                                           reason=interview_links.ROLLBACK)
             if any(result.values()):
-                refuse_running_http_service(root,live,again='')
+                refuse_running_http_service(root,live,again='',command=command)
                 atomic_private_write(live,json.dumps(document,ensure_ascii=False,indent=2)+'\n')
             return result
         finally:

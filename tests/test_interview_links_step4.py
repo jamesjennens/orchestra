@@ -2,8 +2,15 @@
 import copy
 import json
 import os
+import sys
 import unittest
+from pathlib import Path
 from unittest.mock import patch
+
+_KIT = Path(__file__).resolve().parents[1]
+for _entry in (str(_KIT), str(_KIT / 'tests')):
+    if _entry not in sys.path:
+        sys.path.insert(0, _entry)
 
 import admin
 from http_auth import now_iso
@@ -755,11 +762,22 @@ class RateAndRetention(GuestCase):
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             with patch.object(admin, 'http_service_processes', return_value=[]):
-                with self.assertRaisesRegex(ValueError, 'Stop the service first'):
+                with self.assertRaises(ValueError) as prep_err:
                     admin.interview_link_maintenance(self.tmp, str(self.state_path), 'prepare-downgrade')
-                with self.assertRaisesRegex(ValueError, 'Stop the service first'):
+                self.assertIn('interview-links prepare-downgrade', str(prep_err.exception))
+                self.assertNotIn('--restore-http-state', str(prep_err.exception))
+                self.assertNotIn('restore-new', str(prep_err.exception))
+                with self.assertRaises(ValueError) as rev_err:
                     admin.interview_link_maintenance(self.tmp, str(self.state_path), 'revoke-unfinished',
                                                      reason='upgrade after rollback')
+                self.assertIn('interview-links revoke-unfinished', str(rev_err.exception))
+                self.assertNotIn('--restore-http-state', str(rev_err.exception))
+                self.assertNotIn('restore-new', str(rev_err.exception))
+            with patch.object(admin, 'http_service_processes', return_value=[9999]):
+                with self.assertRaises(ValueError) as proc_err:
+                    admin.interview_link_maintenance(self.tmp, str(self.state_path), 'prepare-downgrade')
+                self.assertIn('interview-links prepare-downgrade', str(proc_err.exception))
+                self.assertNotIn('--restore-http-state', str(proc_err.exception))
         finally:
             os.close(lock_fd)
         self.assertEqual(before, self.state_path.read_bytes())
