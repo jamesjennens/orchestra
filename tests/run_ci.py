@@ -2,17 +2,21 @@
 
 Native sharding co-locates module groups that share any test ID onto the same shard
 (preserving discovery multiplicity while keeping shard test-ID sets pairwise disjoint)
-and assigns weights from module-level properties only (never per-module test counts),
-so the shard assignment is identical across runs and changes only when the module set
-changes. In ``--native`` mode, any skipped test whose reason is not on the explicit
-named platform/optional-fixture allow-list fails the run loudly.
+and assigns weights solely from a static source-level real-bd marker read from each
+module's file text (never from per-module test counts or discovered test methods), so
+the shard assignment is identical across runs and changes only when the module set
+changes. In ``--native`` mode, any skip classified as real-bd or not matched by an
+active anchored rule on the explicit platform/optional-fixture allow-list fails loudly.
 """
 import argparse
+import ast
 import collections
+import errno
 import hashlib
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -24,15 +28,33 @@ ROOT = Path(__file__).resolve().parents[1]
 #: Modules prioritized first within their assigned native shard so regressions surface early.
 PRIORITY_MODULES = ('test_coordinator_rules_endpoint',)
 
-#: Deterministic module-level weights for balancing shards without depending on test counts.
-#: Weight depends only on whether a module contains real-bd classes (not on how many test
-#: cases or classes it holds), preserving the case-7 stability guarantee for a fixed module set.
+#: Deterministic module-level weights for balancing shards without depending on discovered
+#: cases or test methods. Weight depends solely on static source-level real-bd markers read
+#: from the module's file text, preserving case-7 stability across 0-to-1 method transitions.
 REAL_BD_MODULE_WEIGHT = 100
 UNIT_MODULE_WEIGHT = 1
 
+#: Static source-level real-bd base class names recognized in module file text (AST).
+_REAL_BD_STATIC_BASES = frozenset((
+    'RealBdLabelAliasTests',
+    'RealBdCoordinatorAcceptanceTests',
+    'RulesHelpers',
+    'RealStackTests',
+    'NativeInterfaceTests',
+    'AgentApprovalIntegration',
+    'FollowonCase',
+    'TaskFilesOpsRealBdTests',
+))
+
+#: Cross-platform errno values representing "address not available" on bind().
+_ADDR_NOT_AVAIL_ERRNOS = frozenset(
+    code
+    for code in (getattr(errno, 'EADDRNOTAVAIL', None), getattr(errno, 'WSAEADDRNOTAVAIL', None))
+    if code is not None
+)
+
 #: Skip reasons that require an additional optional fixture beyond ORCHESTRA_BD_BIN.
 _OPTIONAL_EXTRA_FIXTURE_MARKERS = (
-    'ORCHESTRA_CHECKPOINT_ROLLBACK_KIT',
     'ORCHESTRA_MEMBERSHIP_TEST_ROOT',
     'ORCHESTRA_LANES_RELEASED_KIT',
     'ORCHESTRA_ATTENTION_SCALE',
@@ -78,20 +100,22 @@ NATIVE_PLATFORM_SKIP_ALLOWLIST = (
     ('linux-second-loopback-unavailable', 'a second loopback address (127.0.0.2) cannot be bound here'),
     ('linux-systemd-analyze-unavailable', 'systemd-analyze cannot verify here'),
     ('linux-tmux-not-installed', 'tmux is not installed'),
-    ('linux-kernel-timer-unavailable', re.compile(r'^SKIP: (?:no kernel timer here|timer_create was refused)\b')),
+    (
+        'linux-kernel-timer-unavailable',
+        re.compile(r'^SKIP: (?:timer_create was refused \(errno \d+\)|no kernel timer here \([^()\r\n]+\))$'),
+    ),
     (
         'linux-kernel-timer-stress-unexercised',
-        re.compile(r'^the guard was not exercised on both sides here: '),
+        re.compile(
+            r"^the guard was not exercised on both sides here: "
+            r"\{'trials': \d+, 'raised': \d+, 'previous': \d+, 'ignored': \d+\}$"
+        ),
     ),
 )
 
 #: Explicit named allow-list of optional-fixture / opt-in skips permitted in native Linux CI.
 #: Each entry is ``(rule_name, exact_reason_or_compiled_regex)``.
 NATIVE_OPTIONAL_FIXTURE_SKIP_ALLOWLIST = (
-    (
-        'opt-in-checkpoint-rollback-kit',
-        'real bd/rollback checkout not configured (ORCHESTRA_BD_BIN and ORCHESTRA_CHECKPOINT_ROLLBACK_KIT)',
-    ),
     (
         'opt-in-membership-test-root',
         'disposable real bd runtime not configured (ORCHESTRA_MEMBERSHIP_TEST_ROOT)',
@@ -158,7 +182,8 @@ NATIVE_OPTIONAL_FIXTURE_SKIP_ALLOWLIST = (
     ),
     (
         'opt-in-platform-credential-store-smoke',
-        re.compile(r'^platform credential-store smoke not requested; set ORCHESTRA_TEST_PLATFORM_STORE=1 '),
+        'platform credential-store smoke not requested; set ORCHESTRA_CREDENTIAL_SMOKE=1 '
+        'to store, retrieve and delete a clearly-labelled TEST credential in the real linux store',
     ),
     (
         'opt-in-private-refdata-snapshot',
@@ -252,23 +277,80 @@ def is_real_bd_skip(reason):
     return any(pattern.search(text) for pattern in _REAL_BD_SKIP_PATTERNS)
 
 
-def classify_native_skip(reason):
-    """Return the allow-list rule name if ``reason`` is permitted in native CI, else None."""
-    text = str(reason or '').strip()
-    if not text:
+def classify_native_skip(reason, *, allow_second_loopback=True, allow_missing_browser=True):
+    """Return the allow-list rule name if ``reason`` matches an active native CI rule, else None."""
+    text = str(reason or '')
+    if not text or '\n' in text or '\r' in text:
         return None
     for rule_name, matcher in NATIVE_SKIP_ALLOWLIST:
+        if rule_name == 'linux-second-loopback-unavailable' and not allow_second_loopback:
+            continue
+        if rule_name == 'opt-in-headless-chromium' and not allow_missing_browser:
+            continue
         if isinstance(matcher, str):
             if text == matcher:
                 return rule_name
-        elif matcher.search(text):
+        elif matcher.fullmatch(text):
             return rule_name
     return None
 
 
-def is_allowed_native_skip(reason):
-    """Return True only when ``reason`` matches an explicit native CI skip allow-list entry."""
-    return classify_native_skip(reason) is not None
+def is_allowed_native_skip(reason, *, allow_second_loopback=True, allow_missing_browser=True):
+    """Return True only when ``reason`` is not a real-bd skip and matches an active allow-list rule."""
+    if is_real_bd_skip(reason):
+        return False
+    return (
+        classify_native_skip(
+            reason,
+            allow_second_loopback=allow_second_loopback,
+            allow_missing_browser=allow_missing_browser,
+        )
+        is not None
+    )
+
+
+def verify_native_browser_env(env=None):
+    """In native mode, a set ORCHESTRA_WEB_TEST_BROWSER must name an executable file."""
+    environ = os.environ if env is None else env
+    if 'ORCHESTRA_WEB_TEST_BROWSER' not in environ:
+        return None
+    browser = environ['ORCHESTRA_WEB_TEST_BROWSER']
+    if not browser or not os.path.isfile(browser):
+        _fail_prerequisite(
+            f'invalid ORCHESTRA_WEB_TEST_BROWSER (must name an existing executable file, got {browser!r})'
+        )
+    if os.name == 'posix' and not os.access(browser, os.X_OK):
+        _fail_prerequisite(
+            f'invalid ORCHESTRA_WEB_TEST_BROWSER (not executable: {browser!r})'
+        )
+    return Path(browser).resolve()
+
+
+def verify_native_second_loopback(socket_factory=None):
+    """Preflight socket creation and bind on 127.0.0.2 for native CI.
+
+    Returns True if 127.0.0.2 can be bound, or False if bind raises address-not-available
+    (EADDRNOTAVAIL / WSAEADDRNOTAVAIL), which alone keeps ``linux-second-loopback-unavailable``
+    enabled. Any socket creation failure or permission/other bind fault fails the run loudly.
+    """
+    factory = socket.socket if socket_factory is None else socket_factory
+    try:
+        sock = factory(socket.AF_INET, socket.SOCK_STREAM)
+    except OSError as exc:
+        _fail_prerequisite(
+            f'second-loopback preflight socket creation failed ({exc.__class__.__name__}: {exc})'
+        )
+    try:
+        sock.bind(('127.0.0.2', 0))
+        return True
+    except OSError as exc:
+        if exc.errno in _ADDR_NOT_AVAIL_ERRNOS:
+            return False
+        _fail_prerequisite(
+            f'second-loopback preflight bind on 127.0.0.2 failed ({exc.__class__.__name__}: {exc})'
+        )
+    finally:
+        sock.close()
 
 
 def verify_native_binaries(bd_path, *, require_receipts=False):
@@ -355,6 +437,74 @@ def iter_cases(suite):
             yield item
 
 
+def _ast_attr_name(node):
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    return ''
+
+
+def _iter_module_level_nodes(stmts):
+    for node in stmts:
+        yield node
+        if isinstance(node, (ast.If, ast.Try)):
+            yield from _iter_module_level_nodes(node.body)
+            yield from _iter_module_level_nodes(node.orelse)
+            if isinstance(node, ast.Try):
+                for handler in node.handlers:
+                    yield from _iter_module_level_nodes(handler.body)
+                yield from _iter_module_level_nodes(node.finalbody)
+
+
+def _resolve_module_source_path(start_path, group_name, modules):
+    candidate = start_path.joinpath(*group_name.split('.')).with_suffix('.py')
+    if candidate.is_file():
+        return candidate
+    for mod_name in (group_name, *modules):
+        mod_obj = sys.modules.get(mod_name)
+        mod_file = getattr(mod_obj, '__file__', None)
+        if mod_file and Path(mod_file).is_file():
+            return Path(mod_file)
+    return None
+
+
+def _module_source_has_real_bd(source_path):
+    """Decide whether a module is real-bd strictly from its static source AST.
+
+    Inspects only module-level imports/class bases and fixture methods (``_await_server`` /
+    ``setUpClass`` with ``test_bd_label_aliases``), never test methods or discovered cases,
+    so adding or removing test methods cannot change a module's shard weight.
+    """
+    if source_path is None:
+        return False
+    try:
+        tree = ast.parse(Path(source_path).read_text(encoding='utf-8'))
+    except (OSError, SyntaxError):
+        return False
+    imports_aliases = False
+    has_setup_class = False
+    for node in _iter_module_level_nodes(tree.body):
+        if isinstance(node, ast.Import):
+            if any(alias.name == 'test_bd_label_aliases' for alias in node.names):
+                imports_aliases = True
+        elif isinstance(node, ast.ImportFrom):
+            if node.module == 'test_bd_label_aliases':
+                imports_aliases = True
+            if any(alias.name in _REAL_BD_STATIC_BASES for alias in node.names):
+                return True
+        elif isinstance(node, ast.ClassDef):
+            if any(_ast_attr_name(base) in _REAL_BD_STATIC_BASES for base in node.bases):
+                return True
+            for item in node.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if item.name == '_await_server':
+                        return True
+                    if item.name == 'setUpClass':
+                        has_setup_class = True
+    return imports_aliases and has_setup_class
+
+
 def _is_real_bd_class(cls):
     mro_names = {base.__name__ for base in getattr(cls, '__mro__', ())}
     if mro_names & {'RealBdLabelAliasTests', 'RealBdCoordinatorAcceptanceTests', 'RulesHelpers'}:
@@ -412,9 +562,12 @@ def discover_module_groups(start_dir, *, fail_on_load_error=False):
         classes = list(dict.fromkeys(case.__class__ for case in cases))
         bd_classes = sum(1 for cls in classes if _is_real_bd_class(cls))
         bd_cases = sum(1 for case in cases if _is_real_bd_class(case.__class__))
-        has_real_bd = bd_classes > 0
-        # Module-level weight only (never per-module test counts) so adding/removing test
-        # methods inside an existing module does not move any group across shards (case 7).
+        # Derive real-bd weight strictly from static source-level markers in the module's
+        # file text (never from discovered cases or test methods), so adding/removing test
+        # methods—including a 0-to-1 transition on an existing fixture class—cannot change
+        # any module's weight.
+        source_path = _resolve_module_source_path(start_path, name, mods)
+        has_real_bd = _module_source_has_real_bd(source_path)
         weight = REAL_BD_MODULE_WEIGHT if has_real_bd else UNIT_MODULE_WEIGHT
         case_ids = tuple(case.id() for case in cases)
         groups.append({
@@ -485,12 +638,13 @@ def assign_shards(groups, shard_count):
 
     Co-locates any module groups that share a discovered test ID onto the same shard so
     the shards' test-ID sets are pairwise disjoint while preserving discovery multiplicity.
-    Uses LPT over co-located clusters with module-level weights that depend only on the
-    module set (whether a module contains real-bd classes, never per-module test counts or
-    case IDs) and deterministic SHA-256 tie-breaking on canonical module names. The
-    assignment is therefore identical across runs and changes only when the module set
-    (or cross-module shared-ID clustering) changes; adding a test method inside an
-    existing module moves no group. Priority modules run first within their assigned shard.
+    Uses LPT over co-located clusters with module-level weights derived strictly from
+    static source-level real-bd markers in each module's file text (never per-module test
+    counts, discovered test methods, or case IDs) and deterministic SHA-256 tie-breaking
+    on canonical module names. The assignment is therefore identical across runs and
+    changes only when the module set (or cross-module shared-ID clustering) changes;
+    adding a test method inside an existing module moves no group. Priority modules run
+    first within their assigned shard.
     """
     if shard_count < 1:
         _fail_prerequisite(f'invalid shard count {shard_count} (must be >= 1)')
@@ -580,7 +734,14 @@ def main(argv=None):
         if args.native:
             bd, dolt = verify_native_binaries(os.environ.get('ORCHESTRA_BD_BIN'))
             os.environ['ORCHESTRA_BD_BIN'] = str(bd)
+            explicit_browser = verify_native_browser_env()
+            second_loopback_available = verify_native_second_loopback()
+            allow_second_loopback_skip = not second_loopback_available
+            allow_missing_browser_skip = explicit_browser is None
             print(f'Native prerequisites verified: bd={bd} dolt={dolt}', flush=True)
+        else:
+            allow_second_loopback_skip = True
+            allow_missing_browser_skip = True
 
         start_dir = Path(args.start_dir).expanduser().resolve() if args.start_dir else (ROOT / 'tests')
         _ensure_sys_path()
@@ -616,7 +777,23 @@ def main(argv=None):
         result = unittest.TextTestRunner(verbosity=2).run(suite)
         elapsed = time.monotonic() - started
         real_bd_skips = [(case, reason) for case, reason in result.skipped if is_real_bd_skip(reason)]
-        disallowed_skips = [(case, reason) for case, reason in result.skipped if not is_allowed_native_skip(reason)]
+        allowed_skip_counts = collections.Counter()
+        disallowed_skips = []
+        for case, reason in result.skipped:
+            if is_real_bd_skip(reason) or not is_allowed_native_skip(
+                reason,
+                allow_second_loopback=allow_second_loopback_skip,
+                allow_missing_browser=allow_missing_browser_skip,
+            ):
+                disallowed_skips.append((case, reason))
+            else:
+                rule = classify_native_skip(
+                    reason,
+                    allow_second_loopback=allow_second_loopback_skip,
+                    allow_missing_browser=allow_missing_browser_skip,
+                )
+                if rule:
+                    allowed_skip_counts[rule] += 1
 
         for case, trace in result.failures + result.errors:
             _emit_ci_error(str(case) + '\n' + trace)
@@ -638,13 +815,18 @@ def main(argv=None):
         if args.native:
             parts.append(f'unlisted_skips={len(disallowed_skips)}')
             parts.append(detect_node_version())
+            if allowed_skip_counts:
+                rules_summary = ','.join(
+                    f'{rule}:{count}' for rule, count in sorted(allowed_skip_counts.items())
+                )
+                parts.append(f'skip_rules={rules_summary}')
         # Always start the summary on a fresh line so test output without a trailing
         # newline cannot glue onto 'CI summary:' and hide it from ^CI summary: collectors.
         sys.stdout.flush()
         sys.stderr.flush()
         print('\nCI summary: ' + ' '.join(parts), flush=True)
 
-        if args.native and disallowed_skips:
+        if args.native and (real_bd_skips or disallowed_skips):
             other_unlisted = [(case, reason) for case, reason in disallowed_skips if not is_real_bd_skip(reason)]
             if real_bd_skips and not other_unlisted:
                 sample = '; '.join(f'{case.id()}: {reason}' for case, reason in real_bd_skips[:5])

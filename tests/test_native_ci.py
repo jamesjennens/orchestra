@@ -1,6 +1,7 @@
 """Pins for native real-bd CI provisioning, sharding, and skip gates (kittrial-5bb.675)."""
 import collections
 import contextlib
+import errno
 import hashlib
 import http.server
 import io
@@ -501,14 +502,13 @@ class NativeRunnerAdversarialTests(unittest.TestCase):
                 '    @unittest.skip("POSIX runs NativeWebRecordsTests against real endpoint.py and real bd")\n'
                 '    def test_posix_uses_native_class(self): pass\n'
                 '    @unittest.skip("disposable real bd runtime not configured (ORCHESTRA_MEMBERSHIP_TEST_ROOT)")\n'
-                '    def test_optional_membership_root(self): pass\n'
-                '    @unittest.skip("real bd/rollback checkout not configured (ORCHESTRA_BD_BIN and ORCHESTRA_CHECKPOINT_ROLLBACK_KIT)")\n'
-                '    def test_optional_rollback_kit(self): pass\n',
+                '    def test_optional_membership_root(self): pass\n',
                 encoding='utf-8',
             )
             native_ok = _run_ci_subprocess(
                 '--native', '--shard', '1', '--shards', '1', '--start-dir', str(non_bd_dir),
                 env_overrides={'ORCHESTRA_BD_BIN': str(bd)},
+                clear_env=('ORCHESTRA_WEB_TEST_BROWSER',),
             )
             self.assertEqual(native_ok.returncode, 0, native_ok.stdout + '\n' + native_ok.stderr)
             self.assertIn('bd_skips=0', native_ok.stdout)
@@ -838,11 +838,35 @@ class NativeRunnerAdversarialTests(unittest.TestCase):
             self.assertEqual(run_ci.detect_node_version(), f'node={actual}')
 
     def test_native_unlisted_skip_fails_with_actions_error_and_allowlisted_skips_pass(self):
-        """675-R1: unlisted native skips fail visibly; allow-listed platform/optional skips pass."""
+        """675-R1 & R1a: anchored allow-list rules, fatal real-bd precedence, and overlap pin."""
         self.assertTrue(run_ci.NATIVE_PLATFORM_SKIP_ALLOWLIST)
         self.assertTrue(run_ci.NATIVE_OPTIONAL_FIXTURE_SKIP_ALLOWLIST)
         rule_names = [name for name, _ in run_ci.NATIVE_SKIP_ALLOWLIST]
         self.assertEqual(len(rule_names), len(set(rule_names)), 'allow-list rule names must be unique')
+
+        # Canonical valid examples for every regex entry on the allow-list.
+        regex_valid_examples = {
+            'linux-kernel-timer-unavailable': (
+                'SKIP: timer_create was refused (errno 1)',
+                'SKIP: no kernel timer here (undefined symbol: timer_create)',
+            ),
+            'linux-kernel-timer-stress-unexercised': (
+                "the guard was not exercised on both sides here: {'trials': 12, 'raised': 0, 'previous': 12, 'ignored': 0}",
+            ),
+        }
+        canonical_real_bd_skips = (
+            'no real bd binary (set ORCHESTRA_BD_BIN or put bd on PATH)',
+            'no pinned native bd installed',
+            'missing bd',
+            'missing real bd',
+            'bd is not installed on this host',
+            'no dolt binary beside bd: a server-mode tracker needs one',
+            'scratch dolt server did not become ready',
+            'bd init failed',
+            'dolt executable unavailable',
+        )
+
+        # Overlap & anchoring pin across BOTH string and regex entries.
         for rule_name, matcher in run_ci.NATIVE_SKIP_ALLOWLIST:
             self.assertTrue(rule_name and isinstance(rule_name, str))
             if isinstance(matcher, str):
@@ -850,6 +874,43 @@ class NativeRunnerAdversarialTests(unittest.TestCase):
                     run_ci.is_real_bd_skip(matcher),
                     f'allow-list rule {rule_name!r} must not match is_real_bd_skip',
                 )
+            else:
+                self.assertIsInstance(matcher, re.Pattern)
+                self.assertTrue(
+                    matcher.pattern.startswith(('^', r'\A')) and matcher.pattern.endswith(('$', r'\Z')),
+                    f'regex allow-list rule {rule_name!r} must be anchored at both ends: {matcher.pattern!r}',
+                )
+                self.assertIn(
+                    rule_name,
+                    regex_valid_examples,
+                    f'regex allow-list rule {rule_name!r} must have canonical valid examples pinned',
+                )
+                for sample in regex_valid_examples[rule_name]:
+                    self.assertEqual(
+                        run_ci.classify_native_skip(sample),
+                        rule_name,
+                        f'regex rule {rule_name!r} must match canonical example {sample!r}',
+                    )
+                    self.assertFalse(
+                        run_ci.is_real_bd_skip(sample),
+                        f'canonical example for {rule_name!r} must not match is_real_bd_skip',
+                    )
+                    self.assertTrue(run_ci.is_allowed_native_skip(sample))
+                    # Anchoring: trailing free text and newline-appended real-bd text must be rejected.
+                    self.assertIsNone(
+                        run_ci.classify_native_skip(sample + ' dolt executable unavailable'),
+                        f'regex rule {rule_name!r} must reject trailing free text',
+                    )
+                    self.assertIsNone(
+                        run_ci.classify_native_skip(sample + '\nmissing bd'),
+                        f'regex rule {rule_name!r} must reject newline-appended text',
+                    )
+                for bd_msg in canonical_real_bd_skips:
+                    self.assertIsNone(
+                        matcher.fullmatch(bd_msg),
+                        f'regex rule {rule_name!r} must not match real-bd skip {bd_msg!r}',
+                    )
+
         self.assertIsNone(run_ci.classify_native_skip('dolt executable unavailable'))
         self.assertIsNone(run_ci.classify_native_skip(''))
         self.assertIsNotNone(run_ci.classify_native_skip('Windows CMD wrapper'))
@@ -857,12 +918,49 @@ class NativeRunnerAdversarialTests(unittest.TestCase):
             run_ci.classify_native_skip('disposable real bd runtime not configured (ORCHESTRA_MEMBERSHIP_TEST_ROOT)')
         )
 
+        # Codexrev's three R1a strings plus the credential-smoke message with a suffix must all be rejected.
+        credential_smoke_exact = (
+            'platform credential-store smoke not requested; set ORCHESTRA_CREDENTIAL_SMOKE=1 '
+            'to store, retrieve and delete a clearly-labelled TEST credential in the real linux store'
+        )
+        self.assertEqual(
+            run_ci.classify_native_skip(credential_smoke_exact),
+            'opt-in-platform-credential-store-smoke',
+        )
+        self.assertTrue(run_ci.is_allowed_native_skip(credential_smoke_exact))
+        self.assertIsNone(run_ci.classify_native_skip(credential_smoke_exact + ' extra'))
+        self.assertIsNone(run_ci.classify_native_skip(credential_smoke_exact + '\nmissing bd'))
+
+        codexrev_r1a_strings = (
+            'SKIP: timer_create was refused (errno 1)\nmissing bd',
+            'the guard was not exercised on both sides here: dolt executable unavailable',
+            'platform credential-store smoke not requested; set ORCHESTRA_TEST_PLATFORM_STORE=1 missing required fixture',
+            credential_smoke_exact + ' extra suffix',
+        )
+        for bad_reason in codexrev_r1a_strings:
+            self.assertIsNone(run_ci.classify_native_skip(bad_reason), f'must reject {bad_reason!r}')
+            self.assertFalse(run_ci.is_allowed_native_skip(bad_reason), f'must reject {bad_reason!r}')
+
+        # Both-classifiers-match case: even when an allow-list rule matches, is_real_bd_skip wins (fatal).
+        both_match_reason = 'SKIP: no kernel timer here (missing bd)'
+        self.assertEqual(run_ci.classify_native_skip(both_match_reason), 'linux-kernel-timer-unavailable')
+        self.assertTrue(run_ci.is_real_bd_skip(both_match_reason))
+        self.assertFalse(run_ci.is_allowed_native_skip(both_match_reason))
+        with mock.patch.object(
+            run_ci,
+            'NATIVE_SKIP_ALLOWLIST',
+            run_ci.NATIVE_SKIP_ALLOWLIST + (('synthetic-overlap', 'no real bd binary'),),
+        ):
+            self.assertEqual(run_ci.classify_native_skip('no real bd binary'), 'synthetic-overlap')
+            self.assertTrue(run_ci.is_real_bd_skip('no real bd binary'))
+            self.assertFalse(run_ci.is_allowed_native_skip('no real bd binary'))
+
         with tempfile.TemporaryDirectory(prefix='native-ci-r1-skip-') as tmp:
             tmp_path = Path(tmp)
             bd = _write_executable(tmp_path / 'bin' / 'bd')
             _write_executable(tmp_path / 'bin' / 'dolt')
 
-            # Unlisted skip (codexrev reproducer: 'dolt executable unavailable') -> exits 1 in native, 0 in portable.
+            # Unlisted skip (codexrev r1 reproducer: 'dolt executable unavailable') -> exits 1 in native, 0 in portable.
             unlisted_dir = tmp_path / 'unlisted'
             unlisted_dir.mkdir()
             (unlisted_dir / 'test_unlisted_skip.py').write_text(
@@ -875,6 +973,7 @@ class NativeRunnerAdversarialTests(unittest.TestCase):
             native_fail = _run_ci_subprocess(
                 '--native', '--shard=1', '--shards=1', f'--start-dir={unlisted_dir}',
                 env_overrides={'ORCHESTRA_BD_BIN': str(bd), 'GITHUB_ACTIONS': 'true'},
+                clear_env=('ORCHESTRA_WEB_TEST_BROWSER',),
             )
             self.assertEqual(native_fail.returncode, 1, native_fail.stdout + '\n' + native_fail.stderr)
             self.assertIn(
@@ -893,7 +992,65 @@ class NativeRunnerAdversarialTests(unittest.TestCase):
             self.assertEqual(portable_ok.returncode, 0, portable_ok.stdout + '\n' + portable_ok.stderr)
             self.assertIn('CI summary: mode=portable tests=1 failures=0 errors=0 skipped=1 bd_skips=0', portable_ok.stdout)
 
-            # Allow-listed platform AND optional-fixture skips exit 0 in native mode.
+            # R1a: pin each of codexrev's three strings individually AND combined (all exit 1 with ::error::).
+            for idx, bad_reason in enumerate(codexrev_r1a_strings):
+                single_dir = tmp_path / f'r1a_single_{idx}'
+                single_dir.mkdir()
+                (single_dir / 'test_bad_regex.py').write_text(
+                    'import unittest\n'
+                    'class BadRegexProbe(unittest.TestCase):\n'
+                    f'    def test_case(self): self.skipTest({bad_reason!r})\n',
+                    encoding='utf-8',
+                )
+                done_bad = _run_ci_subprocess(
+                    '--native', '--shard=1', '--shards=1', f'--start-dir={single_dir}',
+                    env_overrides={'ORCHESTRA_BD_BIN': str(bd), 'GITHUB_ACTIONS': 'true'},
+                    clear_env=('ORCHESTRA_WEB_TEST_BROWSER',),
+                )
+                self.assertEqual(done_bad.returncode, 1, f'string {bad_reason!r} must fail: {done_bad.stdout}\n{done_bad.stderr}')
+                self.assertIn('::error::NATIVE PREREQUISITE FAILED:', done_bad.stdout)
+                self.assertIn('unlisted_skips=1', done_bad.stdout)
+
+            combined_dir = tmp_path / 'r1a_combined'
+            combined_dir.mkdir()
+            (combined_dir / 'test_reasons.py').write_text(
+                'import unittest\nclass NativeChecks(unittest.TestCase):\n'
+                + ''.join(f'    def test_{i}(self): self.skipTest({r!r})\n' for i, r in enumerate(codexrev_r1a_strings)),
+                encoding='utf-8',
+            )
+            done_combined = _run_ci_subprocess(
+                '--native', '--shard=1', '--shards=1', f'--start-dir={combined_dir}',
+                env_overrides={'ORCHESTRA_BD_BIN': str(bd), 'GITHUB_ACTIONS': 'true'},
+                clear_env=('ORCHESTRA_WEB_TEST_BROWSER',),
+            )
+            self.assertEqual(done_combined.returncode, 1, done_combined.stdout + '\n' + done_combined.stderr)
+            self.assertIn('bd_skips=1', done_combined.stdout)
+            self.assertIn('unlisted_skips=4', done_combined.stdout)
+            self.assertIn(
+                '::error::NATIVE PREREQUISITE FAILED: real-bd skips (1) and unlisted native skips (3) detected:',
+                done_combined.stdout,
+            )
+
+            # R1a: both-classifiers-match case in real subprocess -> fatal exit 1 with real-bd skip error.
+            both_dir = tmp_path / 'r1a_both_match'
+            both_dir.mkdir()
+            (both_dir / 'test_both_match.py').write_text(
+                'import unittest\n'
+                'class BothMatchProbe(unittest.TestCase):\n'
+                f'    def test_overlap(self): self.skipTest({both_match_reason!r})\n',
+                encoding='utf-8',
+            )
+            done_both = _run_ci_subprocess(
+                '--native', '--shard=1', '--shards=1', f'--start-dir={both_dir}',
+                env_overrides={'ORCHESTRA_BD_BIN': str(bd), 'GITHUB_ACTIONS': 'true'},
+                clear_env=('ORCHESTRA_WEB_TEST_BROWSER',),
+            )
+            self.assertEqual(done_both.returncode, 1, done_both.stdout + '\n' + done_both.stderr)
+            self.assertIn('bd_skips=1', done_both.stdout)
+            self.assertIn('unlisted_skips=1', done_both.stdout)
+            self.assertIn('::error::NATIVE PREREQUISITE FAILED: real-bd skips detected (1 skipped):', done_both.stdout)
+
+            # Allow-listed platform AND optional-fixture skips (including anchored regex messages) exit 0 in native mode.
             allowed_dir = tmp_path / 'allowed'
             allowed_dir.mkdir()
             (allowed_dir / 'test_allowed_skips.py').write_text(
@@ -906,9 +1063,13 @@ class NativeRunnerAdversarialTests(unittest.TestCase):
                 '    def test_platform_powershell(self): pass\n'
                 '    @unittest.skip("no IPv6 loopback here")\n'
                 '    def test_platform_ipv6(self): pass\n'
+                '    @unittest.skip("SKIP: timer_create was refused (errno 1)")\n'
+                '    def test_platform_timer(self): pass\n'
+                '    @unittest.skip("the guard was not exercised on both sides here: {\'trials\': 12, \'raised\': 0, \'previous\': 12, \'ignored\': 0}")\n'
+                '    def test_platform_stress_counts(self): pass\n'
                 '    @unittest.skip("ORCHESTRA_PREVIOUS_KIT is not supplied; previous-reader/writer/restore compatibility was not exercised")\n'
                 '    def test_optional_previous_kit(self): pass\n'
-                '    @unittest.skip("platform credential-store smoke not requested; set ORCHESTRA_TEST_PLATFORM_STORE=1 to store, retrieve and delete a clearly-labelled TEST credential in the real linux store")\n'
+                '    @unittest.skip("platform credential-store smoke not requested; set ORCHESTRA_CREDENTIAL_SMOKE=1 to store, retrieve and delete a clearly-labelled TEST credential in the real linux store")\n'
                 '    def test_optional_platform_store_smoke(self): pass\n'
                 '    @unittest.skip("covered by tests/test_bd_label_aliases.py")\n'
                 '    def test_dedup_alias_skip(self): pass\n',
@@ -917,93 +1078,424 @@ class NativeRunnerAdversarialTests(unittest.TestCase):
             native_pass = _run_ci_subprocess(
                 '--native', '--shard=1', '--shards=1', f'--start-dir={allowed_dir}',
                 env_overrides={'ORCHESTRA_BD_BIN': str(bd), 'GITHUB_ACTIONS': 'true'},
+                clear_env=('ORCHESTRA_WEB_TEST_BROWSER', 'ORCHESTRA_CREDENTIAL_SMOKE'),
             )
             self.assertEqual(native_pass.returncode, 0, native_pass.stdout + '\n' + native_pass.stderr)
-            self.assertIn('skipped=6 bd_skips=0', native_pass.stdout)
+            self.assertIn('skipped=8 bd_skips=0', native_pass.stdout)
             self.assertIn('unlisted_skips=0', native_pass.stdout)
+            self.assertIn('skip_rules=', native_pass.stdout)
+            self.assertIn('linux-kernel-timer-unavailable:1', native_pass.stdout)
+            self.assertIn('linux-kernel-timer-stress-unexercised:1', native_pass.stdout)
+            self.assertIn('opt-in-platform-credential-store-smoke:1', native_pass.stdout)
             self.assertNotIn('::error::', native_pass.stdout)
 
+            # Addendum 2 (675-r2-CI-optin-credential-skip): real PlatformSmokeTests skips cleanly on Linux
+            # without ORCHESTRA_CREDENTIAL_SMOKE set, and workflow must NOT set ORCHESTRA_CREDENTIAL_SMOKE.
+            self.assertNotIn('ORCHESTRA_CREDENTIAL_SMOKE', WORKFLOW.read_text(encoding='utf-8'))
+            if sys.platform == 'linux':
+                real_smoke_dir = tmp_path / 'real_credential_smoke'
+                real_smoke_dir.mkdir()
+                (real_smoke_dir / 'test_selected_smoke.py').write_text(
+                    'from test_setup_assistant import PlatformSmokeTests\n',
+                    encoding='utf-8',
+                )
+                smoke_ok = _run_ci_subprocess(
+                    '--native', '--shard=1', '--shards=1', f'--start-dir={real_smoke_dir}',
+                    env_overrides={
+                        'ORCHESTRA_BD_BIN': str(bd),
+                        'GITHUB_ACTIONS': 'true',
+                        'PYTHONPATH': os.pathsep.join([str(ROOT), str(TESTS_DIR)]),
+                    },
+                    clear_env=('ORCHESTRA_WEB_TEST_BROWSER', 'ORCHESTRA_CREDENTIAL_SMOKE'),
+                )
+                self.assertEqual(smoke_ok.returncode, 0, smoke_ok.stdout + '\n' + smoke_ok.stderr)
+                self.assertIn('skipped=1 bd_skips=0', smoke_ok.stdout)
+                self.assertIn('unlisted_skips=0', smoke_ok.stdout)
+                self.assertIn('opt-in-platform-credential-store-smoke:1', smoke_ok.stdout)
+                self.assertNotIn('::error::', smoke_ok.stdout)
+
+    def test_r1b_native_job_supplies_rollback_checkout_and_allowlist_has_no_rollback_exemption(self):
+        """675-R1b: native job supplies cd980cd rollback checkout via ORCHESTRA_CHECKPOINT_ROLLBACK_KIT; allow-list drops it."""
+        raw = WORKFLOW.read_bytes()
+        jobs = _extract_workflow_job_blocks(raw)
+        self.assertEqual(jobs['unit'], _EXPECTED_UNIT_JOB_BYTES)
+        native_text = jobs['native'].decode('utf-8')
+
+        # Native job exports pinned commit cd980cd57670d9c24f26b6b1b9e715c9ebc6fe3e and sets ORCHESTRA_CHECKPOINT_ROLLBACK_KIT.
+        rollback_commit = 'cd980cd57670d9c24f26b6b1b9e715c9ebc6fe3e'
+        self.assertIn(rollback_commit, native_text)
+        self.assertIn('ORCHESTRA_CHECKPOINT_ROLLBACK_KIT=', native_text)
+        self.assertIn('>> "$GITHUB_ENV"', native_text)
+        self.assertLess(
+            native_text.find('ORCHESTRA_CHECKPOINT_ROLLBACK_KIT='),
+            native_text.find('--native --shard'),
+            'rollback checkout must be exported before running the native shard',
+        )
+
+        # Allow-list must have NO rollback entry at all.
+        for rule_name, matcher in run_ci.NATIVE_SKIP_ALLOWLIST:
+            self.assertNotIn('rollback', rule_name.lower())
+            matcher_text = matcher if isinstance(matcher, str) else matcher.pattern
+            self.assertNotIn('rollback', matcher_text.lower())
+            self.assertNotIn('ORCHESTRA_CHECKPOINT_ROLLBACK_KIT', matcher_text)
+
+        rollback_reason = (
+            'real bd/rollback checkout not configured '
+            '(ORCHESTRA_BD_BIN and ORCHESTRA_CHECKPOINT_ROLLBACK_KIT)'
+        )
+        self.assertIsNone(run_ci.classify_native_skip(rollback_reason))
+        self.assertTrue(run_ci.is_real_bd_skip(rollback_reason))
+        self.assertFalse(run_ci.is_allowed_native_skip(rollback_reason))
+
+        with tempfile.TemporaryDirectory(prefix='native-ci-r1b-rollback-') as tmp:
+            tmp_path = Path(tmp)
+            bd = _write_executable(tmp_path / 'bin' / 'bd')
+            _write_executable(tmp_path / 'bin' / 'dolt')
+            suite_dir = tmp_path / 'suite'
+            suite_dir.mkdir()
+            (suite_dir / 'test_rollback_skip.py').write_text(
+                'import unittest\n'
+                'class RollbackSkipProbe(unittest.TestCase):\n'
+                f'    @unittest.skip({rollback_reason!r})\n'
+                '    def test_owner_boundary(self): pass\n',
+                encoding='utf-8',
+            )
+            done = _run_ci_subprocess(
+                '--native', '--shard=1', '--shards=1', f'--start-dir={suite_dir}',
+                env_overrides={'ORCHESTRA_BD_BIN': str(bd), 'GITHUB_ACTIONS': 'true'},
+                clear_env=('ORCHESTRA_CHECKPOINT_ROLLBACK_KIT', 'ORCHESTRA_WEB_TEST_BROWSER'),
+            )
+            self.assertEqual(done.returncode, 1, done.stdout + '\n' + done.stderr)
+            self.assertIn('bd_skips=1', done.stdout)
+            self.assertIn('unlisted_skips=1', done.stdout)
+            self.assertIn('::error::NATIVE PREREQUISITE FAILED: real-bd skips detected (1 skipped):', done.stdout)
+
+    def test_r1c_explicit_browser_validation_and_second_loopback_preflight(self):
+        """675-R1c: explicit ORCHESTRA_WEB_TEST_BROWSER must be executable; 127.0.0.2 preflight fails on EPERM, allows EADDRNOTAVAIL only."""
+        with tempfile.TemporaryDirectory(prefix='native-ci-r1c-') as tmp:
+            tmp_path = Path(tmp)
+            bd = _write_executable(tmp_path / 'bin' / 'bd')
+            _write_executable(tmp_path / 'bin' / 'dolt')
+            pass_dir = tmp_path / 'pass_suite'
+            pass_dir.mkdir()
+            (pass_dir / 'test_ok.py').write_text(
+                'import unittest\nclass Ok(unittest.TestCase):\n    def test_ok(self): pass\n',
+                encoding='utf-8',
+            )
+            browser_skip_dir = tmp_path / 'browser_skip_suite'
+            browser_skip_dir.mkdir()
+            (browser_skip_dir / 'test_browser_skip.py').write_text(
+                'import unittest\n'
+                'class BrowserSkip(unittest.TestCase):\n'
+                '    @unittest.skip("no headless chromium found (set ORCHESTRA_WEB_TEST_BROWSER)")\n'
+                '    def test_skip(self): pass\n',
+                encoding='utf-8',
+            )
+            loopback_skip_dir = tmp_path / 'loopback_skip_suite'
+            loopback_skip_dir.mkdir()
+            (loopback_skip_dir / 'test_loopback_skip.py').write_text(
+                'import unittest\n'
+                'class LoopbackSkip(unittest.TestCase):\n'
+                '    @unittest.skip("a second loopback address (127.0.0.2) cannot be bound here")\n'
+                '    def test_skip(self): pass\n',
+                encoding='utf-8',
+            )
+
+            # Part (a): ORCHESTRA_WEB_TEST_BROWSER validation.
+            # Unset -> optional headless-chromium skip stays allowed.
+            unset_ok = _run_ci_subprocess(
+                '--native', '--shard=1', '--shards=1', f'--start-dir={browser_skip_dir}',
+                env_overrides={'ORCHESTRA_BD_BIN': str(bd), 'GITHUB_ACTIONS': 'true'},
+                clear_env=('ORCHESTRA_WEB_TEST_BROWSER',),
+            )
+            self.assertEqual(unset_ok.returncode, 0, unset_ok.stdout + '\n' + unset_ok.stderr)
+            self.assertIn('unlisted_skips=0', unset_ok.stdout)
+            self.assertIn('opt-in-headless-chromium:1', unset_ok.stdout)
+
+            # Nonexistent explicit path -> fails with named prerequisite error + Actions error.
+            missing_browser = tmp_path / 'no_such_chromium'
+            bad_missing = _run_ci_subprocess(
+                '--native', '--shard=1', '--shards=1', f'--start-dir={browser_skip_dir}',
+                env_overrides={
+                    'ORCHESTRA_BD_BIN': str(bd),
+                    'ORCHESTRA_WEB_TEST_BROWSER': str(missing_browser),
+                    'GITHUB_ACTIONS': 'true',
+                },
+            )
+            self.assertEqual(bad_missing.returncode, 1, bad_missing.stdout + '\n' + bad_missing.stderr)
+            self.assertIn('NATIVE PREREQUISITE FAILED: invalid ORCHESTRA_WEB_TEST_BROWSER', bad_missing.stderr)
+            self.assertIn('::error::NATIVE PREREQUISITE FAILED: invalid ORCHESTRA_WEB_TEST_BROWSER', bad_missing.stdout)
+
+            # Empty explicit value -> fails with named prerequisite error.
+            bad_empty = _run_ci_subprocess(
+                '--native', '--shard=1', '--shards=1', f'--start-dir={pass_dir}',
+                env_overrides={
+                    'ORCHESTRA_BD_BIN': str(bd),
+                    'ORCHESTRA_WEB_TEST_BROWSER': '',
+                    'GITHUB_ACTIONS': 'true',
+                },
+            )
+            self.assertEqual(bad_empty.returncode, 1, bad_empty.stdout + '\n' + bad_empty.stderr)
+            self.assertIn('NATIVE PREREQUISITE FAILED: invalid ORCHESTRA_WEB_TEST_BROWSER', bad_empty.stderr)
+
+            # Directory instead of file -> fails with named prerequisite error.
+            bad_dir = _run_ci_subprocess(
+                '--native', '--shard=1', '--shards=1', f'--start-dir={pass_dir}',
+                env_overrides={
+                    'ORCHESTRA_BD_BIN': str(bd),
+                    'ORCHESTRA_WEB_TEST_BROWSER': str(tmp_path),
+                    'GITHUB_ACTIONS': 'true',
+                },
+            )
+            self.assertEqual(bad_dir.returncode, 1, bad_dir.stdout + '\n' + bad_dir.stderr)
+            self.assertIn('NATIVE PREREQUISITE FAILED: invalid ORCHESTRA_WEB_TEST_BROWSER', bad_dir.stderr)
+
+            # Non-executable file on POSIX -> fails with named prerequisite error.
+            if os.name == 'posix':
+                non_exec = tmp_path / 'not_exec_browser'
+                non_exec.write_bytes(b'#!/bin/sh\nexit 0\n')
+                non_exec.chmod(0o644)
+                bad_nx = _run_ci_subprocess(
+                    '--native', '--shard=1', '--shards=1', f'--start-dir={pass_dir}',
+                    env_overrides={
+                        'ORCHESTRA_BD_BIN': str(bd),
+                        'ORCHESTRA_WEB_TEST_BROWSER': str(non_exec),
+                        'GITHUB_ACTIONS': 'true',
+                    },
+                )
+                self.assertEqual(bad_nx.returncode, 1, bad_nx.stdout + '\n' + bad_nx.stderr)
+                self.assertIn('NATIVE PREREQUISITE FAILED: invalid ORCHESTRA_WEB_TEST_BROWSER (not executable:', bad_nx.stderr)
+                self.assertIn('::error::NATIVE PREREQUISITE FAILED: invalid ORCHESTRA_WEB_TEST_BROWSER', bad_nx.stdout)
+
+            # Valid executable browser -> preflight passes, AND missing-browser skip is no longer excused.
+            good_browser = _write_executable(tmp_path / 'fake_chromium')
+            good_run = _run_ci_subprocess(
+                '--native', '--shard=1', '--shards=1', f'--start-dir={pass_dir}',
+                env_overrides={
+                    'ORCHESTRA_BD_BIN': str(bd),
+                    'ORCHESTRA_WEB_TEST_BROWSER': str(good_browser),
+                },
+            )
+            self.assertEqual(good_run.returncode, 0, good_run.stdout + '\n' + good_run.stderr)
+            skip_with_good_browser = _run_ci_subprocess(
+                '--native', '--shard=1', '--shards=1', f'--start-dir={browser_skip_dir}',
+                env_overrides={
+                    'ORCHESTRA_BD_BIN': str(bd),
+                    'ORCHESTRA_WEB_TEST_BROWSER': str(good_browser),
+                    'GITHUB_ACTIONS': 'true',
+                },
+            )
+            self.assertEqual(skip_with_good_browser.returncode, 1, skip_with_good_browser.stdout + '\n' + skip_with_good_browser.stderr)
+            self.assertIn('unlisted_skips=1', skip_with_good_browser.stdout)
+
+            # Part (b): Second-loopback (127.0.0.2) preflight via socket creation + bind.
+            def run_main_with_socket_factory(start_dir, factory):
+                stdout_buf = io.StringIO()
+                stderr_buf = io.StringIO()
+                env = {'ORCHESTRA_BD_BIN': str(bd), 'GITHUB_ACTIONS': 'true'}
+                with mock.patch.dict(os.environ, env, clear=False), \
+                     mock.patch.object(run_ci.socket, 'socket', side_effect=factory), \
+                     contextlib.redirect_stdout(stdout_buf), \
+                     contextlib.redirect_stderr(stderr_buf):
+                    os.environ.pop('ORCHESTRA_WEB_TEST_BROWSER', None)
+                    rc = run_ci.main(['--native', '--shard=1', '--shards=1', f'--start-dir={start_dir}'])
+                return rc, stdout_buf.getvalue(), stderr_buf.getvalue()
+
+            # (b1) Socket creation EPERM -> fails loudly with named error + Actions annotation.
+            def fail_create_eperm(*_args, **_kwargs):
+                raise PermissionError(errno.EPERM, 'Operation not permitted')
+
+            rc_create, out_create, err_create = run_main_with_socket_factory(loopback_skip_dir, fail_create_eperm)
+            self.assertEqual(rc_create, 1, out_create + '\n' + err_create)
+            self.assertIn('NATIVE PREREQUISITE FAILED: second-loopback preflight socket creation failed', err_create)
+            self.assertIn('::error::NATIVE PREREQUISITE FAILED: second-loopback preflight socket creation failed', out_create)
+
+            # (b2) Socket bind EPERM -> fails loudly with named error + Actions annotation.
+            class FakeBindEpermSocket:
+                def __init__(self):
+                    self.closed = False
+
+                def bind(self, _addr):
+                    raise PermissionError(errno.EPERM, 'Operation not permitted')
+
+                def close(self):
+                    self.closed = True
+
+            rc_bind_eperm, out_bind_eperm, err_bind_eperm = run_main_with_socket_factory(
+                loopback_skip_dir, lambda *_a, **_k: FakeBindEpermSocket()
+            )
+            self.assertEqual(rc_bind_eperm, 1, out_bind_eperm + '\n' + err_bind_eperm)
+            self.assertIn('NATIVE PREREQUISITE FAILED: second-loopback preflight bind on 127.0.0.2 failed', err_bind_eperm)
+            self.assertIn('::error::NATIVE PREREQUISITE FAILED: second-loopback preflight bind on 127.0.0.2 failed', out_bind_eperm)
+
+            # (b3) Socket bind EADDRNOTAVAIL -> preflight succeeds AND keeps the second-loopback allow-list rule active.
+            addr_not_avail = getattr(errno, 'WSAEADDRNOTAVAIL', errno.EADDRNOTAVAIL)
+
+            class FakeBindAddrNotAvailSocket:
+                def bind(self, addr):
+                    assert addr == ('127.0.0.2', 0)
+                    raise OSError(addr_not_avail, 'Cannot assign requested address')
+
+                def close(self):
+                    return None
+
+            rc_unavail, out_unavail, err_unavail = run_main_with_socket_factory(
+                loopback_skip_dir, lambda *_a, **_k: FakeBindAddrNotAvailSocket()
+            )
+            self.assertEqual(rc_unavail, 0, out_unavail + '\n' + err_unavail)
+            self.assertIn('unlisted_skips=0', out_unavail)
+            self.assertIn('linux-second-loopback-unavailable:1', out_unavail)
+            self.assertNotIn('::error::', out_unavail)
+
+            # (b4) Socket bind succeeds -> 127.0.0.2 IS available, so the second-loopback skip is NOT allowed.
+            class FakeBindOkSocket:
+                def bind(self, addr):
+                    assert addr == ('127.0.0.2', 0)
+
+                def close(self):
+                    return None
+
+            rc_ok_bind, out_ok_bind, err_ok_bind = run_main_with_socket_factory(
+                loopback_skip_dir, lambda *_a, **_k: FakeBindOkSocket()
+            )
+            self.assertEqual(rc_ok_bind, 1, out_ok_bind + '\n' + err_ok_bind)
+            self.assertIn('unlisted_skips=1', out_ok_bind)
+            self.assertIn('::error::NATIVE PREREQUISITE FAILED: unlisted native skips detected (1 skipped):', out_ok_bind)
+
     def test_adding_method_in_existing_module_moves_no_group_and_colocated_empty_shard_fails(self):
-        """675-R2 & 675-R3: adding methods moves 0 groups; co-located shared-ID pairs count as 1 cluster."""
+        """675-R2 & 675-R3: static source-level real-bd weights, 0-to-1 transition stability, co-located empty shard."""
         # Verify runner docstrings explicitly state the module-set-only guarantee.
         self.assertIn('only when the module set', run_ci.__doc__)
         self.assertIn('adding a test method inside an', run_ci.assign_shards.__doc__)
 
-        # Repository-scale invariant: every discovered module's weight depends only on has_real_bd,
-        # never on per-module case_count, bd_cases, or bd_classes.
+        # Repository-scale invariant (675-R3): static source-level has_real_bd matches the exact
+        # set of repository modules containing real-bd classes, and every group's weight depends
+        # solely on that static source marker (never on discovered case counts or test methods).
         groups_before, _ = run_ci.discover_module_groups(TESTS_DIR, fail_on_load_error=True)
+        discovered_real_bd = {group['name'] for group in groups_before if group['bd_classes'] > 0}
+        static_real_bd = {group['name'] for group in groups_before if group['has_real_bd']}
+        self.assertEqual(
+            static_real_bd,
+            discovered_real_bd,
+            f'static source marker disagrees with discovered real-bd modules: '
+            f'missing={sorted(discovered_real_bd - static_real_bd)} '
+            f'extra={sorted(static_real_bd - discovered_real_bd)}',
+        )
         for group in groups_before:
             expected_weight = run_ci.REAL_BD_MODULE_WEIGHT if group['has_real_bd'] else run_ci.UNIT_MODULE_WEIGHT
             self.assertEqual(
                 group['weight'],
                 expected_weight,
-                f"group {group['name']} weight {group['weight']} must depend only on has_real_bd",
+                f"group {group['name']} weight {group['weight']} must depend only on static source marker",
             )
 
-        # End-to-end discovery + sharding pin: adding a method inside an existing unit module OR
-        # inside an existing real-bd module moves NO group across shards.
-        with tempfile.TemporaryDirectory(prefix='native-ci-r3-stable-') as tmp:
-            suite_dir = Path(tmp) / 'suite'
+        # Codexrev's R3 zero-to-one transition pin (codexrev-r2/stability.py):
+        # Given an existing 0-method real-bd fixture class (_await_server) in a module, the static
+        # source marker already classifies it as real-bd (weight 100), so adding its first test
+        # method (0->1) or removing it (1->0) moves 0 groups.
+        probe_weights = (
+            'import json, sys\n'
+            f'sys.path.insert(0, {str(TESTS_DIR)!r})\n'
+            'import run_ci\n'
+            'groups, _ = run_ci.discover_module_groups(sys.argv[1], fail_on_load_error=True)\n'
+            'shards = run_ci.assign_shards(groups, int(sys.argv[2]))\n'
+            'print(json.dumps([[[g["name"], g["weight"]] for g in s] for s in shards]))\n'
+        )
+
+        with tempfile.TemporaryDirectory(prefix='native-ci-r3-zero-to-one-') as tmp:
+            suite_dir = Path(tmp) / 'stability'
             suite_dir.mkdir()
-            for idx in range(6):
+            for idx in range(8):
                 (suite_dir / f'test_u{idx}.py').write_text(
                     f'import unittest\nclass U{idx}(unittest.TestCase):\n    def test_a(self): pass\n',
                     encoding='utf-8',
                 )
-            for idx in range(4):
-                (suite_dir / f'test_bd{idx}.py').write_text(
-                    f'import unittest\n'
-                    f'class Bd{idx}(unittest.TestCase):\n'
-                    f'    @classmethod\n'
-                    f'    def _await_server(cls): pass\n'
-                    f'    def test_a(self): pass\n',
-                    encoding='utf-8',
-                )
 
-            probe_dir = (
-                'import json, sys\n'
-                f'sys.path.insert(0, {str(TESTS_DIR)!r})\n'
-                'import run_ci\n'
-                'groups, _ = run_ci.discover_module_groups(sys.argv[1], fail_on_load_error=True)\n'
-                'shards = run_ci.assign_shards(groups, int(sys.argv[2]))\n'
-                'print(json.dumps([[g["name"] for g in s] for s in shards]))\n'
-            )
-
-            def layout_of(shard_count):
+            def layout_weights(target_dir, shard_count):
                 proc = subprocess.run(
-                    [sys.executable, '-X', 'utf8', '-c', probe_dir, str(suite_dir), str(shard_count)],
+                    [sys.executable, '-B', '-X', 'utf8', '-c', probe_weights, str(target_dir), str(shard_count)],
                     cwd=str(ROOT), capture_output=True, text=True, encoding='utf-8', check=True, timeout=60,
                 )
                 return json.loads(proc.stdout)
 
-            base_layout = layout_of(3)
-            # Pick a unit module NOT on shard 1 so any weight increase would pull it into shard 1.
-            unit_target_name = next(name for name in base_layout[2] if name.startswith('test_u'))
-            unit_target = suite_dir / f'{unit_target_name}.py'
-            unit_orig = unit_target.read_text(encoding='utf-8')
-            unit_target.write_text(
+            first = layout_weights(suite_dir, 3)
+            target_name = first[-1][0][0]
+            target_path = suite_dir / f'{target_name}.py'
+            with target_path.open('a', encoding='utf-8') as handle:
+                handle.write('class NativeFixture(unittest.TestCase):\n    def _await_server(self): pass\n')
+            before = layout_weights(suite_dir, 3)
+            before_flat = {name: (shard_i, w) for shard_i, sh in enumerate(before, 1) for name, w in sh}
+            self.assertEqual(
+                before_flat[target_name][1],
+                run_ci.REAL_BD_MODULE_WEIGHT,
+                'static source marker must already assign real-bd weight to a 0-method real-bd fixture class',
+            )
+
+            before_text = target_path.read_text(encoding='utf-8')
+            with target_path.open('a', encoding='utf-8') as handle:
+                handle.write('    def test_new(self): pass\n')
+            after = layout_weights(suite_dir, 3)
+            self.assertEqual(after, before, '0-to-1 method transition on real-bd fixture class must move 0 groups')
+
+            # Removing that method (1->0 transition) also moves 0 groups.
+            target_path.write_text(before_text, encoding='utf-8')
+            self.assertEqual(
+                layout_weights(suite_dir, 3),
+                before,
+                '1-to-0 method removal on real-bd fixture class must move 0 groups',
+            )
+
+            # Adding test methods inside an existing unit module (shard 3) also moves 0 groups.
+            unit_name = next(name for name, w in before[2] if w == run_ci.UNIT_MODULE_WEIGHT)
+            unit_path = suite_dir / f'{unit_name}.py'
+            unit_orig = unit_path.read_text(encoding='utf-8')
+            unit_path.write_text(
                 unit_orig + '    def test_added_one(self): pass\n    def test_added_two(self): pass\n',
                 encoding='utf-8',
             )
             self.assertEqual(
-                layout_of(3),
-                base_layout,
-                'adding methods inside an existing unit module must move no group',
+                layout_weights(suite_dir, 3),
+                before,
+                'adding methods inside an existing unit module must move 0 groups',
             )
-            unit_target.write_text(unit_orig, encoding='utf-8')
+            unit_path.write_text(unit_orig, encoding='utf-8')
 
-            # Pick a real-bd module NOT on shard 1 so any bd_cases weight increase would pull it to shard 1.
-            bd_target_name = next(name for name in base_layout[2] if name.startswith('test_bd'))
-            bd_target = suite_dir / f'{bd_target_name}.py'
+            # Subclassing a static real-bd base (e.g. RealStackTests) also keeps weight=100 across 0->1->2.
+            subclass_dir = Path(tmp) / 'subclass_stability'
+            subclass_dir.mkdir()
+            for idx in range(6):
+                (subclass_dir / f'test_u{idx}.py').write_text(
+                    f'import unittest\nclass U{idx}(unittest.TestCase):\n    def test_a(self): pass\n',
+                    encoding='utf-8',
+                )
+            for idx in range(4):
+                (subclass_dir / f'test_bd{idx}.py').write_text(
+                    f'import unittest\n'
+                    f'class RealStackTests(unittest.TestCase): pass\n'
+                    f'class Base{idx}(unittest.TestCase):\n'
+                    f'    def test_unit(self): pass\n'
+                    f'class Sub{idx}(RealStackTests):\n'
+                    f'    pass\n',
+                    encoding='utf-8',
+                )
+            sub_before = layout_weights(subclass_dir, 3)
+            bd_target_name = next(name for name, w in sub_before[2] if w == run_ci.REAL_BD_MODULE_WEIGHT)
+            bd_target = subclass_dir / f'{bd_target_name}.py'
             bd_orig = bd_target.read_text(encoding='utf-8')
+            bd_target.write_text(bd_orig + '    def test_first_bd(self): pass\n', encoding='utf-8')
+            self.assertEqual(
+                layout_weights(subclass_dir, 3),
+                sub_before,
+                '0-to-1 method transition inside a real-bd subclass module must move 0 groups',
+            )
             bd_target.write_text(
-                bd_orig + '    def test_added_bd_one(self): pass\n',
+                bd_orig + '    def test_first_bd(self): pass\n    def test_second_bd(self): pass\n',
                 encoding='utf-8',
             )
             self.assertEqual(
-                layout_of(3),
-                base_layout,
-                'adding a method inside an existing real-bd module must move no group',
+                layout_weights(subclass_dir, 3),
+                sub_before,
+                'adding methods inside an existing real-bd subclass module must move 0 groups',
             )
             bd_target.write_text(bd_orig, encoding='utf-8')
 
