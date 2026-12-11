@@ -35,6 +35,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+import unittest.case
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SHIM_DIR = REPO_ROOT / 'tools' / 'clock_shift'
@@ -252,13 +253,15 @@ def _terminate_process_tree(proc, grace_seconds=5.0):
             pass
 
 
-def _canonical_result_test_id(test):
-    owner = getattr(test, 'test_case', None)
-    if owner is not None and hasattr(owner, 'id'):
-        return owner.id()
+def _own_result_test_id(test):
     if hasattr(test, 'id'):
         return test.id()
     return str(test)
+
+
+def _is_unittest_subtest(test):
+    subtest_cls = getattr(unittest.case, '_SubTest', None)
+    return subtest_cls is not None and isinstance(test, subtest_cls)
 
 
 class _StructuredTestResult(unittest.TextTestResult):
@@ -275,38 +278,39 @@ class _StructuredTestResult(unittest.TextTestResult):
 
     def startTest(self, test):
         super(_StructuredTestResult, self).startTest(test)
-        self.started_ids.add(_canonical_result_test_id(test))
+        self.started_ids.add(_own_result_test_id(test))
 
     def addSuccess(self, test):
         super(_StructuredTestResult, self).addSuccess(test)
-        self.succeeded_ids.add(_canonical_result_test_id(test))
+        self.succeeded_ids.add(_own_result_test_id(test))
 
     def addError(self, test, err):
         super(_StructuredTestResult, self).addError(test, err)
-        self.failed_ids.add(_canonical_result_test_id(test))
+        self.failed_ids.add(_own_result_test_id(test))
 
     def addFailure(self, test, err):
         super(_StructuredTestResult, self).addFailure(test, err)
-        self.failed_ids.add(_canonical_result_test_id(test))
+        self.failed_ids.add(_own_result_test_id(test))
 
     def addUnexpectedSuccess(self, test):
         super(_StructuredTestResult, self).addUnexpectedSuccess(test)
-        self.failed_ids.add(_canonical_result_test_id(test))
+        self.failed_ids.add(_own_result_test_id(test))
 
     def addSkip(self, test, reason):
         super(_StructuredTestResult, self).addSkip(test, reason)
-        if getattr(test, 'test_case', None) is not None:
-            self.subtest_skipped_ids.add(_canonical_result_test_id(test))
+        if _is_unittest_subtest(test):
+            self.subtest_skipped_ids.add(_own_result_test_id(test.test_case))
         else:
-            self.skipped_ids.add(_canonical_result_test_id(test))
+            self.skipped_ids.add(_own_result_test_id(test))
 
     def addExpectedFailure(self, test, err):
         super(_StructuredTestResult, self).addExpectedFailure(test, err)
-        self.expected_failure_ids.add(_canonical_result_test_id(test))
+        self.expected_failure_ids.add(_own_result_test_id(test))
 
     def addSubTest(self, test, subtest, err):
         super(_StructuredTestResult, self).addSubTest(test, subtest, err)
-        owner_id = _canonical_result_test_id(test)
+        owner = test.test_case if _is_unittest_subtest(test) else test
+        owner_id = _own_result_test_id(owner)
         if err is not None:
             exc_type = err[0] if isinstance(err, tuple) and err else None
             if isinstance(exc_type, type) and issubclass(exc_type, unittest.SkipTest):
@@ -339,7 +343,9 @@ def _run_module_child(result_path, module):
         - res.subtest_skipped_ids
         - res.expected_failure_ids
     )
+    writer_pid = os.getpid()
     payload = {
+        'writer_pid': writer_pid,
         'suite_completed': True,
         'was_successful': bool(res.wasSuccessful()),
         'tests_run': int(res.testsRun),
@@ -350,7 +356,7 @@ def _run_module_child(result_path, module):
         'subtest_skipped': sorted(res.subtest_skipped_ids),
         'expected_failures': sorted(res.expected_failure_ids),
     }
-    tmp_path = result_path + '.tmp'
+    tmp_path = '%s.%d.tmp' % (result_path, writer_pid)
     with open(tmp_path, 'w', encoding='utf-8') as handle:
         json.dump(payload, handle, sort_keys=True)
         handle.flush()
@@ -380,6 +386,8 @@ def run_module_once(module, env, timeout_seconds, python_flags=None, cwd=None):
     started = time.monotonic()
     timed_out = False
     structured = None
+    writer_pid = None
+    writer_pid_mismatch = False
     try:
         proc = subprocess.Popen(cmd, **popen_kwargs)
         try:
@@ -396,7 +404,15 @@ def run_module_once(module, env, timeout_seconds, python_flags=None, cwd=None):
                 with open(result_path, 'r', encoding='utf-8') as handle:
                     data = json.load(handle)
                 if isinstance(data, dict) and data.get('suite_completed') is True:
-                    structured = data
+                    raw_pid = data.get('writer_pid')
+                    if isinstance(raw_pid, int) and not isinstance(raw_pid, bool):
+                        writer_pid = raw_pid
+                        if raw_pid == proc.pid:
+                            structured = data
+                        else:
+                            writer_pid_mismatch = True
+                    else:
+                        writer_pid_mismatch = True
             except Exception:
                 structured = None
     finally:
@@ -407,6 +423,8 @@ def run_module_once(module, env, timeout_seconds, python_flags=None, cwd=None):
     stderr_text = err_bytes.decode('utf-8', errors='replace') if err_bytes else ''
     combined = (stdout_text + '\n' + stderr_text) if stdout_text else stderr_text
     if structured is not None:
+        raw_was_successful = structured.get('was_successful')
+        was_successful = raw_was_successful if isinstance(raw_was_successful, bool) else None
         suite_completed = True
         ran_tests = int(structured.get('tests_run', 0))
         ran_summary = True
@@ -415,7 +433,16 @@ def run_module_once(module, env, timeout_seconds, python_flags=None, cwd=None):
         subtest_skipped = list(structured.get('subtest_skipped', []))
         started_tests = list(structured.get('started', []))
         succeeded = list(structured.get('succeeded', []))
+        if was_successful is None:
+            exit_contradicts_result = True
+        else:
+            expected_rc = 0 if was_successful else 1
+            exit_contradicts_result = (
+                proc.returncode != expected_rc
+                or (was_successful and bool(failures))
+            )
     else:
+        was_successful = None
         suite_completed = False
         ran_tests = 0
         ran_summary = False
@@ -424,8 +451,11 @@ def run_module_once(module, env, timeout_seconds, python_flags=None, cwd=None):
         subtest_skipped = []
         started_tests = []
         succeeded = []
+        exit_contradicts_result = False
     return {
         'pid': proc.pid,
+        'writer_pid': writer_pid,
+        'writer_pid_mismatch': writer_pid_mismatch,
         'returncode': proc.returncode,
         'timed_out': timed_out,
         'elapsed_seconds': round(elapsed, 3),
@@ -433,6 +463,8 @@ def run_module_once(module, env, timeout_seconds, python_flags=None, cwd=None):
         'stderr': stderr_text,
         'combined': combined,
         'suite_completed': suite_completed,
+        'was_successful': was_successful,
+        'exit_contradicts_result': exit_contradicts_result,
         'ran_tests': ran_tests,
         'ran_summary': ran_summary,
         'failures': failures,
@@ -620,9 +652,8 @@ def _validate_target_module(module_name, search_paths):
     parts = module_name.split('.')
     current_paths = [p for p in search_paths if p]
     spec = None
-    for idx in range(len(parts)):
-        prefix = '.'.join(parts[:idx + 1])
-        spec = importlib.machinery.PathFinder.find_spec(prefix, current_paths)
+    for idx, part in enumerate(parts):
+        spec = importlib.machinery.PathFinder.find_spec(part, current_paths)
         if spec is None:
             raise ConfigError('test module not found: %s' % module_name)
         origin_part = getattr(spec, 'origin', None)
@@ -685,22 +716,46 @@ def _effective_failures(run_result, module):
 
 def _has_affirmative_success(run_result, tid, module):
     """Return True only when the direct runner completed and recorded terminal SUCCESS for tid."""
-    if not run_result.get('suite_completed'):
+    if not run_result.get('suite_completed') or run_result.get('exit_contradicts_result'):
         return False
     process_error_id = '%s.<process_error>' % module
     succeeded = set(run_result.get('succeeded', ()))
     failures = set(run_result.get('failures', ()))
     if tid == process_error_id:
-        return run_result['returncode'] == 0 and run_result['ran_tests'] > 0 and not failures
+        return False
     if tid.startswith('setUpClass (') or tid.startswith('tearDownClass ('):
         if tid in failures:
             return False
         qual = tid.split('(', 1)[1].rstrip(')')
         return any(s.startswith(qual + '.') for s in succeeded)
-    if (tid.startswith('setUpModule (') or tid.startswith('tearDownModule (')
-            or tid.startswith('unittest.loader._FailedTest.')):
-        return run_result['returncode'] == 0 and run_result['ran_tests'] > 0 and not failures
+    if tid.startswith('setUpModule (') or tid.startswith('tearDownModule ('):
+        if tid in failures or failures or run_result['returncode'] != 0:
+            return False
+        qual = tid.split('(', 1)[1].rstrip(')')
+        return any(s.startswith(qual + '.') for s in succeeded)
+    if tid.startswith('unittest.loader._FailedTest.'):
+        if tid in failures or failures or run_result['returncode'] != 0:
+            return False
+        return bool(succeeded)
     return tid in succeeded and tid not in failures
+
+
+def _stage_integrity_error(stage_name, run_res):
+    """Return diagnostic string if a stage's writer PID or exit code contradicts its result."""
+    if run_res.get('writer_pid_mismatch'):
+        return '%s result writer pid %s != launched child pid %s' % (
+            stage_name, run_res.get('writer_pid'), run_res.get('pid')
+        )
+    if run_res.get('exit_contradicts_result'):
+        expected_rc = 0 if run_res.get('was_successful') is True else 1
+        return '%s exit code %s contradicts structured unittest outcome (was_successful=%s, expected_rc=%s, failures=%d)' % (
+            stage_name,
+            run_res.get('returncode'),
+            run_res.get('was_successful'),
+            expected_rc,
+            len(run_res.get('failures', ())),
+        )
+    return ''
 
 
 def run_guarded_module(module, days, module_timeout, deadline, allowlist, repo_root, shim_dir,
@@ -751,6 +806,7 @@ def run_guarded_module(module, days, module_timeout, deadline, allowlist, repo_r
                 'elapsed_seconds': res['elapsed_seconds'],
                 'timed_out': res['timed_out'],
                 'suite_completed': res['suite_completed'],
+                'was_successful': res['was_successful'],
                 'ran_tests': res['ran_tests'],
                 'ran_summary': res['ran_summary'],
                 'failures': res['failures'],
@@ -776,6 +832,7 @@ def run_guarded_module(module, days, module_timeout, deadline, allowlist, repo_r
             'elapsed_seconds': res['elapsed_seconds'],
             'timed_out': res['timed_out'],
             'suite_completed': res['suite_completed'],
+            'was_successful': res['was_successful'],
             'ran_tests': res['ran_tests'],
             'ran_summary': res['ran_summary'],
             'failures': res['failures'],
@@ -800,6 +857,11 @@ def run_guarded_module(module, days, module_timeout, deadline, allowlist, repo_r
     if not proof_ok:
         record['status'] = 'SHIM_NOT_ACTIVE'
         record['detail'] = err
+        return record
+    s1_integrity_err = _stage_integrity_error('S1', s1)
+    if s1_integrity_err:
+        record['status'] = 'CONFIRMATION_FAILED'
+        record['detail'] = s1_integrity_err
         return record
 
     def _check_allowlist_staleness(confirmed_set, skipped_set):
@@ -829,7 +891,7 @@ def run_guarded_module(module, days, module_timeout, deadline, allowlist, repo_r
         return stale, None, ''
 
     # S1 succeeded
-    if s1['returncode'] == 0 and s1['suite_completed']:
+    if s1['returncode'] == 0 and s1['suite_completed'] and s1['was_successful'] is True:
         stale, stale_status, stale_detail = _check_allowlist_staleness(set(), set(s1['skipped']))
         if stale_status:
             record['status'] = stale_status
@@ -850,7 +912,12 @@ def run_guarded_module(module, days, module_timeout, deadline, allowlist, repo_r
                 record['status'] = 'TIMEOUT'
                 record['detail'] = 'U1 ' + u_err
                 return record
-            if u1['returncode'] != 0 or not u1['suite_completed']:
+            u1_integrity_err = _stage_integrity_error('U1', u1)
+            if u1_integrity_err:
+                record['status'] = 'CONFIRMATION_FAILED'
+                record['detail'] = u1_integrity_err
+                return record
+            if u1['returncode'] != 0 or not u1['suite_completed'] or u1['was_successful'] is not True:
                 record['status'] = 'PREEXISTING_FAILURE'
                 record['preexisting_failures'] = sorted(_effective_failures(u1, module))
                 record['detail'] = 'failed unshifted under --verify-unshifted'
@@ -868,6 +935,11 @@ def run_guarded_module(module, days, module_timeout, deadline, allowlist, repo_r
     if u1['timed_out']:
         record['status'] = 'TIMEOUT'
         record['detail'] = 'U1 ' + u_err
+        return record
+    u1_integrity_err = _stage_integrity_error('U1', u1)
+    if u1_integrity_err:
+        record['status'] = 'CONFIRMATION_FAILED'
+        record['detail'] = u1_integrity_err
         return record
 
     f_u1 = _effective_failures(u1, module)
@@ -897,7 +969,6 @@ def run_guarded_module(module, days, module_timeout, deadline, allowlist, repo_r
     shift_only = remaining_s1
 
     # Step 3: S2..S(1+confirm_runs) shifted confirmation
-    process_error_id = '%s.<process_error>' % module
     confirmed = set(shift_only)
     all_pids = set(pids)
     skipped_in_shifted = set(s1['skipped'])
@@ -918,14 +989,15 @@ def run_guarded_module(module, days, module_timeout, deadline, allowlist, repo_r
             return record
         all_pids.update(si_pids)
         skipped_in_shifted.update(si['skipped'])
+        si_integrity_err = _stage_integrity_error(stage_name, si)
+        if si_integrity_err:
+            record['activated_pids'] = sorted(all_pids)
+            record['status'] = 'CONFIRMATION_FAILED'
+            record['detail'] = si_integrity_err
+            return record
         f_si = _effective_failures(si, module)
 
         if not si['suite_completed']:
-            # Only treat an un-completed run as confirming when S1 itself was an import/process crash
-            # and S2 crashed the exact same way without completing unittest.
-            if shift_only == {process_error_id} and si['returncode'] != 0 and not si['failures']:
-                confirmed &= f_si
-                continue
             record['activated_pids'] = sorted(all_pids)
             record['status'] = 'CONFIRMATION_FAILED'
             record['detail'] = '%s incomplete (returncode=%s, ran_tests=%d); unconfirmed=%s' % (
@@ -942,7 +1014,7 @@ def run_guarded_module(module, days, module_timeout, deadline, allowlist, repo_r
             return record
 
         missing_completion = []
-        for tid in sorted(confirmed):
+        for tid in sorted(shift_only):
             if tid in f_si:
                 continue
             if not _has_affirmative_success(si, tid, module):

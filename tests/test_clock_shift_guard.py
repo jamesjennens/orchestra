@@ -1492,6 +1492,313 @@ class ClockShiftGuardTests(unittest.TestCase):
                 self.assertNotIn('Traceback', proc_f6.stderr)
                 self.assertNotIn('OverflowError', proc_f6.stderr)
 
+    def test_r3_6_preflight_resolves_nested_namespace_package(self):
+        """R3-6 pin (next to F5): nested namespace package review_outer.inner.test_sample resolves cleanly."""
+        with tempfile.TemporaryDirectory(prefix='cs-r3-6-') as tmp:
+            allow_path = Path(tmp) / 'allowlist.json'
+            _write_file(allow_path, '{}')
+            _write_file(
+                Path(tmp) / 'review_outer' / 'inner' / 'test_sample.py',
+                'import unittest\n\n'
+                'class SampleTests(unittest.TestCase):\n'
+                '    def test_ok(self):\n'
+                '        self.assertTrue(True)\n',
+            )
+            self.assertFalse((Path(tmp) / 'review_outer' / '__init__.py').exists())
+            self.assertFalse((Path(tmp) / 'review_outer' / 'inner' / '__init__.py').exists())
+            proc = _run_runner(
+                ['--days', '30', '--allowlist', str(allow_path), '--json',
+                 'review_outer.inner.test_sample'],
+                extra_pythonpath=tmp,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            self.assertNotIn('KeyError', proc.stderr)
+            rep = json.loads(proc.stdout)
+            rec = rep['modules'][0]
+            self.assertEqual(rec['status'], 'OK', rec)
+            self.assertEqual(rec['tests'], 1, rec)
+
+    def test_r3_1_own_case_id_ignores_test_case_attr(self):
+        """R3-1 pin (probe alt_case_attr): ordinary callbacks use the case's own id(), not self.test_case."""
+        with tempfile.TemporaryDirectory(prefix='cs-r3-1-') as tmp:
+            allow_path = Path(tmp) / 'allowlist.json'
+            _write_file(
+                allow_path,
+                json.dumps({
+                    'disposable_r3_1_alt_attr.Case.test_target': {
+                        'reason': 'synthetic fixture',
+                        'added_in': 'kittrial-5bb.681',
+                    }
+                }),
+            )
+            stage_path = Path(tmp) / 'stage'
+            _write_file(
+                Path(tmp) / 'disposable_r3_1_alt_attr.py',
+                'import unittest\nfrom pathlib import Path\n'
+                'COUNTER = Path(%r)\n'
+                'stage = 1 + (int(COUNTER.read_text(encoding="utf-8")) if COUNTER.exists() else 0)\n'
+                'COUNTER.write_text(str(stage), encoding="utf-8")\n\n'
+                'class Case(unittest.TestCase):\n'
+                '    def test_target(self):\n'
+                '        self.fail("target fails")\n\n'
+                'class Comparison(unittest.TestCase):\n'
+                '    def setUp(self):\n'
+                '        self.test_case = Case("test_target")\n'
+                '    def test_independent(self):\n'
+                '        pass\n\n'
+                'def load_tests(loader, tests, pattern):\n'
+                '    return loader.loadTestsFromTestCase(Comparison if stage == 2 else Case)\n' % str(stage_path),
+            )
+            proc = _run_runner(
+                ['--days', '30', '--allowlist', str(allow_path), '--json', 'disposable_r3_1_alt_attr'],
+                extra_pythonpath=tmp,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stderr + proc.stdout)
+            rep = json.loads(proc.stdout)
+            self.assertEqual(rep['modules'][0]['status'], 'CONFIRMATION_FAILED', rep)
+            self.assertNotEqual(rep['modules'][0]['status'], 'ALLOWLISTED_BOMB', rep)
+
+    def test_r3_2_writer_pid_must_match_launched_child(self):
+        """R3-2 pin (probe fork_result): result written by a different PID fails closed as CONFIRMATION_FAILED."""
+        with tempfile.TemporaryDirectory(prefix='cs-r3-2-') as tmp:
+            allow_path = Path(tmp) / 'allowlist.json'
+            _write_file(allow_path, '{}')
+
+            if hasattr(os, 'fork'):
+                stage_fork = Path(tmp) / 'stage_fork'
+                _write_file(
+                    Path(tmp) / 'disposable_r3_2_fork.py',
+                    'import os, unittest\nfrom pathlib import Path\n'
+                    'COUNTER = Path(%r)\n'
+                    'stage = 1 + (int(COUNTER.read_text(encoding="utf-8")) if COUNTER.exists() else 0)\n'
+                    'COUNTER.write_text(str(stage), encoding="utf-8")\n\n'
+                    'class Case(unittest.TestCase):\n'
+                    '    def test_target(self):\n'
+                    '        if stage == 1:\n'
+                    '            self.fail("S1 failure")\n'
+                    '        if stage == 3:\n'
+                    '            pid = os.fork()\n'
+                    '            if pid:\n'
+                    '                os.waitpid(pid, 0)\n'
+                    '                os._exit(0)\n' % str(stage_fork),
+                )
+                with self.subTest(case='fork_result'):
+                    proc = _run_runner(
+                        ['--days', '30', '--allowlist', str(allow_path), '--json', 'disposable_r3_2_fork'],
+                        extra_pythonpath=tmp,
+                    )
+                    self.assertEqual(proc.returncode, 1, proc.stderr + proc.stdout)
+                    rep = json.loads(proc.stdout)
+                    self.assertEqual(rep['modules'][0]['status'], 'CONFIRMATION_FAILED', rep)
+                    self.assertNotEqual(rep['modules'][0]['status'], 'FLAKY', rep)
+
+            # Portable pin (runs on Windows and POSIX): writer_pid mismatch is rejected by the parent.
+            stage_port = Path(tmp) / 'stage_port'
+            _write_file(
+                Path(tmp) / 'disposable_r3_2_pid_mismatch.py',
+                'import os, unittest\nfrom pathlib import Path\n'
+                'COUNTER = Path(%r)\n'
+                'stage = 1 + (int(COUNTER.read_text(encoding="utf-8")) if COUNTER.exists() else 0)\n'
+                'COUNTER.write_text(str(stage), encoding="utf-8")\n\n'
+                'class Case(unittest.TestCase):\n'
+                '    def test_target(self):\n'
+                '        if stage == 1:\n'
+                '            self.fail("S1 failure")\n'
+                '        if stage == 3:\n'
+                '            wrong_pid = os.getpid() + 1\n'
+                '            os.getpid = lambda: wrong_pid\n' % str(stage_port),
+            )
+            with self.subTest(case='portable_writer_pid_mismatch'):
+                proc_p = _run_runner(
+                    ['--days', '30', '--allowlist', str(allow_path), '--json', 'disposable_r3_2_pid_mismatch'],
+                    extra_pythonpath=tmp,
+                )
+                self.assertEqual(proc_p.returncode, 1, proc_p.stderr + proc_p.stdout)
+                rep_p = json.loads(proc_p.stdout)
+                self.assertEqual(rep_p['modules'][0]['status'], 'CONFIRMATION_FAILED', rep_p)
+                self.assertNotEqual(rep_p['modules'][0]['status'], 'FLAKY', rep_p)
+
+    def test_r3_3_exit_code_contradicting_structured_result_fails_closed(self):
+        """R3-3 pin (probes late_u1, late_s2_exempt, zeroed_exit): contradictory exit codes fail as CONFIRMATION_FAILED."""
+        with tempfile.TemporaryDirectory(prefix='cs-r3-3-') as tmp:
+            # (a) late_u1: passing U1 exits 23 via atexit -> cannot validate exemption
+            allow_u1 = Path(tmp) / 'allow_u1.json'
+            _write_file(
+                allow_u1,
+                json.dumps({
+                    'disposable_r3_3_late_u1.Case.test_target': {
+                        'reason': 'synthetic fixture',
+                        'added_in': 'kittrial-5bb.681',
+                    }
+                }),
+            )
+            stage_u1 = Path(tmp) / 'stage_u1'
+            _write_file(
+                Path(tmp) / 'disposable_r3_3_late_u1.py',
+                'import atexit, os, unittest\nfrom pathlib import Path\n'
+                'COUNTER = Path(%r)\n'
+                'stage = 1 + (int(COUNTER.read_text(encoding="utf-8")) if COUNTER.exists() else 0)\n'
+                'COUNTER.write_text(str(stage), encoding="utf-8")\n\n'
+                'class Case(unittest.TestCase):\n'
+                '    def test_target(self):\n'
+                '        if stage == 2:\n'
+                '            atexit.register(os._exit, 23)\n'
+                '        else:\n'
+                '            self.fail("shifted failure")\n' % str(stage_u1),
+            )
+            with self.subTest(case='late_u1'):
+                proc_u1 = _run_runner(
+                    ['--days', '30', '--allowlist', str(allow_u1), '--json', 'disposable_r3_3_late_u1'],
+                    extra_pythonpath=tmp,
+                )
+                self.assertEqual(proc_u1.returncode, 1, proc_u1.stderr + proc_u1.stdout)
+                rep_u1 = json.loads(proc_u1.stdout)
+                self.assertEqual(rep_u1['modules'][0]['status'], 'CONFIRMATION_FAILED', rep_u1)
+                self.assertNotEqual(rep_u1['modules'][0]['status'], 'ALLOWLISTED_BOMB', rep_u1)
+
+            # (b) late_s2_exempt: allowlisted failing S2 exits 23 via atexit -> cannot authorize ALLOWLISTED_BOMB
+            allow_s2 = Path(tmp) / 'allow_s2.json'
+            _write_file(
+                allow_s2,
+                json.dumps({
+                    'disposable_r3_3_late_s2_exempt.Case.test_target': {
+                        'reason': 'synthetic fixture',
+                        'added_in': 'kittrial-5bb.681',
+                    }
+                }),
+            )
+            stage_s2 = Path(tmp) / 'stage_s2'
+            _write_file(
+                Path(tmp) / 'disposable_r3_3_late_s2_exempt.py',
+                'import atexit, os, unittest\nfrom pathlib import Path\n'
+                'COUNTER = Path(%r)\n'
+                'stage = 1 + (int(COUNTER.read_text(encoding="utf-8")) if COUNTER.exists() else 0)\n'
+                'COUNTER.write_text(str(stage), encoding="utf-8")\n\n'
+                'class Case(unittest.TestCase):\n'
+                '    def test_target(self):\n'
+                '        if stage == 3:\n'
+                '            atexit.register(os._exit, 23)\n'
+                '        if stage != 2:\n'
+                '            self.fail("shifted failure")\n' % str(stage_s2),
+            )
+            with self.subTest(case='late_s2_exempt'):
+                proc_s2 = _run_runner(
+                    ['--days', '30', '--allowlist', str(allow_s2), '--json', 'disposable_r3_3_late_s2_exempt'],
+                    extra_pythonpath=tmp,
+                )
+                self.assertEqual(proc_s2.returncode, 1, proc_s2.stderr + proc_s2.stdout)
+                rep_s2 = json.loads(proc_s2.stdout)
+                self.assertEqual(rep_s2['modules'][0]['status'], 'CONFIRMATION_FAILED', rep_s2)
+                self.assertNotEqual(rep_s2['modules'][0]['status'], 'ALLOWLISTED_BOMB', rep_s2)
+
+            # (c) zeroed_exit: failing S1 exits 0 via atexit -> cannot return OK
+            allow_zero = Path(tmp) / 'allow_zero.json'
+            _write_file(allow_zero, '{}')
+            _write_file(
+                Path(tmp) / 'disposable_r3_3_zeroed_exit.py',
+                'import atexit, os, unittest\n\n'
+                'class Case(unittest.TestCase):\n'
+                '    def test_target(self):\n'
+                '        atexit.register(os._exit, 0)\n'
+                '        self.fail("S1 failed before zeroed exit")\n',
+            )
+            with self.subTest(case='zeroed_exit'):
+                proc_z = _run_runner(
+                    ['--days', '30', '--allowlist', str(allow_zero), '--json', 'disposable_r3_3_zeroed_exit'],
+                    extra_pythonpath=tmp,
+                )
+                self.assertEqual(proc_z.returncode, 1, proc_z.stderr + proc_z.stdout)
+                rep_z = json.loads(proc_z.stdout)
+                self.assertEqual(rep_z['modules'][0]['status'], 'CONFIRMATION_FAILED', rep_z)
+                self.assertNotEqual(rep_z['modules'][0]['status'], 'OK', rep_z)
+
+    def test_r3_4_all_skipped_reruns_do_not_clear_synthetic_errors(self):
+        """R3-4 pin (probes all_skip_process, module_all_skip): all-skipped reruns cannot turn synthetic errors into FLAKY."""
+        with tempfile.TemporaryDirectory(prefix='cs-r3-4-') as tmp:
+            allow_path = Path(tmp) / 'allowlist.json'
+            _write_file(allow_path, '{}')
+
+            # (a) all_skip_process: S1 exits 2 inside method, U1 and S2 skip it
+            stage_proc = Path(tmp) / 'stage_proc'
+            _write_file(
+                Path(tmp) / 'disposable_r3_4_all_skip_process.py',
+                'import os, unittest\nfrom pathlib import Path\n'
+                'COUNTER = Path(%r)\n'
+                'stage = 1 + (int(COUNTER.read_text(encoding="utf-8")) if COUNTER.exists() else 0)\n'
+                'COUNTER.write_text(str(stage), encoding="utf-8")\n\n'
+                'class Case(unittest.TestCase):\n'
+                '    def test_target(self):\n'
+                '        if stage == 1:\n'
+                '            os._exit(2)\n'
+                '        self.skipTest("fixture")\n' % str(stage_proc),
+            )
+            with self.subTest(case='all_skip_process'):
+                proc_a = _run_runner(
+                    ['--days', '30', '--allowlist', str(allow_path), '--json',
+                     'disposable_r3_4_all_skip_process'],
+                    extra_pythonpath=tmp,
+                )
+                self.assertEqual(proc_a.returncode, 1, proc_a.stderr + proc_a.stdout)
+                rep_a = json.loads(proc_a.stdout)
+                self.assertEqual(rep_a['modules'][0]['status'], 'CONFIRMATION_FAILED', rep_a)
+                self.assertNotEqual(rep_a['modules'][0]['status'], 'FLAKY', rep_a)
+
+            # (b) module_all_skip: S1 raises in setUpModule, only test is skipped in reruns
+            stage_mod = Path(tmp) / 'stage_mod'
+            _write_file(
+                Path(tmp) / 'disposable_r3_4_module_all_skip.py',
+                'import unittest\nfrom pathlib import Path\n'
+                'COUNTER = Path(%r)\n'
+                'stage = 1 + (int(COUNTER.read_text(encoding="utf-8")) if COUNTER.exists() else 0)\n'
+                'COUNTER.write_text(str(stage), encoding="utf-8")\n\n'
+                'def setUpModule():\n'
+                '    if stage == 1:\n'
+                '        raise RuntimeError("module setup")\n\n'
+                'class Case(unittest.TestCase):\n'
+                '    @unittest.skip("fixture")\n'
+                '    def test_target(self):\n'
+                '        pass\n' % str(stage_mod),
+            )
+            with self.subTest(case='module_all_skip'):
+                proc_b = _run_runner(
+                    ['--days', '30', '--allowlist', str(allow_path), '--json',
+                     'disposable_r3_4_module_all_skip'],
+                    extra_pythonpath=tmp,
+                )
+                self.assertEqual(proc_b.returncode, 1, proc_b.stderr + proc_b.stdout)
+                rep_b = json.loads(proc_b.stdout)
+                self.assertEqual(rep_b['modules'][0]['status'], 'CONFIRMATION_FAILED', rep_b)
+                self.assertNotEqual(rep_b['modules'][0]['status'], 'FLAKY', rep_b)
+
+    def test_r3_5_every_confirmation_checks_all_affected_ids(self):
+        """R3-5 pin (probe later_skip): with --confirm-runs 2, S3 skipping an S2-passing ID fails as CONFIRMATION_FAILED."""
+        with tempfile.TemporaryDirectory(prefix='cs-r3-5-') as tmp:
+            allow_path = Path(tmp) / 'allowlist.json'
+            _write_file(allow_path, '{}')
+            stage_path = Path(tmp) / 'stage'
+            _write_file(
+                Path(tmp) / 'disposable_r3_5_later_skip.py',
+                'import unittest\nfrom pathlib import Path\n'
+                'COUNTER = Path(%r)\n'
+                'stage = 1 + (int(COUNTER.read_text(encoding="utf-8")) if COUNTER.exists() else 0)\n'
+                'COUNTER.write_text(str(stage), encoding="utf-8")\n\n'
+                'class Case(unittest.TestCase):\n'
+                '    def test_target(self):\n'
+                '        if stage == 1:\n'
+                '            self.fail("S1 failure")\n'
+                '        if stage == 4:\n'
+                '            self.skipTest("S3 skip")\n' % str(stage_path),
+            )
+            proc = _run_runner(
+                ['--days', '30', '--allowlist', str(allow_path), '--confirm-runs', '2',
+                 '--json', 'disposable_r3_5_later_skip'],
+                extra_pythonpath=tmp,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stderr + proc.stdout)
+            rep = json.loads(proc.stdout)
+            self.assertEqual(rep['modules'][0]['status'], 'CONFIRMATION_FAILED', rep)
+            self.assertNotEqual(rep['modules'][0]['status'], 'FLAKY', rep)
+
 
 if __name__ == '__main__':
     unittest.main()
