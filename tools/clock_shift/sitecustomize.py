@@ -162,6 +162,7 @@ def _activate():
         with open(tmp_path, 'w', encoding='utf-8') as handle:
             _json.dump(payload, handle, sort_keys=True)
         _os.replace(tmp_path, final_path)
+        _sys._kittrial_clock_shift_proof_file = final_name
 
 
 _activate()

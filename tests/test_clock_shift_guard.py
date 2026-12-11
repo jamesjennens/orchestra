@@ -1799,6 +1799,237 @@ class ClockShiftGuardTests(unittest.TestCase):
             self.assertEqual(rep['modules'][0]['status'], 'CONFIRMATION_FAILED', rep)
             self.assertNotEqual(rep['modules'][0]['status'], 'FLAKY', rep)
 
+    def test_r4_1_reexec_without_shim_activation_fails_closed(self):
+        """R4-1 pin (probe exec_clock): shifted result publisher must establish its own shim activation."""
+        with tempfile.TemporaryDirectory(prefix='cs-r4-1-') as tmp:
+            allow_path = Path(tmp) / 'allowlist.json'
+            _write_file(allow_path, '{}')
+
+            if os.name == 'posix':
+                events_path = Path(tmp) / 'events'
+                mode_path = Path(tmp) / 'mode'
+                _write_file(
+                    Path(tmp) / 'disposable_r4_1_exec_clock.py',
+                    'import os, sys, time, unittest\n'
+                    'from pathlib import Path\n'
+                    'EVENTS = Path(%r)\n'
+                    'MODE = Path(%r)\n\n'
+                    'class Case(unittest.TestCase):\n'
+                    '    def test_fresh(self):\n'
+                    '        delta = time.time() - Path(__file__).stat().st_mtime\n'
+                    '        with EVENTS.open("a", encoding="utf-8") as handle:\n'
+                    '            print(os.getpid(), sys.flags.no_site, round(delta), file=handle)\n'
+                    '        mode = MODE.read_text(encoding="utf-8")\n'
+                    '        if mode == "reexec_no_site" and len(EVENTS.read_text(encoding="utf-8").splitlines()) == 3:\n'
+                    '            os.execv(sys.executable, [sys.executable, "-S", *sys.orig_argv[1:]])\n'
+                    '        self.assertLess(delta, 86400)\n' % (str(events_path), str(mode_path)),
+                )
+
+                # Control: shifted failure without exec is CLOCK_BOMB (exit 1).
+                _write_file(mode_path, 'baseline')
+                with self.subTest(case='exec_clock_baseline'):
+                    proc_base = _run_runner(
+                        ['--days', '30', '--portable', '--allowlist', str(allow_path),
+                         '--json', 'disposable_r4_1_exec_clock'],
+                        extra_pythonpath=tmp,
+                    )
+                    self.assertEqual(proc_base.returncode, 1, proc_base.stderr + proc_base.stdout)
+                    rep_base = json.loads(proc_base.stdout)
+                    self.assertEqual(rep_base['modules'][0]['status'], 'CLOCK_BOMB', rep_base)
+
+                # Probe exec_clock: S2 re-execs with -S (loses shim) and passes -> CONFIRMATION_FAILED (exit 1).
+                events_path.unlink(missing_ok=True)
+                _write_file(mode_path, 'reexec_no_site')
+                with self.subTest(case='exec_clock_reexec_no_site'):
+                    proc_reexec = _run_runner(
+                        ['--days', '30', '--portable', '--allowlist', str(allow_path),
+                         '--json', 'disposable_r4_1_exec_clock'],
+                        extra_pythonpath=tmp,
+                    )
+                    self.assertEqual(proc_reexec.returncode, 1, proc_reexec.stderr + proc_reexec.stdout)
+                    rep_reexec = json.loads(proc_reexec.stdout)
+                    self.assertEqual(rep_reexec['modules'][0]['status'], 'CONFIRMATION_FAILED', rep_reexec)
+                    self.assertNotEqual(rep_reexec['modules'][0]['status'], 'FLAKY', rep_reexec)
+
+                # Positive control: S2 re-execs preserving shim activation -> accepted (FLAKY, exit 0).
+                stage_same = Path(tmp) / 'stage_same'
+                _write_file(
+                    Path(tmp) / 'disposable_r4_1_exec_reactivated.py',
+                    'import os, sys, unittest\n'
+                    'from pathlib import Path\n'
+                    'STAGE = Path(%r)\n'
+                    'stage = 1 + (int(STAGE.read_text(encoding="utf-8")) if STAGE.exists() else 0)\n'
+                    'STAGE.write_text(str(stage), encoding="utf-8")\n\n'
+                    'class Case(unittest.TestCase):\n'
+                    '    def test_target(self):\n'
+                    '        if stage == 1:\n'
+                    '            self.fail("S1 transient failure")\n'
+                    '        if stage == 3:\n'
+                    '            os.execv(sys.executable, sys.orig_argv)\n' % str(stage_same),
+                )
+                with self.subTest(case='exec_same_process_reactivated'):
+                    proc_same = _run_runner(
+                        ['--days', '30', '--portable', '--allowlist', str(allow_path),
+                         '--json', 'disposable_r4_1_exec_reactivated'],
+                        extra_pythonpath=tmp,
+                    )
+                    self.assertEqual(proc_same.returncode, 0, proc_same.stderr + proc_same.stdout)
+                    rep_same = json.loads(proc_same.stdout)
+                    self.assertEqual(rep_same['modules'][0]['status'], 'FLAKY', rep_same)
+
+            # Portable pin (runs on Windows and POSIX): publisher without established shim activation fails closed.
+            stage_port = Path(tmp) / 'stage_port'
+            _write_file(
+                Path(tmp) / 'disposable_r4_1_unactivated_publisher.py',
+                'import sys, unittest\n'
+                'from pathlib import Path\n'
+                'STAGE = Path(%r)\n'
+                'stage = 1 + (int(STAGE.read_text(encoding="utf-8")) if STAGE.exists() else 0)\n'
+                'STAGE.write_text(str(stage), encoding="utf-8")\n\n'
+                'class Case(unittest.TestCase):\n'
+                '    def test_target(self):\n'
+                '        if stage == 1:\n'
+                '            self.fail("S1 failure")\n'
+                '        if stage == 3:\n'
+                '            for attr in ("_kittrial_clock_shift_days", "_kittrial_clock_shift_proof_file"):\n'
+                '                if hasattr(sys, attr):\n'
+                '                    delattr(sys, attr)\n' % str(stage_port),
+            )
+            with self.subTest(case='portable_unactivated_publisher'):
+                proc_port = _run_runner(
+                    ['--days', '30', '--portable', '--allowlist', str(allow_path),
+                     '--json', 'disposable_r4_1_unactivated_publisher'],
+                    extra_pythonpath=tmp,
+                )
+                self.assertEqual(proc_port.returncode, 1, proc_port.stderr + proc_port.stdout)
+                rep_port = json.loads(proc_port.stdout)
+                self.assertEqual(rep_port['modules'][0]['status'], 'CONFIRMATION_FAILED', rep_port)
+                self.assertNotEqual(rep_port['modules'][0]['status'], 'FLAKY', rep_port)
+
+    def test_r4_2_loader_failure_requires_target_module_success(self):
+        """R4-2 pin (probe controls/load_failure_partial): sibling pass cannot clear a _FailedTest for affected."""
+        with tempfile.TemporaryDirectory(prefix='cs-r4-2-') as tmp:
+            allow_path = Path(tmp) / 'allowlist.json'
+            _write_file(allow_path, '{}')
+
+            # (a) affected fails import in S1 and skips in U1/S2 while sibling passes -> CONFIRMATION_FAILED (exit 1).
+            d_skip = Path(tmp) / 'load_skip'
+            stage_skip = d_skip / 'stage'
+            _write_file(
+                d_skip / 'disposable_r4_2_loader.py',
+                'from pathlib import Path\n'
+                'STAGE = Path(%r)\n'
+                'stage = 1 + (int(STAGE.read_text(encoding="utf-8")) if STAGE.exists() else 0)\n'
+                'STAGE.write_text(str(stage), encoding="utf-8")\n\n'
+                'def load_tests(loader, tests, pattern):\n'
+                '    return loader.loadTestsFromNames(["r4_2_affected", "r4_2_sibling"])\n' % str(stage_skip),
+            )
+            _write_file(
+                d_skip / 'r4_2_affected.py',
+                'from pathlib import Path\n'
+                'import unittest\n'
+                'stage = Path(%r).read_text(encoding="utf-8")\n'
+                'if stage == "1":\n'
+                '    raise ImportError("test dependency unavailable")\n\n'
+                'class A(unittest.TestCase):\n'
+                '    def test_target(self):\n'
+                '        self.skipTest("optional")\n' % str(stage_skip),
+            )
+            _write_file(
+                d_skip / 'r4_2_sibling.py',
+                'import unittest\n\n'
+                'class B(unittest.TestCase):\n'
+                '    def test_sibling(self):\n'
+                '        self.assertTrue(True)\n',
+            )
+            with self.subTest(case='load_failure_partial_sibling_only'):
+                proc_skip = _run_runner(
+                    ['--days', '30', '--allowlist', str(allow_path), '--json', 'disposable_r4_2_loader'],
+                    extra_pythonpath=d_skip,
+                )
+                self.assertEqual(proc_skip.returncode, 1, proc_skip.stderr + proc_skip.stdout)
+                rep_skip = json.loads(proc_skip.stdout)
+                self.assertEqual(rep_skip['modules'][0]['status'], 'CONFIRMATION_FAILED', rep_skip)
+                self.assertNotEqual(rep_skip['modules'][0]['status'], 'FLAKY', rep_skip)
+
+            # (b) Positive control: affected actually passes in U1/S2 -> attributable to target -> FLAKY (exit 0).
+            d_pass = Path(tmp) / 'load_pass'
+            stage_pass = d_pass / 'stage'
+            _write_file(
+                d_pass / 'disposable_r4_2_loader_ok.py',
+                'from pathlib import Path\n'
+                'STAGE = Path(%r)\n'
+                'stage = 1 + (int(STAGE.read_text(encoding="utf-8")) if STAGE.exists() else 0)\n'
+                'STAGE.write_text(str(stage), encoding="utf-8")\n\n'
+                'def load_tests(loader, tests, pattern):\n'
+                '    return loader.loadTestsFromNames(["r4_2_affected_ok", "r4_2_sibling_ok"])\n' % str(stage_pass),
+            )
+            _write_file(
+                d_pass / 'r4_2_affected_ok.py',
+                'from pathlib import Path\n'
+                'import unittest\n'
+                'stage = Path(%r).read_text(encoding="utf-8")\n'
+                'if stage == "1":\n'
+                '    raise ImportError("transient import error")\n\n'
+                'class A(unittest.TestCase):\n'
+                '    def test_target(self):\n'
+                '        self.assertTrue(True)\n' % str(stage_pass),
+            )
+            _write_file(
+                d_pass / 'r4_2_sibling_ok.py',
+                'import unittest\n\n'
+                'class B(unittest.TestCase):\n'
+                '    def test_sibling(self):\n'
+                '        self.assertTrue(True)\n',
+            )
+            with self.subTest(case='load_failure_target_passes'):
+                proc_pass = _run_runner(
+                    ['--days', '30', '--allowlist', str(allow_path), '--json', 'disposable_r4_2_loader_ok'],
+                    extra_pythonpath=d_pass,
+                )
+                self.assertEqual(proc_pass.returncode, 0, proc_pass.stderr + proc_pass.stdout)
+                rep_pass = json.loads(proc_pass.stdout)
+                self.assertEqual(rep_pass['modules'][0]['status'], 'FLAKY', rep_pass)
+
+    def test_r4_3_module_fixture_matches_exact_module_not_child(self):
+        """R4-3 pin (probe controls/package_fixture_partial): child module pass cannot clear parent package setUpModule error."""
+        with tempfile.TemporaryDirectory(prefix='cs-r4-3-') as tmp:
+            allow_path = Path(tmp) / 'allowlist.json'
+            _write_file(allow_path, '{}')
+            stage_path = Path(tmp) / 'stage'
+            _write_file(
+                Path(tmp) / 'review_pkg_r4_3' / '__init__.py',
+                'from pathlib import Path\n'
+                'import unittest\n'
+                'STAGE = Path(%r)\n'
+                'stage = 1 + (int(STAGE.read_text(encoding="utf-8")) if STAGE.exists() else 0)\n'
+                'STAGE.write_text(str(stage), encoding="utf-8")\n\n'
+                'def setUpModule():\n'
+                '    if stage == 1:\n'
+                '        raise RuntimeError("setup")\n'
+                '    raise unittest.SkipTest("optional")\n\n'
+                'class Case(unittest.TestCase):\n'
+                '    def test_target(self):\n'
+                '        self.assertTrue(True)\n\n'
+                'def load_tests(loader, tests, pattern):\n'
+                '    return unittest.TestSuite([tests, loader.loadTestsFromName(__name__ + ".child")])\n' % str(stage_path),
+            )
+            _write_file(
+                Path(tmp) / 'review_pkg_r4_3' / 'child.py',
+                'import unittest\n\n'
+                'class B(unittest.TestCase):\n'
+                '    def test_sibling(self):\n'
+                '        self.assertTrue(True)\n',
+            )
+            proc = _run_runner(
+                ['--days', '30', '--allowlist', str(allow_path), '--json', 'review_pkg_r4_3'],
+                extra_pythonpath=tmp,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stderr + proc.stdout)
+            rep = json.loads(proc.stdout)
+            self.assertEqual(rep['modules'][0]['status'], 'CONFIRMATION_FAILED', rep)
+            self.assertNotEqual(rep['modules'][0]['status'], 'FLAKY', rep)
+
 
 if __name__ == '__main__':
     unittest.main()

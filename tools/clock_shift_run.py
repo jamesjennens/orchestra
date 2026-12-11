@@ -149,15 +149,16 @@ def parse_unittest_started(output):
     return sorted(found)
 
 
-def verify_proof_dir(proof_dir, child_pid, requested_days):
+def _verify_proof_dir_markers(proof_dir, child_pid, requested_days):
     """Verify per-child activation proof markers in proof_dir.
 
-    Returns (ok, activated_pids, error_reason).
+    Returns (ok, activated_pids, error_reason, valid_markers_by_name).
     """
     expected_delta = float(requested_days) * 86400.0
     if not os.path.isdir(proof_dir):
-        return False, [], 'proof directory missing'
+        return False, [], 'proof directory missing', {}
     markers = []
+    valid_markers = {}
     for name in sorted(os.listdir(proof_dir)):
         if name.startswith('.tmp-') or not name.endswith('.json'):
             continue
@@ -166,9 +167,9 @@ def verify_proof_dir(proof_dir, child_pid, requested_days):
             with open(path, 'r', encoding='utf-8') as handle:
                 data = json.load(handle)
         except Exception as exc:
-            return False, [], 'malformed proof marker %s: %s' % (name, exc)
+            return False, [], 'malformed proof marker %s: %s' % (name, exc), {}
         if not isinstance(data, dict):
-            return False, [], 'non-object proof marker %s' % name
+            return False, [], 'non-object proof marker %s' % name, {}
         try:
             pid = int(data['pid'])
             days = float(data['days'])
@@ -176,21 +177,31 @@ def verify_proof_dir(proof_dir, child_pid, requested_days):
             shifted = float(data['shifted_epoch'])
             delta = float(data['delta_seconds'])
         except (KeyError, TypeError, ValueError) as exc:
-            return False, [], 'incomplete proof marker %s: %s' % (name, exc)
+            return False, [], 'incomplete proof marker %s: %s' % (name, exc), {}
         if not (math.isfinite(days) and math.isfinite(unshifted)
                 and math.isfinite(shifted) and math.isfinite(delta)):
-            return False, [], 'non-finite values in proof marker %s' % name
+            return False, [], 'non-finite values in proof marker %s' % name, {}
         if abs(days - float(requested_days)) > 1e-9:
-            return False, [], 'proof marker %s days=%r != requested %r' % (name, days, requested_days)
+            return False, [], 'proof marker %s days=%r != requested %r' % (name, days, requested_days), {}
         if abs(delta - expected_delta) > 5.0:
-            return False, [], 'proof marker %s delta_seconds=%r != expected %r' % (name, delta, expected_delta)
+            return False, [], 'proof marker %s delta_seconds=%r != expected %r' % (name, delta, expected_delta), {}
         if abs((shifted - unshifted) - expected_delta) > 5.0:
-            return False, [], 'proof marker %s epoch diff=%r != expected %r' % (name, shifted - unshifted, expected_delta)
+            return False, [], 'proof marker %s epoch diff=%r != expected %r' % (name, shifted - unshifted, expected_delta), {}
         markers.append(pid)
+        valid_markers[name] = pid
     activated_pids = sorted(set(markers))
     if child_pid not in activated_pids:
-        return False, activated_pids, 'missing activation proof marker for child pid %d' % child_pid
-    return True, activated_pids, ''
+        return False, activated_pids, 'missing activation proof marker for child pid %d' % child_pid, valid_markers
+    return True, activated_pids, '', valid_markers
+
+
+def verify_proof_dir(proof_dir, child_pid, requested_days):
+    """Verify per-child activation proof markers in proof_dir.
+
+    Returns (ok, activated_pids, error_reason).
+    """
+    ok, activated_pids, err, _ = _verify_proof_dir_markers(proof_dir, child_pid, requested_days)
+    return ok, activated_pids, err
 
 
 def _terminate_process_tree(proc, grace_seconds=5.0):
@@ -271,6 +282,8 @@ class _StructuredTestResult(unittest.TextTestResult):
         super(_StructuredTestResult, self).__init__(stream, descriptions, verbosity)
         self.started_ids = set()
         self.succeeded_ids = set()
+        self.succeeded_modules = {}
+        self.succeeded_classes = {}
         self.failed_ids = set()
         self.skipped_ids = set()
         self.subtest_skipped_ids = set()
@@ -282,7 +295,15 @@ class _StructuredTestResult(unittest.TextTestResult):
 
     def addSuccess(self, test):
         super(_StructuredTestResult, self).addSuccess(test)
-        self.succeeded_ids.add(_own_result_test_id(test))
+        tid = _own_result_test_id(test)
+        self.succeeded_ids.add(tid)
+        cls = getattr(test, '__class__', None)
+        mod_name = getattr(cls, '__module__', None)
+        if isinstance(mod_name, str) and mod_name:
+            self.succeeded_modules[tid] = mod_name
+        qual_name = getattr(cls, '__qualname__', None)
+        if isinstance(mod_name, str) and mod_name and isinstance(qual_name, str) and qual_name:
+            self.succeeded_classes[tid] = '%s.%s' % (mod_name, qual_name)
 
     def addError(self, test, err):
         super(_StructuredTestResult, self).addError(test, err)
@@ -343,14 +364,39 @@ def _run_module_child(result_path, module):
         - res.subtest_skipped_ids
         - res.expected_failure_ids
     )
+    terminal_success_set = set(terminal_success)
+    succeeded_modules = sorted({
+        res.succeeded_modules[tid]
+        for tid in terminal_success_set
+        if tid in res.succeeded_modules
+    })
+    succeeded_classes = sorted({
+        res.succeeded_classes[tid]
+        for tid in terminal_success_set
+        if tid in res.succeeded_classes
+    })
     writer_pid = os.getpid()
+    raw_shift_days = getattr(sys, '_kittrial_clock_shift_days', None)
+    shift_days = (
+        float(raw_shift_days)
+        if isinstance(raw_shift_days, (int, float))
+        and not isinstance(raw_shift_days, bool)
+        and math.isfinite(float(raw_shift_days))
+        else None
+    )
+    raw_proof_file = getattr(sys, '_kittrial_clock_shift_proof_file', None)
+    activation_proof = raw_proof_file if isinstance(raw_proof_file, str) and raw_proof_file else None
     payload = {
         'writer_pid': writer_pid,
+        'shift_days': shift_days,
+        'activation_proof': activation_proof,
         'suite_completed': True,
         'was_successful': bool(res.wasSuccessful()),
         'tests_run': int(res.testsRun),
         'started': sorted(res.started_ids),
         'succeeded': terminal_success,
+        'succeeded_modules': succeeded_modules,
+        'succeeded_classes': succeeded_classes,
         'failures': sorted(res.failed_ids),
         'skipped': sorted(res.skipped_ids),
         'subtest_skipped': sorted(res.subtest_skipped_ids),
@@ -433,6 +479,18 @@ def run_module_once(module, env, timeout_seconds, python_flags=None, cwd=None):
         subtest_skipped = list(structured.get('subtest_skipped', []))
         started_tests = list(structured.get('started', []))
         succeeded = list(structured.get('succeeded', []))
+        succeeded_modules = list(structured.get('succeeded_modules', []))
+        succeeded_classes = list(structured.get('succeeded_classes', []))
+        raw_shift_days = structured.get('shift_days')
+        shift_days = (
+            float(raw_shift_days)
+            if isinstance(raw_shift_days, (int, float))
+            and not isinstance(raw_shift_days, bool)
+            and math.isfinite(float(raw_shift_days))
+            else None
+        )
+        raw_proof = structured.get('activation_proof')
+        activation_proof = raw_proof if isinstance(raw_proof, str) and raw_proof else None
         if was_successful is None:
             exit_contradicts_result = True
         else:
@@ -451,11 +509,18 @@ def run_module_once(module, env, timeout_seconds, python_flags=None, cwd=None):
         subtest_skipped = []
         started_tests = []
         succeeded = []
+        succeeded_modules = []
+        succeeded_classes = []
+        shift_days = None
+        activation_proof = None
         exit_contradicts_result = False
     return {
         'pid': proc.pid,
         'writer_pid': writer_pid,
         'writer_pid_mismatch': writer_pid_mismatch,
+        'shift_days': shift_days,
+        'activation_proof': activation_proof,
+        'publisher_not_activated': False,
         'returncode': proc.returncode,
         'timed_out': timed_out,
         'elapsed_seconds': round(elapsed, 3),
@@ -472,6 +537,8 @@ def run_module_once(module, env, timeout_seconds, python_flags=None, cwd=None):
         'subtest_skipped': subtest_skipped,
         'started_tests': started_tests,
         'succeeded': succeeded,
+        'succeeded_modules': succeeded_modules,
+        'succeeded_classes': succeeded_classes,
     }
 
 
@@ -720,6 +787,8 @@ def _has_affirmative_success(run_result, tid, module):
         return False
     process_error_id = '%s.<process_error>' % module
     succeeded = set(run_result.get('succeeded', ()))
+    succeeded_modules = set(run_result.get('succeeded_modules', ()))
+    succeeded_classes = set(run_result.get('succeeded_classes', ()))
     failures = set(run_result.get('failures', ()))
     if tid == process_error_id:
         return False
@@ -727,24 +796,29 @@ def _has_affirmative_success(run_result, tid, module):
         if tid in failures:
             return False
         qual = tid.split('(', 1)[1].rstrip(')')
-        return any(s.startswith(qual + '.') for s in succeeded)
+        return qual in succeeded_classes
     if tid.startswith('setUpModule (') or tid.startswith('tearDownModule ('):
         if tid in failures or failures or run_result['returncode'] != 0:
             return False
         qual = tid.split('(', 1)[1].rstrip(')')
-        return any(s.startswith(qual + '.') for s in succeeded)
+        return qual in succeeded_modules
     if tid.startswith('unittest.loader._FailedTest.'):
         if tid in failures or failures or run_result['returncode'] != 0:
             return False
-        return bool(succeeded)
+        target = tid[len('unittest.loader._FailedTest.'):]
+        return bool(target) and target in succeeded_modules
     return tid in succeeded and tid not in failures
 
 
 def _stage_integrity_error(stage_name, run_res):
-    """Return diagnostic string if a stage's writer PID or exit code contradicts its result."""
+    """Return diagnostic string if a stage's writer PID, publisher activation, or exit code is invalid."""
     if run_res.get('writer_pid_mismatch'):
         return '%s result writer pid %s != launched child pid %s' % (
             stage_name, run_res.get('writer_pid'), run_res.get('pid')
+        )
+    if run_res.get('publisher_not_activated'):
+        return '%s publishing interpreter did not establish shim activation (pid=%s, activation_proof=%r, shift_days=%r)' % (
+            stage_name, run_res.get('pid'), run_res.get('activation_proof'), run_res.get('shift_days')
         )
     if run_res.get('exit_contradicts_result'):
         expected_rc = 0 if run_res.get('was_successful') is True else 1
@@ -813,7 +887,15 @@ def run_guarded_module(module, days, module_timeout, deadline, allowlist, repo_r
             }
             if res['timed_out']:
                 return res, False, [], 'timed out after %.1fs' % eff_timeout
-            ok, pids, err = verify_proof_dir(proof_dir, res['pid'], days)
+            ok, pids, err, valid_markers = _verify_proof_dir_markers(proof_dir, res['pid'], days)
+            if ok and res['suite_completed']:
+                proof_name = res.get('activation_proof')
+                pub_days = res.get('shift_days')
+                if (not isinstance(proof_name, str)
+                        or valid_markers.get(proof_name) != res['pid']
+                        or pub_days is None
+                        or abs(pub_days - float(days)) > 1e-9):
+                    res['publisher_not_activated'] = True
             return res, ok, pids, err
         finally:
             shutil.rmtree(proof_dir, ignore_errors=True)
