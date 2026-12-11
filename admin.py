@@ -5324,6 +5324,16 @@ def backup_project(root,name):
                         atomic_private_write(root/'backups'/(name+INTERVIEWS_SUFFIX),interviews_text)
                 except Exception as error:
                     interviews_text=None
+                    canonical_interviews=root/'backups'/(name+INTERVIEWS_SUFFIX)
+                    last_interviews=last_complete_interviews_path(root,name)
+                    try:
+                        if canonical_interviews.is_file() and not canonical_interviews.is_symlink():
+                            if not last_interviews.exists() and not last_interviews.is_symlink():
+                                os.replace(canonical_interviews,last_interviews)
+                            else:
+                                canonical_interviews.unlink()
+                    except OSError:
+                        pass
                     reason=failure_reason(error)
                     print('backup of the interviews of %s failed: %s'%(name,reason),file=sys.stderr)
                     _record_interviews_backup_outcome(error=reason)
@@ -6593,7 +6603,10 @@ def backup_copy(root,destination,require_clean=False,all_or_nothing=False):
                         staged_rooms_last=staging/(name+ROOMS_LAST_COMPLETE_SUFFIX)
                         _atomic_copy(rooms_last,staged_rooms_last)
                     staged_interviews_file=staged_interviews_last=None
+                    interviews_failed=isinstance(entry.get('interviews'),dict) and entry['interviews'].get('status')=='failed'
                     for suffix in (INTERVIEWS_SUFFIX,INTERVIEWS_LAST_COMPLETE_SUFFIX):
+                        if suffix==INTERVIEWS_SUFFIX and interviews_failed:
+                            continue
                         member=backups/(name+suffix)
                         if member.is_symlink() or (member.exists() and not member.is_file()):
                             raise ValueError('The interviews backup %s must be a regular file or absent'%member.name)
@@ -6604,7 +6617,7 @@ def backup_copy(root,destination,require_clean=False,all_or_nothing=False):
                                 staged_interviews_file=target
                             else:
                                 staged_interviews_last=target
-                    staged_interviews[name]=(staged_interviews_file,staged_interviews_last)
+                    staged_interviews[name]=(staged_interviews_file,staged_interviews_last,interviews_failed)
                     staged_standards=staged_standards_last=None
                     if standards_file.is_file():
                         staged_standards=staging/(name+STANDARDS_SUFFIX)
@@ -6659,11 +6672,15 @@ def backup_copy(root,destination,require_clean=False,all_or_nothing=False):
                 print('Copied %s rooms last-complete: %s -> %s'%(
                     name,backups/(name+ROOMS_LAST_COMPLETE_SUFFIX),
                     destination/(name+ROOMS_LAST_COMPLETE_SUFFIX)))
-            interviews_staged,interviews_last_staged=staged_interviews[name]
+            interviews_staged,interviews_last_staged,interviews_failed=staged_interviews[name]
             if interviews_staged is not None:
                 _replace_with(interviews_staged,destination/(name+INTERVIEWS_SUFFIX))
                 print('Copied %s interviews: %s -> %s'%(name,backups/(name+INTERVIEWS_SUFFIX),
                                                         destination/(name+INTERVIEWS_SUFFIX)))
+            elif interviews_failed:
+                stale_interviews=destination/(name+INTERVIEWS_SUFFIX)
+                if stale_interviews.is_file() and not stale_interviews.is_symlink():
+                    stale_interviews.unlink()
             if interviews_last_staged is not None:
                 _replace_with(interviews_last_staged,destination/(name+INTERVIEWS_LAST_COMPLETE_SUFFIX))
                 print('Copied %s interviews last-complete: %s -> %s'%(
@@ -8171,6 +8188,17 @@ def interview_backup_data(root,source):
         raise ValueError(unusable_interviews_message(root,source,problem))
     return None,None
 
+def _interviews_backup_failure_reason(root,source):
+    """The failure reason recorded for ``source``'s latest interviews backup, or None."""
+    try:record=read_backup_status(root)
+    except (ValueError,OSError):return None
+    for entry in record['projects']:
+        if entry['name']==source:
+            interviews=entry.get('interviews')
+            if isinstance(interviews,dict) and interviews.get('status')=='failed':
+                return interviews.get('reason')
+    return None
+
 def restore_interviews(root,source,destination,without_interviews=False):
     """Restore the project interview files without touching web-state links."""
     outcome,path,data,problem=interviews_backup_outcome(root,source)
@@ -8183,7 +8211,11 @@ def restore_interviews(root,source,destination,without_interviews=False):
                     %path.relative_to(root).as_posix())
         return ('NOT restored (--without-interviews): the interviews backup of %s (%s); the tracker and '
                 'coordination data restored without interviews.'%(source,problem))
+    failed_reason=_interviews_backup_failure_reason(root,source)
     if outcome=='absent':
+        if failed_reason:
+            return ('No interviews backup restored for %s: the latest interviews backup failed (%s) and no '
+                    'previous complete copy exists.'%(source,failed_reason))
         return None
     if outcome=='refuse':
         raise ValueError(unusable_interviews_message(root,source,problem))
@@ -8193,7 +8225,14 @@ def restore_interviews(root,source,destination,without_interviews=False):
     except ValueError as error:
         raise ValueError('Cannot restore the interviews backup %s: %s'
                          %(path.relative_to(root).as_posix(),error)) from None
-    return 'Restored %d interview files from %s.'%(count,path.relative_to(root).as_posix())
+    rel=path.relative_to(root).as_posix()
+    if path==last_complete_interviews_path(root,source):
+        if failed_reason:
+            return ('Restored %d interview files from %s (previous complete generation; latest interviews '
+                    'backup failed: %s).'%(count,rel,failed_reason))
+        return ('Restored %d interview files from %s (previous complete generation; canonical interviews '
+                'backup was absent).'%(count,rel))
+    return 'Restored %d interview files from %s (current generation).'%(count,rel)
 
 def last_complete_standards_path(root,name):
     validate_name(name)
@@ -13614,6 +13653,16 @@ def _main():
                 raise ValueError(unusable_interviews_message(root,args.project,interviews_problem))
             if getattr(args,'without_interviews',False) and interviews_outcome=='answer':
                 args.interviews_skipped=interviews_path
+            elif not getattr(args,'without_interviews',False):
+                interviews_failed=_interviews_backup_failure_reason(root,args.project)
+                if interviews_outcome=='answer' and interviews_path==last_complete_interviews_path(root,args.project):
+                    detail=('latest interviews backup failed: %s'%interviews_failed if interviews_failed
+                            else 'canonical interviews backup is absent')
+                    print('Warning: restoring interviews for %s from previous complete generation %s (%s).'
+                          %(args.project,interviews_path.relative_to(root).as_posix(),detail),file=sys.stderr)
+                elif interviews_outcome=='absent' and interviews_failed:
+                    print('Warning: no interviews backup will be restored for %s (latest interviews backup failed: '
+                          '%s; no previous complete copy exists).'%(args.project,interviews_failed),file=sys.stderr)
             standards_outcome,standards_path,standards_data,standards_problem=standards_backup_outcome(root,args.project)
             if standards_outcome=='refuse' and not getattr(args,'without_standards',False):
                 raise ValueError(unusable_standards_message(root,args.project,standards_problem))
