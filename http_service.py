@@ -12515,6 +12515,20 @@ class ApiHandler(BaseHTTPRequestHandler):
         # coordinator form still refuses it, as it always did).
         if since is not None and not waiting.is_fingerprint(since):
             since = None
+        hold = self._worker_hold_timeout(ctx.query.get('timeout'))
+        if not hold or since is None:
+            # No timeout, timeout=0, or no usable since: the worker form exactly as before (C3); it never sleeps.
+            return self._worker_pass(ctx, agent, actor, since)
+        return self._worker_hold(ctx, agent, actor, since, hold)
+
+    def _worker_pass(self, ctx, agent, actor, since, budget=None):
+        """One worker-form read: the rows that are this agent's move, over the pass's eligible set.
+
+        ``budget`` (a time.monotonic() deadline) is given only by the opt-in hold (kittrial-5bb.207, D4): the pass is
+        checked against it at each project boundary, and an incomplete project read is an explicit refusal there.
+        A read already running is not interrupted: the budget is soft, as the hold's deadline is."""
+        import waiting
+        from work import move_decision
         rows = []
         #: One entry per project this read covered: its full queue rows (the closest
         #: HTTP fact to the CLI's ``work --mine`` list) and the rows that are its move.
@@ -12531,6 +12545,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         for project_id in agent.get('projects') or []:
             if project_id not in readable:
                 continue
+            self._worker_budget_check(budget)
             claiming_modes[project_id] = self._claiming_mode(project_id)
             # The guidance acknowledgement is a move row too (kittrial-5bb.325), so a web
             # agent's wait wakes for a new version and its fingerprint changes with it;
@@ -12541,6 +12556,10 @@ class ApiHandler(BaseHTTPRequestHandler):
             if item is not None:
                 rows.append(dict(item, project=project_id))
             read = self._agent_project_tasks(project_id)
+            self._worker_budget_check(budget)
+            if budget is not None and not read.get('complete'):
+                # kittrial-5bb.207 (plan 2 B item 3, D4): a hold never turns rows it could not read into "unchanged".
+                raise self._worker_hold_unavailable('This project read was incomplete')
             project_rows = []
             project_move_rows = []
             for task in read.get('tasks') or []:
@@ -12733,6 +12752,79 @@ class ApiHandler(BaseHTTPRequestHandler):
         address_cap = int(getattr(self.server, 'address_limit', ADDRESS_LIMIT)) // 2
         return self._wait_slots.take(key, total_cap, self.WAIT_PER_CREDENTIAL,
                                      address_group(self._source()), address_cap)
+
+    #: kittrial-5bb.207 (plan 2 alternative B, D4): the opt-in worker hold's bounds. The deadline is SOFT: a pass that
+    #: has begun finishes (within its read budget), so a reply can come a little after the timeout.
+    WORKER_TIMEOUT_MAX = 25
+    WORKER_READ_BUDGET = 30.0
+
+    def _worker_hold_timeout(self, value):
+        """The worker form's optional timeout: whole seconds 0..25, else a 400 (a malformed opt-in is refused)."""
+        if value is None:
+            return 0
+        if not re.fullmatch(r'[0-9]{1,2}', value) or int(value) > self.WORKER_TIMEOUT_MAX \
+                or (len(value) > 1 and value.startswith('0')):
+            raise HttpError(400, 'invalid_request',
+                            'timeout must be whole seconds from 0 to %d' % self.WORKER_TIMEOUT_MAX)
+        return int(value)
+
+    def _worker_hold_unavailable(self, why):
+        error = HttpError(503, 'unavailable',
+                          '%s, so this hold cannot say whether anything changed. Read /v1/agents/me/next, or '
+                          'poll this route without timeout.' % why)
+        error.retry_after = 5
+        return error
+
+    def _worker_budget_check(self, budget):
+        if budget is not None and time.monotonic() > budget:
+            raise self._worker_hold_unavailable('This pass ran past its %d s read budget' % self.WORKER_READ_BUDGET)
+
+    def _worker_hold(self, ctx, agent, actor, since, timeout):
+        """The opt-in worker hold (kittrial-5bb.207, plan steps 3-4; D3 and D4).
+
+        Admission first (D3): the shared per-credential/global/address slot is taken after the entry authority phase
+        and BEFORE any project read; a busy hold is 503 with Retry-After 5 and carries no task data. Then pass,
+        sleep, pass, until the caller's own move changes or the soft deadline leaves no room for another pass. Each
+        later pass opens its own request clock, re-decides authority in the one read-only decision phase (a loss
+        ends the hold with that refusal) and clears the request's read memos. Nothing but the slot and the
+        connection is held while it sleeps. The slot is released on every exit."""
+        key = ctx.principal.credential_id
+        if not self._take_wait_slot(key):
+            raise busy('This credential already holds a wait, or the server has no room for another hold. '
+                       'Poll without timeout, or try again shortly.', retry_after=5)
+        began = time.monotonic()
+        try:
+            status, view = self._worker_pass(ctx, agent, actor, since, budget=began + self.WORKER_READ_BUDGET)
+            cost = time.monotonic() - began
+            if not view.get('changed'):
+                deadline = began + timeout
+                pause = self._wait_pause(deadline, cost)
+                while pause > 0:
+                    if not self._sleep_unless_gone(pause):
+                        break
+                    self._wait_completion = None
+                    self.service.begin_request_clock()
+                    agent, self._wait_scope_at_read = self.service.agent_wait_authority(ctx.principal)
+                    actor = agent.get('actor') or agent.get('id')
+                    self._agent_task_cache = {}
+                    self._request_reads = {}
+                    pass_began = time.monotonic()
+                    status, view = self._worker_pass(ctx, agent, actor, since,
+                                                     budget=pass_began + self.WORKER_READ_BUDGET)
+                    cost = max(cost, time.monotonic() - pass_began)
+                    if view.get('changed'):
+                        break
+                    pause = self._wait_pause(deadline, cost)
+            view['wait'] = {'blocked': True, 'timed_out': not view.get('changed'),
+                            'seconds': round(time.monotonic() - began, 1), 'deadline_kind': 'soft',
+                            'scan_floor_seconds': self.WAIT_INTERVAL,
+                            'read_budget_seconds': int(self.WORKER_READ_BUDGET)}
+            view['manual_cadence'] = ('Held up to the timeout (a soft deadline: a pass that has begun finishes) '
+                                      'and answered at the first pass that saw your own move change. Send the '
+                                      'fingerprint back as since to hold again.')
+            return status, view
+        finally:
+            self._wait_slots.release(key)
 
     WAIT_TIMEOUT_MAX = 50
     WAIT_INTERVAL = 5.0
