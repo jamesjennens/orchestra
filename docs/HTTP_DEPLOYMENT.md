@@ -47,8 +47,10 @@ It holds no lock, transaction or backend connection between passes, so writers a
 waiting. Each pass judges the credential and the grant afresh: a revoked credential or a lost
 grant ends the wait with that refusal and nothing further is read. A client that hangs up ends
 the loop at once (the socket is watched while it sleeps). At most 20 waits are held per service
-and one per credential; beyond either the route answers at once with today's read and
-`wait: {blocked: false, reason: busy}`, and the caller waits itself and calls again. Each held
+and one per credential, shared with the worker hold below; beyond either the route answers at
+once, after checking the caller's authority afresh, with status 200, a `Retry-After: 5` header and
+`wait: {blocked: false, reason: busy}`. That reply carries no task or comment data and echoes the
+caller's `since` as its fingerprint (kittrial-5bb.207, D3). The caller waits itself and calls again. Each held
 wait occupies one of the service's 200 connection slots and one request thread, so 20 waiters
 leave 180 slots for everything else.
 
@@ -80,6 +82,51 @@ To read a pointed-at comment use
 `GET /v1/projects/PROJECT/tasks/TASK/history?recent=10` (newest first): the default order of
 `/history` is oldest first, a long comment is several entries and a page holds at most 75
 entries, so reading only its first page misses new comments on a busy task.
+
+### Worker hold (kittrial-5bb.207)
+
+The worker form, `GET /v1/agents/me/wait`, can hold too. Send `timeout=SECONDS` (whole seconds, 0..25) and
+`since=FINGERPRINT` from an earlier answer. The request is then held until the caller's own move changes,
+and answered with `changed: true` at the first pass that sees it. At the bound it answers
+`changed: false` with the caller's fingerprint.
+
+When it does not hold:
+- With no `timeout`, with `timeout=0`, or without a usable `since`, the answer is exactly today's: it
+  never sleeps and the body is unchanged. An unusable `since` is still ignored, as before.
+- A malformed `timeout` (not whole seconds, above 25, with a leading zero, or given twice) is a 400.
+
+A held answer carries `wait`: `blocked`, `timed_out`, `seconds`, `deadline_kind: "soft"`,
+`scan_floor_seconds` and `read_budget_seconds`.
+
+Timing:
+- The deadline is SOFT. A pass that has begun finishes, so a reply can come after the timeout;
+  `wait.seconds` says how long it really held.
+- Passes are at least 5 seconds apart, or four times the cost of the slowest pass when that is longer.
+- Each pass has a 30 second read budget, checked between projects. A pass past its budget, or one whose
+  project read was incomplete (beyond the bounded snapshot), ends the hold with
+  `503 unavailable` and `Retry-After: 5`. It carries no task data and is never an "unchanged" answer.
+  Read `/v1/agents/me/next`, or poll without `timeout`, instead. A read that is already running is not
+  interrupted.
+- Give the client's own transport timeout a margin; 90 seconds is enough.
+
+Authority:
+- Each pass decides the caller's authority afresh, in one read-only phase. A revoked credential, or a
+  disabled agent or user, ends the hold with the ordinary refusal and no task data. A membership or
+  archive change narrows the projects read at the next pass.
+- Before the reply leaves it is checked once more, as on every wait.
+
+Capacity:
+- Admission is taken after the entry authority check and before any project is read. It is shared with
+  the coordinator hold: one held wait per credential, and at most 20 per service (or half the
+  connection limit, if that is smaller), with half the per-address limit per client address.
+- A hold beyond those limits is `503 busy` with `Retry-After: 5` and no task data. A poll without
+  `timeout` is never refused for capacity.
+- Nothing is held while the hold sleeps (no lock, transaction, backend connection or lease) except its
+  admission slot and its connection. The slot is released on every exit: an answer, a refusal, a hang-up,
+  or an error.
+
+This is a read. It does not log the agent in, acknowledge work or claim anything. The use it records is
+the same deferred use stamp every wait records.
 
 ### Nudging a stalled lane (kittrial-5bb.413, .415, .513)
 
