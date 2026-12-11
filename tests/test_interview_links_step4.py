@@ -384,6 +384,85 @@ class StepFourTests(GuestCase):
         self.assertEqual('(upgrade after rollback)', record['revoked_by'])
         self.assertEqual(0o600, self.state_path.stat().st_mode & 0o777)
 
+    def test_m5_restore_leaves_ended_links_unchanged_and_keeps_closed_notice_priority(self):
+        not_them = self.create(label='Not them desk', check_code=False)
+        self.start(not_them)
+        self.act('not-them', not_them)
+
+        wrong_code = self.create(label='Five misses desk')
+        for step in range(5):
+            wrong = str((int(wrong_code['check_code']) + step + 1) % 1000000).zfill(6)
+            self.guest('POST', '/v1/interview/bind', self.bind_body(wrong_code, code=wrong))
+        self.assertEqual('(check code)', self.record(wrong_code)['revoked_by'])
+
+        user_revoked = self.create(label='Manual revoke desk', check_code=False)
+        self.act('revoke', user_revoked)
+
+        expired_pending = self.create(label='Expired pending desk', check_code=False, ttl_hours=1)
+        expired_explicit = self.create(label='Expired state desk', check_code=False)
+        with self.store.lock:
+            self.record(expired_explicit)['state'] = 'expired'
+            self.store.save()
+
+        self.clock.advance(3601)
+        self.cora = self.session('cora', 'cora-password-1')
+        live_pending = self.create(label='Live pending desk', check_code=False)
+        live_bound = self.create(label='Live bound desk', check_code=False)
+        self.start(live_bound)
+
+        document = copy.deepcopy(self.service.state)
+        before = {
+            name: copy.deepcopy(document['interview_links'][self.digest(item)])
+            for name, item in (('not_them', not_them), ('wrong_code', wrong_code),
+                               ('user_revoked', user_revoked), ('expired_pending', expired_pending),
+                               ('expired_explicit', expired_explicit))
+        }
+        result = interview_links.revoke_unfinished(document, now=self.clock())
+        self.assertEqual({live_pending['link']['id'], live_bound['link']['id']}, set(result['links']))
+        for name, item in (('not_them', not_them), ('wrong_code', wrong_code),
+                           ('user_revoked', user_revoked), ('expired_pending', expired_pending),
+                           ('expired_explicit', expired_explicit)):
+            self.assertEqual(before[name], document['interview_links'][self.digest(item)], name)
+        # Running rollback revoke-unfinished after restore does not overwrite (restore) either.
+        later = copy.deepcopy(document)
+        live_restored_before = copy.deepcopy(later['interview_links'][self.digest(live_bound)])
+        rollback_result = interview_links.revoke_unfinished(later, now=self.clock() + 3600,
+                                                            reason=interview_links.ROLLBACK)
+        self.assertEqual([], rollback_result['links'])
+        self.assertEqual(live_restored_before, later['interview_links'][self.digest(live_bound)])
+
+        # Notices preserve not_them, check_code, expired; and closed interview takes priority over RESTORE.
+        with self.store.lock:
+            self.service.state['interview_links'] = document['interview_links']
+        nt_notices = self.call('GET', '/v1/projects/north/interviews/' + not_them['interview']['id'],
+                               token=self.cora)[1]['notices']
+        self.assertEqual(['not_them'], [n['kind'] for n in nt_notices])
+        wc_notices = self.call('GET', '/v1/projects/north/interviews/' + wrong_code['interview']['id'],
+                               token=self.cora)[1]['notices']
+        self.assertEqual(['check_code'], [n['kind'] for n in wc_notices])
+        ex_notices = self.call('GET', '/v1/projects/north/interviews/' + expired_pending['interview']['id'],
+                               token=self.cora)[1]['notices']
+        self.assertEqual(['expired'], [n['kind'] for n in ex_notices])
+
+        # Even if a closed interview's record carried RESTORE as revoked_by, closed interview wins.
+        forced = copy.deepcopy(self.record(not_them))
+        forced['revoked_by'] = interview_links.RESTORE
+        closed_iv = self.folder_record(not_them)
+        self.assertEqual(['not_them'],
+                         [n['kind'] for n in interview_links._notices(self.service, forced, True, closed_iv)])
+
+        # A non-finished revoked link that still holds a stray session hash is cleared by restore.
+        stray_doc = copy.deepcopy(document)
+        stray_rec = stray_doc['interview_links'][self.digest(user_revoked)]
+        stray_rec['bound_session_hash'] = 'a' * 64
+        stray_res = interview_links.revoke_unfinished(stray_doc, now=self.clock())
+        self.assertEqual([user_revoked['link']['id']], stray_res['links'])
+        self.assertIsNone(stray_rec['bound_session_hash'])
+
+    def digest(self, made):
+        from http_auth import token_hash
+        return token_hash(made['token'])
+
 
 if __name__ == '__main__':
     unittest.main()

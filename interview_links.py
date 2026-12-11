@@ -813,11 +813,14 @@ def revoke_unfinished(document, *, now, reason=RESTORE, revoke_credentials=False
     if reason == ROLLBACK:
         _narrow_interviewers(document, result, clear_grants=True)
     audited = set()
+    session_fields = ('bound_session_hash', 'bound_csrf', 'bind_nonce_hash', 'bind_nonce_until')
     for record in records.values():
         if record['state'] == 'finished':
             continue
-        if record['revoked_by'] == reason and all(record[field] is None for field in
-                ('bound_session_hash', 'bound_csrf', 'bind_nonce_hash', 'bind_nonce_until')):
+        has_session = any(record[field] is not None for field in session_fields)
+        if record['state'] in ('revoked', 'expired') and not has_session:
+            continue
+        if record['state'] == 'pending' and now - record['issued_raw'] >= record['ttl'] and not has_session:
             continue
         _end_record(record, reason, when)
         result['links'].append(record['id'])
@@ -936,6 +939,9 @@ def _notices(service, record, enabled, interview=None, lines=()):
 
     cause = record['revoked_by']
     state = status(service, record)
+    if state != 'finished' and interview is not None and interview['state'] == 'closed':
+        return [notice('not_them', '%s’s interview was closed because the link was used by someone else. '
+                       'Start again for %s?' % (label, label))]
     if cause == RESTORE:
         return [notice('restore', '%s’s link was ended by a restore of the web state on %s; re-issue it '
                        'if the interview should go on.' % (label, record['revoked_at']))]
@@ -949,9 +955,6 @@ def _notices(service, record, enabled, interview=None, lines=()):
                   RECHECK_UNUSABLE: 'the project can no longer run interviews',
                   RECHECK_INVITER: 'you no longer hold the right to run interviews in %s' % record['project']}
         return [notice('recheck', '%s’s interview ended: %s.' % (label, detail[cause]))]
-    if state != 'finished' and interview is not None and interview['state'] == 'closed':
-        return [notice('not_them', '%s’s interview was closed because the link was used by someone else. '
-                       'Start again for %s?' % (label, label))]
     if state == 'expired':
         return [notice('expired', '%s’s link expired unused.' % label)]
     if state == 'revoked' or (state == 'finished' and record['binding_confirmed_at'] is not None):
