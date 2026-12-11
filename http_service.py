@@ -43,7 +43,7 @@ import sys
 import threading
 import time
 import unicodedata
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
@@ -13378,20 +13378,22 @@ class ApiHandler(BaseHTTPRequestHandler):
                 if dry_run:
                     continue
                 key = '%s/%s' % (ctx.idempotency_key, row.get('id'))
+                holder = row.get('assignee') or actor
                 try:
-                    self.backend.invoke('tasks.assign', ctx.principal, project_id,
-                                        {'task_id': row.get('id'), 'expected_assignee': row.get('assignee') or actor,
-                                         'assignee': None,
-                                         # The full closed body the canonical assignment takes:
-                                         # _command indexes these two directly, so a release
-                                         # without them raised a KeyError and answered 500 on the
-                                         # endpoint backend (revision, review item 3a). Both
-                                         # false: a release clears an undelivered claim that is
-                                         # already this agent's, so neither exception applies.
-                                         'allow_pending_review': False, 'allow_held_slot': False,
-                                         'reason': 'Owner released the agent\'s claims (%s)' % aid},
-                                        key, target=row.get('id'), authorize=ctx.authorize,
-                                        capability=CAP_COORDINATE)
+                    with self.service.claim_gate(holder):
+                        self.backend.invoke('tasks.assign', ctx.principal, project_id,
+                                            {'task_id': row.get('id'), 'expected_assignee': holder,
+                                             'assignee': None,
+                                             # The full closed body the canonical assignment takes:
+                                             # _command indexes these two directly, so a release
+                                             # without them raised a KeyError and answered 500 on the
+                                             # endpoint backend (revision, review item 3a). Both
+                                             # false: a release clears an undelivered claim that is
+                                             # already this agent's, so neither exception applies.
+                                             'allow_pending_review': False, 'allow_held_slot': False,
+                                             'reason': 'Owner released the agent\'s claims (%s)' % aid},
+                                            key, target=row.get('id'), authorize=ctx.authorize,
+                                            capability=CAP_COORDINATE)
                 except HttpError as refusal:
                     # One row that cannot be released does not stop the rest; it is
                     # reported by name with the canonical sentence.
@@ -14538,14 +14540,22 @@ class ApiHandler(BaseHTTPRequestHandler):
                                            ctx.idempotency_key,target=ctx.route_target,
                                            authorize=ctx.authorize,capability=CAP_COORDINATE)
                 return result,result
+            expected = payload['expected_assignee']
             if claim_gate is not None and claim_limit.actor_holds(payload.get('assignee'), claim_gate):
-                with self.service.claim_gate(ctx.principal.agent_id or claim_gate):
+                # Take the receiver's gate and, on a takeover from another agent, the
+                # expected losing holder's gate in sorted normalized key order so
+                # concurrent opposite-direction self-assignments cannot deadlock.
+                gate_keys = {str(ctx.principal.agent_id or claim_gate).split('/', 1)[0]}
+                if expected is not None:
+                    gate_keys.add(str(expected).split('/', 1)[0])
+                with ExitStack() as stack:
+                    for gate_key in sorted(gate_keys):
+                        stack.enter_context(self.service.claim_gate(gate_key))
                     self._refuse_claim_over_limit(
                         ctx, self.backend.get_task(ctx.params['pid'], ctx.params['tid']), payload.get('assignee'))
                     return write()
             # The canonical assignment checks this expected holder before writing.
             # Serialize with that holder's claim so it cannot reclaim using stale ownership.
-            expected = payload['expected_assignee']
             if expected is not None:
                 with self.service.claim_gate(expected):
                     return write()

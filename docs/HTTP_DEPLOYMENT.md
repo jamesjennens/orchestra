@@ -3946,8 +3946,10 @@ line separately and unconfined.
   together with `<agent>`'s own claims against its `claim_limit` and `hard_cap`. For a
   claim or self-assignment of a task already assigned to the agent or its sub-label,
   a fresh read under the per-agent lock establishes the current assignment. The
-  lock also covers the holder's own release and the non-self-assignment write for
-  the expected losing holder. The limit check passes without reading the held set
+  lock also covers the holder's own release, owner claim releases
+  (`POST /v1/agents/{id}/release-claims`), and assignment writes for the expected
+  losing holder (including when a coordinator self-assigns a task held by another
+  agent). The limit check passes without reading the held set
   for an already-held task, and the tracker still decides whether the operation
   is valid. For a new claim, a failed held read refuses it.
   If any project's held read reports an incomplete result, one unknown row is
@@ -3985,9 +3987,11 @@ line separately and unconfined.
   `work` snapshot attention reads across every project granted to the agent. A
   per-agent lock (`Service.claim_gate(agent_id)`, keyed by the agent id) spans the
   current target read, held-set read and write for claims and agent self-assignments.
-  The same lock covers the holder read and write for self-release and protects the
-  write on non-self-assignment against concurrent claims by the expected losing
-  holder. Operations for different agents can proceed independently.
+  The same lock covers the holder read and write for self-release, each task release
+  write in `POST /v1/agents/{id}/release-claims`, and assignment writes for the
+  expected losing holder (when a coordinator self-assigns a task held by another
+  agent, both locks are acquired in sorted normalized key order). Operations for
+  unrelated agents can proceed independently.
   The supported setup is one service process. This is
   the service's own gate, so it covers the web page, the client and any other client of
   the route; a `bd update --claim` run by hand on the host, outside this service, is not
