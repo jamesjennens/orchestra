@@ -14529,8 +14529,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             raise invalid(str(error)) from None
         payload['task_id']=ctx.params['tid']
         # An agent assigning to its own actor or slash sub-label takes the same
-        # limit as a claim. An authorized person or coordinator agent can assign
-        # work to another agent even at the receiving agent's limit.
+        # limits as a claim. Other assignments do not limit the receiving agent.
         claim_gate = (ctx.principal.actor if getattr(ctx.principal, 'via', None) == 'credential'
                       else None)
         def assign():
@@ -14543,6 +14542,12 @@ class ApiHandler(BaseHTTPRequestHandler):
                 with self.service.claim_gate(ctx.principal.agent_id or claim_gate):
                     self._refuse_claim_over_limit(
                         ctx, self.backend.get_task(ctx.params['pid'], ctx.params['tid']), payload.get('assignee'))
+                    return write()
+            # The canonical assignment checks this expected holder before writing.
+            # Serialize with that holder's claim so it cannot reclaim using stale ownership.
+            expected = payload['expected_assignee']
+            if expected is not None:
+                with self.service.claim_gate(expected):
                     return write()
             return write()
         return self._mutate(ctx,'tasks.assign',ctx.params['pid'],assign,capability=CAP_COORDINATE,
@@ -14685,16 +14690,17 @@ class ApiHandler(BaseHTTPRequestHandler):
             # "not claimed by you" instead of replaying the committed release. A different
             # body under the same key is still refused by the wrapper's key-reuse check,
             # which runs before this.
-            task = self.backend.get_task(ctx.params['pid'], ctx.params['tid'])
-            self._refuse_record_anchor(task, write=True)
-            assignee = (task.get('assignee') or None) if isinstance(task, dict) else None
-            if not isinstance(task, dict) or not claim_limit.actor_holds(assignee, actor):
-                raise conflict('That task is not claimed by you; only its holder can release it')
-            result = self.backend.invoke('tasks.release', ctx.principal, ctx.params['pid'],
-                                         dict(request, expected_assignee=assignee),
-                                         ctx.idempotency_key, target=ctx.route_target,
-                                         authorize=ctx.authorize, capability=CAP_TASKS)
-            return result, result
+            with self.service.claim_gate(ctx.principal.agent_id or actor):
+                task = self.backend.get_task(ctx.params['pid'], ctx.params['tid'])
+                self._refuse_record_anchor(task, write=True)
+                assignee = (task.get('assignee') or None) if isinstance(task, dict) else None
+                if not isinstance(task, dict) or not claim_limit.actor_holds(assignee, actor):
+                    raise conflict('That task is not claimed by you; only its holder can release it')
+                result = self.backend.invoke('tasks.release', ctx.principal, ctx.params['pid'],
+                                             dict(request, expected_assignee=assignee),
+                                             ctx.idempotency_key, target=ctx.route_target,
+                                             authorize=ctx.authorize, capability=CAP_TASKS)
+                return result, result
         return self._mutate(ctx, 'tasks.release', ctx.params['pid'], release, capability=CAP_TASKS,
                             serialize=False, canonical=True,
                             audit_metadata={'task': ctx.params['tid']})
