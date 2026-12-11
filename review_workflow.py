@@ -83,6 +83,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 import recovery
+import external_lanes
 from coordination import is_merge_slot, merge_slot_sentence
 from field_limits import check_text, describe
 from requirements import canonical_bytes, content_hash
@@ -134,8 +135,8 @@ CI_URL_RE = re.compile(r'^https://github\.com/([A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_
 CI_ATTESTED_LABEL = 'client-attested CI (unverified by server)'
 
 OPTIONAL = {
-    'contribute': {'follows'},
-    'request-changes': {'summary', CI_FIELD, *MOVE_FIELDS},
+    'contribute': {'follows', 'carried_for'},          # carried_for: kittrial-5bb.668
+    'request-changes': {'summary', CI_FIELD, *MOVE_FIELDS, 'reviewer_lane'},
     'request-review': {'summary'},
     'withdraw': {'disposition'},
     'resolve-item': {'disposition'},
@@ -145,7 +146,7 @@ OPTIONAL = {
     'attest': {'sha256', 'bytes'},
     # The server-recorded basis of an approval (kittrial-5bb.515); see ``APPROVAL_BASIS``.
     # ``ci`` (kittrial-5bb.680) carries the client-attested review-head CI summary.
-    'approve': {'approval_basis', CI_FIELD, *MOVE_FIELDS},
+    'approve': {'approval_basis', CI_FIELD, *MOVE_FIELDS, 'reviewer_lane'},
 }
 
 
@@ -170,6 +171,23 @@ def check_verdict_recipient(operation, fields, assignee, coordinator_allowed):
         raise ValueError('next_actor_id must be the current task assignee')
     if operation == 'approve' and not coordinator_allowed(recipient):
         raise ValueError('next_actor_id must be an active coordinator for this project')
+
+
+#: kittrial-5bb.668: a lane field as the caller sends it ({"lane"}) and as the server stamps it from the operator-kept
+#: list ({"lane", "vendor", "model_family"}); see ``external_lanes``.
+LANE_SENT = frozenset({'lane'})
+LANE_STAMPED = frozenset({'lane', 'vendor', 'model_family'})
+
+
+def lane_field(value, name):
+    """Validate a carried_for / reviewer_lane value: sent ({"lane"}) or stamped ({"lane", "vendor", "model_family"})."""
+    if not isinstance(value, dict) or frozenset(value) not in (LANE_SENT, LANE_STAMPED):
+        raise ValueError('%s must be {"lane": NAME} (the server adds the listed vendor and model family)' % name)
+    external_lanes.valid_name(value['lane'], name + '.lane')
+    if frozenset(value) == LANE_STAMPED:
+        external_lanes.valid_token(value['vendor'], name + '.vendor')
+        external_lanes.valid_token(value['model_family'], name + '.model_family')
+    return value
 #: The operation values that write a NEW record shape (kittrial-5bb.94 item 3,
 #: extended by kittrial-5bb.10). Every one is refused unless the per-installation
 #: ``review_workflow_writes`` setting is on; the readers understand them either way.
@@ -1091,6 +1109,9 @@ def validate(p, task):
     op = p['operation']
     if op in ('request-changes', 'approve'):
         verdict_move_fields(p)
+    for name in ('carried_for', 'reviewer_lane'):
+        if name in p:
+            lane_field(p[name], name)
     if op == 'contribute':
         limited(p['repository'], 'repository'); limited(p['summary'], 'summary')
         for key in ('commit', 'base_commit'):
@@ -3261,6 +3282,21 @@ def independent_approval_state(issue, operators=None, owners=None, journal=None)
     assignee = issue.get('assignee')
     if isinstance(assignee, str) and assignee and same_party(approver, assignee, owners):
         return False, ("its approval came from the task assignee's party")
+    carried = contribution.get('carried_for')
+    if isinstance(carried, dict):
+        # kittrial-5bb.668: a carried contribution counts as independently approved only by a listed reviewer lane of
+        # another vendor than its builder lane, from a party other than the builder lane's (the write rules, judged
+        # again here so a record written around them never opens the gates).
+        reviewer = approving.get('reviewer_lane')           # the approve record's payload; ``approval`` is its comment
+        if not isinstance(reviewer, dict) or not isinstance(reviewer.get('vendor'), str) \
+                or not isinstance(carried.get('vendor'), str):
+            return False, ('it is carried for lane %s and its approval names no listed reviewer lane'
+                           % carried.get('lane'))
+        if reviewer['vendor'] == carried['vendor']:
+            return False, ('its reviewer lane %s is the same vendor (%s) as builder lane %s'
+                           % (reviewer.get('lane'), reviewer['vendor'], carried.get('lane')))
+        if same_party(approver, carried.get('lane'), owners):
+            return False, ("its approval came from the builder lane %s's party" % carried.get('lane'))
     return True, None
 
 
@@ -3566,7 +3602,18 @@ def _retry_matches(stored, incoming):
         ignored.add('previous')
     def scrubbed(p):
         return {k: v for k, v in p.items() if k not in ignored} if isinstance(p, dict) else p
-    return scrubbed(stored) == scrubbed(incoming)
+    stored_view, incoming_view = scrubbed(stored), scrubbed(incoming)
+    if isinstance(stored_view, dict) and isinstance(incoming_view, dict):
+        # kittrial-5bb.668 r2 (Neon 3): carried_for and reviewer_lane are STAMPED by the server; the caller sends only
+        # {"lane"}. A retry matches by lane; a different lane, or a caller who sends vendor or model family, does not.
+        for name in ('carried_for', 'reviewer_lane'):
+            kept, sent = stored_view.get(name), incoming_view.get(name)
+            if isinstance(sent, dict) and frozenset(sent) != LANE_SENT:
+                return False                # a caller never sends the stamped vendor or model family
+            if isinstance(kept, dict) and frozenset(kept) == LANE_STAMPED and isinstance(sent, dict) \
+                    and frozenset(sent) == LANE_SENT and sent.get('lane') == kept.get('lane'):
+                stored_view = dict(stored_view, **{name: dict(sent)})
+    return stored_view == incoming_view
 
 
 def open_review_requests_by(rows, actor, operators=None, journal=None):
@@ -3595,9 +3642,148 @@ def open_review_requests_by(rows, actor, operators=None, journal=None):
     return total
 
 
+CARRIED_SETTING = ('the installation setting external_builder_contributions is off (admin.py: deployment '
+                   'external_builder_contributions; OFF by default)')
+
+
+def _registry(owners):
+    """The project's actor -> principal map, read STRICTLY for a carried write (C3): an unreadable registry refuses."""
+    try:
+        mapping = owner_map(owners)
+    except (ValueError, OSError) as error:
+        raise CoordinatorRuleRefusal('carried contribution refused: the session registry could not be read (%s), so '
+                                     'the builder lane cannot be shown not to be a known actor' % str(error)[:120])
+    if not isinstance(mapping, dict):
+        raise CoordinatorRuleRefusal('carried contribution refused: no session registry to show the builder lane is '
+                                     'not a known actor')
+    return mapping
+
+
+def _listed(lanes, name, what):
+    """The stamped lane from the operator-kept list; an unreadable list or an unknown lane refuses."""
+    try:
+        listed = lanes() if callable(lanes) else lanes
+        if not isinstance(listed, dict):
+            raise external_lanes.LanesUnreadable('no external lane list was given')
+        return external_lanes.lookup(listed, name)
+    except external_lanes.LanesUnreadable as error:
+        raise CoordinatorRuleRefusal('%s refused: %s' % (what, error))
+    except external_lanes.UnknownLane as error:
+        raise CoordinatorRuleRefusal('%s refused: %s' % (what, error))
+
+
+def task_lane(state):
+    """The builder lane a task is carried for: the lane of its first carried revision, current or prior; None for a
+    task never carried (kittrial-5bb.668 r2)."""
+    for contribution in list(state.get('prior_contributions') or []) + [state.get('contribution') or {}]:
+        carried = contribution.get('carried_for') if isinstance(contribution, dict) else None
+        if isinstance(carried, dict) and isinstance(carried.get('lane'), str):
+            return carried['lane']
+    return None
+
+
+def carried_rules(payload, actor, issue, state, operators, owners, external_builder, independent_approval, lanes,
+                  known_names=None):
+    """kittrial-5bb.668: the rules of a contribution carried for an external builder lane, and of its review.
+
+    Returns the payload with the lanes STAMPED from the operator-kept list (the vendor and model family are never
+    declared by the caller). Judged before anything is written. An uncarried contribution, and a review of one, pass
+    through unchanged unless they name a reviewer lane (refused: a reviewer lane belongs to a carried contribution).
+    ``known_names`` is the web route's extra set of names a lane must not be (accounts and agents, C3)."""
+    op = payload['operation']
+    contribution = state.get('contribution') or {}
+    carried = contribution.get('carried_for') if isinstance(contribution.get('carried_for'), dict) else None
+    if op == 'contribute' and 'carried_for' in payload:
+        sent = payload['carried_for']
+        if frozenset(sent) != LANE_SENT:
+            raise CoordinatorRuleRefusal('carried contribution refused: send carried_for as {"lane": NAME}; the '
+                                         'vendor and model family come from the external lane list')
+        if not external_builder:
+            raise CoordinatorRuleRefusal('carried contribution refused: ' + CARRIED_SETTING)
+        if not independent_approval:
+            raise CoordinatorRuleRefusal('carried contribution refused: the installation setting independent_approval '
+                                         'is off, and a carried contribution needs it, so its carrier can never '
+                                         'approve it (kittrial-5bb.668, C1)')
+        mapping = _registry(owners)
+        if not listed_operator_actor(actor, operators, mapping):
+            raise CoordinatorRuleRefusal('carried contribution refused: %s is not a listed operator of this project; '
+                                         'only a listed operator carries a delivery for an external lane'
+                                         % named_rule_actor(actor))
+        stamped = _listed(lanes, sent['lane'], 'carried contribution')
+        lane_key = author_key(stamped['lane'])
+        names = set(mapping) | {value for value in mapping.values() if isinstance(value, str)}
+        try:
+            names |= set((known_names() if callable(known_names) else known_names) or ())
+        except (ValueError, OSError) as error:
+            raise CoordinatorRuleRefusal('carried contribution refused: the accounts and agents could not be read (%s), '
+                                         'so the builder lane cannot be shown not to be one' % str(error)[:120])
+        if any(author_key(name) == lane_key for name in names if isinstance(name, str)):
+            raise CoordinatorRuleRefusal('carried contribution refused: lane %s is a known actor here; a lane with an '
+                                         'actor contributes itself' % stamped['lane'])
+        lane = task_lane(state)
+        if lane is not None and lane != stamped['lane']:
+            raise CoordinatorRuleRefusal('carried contribution refused: this task is carried for lane %s, not %s; a '
+                                         'task stays carried for one lane' % (lane, stamped['lane']))
+        return dict(payload, carried_for=stamped)
+    if op == 'contribute' and task_lane(state) is not None:
+        # r2 (Neon OBSERVATION, decided): a task carried for a lane stays carried for it, so its later revisions
+        # name the same lane; an uncarried revision would make the carrier the builder of record.
+        raise CoordinatorRuleRefusal('contribution refused: this task is carried for lane %s; a later revision names '
+                                     'the same lane (carried_for: {"lane": "%s"})' % (task_lane(state), task_lane(state)))
+    if op in ('approve', 'request-changes'):
+        if 'reviewer_lane' in payload:
+            if frozenset(payload['reviewer_lane']) != LANE_SENT:
+                raise CoordinatorRuleRefusal('%s refused: send reviewer_lane as {"lane": NAME}; the vendor comes from '
+                                             'the external lane list' % op)
+            if carried is None:
+                raise CoordinatorRuleRefusal('%s refused: reviewer_lane names the reviewer of a CARRIED contribution, '
+                                             'and this one is not carried' % op)
+            if not external_builder:
+                raise CoordinatorRuleRefusal('%s refused: %s' % (op, CARRIED_SETTING))
+        if carried is None:
+            return payload
+        if op == 'approve':
+            if not independent_approval:
+                raise CoordinatorRuleRefusal('approve refused: this contribution is carried for lane %s, and the '
+                                             'installation setting independent_approval is off; a carried contribution '
+                                             'is approved only while it is on (kittrial-5bb.668, C1)' % carried.get('lane'))
+            if 'reviewer_lane' not in payload:
+                raise CoordinatorRuleRefusal('approve refused: this contribution is carried for lane %s; name the '
+                                             'reviewer lane (reviewer_lane: {"lane": NAME}) from the external lane list'
+                                             % carried.get('lane'))
+        if 'reviewer_lane' not in payload:
+            return payload
+        reviewer = _listed(lanes, payload['reviewer_lane']['lane'], op)
+        if reviewer['lane'] == carried.get('lane'):
+            raise CoordinatorRuleRefusal('%s refused: lane %s built this contribution and cannot be its own reviewer'
+                                         % (op, reviewer['lane']))
+        if op == 'approve':
+            builder_vendor = carried.get('vendor')
+            if not isinstance(builder_vendor, str) or not builder_vendor:
+                raise CoordinatorRuleRefusal('approve refused: the carried contribution has no listed vendor')
+            # r2 (combined RC, approve-current-listing): the builder lane is looked up again; a listing that no longer
+            # matches the stamp at contribute (relisted or removed since) refuses until an operator reconciles.
+            current = _listed(lanes, carried.get('lane'), op)
+            if (current['vendor'], current['model_family']) != (carried.get('vendor'), carried.get('model_family')):
+                raise CoordinatorRuleRefusal('approve refused: builder lane %s is now listed as %s, but this contribution '
+                                             'was carried as %s; an operator reconciles the lane list first'
+                                             % (carried.get('lane'), current['vendor'], builder_vendor))
+            if reviewer['vendor'] == builder_vendor:
+                raise CoordinatorRuleRefusal('approve refused: reviewer lane %s and builder lane %s are both vendor %s; '
+                                             'a carried contribution is approved only by a reviewer of another vendor '
+                                             '(kittrial-5bb.668, the PM\'s rule)'
+                                             % (reviewer['lane'], carried.get('lane'), builder_vendor))
+            if same_party(actor, carried.get('lane'), owners):
+                raise CoordinatorRuleRefusal('approve refused: %s is the builder lane %s\'s party'
+                                             % (named_rule_actor(actor), carried.get('lane')))
+        return dict(payload, reviewer_lane=reviewer)
+    return payload
+
+
 def execute(rows, task, actor, payload, run, operators=None, journal=None, review_writes=None,
             independent_approval=False, coordinator_writes=False, owners=None, verified_web_authority=False,
-            verifiers=None, identity_names=None, move_coordinator=None, ci_gate=None):
+            verifiers=None, identity_names=None, move_coordinator=None, ci_gate=None,
+            external_builder=False, lanes=None, known_names=None):
     """Validate, CAS and append once; return receipt and projected review state.
 
     ``journal`` is the project directory holding the host-issued
@@ -3697,6 +3883,8 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, revie
             move_coordinator or (lambda recipient: (verified_web_authority and recipient == actor)
                                  or listed_operator_actor(recipient, operators, load_party_owners(owners)[0])),
         )
+    payload = carried_rules(payload, actor, issue, state, operators, owners, external_builder, independent_approval,
+                            lanes, known_names)
     if payload['operation'] in ('request-changes', 'request-review', 'decline-review') and closed:
         raise ValueError('Reopen the closed task explicitly before requesting changes or a review')
     if payload['operation'] == 'withdraw':

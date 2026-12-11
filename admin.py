@@ -679,6 +679,99 @@ def operators(root, strict=False):
                              'or unset ORCHESTRA_OPERATORS before this command.')
     return allowed
 
+def external_builder_contributions(root, warnings=None):
+    """The per-installation switch for WRITING contributions carried for an external builder lane, and approvals
+    naming a reviewer lane (kittrial-5bb.668). OFF by default: a kit built before it fails closed on a chain carrying
+    one, so it is turned on only once every kit reading this tracker understands it. `deployment.private.json`'s
+    `external_builder_contributions` is the single source; a value that is not true or false reads as OFF with a
+    warning, as `review_workflow_writes` does."""
+    marker = root/'deployment.private.json'
+    if not marker.is_file():
+        return False
+    value = deployment_document(marker).get('external_builder_contributions')
+    if isinstance(value, bool):
+        return value
+    if value is not None:
+        message = ('deployment external_builder_contributions is %r, not true or false; reading it as off' % (value,))
+        if warnings is not None:
+            warnings.append('WARNING: ' + message)
+        else:
+            print('WARNING: ' + message, file=sys.stderr)
+    return False
+
+
+def external_builder_switch(root, action, actor):
+    """`admin.py external-builder-contributions status|on|off` (kittrial-5bb.668): an operator flips the setting under
+    the deployment switch lock; every flip is audited in deployment.private.json with what it was before. A flip
+    that changes nothing writes nothing."""
+    from recovery import identity
+    actor = identity(actor, 'Invalid actor identity')
+    if action not in ('status', 'on', 'off'):
+        raise ValueError('Invalid external-builder-contributions action')
+    marker = root/'deployment.private.json'
+    if not marker.is_file():
+        raise ValueError('Deployment is not installed; run install first')
+    key, audit_key = 'external_builder_contributions', 'external_builder_contributions_audit'
+    if action == 'status':
+        return {key: external_builder_contributions(root, warnings=[])}
+    with review_writes_lock(root):
+        if actor not in operators(root, strict=True):
+            raise ValueError('external-builder-contributions requires an actor on the deployment operator allowlist')
+        cfg = config(root)
+        audit = cfg.get(audit_key, [])
+        if not isinstance(audit, list):
+            raise ValueError('%s is not a list: an operator repairs it before the next flip' % audit_key)
+        current = external_builder_contributions(root, warnings=[])
+        enabled = action == 'on'
+        if enabled == current and isinstance(cfg.get(key, False), bool):
+            return {key: current, 'changed': False, 'audit_records': len(audit)}
+        cfg[key] = enabled
+        cfg[audit_key] = audit + [{'actor': actor, 'at': utc_stamp(), 'previous': current, 'enabled': enabled}]
+        atomic_private_write(marker, json.dumps(cfg))
+    if enabled:
+        print('Note: a kit older than this one fails closed on a task carrying a carried contribution; turn this on '
+              'only when every kit reading this tracker understands it.', file=sys.stderr)
+    return {key: enabled, 'changed': True, 'audit_records': len(audit) + 1}
+
+
+def external_lanes_command(root, project, action, actor, name=None, vendor=None, model_family=None):
+    """`admin.py external-lanes list|set|remove` (kittrial-5bb.668, the PM's Q3): the project's operator-kept list
+    of external file-route lanes. Only an actor on the deployment operator allowlist changes it; every change is
+    audited in the file with what it was before and after. Held under the deployment switch lock."""
+    import external_lanes
+    from recovery import identity
+    path = project_dir(root, project)
+    if not path.is_dir():
+        raise ValueError('No project %s' % project)
+    actor = identity(actor, 'Invalid actor identity')
+    if action not in ('list', 'set', 'remove'):
+        raise ValueError('Invalid external-lanes action')
+    if action == 'list':
+        return {'project': project, 'lanes': external_lanes.load(path)}
+    external_lanes.valid_name(name, 'name')
+    if action == 'set':
+        external_lanes.valid_token(vendor, 'vendor')
+        external_lanes.valid_token(model_family, 'model family')
+    with review_writes_lock(root):
+        # r2 (Neon OBSERVATION): the allowlist is read under the same lock as the change it authorizes.
+        if actor not in operators(root, strict=True):
+            raise ValueError('external-lanes %s requires an actor on the deployment operator allowlist' % action)
+        document = external_lanes.read_document(path)
+        before = document['lanes'].get(name)
+        if action == 'remove' and before is None:
+            raise ValueError('lane %s is not on the list' % name)
+        after = {'vendor': vendor, 'model_family': model_family} if action == 'set' else None
+        if after is None:
+            document['lanes'].pop(name)
+        else:
+            document['lanes'][name] = after
+        document['audit'].append({'actor': actor, 'at': utc_stamp(), 'action': action, 'name': name,
+                                  'before': before, 'after': after})
+        external_lanes.parse(json.dumps(document))                     # never write what the readers refuse
+        atomic_private_write(path/external_lanes.FILE, json.dumps(document, indent=1, sort_keys=True))
+    return {'project': project, 'lanes': document['lanes'], 'audit_records': len(document['audit'])}
+
+
 def review_workflow_writes(root, strict=False, warnings=None):
     """The per-installation switch for WRITING the new review-workflow shapes.
 
@@ -13536,6 +13629,18 @@ def _main():
                         %AUTHORITY_CHANGES_REASON_MAX)
     a.add_argument('--confirm','--confirm-revoke',action='store_true',dest='confirm_revoke',
                    help='with remove: acknowledge that this verifier\'s capability verifications stop reading verified')
+    a=sub.add_parser('external-builder-contributions',help='read or flip the per-installation setting that allows '
+                     'contributions carried for an external lane (kittrial-5bb.668; OFF by default; operator, audited)')
+    a.add_argument('action',choices=['status','on','off'])
+    a.add_argument('--actor',required=True,help='an actor on the deployment operator allowlist')
+    a=sub.add_parser('external-lanes',help='list or change the project\'s operator-kept list of external file-route '
+                     'lanes {name, vendor, model family} (kittrial-5bb.668); changes need an operator and are audited')
+    a.add_argument('action',choices=['list','set','remove'])
+    a.add_argument('--project',required=True)
+    a.add_argument('--name')
+    a.add_argument('--vendor')
+    a.add_argument('--model-family',dest='model_family')
+    a.add_argument('--actor',required=True,help='an actor on the deployment operator allowlist')
     a=sub.add_parser('review-writes',help='read or set the per-installation switch that allows WRITING the new review-workflow record shapes (readers understand them either way; OFF by default)')
     a.add_argument('action',choices=['status','on','off'])
     a.add_argument('--actor',required=True,help='an actor on the deployment operator allowlist')
@@ -14908,6 +15013,11 @@ def _main():
     elif args.command=='bound-keys-only':
         print(json.dumps(bound_keys_only_switch(root,args.action,args.actor,args.file,
                                                 without_preview=getattr(args,'without_preview',False))))
+    elif args.command=='external-builder-contributions':
+        print(json.dumps(external_builder_switch(root,args.action,args.actor)))
+    elif args.command=='external-lanes':
+        print(json.dumps(external_lanes_command(root,args.project,args.action,args.actor,name=args.name,
+                                                vendor=args.vendor,model_family=args.model_family)))
     elif args.command=='review-writes':
         result,warnings=review_writes_command(root,args.actor,args.action)
         for line in warnings:print(line,file=sys.stderr)

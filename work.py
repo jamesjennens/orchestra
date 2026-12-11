@@ -1,4 +1,5 @@
 """Review/contribution transport and bounded current work queues."""
+import external_lanes
 import argparse
 import json
 from datetime import datetime, timezone
@@ -1735,11 +1736,20 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
             limit=a.capability_limit,offset=a.capability_offset)
     return result
 
+def pin_tool_model(payload,std_extracted):
+    """(tool, model) of a contribution's standards pin. kittrial-5bb.668: a carried contribution's model is the builder
+    lane's LISTED model family, labelled as listed, never the carrier's declaration (C4)."""
+    carried=payload.get('carried_for')
+    if isinstance(carried,dict) and isinstance(carried.get('model_family'),str):
+        return 'listed for lane %s'%carried['lane'],carried['model_family']
+    return std_extracted.get('declared_tool'),std_extracted.get('declared_model')
+
+
 def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None,review_writes=None,
             independent_approval=False,coordinator_writes=False,owners=None,verified_web_authority=False,
             lanes_scope='all',provenance_writes=True,identity_names=None,comment_authority=None,
             authority_state=None,git_observation=None,standards_context=None,rows=None,attention_service=False,
-            attention_now=None,waiting_now=None,ci_gate=None):
+            attention_now=None,waiting_now=None,ci_gate=None,external_builder=False,known_names=None):
     """``independent_approval``, ``coordinator_writes`` and ``owners`` are the slices
     6 and 7 settings and the project's actor -> principal map (kittrial-5bb.197),
     supplied by the endpoint; all default OFF/absent, so nothing changes for an
@@ -1917,6 +1927,8 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
         from review_workflow import execute as review
         result=review(rows,task,actor,cleaned_payload,run, operators=operators, journal=path,
                       review_writes=review_writes, independent_approval=independent_approval,
+                      external_builder=external_builder, lanes=lambda: external_lanes.load(path),
+                      known_names=known_names,
                       coordinator_writes=coordinator_writes, owners=owners, verified_web_authority=verified_web_authority,
                       verifiers=verifiers, identity_names=identity_names,
                       move_coordinator=comment_authority, ci_gate=ci_gate)
@@ -2003,14 +2015,19 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                 std_extracted.get('declared_tool'),std_extracted.get('declared_model'))
         result=review(rows,task,actor,cleaned_payload,run, operators=operators, journal=path,
                       review_writes=review_writes, independent_approval=independent_approval,
+                      external_builder=external_builder, lanes=lambda: external_lanes.load(path),
+                      known_names=known_names,
                       coordinator_writes=coordinator_writes, owners=owners, verified_web_authority=verified_web_authority,
                       verifiers=verifiers, identity_names=identity_names,
                       move_coordinator=comment_authority, ci_gate=ci_gate)
         if reg_status=='active' and result.get('comment_id'):
+            stamped=dict(cleaned_payload)
+            if isinstance(cleaned_payload.get('carried_for'),dict):
+                stamped['carried_for']=external_lanes.lookup(external_lanes.load(path),cleaned_payload['carried_for']['lane'])
+            tool,model=pin_tool_model(stamped,std_extracted)
             review_standards.record_contribution_pin(
                 std_store,result['comment_id'],cleaned_payload['commit'],
-                declared_tool=std_extracted.get('declared_tool'),
-                declared_model=std_extracted.get('declared_model'))
+                declared_tool=tool,declared_model=model)
         return result
 
     if op=='request-changes':
@@ -2057,6 +2074,8 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                             git_timed_out=git_timed_out and not git_tree_avail)
         result=review(rows,task,actor,cleaned_payload,run, operators=operators, journal=path,
                       review_writes=review_writes, independent_approval=independent_approval,
+                      external_builder=external_builder, lanes=lambda: external_lanes.load(path),
+                      known_names=known_names,
                       coordinator_writes=coordinator_writes, owners=owners, verified_web_authority=verified_web_authority,
                       verifiers=verifiers, identity_names=identity_names,
                       move_coordinator=comment_authority, ci_gate=ci_gate)
@@ -2118,6 +2137,8 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
         try:
             result=review(rows,task,actor,cleaned_payload,run, operators=operators, journal=path,
                           review_writes=review_writes, independent_approval=independent_approval,
+                          external_builder=external_builder, lanes=lambda: external_lanes.load(path),
+                          known_names=known_names,
                           coordinator_writes=coordinator_writes, owners=owners, verified_web_authority=verified_web_authority,
                           verifiers=verifiers, identity_names=identity_names,
                           move_coordinator=comment_authority, ci_gate=ci_gate)
@@ -2151,6 +2172,8 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
 
     result=review(rows,task,actor,cleaned_payload,run, operators=operators, journal=path,
                   review_writes=review_writes, independent_approval=independent_approval,
+                  external_builder=external_builder, lanes=lambda: external_lanes.load(path),
+                  known_names=known_names,
                   coordinator_writes=coordinator_writes, owners=owners, verified_web_authority=verified_web_authority,
                   verifiers=verifiers, identity_names=identity_names,
                   move_coordinator=comment_authority, ci_gate=ci_gate)

@@ -1164,10 +1164,11 @@ class EndpointReviewSwitchTests(unittest.TestCase):
                       verifiers=None, review_writes=None, independent_approval=False,
                       coordinator_writes=False, owners=None, verified_web_authority=False,
                       lanes_scope='all', provenance_writes=True, identity_names=None,
-                      comment_authority=None, ci_gate=None):
+                      comment_authority=None, ci_gate=None, external_builder=False, known_names=None):
             seen['comment_authority'] = comment_authority
             seen['ci_gate'] = ci_gate
             seen['review_writes'] = review_writes
+            seen['external_builder'] = external_builder
             seen['provenance_writes'] = provenance_writes
             seen['independent_approval'] = independent_approval
             seen['coordinator_writes'] = coordinator_writes

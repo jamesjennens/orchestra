@@ -294,6 +294,8 @@ class NoUnguardedParseTests(unittest.TestCase):
             # rejection so a malformed or deeply nested gate file fails closed as damaged.
             'admin.py': 17,
             'context_find.py': 1,  # bounded, duplicate-field-refusing continuation token
+            # kittrial-5bb.668 r2 (Neon 1): the operator-kept external lane list, refusing a name given twice.
+            'external_lanes.py': 1,
             # D2: bounded native history, review VOID and preserved target payload.
             'lifecycle_audit.py': 3,
             # kittrial-5bb.385: rooms.py parses the room record, the index, and each stored
