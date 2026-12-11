@@ -9,7 +9,7 @@
     "password reset agent impact preview",
     "Office always revokes agent credentials"
   ],
-  "summary": "Password change, reset redemption and account disable always revoke sessions and worker credentials. Office always revokes agent credentials; only a validated Home policy with the account-change switch exactly false keeps them. Reset issuance freezes the issuing superuser's permitted choice on the token, redemption offers no override, and current policy can only tighten it. Legacy or malformed token choices and unreadable effective policies revoke. Token-validated and authenticated previews return only agent/credential IDs, agent names and intended dispositions without mutation; final audit records actual revoked and kept IDs. All selected narrowings share one locked whole-state save and reconcile carries revoked/used narrowings. Kept credentials of disabled owners remain unusable.",
+  "summary": "Password change, reset redemption and account disable always revoke sessions and worker credentials. Office always revokes agent credentials; only a validated Home policy with the account-change switch exactly false keeps them. Reset issuance freezes the issuing superuser's permitted choice on the token, redemption offers no override, and current policy can only tighten it. Legacy or malformed token choices and unreadable effective policies revoke. Dedicated token-validated and authenticated preview routes return only agent/credential IDs, agent names and intended dispositions without mutation; reset-issue audit records projected IDs and final audit records actual revoked and kept IDs with exact affected agent IDs. All selected narrowings share one locked whole-state save and reconcile carries revoked/used narrowings. Kept credentials of disabled owners remain unusable.",
   "requirements": [],
   "anchors": [
     "docs/HTTP_DEPLOYMENT.md#password-rule",
@@ -41,6 +41,7 @@
     "tests/test_http_agents.py",
     "tests/test_agent_lifetime_real_bd.py",
     "tests/test_http_client.py",
+    "tests/test_account_change_review_r5.py",
     "tests/web_account_agent_policy.mjs"
   ],
   "owner": "person:orchestra-coordinator",

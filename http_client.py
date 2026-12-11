@@ -225,6 +225,13 @@ class Client:
 
     # -- wire ------------------------------------------------------------------
     def request(self, method, path, body=None, *, key=None, anonymous=False, headers=None):
+        preview_path = path == '/v1/accounts/reset/redeem' or (
+            path.startswith('/v1/accounts/') and path.endswith(('/password', '/disable')))
+        if method == 'POST' and preview_path and isinstance(body, dict) and body.get('preview') is True:
+            # Legacy preview calls must never reach a released server's mutation route.
+            path += '/preview'
+            body = dict(body)
+            body.pop('preview')
         headers = dict(headers or {})
         payload = None
         if body is not None:

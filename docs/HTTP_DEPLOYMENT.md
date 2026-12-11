@@ -3233,7 +3233,8 @@ revoked one that was wider then seeded the next renewal once nothing worked).
   `agent_ids` and `target_credential_ids`, captured before revocation/pruning.
   These events have no project ID: project-filtered HTTP audit reads do not expose
   them. They are available only in the private service state; no new audit-read
-  permission or endpoint is implied.
+  permission or endpoint is implied. On `accounts.disable`, `agent_ids` names only agents
+  with classified live credentials and `owner_agent_ids` separately names every owned agent.
   "Newest" is by the host clock at issue, so after a backward clock
   step a newer dead record can be deleted before an older one; nothing but that short
   history depends on the order.
@@ -4522,17 +4523,29 @@ revoke stays revoked, and a frozen keep becomes revoke if the current policy tig
 cannot be read. A legacy token without the field, or a malformed value, revokes. Issuing
 the token itself changes no credentials.
 
-The redemption routes additionally accept an optional JSON boolean `preview`. A valid
-preview performs the same password, live-token, account-binding, enabled and expiry checks
-and returns each currently unrevoked agent credential's ID, agent ID/name and intended
-`keep`/`revoke` disposition without consuming the token or changing the account. The same
-preview field is available on authenticated password-change and disable requests after
-the final operation's authority, password and ownership guards. Previews reveal nothing
-for an invalid or mismatched reset token and never let the requester choose a disposition.
-The browser shows this impact and requires a separate explicit confirmation before the
-final mutation. Final audit entries record the recomputed revoked and kept credential IDs
-and policy choice, including `committed-unsaved` rather than durable success when the
-whole-state save fails before atomic replacement.
+Dedicated preview routes are available at `POST /v1/accounts/reset/redeem/preview`,
+`POST /v1/accounts/{id}/reset/redeem/preview`, `POST /v1/accounts/{id}/password/preview`
+and `POST /v1/accounts/{id}/disable/preview`. Their request bodies are the corresponding
+final fields without a `preview` field. A released server that does not know these routes
+refuses them instead of performing the final mutation. The older routes retain their
+optional JSON boolean `preview` for compatibility, but the browser and Python client use
+only the dedicated routes. A valid preview performs the same password, live-token,
+account-binding, enabled and expiry checks and returns each currently unrevoked agent
+credential's ID, agent ID/name and intended `keep`/`revoke` disposition without consuming
+the token or changing the account. Authenticated previews run after the final operation's
+authority, password and ownership guards. Previews reveal nothing for an invalid or
+mismatched reset token and never let the requester choose a disposition. The browser shows
+this impact and requires a separate explicit confirmation before the final mutation. If
+that final request is throttled after confirmation, resubmitting unchanged inputs retries
+the final request rather than consuming another preview attempt.
+
+Reset-issue audit entries record the frozen policy choice and projected credential/agent
+IDs under `projected_*` keys, plus whether issuing withdrew a previous reset. Final
+password-change, redemption and disable audit entries record the recomputed revoked and
+kept credential IDs and policy choice, including `committed-unsaved` rather than durable
+success when the whole-state save fails before atomic replacement. Their `agent_ids` come
+only from the classified credential rows; account disable separately records every owned
+agent under `owner_agent_ids`. Audit metadata is complete before the event is appended.
 
 The server remains the authority: `http_auth.py` refuses an empty password and one longer
 than 1024 characters, refuses one shorter than the configured minimum with a sentence

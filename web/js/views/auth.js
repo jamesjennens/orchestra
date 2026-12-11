@@ -109,6 +109,7 @@ export function redeem(ctx) {
     field({ id: 'new_password', label: 'New password', type: 'password', autocomplete: 'new-password', hint: passwordHint(ctx.me), required: true }),
     field({ id: 'confirm_password', label: 'Repeat new password', type: 'password', autocomplete: 'new-password', required: true }),
     h('button', { type: 'submit', class: 'primary' }, 'Set password'));
+  let confirmedRedemption = null;
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
     const v = formValues(form);
@@ -117,19 +118,30 @@ export function redeem(ctx) {
     setFieldError(form, 'new_password', '');
     if (v.new_password !== v.confirm_password) return setFieldError(form, 'confirm_password', PASSWORD_MISMATCH);
     setFieldError(form, 'confirm_password', '');
+    const inputs = { account: v.account.trim(), code: v.code.trim(), password: v.new_password };
+    const finalRedeem = () => ctx.api.redeemReset(inputs.account, inputs.code, inputs.password);
+    const unchanged = confirmedRedemption && confirmedRedemption.account === inputs.account
+      && confirmedRedemption.code === inputs.code && confirmedRedemption.password === inputs.password;
     try {
-      const preview = await ctx.api.redeemReset(v.account.trim(), v.code.trim(), v.new_password, true);
-      if (preview && preview.preview === true) {
-        const confirmed = await confirmDialog({
-          title: 'Confirm your new password',
-          body: `The reset code is valid. ${agentImpact(preview)} All existing sessions will be signed out.`,
-          confirmLabel: 'Set password',
-        });
-        if (!confirmed) return;
-        await ctx.api.redeemReset(v.account.trim(), v.code.trim(), v.new_password);
+      if (unchanged) {
+        await finalRedeem();
+      } else {
+        const preview = await ctx.api.redeemReset(inputs.account, inputs.code, inputs.password, true);
+        if (preview && preview.preview === true) {
+          const confirmed = await confirmDialog({
+            title: 'Confirm your new password',
+            body: `The reset code is valid. ${agentImpact(preview)} All existing sessions will be signed out.`,
+            confirmLabel: 'Set password',
+          });
+          if (!confirmed) return;
+          confirmedRedemption = inputs;
+          await finalRedeem();
+        }
       }
+      confirmedRedemption = null;
       ctx.root.replaceChildren(login(ctx));
     } catch (error) {
+      if (error.status !== 429) confirmedRedemption = null;
       status.textContent = error.status === 401 || error.status === 404 ? 'That reset code is not valid or has expired. Ask your administrator for a new one.' : describe(error);
       status.hidden = false;
     }

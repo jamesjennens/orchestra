@@ -2080,7 +2080,8 @@ class Service:
         return True
 
     def audit(self, request_id, principal, action, outcome, *, project_id=None, reason=None,
-              actor=None, requirement_id=None, original_operation_id=None, recovery_operation_id=None):
+              actor=None, requirement_id=None, original_operation_id=None, recovery_operation_id=None,
+              metadata=None):
         """Append one redacted audit event. Secrets and payloads must never reach here."""
         event = {
             'time': now_iso(self._now()),
@@ -2096,6 +2097,8 @@ class Service:
         if requirement_id is not None:
             event.update(requirement_id=requirement_id, original_operation_id=original_operation_id,
                          recovery_operation_id=recovery_operation_id)
+        if metadata:
+            event.update(metadata)
         with self.store.lock:
             self.state['audit'].append(event)
             if not self._audit_defer_trim and len(self.state['audit']) > AUDIT_LIMIT:
@@ -2372,20 +2375,33 @@ class Service:
         items.sort(key=lambda item: item['credential_id'])
         return {'revoke_agent_credentials_on_account_change': revoke, 'agent_credentials': items}
 
-    def _account_change_audit(self, user_id, revoke):
-        target, kept = [], []
+    def _account_change_audit(self, user_id, revoke, owner_agents=False):
+        target, kept, agent_ids = [], [], set()
         for credential_id, credential in self.state['credentials'].items():
             if credential.get('user_id') != user_id or credential.get('revoked'):
                 continue
-            if credential.get('agent_id') and not revoke:
+            agent_id = credential.get('agent_id')
+            if agent_id:
+                agent_ids.add(agent_id)
+            if agent_id and not revoke:
                 kept.append(credential_id)
             else:
                 target.append(credential_id)
-        agent_ids = sorted(agent_id for agent_id, agent in self.state['agents'].items()
-                           if agent.get('owner') == user_id)
-        return {'agent_ids': agent_ids, 'target_credential_ids': sorted(target),
-                'kept_credential_ids': sorted(kept),
-                'revoke_agent_credentials_on_account_change': revoke}
+        result = {'agent_ids': sorted(agent_ids), 'target_credential_ids': sorted(target),
+                  'kept_credential_ids': sorted(kept),
+                  'revoke_agent_credentials_on_account_change': revoke}
+        if owner_agents:
+            result['owner_agent_ids'] = sorted(
+                agent_id for agent_id, agent in self.state['agents'].items()
+                if agent.get('owner') == user_id)
+        return result
+
+    def _account_reset_issue_audit(self, user_id, revoke):
+        audit = self._account_change_audit(user_id, revoke)
+        audit['projected_agent_ids'] = audit.pop('agent_ids')
+        audit['projected_target_credential_ids'] = audit.pop('target_credential_ids')
+        audit['projected_kept_credential_ids'] = audit.pop('kept_credential_ids')
+        return audit
 
     def change_password(self, principal, user_id, current_password, new_password,
                         source='local', shared_source=False, preview=False):
@@ -2443,7 +2459,7 @@ class Service:
             user = self._user(user_id)
             revoke = self._account_change_revocation(revoke_agent_credentials_on_account_change)
             impact = self._account_change_impact(user_id, revoke)
-            audit = self._account_change_audit(user_id, revoke)
+            audit = self._account_reset_issue_audit(user_id, revoke)
             token = new_token()
             # Issued on the monotone clock, so a value issued during a forward jump that
             # is later corrected never lives past its TTL on that same clock. The raw
@@ -2457,6 +2473,7 @@ class Service:
                 if record['user_id'] == user_id and not record['used']:
                     del self.state['reset_tokens'][existing]
                     superseded = True
+            audit['withdrawn_previous_reset'] = superseded
             try:
                 with self._widening() as change:
                     change.created(self.state['reset_tokens'], token_hash(token))
@@ -2575,7 +2592,7 @@ class Service:
             impact = self._account_change_impact(user_id, revoke)
             if preview:
                 return dict(impact, id=user_id, preview=True)
-            audit = self._account_change_audit(user_id, revoke)
+            audit = self._account_change_audit(user_id, revoke, owner_agents=True)
             try:
                 user['disabled'] = True
                 # A pending reset value must not outlive the account's use either (kittrial-5bb.501 r2,

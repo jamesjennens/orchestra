@@ -8023,17 +8023,16 @@ class ApiHandler(BaseHTTPRequestHandler):
                 public, stored = fn()
         except UncertainOutcome as error:
             self.service.idempotency_unknown(digest)
-            event = self.service.audit(ctx.request_id, ctx.principal, route_name, 'unknown',
-                                       project_id=project_id, reason=reason or 'uncertain')
             # The lifecycle write records the step's task, dimension and deterministic
             # operation identity on an uncertain answer too, so the integration-check
             # ledger can say which step to resume with the same identity
             # (kittrial-5bb.383). Other routes carry no such metadata.
-            if audit_metadata:
-                event.update(audit_metadata)
+            metadata = dict(audit_metadata or {})
             err_detail = getattr(error, 'detail', None)
             if isinstance(err_detail, dict) and err_detail.get('comment_id') is not None:
-                event['comment_id'] = err_detail['comment_id']
+                metadata['comment_id'] = err_detail['comment_id']
+            self.service.audit(ctx.request_id, ctx.principal, route_name, 'unknown',
+                               project_id=project_id, reason=reason or 'uncertain', metadata=metadata)
             self.service.store.save()
             msg = getattr(error, 'message', None) or (
                 self.UNCERTAIN if ctx.idempotency_key is not None else self.UNCERTAIN_NO_KEY
@@ -8070,10 +8069,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                 # A narrowing (revoke, demote, remove, disable) whose save failed keeps its effect in memory
                 # (kittrial-5bb.487, http_auth.Service._save_narrowing). Its audit event says so; it is
                 # written with the next save that succeeds, together with the narrowing itself.
-                event = self.service.audit(ctx.request_id, ctx.principal, route_name, 'committed-unsaved',
-                                           project_id=project_id, reason=reason)
-                if audit_metadata:
-                    event.update(audit_metadata)
+                self.service.audit(ctx.request_id, ctx.principal, route_name, 'committed-unsaved',
+                                   project_id=project_id, reason=reason, metadata=audit_metadata)
             raise
         # The server's time of the write, at the top level of the answer and of what is kept for
         # a retry, so that the same request sent again is answered with the time the write was
@@ -8108,10 +8105,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                             project_id, self._lanes_actor(ctx.principal), task, note,
                         )
             if audit_success:
-                event = self.service.audit(ctx.request_id, ctx.principal, route_name, 'committed',
-                                           project_id=project_id, reason=reason)
-                if audit_metadata:
-                    event.update(audit_metadata)
+                self.service.audit(ctx.request_id, ctx.principal, route_name, 'committed',
+                                   project_id=project_id, reason=reason, metadata=audit_metadata)
             if state_saved:
                 # Credential issuance/revocation owns a persistence boundary. A
                 # crash before its receipt must not replay a nonexistent credential.
@@ -10346,6 +10341,15 @@ class ApiHandler(BaseHTTPRequestHandler):
                                                 ctx.query.get('username'),
                                                 request_id=ctx.request_id)
 
+    @route('POST', r'/v1/accounts/(?P<uid>' + ID + r')/password/preview')
+    def account_password_preview(self, ctx):
+        payload = ctx.payload or {}
+        refuse_unknown_fields(payload, ('current_password', 'new_password'), 'A password change preview')
+        return 200, self.service.change_password(
+            ctx.principal, ctx.params['uid'], payload.get('current_password'),
+            payload.get('new_password'), source=self._source(),
+            shared_source=self._source_is_shared(), preview=True)
+
     @route('POST', r'/v1/accounts/(?P<uid>' + ID + r')/password')
     def account_password(self, ctx):
         payload = ctx.payload or {}
@@ -10405,14 +10409,16 @@ class ApiHandler(BaseHTTPRequestHandler):
                             capability=CAP_ACCOUNTS_ADMIN, replay_status=200,
                             audit_metadata=metadata)
 
-    def _account_reset_redeem(self, ctx, identifier, exact_id):
+    def _account_reset_redeem(self, ctx, identifier, exact_id, force_preview=False):
         payload = ctx.payload or {}
-        allowed = ('reset_value', 'new_password', 'preview') if exact_id else \
-            ('identifier', 'reset_value', 'new_password', 'preview')
+        allowed = ['reset_value', 'new_password'] if exact_id else \
+            ['identifier', 'reset_value', 'new_password']
+        if not force_preview:
+            allowed.append('preview')
         metadata = {}
         try:
             refuse_unknown_fields(payload, allowed, 'A reset redemption')
-            preview = payload.get('preview', False)
+            preview = force_preview or payload.get('preview', False)
             if type(preview) is not bool:
                 raise invalid('preview must be a boolean')
             result = self.service.redeem_reset(identifier, payload.get('reset_value'),
@@ -10426,9 +10432,9 @@ class ApiHandler(BaseHTTPRequestHandler):
             if getattr(error, 'kept_narrowing', False):
                 # kittrial-5bb.487: the new password was taken back, the sessions and credentials it
                 # ended stay ended; this route is not a _mutate route, so it says so here itself.
-                event = self.service.audit(ctx.request_id, None, 'accounts.reset.redeem', 'committed-unsaved',
-                                           reason='account=%s' % error.reset_user_id)
-                event.update(getattr(error, 'account_change_audit', {}))
+                self.service.audit(ctx.request_id, None, 'accounts.reset.redeem', 'committed-unsaved',
+                                   reason='account=%s' % error.reset_user_id,
+                                   metadata=getattr(error, 'account_change_audit', {}))
             elif isinstance(error, HttpError):
                 if error.status == 429 and invites.quiet_throttle(self.service, self._source(),
                                                                   self._source_is_shared()):
@@ -10442,11 +10448,21 @@ class ApiHandler(BaseHTTPRequestHandler):
             raise
         # Redemption is anonymous but token-authorized: record the resolved account, never the
         # supplied identifier, reset value or new password.
-        event = self.service.audit(ctx.request_id, None, 'accounts.reset.redeem', 'committed',
-                                   reason='account=%s' % result['id'])
-        event.update(metadata)
+        self.service.audit(ctx.request_id, None, 'accounts.reset.redeem', 'committed',
+                           reason='account=%s' % result['id'], metadata=metadata)
         self.service.store.save()
         return 200, result
+
+    @route('POST', r'/v1/accounts/reset/redeem/preview', anonymous=True, csrf=False)
+    def account_reset_redeem_preview_by_name(self, ctx):
+        payload = ctx.payload or {}
+        return self._account_reset_redeem(ctx, payload.get('identifier'), exact_id=False,
+                                          force_preview=True)
+
+    @route('POST', r'/v1/accounts/(?P<uid>' + ID + r')/reset/redeem/preview', anonymous=True,
+           csrf=False)
+    def account_reset_redeem_preview(self, ctx):
+        return self._account_reset_redeem(ctx, ctx.params['uid'], exact_id=True, force_preview=True)
 
     @route('POST', r'/v1/accounts/reset/redeem', anonymous=True, csrf=False)
     def account_reset_redeem_by_name(self, ctx):
@@ -10582,6 +10598,11 @@ class ApiHandler(BaseHTTPRequestHandler):
                 raise
         return self._mutate(ctx, 'invites.accept', None, accept, status=201, capability=CAP_AGENTS,
                             replay_status=200)
+
+    @route('POST', r'/v1/accounts/(?P<uid>' + ID + r')/disable/preview')
+    def account_disable_preview(self, ctx):
+        refuse_unknown_fields(ctx.payload or {}, (), 'An account disable preview')
+        return 200, self.service.disable_user(ctx.principal, ctx.params['uid'], preview=True)
 
     @route('POST', r'/v1/accounts/(?P<uid>' + ID + r')/disable')
     def account_disable(self, ctx):

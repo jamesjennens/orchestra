@@ -73,14 +73,14 @@ const impact = {
   await api.disableAccount('usr_alex', true);
   assert.deepEqual(sent.map(({ path, body }) => ({ path, body })), [
     { path: '/v1/accounts/reset/redeem', body: { identifier: 'alex', reset_value: 'code', new_password: 'new-password' } },
-    { path: '/v1/accounts/reset/redeem', body: { identifier: 'alex', reset_value: 'code', new_password: 'new-password', preview: true } },
+    { path: '/v1/accounts/reset/redeem/preview', body: { identifier: 'alex', reset_value: 'code', new_password: 'new-password' } },
     { path: '/v1/accounts/usr_alex/password', body: { current_password: 'old-password', new_password: 'new-password' } },
-    { path: '/v1/accounts/usr_alex/password', body: { current_password: 'old-password', new_password: 'new-password', preview: true } },
+    { path: '/v1/accounts/usr_alex/password/preview', body: { current_password: 'old-password', new_password: 'new-password' } },
     { path: '/v1/accounts/usr_alex/reset', body: {} },
     { path: '/v1/accounts/usr_alex/reset', body: { revoke_agent_credentials_on_account_change: false } },
     { path: '/v1/accounts/usr_alex/reset', body: { revoke_agent_credentials_on_account_change: true } },
     { path: '/v1/accounts/usr_alex/disable', body: {} },
-    { path: '/v1/accounts/usr_alex/disable', body: { preview: true } },
+    { path: '/v1/accounts/usr_alex/disable/preview', body: {} },
   ]);
 }
 
@@ -232,22 +232,15 @@ async function usersPage(ctx) {
   clearDialogs();
 }
 
-// Home's revoke default still permits an explicit keep, and the checkbox starts checked.
+// Home with required revocation offers no keep control and sends the required choice.
 {
   const ctx = usersContext('home', true);
   const page = await usersPage(ctx);
   const revoked = await dialogFor(button(page, 'Reset password').dispatch('click'));
-  const toggle = dispositionControls(revoked.dialog)[0];
-  assert(toggle);
-  assert.equal(Boolean(toggle.checked), true);
+  assert.equal(dispositionControls(revoked.dialog).length, 0);
+  assert(revoked.dialog.textContent.includes('Home policy requires revocation'));
   await answer(revoked, 'Issue reset code');
   assert.deepEqual(ctx.calls[0], ['reset', 'usr_alex', true]);
-  clearDialogs();
-
-  const kept = await dialogFor(button(page, 'Reset password').dispatch('click'));
-  dispositionControls(kept.dialog)[0].checked = false;
-  await answer(kept, 'Issue reset code');
-  assert.deepEqual(ctx.calls[1], ['reset', 'usr_alex', false]);
   clearDialogs();
 }
 
@@ -291,6 +284,197 @@ async function usersPage(ctx) {
     ['disable', 'usr_alex'],
   ]);
   clearDialogs();
+}
+
+// CR-02: a released server refuses the distinct routes and never sees a mutation.
+{
+  const sent = [];
+  const api = createApi(async (method, path, headers, body) => {
+    sent.push({ method, path, body: body === undefined ? null : JSON.parse(body) });
+    return { status: 404, data: { error: { code: 'not_found', message: 'Released server' } } };
+  });
+  for (const preview of [
+    () => api.redeemReset('alex', 'code', 'new-password', true),
+    () => api.changePassword('usr_alex', 'old-password', 'new-password', true),
+    () => api.disableAccount('usr_alex', true),
+  ]) {
+    await assert.rejects(preview, (error) => error.status === 404);
+  }
+  assert.deepEqual(sent.map(({ path }) => path), [
+    '/v1/accounts/reset/redeem/preview',
+    '/v1/accounts/usr_alex/password/preview',
+    '/v1/accounts/usr_alex/disable/preview',
+  ]);
+  assert(sent.every(({ path }) => path.endsWith('/preview')));
+}
+
+// CR-08: no disposition control belongs anywhere on the signed-out redemption page.
+{
+  const ctx = redeemContext();
+  const page = auth.redeem(ctx);
+  assert.equal(dispositionControls(page).length, 0);
+}
+
+// CR-01: the reset dialog consumes the effective policy returned by the same page's PATCH.
+{
+  const ctx = usersContext('office');
+  const page = await usersPage(ctx);
+  ctx.api.updateAgentCredentialPolicy = async (values) => {
+    ctx.calls.push(['policy', values]);
+    return { policy: { ...ctx.policy, profile: 'home', revoke_agent_credentials_on_account_change: false } };
+  };
+  const panel = page.all((element) => element.attributes['aria-labelledby'] === 'agent-policy-heading')[0];
+  panel.querySelector('#agent-policy-profile').value = 'home';
+  panel.querySelector('#agent-policy-reason').value = 'Switch to Home keep';
+  await panel.querySelector('form').dispatch('submit');
+  const pending = await dialogFor(button(page, 'Reset password').dispatch('click'));
+  assert(pending.dialog.textContent.includes('Home policy permits keeping'));
+  const toggle = dispositionControls(pending.dialog)[0];
+  assert(toggle);
+  assert.equal(Boolean(toggle.checked), false);
+  await answer(pending, 'Issue reset code');
+  assert.deepEqual(ctx.calls.at(-1), ['reset', 'usr_alex', false]);
+  clearDialogs();
+}
+
+// CR-01 and CR-03: a confirmed required revocation is always sent explicitly as true.
+for (const profile of ['office', 'home']) {
+  const ctx = usersContext(profile, true);
+  const page = await usersPage(ctx);
+  const pending = await dialogFor(button(page, 'Reset password').dispatch('click'));
+  assert.equal(dispositionControls(pending.dialog).length, 0);
+  assert(pending.dialog.textContent.includes('requires revocation')
+    || pending.dialog.textContent.includes('always revokes'));
+  await answer(pending, 'Issue reset code');
+  assert.deepEqual(ctx.calls.at(-1), ['reset', 'usr_alex', true]);
+  clearDialogs();
+}
+
+// CR-03: malformed Home values are not validated keep permission and fail closed.
+for (const malformed of [undefined, null, 0, 'false']) {
+  const ctx = usersContext('home');
+  ctx.policy.revoke_agent_credentials_on_account_change = malformed;
+  const page = await usersPage(ctx);
+  const pending = await dialogFor(button(page, 'Reset password').dispatch('click'));
+  assert.equal(dispositionControls(pending.dialog).length, 0);
+  assert(pending.dialog.textContent.includes('Home policy requires revocation'));
+  await answer(pending, 'Issue reset code');
+  assert.deepEqual(ctx.calls.at(-1), ['reset', 'usr_alex', true]);
+  clearDialogs();
+}
+
+// CR-07: a throttled confirmed redemption retries the final call with unchanged inputs.
+{
+  const ctx = redeemContext();
+  let finalCalls = 0;
+  ctx.api.redeemReset = async (...args) => {
+    ctx.calls.push(args);
+    if (args[3] === true) return impact;
+    finalCalls += 1;
+    if (finalCalls === 1) throw { status: 429, message: 'Wait for the slow-mode slot' };
+    return { id: 'usr_alex', password_set: true };
+  };
+  const form = fillRedeem(ctx);
+  const pending = await dialogFor(form.dispatch('submit'));
+  await answer(pending, 'Set password');
+  assert.equal(ctx.calls.length, 2);
+  assert.equal(ctx.calls[1][3], undefined);
+  await form.dispatch('submit');
+  assert.equal(ctx.calls.length, 3);
+  assert.equal(ctx.calls[2][3], undefined);
+  assert(ctx.root.textContent.includes('Sign in'));
+}
+
+// CR-07: a throttled confirmed password change retries only the final request.
+{
+  const ctx = accountContext();
+  let finalCalls = 0;
+  ctx.api.changePassword = async (...args) => {
+    ctx.calls.push(args);
+    if (args[3] === true) return impact;
+    finalCalls += 1;
+    if (finalCalls === 1) throw { status: 429, message: 'Wait for the slow-mode slot' };
+    return { id: 'usr_alex', changed: true };
+  };
+  const page = await admin.account(ctx);
+  const form = page.querySelector('form');
+  fill(form, { current: 'old-password', next: 'new-password', confirm: 'new-password' });
+  const pending = await dialogFor(form.dispatch('submit'));
+  await answer(pending, 'Change password');
+  assert.equal(ctx.calls.length, 2);
+  await form.dispatch('submit');
+  assert.equal(ctx.calls.length, 3);
+  assert.equal(ctx.calls[2][3], undefined);
+  assert.equal(page.querySelector('#account-status').hidden, false);
+}
+
+// CR-07: changed redemption inputs after a 429 require a fresh preview and confirmation.
+{
+  const ctx = redeemContext();
+  let finalCalls = 0;
+  ctx.api.redeemReset = async (...args) => {
+    ctx.calls.push(args);
+    if (args[3] === true) return impact;
+    finalCalls += 1;
+    if (finalCalls === 1) throw { status: 429, message: 'Wait for the slow-mode slot' };
+    return { id: 'usr_alex', password_set: true };
+  };
+  const form = fillRedeem(ctx);
+  const first = await dialogFor(form.dispatch('submit'));
+  await answer(first, 'Set password');
+  form.querySelector('#code').value = 'changed-code';
+  const changed = await dialogFor(form.dispatch('submit'));
+  assert.equal(ctx.calls.length, 3);
+  assert.equal(ctx.calls[2][3], true);
+  await answer(changed, 'Set password');
+  assert.equal(ctx.calls.length, 4);
+  assert.equal(ctx.calls[3][3], undefined);
+}
+
+// CR-07: a non-429 final failure clears the confirmation and requires a fresh preview.
+{
+  const ctx = accountContext();
+  let finalCalls = 0;
+  ctx.api.changePassword = async (...args) => {
+    ctx.calls.push(args);
+    if (args[3] === true) return impact;
+    finalCalls += 1;
+    if (finalCalls === 1) throw { status: 401, message: 'Final authority changed' };
+    return { id: 'usr_alex', changed: true };
+  };
+  const page = await admin.account(ctx);
+  const form = page.querySelector('form');
+  fill(form, { current: 'old-password', next: 'new-password', confirm: 'new-password' });
+  const first = await dialogFor(form.dispatch('submit'));
+  await answer(first, 'Change password');
+  const again = await dialogFor(form.dispatch('submit'));
+  assert.equal(ctx.calls.length, 3);
+  assert.equal(ctx.calls[2][3], true);
+  await answer(again, 'Cancel');
+  clearDialogs();
+}
+
+// CR-07: a throttled confirmed disable retries only the final request.
+{
+  const ctx = usersContext('home');
+  const page = await usersPage(ctx);
+  let finalCalls = 0;
+  ctx.api.disableAccount = async (...args) => {
+    ctx.calls.push(['disable', ...args]);
+    if (args[1] === true) return impact;
+    finalCalls += 1;
+    if (finalCalls === 1) throw { status: 429, message: 'Wait for the slow-mode slot' };
+    return { id: 'usr_alex', disabled: true };
+  };
+  const pending = await dialogFor(button(page, 'Disable').dispatch('click'));
+  await answer(pending, 'Disable account');
+  assert.deepEqual(ctx.calls.map(([name]) => name), ['disable', 'disable']);
+  await button(page, 'Disable').dispatch('click');
+  assert.deepEqual(ctx.calls.slice(0, 3), [
+    ['disable', 'usr_alex', true],
+    ['disable', 'usr_alex'],
+    ['disable', 'usr_alex'],
+  ]);
 }
 
 console.log(JSON.stringify({ ok: true, checks: 'api defaults, redeem, password, Home reset both defaults, Office policy, disable' }));
