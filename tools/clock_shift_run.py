@@ -22,6 +22,8 @@ if sys.version_info < (3, 10):
     sys.exit(2)
 import argparse
 import ast
+import importlib
+import importlib.machinery
 import json
 import math
 import os
@@ -32,6 +34,7 @@ import signal
 import subprocess
 import tempfile
 import time
+import unittest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SHIM_DIR = REPO_ROOT / 'tools' / 'clock_shift'
@@ -249,12 +252,122 @@ def _terminate_process_tree(proc, grace_seconds=5.0):
             pass
 
 
+def _canonical_result_test_id(test):
+    owner = getattr(test, 'test_case', None)
+    if owner is not None and hasattr(owner, 'id'):
+        return owner.id()
+    if hasattr(test, 'id'):
+        return test.id()
+    return str(test)
+
+
+class _StructuredTestResult(unittest.TextTestResult):
+    """Direct unittest result collector tracking terminal per-test & subTest outcomes."""
+
+    def __init__(self, stream, descriptions, verbosity):
+        super(_StructuredTestResult, self).__init__(stream, descriptions, verbosity)
+        self.started_ids = set()
+        self.succeeded_ids = set()
+        self.failed_ids = set()
+        self.skipped_ids = set()
+        self.subtest_skipped_ids = set()
+        self.expected_failure_ids = set()
+
+    def startTest(self, test):
+        super(_StructuredTestResult, self).startTest(test)
+        self.started_ids.add(_canonical_result_test_id(test))
+
+    def addSuccess(self, test):
+        super(_StructuredTestResult, self).addSuccess(test)
+        self.succeeded_ids.add(_canonical_result_test_id(test))
+
+    def addError(self, test, err):
+        super(_StructuredTestResult, self).addError(test, err)
+        self.failed_ids.add(_canonical_result_test_id(test))
+
+    def addFailure(self, test, err):
+        super(_StructuredTestResult, self).addFailure(test, err)
+        self.failed_ids.add(_canonical_result_test_id(test))
+
+    def addUnexpectedSuccess(self, test):
+        super(_StructuredTestResult, self).addUnexpectedSuccess(test)
+        self.failed_ids.add(_canonical_result_test_id(test))
+
+    def addSkip(self, test, reason):
+        super(_StructuredTestResult, self).addSkip(test, reason)
+        if getattr(test, 'test_case', None) is not None:
+            self.subtest_skipped_ids.add(_canonical_result_test_id(test))
+        else:
+            self.skipped_ids.add(_canonical_result_test_id(test))
+
+    def addExpectedFailure(self, test, err):
+        super(_StructuredTestResult, self).addExpectedFailure(test, err)
+        self.expected_failure_ids.add(_canonical_result_test_id(test))
+
+    def addSubTest(self, test, subtest, err):
+        super(_StructuredTestResult, self).addSubTest(test, subtest, err)
+        owner_id = _canonical_result_test_id(test)
+        if err is not None:
+            exc_type = err[0] if isinstance(err, tuple) and err else None
+            if isinstance(exc_type, type) and issubclass(exc_type, unittest.SkipTest):
+                self.subtest_skipped_ids.add(owner_id)
+            else:
+                self.failed_ids.add(owner_id)
+
+
+def _run_module_child(result_path, module):
+    """Run one unittest module directly and atomically emit its structured result JSON."""
+    script_dir_key = _realpath_key(str(Path(__file__).resolve().parent))
+    if sys.path and _realpath_key(sys.path[0]) == script_dir_key:
+        if getattr(sys.flags, 'isolated', 0):
+            sys.path.pop(0)
+        else:
+            sys.path[0] = ''
+    sys.argv = ['unittest', '-v', module]
+    runner = unittest.TextTestRunner(verbosity=2, resultclass=_StructuredTestResult)
+    program = unittest.TestProgram(
+        module=None,
+        argv=['unittest', '-v', module],
+        testRunner=runner,
+        exit=False,
+    )
+    res = program.result
+    terminal_success = sorted(
+        res.succeeded_ids
+        - res.failed_ids
+        - res.skipped_ids
+        - res.subtest_skipped_ids
+        - res.expected_failure_ids
+    )
+    payload = {
+        'suite_completed': True,
+        'was_successful': bool(res.wasSuccessful()),
+        'tests_run': int(res.testsRun),
+        'started': sorted(res.started_ids),
+        'succeeded': terminal_success,
+        'failures': sorted(res.failed_ids),
+        'skipped': sorted(res.skipped_ids),
+        'subtest_skipped': sorted(res.subtest_skipped_ids),
+        'expected_failures': sorted(res.expected_failure_ids),
+    }
+    tmp_path = result_path + '.tmp'
+    with open(tmp_path, 'w', encoding='utf-8') as handle:
+        json.dump(payload, handle, sort_keys=True)
+        handle.flush()
+    os.replace(tmp_path, result_path)
+    return 0 if res.wasSuccessful() else 1
+
+
 def run_module_once(module, env, timeout_seconds, python_flags=None, cwd=None):
     """Run one unittest module in a fresh child process with process-group timeout."""
+    result_dir = tempfile.mkdtemp(prefix='clock-shift-result-')
+    if os.name == 'posix':
+        os.chmod(result_dir, 0o700)
+    result_path = os.path.join(result_dir, 'result.json')
     cmd = [sys.executable]
     if python_flags:
         cmd.extend(python_flags)
-    cmd.extend(['-X', 'utf8', '-m', 'unittest', '-v', module])
+    cmd.extend(['-X', 'utf8', str(Path(__file__).resolve()), '--_run-module', result_path, module])
     popen_kwargs = {
         'stdout': subprocess.PIPE,
         'stderr': subprocess.PIPE,
@@ -265,21 +378,52 @@ def run_module_once(module, env, timeout_seconds, python_flags=None, cwd=None):
         popen_kwargs['start_new_session'] = True
 
     started = time.monotonic()
-    proc = subprocess.Popen(cmd, **popen_kwargs)
     timed_out = False
+    structured = None
     try:
-        out_bytes, err_bytes = proc.communicate(timeout=max(0.05, float(timeout_seconds)))
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        _terminate_process_tree(proc)
+        proc = subprocess.Popen(cmd, **popen_kwargs)
         try:
-            out_bytes, err_bytes = proc.communicate(timeout=2.0)
+            out_bytes, err_bytes = proc.communicate(timeout=max(0.05, float(timeout_seconds)))
         except subprocess.TimeoutExpired:
-            out_bytes, err_bytes = b'', b''
+            timed_out = True
+            _terminate_process_tree(proc)
+            try:
+                out_bytes, err_bytes = proc.communicate(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                out_bytes, err_bytes = b'', b''
+        if not timed_out and os.path.isfile(result_path):
+            try:
+                with open(result_path, 'r', encoding='utf-8') as handle:
+                    data = json.load(handle)
+                if isinstance(data, dict) and data.get('suite_completed') is True:
+                    structured = data
+            except Exception:
+                structured = None
+    finally:
+        shutil.rmtree(result_dir, ignore_errors=True)
+
     elapsed = time.monotonic() - started
     stdout_text = out_bytes.decode('utf-8', errors='replace') if out_bytes else ''
     stderr_text = err_bytes.decode('utf-8', errors='replace') if err_bytes else ''
     combined = (stdout_text + '\n' + stderr_text) if stdout_text else stderr_text
+    if structured is not None:
+        suite_completed = True
+        ran_tests = int(structured.get('tests_run', 0))
+        ran_summary = True
+        failures = list(structured.get('failures', []))
+        skipped = list(structured.get('skipped', []))
+        subtest_skipped = list(structured.get('subtest_skipped', []))
+        started_tests = list(structured.get('started', []))
+        succeeded = list(structured.get('succeeded', []))
+    else:
+        suite_completed = False
+        ran_tests = 0
+        ran_summary = False
+        failures = []
+        skipped = []
+        subtest_skipped = []
+        started_tests = []
+        succeeded = []
     return {
         'pid': proc.pid,
         'returncode': proc.returncode,
@@ -288,11 +432,14 @@ def run_module_once(module, env, timeout_seconds, python_flags=None, cwd=None):
         'stdout': stdout_text,
         'stderr': stderr_text,
         'combined': combined,
-        'ran_tests': parse_unittest_ran_count(combined),
-        'ran_summary': parse_unittest_has_summary(combined),
-        'failures': parse_unittest_failures(combined),
-        'skipped': parse_unittest_skipped(combined),
-        'started_tests': parse_unittest_started(combined),
+        'suite_completed': suite_completed,
+        'ran_tests': ran_tests,
+        'ran_summary': ran_summary,
+        'failures': failures,
+        'skipped': skipped,
+        'subtest_skipped': subtest_skipped,
+        'started_tests': started_tests,
+        'succeeded': succeeded,
     }
 
 
@@ -408,10 +555,19 @@ def load_manifest(path):
                     )
             if 'timeout_seconds' in entry:
                 timeout_val = entry['timeout_seconds']
-                if (isinstance(timeout_val, bool)
-                        or not isinstance(timeout_val, (int, float))
-                        or not math.isfinite(float(timeout_val))
-                        or float(timeout_val) <= 0):
+                if isinstance(timeout_val, bool) or not isinstance(timeout_val, (int, float)):
+                    raise ConfigError(
+                        'manifest %s %s[%d] (%s) "timeout_seconds" must be a finite number > 0'
+                        % (path, key, idx, mod)
+                    )
+                try:
+                    timeout_float = float(timeout_val)
+                except (OverflowError, TypeError, ValueError):
+                    raise ConfigError(
+                        'manifest %s %s[%d] (%s) "timeout_seconds" is out of finite float range'
+                        % (path, key, idx, mod)
+                    )
+                if not math.isfinite(timeout_float) or timeout_float <= 0:
                     raise ConfigError(
                         'manifest %s %s[%d] (%s) "timeout_seconds" must be a finite number > 0'
                         % (path, key, idx, mod)
@@ -438,36 +594,57 @@ def load_manifest(path):
     return data
 
 
+def _build_child_search_paths(base_env, repo_root, shim_dir, portable=False):
+    """Build sys.path entries matching the unshifted child's import context."""
+    child_pypath = build_child_env(
+        base_env, repo_root, shim_dir, shifted=False, portable=portable
+    )['PYTHONPATH'].split(os.pathsep)
+    script_dir_key = _realpath_key(str(Path(__file__).resolve().parent))
+    shim_key = _realpath_key(str(shim_dir))
+    sys_tail = []
+    for entry in sys.path:
+        if not entry:
+            continue
+        key = _realpath_key(entry)
+        if key in (script_dir_key, shim_key):
+            continue
+        sys_tail.append(entry)
+    return _dedupe_paths([str(repo_root)] + child_pypath + sys_tail)
+
+
 def _validate_target_module(module_name, search_paths):
-    """Verify module_name resolves to a readable UTF-8 Python module or package under search_paths."""
+    """Verify module_name resolves in the child's import context and is readable UTF-8."""
     if not _is_valid_module_name(module_name):
         raise ConfigError('invalid unittest module name %r' % module_name)
+    importlib.invalidate_caches()
     parts = module_name.split('.')
-    resolved = None
-    for base in search_paths:
-        if not base:
-            continue
-        base_path = Path(base)
-        if not base_path.is_dir():
-            continue
-        # Ensure intermediate packages exist as directories with __init__.py (or namespace dir).
-        pkg_dir = base_path.joinpath(*parts[:-1]) if len(parts) > 1 else base_path
-        if not pkg_dir.is_dir():
-            continue
-        candidate_file = pkg_dir / (parts[-1] + '.py')
-        candidate_pkg = pkg_dir / parts[-1] / '__init__.py'
-        if candidate_file.is_file():
-            resolved = candidate_file
-            break
-        if candidate_pkg.is_file():
-            resolved = candidate_pkg
-            break
-    if resolved is None:
+    current_paths = [p for p in search_paths if p]
+    spec = None
+    for idx in range(len(parts)):
+        prefix = '.'.join(parts[:idx + 1])
+        spec = importlib.machinery.PathFinder.find_spec(prefix, current_paths)
+        if spec is None:
+            raise ConfigError('test module not found: %s' % module_name)
+        origin_part = getattr(spec, 'origin', None)
+        if origin_part and origin_part != 'namespace':
+            part_path = Path(origin_part)
+            if part_path.is_file() and part_path.suffix.lower() == '.py':
+                try:
+                    part_path.read_text(encoding='utf-8')
+                except (OSError, UnicodeDecodeError) as exc:
+                    raise ConfigError(
+                        'unreadable test module %s (%s): %s' % (module_name, part_path, exc)
+                    )
+        if idx < len(parts) - 1:
+            if spec.submodule_search_locations is None:
+                raise ConfigError('test module not found: %s' % module_name)
+            current_paths = list(spec.submodule_search_locations)
+    origin = getattr(spec, 'origin', None)
+    if not origin or origin == 'namespace':
         raise ConfigError('test module not found: %s' % module_name)
-    try:
-        resolved.read_text(encoding='utf-8')
-    except (OSError, UnicodeDecodeError) as exc:
-        raise ConfigError('unreadable test module %s (%s): %s' % (module_name, resolved, exc))
+    resolved = Path(origin)
+    if not resolved.is_file():
+        raise ConfigError('test module not found: %s' % module_name)
 
 
 def _find_orphan_allowlist_entries(allowlist, manifest):
@@ -501,9 +678,29 @@ def _allowlist_for_module(allowlist, module):
 def _effective_failures(run_result, module):
     if run_result['failures']:
         return set(run_result['failures'])
-    if run_result['returncode'] != 0:
+    if run_result['returncode'] != 0 or not run_result.get('suite_completed'):
         return {'%s.<process_error>' % module}
     return set()
+
+
+def _has_affirmative_success(run_result, tid, module):
+    """Return True only when the direct runner completed and recorded terminal SUCCESS for tid."""
+    if not run_result.get('suite_completed'):
+        return False
+    process_error_id = '%s.<process_error>' % module
+    succeeded = set(run_result.get('succeeded', ()))
+    failures = set(run_result.get('failures', ()))
+    if tid == process_error_id:
+        return run_result['returncode'] == 0 and run_result['ran_tests'] > 0 and not failures
+    if tid.startswith('setUpClass (') or tid.startswith('tearDownClass ('):
+        if tid in failures:
+            return False
+        qual = tid.split('(', 1)[1].rstrip(')')
+        return any(s.startswith(qual + '.') for s in succeeded)
+    if (tid.startswith('setUpModule (') or tid.startswith('tearDownModule (')
+            or tid.startswith('unittest.loader._FailedTest.')):
+        return run_result['returncode'] == 0 and run_result['ran_tests'] > 0 and not failures
+    return tid in succeeded and tid not in failures
 
 
 def run_guarded_module(module, days, module_timeout, deadline, allowlist, repo_root, shim_dir,
@@ -553,6 +750,7 @@ def run_guarded_module(module, days, module_timeout, deadline, allowlist, repo_r
                 'returncode': res['returncode'],
                 'elapsed_seconds': res['elapsed_seconds'],
                 'timed_out': res['timed_out'],
+                'suite_completed': res['suite_completed'],
                 'ran_tests': res['ran_tests'],
                 'ran_summary': res['ran_summary'],
                 'failures': res['failures'],
@@ -577,6 +775,7 @@ def run_guarded_module(module, days, module_timeout, deadline, allowlist, repo_r
             'returncode': res['returncode'],
             'elapsed_seconds': res['elapsed_seconds'],
             'timed_out': res['timed_out'],
+            'suite_completed': res['suite_completed'],
             'ran_tests': res['ran_tests'],
             'ran_summary': res['ran_summary'],
             'failures': res['failures'],
@@ -630,7 +829,7 @@ def run_guarded_module(module, days, module_timeout, deadline, allowlist, repo_r
         return stale, None, ''
 
     # S1 succeeded
-    if s1['returncode'] == 0:
+    if s1['returncode'] == 0 and s1['suite_completed']:
         stale, stale_status, stale_detail = _check_allowlist_staleness(set(), set(s1['skipped']))
         if stale_status:
             record['status'] = stale_status
@@ -651,7 +850,7 @@ def run_guarded_module(module, days, module_timeout, deadline, allowlist, repo_r
                 record['status'] = 'TIMEOUT'
                 record['detail'] = 'U1 ' + u_err
                 return record
-            if u1['returncode'] != 0:
+            if u1['returncode'] != 0 or not u1['suite_completed']:
                 record['status'] = 'PREEXISTING_FAILURE'
                 record['preexisting_failures'] = sorted(_effective_failures(u1, module))
                 record['detail'] = 'failed unshifted under --verify-unshifted'
@@ -673,13 +872,29 @@ def run_guarded_module(module, days, module_timeout, deadline, allowlist, repo_r
 
     f_u1 = _effective_failures(u1, module)
     both = f_s1 & f_u1
-    shift_only = f_s1 - f_u1
+    remaining_s1 = f_s1 - both
     record['preexisting_failures'] = sorted(both)
 
-    if not shift_only:
+    if not remaining_s1:
         record['status'] = 'PREEXISTING_FAILURE'
         record['detail'] = ', '.join(sorted(both))
         return record
+
+    u1_unverified = [
+        tid for tid in sorted(remaining_s1)
+        if not _has_affirmative_success(u1, tid, module)
+    ]
+    if u1_unverified:
+        record['status'] = 'CONFIRMATION_FAILED'
+        if not u1['suite_completed']:
+            record['detail'] = 'U1 incomplete (returncode=%s, ran_tests=%d); unverified=%s' % (
+                u1['returncode'], u1['ran_tests'], ', '.join(u1_unverified)
+            )
+        else:
+            record['detail'] = 'U1 did not affirmatively pass: %s' % ', '.join(u1_unverified)
+        return record
+
+    shift_only = remaining_s1
 
     # Step 3: S2..S(1+confirm_runs) shifted confirmation
     process_error_id = '%s.<process_error>' % module
@@ -705,9 +920,9 @@ def run_guarded_module(module, days, module_timeout, deadline, allowlist, repo_r
         skipped_in_shifted.update(si['skipped'])
         f_si = _effective_failures(si, module)
 
-        if not si['ran_summary']:
-            # Only treat an un-summarized run as confirming when S1 itself was an import/process crash
-            # and S2 crashed the exact same way without producing unittest output.
+        if not si['suite_completed']:
+            # Only treat an un-completed run as confirming when S1 itself was an import/process crash
+            # and S2 crashed the exact same way without completing unittest.
             if shift_only == {process_error_id} and si['returncode'] != 0 and not si['failures']:
                 confirmed &= f_si
                 continue
@@ -726,20 +941,18 @@ def run_guarded_module(module, days, module_timeout, deadline, allowlist, repo_r
             )
             return record
 
-        started_si = set(si['started_tests'])
         missing_completion = []
         for tid in sorted(confirmed):
             if tid in f_si:
                 continue
-            if tid == process_error_id:
-                if not (si['returncode'] == 0 and si['ran_tests'] > 0):
-                    missing_completion.append(tid)
-            elif tid not in started_si:
+            if not _has_affirmative_success(si, tid, module):
                 missing_completion.append(tid)
         if missing_completion:
             record['activated_pids'] = sorted(all_pids)
             record['status'] = 'CONFIRMATION_FAILED'
-            record['detail'] = '%s did not complete: %s' % (stage_name, ', '.join(missing_completion))
+            record['detail'] = '%s did not affirmatively pass: %s' % (
+                stage_name, ', '.join(missing_completion)
+            )
             return record
 
         confirmed &= f_si
@@ -1241,9 +1454,9 @@ def main(argv=None):
         budget_seconds = 600.0 if (args.modules or args.tier == 'fast') else 9000.0
 
     targets = _select_targets(manifest, args.tier, args.modules, args.module_timeout)
-    search_paths = build_child_env(
-        os.environ, REPO_ROOT, SHIM_DIR, shifted=False, portable=args.portable
-    )['PYTHONPATH'].split(os.pathsep)
+    search_paths = _build_child_search_paths(
+        os.environ, REPO_ROOT, SHIM_DIR, portable=args.portable
+    )
     try:
         for mod, _ in targets:
             _validate_target_module(mod, search_paths)
@@ -1321,4 +1534,6 @@ def main(argv=None):
 
 
 if __name__ == '__main__':
+    if len(sys.argv) == 4 and sys.argv[1] == '--_run-module':
+        raise SystemExit(_run_module_child(sys.argv[2], sys.argv[3]))
     raise SystemExit(main())

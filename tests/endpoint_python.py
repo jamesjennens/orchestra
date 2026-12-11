@@ -29,13 +29,19 @@ def build_environment(base_env):
     return environment
 
 
+def _signed_exit_code(returncode):
+    if 0x80000000 <= returncode <= 0xFFFFFFFF:
+        return returncode - 0x100000000
+    return returncode
+
+
 def main():
     environment = build_environment(os.environ)
     argv = [sys.executable, *sys.argv[1:]]
     if os.name == 'posix':
         os.execvpe(sys.executable, argv, environment)
     completed = subprocess.run(argv, env=environment)
-    raise SystemExit(completed.returncode)
+    raise SystemExit(_signed_exit_code(completed.returncode))
 
 
 if __name__ == '__main__':

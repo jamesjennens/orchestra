@@ -633,6 +633,14 @@
       ],
       "timeout_seconds": 600,
       "note": "positive current-time credential liveness/pruning checks at tests/test_agent_scope_followups.py:84, :459-470"
+    },
+    {
+      "module": "tests.test_changes_since_checkpoint",
+      "covers": [
+        "read_cache.py"
+      ],
+      "timeout_seconds": 600,
+      "note": "covers read_cache.py:425 one-day history cache retention boundary (tests/test_changes_since_checkpoint.py:502, :821, :846)"
     }
   ],
   "stamp_only_wall_clock": {

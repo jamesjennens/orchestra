@@ -709,7 +709,7 @@ class ClockShiftGuardTests(unittest.TestCase):
         self.assertEqual(summary['excluded_flag_paths'], 3)
         self.assertEqual(summary['unshifted_nested_paths'], 2)
         self.assertEqual(summary['fast_modules'], 32)
-        self.assertEqual(summary['extended_modules'], 56)
+        self.assertEqual(summary['extended_modules'], 57)
         self.assertIn('http_service.py', summary['direct_stamp_with_indirect_files'])
         self.assertIn('http_service.py', summary['indirect_covered_files'])
         self.assertNotIn('http_service.py', summary['direct_covered_files'])
@@ -1217,6 +1217,280 @@ class ClockShiftGuardTests(unittest.TestCase):
         ep_text = ENDPOINT_PYTHON.read_text(encoding='utf-8')
         self.assertIn("os.name == 'posix'", ep_text)
         self.assertIn('subprocess.run', ep_text)
+
+    def test_f1_s2_requires_terminal_success_from_direct_runner(self):
+        """F1 pin: S2 skip in setUp, skipped failing subTest, and nested unittest + os._exit(0) must all end CONFIRMATION_FAILED (exit 1)."""
+        with tempfile.TemporaryDirectory(prefix='cs-f1-') as tmp:
+            allow_path = Path(tmp) / 'allowlist.json'
+            _write_file(allow_path, '{}')
+
+            # (a) setUp skips during S2
+            counter_a = Path(tmp) / 'f1_a.count'
+            _write_file(
+                Path(tmp) / 'disposable_f1_setup_skip.py',
+                'import sys, unittest\nfrom pathlib import Path\n'
+                'C = Path(%r)\n'
+                'n = int(C.read_text()) if C.is_file() else 0\n'
+                'n += 1\n'
+                'C.write_text(str(n))\n'
+                'class F1SetupSkipTests(unittest.TestCase):\n'
+                '    def setUp(self):\n'
+                '        if n == 3:\n'
+                '            self.skipTest("skipped in S2 setUp")\n'
+                '    def test_shifted_only(self):\n'
+                '        if hasattr(sys, "_kittrial_clock_shift_days"):\n'
+                '            self.fail("shifted failure in S1")\n' % str(counter_a),
+            )
+            with self.subTest(case='setup_skip'):
+                proc_a = _run_runner(
+                    ['--days', '30', '--allowlist', str(allow_path), '--json', 'disposable_f1_setup_skip'],
+                    extra_pythonpath=tmp,
+                )
+                self.assertEqual(proc_a.returncode, 1, proc_a.stderr + proc_a.stdout)
+                rep_a = json.loads(proc_a.stdout)
+                self.assertEqual(rep_a['modules'][0]['status'], 'CONFIRMATION_FAILED', rep_a)
+                self.assertEqual(rep_a['modules'][0]['flaky_tests'], [], rep_a)
+
+            # (b) failing subTest skips during S2 while another subTest passes
+            counter_b = Path(tmp) / 'f1_b.count'
+            _write_file(
+                Path(tmp) / 'disposable_f1_subtest_skip.py',
+                'import sys, unittest\nfrom pathlib import Path\n'
+                'C = Path(%r)\n'
+                'n = int(C.read_text()) if C.is_file() else 0\n'
+                'n += 1\n'
+                'C.write_text(str(n))\n'
+                'class F1SubTestSkipTests(unittest.TestCase):\n'
+                '    def test_with_subtests(self):\n'
+                '        with self.subTest("failing_arm"):\n'
+                '            if n == 3:\n'
+                '                self.skipTest("skipped failing subTest in S2")\n'
+                '            if hasattr(sys, "_kittrial_clock_shift_days"):\n'
+                '                self.fail("shifted subTest failure in S1")\n'
+                '        with self.subTest("passing_arm"):\n'
+                '            self.assertTrue(True)\n' % str(counter_b),
+            )
+            with self.subTest(case='subtest_skip'):
+                proc_b = _run_runner(
+                    ['--days', '30', '--allowlist', str(allow_path), '--json', 'disposable_f1_subtest_skip'],
+                    extra_pythonpath=tmp,
+                )
+                self.assertEqual(proc_b.returncode, 1, proc_b.stderr + proc_b.stdout)
+                rep_b = json.loads(proc_b.stdout)
+                self.assertEqual(rep_b['modules'][0]['status'], 'CONFIRMATION_FAILED', rep_b)
+                self.assertEqual(rep_b['modules'][0]['flaky_tests'], [], rep_b)
+
+            # (c) nested unittest prints 'Ran 1 test ... OK' then outer test calls os._exit(0)
+            counter_c = Path(tmp) / 'f1_c.count'
+            _write_file(
+                Path(tmp) / 'disposable_f1_nested_ok.py',
+                'import unittest\n'
+                'class NestedOk(unittest.TestCase):\n'
+                '    def test_inner(self):\n'
+                '        self.assertTrue(True)\n',
+            )
+            _write_file(
+                Path(tmp) / 'disposable_f1_nested_exit.py',
+                'import os, subprocess, sys, unittest\nfrom pathlib import Path\n'
+                'C = Path(%r)\n'
+                'n = int(C.read_text()) if C.is_file() else 0\n'
+                'n += 1\n'
+                'C.write_text(str(n))\n'
+                'class F1NestedExitTests(unittest.TestCase):\n'
+                '    def test_shifted_only(self):\n'
+                '        if n == 3:\n'
+                '            subprocess.run([sys.executable, "-m", "unittest", "-v", "disposable_f1_nested_ok"], check=True)\n'
+                '            os._exit(0)\n'
+                '        if hasattr(sys, "_kittrial_clock_shift_days"):\n'
+                '            self.fail("shifted failure in S1")\n' % str(counter_c),
+            )
+            with self.subTest(case='nested_unittest_os_exit'):
+                proc_c = _run_runner(
+                    ['--days', '30', '--allowlist', str(allow_path), '--json', 'disposable_f1_nested_exit'],
+                    extra_pythonpath=tmp,
+                )
+                self.assertEqual(proc_c.returncode, 1, proc_c.stderr + proc_c.stdout)
+                rep_c = json.loads(proc_c.stdout)
+                self.assertEqual(rep_c['modules'][0]['status'], 'CONFIRMATION_FAILED', rep_c)
+                self.assertEqual(rep_c['modules'][0]['flaky_tests'], [], rep_c)
+
+    def test_f2_u1_must_affirmatively_pass_affected_test(self):
+        """F2 pin: crashed or incomplete U1 cannot validate an exemption or call a failure transient."""
+        with tempfile.TemporaryDirectory(prefix='cs-f2-') as tmp:
+            # (a) Exempted method fails in S1 (and S2), U1 exits 2 early -> failing status (exit 1).
+            allow_a = Path(tmp) / 'allow_a.json'
+            _write_file(
+                allow_a,
+                json.dumps({
+                    'disposable_f2_u1_crash.F2CrashTests.test_exempt_bomb': {
+                        'reason': 'synthetic allowlisted bomb',
+                        'added_in': 'kittrial-5bb.681',
+                    }
+                }),
+            )
+            _write_file(
+                Path(tmp) / 'disposable_f2_u1_crash.py',
+                'import sys, unittest\n'
+                'if not hasattr(sys, "_kittrial_clock_shift_days"):\n'
+                '    sys.exit(2)\n'
+                'class F2CrashTests(unittest.TestCase):\n'
+                '    def test_exempt_bomb(self):\n'
+                '        self.fail("shifted failure")\n',
+            )
+            with self.subTest(case='u1_exit_2_crash'):
+                proc_a = _run_runner(
+                    ['--days', '30', '--allowlist', str(allow_a), '--json', 'disposable_f2_u1_crash'],
+                    extra_pythonpath=tmp,
+                )
+                self.assertEqual(proc_a.returncode, 1, proc_a.stderr + proc_a.stdout)
+                rep_a = json.loads(proc_a.stdout)
+                self.assertIn(rep_a['modules'][0]['status'], csr.EXIT_ONE_STATUSES, rep_a)
+                self.assertNotEqual(rep_a['modules'][0]['status'], 'ALLOWLISTED_BOMB', rep_a)
+
+            # (b) Method fails in S1, skips in U1, passes in S2 -> failing status (exit 1), never FLAKY.
+            allow_b = Path(tmp) / 'allow_b.json'
+            _write_file(allow_b, '{}')
+            counter_b = Path(tmp) / 'f2_b.count'
+            _write_file(
+                Path(tmp) / 'disposable_f2_u1_skip.py',
+                'import sys, unittest\nfrom pathlib import Path\n'
+                'C = Path(%r)\n'
+                'n = int(C.read_text()) if C.is_file() else 0\n'
+                'n += 1\n'
+                'C.write_text(str(n))\n'
+                'class F2SkipTests(unittest.TestCase):\n'
+                '    def test_transient_without_u1_pass(self):\n'
+                '        if n == 1:\n'
+                '            self.fail("S1 failure")\n'
+                '        if n == 2:\n'
+                '            self.skipTest("U1 skipped instead of passing")\n' % str(counter_b),
+            )
+            with self.subTest(case='u1_skip_transient'):
+                proc_b = _run_runner(
+                    ['--days', '30', '--allowlist', str(allow_b), '--json', 'disposable_f2_u1_skip'],
+                    extra_pythonpath=tmp,
+                )
+                self.assertEqual(proc_b.returncode, 1, proc_b.stderr + proc_b.stdout)
+                rep_b = json.loads(proc_b.stdout)
+                self.assertIn(rep_b['modules'][0]['status'], csr.EXIT_ONE_STATUSES, rep_b)
+                self.assertNotEqual(rep_b['modules'][0]['status'], 'FLAKY', rep_b)
+
+    def test_f3_endpoint_python_preserves_signed_32bit_exit_codes(self):
+        """F3 pin: tests/endpoint_python.py converts high-bit unsigned child status to signed 32-bit for SystemExit."""
+        import importlib.util
+        from unittest import mock
+
+        spec = importlib.util.spec_from_file_location('endpoint_python_under_test', str(ENDPOINT_PYTHON))
+        ep_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ep_mod)
+
+        # Unit pin on non-POSIX branch for ordinary nonzero and high-bit Windows NTSTATUS codes.
+        cases = [
+            (0, 0),
+            (37, 37),
+            (0x80000000, -0x80000000),
+            (0xC0000005, 0xC0000005 - 0x100000000),
+            (0xFFFFFFFF, -1),
+        ]
+        for child_code, expected_sys_exit in cases:
+            with self.subTest(child_code=hex(child_code)):
+                fake_completed = mock.Mock(returncode=child_code)
+                with mock.patch.object(ep_mod, 'build_environment', return_value=dict(os.environ)), \
+                        mock.patch.object(ep_mod.os, 'name', 'nt'), \
+                        mock.patch.object(ep_mod.subprocess, 'run', return_value=fake_completed):
+                    with self.assertRaises(SystemExit) as ctx:
+                        ep_mod.main()
+                    self.assertEqual(ctx.exception.code, expected_sys_exit)
+                    self.assertGreaterEqual(ctx.exception.code, -0x80000000)
+                    self.assertLessEqual(ctx.exception.code, 0x7FFFFFFF)
+                    self.assertEqual(ctx.exception.code & 0xFFFFFFFF, child_code)
+
+        # Real subprocess pin: ordinary nonzero code on all platforms, plus high-bit NTSTATUS on Windows.
+        with tempfile.TemporaryDirectory(prefix='cs-f3-') as tmp:
+            clean_env = dict(os.environ)
+            for key in ('PYTHONPATH', 'KITTRIAL_CLOCK_SHIFT_DAYS',
+                        'KITTRIAL_CLOCK_SHIFT_PROOF_DIR', 'LD_PRELOAD'):
+                clean_env.pop(key, None)
+            clean_env['HOME'] = tmp
+
+            proc_ordinary = subprocess.run(
+                [sys.executable, str(ENDPOINT_PYTHON), '-c', 'import sys; sys.exit(37)'],
+                env=clean_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30,
+            )
+            self.assertEqual(proc_ordinary.returncode, 37, proc_ordinary.stderr)
+
+            if os.name == 'nt':
+                high_bit = 0xC0000005
+                signed_high = high_bit - 0x100000000
+                proc_high = subprocess.run(
+                    [sys.executable, str(ENDPOINT_PYTHON), '-c', 'import sys; sys.exit(%d)' % signed_high],
+                    env=clean_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30,
+                )
+                self.assertEqual(proc_high.returncode, high_bit, proc_high.stderr)
+
+    def test_r3_allowlist_and_f4_cache_retention_manifest(self):
+        """B1-B4 & F4 pin: five ruled exact-method entries + tests.test_changes_since_checkpoint in extended."""
+        allowlist = csr.load_allowlist(REPO_ROOT / 'tools' / 'clock_shift' / 'allowlist.json')
+        ruled_five = [
+            'tests.test_coordinator_http_wait.NativeCoordinatorWaitTests.test_comment_scope_ignores_own_writes_on_native_review_and_lane_triggers',
+            'tests.test_coordinator_http_wait.NativeCoordinatorWaitTests.test_native_triggers_cli_parity_own_progress_and_revocation',
+            'tests.test_waits_real_bd.RealBdWaitingTests.test_open_task_wait_ack_verdict_and_metrics_over_real_bd',
+            'tests.test_lanes_real_bd.RealBdLaneStateTests.test_reposted_wait_shows_current_checkpoint_and_declared_deadline',
+            'tests.test_review_standards.PortableReviewStandardsUnitTests.test_portable_m1c_dotted_and_boundary_signoff_filenames_and_nonregular_tolerance',
+        ]
+        for tid in ruled_five:
+            self.assertIn(tid, allowlist)
+            self.assertEqual(allowlist[tid]['added_in'], 'kittrial-5bb.681')
+            self.assertTrue(allowlist[tid]['reason'].strip())
+        self.assertNotEqual(allowlist[ruled_five[0]]['reason'], allowlist[ruled_five[1]]['reason'])
+
+        manifest = csr.load_manifest(REPO_ROOT / 'tools' / 'clock_shift' / 'modules.json')
+        ext_map = {e['module']: e for e in manifest['extended']}
+        self.assertIn('tests.test_changes_since_checkpoint', ext_map)
+        self.assertIn('read_cache.py', ext_map['tests.test_changes_since_checkpoint'].get('covers', []))
+        f4_ids = [
+            'tests.test_changes_since_checkpoint.TheHistoryReadIsBoundedCase.test_an_aged_history_file_is_pruned_even_when_few_files_exist',
+            'tests.test_changes_since_checkpoint.TheHistoryReadIsBoundedCase.test_the_history_cache_is_pruned_by_age_and_count',
+            'tests.test_changes_since_checkpoint.TheReadIsReadOnlyCase.test_the_cache_serves_one_generation_and_refuses_a_tampered_file',
+        ]
+        for f4_id in f4_ids:
+            self.assertIn(f4_id, allowlist)
+            self.assertEqual(allowlist[f4_id]['added_in'], 'kittrial-5bb.681')
+            self.assertTrue(allowlist[f4_id]['reason'].strip())
+
+    def test_f5_f6_preflight_shadowed_package_and_overflow_timeout_exit_2(self):
+        """F5 & F6 pin: shadowed namespace package target and 10**310 manifest timeout both exit 2 cleanly."""
+        with tempfile.TemporaryDirectory(prefix='cs-f5f6-') as tmp:
+            allow_path = Path(tmp) / 'allowlist.json'
+            _write_file(allow_path, '{}')
+
+            # F5: a regular 'tests' package on extra PYTHONPATH shadows the repo's namespace 'tests' package.
+            shadow_dir = Path(tmp) / 'shadow'
+            _write_file(shadow_dir / 'tests' / '__init__.py', '# regular package shadowing namespace tests\n')
+            with self.subTest(case='f5_shadowed_package'):
+                proc_f5 = _run_runner(
+                    ['--days', '30', '--allowlist', str(allow_path), '--json', 'tests.test_review_workflow'],
+                    extra_pythonpath=shadow_dir,
+                )
+                self.assertEqual(proc_f5.returncode, 2, proc_f5.stderr + proc_f5.stdout)
+                self.assertNotIn('PREEXISTING_FAILURE', proc_f5.stdout)
+
+            # F6: out-of-range JSON integer timeout (10**310) -> ConfigError, exit 2, no Traceback.
+            bad_timeout_man = Path(tmp) / 'overflow_manifest.json'
+            _write_file(
+                bad_timeout_man,
+                '{"schema_version": 1, "fast": [{"module": "tests.test_credential_store", '
+                '"covers": [], "timeout_seconds": %s}], "extended": [], '
+                '"stamp_only_wall_clock": {}, "manual_probes": {}, "excluded_flag_paths": {}}\n' % (10 ** 310),
+            )
+            with self.subTest(case='f6_overflow_timeout'):
+                proc_f6 = _run_runner(
+                    ['--days', '30', '--manifest', str(bad_timeout_man),
+                     '--allowlist', str(allow_path), '--tier', 'fast'],
+                )
+                self.assertEqual(proc_f6.returncode, 2, proc_f6.stderr + proc_f6.stdout)
+                self.assertNotIn('Traceback', proc_f6.stderr)
+                self.assertNotIn('OverflowError', proc_f6.stderr)
 
 
 if __name__ == '__main__':
