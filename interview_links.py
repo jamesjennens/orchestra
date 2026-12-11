@@ -876,9 +876,9 @@ def revoke_unfinished(document, *, now, reason=RESTORE, revoke_credentials=False
 
 def _may_end(service, principal, project_id, record):
     """(Lock held, authority refreshed.) Revoke and "Not them": the inviter, or one who holds
-    ``interviews.invite`` here."""
+    ``interviews.invite`` here. Anyone else gets a uniform 404 (matching ``invites.revoke``)."""
     if record['inviter'] != principal.user_id and not _holds_invite(service, principal, project_id):
-        raise forbidden(NOT_YOURS_TO_END)
+        raise not_found('Interview link not found')
 
 
 def create(service, principal, project_id, folder, payload, *, enabled, usable=None):
@@ -1118,9 +1118,18 @@ def read(service, principal, project_id, folder, interview_id, since, limit, *, 
     _check_interview(interview_id)
     with service.store.lock:
         service._refresh_authority(principal)
+        service._check_authority_locked(principal, project_id, CAP_READ)
         records = links(service)
-        interview = _meta(folder, interview_id)
         matching = _of_interview(records, project_id, interview_id)
+        known_reader = (_holds_invite(service, principal, project_id)
+                        or any(principal.user_id in (rec['inviter'], rec.get('consenting_owner'))
+                               for rec in matching))
+        try:
+            interview = _meta(folder, interview_id)
+        except HttpError as error:
+            if error.status == 500 and not known_reader:
+                raise forbidden(NOT_A_READER) from None
+            raise
         if not can_read_interview(service, principal, project_id, interview, links_of_it=matching):
             raise forbidden(NOT_A_READER)
         try:

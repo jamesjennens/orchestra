@@ -887,12 +887,12 @@ class RevokeAndNotThemTests(MemberInterviewCase):
         d1 = self.mark_bound(one['token'])
         # Demote cora: cora can still revoke her own link.
         self.demote('cora')
-        # Another contributor (carl) or a viewer (vera) cannot revoke cora's link.
+        # Another contributor (carl) or a viewer (vera) gets uniform 404 (g-should1-oracle, matching invites.revoke).
         for who in (self.carl, self.vera):
             status, body = self.call('POST', '/v1/projects/north/interviews/%s/revoke' % one['interview']['id'],
                                      {'link_id': one['link']['id']}, token=who)
-            self.assertEqual(status, 403, body)
-            self.assertEqual(body['error']['message'], interview_links.NOT_YOURS_TO_END)
+            self.assertEqual(status, 404, body)
+            self.assertEqual(body['error']['code'], 'not_found')
         # Cora revokes her own bound link -> session cleared, bound_at kept, folder still open.
         status, res = self.act('revoke', one, token=self.cora)
         self.assertEqual(res['link']['state'], 'revoked')
@@ -909,9 +909,9 @@ class RevokeAndNotThemTests(MemberInterviewCase):
         self.assertIsNotNone(rec['bound_at'])
         interview_links.check_record(rec)
         self.assertEqual(self.folder_record(one)['state'], 'open')
-        # Audit: carl's and vera's refusals, then the committed revocation naming both ids.
+        # Audit: carl's and vera's uniform 404 refusals, then the committed revocation naming both ids.
         events = self.audit('interviews.revoke')
-        self.assertEqual([event['outcome'] for event in events], ['denied', 'denied', 'committed'])
+        self.assertEqual([event['outcome'] for event in events], ['rejected', 'rejected', 'committed'])
         self.assertEqual(events[2]['reason'], 'interview=%s link=%s' % (one['interview']['id'], one['link']['id']))
         self.assertEqual(events[2]['link_id'], one['link']['id'])
         # Revoking again -> 409.
@@ -923,7 +923,7 @@ class RevokeAndNotThemTests(MemberInterviewCase):
         self.assertEqual(res2['link']['revoked_by'], self.ids['cody'])
         events = self.audit('interviews.revoke')
         self.assertEqual([event['outcome'] for event in events],
-                         ['denied', 'denied', 'committed', 'rejected', 'committed'])
+                         ['rejected', 'rejected', 'committed', 'rejected', 'committed'])
         self.assertEqual(events[4]['reason'], 'interview=%s link=%s' % (two['interview']['id'], two['link']['id']))
 
     def test_revoke_malformed_unknown_wrong_interview_or_ended(self):
@@ -988,9 +988,9 @@ class RevokeAndNotThemTests(MemberInterviewCase):
         self.assertEqual(body['error']['message'], interview_links.NOT_BOUND)
         self.assertEqual(self.folder_record(made)['state'], 'open')
         d1 = self.mark_bound(made['token'])
-        # Another contributor cannot call not-them.
-        status, body = self.act('not-them', made, token=self.carl, expect=403)
-        self.assertEqual(body['error']['message'], interview_links.NOT_YOURS_TO_END)
+        # Another contributor cannot call not-them (uniform 404, g-should1-oracle).
+        status, body = self.act('not-them', made, token=self.carl, expect=404)
+        self.assertEqual(body['error']['code'], 'not_found')
         # A coordinator can.
         status, closed = self.act('not-them', made, token=self.cody)
         self.assertEqual(closed['link']['state'], 'revoked')
@@ -1013,8 +1013,28 @@ class RevokeAndNotThemTests(MemberInterviewCase):
         # Audit recorded interviews.not_them: the refusals by their code, the one change by both ids.
         events = self.audit('interviews.not_them')
         self.assertEqual([(event['outcome'], event['reason']) for event in events],
-                         [('rejected', 'conflict'), ('denied', 'forbidden'),
+                         [('rejected', 'conflict'), ('rejected', 'not_found'),
                           ('committed', 'interview=%s link=%s' % (ivid, ilid)), ('rejected', 'conflict')])
+
+    def test_g_should1_uniform_404_on_revoke_not_them_and_reader_gate_before_damaged(self):
+        made = self.create(token=self.cora, label='Oracle desk', check_code=False)
+        self.mark_bound(made['token'])
+        ivid = made['interview']['id']
+        for action in ('revoke', 'not-them'):
+            existing = self.call('POST', '/v1/projects/north/interviews/%s/%s' % (ivid, action),
+                                 {'link_id': made['link']['id']}, token=self.vera)
+            absent = self.call('POST', '/v1/projects/north/interviews/%s/%s' % (ivid, action),
+                               {'link_id': 'il-000000000000'}, token=self.vera)
+            self.assertEqual((404, 'not_found'), (existing[0], existing[1]['error']['code']), action)
+            self.assertEqual((404, 'not_found'), (absent[0], absent[1]['error']['code']), action)
+            self.assertEqual(existing[1]['error']['message'], absent[1]['error']['message'])
+        # Corrupt interview.json: viewer gets 403 NOT_A_READER before 500 damaged; coordinator gets 500 damaged.
+        (self.files_root / 'north' / interview_store.FOLDER / ivid / interview_store.RECORD).write_text(
+            '{not json', encoding='utf-8')
+        v_status, v_body = self.call('GET', '/v1/projects/north/interviews/%s' % ivid, token=self.vera)
+        self.assertEqual((403, 'forbidden'), (v_status, v_body['error']['code']))
+        c_status, c_body = self.call('GET', '/v1/projects/north/interviews/%s' % ivid, token=self.cora)
+        self.assertEqual((500, 'damaged'), (c_status, c_body['error']['code']))
 
     def test_not_them_on_a_damaged_folder_changes_nothing(self):
         made = self.create(token=self.cora, label='Damaged', check_code=False)
