@@ -6944,26 +6944,37 @@ class AuthorityMatrixV32Tests(unittest.TestCase):
             def write_snapshot_and_journal(self, snapshot, journal_entry):
                 raise OSError('disk full')
 
-        base_snap = dispatch_board.empty_board('kittrial')
-        base_snap['pairing_ever_active'] = True
-        base_snap['unlinked'] = {'decision_ref': 'decision:prog/u1@' + '1' * 64, 'program': 'prog', 'at': '2026-12-10T00:00:00Z'}
-        base_snap['lanes']['agyneon'] = {
+        base_snap_clean = dispatch_board.empty_board('kittrial')
+        base_snap_clean['pairing_ever_active'] = True
+        base_snap_clean['lanes']['agyneon'] = {
             'schema_version': 1, 'lane_id': 'agyneon', 'actor': 'agyneon', 'unix_user': 'agyneon',
             'account': 'a1', 'vendor': 'google', 'model': 'm1', 'route': 'orchestra', 'snapshot_only': False,
             'done_path_pattern': None, 'owner_scope': 'area:kittrial', 'areas': ['kittrial'],
             'restrictions': [], 'active': True, 'updated_by': 'host-op', 'updated_at': '2026-12-10T00:00:00Z',
             'lane_revision': 1, 'writer_authority': da.serialize_writer_authority(p5, operators=['host-op']),
         }
+        base_snap_un = copy.deepcopy(base_snap_clean)
+        base_snap_un['unlinked'] = {
+            'schema_version': 1, 'kind': 'dispatch-unlink-v1', 'project': 'kittrial',
+            'program': 'prog', 'decision_ref': 'decision:prog/u1@' + '1' * 64,
+            'program_revision_at_unlink': 1, 'reason': 'retire',
+            'unlinked_by': 'host-op', 'unlinked_at': '2026-12-10T00:00:00Z',
+            'writer_authority': da.serialize_writer_authority(p5, operators=['host-op']),
+        }
+
+        def _fail_store(snap_obj):
+            return _FailWriteStore({'kittrial': {'snapshot': copy.deepcopy(snap_obj), 'journal': {}}}, 'kittrial')
+
         # (i) unlink retirement write error propagates
         with self.assertRaises(OSError):
             dispatch_board.retire_unlink_if_linked(
-                _FailWriteStore({'kittrial': copy.deepcopy(base_snap)}, 'kittrial'),
+                _fail_store(base_snap_un),
                 link_state='linked', linked_program='prog',
             )
         # (ii) override consumption write error propagates
         with self.assertRaises(OSError):
             dispatch_board.record_override_consumption(
-                _FailWriteStore({'kittrial': copy.deepcopy(base_snap)}, 'kittrial'),
+                _fail_store(base_snap_clean),
                 {'decision_ref': 'decision:kittrial/d1@' + '1' * 64, 'stage': 'approve', 'operation_id': 'op1',
                  'project': 'kittrial', 'task_id': 't1', 'contribution_id': 'c1', 'commit': 'a' * 40},
                 caller='host-op',
@@ -6971,13 +6982,13 @@ class AuthorityMatrixV32Tests(unittest.TestCase):
         # (iii) security latch write error propagates
         with self.assertRaises(OSError):
             dispatch_board.latch_sticky_security(
-                _FailWriteStore({'kittrial': copy.deepcopy(base_snap)}, 'kittrial'),
+                _fail_store(base_snap_clean),
                 'kit-t1', caller='host-op',
             )
         # (iv) attribution write error propagates
         with self.assertRaises(OSError):
             dispatch_board.record_contribute_attribution(
-                _FailWriteStore({'kittrial': copy.deepcopy(base_snap)}, 'kittrial'),
+                _fail_store(base_snap_clean),
                 task_id='kit-t1', contribution_id='c1', commit='a' * 40, actor='agyneon',
                 writer_principal=p5, operators=['host-op'],
             )
@@ -7058,6 +7069,7 @@ class AuthorityMatrixV32Tests(unittest.TestCase):
             (fc_root / 'deployment.private.json').write_text(
                 json.dumps({'operators': ['host-op'], 'bound_keys_only': False}), encoding='utf-8',
             )
+            os.chmod(fc_root / 'deployment.private.json', 0o600)
             fc_store = dispatch_board.HostDispatchStore(fc_proj, 'kittrial')
             dispatch_board.lane_set(
                 fc_store, dict(lane_loc_base, lane_id='agyneon', actor='agyneon', unix_user='agyneon'),
