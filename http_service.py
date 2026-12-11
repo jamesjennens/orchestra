@@ -10889,13 +10889,29 @@ class ApiHandler(BaseHTTPRequestHandler):
     # the interview links' own bucket, step 4): a view, a guest read and a refusal that changes
     # nothing write nothing (G19, W1).
 
+    def _header_values(self, name):
+        """Every header line matching ``name`` (RFC 9110 repeated lines are never silently dropped)."""
+        get_all = getattr(self.headers, 'get_all', None)
+        if callable(get_all):
+            return [value for value in (get_all(name) or ()) if isinstance(value, str)]
+        value = self.headers.get(name)
+        return [value] if isinstance(value, str) else []
+
+    def _single_header(self, name):
+        """A single header value on interview guest routes; repeated header lines fail closed (403)."""
+        values = self._header_values(name)
+        if len(values) > 1:
+            raise HttpError(403, 'duplicate_header', 'Repeated %s headers are refused.' % name)
+        return values[0] if values else None
+
     def _link_cookie(self, link_id):
         """What the request's Cookie header carries for THIS link alone: the token, None when the
         cookie is absent or empty, False when the header carries it twice (refused). No other cookie
         of the header is read, and no route but the guest routes calls this (1.5)."""
-        header = self.headers.get('Cookie')
-        if not isinstance(header, str):
+        values = self._header_values('Cookie')
+        if not values:
             return None
+        header = '; '.join(values)
         name = interview_links.GUEST_COOKIE_PREFIX + link_id + '='
         found = [part.strip()[len(name):] for part in header.split(';') if part.strip().startswith(name)]
         if not found:
@@ -10905,9 +10921,10 @@ class ApiHandler(BaseHTTPRequestHandler):
     def _member_cookie(self):
         """Whether the request carries a member's session cookie at all (never resolved): what the
         view tells its page, so a member is warned before pressing Start (1.3 step 2)."""
-        header = self.headers.get('Cookie')
-        if not isinstance(header, str):
+        values = self._header_values('Cookie')
+        if not values:
             return False
+        header = '; '.join(values)
         return any(part.strip().partition('=')[0] == 'orchestra_session' and part.strip().partition('=')[2]
                    for part in header.split(';'))
 
@@ -10933,6 +10950,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         code is needed. Nothing is written (G2). TLS is required, as it is for a bind."""
         try:
             self._interview_no_query()
+            for name in ('Origin', 'Sec-Fetch-Site', 'X-CSRF-Token', 'Authorization'):
+                self._single_header(name)
             refuse_unknown_fields(ctx.payload, interview_links.VIEW_FIELDS, 'An interview link view')
             shown = interview_links.public_view(self.service, ctx.payload.get('token'),
                                                 enabled=self._interview_links_enabled(), secure=ctx.secure,
@@ -10953,9 +10972,12 @@ class ApiHandler(BaseHTTPRequestHandler):
         only. A same-nonce retry within two minutes is the page's own (a fresh token and value)."""
         try:
             self._interview_no_query()
+            origin = self._single_header('Origin')
+            fetch_site = self._single_header('Sec-Fetch-Site')
+            self._single_header('X-CSRF-Token')
+            self._single_header('Authorization')
             refuse_unknown_fields(ctx.payload, interview_links.BIND_BODY, 'An interview bind')
-            interview_links.check_transport(ctx.secure, self.headers.get('Origin'),
-                                            self.headers.get('Sec-Fetch-Site'),
+            interview_links.check_transport(ctx.secure, origin, fetch_site,
                                             interview_links.expected_public_origin(self.service))
             answer, guest_token = interview_links.bind(
                 self.service, ctx.payload, folder_of=self._interviews_folder, source=self._source(),
@@ -11003,13 +11025,17 @@ class ApiHandler(BaseHTTPRequestHandler):
         browser; a forget ends that cookie."""
         try:
             self._interview_no_query()
+            self._single_header('Origin')
+            self._single_header('Sec-Fetch-Site')
+            csrf = self._single_header('X-CSRF-Token')
+            bearer = self._single_header('Authorization') is not None
             payload = ctx.payload if ctx.payload is not None else {}
             refuse_unknown_fields(payload, interview_links.GUEST_FIELDS[action], 'An interview %s' % action)
             status, body, forget = interview_links.guest_request(
                 self.service, ctx.params['ilid'], self._link_cookie(ctx.params['ilid']), action, payload,
                 secure=ctx.secure, enabled=self._interview_links_enabled(), folder_of=self._interviews_folder,
-                unusable=self._unusable, bearer=self.headers.get('Authorization') is not None,
-                csrf=self.headers.get('X-CSRF-Token'), request_id=ctx.request_id, limits=self._interview_rate_limits())
+                unusable=self._unusable, bearer=bearer,
+                csrf=csrf, request_id=ctx.request_id, limits=self._interview_rate_limits())
             if forget:
                 self._guest_cookie = interview_links.guest_cookie(body['link'])
             return status, body

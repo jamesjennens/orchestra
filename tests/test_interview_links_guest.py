@@ -37,6 +37,7 @@ import io
 import json
 import os
 import secrets
+import socket
 import sys
 import unittest
 from pathlib import Path
@@ -812,6 +813,80 @@ class GuestRouteTests(GuestCase):
                 self.assertEqual(interview_links.HTTPS_REQUIRED, message)
         self.assertEqual([], self.lines(self.made))
         self.assertEqual('bound', self.record(self.made)['state'])
+
+    def raw_request(self, method, path, header_lines, body=None):
+        """Send an HTTP/1.1 request over a raw socket so repeated header lines are preserved verbatim."""
+        payload = json.dumps(body).encode('utf-8') if body is not None else b''
+        lines = ['%s %s HTTP/1.1' % (method, path), 'Host: 127.0.0.1:%d' % self.port,
+                 'X-Forwarded-For: 203.0.113.5', 'X-Forwarded-Proto: https', 'Connection: close']
+        lines.extend(header_lines)
+        if body is not None:
+            lines.append('Content-Type: application/json')
+            lines.append('Content-Length: %d' % len(payload))
+        wire = ('\r\n'.join(lines) + '\r\n\r\n').encode('latin-1') + payload
+        with socket.create_connection(('127.0.0.1', self.port), timeout=30) as sock:
+            sock.sendall(wire)
+            chunks = []
+            while True:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        head, _, raw_body = b''.join(chunks).partition(b'\r\n\r\n')
+        status_line = head.split(b'\r\n', 1)[0].decode('latin-1')
+        status = int(status_line.split(' ')[1])
+        return status, (json.loads(raw_body.decode('utf-8')) if raw_body else None)
+
+    def test_m3_p3a_split_cookie_lines_refused_with_no_write(self):
+        good = guest_header(self.ilid, self.token)
+        bogus = guest_header(self.ilid, 'bogus-' + 'x' * 30)
+        self.clock.advance(3)
+        with self.counting() as writes:
+            status, body = self.raw_request('GET', '/v1/interview/%s/me' % self.ilid,
+                                            ['Cookie: ' + good, 'Cookie: ' + bogus])
+        self.assertEqual(403, status, body)
+        self.assertEqual('guest_session_refused', body['error']['code'])
+        self.assertNotIn('csrf', body)
+        self.assertEqual(0, len(writes))
+        # Member cookie in a second Cookie line is detected by view too.
+        pending = self.create(check_code=False, label='Split session cookie')
+        status, shown = self.raw_request('POST', '/v1/interview/view',
+                                         ['Cookie: other=1', 'Cookie: orchestra_session=' + self.olive],
+                                         {'token': pending['token']})
+        self.assertEqual(200, status, shown)
+        self.assertIs(shown.get('member_cookie'), True)
+
+    def test_m3_p3b_duplicate_origin_fetch_site_csrf_and_authorization_refused_with_no_write(self):
+        pending = self.create(check_code=False, label='Split origin')
+        with self.counting() as writes:
+            status, body = self.raw_request('POST', '/v1/interview/bind',
+                                            ['Origin: ' + ORIGIN, 'Origin: https://evil.example'],
+                                            self.bind_body(pending))
+            self.assertEqual(403, status, body)
+            self.assertEqual('pending', self.record(pending)['state'])
+
+            status, body = self.raw_request('POST', '/v1/interview/bind',
+                                            ['Sec-Fetch-Site: same-origin', 'Sec-Fetch-Site: cross-site'],
+                                            self.bind_body(pending))
+            self.assertEqual(403, status, body)
+            self.assertEqual('pending', self.record(pending)['state'])
+
+            self.question(self.made, 'Any question?', 'op-q-m3')
+            good = guest_header(self.ilid, self.token)
+            status, body = self.raw_request('POST', '/v1/interview/%s/answer' % self.ilid,
+                                            ['Cookie: ' + good,
+                                             'X-CSRF-Token: ' + self.answer['csrf'],
+                                             'X-CSRF-Token: bogus'],
+                                            {'text': 'Answer.', 'operation_id': 'op-m3-ans'})
+            self.assertEqual(403, status, body)
+
+            status, body = self.raw_request('GET', '/v1/interview/%s/me' % self.ilid,
+                                            ['Cookie: ' + good,
+                                             'Authorization: Bearer one',
+                                             'Authorization: Bearer two'])
+            self.assertEqual(403, status, body)
+        self.assertEqual(0, len(writes))
+        self.assertEqual(['question'], [line['kind'] for line in self.lines(self.made)])
 
     def test_g5a_no_member_route_takes_the_guest_token(self):
         anonymous = {name for _verb, _pattern, name, open_, _csrf in http_service.ROUTES if open_}
