@@ -32,8 +32,8 @@ ADVICE = {'endpoint.py': 'Set "python" in the client configuration to an interpr
           'tools/http_security_probe.py': OWN, 'tools/strict_canonical_endpoint.py': OWN,
           'tools/demonstrate_review_targeting.py': OWN, 'tools/read_timing.py': OWN,
           'tools/fenced_rollback_rehearsal.py': OWN,
-          'tools/authority_audit_check.py': OWN, 'tools/wake_carrier.py': OWN,
-          'tools/stack_trial.py': OWN}
+          'tools/authority_audit_check.py': OWN, 'tools/clock_shift_run.py': OWN,
+          'tools/wake_carrier.py': OWN, 'tools/stack_trial.py': OWN}
 ENTRY_POINTS = tuple(ADVICE)
 #: Programs with a ``__main__`` block and NO check, and why. The first two run under the host's
 #: Python 3.6 on purpose. The others were started with ``--help`` under a real Python 3.6.8

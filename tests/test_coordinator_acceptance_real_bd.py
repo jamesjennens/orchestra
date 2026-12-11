@@ -175,6 +175,15 @@ class RealBdCoordinatorAcceptanceTests(unittest.TestCase):
         preload = os.environ.get('LD_PRELOAD')
         if preload and Path(preload).is_file():
             shutil.copy(preload, cls.root / 'home' / 'future_clock.so')
+        shift_days = os.environ.get('KITTRIAL_CLOCK_SHIFT_DAYS')
+        if shift_days:
+            clock_shift_cfg = {
+                'shim_dir': str(KIT / 'tools' / 'clock_shift'),
+                'days': shift_days,
+                'proof_dir': os.environ.get('KITTRIAL_CLOCK_SHIFT_PROOF_DIR', ''),
+            }
+            (cls.root / 'home' / 'clock_shift.json').write_text(
+                json.dumps(clock_shift_cfg), encoding='utf-8')
         cls.bd_path = cls.root / 'bin' / 'bd'
         shutil.copy(str(BD), str(cls.bd_path))
         sibling = BD.with_name('dolt')
