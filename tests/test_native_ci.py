@@ -11,6 +11,7 @@ import platform
 import re
 import shutil
 import socket
+import statistics
 import subprocess
 import sys
 import tarfile
@@ -1362,220 +1363,189 @@ class NativeRunnerAdversarialTests(unittest.TestCase):
             self.assertIn('unlisted_skips=1', out_ok_bind)
             self.assertIn('::error::NATIVE PREREQUISITE FAILED: unlisted native skips detected (1 skipped):', out_ok_bind)
 
-    def test_r3ab_explicit_real_bd_modules_pin_and_codexrd_probes(self):
-        """675-r3-R3ab: checked-in REAL_BD_MODULES set, whole-file coverage pin, no _await_server trigger, and codexrd probes."""
-        # 1. Checked-in REAL_BD_MODULES set exists and includes the three previously missed real-bd modules.
-        self.assertIsInstance(run_ci.REAL_BD_MODULES, frozenset)
-        self.assertTrue(run_ci.REAL_BD_MODULES)
-        for required in (
-            'test_bd_label_aliases',
-            'test_bd_write_flags',
-            'test_fixture_dolt_survival',
-            'test_http_review_standards',
-        ):
-            self.assertIn(required, run_ci.REAL_BD_MODULES)
-        for must_not_be_listed in ('test_native_ci', 'test_waiting_lane_questions'):
-            self.assertNotIn(must_not_be_listed, run_ci.REAL_BD_MODULES)
+    def test_r5_measured_weight_table_pin_median_fallback_and_8_shard_balance(self):
+        """675-r5: checked-in measured weights table, median fallback, stale-only pin, and <=1.5x 8-shard balance."""
+        # REAL_BD_MODULES no longer drives sharding (dropped along with its coverage pin).
+        self.assertFalse(hasattr(run_ci, 'REAL_BD_MODULES'))
 
-        # 2. Whole-file repository scan over every tests/*.py (excluding runner run_ci.py itself):
-        #    FAILS if any matching module is missing from REAL_BD_MODULES or any listed module has no real-bd use.
-        def audit_real_bd_mapping(mapping):
-            scanned = {}
-            for path in sorted(TESTS_DIR.glob('*.py')):
-                if path.name == 'run_ci.py':
-                    continue
-                reasons = run_ci.scan_real_bd_source(path)
-                if reasons:
-                    scanned[path.stem] = reasons
-            scanned_names = frozenset(scanned)
-            missing = sorted(scanned_names - mapping)
-            extra = sorted(mapping - scanned_names)
-            return scanned, missing, extra
+        # 1. Checked-in weight table header names source CI runs and has positive rounded integer seconds.
+        payload = run_ci.load_shard_weights_data()
+        self.assertEqual(payload.get('source_runs'), ['48708811012', '48721739872'])
+        self.assertEqual(payload.get('unit'), 'seconds')
+        self.assertEqual(payload.get('generator'), 'tests/generate_shard_weights.py')
+        weights = payload['weights']
+        self.assertTrue(weights)
+        for mod_name, sec in weights.items():
+            self.assertIsInstance(sec, int, f'weight for {mod_name} must be a rounded int')
+            self.assertNotIsInstance(sec, bool)
+            self.assertGreaterEqual(sec, 1, f'weight for {mod_name} must be >= 1s')
 
-        scanned, missing, extra = audit_real_bd_mapping(run_ci.REAL_BD_MODULES)
+        # 2. Stale-entry pin: fails ONLY on a table entry whose module no longer exists.
         self.assertEqual(
-            (missing, extra),
-            ([], []),
-            f'REAL_BD_MODULES disagrees with whole-file tests/*.py scan: missing={missing} extra={extra}',
+            run_ci.find_stale_weight_entries(weights, TESTS_DIR),
+            [],
+            'checked-in weight table must not list any module that no longer exists in tests/',
         )
 
-        # Pin both failure directions of the audit: missing a matching module AND listing a non-matching module.
-        _, missing_when_dropped, extra_when_dropped = audit_real_bd_mapping(
-            run_ci.REAL_BD_MODULES - {'test_fixture_dolt_survival'}
+        # Missing a real module from the table must NOT fail the pin.
+        subset_weights = dict(weights)
+        dropped_mod = 'test_waiting_lane_questions'
+        self.assertIn(dropped_mod, subset_weights)
+        del subset_weights[dropped_mod]
+        self.assertEqual(
+            run_ci.find_stale_weight_entries(subset_weights, TESTS_DIR),
+            [],
+            'a real module missing from the weight table must not fail the pin',
         )
-        self.assertEqual(missing_when_dropped, ['test_fixture_dolt_survival'])
-        self.assertEqual(extra_when_dropped, [])
 
-        _, missing_when_extra, extra_when_extra = audit_real_bd_mapping(
-            run_ci.REAL_BD_MODULES | {'test_waiting_lane_questions'}
+        # Listing a module that no longer exists MUST fail the pin.
+        stale_weights = dict(weights)
+        stale_weights['test_deleted_nonexistent_module_675'] = 15
+        self.assertEqual(
+            run_ci.find_stale_weight_entries(stale_weights, TESTS_DIR),
+            ['test_deleted_nonexistent_module_675'],
+            'a table entry whose module no longer exists must be flagged by the pin',
         )
-        self.assertEqual(missing_when_extra, [])
-        self.assertEqual(extra_when_extra, ['test_waiting_lane_questions'])
 
-        # 3. Repository discovery assigns weights directly from REAL_BD_MODULES.
+        # 3. A module missing from the table gets the table MEDIAN.
+        table_median = run_ci.shard_weight_median(weights)
+        self.assertEqual(table_median, statistics.median(weights.values()))
+        self.assertEqual(
+            run_ci.weight_for_module('test_brand_new_unlisted_module', weights),
+            table_median,
+        )
+        self.assertEqual(run_ci.shard_weight_median({'a': 1, 'b': 10, 'c': 20}), 10)
+        self.assertEqual(run_ci.shard_weight_median({'a': 2, 'b': 6}), 4)
+        self.assertEqual(run_ci.shard_weight_median({'a': 1, 'b': 2}), 1.5)
+
+        with tempfile.TemporaryDirectory(prefix='native-ci-r5-median-') as tmp:
+            suite_dir = Path(tmp) / 'suite'
+            suite_dir.mkdir()
+            (suite_dir / 'test_unlisted_new.py').write_text(
+                'import unittest\nclass UnlistedNew(unittest.TestCase):\n    def test_ok(self): pass\n',
+                encoding='utf-8',
+            )
+            ext_groups, _ = run_ci.discover_module_groups(suite_dir, fail_on_load_error=True)
+            self.assertEqual(len(ext_groups), 1)
+            self.assertEqual(ext_groups[0]['name'], 'test_unlisted_new')
+            self.assertEqual(ext_groups[0]['weight'], table_median)
+
+        groups_missing, _ = run_ci.discover_module_groups(
+            TESTS_DIR, fail_on_load_error=True, shard_weights=subset_weights,
+        )
+        by_name_missing = {group['name']: group for group in groups_missing}
+        self.assertEqual(
+            by_name_missing[dropped_mod]['weight'],
+            run_ci.shard_weight_median(subset_weights),
+            'a repository module missing from the table must receive the table median',
+        )
+
+        # 4. Acceptance (a): applying the scheduler to the checked-in table (8 shards) gives
+        #    predicted max shard <= 1.5x predicted median (both directly on the table and on
+        #    full repository discovery with shared-ID co-location).
+        table_groups = [
+            {
+                'name': mod_name,
+                'modules': (mod_name,),
+                'weight': sec,
+                'case_count': 1,
+                'case_ids': (f'{mod_name}.Case.test_one',),
+                'suite': None,
+            }
+            for mod_name, sec in sorted(weights.items())
+        ]
+        table_shards = run_ci.assign_shards(table_groups, 8)
+        table_shard_secs = [sum(group['weight'] for group in shard) for shard in table_shards]
+        table_shard_median = statistics.median(table_shard_secs)
+        self.assertGreater(table_shard_median, 0)
+        self.assertLessEqual(
+            max(table_shard_secs),
+            1.5 * table_shard_median,
+            f'table 8-shard max {max(table_shard_secs)}s exceeds 1.5x median {table_shard_median}s: {table_shard_secs}',
+        )
+
         groups_repo, _ = run_ci.discover_module_groups(TESTS_DIR, fail_on_load_error=True)
-        by_name = {group['name']: group for group in groups_repo}
-        for mod_name in ('test_fixture_dolt_survival', 'test_http_review_standards', 'test_bd_write_flags'):
-            self.assertTrue(by_name[mod_name]['has_real_bd'], f'{mod_name} must be real-bd')
-            self.assertEqual(by_name[mod_name]['weight'], run_ci.REAL_BD_MODULE_WEIGHT)
-        for mod_name in ('test_native_ci', 'test_waiting_lane_questions'):
-            self.assertFalse(by_name[mod_name]['has_real_bd'], f'{mod_name} must be unit weight')
-            self.assertEqual(by_name[mod_name]['weight'], run_ci.UNIT_MODULE_WEIGHT)
         for group in groups_repo:
-            expected_real_bd = any(m in run_ci.REAL_BD_MODULES for m in (group['name'], *group['modules']))
-            self.assertEqual(group['has_real_bd'], expected_real_bd, group['name'])
             self.assertEqual(
                 group['weight'],
-                run_ci.REAL_BD_MODULE_WEIGHT if expected_real_bd else run_ci.UNIT_MODULE_WEIGHT,
+                run_ci.weight_for_module(group['name'], weights, default_weight=table_median),
                 group['name'],
             )
-
-        # 4. _await_server method name alone must NEVER trigger real-bd classification.
-        class PlainHttpWithAwaitServer(unittest.TestCase):
-            def _await_server(self):
-                return None
-
-            def test_noop(self):
-                pass
-
-        self.assertFalse(run_ci._is_real_bd_class(PlainHttpWithAwaitServer))
-
-        # 5. Pin codexrd's probes in isolated discovery directories:
-        #    (a) child Dolt, (b) in-method fixture, (c) alias module -> weight 100;
-        #    (d) plain HTTPServer test with _await_server -> weight 1.
-        probe_script = (
-            'import json, sys\n'
-            f'sys.path.insert(0, {str(ROOT)!r})\n'
-            f'sys.path.insert(0, {str(TESTS_DIR)!r})\n'
-            'import run_ci\n'
-            'groups, _ = run_ci.discover_module_groups(sys.argv[1], fail_on_load_error=True)\n'
-            'print(json.dumps([{"name": g["name"], "has_real_bd": g["has_real_bd"], '
-            '"weight": g["weight"], "bd_classes": g["bd_classes"]} for g in groups]))\n'
+        repo_shards = run_ci.assign_shards(groups_repo, 8)
+        repo_shard_secs = [sum(group['weight'] for group in shard) for shard in repo_shards]
+        repo_shard_median = statistics.median(repo_shard_secs)
+        self.assertGreater(repo_shard_median, 0)
+        self.assertLessEqual(
+            max(repo_shard_secs),
+            1.5 * repo_shard_median,
+            f'repo 8-shard max {max(repo_shard_secs)}s exceeds 1.5x median {repo_shard_median}s: {repo_shard_secs}',
         )
 
-        def run_marker_probe(target_dir):
-            proc = subprocess.run(
-                [sys.executable, '-B', '-X', 'utf8', '-c', probe_script, str(target_dir)],
-                cwd=str(ROOT), capture_output=True, text=True, encoding='utf-8', check=True, timeout=60,
-            )
-            return json.loads(proc.stdout)
+    def test_r5_shard_weight_generator_parses_ci_logs_and_takes_max_across_runs(self):
+        """675-r5: tests/generate_shard_weights.py derives per-module seconds, takes max across runs, and writes header."""
+        import generate_shard_weights  # noqa: PLC0415
 
-        with tempfile.TemporaryDirectory(prefix='native-ci-r3ab-probes-') as tmp:
+        with tempfile.TemporaryDirectory(prefix='native-ci-r5-gen-') as tmp:
             tmp_path = Path(tmp)
+            logs_dir = tmp_path / 'ci-logs'
+            logs_dir.mkdir()
 
-            # (a1) Child Dolt probe importing existing test_fixture_dolt_survival.
-            child_existing_dir = tmp_path / 'audit_existing_dolt'
-            child_existing_dir.mkdir()
-            (child_existing_dir / 'test_existing_dolt.py').write_text(
-                'from test_fixture_dolt_survival import FixtureDoltSurvivalTests\n',
+            # Run 111:
+            # - suite_start anchored to 00:00:00.000 (Ran 6 tests in 80.000s, last end 00:01:20.000)
+            # - test_one_slow (1 test, heavy setUpClass): ends at 00:00:35.000 -> 35.0s
+            # - test_doc_and_print (2 tests: docstring + mid-test print): ends at 00:00:47.400 -> 12.4s
+            # - test_fast_unit (1 fast test): ends at 00:00:47.500 -> 0.1s (floored to 1s)
+            # - test_split_mod (block 1: 47.5 -> 57.5 = 10s), test_middle (57.5 -> 72.5 = 15s),
+            #   test_split_mod (block 2: 72.5 -> 80.0 = 7.5s) -> test_split_mod total 17.5s (no double-count of test_middle!)
+            (logs_dir / 'run111-native1.log').write_text(
+                '\ufeff2026-12-11T00:00:35.0000000Z test_only (test_one_slow.SlowCase) ... ok\n'
+                '2026-12-11T00:00:35.1000000Z test_doc (test_doc_and_print.DocCase)\n'
+                '2026-12-11T00:00:40.0000000Z Docstring summary ... ok\n'
+                '2026-12-11T00:00:41.0000000Z test_noisy (test_doc_and_print.DocCase) ... WARNING: noisy stderr\n'
+                '2026-12-11T00:00:47.4000000Z ok\n'
+                '2026-12-11T00:00:47.5000000Z test_tiny (test_fast_unit.TinyCase) ... ok\n'
+                '2026-12-11T00:00:57.5000000Z test_part_a (test_split_mod.SplitCase) ... ok\n'
+                '2026-12-11T00:01:12.5000000Z test_mid (test_middle.MidCase) ... ok\n'
+                '2026-12-11T00:01:20.0000000Z runTest (test_split_mod.SplitCase) ... ok\n'
+                '2026-12-11T00:01:20.0010000Z ----------------------------------------------------------------------\n'
+                '2026-12-11T00:01:20.0020000Z Ran 6 tests in 80.000s\n'
+                '2026-12-11T00:01:20.0030000Z OK\n',
                 encoding='utf-8',
             )
-            res_child_existing = run_marker_probe(child_existing_dir)
-            self.assertEqual(len(res_child_existing), 1)
-            self.assertTrue(res_child_existing[0]['has_real_bd'])
-            self.assertEqual(res_child_existing[0]['weight'], run_ci.REAL_BD_MODULE_WEIGHT)
 
-            # (a2) Standalone child Dolt probe without top-level test_bd_label_aliases import.
-            child_script_dir = tmp_path / 'probe_child_dolt'
-            child_script_dir.mkdir()
-            (child_script_dir / 'test_child_dolt_probe.py').write_text(
-                'import subprocess, sys, unittest\n'
-                'RUNNER = """\n'
-                'import subprocess\n'
-                'subprocess.Popen(["dolt", "sql-server", "--port", "0"])\n'
-                '"""\n'
-                'class ChildDoltProbe(unittest.TestCase):\n'
-                '    def test_child_placeholder(self):\n'
-                '        if False:\n'
-                '            subprocess.Popen([sys.executable, "-c", RUNNER])\n',
+            # Run 222: test_one_slow is faster (20s), test_doc_and_print is slower (25.6s).
+            (logs_dir / 'run222-native1.log').write_text(
+                '2026-12-11T01:00:20.0000000Z test_only (test_one_slow.SlowCase) ... ok\n'
+                '2026-12-11T01:00:45.6000000Z test_doc (test_doc_and_print.DocCase) ... ok\n'
+                '2026-12-11T01:00:45.7000000Z test_tiny (test_fast_unit.TinyCase) ... skipped \'Windows CMD wrapper\'\n'
+                '2026-12-11T01:00:45.8000000Z ----------------------------------------------------------------------\n'
+                '2026-12-11T01:00:45.9000000Z Ran 3 tests in 45.700s\n'
+                '2026-12-11T01:00:46.0000000Z OK (skipped=1)\n',
                 encoding='utf-8',
             )
-            res_child_script = run_marker_probe(child_script_dir)
-            self.assertEqual(len(res_child_script), 1)
-            self.assertTrue(res_child_script[0]['has_real_bd'])
-            self.assertEqual(res_child_script[0]['weight'], run_ci.REAL_BD_MODULE_WEIGHT)
 
-            # (b) In-method fixture probe (like test_http_review_standards.py:2895).
-            in_method_dir = tmp_path / 'probe_in_method'
-            in_method_dir.mkdir()
-            (in_method_dir / 'test_in_method_fixture.py').write_text(
-                'import unittest\n'
-                'class InMethodRealBdProbe(unittest.TestCase):\n'
-                '    def test_builds_fixture_inside_method(self):\n'
-                '        if False:\n'
-                '            import test_bd_label_aliases as rb\n'
-                '            class _LocalReal(rb.RealBdLabelAliasTests):\n'
-                '                def runTest(self): pass\n'
-                '            _LocalReal.setUpClass()\n',
-                encoding='utf-8',
+            out_path = tmp_path / 'generated_weights.json'
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                rc = generate_shard_weights.main([str(logs_dir), '--output', str(out_path)])
+            self.assertEqual(rc, 0)
+            self.assertIn('Wrote 5 module weights', err_buf.getvalue())
+            loaded = run_ci.load_shard_weights_data(out_path)
+            self.assertEqual(loaded['source_runs'], ['111', '222'])
+            self.assertEqual(
+                loaded['weights'],
+                {
+                    'test_doc_and_print': 26,
+                    'test_fast_unit': 1,
+                    'test_middle': 15,
+                    'test_one_slow': 35,
+                    'test_split_mod': 18,
+                },
             )
-            res_in_method = run_marker_probe(in_method_dir)
-            self.assertEqual(len(res_in_method), 1)
-            self.assertTrue(res_in_method[0]['has_real_bd'])
-            self.assertEqual(res_in_method[0]['weight'], run_ci.REAL_BD_MODULE_WEIGHT)
-
-            # (c) Alias module probe (Fixture = labels.RealBdLabelAliasTests) — both direct subclass
-            #     (deleting the alias name so only the probe module is in mods) and reference form.
-            alias_dir = tmp_path / 'probe_alias'
-            alias_dir.mkdir()
-            (alias_dir / 'test_alias_real.py').write_text(
-                'import unittest\n'
-                'import test_bd_label_aliases as labels\n'
-                'Fixture = labels.RealBdLabelAliasTests\n'
-                'class AliasProbe(Fixture):\n'
-                '    def test_alias_ref(self):\n'
-                '        self.assertIsNotNone(self)\n'
-                'del Fixture\n',
-                encoding='utf-8',
-            )
-            res_alias = run_marker_probe(alias_dir)
-            self.assertEqual(len(res_alias), 1)
-            self.assertEqual(res_alias[0]['name'], 'test_alias_real')
-            self.assertTrue(res_alias[0]['has_real_bd'])
-            self.assertEqual(res_alias[0]['weight'], run_ci.REAL_BD_MODULE_WEIGHT)
-
-            # (c2) Alias probe keeping Fixture at module level (exact codexrd shape).
-            alias_keep_dir = tmp_path / 'probe_alias_keep'
-            alias_keep_dir.mkdir()
-            (alias_keep_dir / 'test_alias_keep.py').write_text(
-                'import test_bd_label_aliases as labels\n'
-                'Fixture = labels.RealBdLabelAliasTests\n'
-                'class AliasKeepProbe(Fixture):\n'
-                '    def test_alias_case(self):\n'
-                '        pass\n',
-                encoding='utf-8',
-            )
-            res_alias_keep = run_marker_probe(alias_keep_dir)
-            self.assertEqual(len(res_alias_keep), 1)
-            self.assertTrue(res_alias_keep[0]['has_real_bd'])
-            self.assertEqual(res_alias_keep[0]['weight'], run_ci.REAL_BD_MODULE_WEIGHT)
-
-            # (d) Plain HTTPServer test with _await_server -> MUST get unit weight (1).
-            http_dir = tmp_path / 'probe_http_unit'
-            http_dir.mkdir()
-            (http_dir / 'test_http_unit.py').write_text(
-                'import http.server, threading, unittest\n'
-                'class PlainHttpTests(unittest.TestCase):\n'
-                '    def _await_server(self, ready):\n'
-                '        ready.wait(timeout=5)\n'
-                '    def test_plain_http(self):\n'
-                '        ready = threading.Event()\n'
-                '        class H(http.server.BaseHTTPRequestHandler):\n'
-                '            def log_message(self, *args): return\n'
-                '        srv = http.server.HTTPServer(("127.0.0.1", 0), H)\n'
-                '        ready.set()\n'
-                '        self._await_server(ready)\n'
-                '        srv.server_close()\n',
-                encoding='utf-8',
-            )
-            res_http = run_marker_probe(http_dir)
-            self.assertEqual(len(res_http), 1)
-            self.assertFalse(res_http[0]['has_real_bd'])
-            self.assertEqual(res_http[0]['weight'], run_ci.UNIT_MODULE_WEIGHT)
-            self.assertEqual(res_http[0]['bd_classes'], 0)
 
     def test_r3c_source_encoding_latin1_and_decode_failure_prerequisite(self):
         """675-r3-R3c: PEP 263 latin-1 modules pass in native and portable modes; decode errors fail as named prerequisite."""
+        table_median = run_ci.shard_weight_median(run_ci.load_shard_weights())
         with tempfile.TemporaryDirectory(prefix='native-ci-r3c-encoding-') as tmp:
             tmp_path = Path(tmp)
             bd = _write_executable(tmp_path / 'bin' / 'bd')
@@ -1611,100 +1581,60 @@ class NativeRunnerAdversarialTests(unittest.TestCase):
             self.assertEqual(portable_ok.returncode, 0, portable_ok.stdout + '\n' + portable_ok.stderr)
             self.assertIn('mode=portable tests=1 failures=0 errors=0 skipped=0 bd_skips=0', portable_ok.stdout)
 
-            # --list-shards decodes cleanly and gives unit weight.
+            # --list-shards decodes cleanly and gives the table median weight to an unlisted module.
             shards_ok = _run_ci_subprocess('--list-shards', '--shards', '1', '--start-dir', str(enc_dir))
             self.assertEqual(shards_ok.returncode, 0, shards_ok.stdout + '\n' + shards_ok.stderr)
-            self.assertIn('weight=1 first=test_latin1', shards_ok.stdout)
+            self.assertIn(f'weight={table_median} first=test_latin1', shards_ok.stdout)
 
-            # Latin-1 module that uses real-bd also decodes cleanly and gets real-bd weight.
-            latin1_bd = tmp_path / 'test_latin1_bd.py'
-            latin1_bd.write_bytes(
-                b'# coding: latin-1\n'
-                b'import os\n'
-                b'LABEL = "caf\xe9"\n'
-                b'BD = os.environ.get("ORCHESTRA_BD_BIN")\n'
-            )
-            self.assertTrue(run_ci.source_uses_real_bd(latin1_bd))
-
-            # 2. Decode failures become named NativePrerequisiteError (never an uncaught UnicodeDecodeError crash).
-            bad_cases = {
-                'utf8_bad_byte': b'# coding: utf-8\nLABEL = "caf\xe9"\n',
-                'missing_cookie_bad_byte': b'LABEL = "caf\xe9"\n',
-                'unknown_codec': b'# coding: bogus-codec-xyz\nX = 1\n',
-            }
-            for label, payload in bad_cases.items():
-                bad_path = tmp_path / f'bad_{label}.py'
-                bad_path.write_bytes(payload)
-                err_buf = io.StringIO()
-                with contextlib.redirect_stderr(err_buf):
-                    with self.assertRaises(run_ci.NativePrerequisiteError) as ctx:
-                        run_ci.read_python_source(bad_path)
-                self.assertIn('NATIVE PREREQUISITE FAILED: source encoding/decode error', str(ctx.exception))
-                self.assertIn('NATIVE PREREQUISITE FAILED: source encoding/decode error', err_buf.getvalue())
-
-            # Subprocess --native on an undecodable test module exits 1 with named prerequisite error (no crash).
-            bad_dir = tmp_path / 'bad_enc_suite'
-            bad_dir.mkdir()
-            (bad_dir / 'test_corrupt.py').write_bytes(b'# coding: utf-8\nX = "caf\xe9"\n')
-            bad_native = _run_ci_subprocess(
-                '--native', '--shard=1', '--shards=1', '--start-dir', str(bad_dir),
-                env_overrides={'ORCHESTRA_BD_BIN': str(bd), 'GITHUB_ACTIONS': 'true'},
-                clear_env=('ORCHESTRA_WEB_TEST_BROWSER',),
-            )
-            self.assertEqual(bad_native.returncode, 1, bad_native.stdout + '\n' + bad_native.stderr)
-            self.assertIn('NATIVE PREREQUISITE FAILED:', bad_native.stderr)
-            self.assertIn('::error::NATIVE PREREQUISITE FAILED:', bad_native.stdout)
-            self.assertNotIn('Traceback (most recent call last):', bad_native.stderr)
-
-            # In-process native main() when a discovered module fails decoding -> exit 1 with named error (no crash).
-            good_dir = tmp_path / 'good_for_decode_fault'
-            good_dir.mkdir()
-            (good_dir / 'test_ok_enc.py').write_text(
-                'import unittest\nclass Ok(unittest.TestCase):\n    def test_ok(self): pass\n',
-                encoding='utf-8',
-            )
-            stdout_buf = io.StringIO()
-            stderr_buf = io.StringIO()
-            with mock.patch.dict(os.environ, {'ORCHESTRA_BD_BIN': str(bd), 'GITHUB_ACTIONS': 'true'}, clear=False), \
-                 mock.patch.object(
-                     run_ci.tokenize, 'open',
-                     side_effect=UnicodeDecodeError('utf-8', b'\xe9', 0, 1, 'invalid start byte'),
-                 ), \
-                 contextlib.redirect_stdout(stdout_buf), \
-                 contextlib.redirect_stderr(stderr_buf):
-                os.environ.pop('ORCHESTRA_WEB_TEST_BROWSER', None)
-                rc = run_ci.main(['--native', '--shard=1', '--shards=1', f'--start-dir={good_dir}'])
-            self.assertEqual(rc, 1, stdout_buf.getvalue() + '\n' + stderr_buf.getvalue())
-            self.assertIn('NATIVE PREREQUISITE FAILED: source encoding/decode error', stderr_buf.getvalue())
-            self.assertIn('::error::NATIVE PREREQUISITE FAILED: source encoding/decode error', stdout_buf.getvalue())
+            # 2. Subprocess --native on an undecodable test module exits 1 with named prerequisite error (no traceback).
+            for label, payload in (
+                ('utf8_bad_byte', b'# coding: utf-8\nX = "caf\xe9"\n'),
+                ('missing_cookie_bad_byte', b'X = "caf\xe9"\n'),
+                ('unknown_codec', b'# coding: bogus-codec-xyz\nX = 1\n'),
+            ):
+                bad_dir = tmp_path / f'bad_enc_{label}'
+                bad_dir.mkdir()
+                (bad_dir / 'test_corrupt.py').write_bytes(payload)
+                bad_native = _run_ci_subprocess(
+                    '--native', '--shard=1', '--shards=1', '--start-dir', str(bad_dir),
+                    env_overrides={'ORCHESTRA_BD_BIN': str(bd), 'GITHUB_ACTIONS': 'true'},
+                    clear_env=('ORCHESTRA_WEB_TEST_BROWSER',),
+                )
+                self.assertEqual(bad_native.returncode, 1, bad_native.stdout + '\n' + bad_native.stderr)
+                self.assertIn('NATIVE PREREQUISITE FAILED: discovery/load error', bad_native.stderr)
+                self.assertIn('::error::NATIVE PREREQUISITE FAILED: discovery/load error', bad_native.stdout)
+                self.assertNotIn('Traceback (most recent call last):', bad_native.stderr)
 
     def test_adding_method_in_existing_module_moves_no_group_and_colocated_empty_shard_fails(self):
-        """675-R2 & 675-R3: checked-in REAL_BD_MODULES weights, 0-to-1 transition stability, co-located empty shard."""
+        """675-R2, 675-R3 & 675-r5: table-driven weights, 0-to-1 transition stability (0 moves), co-located empty shard."""
         # Verify runner docstrings explicitly state the module-set-only guarantee.
         self.assertIn('only when the module set', run_ci.__doc__)
         self.assertIn('adding a test method inside an', run_ci.assign_shards.__doc__)
 
-        # Repository-scale invariant: every group's weight depends solely on REAL_BD_MODULES
-        # (never on discovered case counts or test methods).
+        # Repository-scale invariant: every group's weight comes solely from the checked-in
+        # measured seconds table (never from discovered case counts or test methods).
+        weights = run_ci.load_shard_weights()
+        table_median = run_ci.shard_weight_median(weights)
         groups_before, _ = run_ci.discover_module_groups(TESTS_DIR, fail_on_load_error=True)
         for group in groups_before:
-            expected_weight = run_ci.REAL_BD_MODULE_WEIGHT if group['has_real_bd'] else run_ci.UNIT_MODULE_WEIGHT
+            expected_weight = run_ci.weight_for_module(group['name'], weights, default_weight=table_median)
             self.assertEqual(
                 group['weight'],
                 expected_weight,
-                f"group {group['name']} weight {group['weight']} must depend only on REAL_BD_MODULES",
+                f"group {group['name']} weight {group['weight']} must come from the checked-in weight table",
             )
 
-        # Codexrd's R3 zero-to-one transition pin:
-        # Given an existing 0-method real-bd fixture class (even via alias) in a module, it already
-        # gets real-bd weight (100), so adding its first test method (0->1) or removing it (1->0)
-        # moves 0 groups. And a plain HTTP _await_server class stays unit weight (1) across 0->1.
+        # R3 stability test (0 group moves):
+        # Adding or removing test methods inside an existing module—including 0-to-1 and 1-to-0
+        # transitions on a class inside the module—changes no weight and moves 0 groups, both
+        # when modules use the table median fallback and when they carry varied table weights.
         probe_weights = (
             'import json, sys\n'
             f'sys.path.insert(0, {str(ROOT)!r})\n'
             f'sys.path.insert(0, {str(TESTS_DIR)!r})\n'
             'import run_ci\n'
-            'groups, _ = run_ci.discover_module_groups(sys.argv[1], fail_on_load_error=True)\n'
+            'custom = json.loads(sys.argv[3]) if len(sys.argv) > 3 else None\n'
+            'groups, _ = run_ci.discover_module_groups(sys.argv[1], fail_on_load_error=True, shard_weights=custom)\n'
             'shards = run_ci.assign_shards(groups, int(sys.argv[2]))\n'
             'print(json.dumps([[[g["name"], g["weight"]] for g in s] for s in shards]))\n'
         )
@@ -1718,13 +1648,16 @@ class NativeRunnerAdversarialTests(unittest.TestCase):
                     encoding='utf-8',
                 )
 
-            def layout_weights(target_dir, shard_count):
+            def layout_weights(target_dir, shard_count, custom_weights=None):
+                cmd = [sys.executable, '-B', '-X', 'utf8', '-c', probe_weights, str(target_dir), str(shard_count)]
+                if custom_weights is not None:
+                    cmd.append(json.dumps(custom_weights))
                 proc = subprocess.run(
-                    [sys.executable, '-B', '-X', 'utf8', '-c', probe_weights, str(target_dir), str(shard_count)],
-                    cwd=str(ROOT), capture_output=True, text=True, encoding='utf-8', check=True, timeout=60,
+                    cmd, cwd=str(ROOT), capture_output=True, text=True, encoding='utf-8', check=True, timeout=60,
                 )
                 return json.loads(proc.stdout)
 
+            # Part 1: Default checked-in table (all 8 unlisted modules get table median).
             first = layout_weights(suite_dir, 3)
             target_name = first[-1][0][0]
             target_path = suite_dir / f'{target_name}.py'
@@ -1738,98 +1671,59 @@ class NativeRunnerAdversarialTests(unittest.TestCase):
                 )
             before = layout_weights(suite_dir, 3)
             before_flat = {name: (shard_i, w) for shard_i, sh in enumerate(before, 1) for name, w in sh}
-            self.assertEqual(
-                before_flat[target_name][1],
-                run_ci.REAL_BD_MODULE_WEIGHT,
-                'existing 0-method real-bd fixture class must already receive real-bd weight',
-            )
+            self.assertEqual(before_flat[target_name][1], table_median)
 
             before_text = target_path.read_text(encoding='utf-8')
             with target_path.open('a', encoding='utf-8') as handle:
                 handle.write('    def test_new(self): pass\n')
             after = layout_weights(suite_dir, 3)
-            self.assertEqual(after, before, '0-to-1 method transition on real-bd fixture class must move 0 groups')
+            self.assertEqual(after, before, '0-to-1 method transition inside an existing module must move 0 groups')
 
             # Removing that method (1->0 transition) also moves 0 groups.
             target_path.write_text(before_text, encoding='utf-8')
             self.assertEqual(
                 layout_weights(suite_dir, 3),
                 before,
-                '1-to-0 method removal on real-bd fixture class must move 0 groups',
+                '1-to-0 method removal inside an existing module must move 0 groups',
             )
 
-            # Plain _await_server class stays UNIT weight (1) and moves 0 groups across 0->1.
-            plain_name = next(name for name, w in before[2] if w == run_ci.UNIT_MODULE_WEIGHT)
-            plain_path = suite_dir / f'{plain_name}.py'
-            plain_orig = plain_path.read_text(encoding='utf-8')
-            plain_path.write_text(
-                plain_orig + 'class PlainHttp(unittest.TestCase):\n    def _await_server(self): pass\n',
-                encoding='utf-8',
-            )
-            plain_before = layout_weights(suite_dir, 3)
-            plain_flat = {name: (shard_i, w) for shard_i, sh in enumerate(plain_before, 1) for name, w in sh}
-            self.assertEqual(plain_flat[plain_name][1], run_ci.UNIT_MODULE_WEIGHT)
-            self.assertEqual(plain_before, before)
-            plain_path.write_text(
-                plain_path.read_text(encoding='utf-8') + '    def test_http_ping(self): pass\n',
-                encoding='utf-8',
-            )
-            self.assertEqual(layout_weights(suite_dir, 3), before)
-            plain_path.write_text(plain_orig, encoding='utf-8')
-
-            # Adding test methods inside an existing unit module (shard 3) also moves 0 groups.
-            unit_name = next(name for name, w in before[2] if w == run_ci.UNIT_MODULE_WEIGHT)
-            unit_path = suite_dir / f'{unit_name}.py'
-            unit_orig = unit_path.read_text(encoding='utf-8')
-            unit_path.write_text(
-                unit_orig + '    def test_added_one(self): pass\n    def test_added_two(self): pass\n',
+            # Adding multiple test methods to another existing module moves 0 groups.
+            other_name = next(name for name, _w in before[2] if name != target_name)
+            other_path = suite_dir / f'{other_name}.py'
+            other_orig = other_path.read_text(encoding='utf-8')
+            other_path.write_text(
+                other_orig + '    def test_added_one(self): pass\n    def test_added_two(self): pass\n',
                 encoding='utf-8',
             )
             self.assertEqual(
                 layout_weights(suite_dir, 3),
                 before,
-                'adding methods inside an existing unit module must move 0 groups',
+                'adding methods inside an existing module must move 0 groups',
             )
-            unit_path.write_text(unit_orig, encoding='utf-8')
+            other_path.write_text(other_orig, encoding='utf-8')
 
-            # Subclassing a static real-bd base (e.g. RealStackTests) also keeps weight=100 across 0->1->2.
-            subclass_dir = Path(tmp) / 'subclass_stability'
-            subclass_dir.mkdir()
-            for idx in range(6):
-                (subclass_dir / f'test_u{idx}.py').write_text(
-                    f'import unittest\nclass U{idx}(unittest.TestCase):\n    def test_a(self): pass\n',
-                    encoding='utf-8',
+            # Part 2: Varied measured weights (some listed heavy/light, some missing -> median).
+            varied_weights = {
+                'test_u0': 120,
+                'test_u1': 85,
+                'test_u2': 40,
+                'test_u3': 10,
+                'test_u4': 2,
+            }
+            varied_before = layout_weights(suite_dir, 3, varied_weights)
+            varied_flat = {name: w for sh in varied_before for name, w in sh}
+            self.assertEqual(varied_flat['test_u0'], 120)
+            self.assertEqual(varied_flat['test_u5'], 40, 'unlisted module must receive table median (40)')
+            for mod_name in ('test_u0', 'test_u4', 'test_u5'):
+                mod_path = suite_dir / f'{mod_name}.py'
+                orig = mod_path.read_text(encoding='utf-8')
+                mod_path.write_text(orig + '    def test_extra_stability_method(self): pass\n', encoding='utf-8')
+                self.assertEqual(
+                    layout_weights(suite_dir, 3, varied_weights),
+                    varied_before,
+                    f'adding a test method to {mod_name} must move 0 groups',
                 )
-            for idx in range(4):
-                (subclass_dir / f'test_bd{idx}.py').write_text(
-                    f'import unittest\n'
-                    f'class RealStackTests(unittest.TestCase): pass\n'
-                    f'class Base{idx}(unittest.TestCase):\n'
-                    f'    def test_unit(self): pass\n'
-                    f'class Sub{idx}(RealStackTests):\n'
-                    f'    pass\n',
-                    encoding='utf-8',
-                )
-            sub_before = layout_weights(subclass_dir, 3)
-            bd_target_name = next(name for name, w in sub_before[2] if w == run_ci.REAL_BD_MODULE_WEIGHT)
-            bd_target = subclass_dir / f'{bd_target_name}.py'
-            bd_orig = bd_target.read_text(encoding='utf-8')
-            bd_target.write_text(bd_orig + '    def test_first_bd(self): pass\n', encoding='utf-8')
-            self.assertEqual(
-                layout_weights(subclass_dir, 3),
-                sub_before,
-                '0-to-1 method transition inside a real-bd subclass module must move 0 groups',
-            )
-            bd_target.write_text(
-                bd_orig + '    def test_first_bd(self): pass\n    def test_second_bd(self): pass\n',
-                encoding='utf-8',
-            )
-            self.assertEqual(
-                layout_weights(subclass_dir, 3),
-                sub_before,
-                'adding methods inside an existing real-bd subclass module must move 0 groups',
-            )
-            bd_target.write_text(bd_orig, encoding='utf-8')
+                mod_path.write_text(orig, encoding='utf-8')
 
         # Cross-process hash-seed independence (PYTHONHASHSEED=13 vs 67).
         probe = (

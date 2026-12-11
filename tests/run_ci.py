@@ -2,25 +2,27 @@
 
 Native sharding co-locates module groups that share any test ID onto the same shard
 (preserving discovery multiplicity while keeping shard test-ID sets pairwise disjoint)
-and assigns weights from the checked-in ``REAL_BD_MODULES`` mapping for the repository
-suite (never from per-module test counts or discovered test methods), so the shard
-assignment is identical across runs and changes only when the module set changes. In
-``--native`` mode, any skip classified as real-bd or not matched by an active anchored
-rule on the explicit platform/optional-fixture allow-list fails loudly.
+and assigns weights from the checked-in measured per-module seconds table in
+``tests/native_shard_weights.json`` (falling back to the table median for any module
+absent from the table, never from per-module test counts or discovered test methods),
+so the shard assignment is identical across runs and changes only when the module set
+or weight table changes. In ``--native`` mode, any skip classified as real-bd or not
+matched by an active anchored rule on the explicit platform/optional-fixture allow-list
+fails loudly.
 """
 import argparse
-import ast
 import collections
 import errno
 import hashlib
+import json
 import os
 import re
 import shutil
 import socket
+import statistics
 import subprocess
 import sys
 import time
-import tokenize
 import unittest
 from pathlib import Path
 
@@ -29,121 +31,8 @@ ROOT = Path(__file__).resolve().parents[1]
 #: Modules prioritized first within their assigned native shard so regressions surface early.
 PRIORITY_MODULES = ('test_coordinator_rules_endpoint',)
 
-#: Deterministic module-level weights for balancing shards without depending on discovered
-#: cases or test methods. Weight depends on the checked-in ``REAL_BD_MODULES`` mapping
-#: (and whole-file real-bd source checks for external ``--start-dir`` suites), preserving
-#: case-7 stability across 0-to-1 method transitions.
-REAL_BD_MODULE_WEIGHT = 100
-UNIT_MODULE_WEIGHT = 1
-
-#: Real-bd fixture class names recognized by whole-file coverage audits and external suites.
-REAL_BD_FIXTURE_CLASSES = frozenset((
-    'RealBdLabelAliasTests',
-    'RealBdCoordinatorAcceptanceTests',
-    'RulesHelpers',
-    'RealStackTests',
-    'NativeInterfaceTests',
-    'AgentApprovalIntegration',
-    'FollowonCase',
-    'TaskFilesOpsRealBdTests',
-))
-
-#: Checked-in mapping of repository ``tests/*.py`` modules that exercise real ``bd`` or a
-#: scratch Dolt server. Kept in sync with every ``tests/*.py`` source by the whole-file
-#: coverage pin in ``tests/test_native_ci.py``.
-REAL_BD_MODULES = frozenset((
-    'test_accept_pending_native',
-    'test_agent_approval_credentials',
-    'test_agent_approval_integration_560',
-    'test_agent_attention_followups',
-    'test_agent_lifetime_real_bd',
-    'test_agent_md_assign_550',
-    'test_agent_page_direct_contract_592',
-    'test_agent_page_direct_parity_592',
-    'test_agent_page_direct_service_592',
-    'test_approval_basis_540_real_bd',
-    'test_approval_basis_writers',
-    'test_assignee_names_endpoint',
-    'test_authority_block_followups',
-    'test_bd_env_real_bd',
-    'test_bd_label_aliases',
-    'test_bd_refusals',
-    'test_bd_write_flags',
-    'test_capability_validate_real_bd',
-    'test_checkpoint_carry_refusal',
-    'test_checkpoint_real_bd',
-    'test_checkpoint_wait_real_bd',
-    'test_claim_held',
-    'test_claim_limit',
-    'test_claiming_real_bd',
-    'test_closed_work_queue',
-    'test_comment_attention_real_bd',
-    'test_context_find_native',
-    'test_context_pointers_real_bd',
-    'test_coordinator_acceptance_real_bd',
-    'test_coordinator_grant_real',
-    'test_coordinator_http_wait',
-    'test_coordinator_rules_endpoint',
-    'test_credential_actor',
-    'test_decision_attest',
-    'test_delegation_recovery_native',
-    'test_delegations_native',
-    'test_description_bound',
-    'test_export_line_separators_real_bd',
-    'test_field_history_real_bd',
-    'test_finding_work',
-    'test_fixture_dolt_survival',
-    'test_followon_admin',
-    'test_followon_real_bd',
-    'test_guidance_ack_move_real_bd',
-    'test_host_reads',
-    'test_http_delivery',
-    'test_http_review_standards',
-    'test_http_session_limits_real_bd',
-    'test_http_state_restore_truth',
-    'test_integrated_move_real_bd',
-    'test_interface_duplicates_native',
-    'test_interface_verification_native',
-    'test_interfaces_native',
-    'test_lanes_real_bd',
-    'test_lifecycle_d2_native',
-    'test_lifecycle_scope_real_bd',
-    'test_lifecycle_voids_native',
-    'test_merge_slot_real_bd',
-    'test_open_items_gaps',
-    'test_program_decisions',
-    'test_program_lanes',
-    'test_program_links',
-    'test_program_view',
-    'test_qualified_pointers',
-    'test_raw_lifecycle_native',
-    'test_read_cache_real_bd',
-    'test_release_fresh_read',
-    'test_requirement_baseline_real_bd',
-    'test_requirement_owner_real_bd',
-    'test_requirement_terminal_timeout_native',
-    'test_retired_holder_lanes',
-    'test_review_rounds_real_bd',
-    'test_rooms_items_real_bd',
-    'test_task_files_ops_real_bd',
-    'test_task_files_real_bd',
-    'test_task_files_ssh',
-    'test_waits_real_bd',
-    'test_web_coordinator_gaps',
-    'test_web_guidance_http',
-    'test_web_lifecycle_backup_native',
-    'test_web_lifecycle_client_native',
-    'test_web_lifecycle_cuts_native',
-    'test_web_lifecycle_holds_native',
-    'test_web_lifecycle_native',
-    'test_web_lifecycle_strict_native',
-    'test_web_merge_slot',
-    'test_web_merge_slot_held',
-    'test_web_records',
-    'test_web_release_native',
-    'test_web_task_assignment',
-    'test_work_summary_native',
-))
+#: Checked-in per-module measured native CI runtime table (rounded seconds).
+SHARD_WEIGHTS_PATH = Path(__file__).resolve().with_name('native_shard_weights.json')
 
 #: Cross-platform errno values representing "address not available" on bind().
 _ADDR_NOT_AVAIL_ERRNOS = frozenset(
@@ -536,212 +425,70 @@ def iter_cases(suite):
             yield item
 
 
-def read_python_source(source_path):
-    """Read a Python source file with Python's PEP 263 encoding detection.
-
-    Converts encoding/decoding failures into a named ``NativePrerequisiteError``
-    rather than letting an uncaught ``UnicodeDecodeError`` or encoding ``SyntaxError``
-    crash discovery.
-    """
-    path = Path(source_path)
+def load_shard_weights_data(path=None):
+    """Load and validate the checked-in per-module shard weight table JSON."""
+    table_path = SHARD_WEIGHTS_PATH if path is None else Path(path)
     try:
-        with tokenize.open(path) as handle:
-            return handle.read()
-    except (UnicodeDecodeError, LookupError, SyntaxError, OSError) as exc:
-        _fail_prerequisite(
-            f'source encoding/decode error in {path}: {exc.__class__.__name__}: {exc}'
-        )
+        raw = json.loads(table_path.read_text(encoding='utf-8'))
+    except (OSError, json.JSONDecodeError) as exc:
+        _fail_prerequisite(f'shard weight table unreadable ({table_path}): {exc}')
+    if not isinstance(raw, dict) or not isinstance(raw.get('weights'), dict) or not raw['weights']:
+        _fail_prerequisite(f'invalid shard weight table ({table_path}): missing non-empty "weights" object')
+    cleaned = {}
+    for mod_name, value in raw['weights'].items():
+        if not isinstance(mod_name, str) or not mod_name:
+            _fail_prerequisite(f'invalid shard weight table ({table_path}): invalid module key {mod_name!r}')
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+            _fail_prerequisite(
+                f'invalid shard weight table ({table_path}): non-positive weight for {mod_name!r}: {value!r}'
+            )
+        cleaned[mod_name] = value
+    payload = dict(raw)
+    payload['weights'] = cleaned
+    return payload
 
 
-def _is_env_expr(node):
-    if isinstance(node, ast.Name) and node.id == 'environ':
-        return True
-    if isinstance(node, ast.Attribute) and node.attr == 'environ':
-        return True
-    return False
+def load_shard_weights(path=None):
+    """Return ``{module_name: measured_seconds}`` from the checked-in shard weight table."""
+    return dict(load_shard_weights_data(path)['weights'])
 
 
-def _is_const_str(node, value):
-    return isinstance(node, ast.Constant) and node.value == value
+def shard_weight_median(weights):
+    """Return the exact median weight of ``weights`` (as ``int`` when integral)."""
+    if not weights:
+        _fail_prerequisite('shard weight table is empty')
+    med = statistics.median(weights.values())
+    return int(med) if med == int(med) else med
 
 
-def _reads_orchestra_bd_bin(node):
-    if isinstance(node, ast.Call):
-        func = node.func
-        args = node.args
-        if args and _is_const_str(args[0], 'ORCHESTRA_BD_BIN'):
-            if isinstance(func, ast.Attribute) and func.attr == 'get' and _is_env_expr(func.value):
-                return True
-            if (isinstance(func, ast.Attribute) and func.attr == 'getenv') or (
-                isinstance(func, ast.Name) and func.id == 'getenv'
-            ):
-                return True
-    if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load):
-        if _is_env_expr(node.value) and _is_const_str(node.slice, 'ORCHESTRA_BD_BIN'):
-            return True
-    if isinstance(node, ast.Compare) and _is_const_str(node.left, 'ORCHESTRA_BD_BIN'):
-        if any(isinstance(op, (ast.In, ast.NotIn)) for op in node.ops):
-            if any(_is_env_expr(comp) for comp in node.comparators):
-                return True
-    return False
+def weight_for_module(module_name, weights, *, default_weight=None):
+    """Return the measured weight for ``module_name``, or the table median if absent."""
+    if module_name in weights:
+        return weights[module_name]
+    return shard_weight_median(weights) if default_weight is None else default_weight
 
 
-def _starts_scratch_dolt(node):
-    if isinstance(node, (ast.List, ast.Tuple)):
-        if any(_is_const_str(elt, 'sql-server') for elt in node.elts):
-            for elt in node.elts:
-                if _is_const_str(elt, 'sql-server'):
-                    continue
-                if 'dolt' in ast.dump(elt).lower():
-                    return True
-    return False
+def find_stale_weight_entries(weights, tests_dir=None):
+    """Return sorted module names in ``weights`` whose test module no longer exists."""
+    base = (ROOT / 'tests').resolve() if tests_dir is None else Path(tests_dir).expanduser().resolve()
+    stale = []
+    for mod_name in sorted(weights):
+        parts = mod_name.split('.')
+        py_file = base.joinpath(*parts).with_suffix('.py')
+        pkg_init = base.joinpath(*parts, '__init__.py')
+        if not py_file.is_file() and not pkg_init.is_file():
+            stale.append(mod_name)
+    return stale
 
 
-def _subprocess_call_name(node):
-    func = node.func
-    if isinstance(func, ast.Attribute):
-        return func.attr
-    if isinstance(func, ast.Name):
-        return func.id
-    return ''
-
-
-def _scan_ast_real_bd(tree, *, _depth=0):
-    """Return sorted reasons why a parsed module AST uses real-bd fixtures or a scratch Dolt."""
-    reasons = set()
-    str_bindings = {}
-    written_scripts = {}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    str_bindings[target.id] = node.value.value
-        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == 'write_text':
-            if isinstance(node.func.value, ast.Name) and node.args:
-                arg0 = node.args[0]
-                if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
-                    written_scripts[node.func.value.id] = arg0.value
-                elif isinstance(arg0, ast.Name) and arg0.id in str_bindings:
-                    written_scripts[node.func.value.id] = str_bindings[arg0.id]
-
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            if any(alias.name == 'test_bd_label_aliases' for alias in node.names):
-                reasons.add('import:test_bd_label_aliases')
-        elif isinstance(node, ast.ImportFrom):
-            if node.module == 'test_bd_label_aliases':
-                reasons.add('from:test_bd_label_aliases')
-            for alias in node.names:
-                if alias.name in REAL_BD_FIXTURE_CLASSES:
-                    reasons.add(f'fixture:{alias.name}')
-        elif isinstance(node, ast.ClassDef):
-            if node.name in REAL_BD_FIXTURE_CLASSES:
-                reasons.add(f'fixture:{node.name}')
-        elif isinstance(node, ast.Name) and node.id in REAL_BD_FIXTURE_CLASSES:
-            reasons.add(f'fixture:{node.id}')
-        elif isinstance(node, ast.Attribute) and node.attr in REAL_BD_FIXTURE_CLASSES:
-            reasons.add(f'fixture:{node.attr}')
-        elif _reads_orchestra_bd_bin(node):
-            reasons.add('env:ORCHESTRA_BD_BIN')
-        elif _starts_scratch_dolt(node):
-            reasons.add('dolt:sql-server')
-        elif _depth == 0 and isinstance(node, ast.Call):
-            if _subprocess_call_name(node) in ('Popen', 'run', 'call', 'check_call', 'check_output') and node.args:
-                cmd_arg = node.args[0]
-                if isinstance(cmd_arg, (ast.List, ast.Tuple)):
-                    elts = cmd_arg.elts
-                    child_codes = []
-                    for idx, elt in enumerate(elts[:-1]):
-                        if _is_const_str(elt, '-c'):
-                            nxt = elts[idx + 1]
-                            if isinstance(nxt, ast.Constant) and isinstance(nxt.value, str):
-                                child_codes.append(nxt.value)
-                            elif isinstance(nxt, ast.Name) and nxt.id in str_bindings:
-                                child_codes.append(str_bindings[nxt.id])
-                    for elt in elts:
-                        var_name = None
-                        if isinstance(elt, ast.Name):
-                            var_name = elt.id
-                        elif (
-                            isinstance(elt, ast.Call)
-                            and isinstance(elt.func, ast.Name)
-                            and elt.func.id == 'str'
-                            and len(elt.args) == 1
-                            and isinstance(elt.args[0], ast.Name)
-                        ):
-                            var_name = elt.args[0].id
-                        if var_name and var_name in written_scripts:
-                            child_codes.append(written_scripts[var_name])
-                    for code in child_codes:
-                        try:
-                            sub_tree = ast.parse(code)
-                        except SyntaxError:
-                            continue
-                        for sub_reason in _scan_ast_real_bd(sub_tree, _depth=_depth + 1):
-                            reasons.add(f'child:{sub_reason}')
-    return tuple(sorted(reasons))
-
-
-def scan_real_bd_source(source_path):
-    """Scan a whole Python source file for real-bd fixture use, returning matched reasons.
-
-    Reads the file using PEP 263 encoding detection (``read_python_source``) and inspects
-    the entire AST (not just module level) for fixture class names, ``test_bd_label_aliases``
-    imports, ``ORCHESTRA_BD_BIN`` environment reads, or starting a scratch Dolt server
-    (including child scripts). Never triggers on method names like ``_await_server``.
-    """
-    if source_path is None:
-        return ()
-    source_text = read_python_source(source_path)
-    try:
-        tree = ast.parse(source_text, filename=str(source_path))
-    except SyntaxError:
-        return ()
-    return _scan_ast_real_bd(tree)
-
-
-def source_uses_real_bd(source_path):
-    """Return True if ``source_path`` uses a real-bd fixture or starts a scratch Dolt."""
-    return bool(scan_real_bd_source(source_path))
-
-
-def _resolve_group_source_paths(start_path, group_name, modules):
-    paths = []
-    seen = set()
-
-    def add(candidate):
-        if candidate is None:
-            return
-        path = Path(candidate)
-        if not path.is_file():
-            return
-        resolved = path.resolve()
-        if resolved not in seen:
-            seen.add(resolved)
-            paths.append(resolved)
-
-    if '+' not in group_name:
-        add(start_path.joinpath(*group_name.split('.')).with_suffix('.py'))
-    for mod_name in (group_name, *modules):
-        if '+' not in mod_name:
-            add(start_path.joinpath(*mod_name.split('.')).with_suffix('.py'))
-        mod_obj = sys.modules.get(mod_name)
-        mod_file = getattr(mod_obj, '__file__', None)
-        if mod_file:
-            add(mod_file)
-    return tuple(paths)
-
-
-def _is_real_bd_class(cls):
-    mro_names = {base.__name__ for base in getattr(cls, '__mro__', ())}
-    return bool(mro_names & REAL_BD_FIXTURE_CLASSES)
-
-
-def discover_module_groups(start_dir, *, fail_on_load_error=False):
+def discover_module_groups(start_dir, *, fail_on_load_error=False, shard_weights=None):
     """Discover top-level module suites and return deterministic module group descriptors.
 
     Preserves all discoverable occurrences (including duplicate test IDs imported into
     another test module) and keeps each module's complete discovered group together.
+    Module weights come solely from the checked-in measured seconds table (falling back
+    to the table median for any module missing from the table), never from per-module
+    test counts or discovered test methods.
     """
     start_path = Path(start_dir).expanduser().resolve()
     loader = unittest.TestLoader()
@@ -768,7 +515,8 @@ def discover_module_groups(start_dir, *, fail_on_load_error=False):
             details.extend(failed_tests)
         _fail_prerequisite('discovery/load error: ' + '; '.join(details))
 
-    repo_tests_dir = (ROOT / 'tests').resolve()
+    weights = load_shard_weights() if shard_weights is None else shard_weights
+    default_weight = shard_weight_median(weights)
     single_mods = {mods[0] for mods, _, _ in raw_groups if len(mods) == 1}
     groups = []
     for mods, cases, top in raw_groups:
@@ -777,31 +525,15 @@ def discover_module_groups(start_dir, *, fail_on_load_error=False):
         else:
             own = [mod for mod in mods if mod not in single_mods]
             name = own[0] if len(own) == 1 else '+'.join(sorted(mods))
-        classes = list(dict.fromkeys(case.__class__ for case in cases))
-        bd_classes = sum(1 for cls in classes if _is_real_bd_class(cls))
-        bd_cases = sum(1 for case in cases if _is_real_bd_class(case.__class__))
-        # Derive real-bd weight from the checked-in REAL_BD_MODULES mapping for the
-        # repository tests/ suite (and whole-file PEP 263 source scanning for external
-        # --start-dir suites), never from discovered case counts or test methods, so
-        # adding/removing test methods—including 0-to-1 transitions—moves no group.
-        if start_path == repo_tests_dir:
-            has_real_bd = any(mod in REAL_BD_MODULES for mod in (name, *mods))
-        else:
-            source_paths = _resolve_group_source_paths(start_path, name, mods)
-            has_real_bd = any(
-                (path.parent == repo_tests_dir and path.stem in REAL_BD_MODULES)
-                or (path.parent != repo_tests_dir and source_uses_real_bd(path))
-                for path in source_paths
-            )
-        weight = REAL_BD_MODULE_WEIGHT if has_real_bd else UNIT_MODULE_WEIGHT
+        # Derive weight solely from the checked-in measured seconds table (or its median
+        # when a module is absent from the table), never from discovered case counts or
+        # test methods, so adding/removing test methods moves no group.
+        weight = weight_for_module(name, weights, default_weight=default_weight)
         case_ids = tuple(case.id() for case in cases)
         groups.append({
             'name': name,
             'modules': tuple(mods),
-            'has_real_bd': has_real_bd,
             'weight': weight,
-            'bd_classes': bd_classes,
-            'bd_cases': bd_cases,
             'case_count': len(cases),
             'case_ids': case_ids,
             'suite': top,
@@ -863,11 +595,12 @@ def assign_shards(groups, shard_count):
 
     Co-locates any module groups that share a discovered test ID onto the same shard so
     the shards' test-ID sets are pairwise disjoint while preserving discovery multiplicity.
-    Uses LPT over co-located clusters with module-level weights derived from the
-    checked-in ``REAL_BD_MODULES`` mapping (never per-module test counts, discovered
-    test methods, or case IDs) and deterministic SHA-256 tie-breaking on canonical
-    module names. The assignment is therefore identical across runs and changes only
-    when the module set (or cross-module shared-ID clustering) changes;
+    Uses LPT over co-located clusters with module-level measured seconds from
+    ``tests/native_shard_weights.json`` (falling back to the table median for modules
+    absent from the table, never per-module test counts, discovered test methods, or
+    case IDs) and deterministic SHA-256 tie-breaking on canonical module names. The
+    assignment is therefore identical across runs and changes only when the module set
+    (or weight table / cross-module shared-ID clustering) changes;
     adding a test method inside an existing module moves no group. Priority modules run
     first within their assigned shard.
     """
