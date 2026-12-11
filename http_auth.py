@@ -1519,8 +1519,9 @@ class Store:
                 raise busy() from None
             finally:
                 # kittrial-5bb.607 r2 (condition 6): a reload that suspended saves it at once, after the shared
-                # file lock above is released.
-                if self._suspended_unsaved:
+                # file lock above is released. kittrial-5bb.207 r2 (R7): only a reload, the request boundary,
+                # retries it; a nested read-only refresh (a wait's decision phase) keeps it effective in memory.
+                if reload and self._suspended_unsaved:
                     self._save_suspension()
                 self._confirm_trusted()
 
@@ -3191,7 +3192,9 @@ class Service:
         def check():
             try:
                 at = self.store.records.activity_expiry_now()
-            except (sqlite3.Error, ValueError, OSError):
+            except (sqlite3.Error, ValueError, OSError) as error:
+                # kittrial-5bb.207 r2 (R10): the ordinary save goes on without the stamps; the failure is reported.
+                self._activity_failure(error)
                 raise _ActivityExpired() from None
             expired_keys = [key for key, stamp, record in saved if expired(stamp, record, at)]
             if expired_keys:
@@ -3232,10 +3235,15 @@ class Service:
                         retired.append((key, entry))
                         continue
                     if not self._activity_due(entry.stamp, record, force):
+                        durable = record.get('last_used')
+                        if (isinstance(durable, (int, float)) and math.isfinite(durable)
+                                and entry.stamp.moment < durable):
+                            retired.append((key, entry))        # r2 (F5): dominated by the durable use
                         continue                # eligible later, perhaps: kept
                     try:
                         at = need_moment()
-                    except (sqlite3.Error, ValueError, OSError):
+                    except (sqlite3.Error, ValueError, OSError) as error:
+                        self._activity_failure(error)
                         yield None
                         return
                     holds = self._wait_binding_holds(entry, at)
@@ -3247,7 +3255,8 @@ class Service:
                     continue
                 try:
                     at = need_moment()
-                except (sqlite3.Error, ValueError, OSError):
+                except (sqlite3.Error, ValueError, OSError) as error:
+                    self._activity_failure(error)
                     yield None
                     return
                 live = []
@@ -3280,16 +3289,18 @@ class Service:
                                                       stamp.moment + self.session_idle)})
                 else:
                     stamp_fields('credentials', stamp.key, record, {'last_used': stamp.moment})
-                    if stamp.agent_id is not None and (entry is not None
-                                                       or self._agent_activity.get(stamp.agent_id) is stamp):
+                    # r2 (F3, v5 MUST-1): every staged stamp of the agent, ordinary or accepted, any credential.
+                    if stamp.agent_id is not None:
                         best = presence.get(stamp.agent_id)
                         if best is None or stamp.raw > best.raw:
                             presence[stamp.agent_id] = stamp
                 saved.append((key, stamp, record))
+                # r2 (R9): the snapshotted accepted candidates the written winner dominates go with its success,
+                # whether the winner was an accepted wait or an ordinary use.
+                acknowledged.extend((key, other) for other in accepted.get(key, ())
+                                    if self._accepted_order(other) <= order)
                 if entry is not None:
                     from_entry[key] = entry
-                    acknowledged.extend((key, other) for other in accepted.get(key, ())
-                                        if self._accepted_order(other) <= order)
                     if pending is not None and (pending.moment, pending.raw, 0) <= order:
                         superseded.append(key)
             # kittrial-5bb.207 (v5 MUST-1): agent presence never moves back, on every fold: the greatest raw time
@@ -3348,10 +3359,14 @@ class Service:
             # Optional use stamps never change a user's authority or schedule a
             # pre-effect save. Preserve any earlier real mutation or audit mark.
             self.store.unsaved_since = unsaved
-            # kittrial-5bb.207 (v4 MUST-4 b): a transient failure; every still-current entry stays for the next save.
-            self.activity_counters['failed'] += 1
-            self._activity_log('failed', 'activity save failed (%s); %d kept for the next save'
-                               % (type(error).__name__, self._activity_pending_count()))
+            self._activity_failure(error)
+
+    def _activity_failure(self, error):
+        """kittrial-5bb.207 (v4 MUST-4 b; r2 R10): a transient failure, a failed write or an unreadable expiry clock;
+        every still-current entry stays for the next save. Counted, and one token-free line per window."""
+        self.activity_counters['failed'] += 1
+        self._activity_log('failed', 'activity save failed (%s); %d kept for the next save'
+                           % (type(error).__name__, self._activity_pending_count()))
 
     # -- kittrial-5bb.207 addendum 2: the wait route's accepted observations ----------------------------------------
     ACTIVITY_LOG_SECONDS = 60.0
@@ -3390,12 +3405,14 @@ class Service:
         stamp, seq = item
         if stamp.via != 'credential':
             return False
-        if self._activity_closed:
-            self.activity_counters['dropped_closed'] += 1
-            return False
         entry = _Accepted(stamp, binding, seq)
         key = (stamp.via, stamp.key)
         with self._accepted_lock:
+            # kittrial-5bb.207 r2 (R8): closure is read under the mutex stop_activity sets it under, so a handoff is
+            # either in the map before the final attempt looks or dropped and counted.
+            if self._activity_closed:
+                self.activity_counters['dropped_closed'] += 1
+                return False
             candidates = self._accepted_activity.setdefault(key, [])
             for index, other in enumerate(candidates):
                 if other.binding == binding:
@@ -3443,9 +3460,10 @@ class Service:
 
     def stop_activity(self):
         """Close stamp admission and allow one bounded final durability attempt."""
-        if self._activity_closed:
-            return
-        self._activity_closed = True
+        with self._accepted_lock:
+            if self._activity_closed:
+                return
+            self._activity_closed = True
         deadline = time.monotonic() + self.ACTIVITY_STOP_SECONDS
 
         def finish():
@@ -7507,6 +7525,11 @@ class Service:
         capability = CAP_COORDINATE if form == 'coordinator' else CAP_READ
         used = tuple(project for project, rights in scope[2]
                      if any(held == capability for held, _role in rights))
+        if form == 'worker':
+            # r2 (R6/F1): a worker reply's plan-answer rows depend on the pass's coordinate set too.
+            coordinable = tuple(project for project, rights in scope[2]
+                                if any(held == CAP_COORDINATE for held, _role in rights))
+            return (form, scope[0], scope[1], used, coordinable, scope[3], scope[4], scope[5])
         return (form, scope[0], scope[1], used, scope[3], scope[4], scope[5])
 
     def _wait_binding_holds(self, entry, moment):

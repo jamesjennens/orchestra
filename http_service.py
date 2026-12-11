@@ -2823,6 +2823,32 @@ class InProcessBackend:
                            for t in self.read_tasks(project_id)['items']},
                 'complete': True}
 
+    def agent_owner_rows(self, project_id, actor):
+        """kittrial-5bb.207 r2 (R11): the actor's own rows and the rows it is NAMED to review (an open review
+        invitation on the current contribution of a task someone else holds); the endpoint backend's shape."""
+        from claim_limit import actor_holds
+        from review_workflow import author_key
+        own = self.agent_tasks(project_id, actor)['tasks']
+        named = []
+        for task in self._project_rows(project_id):
+            if task.get('status') == 'closed' or actor_holds(task.get('assignee'), actor):
+                continue
+            review = self._review_view(task)
+            if review['state'] not in REVIEW_AWAITING:
+                continue
+            records = self.state.get('contributions', {}).get(task['id'], [])
+            contributions = [record for record in records if record['kind'] == 'contribution']
+            if not contributions:
+                continue
+            invitations = self._attention_invitations(records, contributions[-1]['id'])
+            if any(author_key(invitation.get('reviewer')) == author_key(actor) for invitation in invitations):
+                named.append({'id': task['id'], 'title': task.get('title'), 'status': task.get('status'),
+                              'assignee': task.get('assignee'), 'review_state': review['state'],
+                              'contribution_id': (review['contribution'] or {}).get('id'),
+                              'pending_review_items': review['open_requests'], 'review_request': True,
+                              **self._agent_fields(task, review)})
+        return {'own': own, 'named': named, 'complete': True}
+
     def agent_tasks(self, project_id, actor=None, queue=None):
         """The tasks one actor holds (every held task when ``actor`` is None), each with
         what agent attention needs. ``queue`` is accepted for the endpoint backend's
@@ -3472,6 +3498,28 @@ def unsupported_fields_text(keys):
     return ', '.join(shown)
 
 
+import contextvars as _contextvars
+
+#: kittrial-5bb.207 r2 (R4; plan 2 item 4): the time.monotonic() deadline of the opt-in worker hold's pass on THIS
+#: request, or None. A canonical read started inside it is given only the time that is left, and runs through the
+#: process-group helper so a timed-out read leaves no child behind. Per request (a context variable), never a
+#: backend-wide timeout another request would see.
+_NATIVE_READ_DEADLINE = _contextvars.ContextVar('native_read_deadline', default=None)
+
+
+#: The review states in which a NAMED reviewer's move is the review (work.move_decision).
+REVIEW_AWAITING = ('awaiting-review', 'legacy-review-ready')
+
+
+@contextmanager
+def native_read_deadline(deadline):
+    token = _NATIVE_READ_DEADLINE.set(deadline)
+    try:
+        yield
+    finally:
+        _NATIVE_READ_DEADLINE.reset(token)
+
+
 def refuse_ambiguous_query(raw_query, names):
     """Refuse a blank or repeated query value instead of quietly taking the first.
 
@@ -4041,15 +4089,22 @@ class EndpointBackend:
         if action == 'owner-requirements':
             argv.extend(['--terminal-endpoint-timeout', str(timeout or self.timeout)])
         env = dict(os.environ, PYTHONUTF8='1')
+        limit = timeout or self.timeout
+        deadline = _NATIVE_READ_DEADLINE.get()
+        if deadline is not None:
+            # r2 (R4): a read inside a hold's pass budget gets only what is left of it.
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise HttpError(503, 'unavailable', 'The read budget ran out before this read could start')
+            limit = min(limit, left)
         try:
-            if action == 'owner-requirements':
+            if action == 'owner-requirements' or deadline is not None:
                 import endpoint_process
-                completed = endpoint_process.run(argv, input=json.dumps(payload),
-                                                 timeout=timeout or self.timeout, env=env)
+                completed = endpoint_process.run(argv, input=json.dumps(payload), timeout=limit, env=env)
             else:
                 completed = subprocess.run(argv,
                                            input=json.dumps(payload), text=True, encoding='utf-8',
-                                           env=env, capture_output=True, timeout=timeout or self.timeout)
+                                           env=env, capture_output=True, timeout=limit)
         except subprocess.TimeoutExpired:
             raise uncertain('Canonical endpoint timed out; outcome may be unknown')
         if completed.returncode:
@@ -6509,6 +6564,29 @@ class EndpointBackend:
                               'pending_review_items': row.get('pending_review_items')},
                              **self._attention_fields(row)))
         return {'tasks': rows, 'complete': complete}
+
+    def agent_owner_rows(self, project_id, actor):
+        """kittrial-5bb.207 r2 (R11): one canonical ``work --owner ACTOR`` read, split into the actor's own rows and
+        the rows it was only NAMED to review (``review_request``), which :meth:`agent_tasks` leaves out. The same
+        bound and completeness rule as every whole-queue read."""
+        if not isinstance(actor, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.@/-]{0,95}', actor):
+            return {'own': [], 'named': [], 'complete': True}
+        page, complete = self._whole_queue(project_id, ['--owner', caller_arg(actor, 'actor')])
+        from claim_limit import actor_holds
+        own, named = [], []
+        for row in page.get('items') or []:
+            if not isinstance(row, dict):
+                continue
+            converted = dict({'id': row.get('task'), 'title': row.get('title'), 'status': row.get('status'),
+                              'assignee': row.get('owner'), 'review_state': row.get('review_state'),
+                              'contribution_id': row.get('contribution_id'),
+                              'pending_review_items': row.get('pending_review_items')},
+                             **self._attention_fields(row))
+            if actor_holds(row.get('owner'), actor):
+                own.append(converted)
+            elif row.get('review_request') is True:
+                named.append(dict(converted, review_request=True))
+        return {'own': own, 'named': named, 'complete': complete}
 
     def _whole_queue(self, project_id, filters=(), read=None):
         """The canonical ``work`` queue in ONE endpoint read (kittrial-5bb.592 r4).
@@ -12486,6 +12564,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         import waiting
         from work import move_decision
         agent, self._wait_scope_at_read = self.service.agent_wait_authority(ctx.principal)
+        self._wait_held = None                  # r2 (R1): which hold, if any, produced this answer
         actor = agent.get('actor') or agent.get('id')
         refuse_ambiguous_query(urlsplit(self.path).query, ('form', 'since', 'idle_minutes', 'timeout', 'comments'))
         # Both forms share this query, so a malformed threshold is refused even on the
@@ -12529,27 +12608,55 @@ class ApiHandler(BaseHTTPRequestHandler):
         # kittrial-5bb.207 (MUST-2): the projects this pass's decision phase found readable, archived ones excluded:
         # the one eligible set every reader of the pass uses, never a fresh check of its own.
         readable = self._wait_eligible(CAP_READ)
+        # r2 (R6/F1, MUST-2): the plan-answer row's coordinate right comes from the same pass's set E, never a live
+        # check of its own; the worker binding holds it (Service.wait_binding).
+        coordinable = self._wait_eligible(CAP_COORDINATE)
+        held = budget is not None
+        partial = False                         # r2 (R11): a project answered from its owner recovery only
         for project_id in agent.get('projects') or []:
             if project_id not in readable:
                 continue
             self._worker_budget_check(budget)
-            claiming_modes[project_id] = self._claiming_mode(project_id)
+            claiming_modes[project_id] = self._held_read(budget, self._claiming_mode, project_id)
+            self._worker_budget_check(budget)
             # The guidance acknowledgement is a move row too (kittrial-5bb.325), so a web
             # agent's wait wakes for a new version and its fingerprint changes with it;
             # the row is the same one /v1/agents/me/next shows as its first next_action.
             # Withheld while this service has no HTTP guidance read/ack route to clear it
             # (kittrial-5bb.334): a row that cannot be acted on must not be a wake.
-            item = self._agent_guidance_item(project_id, actor)
+            item = self._agent_guidance_item(project_id, actor, strict=held)
             if item is not None:
                 rows.append(dict(item, project=project_id))
-            read = self._agent_project_tasks(project_id)
             self._worker_budget_check(budget)
-            if budget is not None and not read.get('complete'):
-                # kittrial-5bb.207 (plan 2 B item 3, D4): a hold never turns rows it could not read into "unchanged".
-                raise self._worker_hold_unavailable('This project read was incomplete')
+            read = self._held_read(budget, self._agent_project_tasks, project_id)
+            self._worker_budget_check(budget)
+            tasks = read.get('tasks') or []
+            named = set()
+            if held:
+                # kittrial-5bb.207 r2 (R11; plan 2 B item 3): the bounded owner-filtered read establishes the rows a
+                # snapshot cannot: a NAMED review of a task someone else holds, and an own move past the snapshot's
+                # bound. It runs only when the snapshot leaves one of those open. Unresolved coverage stays a 503.
+                recover = not read.get('complete')
+                maybe_named = any(isinstance(task, dict) and task.get('review_state') in REVIEW_AWAITING
+                                  and not claim_limit.actor_holds(task.get('assignee'), actor) for task in tasks)
+                if recover or maybe_named:
+                    owner_rows = getattr(self.backend, 'agent_owner_rows', None)
+                    if owner_rows is None:
+                        if recover:
+                            raise self._worker_hold_unavailable('This project read was incomplete')
+                    else:
+                        owner = self._held_read(budget, owner_rows, project_id, actor)
+                        self._worker_budget_check(budget)
+                        if recover and not owner.get('complete'):
+                            raise self._worker_hold_unavailable('This project read was incomplete')
+                        named = {row.get('id') for row in owner.get('named') or [] if isinstance(row, dict)}
+                        if recover:
+                            partial = True
+                            tasks = [row for row in (owner.get('own') or []) + (owner.get('named') or [])
+                                     if isinstance(row, dict)]
             project_rows = []
             project_move_rows = []
-            for task in read.get('tasks') or []:
+            for task in tasks:
                 if not isinstance(task, dict):
                     continue
                 state = task.get('review_state')
@@ -12560,14 +12667,13 @@ class ApiHandler(BaseHTTPRequestHandler):
                     pending = 0
                 holds = claim_limit.actor_holds(task.get('assignee'), actor)
                 move, _text, next_actor_value = move_decision(
-                    state, task.get('id'), holds,
+                    state, task.get('id'), holds, named_reviewer=task.get('id') in named,
                     pending_items=pending, redelivered=bool(task.get('redelivered')),
                     assignee=task.get('assignee'), closed=task.get('status') == 'closed',
                     claimable=task.get('claimable') if isinstance(task.get('claimable'), bool) else None,
                     comment_pending=attention_field(task, 'assignee_comment_pending') is True,
                     plan_wait=task.get('plan_answer_pending') is True,
-                    coordinate=(task.get('next_actor_id') == actor and
-                                self._program_coordinates(ctx.principal, project_id)))
+                    coordinate=task.get('next_actor_id') == actor and project_id in coordinable)
                 if not holds and move != 'you':
                     continue
                 row = dict(task, task=task.get('id'), project=project_id,
@@ -12608,6 +12714,10 @@ class ApiHandler(BaseHTTPRequestHandler):
         view = waiting.worker_view(rows, claiming=claiming, empty_message=empty_message)
         if since is not None:
             view['changed'] = since != view['fingerprint']
+        if partial and not view.get('changed'):
+            # r2 (R11): rows past a snapshot's bound other than the owner's and named ones are unknown; only an
+            # established change may answer.
+            raise self._worker_hold_unavailable('Part of a project could not be read')
         # kittrial-5bb.397: one bounded host log per project, written only for the actor
         # this credential resolves to. Any error is a warning on the answer, never a
         # failed wait; no tracker record is written.  It runs on every poll, exactly as
@@ -12628,7 +12738,11 @@ class ApiHandler(BaseHTTPRequestHandler):
                 project_rows))
         if warnings:
             view['warnings'] = warnings
-        self._fold_notes(view, self._notes_waking(ctx.principal, projects=self._wait_notes()), since)
+        self._worker_budget_check(budget)
+        self._fold_notes(view, self._held_read(budget, self._notes_waking, ctx.principal,
+                                               projects=self._wait_notes()), since)
+        # r2 (R4): the budget covers the whole pass, its last read included, before it can be accepted.
+        self._worker_budget_check(budget)
         view['agent'] = agent.get('id')
         view['generated_at'] = now_iso(self.service._now())
         view['manual_cadence'] = ('Read this route again to see a change; it never blocks, '
@@ -12642,29 +12756,63 @@ class ApiHandler(BaseHTTPRequestHandler):
     def _finalize_wait(self, ctx, status, response):
         """Discard a projection if its authority changed before it could be sent.
 
-        Rebuilding uses the same entry route, including its legacy empty worker
-        response. It never sleeps again and clears all request-local read memos.
-        Persistent scope churn is unavailable, never an old authorized payload.
+        Each attempt opens its own request clock and re-decides authority, so a lost identity or grant answers its
+        ordinary refusal. kittrial-5bb.207 r2 (R1/F2): only a PROJECTION is rebuilt. A refusal, a capacity answer or
+        an input error carries no projection, so it keeps its status, headers and body. A held answer is rebuilt as
+        one pass of the same hold (its read budget, its coverage rules and its wait block), never as a plain poll.
+        Rebuilding never sleeps again and clears all request-local read memos. Persistent scope churn is unavailable,
+        never an old authorized payload.
         """
+        held = getattr(self, '_wait_held', None)
+        capacity = self._wait_completion is not None and self._wait_completion[0] == 'busy'
+        prior_wait = response.get('wait') if isinstance(response, dict) else None
         for _attempt in range(3):
             # kittrial-5bb.207 addendum 2 (P3): each attempt is a fresh pass clock, primed outside the store lock by
             # agent_wait_authority, so the final validation judges expiry now, not at the request's first reading.
             self.service.begin_request_clock()
-            _agent, scope = self.service.agent_wait_authority(ctx.principal)
+            agent, scope = self.service.agent_wait_authority(ctx.principal)
             if scope == self._wait_scope_at_read:
+                return status, response
+            if status >= 400 or capacity:
+                if capacity and not any(any(capability == CAP_COORDINATE for capability, _role in rights)
+                                        for _project, rights in scope[2]):
+                    raise forbidden('A current project coordinator grant is required for coordinator wait')
+                self._wait_scope_at_read = scope
                 return status, response
             # kittrial-5bb.207 (MUST-3): the old outcome and header never outlive a rebuild, even one that raises.
             self._wait_completion = None
             self._retry_after = None
             self._agent_task_cache = {}
             self._request_reads = {}
+            self._agent_own_cache = {}
+            if held == 'worker':
+                status, response = self._worker_rebuild(ctx, agent, scope, prior_wait)
+                continue
             query = ctx.query
             try:
                 ctx.query = dict(query, timeout='0')
                 status, response = self.agents_me_wait(ctx)
             finally:
                 ctx.query = query
+            if held == 'coordinator' and isinstance(prior_wait, dict):
+                response['wait'] = dict(prior_wait, timed_out=not response.get('changed'))
+                self._wait_held = held
         raise busy()
+
+    def _worker_rebuild(self, ctx, agent, scope, prior_wait):
+        """One pass of a worker hold under the fresh scope: the same budget and coverage rules, the same wait block."""
+        self._wait_scope_at_read = scope
+        self._wait_held = None
+        actor = agent.get('actor') or agent.get('id')
+        since = ctx.query.get('since')
+        if not self._worker_entitled(agent):
+            return self._worker_pass(ctx, agent, actor, since)
+        status, view = self._worker_pass(ctx, agent, actor, since,
+                                         budget=time.monotonic() + self.WORKER_READ_BUDGET)
+        view['wait'] = dict(prior_wait or {}, timed_out=not view.get('changed'))
+        view['manual_cadence'] = self.WORKER_HOLD_CADENCE
+        self._wait_held = 'worker'
+        return status, view
 
     def _agent_coordinator_wait(self, ctx, agent):
         """Live project grants bound this read, never the service's host identity."""
@@ -12726,6 +12874,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             view['wait'] = {'blocked': True, 'timed_out': not view['changed'],
                             'seconds': round(time.monotonic() - began, 1)}
             self._wait_completion = ('answered', self.service.wait_binding(self._wait_scope_at_read, 'coordinator'), view)
+            self._wait_held = 'coordinator'
             return 200, view
         finally:
             if key is not None:
@@ -12765,49 +12914,81 @@ class ApiHandler(BaseHTTPRequestHandler):
         if budget is not None and time.monotonic() > budget:
             raise self._worker_hold_unavailable('This pass ran past its %d s read budget' % self.WORKER_READ_BUDGET)
 
+    def _held_read(self, budget, read, *args, **kwargs):
+        """One read of a pass. On the hold (``budget`` given) a native read gets only the time left (r2 R4), and a
+        read that could not finish is unresolved coverage: 503 with Retry-After 5, never "unchanged"."""
+        if budget is None:
+            return read(*args, **kwargs)
+        try:
+            with native_read_deadline(budget):
+                return read(*args, **kwargs)
+        except HttpError as error:
+            if error.status in (503, 504):
+                raise self._worker_hold_unavailable('A read did not finish within this pass') from None
+            raise
+
+    def _worker_entitled(self, agent):
+        """r2 (R2/F4): whether the pass's decision phase left the agent any eligible project to hold for."""
+        readable = self._wait_eligible(CAP_READ)
+        return any(project_id in readable for project_id in agent.get('projects') or [])
+
+    WORKER_HOLD_CADENCE = ('Held up to the timeout (a soft deadline: a pass that has begun finishes) and answered at '
+                           'the first pass that saw your own move change. Send the fingerprint back as since to hold '
+                           'again.')
+
     def _worker_hold(self, ctx, agent, actor, since, timeout):
         """The opt-in worker hold (kittrial-5bb.207, plan steps 3-4; D3 and D4).
 
-        Admission first (D3): the shared per-credential/global/address slot is taken after the entry authority phase
-        and BEFORE any project read; a busy hold is 503 with Retry-After 5 and carries no task data. Then pass,
-        sleep, pass, until the caller's own move changes or the soft deadline leaves no room for another pass. Each
-        later pass opens its own request clock, re-decides authority in the one read-only decision phase (a loss
-        ends the hold with that refusal) and clears the request's read memos. Nothing but the slot and the
-        connection is held while it sleeps. The slot is released on every exit."""
+        No eligible project: the ordinary empty answer, no admission and no sleep (r2 R2). Otherwise admission first
+        (D3): the shared per-credential/global/address slot is taken after the entry authority phase and BEFORE any
+        project read; a busy hold is 503 with Retry-After 5 and carries no task data. Then pass, sleep, pass, until the
+        caller's own move changes or the soft deadline leaves no room for another pass. Scans start at least
+        WAIT_INTERVAL (and four times the slowest pass) apart, measured from the previous scan's start; the clock is
+        read again after each sleep, so a deadline can end the hold without another scan (r2 R3). Each later pass
+        opens its own request clock, re-decides authority in the one read-only decision phase (a loss ends the hold
+        with that refusal; losing the last eligible project ends it with the ordinary empty answer) and clears the
+        request's read memos. Nothing but the slot and the connection is held while it sleeps. The slot is released
+        on every exit."""
+        if not self._worker_entitled(agent):
+            return self._worker_pass(ctx, agent, actor, since)
         key = ctx.principal.credential_id
         if not self._take_wait_slot(key):
             raise busy('This credential already holds a wait, or the server has no room for another hold. '
                        'Poll without timeout, or try again shortly.', retry_after=5)
         began = time.monotonic()
         try:
+            scan_began = began
             status, view = self._worker_pass(ctx, agent, actor, since, budget=began + self.WORKER_READ_BUDGET)
             cost = time.monotonic() - began
-            if not view.get('changed'):
-                deadline = began + timeout
-                pause = self._wait_pause(deadline, cost)
-                while pause > 0:
-                    if not self._sleep_unless_gone(pause):
-                        break
-                    self._wait_completion = None
-                    self.service.begin_request_clock()
-                    agent, self._wait_scope_at_read = self.service.agent_wait_authority(ctx.principal)
-                    actor = agent.get('actor') or agent.get('id')
-                    self._agent_task_cache = {}
-                    self._request_reads = {}
-                    pass_began = time.monotonic()
-                    status, view = self._worker_pass(ctx, agent, actor, since,
-                                                     budget=pass_began + self.WORKER_READ_BUDGET)
-                    cost = max(cost, time.monotonic() - pass_began)
-                    if view.get('changed'):
-                        break
-                    pause = self._wait_pause(deadline, cost)
+            deadline = began + timeout
+            while not view.get('changed'):
+                next_scan = scan_began + max(self.WAIT_INTERVAL, 4 * cost)
+                if next_scan + cost > deadline:
+                    break
+                pause = next_scan - time.monotonic()
+                if pause > 0 and not self._sleep_unless_gone(pause):
+                    break
+                if time.monotonic() + cost > deadline:       # the actual clock, after the sleep
+                    break
+                self._wait_completion = None
+                self.service.begin_request_clock()
+                agent, self._wait_scope_at_read = self.service.agent_wait_authority(ctx.principal)
+                actor = agent.get('actor') or agent.get('id')
+                self._agent_task_cache = {}
+                self._request_reads = {}
+                self._agent_own_cache = {}
+                if not self._worker_entitled(agent):
+                    return self._worker_pass(ctx, agent, actor, since)
+                scan_began = time.monotonic()
+                status, view = self._worker_pass(ctx, agent, actor, since,
+                                                 budget=scan_began + self.WORKER_READ_BUDGET)
+                cost = max(cost, time.monotonic() - scan_began)
             view['wait'] = {'blocked': True, 'timed_out': not view.get('changed'),
                             'seconds': round(time.monotonic() - began, 1), 'deadline_kind': 'soft',
                             'scan_floor_seconds': self.WAIT_INTERVAL,
                             'read_budget_seconds': int(self.WORKER_READ_BUDGET)}
-            view['manual_cadence'] = ('Held up to the timeout (a soft deadline: a pass that has begun finishes) '
-                                      'and answered at the first pass that saw your own move change. Send the '
-                                      'fingerprint back as since to hold again.')
+            view['manual_cadence'] = self.WORKER_HOLD_CADENCE
+            self._wait_held = 'worker'
             return status, view
         finally:
             self._wait_slots.release(key)
@@ -14286,7 +14467,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                                   # its limit is still handed somewhere to go.
                                   'claim_limit_refusal': True})
 
-    def _agent_guidance_item(self, project_id, actor):
+    def _agent_guidance_item(self, project_id, actor, strict=False):
         """This actor's guidance move item for one project, or None (kittrial-5bb.325).
 
         Only when this service serves BOTH routes a web agent needs to clear it - reading
@@ -14308,6 +14489,9 @@ class ApiHandler(BaseHTTPRequestHandler):
         try:
             block = reader(project_id, actor)
         except Exception:
+            if strict:
+                # kittrial-5bb.207 r2 (R5): on the opt-in hold a failed guidance read is unresolved coverage.
+                raise self._worker_hold_unavailable('The guidance read failed') from None
             return None
         item = block.get('item') if isinstance(block, dict) else None
         return item if isinstance(item, dict) else None

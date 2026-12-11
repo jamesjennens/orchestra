@@ -215,6 +215,7 @@ class R4TailBudget(Case):
         backend.python, backend.endpoint, backend.root = 'python3', 'endpoint.py', '/r'
         backend.authority_store, backend.authority_lock, backend.actor_namespace = '/s', '/l', 'http'
         backend.timeout = 150
+        backend.service, backend.runner = mock.Mock(), None
         seen = []
 
         def run(argv, *, input, timeout, env=None):
@@ -223,7 +224,7 @@ class R4TailBudget(Case):
         with mock.patch('endpoint_process.run', run), \
                 mock.patch('subprocess.run', side_effect=AssertionError('no group cleanup')):
             with http_service.native_read_deadline(time.monotonic() + 2.0):
-                backend._ask('work', 'p', 'a', [], None, None, None, False, None, False, None, None)
+                backend._ask('work', None, 'a', [], None, None, None, False, None, False, None, None)
         self.assertEqual(1, len(seen))
         self.assertLessEqual(seen[0], 2.0)
 
