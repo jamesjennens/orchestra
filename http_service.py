@@ -10679,18 +10679,12 @@ class ApiHandler(BaseHTTPRequestHandler):
     @route('POST', r'/v1/projects/(?P<pid>' + ID + r')/interviews/(?P<ivid>' + ID + r')/posts')
     def interviews_post(self, ctx):
         """A member asks the interview's next question using the member's own authority."""
-        interview_links._person(self.service, ctx.principal)
         self._interviews_key(ctx)
         pid, iid = ctx.params['pid'], ctx.params['ivid']
-        self._project(ctx, CAP_INTERVIEWS_INVITE)
-        interview_links.require_enabled(self._interview_links_enabled())
         payload = ctx.payload or {}
-        refuse_unknown_fields(payload, {'kind', 'text'}, 'An interview question')
-        if payload.get('kind') != 'question':
-            raise invalid('A hand-run interview post must be a question.')
-        folder = self._interviews_project(ctx)
 
-        def authorize():
+        def authorize(folder):
+            interview_links._person(self.service, ctx.principal)
             interview_links.require_enabled(self._interview_links_enabled())
             project, role = self.service._check_authority_locked(ctx.principal, pid, CAP_INTERVIEWS_INVITE)
             interview_links._check_open_project(project)
@@ -10703,11 +10697,17 @@ class ApiHandler(BaseHTTPRequestHandler):
             return role
 
         def post():
+            interview_links._person(self.service, ctx.principal)
+            interview_links.require_enabled(self._interview_links_enabled())
+            refuse_unknown_fields(payload, {'kind', 'text'}, 'An interview question')
+            if payload.get('kind') != 'question':
+                raise invalid('A hand-run interview post must be a question.')
+            folder = self._interviews_project(ctx)
             with self.service.store.lock:
-                authorize()
+                authorize(folder)
             with interview_links.interview_lock(folder, iid):
                 with self.service.store.lock:
-                    role = authorize()
+                    role = authorize(folder)
                     actor = self._rooms_actor(ctx, role)
                     try:
                         line = interview_store.post_question(folder, iid, payload.get('text'),
