@@ -441,6 +441,13 @@ whole-word role names, and must contain at least one letter or digit;
 cross-script confusables (such as Cyrillic lookalikes) are an explicit non-goal
 so non-Latin names remain usable without restricting scripts.
 
+**Pre-production dependency before enabling `interview_links_enabled`:** Do not
+set `interview_links_enabled` to `true` in production until Slice 3's
+`disable_user` hook is deployed. Without that hook, disabling an inviter leaves
+already-bound link records in `bound` state until the guest's next request, so
+an inviter who is disabled and re-enabled before the guest returns would allow
+the guest's previous session to continue answering.
+
 Stop the office service before changing versions. On the interview-capable kit,
 run `python3 admin.py --root ROOT interview-links prepare-downgrade` before
 starting the older kit. It disables flagged interviewer agents and revokes any

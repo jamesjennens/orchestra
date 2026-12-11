@@ -281,6 +281,19 @@ class ViewTests(GuestCase):
                 self.assertEqual(0, len(writes))
         self.assertEqual([], self.denied())
 
+    def test_g_should6_malformed_and_unknown_tokens_are_never_echoed_in_view_or_bind_404_bodies(self):
+        # Kills survivor M-G10-leak-token-in-error on both view and bind.
+        probes = ('malformed-secret-token-probe-12345', 'bad!token@with#chars', secrets.token_urlsafe(32))
+        for bad_token in probes:
+            with self.subTest(token=bad_token):
+                v_answer = self.guest('POST', '/v1/interview/view', {'token': bad_token})
+                self.assertRefused(v_answer, 404, 'link_not_found')
+                self.assertNotIn(bad_token, json.dumps(v_answer[1]))
+                b_answer = self.guest('POST', '/v1/interview/bind',
+                                      {'token': bad_token, 'nonce': self.nonce()})
+                self.assertRefused(b_answer, 404, 'link_not_found')
+                self.assertNotIn(bad_token, json.dumps(b_answer[1]))
+
     def test_the_view_refuses_a_query_string_an_unknown_field_and_plain_http(self):
         made = self.create(check_code=False)
         message = self.assertRefused(self.guest('POST', '/v1/interview/view?token=x', {'token': made['token']}),
