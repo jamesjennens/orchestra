@@ -479,7 +479,9 @@ def web_draft_author(root, path, operators, state, payload, acceptor, user_id, r
 
 
 def _valid_authority_state(authority_state, program_name):
-    """Validate every nested record read by the PM-standing derivation (r11-c1a / v3.2 R5)."""
+    """Validate every nested record read by the PM-standing derivation (r11-c1a / r12-cbb-c1a / v3.2 R5)."""
+    from http_authority import ROLES
+
     if (not isinstance(authority_state, dict)
             or not all(isinstance(authority_state.get(key), dict)
                        for key in ('users', 'memberships', 'agents', 'credentials'))):
@@ -500,7 +502,7 @@ def _valid_authority_state(authority_state, program_name):
         if not isinstance(prog_members, dict):
             return False
         for uid, role in prog_members.items():
-            if not isinstance(uid, str) or not uid or not isinstance(role, str) or not role:
+            if not isinstance(uid, str) or not uid or not isinstance(role, str) or role not in ROLES:
                 return False
     agents = authority_state['agents']
     for aid, agent in agents.items():
@@ -753,7 +755,7 @@ def host_escape_hatch(root, path, operators, row, revisions, target_rev, host_op
                 or same_party(host_operator, data['actor'], ownership)
                 or ownership.get(host_operator) == data['principal']):
             raise DraftRefusal('A staging coordinator or same-party operator cannot accept its own staged interface revision')
-        if area_ownership.get(host_operator) == data['principal']:
+        if area_ownership.get(host_operator) in {data['principal'], ownership.get(rev_author)} - {None}:
             raise DraftRefusal('A staging coordinator or same-party operator cannot accept its own staged interface revision')
         # r10-m1-recreated-registry (AUTHORITY-670 v2.1 §1): placed AFTER the party refusal so
         # detectable same-party operators keep the party message while a recreated registry lacking
@@ -767,7 +769,8 @@ def host_escape_hatch(root, path, operators, row, revisions, target_rev, host_op
                 rev_author, data['principal'], operators, ownership, program.name, supplied_state):
             raise DraftRefusal('A staging author in the operator or PM party cannot be accepted '
                                'through the JJBP staging escape hatch')
-        if any(area_ownership.get(op) == data['principal'] for op in operators):
+        if any(area_ownership.get(op) in {data['principal'], ownership.get(rev_author)} - {None}
+               for op in operators):
             raise DraftRefusal('A staging author in the operator or PM party cannot be accepted '
                                'through the JJBP staging escape hatch')
         bound_by_author.setdefault(rev_author, []).append(rev)
