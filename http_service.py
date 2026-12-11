@@ -43,7 +43,7 @@ import sys
 import threading
 import time
 import unicodedata
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
@@ -13511,20 +13511,22 @@ class ApiHandler(BaseHTTPRequestHandler):
                 if dry_run:
                     continue
                 key = '%s/%s' % (ctx.idempotency_key, row.get('id'))
+                holder = row.get('assignee') or actor
                 try:
-                    self.backend.invoke('tasks.assign', ctx.principal, project_id,
-                                        {'task_id': row.get('id'), 'expected_assignee': row.get('assignee') or actor,
-                                         'assignee': None,
-                                         # The full closed body the canonical assignment takes:
-                                         # _command indexes these two directly, so a release
-                                         # without them raised a KeyError and answered 500 on the
-                                         # endpoint backend (revision, review item 3a). Both
-                                         # false: a release clears an undelivered claim that is
-                                         # already this agent's, so neither exception applies.
-                                         'allow_pending_review': False, 'allow_held_slot': False,
-                                         'reason': 'Owner released the agent\'s claims (%s)' % aid},
-                                        key, target=row.get('id'), authorize=ctx.authorize,
-                                        capability=CAP_COORDINATE)
+                    with self.service.claim_gate(holder):
+                        self.backend.invoke('tasks.assign', ctx.principal, project_id,
+                                            {'task_id': row.get('id'), 'expected_assignee': holder,
+                                             'assignee': None,
+                                             # The full closed body the canonical assignment takes:
+                                             # _command indexes these two directly, so a release
+                                             # without them raised a KeyError and answered 500 on the
+                                             # endpoint backend (revision, review item 3a). Both
+                                             # false: a release clears an undelivered claim that is
+                                             # already this agent's, so neither exception applies.
+                                             'allow_pending_review': False, 'allow_held_slot': False,
+                                             'reason': 'Owner released the agent\'s claims (%s)' % aid},
+                                            key, target=row.get('id'), authorize=ctx.authorize,
+                                            capability=CAP_COORDINATE)
                 except HttpError as refusal:
                     # One row that cannot be released does not stop the rest; it is
                     # reported by name with the canonical sentence.
@@ -14006,7 +14008,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         The limit is the claimed agent's own setting (``claim_limit`` on its record),
         default one undelivered claim; the hard cap over all undelivered claims
         (active plus blocked) is :func:`claim_limit.hard_cap` (``claim_limit + 3``).
-        A person is not limited. If the agent already holds the stored target,
+        A person is not limited. If the agent already holds the current target,
         including under a different sub-label, leave the decision to the tracker
         without reading the held set. The request cannot add another held row.
 
@@ -14053,9 +14055,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         # (kittrial-5bb.276 revision, review item 2b). Reading this project alone and
         # treating "the agent has another project" as an incomplete set made a phantom
         # held task, so an agent granted two projects could never claim at all while
-        # /v1/agents/me/next said it held nothing. It is the same set the attention
-        # view walks, so the gate and the read cannot disagree about held and
-        # available.
+        # /v1/agents/me/next said it held nothing. The attention view walks the
+        # same projects and shows zero availability if its snapshot is incomplete.
         projects = []
         for pid in [project_id] + list(owner.get('projects') or []):
             if isinstance(pid, str) and pid not in projects:
@@ -14508,16 +14509,16 @@ class ApiHandler(BaseHTTPRequestHandler):
     def _agent_claim_limit_view(agent, attention):
         """The per-agent claim limit and what holds it (kittrial-5bb.276/.300).
 
-        Exactly the value the claim route enforces, from the same helper and the
-        same held set the attention snapshot already counted, so /v1/agents/me/next
-        can never report a different limit or a different held set than the gate.
+        The limit and rules for counting known held rows are shared with the
+        claim route.
         The held count is ``claim_limit.held_against_limit`` over the agent's own
         rows, not the raw ``counts.claimed``: a delivered or a blocked task is not
         the agent's move and holds no active claim slot (revision, review items
         2b/3b), while ``available`` is also bounded by ``claim_limit.hard_cap`` over
         all undelivered claims (active plus blocked, kittrial-5bb.300).
-        An incomplete own read is a lower bound, so it reports no availability,
-        exactly as the gate refuses, rather than reading as "no limit".
+        An incomplete own read reports zero availability. The claim route
+        counts one unknown row when its held read returns partial results and
+        refuses when that read fails.
 
         ``raise_by`` names who may RAISE the limit (kittrial-5bb.302): the owner's account
         or a superuser on the My agents page. An agent can only lower it itself, so a
@@ -14662,12 +14663,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         except ValueError as error:
             raise invalid(str(error)) from None
         payload['task_id']=ctx.params['tid']
-        # An AGENT assigning a task to ITSELF through tasks.assign is a claim and takes
-        # the same per-agent limit as the claim route (revision, review item 5a): a
-        # granted coordinator agent at its limit held a second task this way. A PERSON
-        # assigning a task to an agent stays allowed even at the limit: that is the
-        # owner's explicit choice, not the agent taking work. docs/HTTP_DEPLOYMENT.md
-        # states both.
+        # An agent assigning to its own actor or slash sub-label takes the same
+        # limits as a claim. Other assignments do not limit the receiving agent.
         claim_gate = (ctx.principal.actor if getattr(ctx.principal, 'via', None) == 'credential'
                       else None)
         def assign():
@@ -14676,10 +14673,24 @@ class ApiHandler(BaseHTTPRequestHandler):
                                            ctx.idempotency_key,target=ctx.route_target,
                                            authorize=ctx.authorize,capability=CAP_COORDINATE)
                 return result,result
+            expected = payload['expected_assignee']
             if claim_gate is not None and claim_limit.actor_holds(payload.get('assignee'), claim_gate):
-                with self.service.claim_gate(ctx.principal.agent_id or claim_gate):
+                # Take the receiver's gate and, on a takeover from another agent, the
+                # expected losing holder's gate in sorted normalized key order so
+                # concurrent opposite-direction self-assignments cannot deadlock.
+                gate_keys = {str(ctx.principal.agent_id or claim_gate).split('/', 1)[0]}
+                if expected is not None:
+                    gate_keys.add(str(expected).split('/', 1)[0])
+                with ExitStack() as stack:
+                    for gate_key in sorted(gate_keys):
+                        stack.enter_context(self.service.claim_gate(gate_key))
                     self._refuse_claim_over_limit(
                         ctx, self.backend.get_task(ctx.params['pid'], ctx.params['tid']), payload.get('assignee'))
+                    return write()
+            # The canonical assignment checks this expected holder before writing.
+            # Serialize with that holder's claim so it cannot reclaim using stale ownership.
+            if expected is not None:
+                with self.service.claim_gate(expected):
                     return write()
             return write()
         return self._mutate(ctx,'tasks.assign',ctx.params['pid'],assign,capability=CAP_COORDINATE,
@@ -14822,16 +14833,17 @@ class ApiHandler(BaseHTTPRequestHandler):
             # "not claimed by you" instead of replaying the committed release. A different
             # body under the same key is still refused by the wrapper's key-reuse check,
             # which runs before this.
-            task = self.backend.get_task(ctx.params['pid'], ctx.params['tid'])
-            self._refuse_record_anchor(task, write=True)
-            assignee = (task.get('assignee') or None) if isinstance(task, dict) else None
-            if not isinstance(task, dict) or not claim_limit.actor_holds(assignee, actor):
-                raise conflict('That task is not claimed by you; only its holder can release it')
-            result = self.backend.invoke('tasks.release', ctx.principal, ctx.params['pid'],
-                                         dict(request, expected_assignee=assignee),
-                                         ctx.idempotency_key, target=ctx.route_target,
-                                         authorize=ctx.authorize, capability=CAP_TASKS)
-            return result, result
+            with self.service.claim_gate(ctx.principal.agent_id or actor):
+                task = self.backend.get_task(ctx.params['pid'], ctx.params['tid'])
+                self._refuse_record_anchor(task, write=True)
+                assignee = (task.get('assignee') or None) if isinstance(task, dict) else None
+                if not isinstance(task, dict) or not claim_limit.actor_holds(assignee, actor):
+                    raise conflict('That task is not claimed by you; only its holder can release it')
+                result = self.backend.invoke('tasks.release', ctx.principal, ctx.params['pid'],
+                                             dict(request, expected_assignee=assignee),
+                                             ctx.idempotency_key, target=ctx.route_target,
+                                             authorize=ctx.authorize, capability=CAP_TASKS)
+                return result, result
         return self._mutate(ctx, 'tasks.release', ctx.params['pid'], release, capability=CAP_TASKS,
                             serialize=False, canonical=True,
                             audit_metadata={'task': ctx.params['tid']})
@@ -17315,8 +17327,9 @@ class ApiHandler(BaseHTTPRequestHandler):
             # inside the mutation, after the idempotency reserve, so an exact retry
             # still replays its stored answer instead of being refused again.
             #
-            # ONE per-agent lock spans the held-set read and the claim write (kittrial-5bb.276
-            # revision; per-agent in kittrial-5bb.300). The held set is a separate endpoint
+            # ONE per-agent lock spans the current target read, the held-set read and
+            # the claim write (kittrial-5bb.276 revision; per-agent in kittrial-5bb.300).
+            # The held set is a separate endpoint
             # read, so without a lock two concurrent claims by one agent both saw the set
             # before either wrote and both passed a limit of one. Keying the lock by the
             # agent id serializes one agent's claims while unrelated agents' claims do not
@@ -17325,7 +17338,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             # it may make cannot hold the claim path.
             try:
                 with self.service.claim_gate(ctx.principal.agent_id or actor):
-                    self._refuse_claim_over_limit(ctx, task, actor)
+                    current_task = self.backend.get_task(ctx.params['pid'], ctx.params['tid'])
+                    self._refuse_claim_over_limit(ctx, current_task, actor)
                     result = self.backend.invoke('tasks.claim', ctx.principal, ctx.params['pid'],
                                                  payload, ctx.idempotency_key,
                                                  target=ctx.route_target, authorize=ctx.authorize,
