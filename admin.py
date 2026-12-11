@@ -5309,12 +5309,26 @@ def backup_project(root,name):
                 rooms_record=rooms.backup_record(path)
                 if rooms_record is not None:
                     atomic(root/'backups'/(name+ROOMS_SUFFIX),rooms_record)
-                import interview_store
-                interviews_record=interview_store.backup_record(path)
-                if interviews_record is not None:
-                    interview_store.validate_backup(interviews_record)
-                    atomic_private_write(root/'backups'/(name+INTERVIEWS_SUFFIX),
-                                         json.dumps(interviews_record,ensure_ascii=False,sort_keys=True)+'\n')
+                interviews_text=None
+                interviews_temps=[]
+                try:
+                    import interview_store
+                    interviews_temps=interview_store.temp_files(path)
+                    if interviews_temps:
+                        print('interviews backup of %s: ignored leftover temp file(s): %s'
+                              %(name,', '.join(interviews_temps)),file=sys.stderr)
+                    interviews_record=interview_store.backup_record(path)
+                    if interviews_record is not None:
+                        interview_store.validate_backup(interviews_record)
+                        interviews_text=json.dumps(interviews_record,ensure_ascii=False,sort_keys=True)+'\n'
+                        atomic_private_write(root/'backups'/(name+INTERVIEWS_SUFFIX),interviews_text)
+                except Exception as error:
+                    interviews_text=None
+                    reason=failure_reason(error)
+                    print('backup of the interviews of %s failed: %s'%(name,reason),file=sys.stderr)
+                    _record_interviews_backup_outcome(error=reason)
+                if interviews_temps:
+                    _record_interviews_backup_outcome(ignored_temp_files=interviews_temps)
                 import review_standards
                 standards_record=review_standards.backup_record(path)
                 if standards_record is not None:
@@ -5335,8 +5349,8 @@ def backup_project(root,name):
                 _atomic_copy(bundle,last_complete)
                 if rooms_record is not None:
                     _atomic_copy(root/'backups'/(name+ROOMS_SUFFIX),last_complete_rooms_path(root,name))
-                if interviews_record is not None:
-                    _atomic_copy(root/'backups'/(name+INTERVIEWS_SUFFIX),root/'backups'/(name+INTERVIEWS_LAST_COMPLETE_SUFFIX))
+                if interviews_text is not None:
+                    atomic_private_write(last_complete_interviews_path(root,name),interviews_text)
                 if standards_record is not None:
                     _atomic_copy(root/'backups'/(name+STANDARDS_SUFFIX),last_complete_standards_path(root,name))
             finally:
@@ -5718,6 +5732,8 @@ def backup_status_record(results,scope,generated_at,http_state=None):
                            'coordination':'backups/'+item['name']+'.coordination.json'}
             if item.get('rooms') is not None:
                 entry['rooms']=item['rooms']
+            if item.get('interviews') is not None:
+                entry['interviews']=item['interviews']
             if item.get('standards') is not None:
                 entry['standards']=item['standards']
         else:
@@ -5796,6 +5812,36 @@ def validate_backup_status(record):
                             name,name,ROOMS_LAST_COMPLETE_SUFFIX))
                     if not re.fullmatch(r'[0-9a-f]{64}',last.get('sha256') or ''):
                         raise ValueError('Rooms last_complete status for %s needs its sha256'%name)
+            interviews=entry.get('interviews')
+            if interviews is not None:
+                if not isinstance(interviews,dict):
+                    raise ValueError('Interviews backup status for %s must be an object'%name)
+                if interviews.get('status')=='failed':
+                    if not isinstance(interviews.get('reason'),str) or not interviews['reason'].strip():
+                        raise ValueError('Failed interviews backup status for %s must say why'%name)
+                    if set(interviews)-{'status','reason','ignored_temp_files'}:
+                        raise ValueError('Failed interviews backup status for %s has unknown fields'%name)
+                else:
+                    if not set(interviews)<={'file','sha256','last_complete','ignored_temp_files'} \
+                            or not {'file','sha256'}<=set(interviews):
+                        raise ValueError('Interviews backup status for %s must name file, sha256 and optionally last_complete'%name)
+                    if interviews['file']!='backups/'+name+INTERVIEWS_SUFFIX:
+                        raise ValueError('Interviews backup status for %s must name backups/%s%s'%(name,name,INTERVIEWS_SUFFIX))
+                    if not re.fullmatch(r'[0-9a-f]{64}',interviews.get('sha256') or ''):
+                        raise ValueError('Interviews backup status for %s needs the interviews file sha256'%name)
+                    ilast=interviews.get('last_complete')
+                    if ilast is not None:
+                        if not isinstance(ilast,dict) or set(ilast)!={'file','sha256'}:
+                            raise ValueError('Interviews last_complete status for %s must name file and sha256'%name)
+                        if ilast['file']!='backups/'+name+INTERVIEWS_LAST_COMPLETE_SUFFIX:
+                            raise ValueError('Interviews last_complete status for %s must name backups/%s%s'%(
+                                name,name,INTERVIEWS_LAST_COMPLETE_SUFFIX))
+                        if not re.fullmatch(r'[0-9a-f]{64}',ilast.get('sha256') or ''):
+                            raise ValueError('Interviews last_complete status for %s needs its sha256'%name)
+                ignored_temps=interviews.get('ignored_temp_files')
+                if ignored_temps is not None and (not isinstance(ignored_temps,list) or not all(
+                        isinstance(item,str) and item.strip() for item in ignored_temps)):
+                    raise ValueError('Interviews backup status ignored_temp_files for %s must list file names'%name)
             standards=entry.get('standards')
             if standards is not None:
                 if not isinstance(standards,dict) or set(standards)!={'file','sha256','last_complete'} \
@@ -5824,6 +5870,8 @@ def validate_backup_status(record):
                 raise ValueError('Incomplete backup status for %s must not carry a degraded message'%name)
             if 'rooms' in entry:
                 raise ValueError('Incomplete backup status for %s must not carry a rooms backup'%name)
+            if 'interviews' in entry:
+                raise ValueError('Incomplete backup status for %s must not carry an interviews backup'%name)
             if 'standards' in entry:
                 raise ValueError('Incomplete backup status for %s must not carry a standards backup'%name)
     expected='complete' if complete==len(projects) else 'incomplete'
@@ -7747,8 +7795,10 @@ def backup_projects(root,names,all_projects=False,named_http_state=None):
         # One project's failure must not abandon the rest of the run, and the run's
         # status file must still record the truth; the reason is reported and the
         # process exits non-zero below. KeyboardInterrupt/SystemExit still propagate.
+        interviews_outcome={}
         try:
-            native=backup_project(root,name)
+            with _capture_interviews_backup_outcome(interviews_outcome):
+                native=backup_project(root,name)
         except Exception as error:
             reason=failure_reason(error)
             results.append({'name':name,'status':'failed','reason':reason})
@@ -7761,6 +7811,8 @@ def backup_projects(root,names,all_projects=False,named_http_state=None):
             if degraded_fault:entry['degraded']=degraded_fault
             rooms_entry=rooms_status_entry(root,name)
             if rooms_entry is not None:entry['rooms']=rooms_entry
+            interviews_entry=interviews_status_entry(root,name,outcome=interviews_outcome)
+            if interviews_entry is not None:entry['interviews']=interviews_entry
             standards_entry=standards_status_entry(root,name)
             if standards_entry is not None:entry['standards']=standards_entry
             results.append(entry)
@@ -8010,6 +8062,48 @@ def restore_rooms(root,source,destination,without_rooms=False):
         raise ValueError('Cannot restore the rooms backup %s: %s'
                          %(path.relative_to(root).as_posix(),error)) from None
     return ('Restored %d rooms files from %s.'%(count,path.relative_to(root).as_posix()))
+
+import threading as _threading
+_INTERVIEWS_BACKUP_TLS=_threading.local()
+
+@contextmanager
+def _capture_interviews_backup_outcome(sink):
+    prior=getattr(_INTERVIEWS_BACKUP_TLS,'sink',None)
+    _INTERVIEWS_BACKUP_TLS.sink=sink
+    try:
+        yield sink
+    finally:
+        _INTERVIEWS_BACKUP_TLS.sink=prior
+
+def _record_interviews_backup_outcome(**fields):
+    sink=getattr(_INTERVIEWS_BACKUP_TLS,'sink',None)
+    if sink is not None:
+        sink.update(fields)
+
+def last_complete_interviews_path(root,name):
+    validate_name(name)
+    return root/'backups'/(name+INTERVIEWS_LAST_COMPLETE_SUFFIX)
+
+def interviews_status_entry(root,name,*,outcome=None):
+    """The interviews file pair (or failure record) for ``backup-status``."""
+    outcome=outcome or {}
+    if outcome.get('error'):
+        entry={'status':'failed','reason':outcome['error']}
+        if outcome.get('ignored_temp_files'):
+            entry['ignored_temp_files']=list(outcome['ignored_temp_files'])
+        return entry
+    canonical=root/'backups'/(name+INTERVIEWS_SUFFIX)
+    if canonical.is_symlink() or not canonical.is_file():
+        return None
+    entry={'file':canonical.relative_to(root).as_posix(),
+           'sha256':hashlib.sha256(read_regular_text(canonical,raw=True)).hexdigest()}
+    last=last_complete_interviews_path(root,name)
+    if last.is_file() and not last.is_symlink():
+        entry['last_complete']={'file':last.relative_to(root).as_posix(),
+                                'sha256':hashlib.sha256(read_regular_text(last,raw=True)).hexdigest()}
+    if outcome.get('ignored_temp_files'):
+        entry['ignored_temp_files']=list(outcome['ignored_temp_files'])
+    return entry
 
 def interview_backup_data(root,source):
     """A verified interview snapshot and its path, preferring the canonical copy."""

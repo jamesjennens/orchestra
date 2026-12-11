@@ -117,6 +117,56 @@ class BackupTests(unittest.TestCase):
         self.assertEqual(interview['intro'], copied['intro'])
         self.assertEqual('source', interview_store.read_interview(self.source, interview['id'])['project'])
 
+    def test_f_must1_damaged_interview_record_names_file_and_still_completes_tracker_backup(self):
+        import interview_store
+        (self.source / '.beads').mkdir(exist_ok=True)
+        (self.source / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
+        actor = {'id': 'usr_' + '1' * 16, 'name': 'Coordinator'}
+        interview = interview_store.create(self.source, actor, 'Broken desk', 'What broke?')
+        damaged = self.source / '.interviews' / interview['id'] / interview_store.RECORD
+        damaged.write_text('{not json', encoding='utf-8')
+        (self.source / '.merge-context.json').write_text(
+            json.dumps({'holder': 'alice/session', 'task': 'source-9.9', 'target': 'main'}), encoding='utf-8')
+        stderr = io.StringIO()
+        stdout = io.StringIO()
+        with patch.object(admin, 'run_bd', return_value='native synced'), \
+                contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(stdout):
+            admin.backup_projects(self.root, ['source'])
+        self.assertEqual(admin.coordination_backup(self.root, 'source')['.merge-context.json']['task'], 'source-9.9')
+        status = admin.read_backup_status(self.root)
+        entry = status['projects'][0]
+        self.assertEqual('complete', entry['status'])
+        self.assertEqual('failed', entry['interviews']['status'])
+        self.assertIn(interview['id'] + '/interview.json', entry['interviews']['reason'])
+        self.assertIn(interview['id'] + '/interview.json', stderr.getvalue())
+
+    def test_f_must1_leftover_tmp_file_in_interviews_is_named_and_tracker_and_interviews_backup_complete(self):
+        import interview_store
+        (self.source / '.beads').mkdir(exist_ok=True)
+        (self.source / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
+        actor = {'id': 'usr_' + '1' * 16, 'name': 'Coordinator'}
+        interview = interview_store.create(self.source, actor, 'Temp desk', 'What stopped?')
+        top_tmp = self.source / '.interviews' / 'index.json.deadbeef.tmp'
+        top_tmp.write_text('partial', encoding='utf-8')
+        inner_tmp = self.source / '.interviews' / interview['id'] / 'interview.json.cafebabe.tmp'
+        inner_tmp.write_text('partial', encoding='utf-8')
+        self.assertEqual([interview['id']], interview_store.list_ids(self.source))
+        stderr = io.StringIO()
+        stdout = io.StringIO()
+        with patch.object(admin, 'run_bd', return_value='native synced'), \
+                contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(stdout):
+            admin.backup_projects(self.root, ['source'])
+        status = admin.read_backup_status(self.root)
+        entry = status['projects'][0]
+        self.assertEqual('complete', entry['status'])
+        self.assertEqual('backups/source.interviews.json', entry['interviews']['file'])
+        self.assertIn('index.json.deadbeef.tmp', entry['interviews']['ignored_temp_files'])
+        self.assertIn(interview['id'] + '/interview.json.cafebabe.tmp', entry['interviews']['ignored_temp_files'])
+        self.assertIn('index.json.deadbeef.tmp', stderr.getvalue())
+        self.assertIn(interview['id'] + '/interview.json.cafebabe.tmp', stderr.getvalue())
+        self.assertIn('Restored', admin.restore_interviews(self.root, 'source', 'destination'))
+        self.assertEqual('destination', interview_store.read_interview(self.destination, interview['id'])['project'])
+
     def test_onboarding_is_captured_in_backup_and_restored_as_text(self):
         (self.source/'ONBOARDING.md').write_text('Private project instructions 漢',encoding='utf-8')
         with patch.object(admin,'run_bd',return_value='synced'):

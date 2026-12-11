@@ -54,6 +54,7 @@ LINK_ID = re.compile(r'il-[0-9a-f]{12}\Z')
 SEGMENT_NAME = re.compile(r'[0-9]{6,}\.jsonl\Z')
 SEGMENT_ANY = re.compile(r'([0-9]{6,})\.jsonl\Z')
 QUARANTINE_NAME = re.compile(r'[0-9]{6,}\.jsonl\.[a-f0-9]{16,64}\.incomplete\Z')
+TEMP_NAME = re.compile(r'.+\.tmp\Z')
 
 #: Who may author a line: a project member (the member roles, by a person's session), a guest
 #: (an interview link's guest session) and the service itself (a line nobody sent).
@@ -381,6 +382,8 @@ def _segments(project, interview_id):
             continue
         if QUARANTINE_NAME.fullmatch(item.name):
             continue
+        if item.is_file() and TEMP_NAME.fullmatch(item.name):
+            continue
         raise Refusal(500, 'damaged', 'Unknown file in interview %s: %s' % (interview_id, item.name))
     return sorted(found)
 
@@ -431,6 +434,8 @@ def _interview_ids(project):
         if item.is_symlink():
             raise Refusal(500, 'damaged', 'An interviews entry is a symlink; refusing to use it.')
         if item.name == INDEX:
+            continue
+        if item.is_file() and TEMP_NAME.fullmatch(item.name):
             continue
         if item.is_dir() and INTERVIEW_ID.fullmatch(item.name):
             # A create that died between mkdir and its record leaves an orphan folder. It is
@@ -817,6 +822,24 @@ def save_guest_stamps(project, interview_id, stamps):
 
 
 # -- its own backup file (backups/<name>.interviews.json) ------------------------------------------
+def temp_files(project):
+    """Relative names of any leftover non-symlink ``*.tmp`` files under ``.interviews/``."""
+    root = interviews_root(project)
+    if not root.exists():
+        return []
+    found = []
+    for item in root.iterdir():
+        if item.is_symlink():
+            raise Refusal(500, 'damaged', 'An interviews entry is a symlink; refusing to use it.')
+        if item.is_file() and TEMP_NAME.fullmatch(item.name):
+            found.append(item.name)
+        elif item.is_dir() and INTERVIEW_ID.fullmatch(item.name):
+            for child in item.iterdir():
+                if not child.is_symlink() and child.is_file() and TEMP_NAME.fullmatch(child.name):
+                    found.append(item.name + '/' + child.name)
+    return sorted(found)
+
+
 def _backup_files(project):
     def read(path):
         try:
@@ -917,9 +940,12 @@ def validate_backup(record):
 
 
 def _backup_metadata(project_id, name, content):
-    metadata = _check_record(record_json.loads(content), name.split('/', 1)[0])
+    try:
+        metadata = _check_record(record_json.loads(content), name.split('/', 1)[0])
+    except (ValueError, UnicodeDecodeError) as error:
+        raise ValueError('Invalid interview record %s: %s' % (name, error)) from None
     if metadata['project'] != project_id:
-        raise ValueError('An interview backup record belongs to another project')
+        raise ValueError('Interview backup record %s belongs to another project' % name)
     return metadata
 
 
