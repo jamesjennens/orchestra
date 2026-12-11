@@ -1387,10 +1387,18 @@ class NativeRunnerAdversarialTests(unittest.TestCase):
             'checked-in weight table must not list any module that no longer exists in tests/',
         )
 
-        # Missing a real module from the table must NOT fail the pin.
+        # Missing a real module from the table must NOT fail the pin; pick an entry
+        # dynamically from the current table (never hardcode a specific module name so
+        # omitting any valid module from the checked-in JSON still passes).
+        groups_repo, _ = run_ci.discover_module_groups(TESTS_DIR, fail_on_load_error=True)
+        standalone_in_table = sorted(
+            group['name']
+            for group in groups_repo
+            if group['name'] in weights and len(group['modules']) == 1
+        )
+        self.assertTrue(standalone_in_table, 'expected at least one standalone repository module in the weight table')
         subset_weights = dict(weights)
-        dropped_mod = 'test_waiting_lane_questions'
-        self.assertIn(dropped_mod, subset_weights)
+        dropped_mod = standalone_in_table[0]
         del subset_weights[dropped_mod]
         self.assertEqual(
             run_ci.find_stale_weight_entries(subset_weights, TESTS_DIR),
@@ -1464,7 +1472,6 @@ class NativeRunnerAdversarialTests(unittest.TestCase):
             f'table 8-shard max {max(table_shard_secs)}s exceeds 1.5x median {table_shard_median}s: {table_shard_secs}',
         )
 
-        groups_repo, _ = run_ci.discover_module_groups(TESTS_DIR, fail_on_load_error=True)
         for group in groups_repo:
             self.assertEqual(
                 group['weight'],
