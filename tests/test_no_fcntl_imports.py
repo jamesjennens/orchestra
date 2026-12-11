@@ -221,7 +221,25 @@ modules = [
 ]
 
 if os.name == "posix":
+    # On Python 3.13+, Path and PurePath live in pathlib._local and dispatch via
+    # that defining module's globals (not pathlib's re-export), so patching only
+    # pathlib.WindowsPath still constructs a WindowsPath whose with_segments()
+    # raises UnsupportedOperation during resolve().
     pathlib.WindowsPath = pathlib.PosixPath
+    pathlib.PureWindowsPath = pathlib.PurePosixPath
+    for owner in (pathlib.Path, pathlib.PurePath):
+        defining = sys.modules.get(owner.__module__)
+        if defining is not None:
+            if hasattr(defining, "WindowsPath"):
+                defining.WindowsPath = pathlib.PosixPath
+            if hasattr(defining, "PureWindowsPath"):
+                defining.PureWindowsPath = pathlib.PurePosixPath
+        ns = getattr(getattr(owner, "__new__", None), "__globals__", None)
+        if isinstance(ns, dict):
+            if "WindowsPath" in ns:
+                ns["WindowsPath"] = pathlib.PosixPath
+            if "PureWindowsPath" in ns:
+                ns["PureWindowsPath"] = pathlib.PurePosixPath
 os.name = "nt"
 loader = unittest.TestLoader()
 counts = {}
