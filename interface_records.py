@@ -38,6 +38,7 @@ MAX_INTERFACES = 32
 PAGE_MAX = 50
 AREA_MAX = 50
 _CONTEXT = contextvars.ContextVar('interface_context', default=None)
+_RECONCILE_EXCLUDED_IDS = contextvars.ContextVar('interface_reconcile_excluded_ids', default=None)
 
 
 class Refusal(ValueError):
@@ -288,7 +289,6 @@ def _receipt_metadata(prior):
             rec_actor = prior['reconciliation'].get('actor')
             if isinstance(rec_actor, str) and rec_actor:
                 extra['staging_audit_repaired_by'] = rec_actor
-                extra['staging_audit_excluded_comment_ids'] = []
     ctx = _CONTEXT.get()
     if ctx is not None:
         if ctx.staging_provenance_verified:
@@ -303,10 +303,16 @@ def _receipt_metadata(prior):
 def _reconcile_metadata(prior):
     if not isinstance(prior, dict):
         return {}
-    return {key: prior[key] for key in ('staging_escape_audit', 'staging_provenance_verified',
-                                        'staging_accept_route', 'staging_audit_repaired_by',
-                                        'staging_audit_excluded_comment_ids')
-            if key in prior}
+    extra = {key: prior[key] for key in ('staging_escape_audit', 'staging_provenance_verified',
+                                         'staging_accept_route', 'staging_audit_repaired_by',
+                                         'staging_audit_excluded_comment_ids')
+             if key in prior}
+    excluded = _RECONCILE_EXCLUDED_IDS.get()
+    if excluded is not None and isinstance(prior.get('staging_escape_audit'), dict):
+        prior_excluded = _excluded_audit_comment_ids(prior)
+        prior_raw = prior['staging_audit_excluded_comment_ids'] if prior_excluded is not None else ()
+        extra['staging_audit_excluded_comment_ids'] = list(dict.fromkeys([*prior_raw, *excluded]))
+    return extra
 
 
 KIND = keyed_entries.AnchoredKind(
@@ -1186,7 +1192,6 @@ def apply_native(payload,actor,run,project,operator=False,operators=None,web_coo
     prior_repair_authors=()
     prior_staging_audit=None
     prior_excluded_ids=None
-    prior_has_repaired_by=False
     if isinstance(payload,dict) and payload.get('operation')=='accept' and isinstance(payload.get('operation_id'),str):
         op_id=payload['operation_id']
         try:
@@ -1216,10 +1221,6 @@ def apply_native(payload,actor,run,project,operator=False,operators=None,web_coo
                                           'repair it before retrying') from None
                         prior_repair_authors=_recorded_repair_authors(prior_doc)
                         prior_excluded_ids=_excluded_audit_comment_ids(prior_doc)
-                        prior_has_repaired_by=(
-                            isinstance(prior_doc.get('staging_audit_repaired_by'),str)
-                            and bool(prior_doc['staging_audit_repaired_by'])
-                        )
                         prior_staging_audit=dict(stored)
     result=_core_apply(payload,actor,run,project,operator=operator,operators=operators,
                        web_coordinator=web_coordinator,party_check=party_check,web_service=web_service,
@@ -1228,7 +1229,7 @@ def apply_native(payload,actor,run,project,operator=False,operators=None,web_coo
     ctx=_CONTEXT.get()
     if ctx is not None and ctx.staging_escape_audit is not None and payload['operation']=='accept':
         audit=prior_staging_audit if prior_staging_audit is not None else ctx.staging_escape_audit
-        if prior_has_repaired_by and prior_excluded_ids is None:
+        if prior_repair_authors and prior_excluded_ids is None:
             apply_excluded=frozenset(_matching_audit_comment_ids(row,_escape_hatch_audit_note(audit)))
             apply_extra_authors=()
         else:
@@ -1377,9 +1378,9 @@ def reconcile(project,operation_id,actor,reason,disposition,run,issue_id=None,op
             allowed_recorded={staging_audit['operator'],*recorded_authors}
             has_repaired_by=isinstance(prior_doc.get('staging_audit_repaired_by'),str) and bool(prior_doc['staging_audit_repaired_by'])
             excluded_ids=_excluded_audit_comment_ids(prior_doc)
-            if has_repaired_by and excluded_ids is None:
-                # Old-shape takeover receipt without excluded comment IDs: fail closed so no
-                # comment predating the receipt is certified; dispatch a fresh note.
+            if recorded_authors and excluded_ids is None:
+                # Old-shape takeover or core-reconcile receipt without excluded comment IDs:
+                # fail closed so no comment predating the receipt is certified; dispatch a fresh note.
                 has_recorded=False
             else:
                 has_recorded=_has_escape_hatch_audit_comment(
@@ -1431,8 +1432,15 @@ def reconcile(project,operation_id,actor,reason,disposition,run,issue_id=None,op
             def _confirm_interface(row):
                 KIND.confirm_anchor(row,operators)
                 _confirm_accept_revision_landed(row,prior_doc,operation_id,operators)
-            result=core.reconcile(project,operation_id,actor,reason,disposition,run,KIND.spec,
-                                  issue_id=issue_id,confirm=_confirm_interface)
+                if disposition=='complete' and isinstance(prior_doc.get('staging_escape_audit'),dict):
+                    note=_escape_hatch_audit_note(prior_doc['staging_escape_audit'])
+                    _RECONCILE_EXCLUDED_IDS.set(_matching_audit_comment_ids(row,note))
+            token=_RECONCILE_EXCLUDED_IDS.set(None)
+            try:
+                result=core.reconcile(project,operation_id,actor,reason,disposition,run,KIND.spec,
+                                      issue_id=issue_id,confirm=_confirm_interface)
+            finally:
+                _RECONCILE_EXCLUDED_IDS.reset(token)
             if disposition=='complete' and result.get('status')=='complete':
                 # r6-4 / r8-s1: carry staging_escape_audit through reconcile and ensure its
                 # operator-authored native audit comment is written idempotently on the confirmed anchor.
