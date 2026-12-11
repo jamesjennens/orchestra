@@ -396,7 +396,8 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, dispa
         import dispatch_pairing
         prog_store = dctx.get('program_store')
         area_board = area_store.read_raw()
-        prog_board = prog_store.read_raw() if prog_store is not None else None
+        prog_board = (prog_store.read_raw() if prog_store is not None
+                      else dctx.get('unlink_program_board'))
         caller_princ = dispatch_authority.principal_from_dispatch_context(dctx, actor=actor)
         pr = dispatch_pairing.check_pairing(
             stage='recommend',
@@ -408,6 +409,7 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, dispa
             link_accepted_at=dctx.get('link_accepted_at'),
             linked_program=dctx.get('program') or (prog_store.project_id if prog_store is not None else None),
             program_ref_count=dctx.get('program_ref_count'),
+            program_ever=bool(dctx.get('program_ever')),
             native_labels=dispatch_pairing.extract_native_labels(issue),
             contribution_id=payload['contribution'],
             commit=payload['commit'],

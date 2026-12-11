@@ -1885,7 +1885,7 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                                        project=path.name, authority_state=authority_state)
             area_store = dctx.get('area_store') or dispatch_board.HostDispatchStore(path, path.name)
             r3_b = dctx.get('r3_state')
-            prog_store = dctx.get('program_store') if (r3_b is None or r3_b == 'LIVE') else None
+            prog_store = dctx.get('program_store') if r3_b == 'LIVE' else None
             readable_area_stores = dctx.get('readable_area_stores')
             return dispatch_board.read_board(
                 area_store, program_store=prog_store, lanes_payload=lanes_payload,
@@ -2025,12 +2025,13 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                         project=d_area.project_id,
                         task_id=task,
                         area_board=d_area.read_raw(),
-                        program_board=d_prog.read_raw() if d_prog is not None else None,
+                        program_board=(d_prog.read_raw() if d_prog is not None else dctx.get('unlink_program_board')),
                         link_state=dctx.get('link_state'),
                         link_accepted_at=dctx.get('link_accepted_at'),
                         linked_program=dctx.get('program') or (d_prog.project_id if d_prog is not None else None),
                         program_ref_count=dctx.get('program_ref_count'),
-                        native_labels=issue_row.get('labels') or (),
+                        program_ever=bool(dctx.get('program_ever')),
+                        native_labels=dispatch_pairing.extract_native_labels(issue_row),
                         contribution_id=cleaned_payload['contribution'],
                         commit=cleaned_payload['commit'],
                         reviewer_actor=actor,
@@ -2178,11 +2179,12 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                 project=d_area.project_id,
                 task_id=task,
                 area_board=d_area.read_raw(),
-                program_board=d_prog.read_raw() if d_prog is not None else None,
+                program_board=(d_prog.read_raw() if d_prog is not None else dctx.get('unlink_program_board')),
                 link_state=dctx.get('link_state'),
                 link_accepted_at=dctx.get('link_accepted_at'),
                 linked_program=dctx.get('program') or (d_prog.project_id if d_prog is not None else None),
                 program_ref_count=dctx.get('program_ref_count'),
+                program_ever=bool(dctx.get('program_ever')),
                 native_labels=dispatch_pairing.extract_native_labels(issue_row),
                 contribution_id=contrib.get('comment_id') or cleaned_payload.get('contribution'),
                 commit=contrib.get('commit'),
@@ -2201,6 +2203,21 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                 owners=dctx.get('owners') or owners_map,
             )
             pairing_active = bool(pr_pre.get('active'))
+            eff_std_owners = dctx.get('owners') or owners_map
+            eff_std_r3 = dctx.get('r3_state')
+            eff_std_prog = dctx.get('program') or (d_prog.project_id if d_prog is not None else None)
+            def _std_same_party(left_ref, right_ref):
+                return dispatch_authority.is_same_party(
+                    left_ref, right_ref,
+                    area_project=d_area.project_id,
+                    linked_program=eff_std_prog,
+                    r3_state=eff_std_r3,
+                    authority_state=dctx.get('authority_state'),
+                    operators=operators,
+                    web_operators=dctx.get('web_operators'),
+                    owners=eff_std_owners,
+                    extra_same_party_fn=_same_party_pair,
+                )
             standing_recs=[]
             for p_rec in pairing_recs:
                 r_author=p_rec['author']
@@ -2208,6 +2225,25 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                     continue
                 if issue_row.get('assignee') and _same_party_pair(r_author,issue_row.get('assignee')):
                     continue
+                # D10 / R8: Compare verified author_party against builder/assignee/approver!
+                r_party = dispatch_authority.resolve_verified_recommendation_party(
+                    p_rec,
+                    area_project=d_area.project_id,
+                    linked_program=eff_std_prog,
+                    r3_state=eff_std_r3,
+                    authority_state=dctx.get('authority_state'),
+                    operators=operators,
+                    web_operators=dctx.get('web_operators'),
+                    owners=eff_std_owners,
+                )
+                if pairing_active and p_rec.get('author_verified') is True and r_party == dispatch_authority.PARTY_UNKNOWN:
+                    continue
+                if r_party != dispatch_authority.PARTY_UNKNOWN:
+                    r_party_ser = dispatch_authority.serialize_party(r_party)
+                    if contrib.get('author') and _std_same_party(r_party_ser, contrib.get('author')):
+                        continue
+                    if issue_row.get('assignee') and _std_same_party(r_party_ser, issue_row.get('assignee')):
+                        continue
                 standing_recs.append(dict(p_rec))
             valid_ids=review_standards.collect_valid_item_ids_for_contribution(
                 issue_row,contrib['comment_id'],cleaned_payload)
@@ -2222,6 +2258,7 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                 same_party_with_actor=_same_party_actor,
                 same_party_with_recommender=_same_party_pair,
                 same_party_pair=_same_party_pair,
+                same_party_party_fn=_std_same_party,
                 git_observation=eff_git_obs,
                 active_person_checker=active_person_checker,
                 require_verified_recommendation=pairing_active)

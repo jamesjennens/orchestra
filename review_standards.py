@@ -4574,8 +4574,10 @@ def filter_commit_observation_for_evaluation(
     issue=None,
     contribution=None,
     extra_actors=(),
+    extra_parties=(),
     same_party_with_actor=None,
     same_party_pair=None,
+    same_party_party_fn=None,
 ):
     """Fold ``obs`` excluding any observation part recorded by author, assignee, reviewer, or approver party."""
     if not isinstance(obs, dict):
@@ -4585,6 +4587,14 @@ def filter_commit_observation_for_evaluation(
     for act_val in extra_actors or ():
         if isinstance(act_val, str) and act_val:
             participants.add(act_val)
+    verified_parties = []
+    for p_val in extra_parties or ():
+        if isinstance(p_val, (list, tuple)) and p_val:
+            verified_parties.append(p_val)
+            if len(p_val) >= 2 and isinstance(p_val[1], str) and p_val[1]:
+                participants.add(p_val[1])
+        elif isinstance(p_val, str) and p_val:
+            verified_parties.append(p_val)
 
     def _is_excluded(cand):
         if not isinstance(cand, str) or not cand:
@@ -4597,6 +4607,10 @@ def filter_commit_observation_for_evaluation(
                 return True
             if callable(same_party_pair) and same_party_pair(cand, part):
                 return True
+        if callable(same_party_party_fn):
+            for vp in verified_parties:
+                if same_party_party_fn(cand, vp):
+                    return True
         return False
 
     return _fold_commit_observations(
@@ -5381,6 +5395,7 @@ def evaluate_approval_signoff(
     same_party_with_actor=None,
     same_party_with_recommender=None,
     same_party_pair=None,
+    same_party_party_fn=None,
     git_observation=None,
     active_person_checker=None,
     known_ref_keys=None,
@@ -5493,6 +5508,7 @@ def evaluate_approval_signoff(
     adopt_id = extracted.get('adopt_recommendation')
     adopted_checks_list = None
     recommended_by_actor = None
+    recommended_by_party = None
     rec_tool = None
     rec_model = None
     if adopt_id is not None:
@@ -5528,6 +5544,7 @@ def evaluate_approval_signoff(
                 refusal_invalid_adopt_recommendation(adopt_id, cid, commit), status=422
             )
         recommended_by_actor = matched_rec.get('author') or matched_rec.get('actor')
+        recommended_by_party = matched_rec.get('author_party')
         adopted_checks_list = list(rec_bundle.get('checks') or [])
         rec_tool = rec_bundle.get('declared_tool')
         rec_model = rec_bundle.get('declared_model')
@@ -5539,8 +5556,10 @@ def evaluate_approval_signoff(
         issue=issue,
         contribution=contribution,
         extra_actors=(actor, actor_user_id, actor_owner_person, recommended_by_actor),
+        extra_parties=((recommended_by_party,) if recommended_by_party is not None else ()),
         same_party_with_actor=same_party_with_actor,
         same_party_pair=eff_pair,
+        same_party_party_fn=same_party_party_fn,
     )
 
     # Merge git observation and verifier commit observation.

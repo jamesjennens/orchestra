@@ -830,6 +830,9 @@ def _apply_native(payload, actor, run, project, operator, operators, web_coordin
                         prog_has_board = dispatch_board.HostDispatchStore(prog_cand, prog_name).exists()
                     if area_store.exists() or prog_has_board:
                         dispatch_board.mark_program_ever(area_store, program=prog_name)
+                    else:
+                        # D03 / R3: preserve write-once program acceptance history independently of board activation!
+                        dispatch_board.mark_program_ever_history(proj_p, proj_p.name, program=prog_name)
     if web_coordinator or web_service:
         op = payload.get('operation') if isinstance(payload, dict) else None
         if op in ('accept', 'retire'):

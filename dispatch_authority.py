@@ -464,9 +464,9 @@ def _credential_record_live(authority_state, cred_id, *, expected_agent_id=None,
     cred = creds[cred_id]
     if not isinstance(cred, dict) or cred.get('revoked'):
         return False
-    if expected_agent_id is not None and cred.get('agent_id') is not None and cred.get('agent_id') != expected_agent_id:
+    if expected_agent_id is not None and cred.get('agent_id') != expected_agent_id:
         return False
-    if expected_user_id is not None and cred.get('user_id') is not None and cred.get('user_id') != expected_user_id:
+    if expected_user_id is not None and cred.get('user_id') != expected_user_id:
         return False
     import http_authority
     moment = now if now is not None else time.time()
@@ -1012,6 +1012,59 @@ def _party_and_meta(
     return PARTY_UNKNOWN, False, None
 
 
+def resolve_verified_recommendation_party(
+    rec,
+    *,
+    area_project=None,
+    linked_program=None,
+    r3_state=None,
+    authority_state=None,
+    operators=None,
+    web_operators=None,
+    owners=None,
+):
+    """D10 / R8: Resolve a verified party for a recommendation without bare-name fallback.
+
+    Prefers stored verified `rec['author_party']`. For legacy `author_verified=True` rows lacking
+    `author_party`, requires affirmative binding evidence in `authority_state['users']`, `owners`,
+    or `operators` — NEVER falling back to `('name', ...)` (returns `PARTY_UNKNOWN` when unproven).
+    """
+    if not isinstance(rec, dict):
+        return PARTY_UNKNOWN
+    raw_party = rec.get('author_party')
+    if raw_party is not None:
+        dp = deserialize_party(raw_party)
+        if dp == PARTY_UNKNOWN or (isinstance(dp, tuple) and dp and dp[0] == 'name'):
+            return PARTY_UNKNOWN
+        return dp
+    author = rec.get('author') or rec.get('actor')
+    if not isinstance(author, str) or not author.strip():
+        return PARTY_UNKNOWN
+    # Affirmative binding checks only (never name fallback!)
+    if isinstance(authority_state, dict):
+        users = authority_state.get('users') or {}
+        if author in users and isinstance(users.get(author), dict):
+            p, _, _ = _party_and_meta(
+                author, area_project=area_project, linked_program=linked_program,
+                r3_state=r3_state, authority_state=authority_state,
+                operators=operators, web_operators=web_operators, owners=owners,
+            )
+            if p != PARTY_UNKNOWN and p[0] != 'name':
+                return p
+    if isinstance(owners, dict) and isinstance(owners.get(author), str) and owners[author].strip():
+        p, _, _ = _party_and_meta(
+            author, area_project=area_project, linked_program=linked_program,
+            r3_state=r3_state, authority_state=authority_state,
+            operators=operators, web_operators=web_operators, owners=owners,
+        )
+        if p != PARTY_UNKNOWN and p[0] != 'name':
+            return p
+    ops = normalize_operators(operators)
+    if author in ops:
+        return PARTY_OPERATOR
+    return PARTY_UNKNOWN
+
+
 def is_same_party(
     left,
     right,
@@ -1247,6 +1300,13 @@ def _unlink_c3_not_voided(area_project, unlinked, program_board, link_state, lin
     if unlinked_at and isinstance(link_accepted_at, str) and link_accepted_at and link_accepted_at > unlinked_at:
         return False
     prog_rev_at_unlink = unlinked.get('program_revision_at_unlink')
+    unlinked_prog = unlinked.get('program')
+    if isinstance(unlinked_prog, str) and unlinked_prog.strip():
+        # D07 / C3: a missing or mismatched program snapshot cannot prove C3 was NOT voided!
+        if not isinstance(program_board, dict):
+            return False
+        if program_board.get('project') not in (None, unlinked_prog):
+            return False
     if isinstance(program_board, dict):
         # C08 / C3: check durable c3_area_invalidations ledger FIRST (survives later area removal from lane!)
         c3_inv = (program_board.get('c3_area_invalidations') or {}).get(area_project)
@@ -1280,6 +1340,7 @@ def derive_r3_link_state(
     link_state=None,
     link_accepted_at=None,
     program_ref_count=None,
+    program_ever=False,
     corrupt_reason=None,
     authority_state=None,
     operators=None,
@@ -1327,11 +1388,11 @@ def derive_r3_link_state(
         return 'INDETERMINATE'
 
     # Check STANDALONE: no program ref exists AND write-once program_ever is unset
-    program_ever = bool(isinstance(area_board, dict) and area_board.get('program_ever'))
+    eff_program_ever = bool(program_ever) or bool(isinstance(area_board, dict) and area_board.get('program_ever'))
     has_retired_unlinks = bool(isinstance(area_board, dict) and (area_board.get('retired_unlinks') or ()))
     ref_zero = (program_ref_count is None or (type(program_ref_count) is int and program_ref_count == 0))
     if (ref_zero and linked_program is None and link_state is None
-            and not program_ever and not has_retired_unlinks and unlinked is None):
+            and not eff_program_ever and not has_retired_unlinks and unlinked is None):
         return 'STANDALONE'
 
     return 'INDETERMINATE'

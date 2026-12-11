@@ -258,6 +258,7 @@ def evaluate_board_activation(
     link_accepted_at=None,
     linked_program=None,
     program_ref_count=None,
+    program_ever=False,
     corrupt_reason=None,
     authority_state=None,
     operators=None,
@@ -302,6 +303,7 @@ def evaluate_board_activation(
         link_state=link_state,
         link_accepted_at=link_accepted_at,
         program_ref_count=program_ref_count,
+        program_ever=program_ever,
         corrupt_reason=corrupt_reason,
         authority_state=authority_state,
         operators=operators,
@@ -498,8 +500,48 @@ def resolve_builder_info(
     web_operators=None,
     owners=None,
 ):
-    """Contribution-bound builder vendor & party resolution (§2 Verified builder, E3, R12/[C]). Fail closed when missing."""
+    """Contribution-bound builder vendor & party resolution (§2 Verified builder, E3, R12/[C], D08). Fail closed when missing."""
     import dispatch_authority
+
+    eff_r3 = r3_state or ('LIVE' if linked_program else 'STANDALONE')
+    raw_lanes = merged_lanes(area_board, program_board)
+    valid_lanes = _filter_valid_lanes(
+        raw_lanes,
+        project=project,
+        linked_program=linked_program,
+        r3_state=eff_r3,
+        authority_state=authority_state,
+        operators=operators,
+        web_operators=web_operators,
+        owners=owners,
+    )
+
+    def _lane_edit_dependency_valid(rec_obj):
+        # D08 / R12: preserve and revalidate any lane identity-edit dependency behind the recorded vendor!
+        if not isinstance(rec_obj, dict):
+            return False
+        if rec_obj.get('lane_identity_edited') is True:
+            scope_val = rec_obj.get('lane_owner_scope')
+            ok_edit = dispatch_authority.recheck_stored_writer(
+                {'writer_authority': rec_obj.get('lane_identity_writer_authority')},
+                'pm',
+                area_project=project,
+                linked_program=linked_program,
+                r3_state=eff_r3,
+                target_project=(linked_program if scope_val == 'shared' else project),
+                authority_state=authority_state,
+                operators=operators,
+                web_operators=web_operators,
+                owners=owners,
+            )
+            if not ok_edit:
+                return False
+        b_lane = rec_obj.get('builder_lane') or rec_obj.get('lane_id')
+        if b_lane and b_lane in raw_lanes:
+            raw_l = raw_lanes[b_lane]
+            if isinstance(raw_l, dict) and raw_l.get('identity_edited') is True and b_lane not in valid_lanes:
+                return False
+        return True
 
     def _valid_build_attr(attr):
         if not isinstance(attr, dict) or attr.get('builder_vendor') not in VENDORS:
@@ -509,16 +551,18 @@ def resolve_builder_info(
             req_st = 'build_attribution_writer'
         else:
             req_st = 'verified_contributor'
-        return dispatch_authority.recheck_stored_writer(
+        if not dispatch_authority.recheck_stored_writer(
             attr, req_st,
             area_project=project,
             linked_program=linked_program,
-            r3_state=r3_state or ('LIVE' if linked_program else 'STANDALONE'),
+            r3_state=eff_r3,
             authority_state=authority_state,
             operators=operators,
             web_operators=web_operators,
             owners=owners,
-        )
+        ):
+            return False
+        return _lane_edit_dependency_valid(attr)
 
     target_label = item_label or task_id
     if stage in ('request-review', 'recommend', 'approve'):
@@ -572,7 +616,8 @@ def resolve_builder_info(
             if (ce.get('area') == project and ce.get('item') == task_id
                     and (round_id is None or ce.get('round') == round_id)
                     and ce.get('role') in ('build', 'plan')
-                    and ce.get('builder_vendor') in VENDORS):
+                    and ce.get('builder_vendor') in VENDORS
+                    and _lane_edit_dependency_valid(ce)):
                 return {
                     'builder_lane': ce.get('builder_lane') or ce.get('lane_id'),
                     'builder_vendor': ce['builder_vendor'],
@@ -769,6 +814,7 @@ def check_pairing(
     link_accepted_at=None,
     linked_program=None,
     program_ref_count=None,
+    program_ever=False,
     corrupt_reason=None,
     native_labels=(),
     contribution_id=None,
@@ -804,6 +850,7 @@ def check_pairing(
         link_accepted_at=link_accepted_at,
         linked_program=linked_program,
         program_ref_count=program_ref_count,
+        program_ever=program_ever,
         corrupt_reason=corrupt_reason,
         authority_state=authority_state,
         operators=operators,
@@ -1046,14 +1093,31 @@ def check_pairing(
                 continue
             if str(rec.get('commit') or '').lower() != c_commit_l:
                 continue
+            # D10 / R8: require stored verified author_party OR affirmative binding (NEVER bare-name fallback!)
+            rec_party_tuple = dispatch_authority.resolve_verified_recommendation_party(
+                rec,
+                area_project=project,
+                linked_program=linked_program,
+                r3_state=r3_state,
+                authority_state=authority_state,
+                operators=operators,
+                web_operators=web_operators,
+                owners=owners,
+            )
+            if rec_party_tuple == dispatch_authority.PARTY_UNKNOWN:
+                continue
+            rec_party_ref = dispatch_authority.serialize_party(rec_party_tuple)
             rec_author = rec.get('author')
-            rec_party_ref = rec.get('author_party') if rec.get('author_party') is not None else rec_author
             # Party exclusion (E5 / M5): not same party with builder or approver
             if builder_ref and _same_party(rec_party_ref, builder_ref):
                 continue
             if builder_actor and _same_party(rec_party_ref, builder_actor):
                 continue
             if approver_ref and _same_party(rec_party_ref, approver_ref):
+                continue
+            if rec_author and builder_actor and _same_party(rec_author, builder_actor):
+                continue
+            if rec_author and approver_ref and _same_party(rec_author, approver_ref):
                 continue
             r_lane = rec.get('reviewer_lane')
             r_vendor = rec.get('reviewer_vendor')

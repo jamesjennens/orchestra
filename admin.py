@@ -4557,7 +4557,7 @@ def validate_coordination_files(files):
         quarantine = isinstance(name,str) and re.fullmatch(r'\.feedback\.jsonl\.(?:[a-f0-9]{16}|[a-f0-9]{64})\.incomplete',name)
         journal = isinstance(name,str) and re.fullmatch(r'(?:\.coordination-requests|\.handoffs|\.handoff-requests|\.handoff-recoveries|\.requirement-requests|\.requirement-owner-requests|\.requirement-backfills|\.integration-reverts|\.assignee-followons|\.lane-fault-clears|\.delegations|\.lifecycle-voids|\.web-lifecycle-marks|\.reference-requests|\.proposal-requests|\.capability-requests|\.interface-requests|\.interface-transitions|\.open-item-requests|\.owner-answers|\.decision-attests|\.dispatch-board)/[a-f0-9]{64}\.json',name)
         baseline = isinstance(name,str) and name.startswith('.requirements-baselines/')
-        if name not in ('.merge-context.json','.claiming.json','ONBOARDING.md','GUIDANCE.md','.guidance.json','.guidance-clear.json','.sessions.json','.feedback.jsonl','.requirements-governance.json','.requirements-governance-source.json','.lifecycle-voids-manifest.json','.web-lifecycle-marks-manifest.json','.lifecycle-void-abandons.json','.dispatch-board.json') and not quarantine and not journal and not baseline:raise ValueError('Invalid coordination backup path')
+        if name not in ('.merge-context.json','.claiming.json','ONBOARDING.md','GUIDANCE.md','.guidance.json','.guidance-clear.json','.sessions.json','.feedback.jsonl','.requirements-governance.json','.requirements-governance-source.json','.lifecycle-voids-manifest.json','.web-lifecycle-marks-manifest.json','.lifecycle-void-abandons.json','.dispatch-board.json','.dispatch-program-ever.json') and not quarantine and not journal and not baseline:raise ValueError('Invalid coordination backup path')
         if not isinstance(record,dict):raise ValueError('Invalid coordination record')
         if name=='.sessions.json':
             from sessions import validate
@@ -4565,6 +4565,9 @@ def validate_coordination_files(files):
         if name=='.dispatch-board.json':
             import dispatch_board
             dispatch_board.validate_board_state(record)
+        if name=='.dispatch-program-ever.json':
+            import dispatch_board
+            dispatch_board.validate_program_ever_history(record)
         if name.startswith('.dispatch-board/'):
             import dispatch_board
             dispatch_board.validate_board_journal_entry(record,name.partition('/')[2])
@@ -8313,6 +8316,9 @@ def restore_coordination(root,source,destination,restore_operators=False,restore
         elif name=='.dispatch-board.json':
             import dispatch_board
             dispatch_board.validate_board_state(record)
+        elif name=='.dispatch-program-ever.json':
+            import dispatch_board
+            dispatch_board.validate_program_ever_history(record)
         elif name.startswith('.dispatch-board/'):
             import dispatch_board
             dispatch_board.validate_board_journal_entry(record,name.partition('/')[2])
@@ -8355,6 +8361,7 @@ def restore_coordination(root,source,destination,restore_operators=False,restore
     import dispatch_board
     live_board_store=dispatch_board.HostDispatchStore(path,destination)
     live_board_snap=live_board_store.read_raw() if live_board_store.exists() else None
+    live_program_ever_hist=dispatch_board.read_program_ever_history(path,destination)
     board_reports=[]
     for name,record in files.items():
         if name in (voids.MANIFEST,marks.MANIFEST,voids.ABANDON_FILE) or name.startswith((voids.DIRECTORY+'/',marks.DIRECTORY+'/', '.requirements-baselines/')):
@@ -8408,6 +8415,12 @@ def restore_coordination(root,source,destination,restore_operators=False,restore
     if '.dispatch-board.json' not in files and live_board_snap is not None:
         _,reports=dispatch_board.merge_restored_board_state(live_board_snap,None,project_id=destination)
         board_reports.extend(reports)
+    if live_program_ever_hist and '.dispatch-program-ever.json' not in files:
+        if not any(r.get('field') == 'program_ever' for r in board_reports):
+            board_reports.append({
+                'field': 'program_ever', 'key': destination,
+                'message': 'WARNING: restore preserved program_ever=true history marker for %s (backup lacked marker)' % destination,
+            })
     for rep in board_reports:
         print(rep['message'],file=sys.stderr)
     if authority:

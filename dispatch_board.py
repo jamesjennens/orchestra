@@ -33,6 +33,7 @@ from requirements import canonical_bytes
 
 BOARD_FILE = '.dispatch-board.json'
 JOURNAL_DIR = '.dispatch-board'
+PROGRAM_EVER_FILE = '.dispatch-program-ever.json'
 MAX_QUEUE_ENTRIES = 50
 MAX_CAPACITY_DAYS = 30
 
@@ -70,6 +71,7 @@ BOARD_TOP_KEYS = frozenset({
     'retired_unlinks',
     'c3_area_invalidations',
     'pending_security_latches',
+    'resolved_pending_security_latches',
     'seed_digest',
     'pm_approvals_owed_note',
     'coordinator_owes',
@@ -153,6 +155,7 @@ def empty_board(project_id):
         'retired_unlinks': [],
         'c3_area_invalidations': {},
         'pending_security_latches': {},
+        'resolved_pending_security_latches': {},
         'seed_digest': None,
         'pm_approvals_owed_note': None,
         'coordinator_owes': [],
@@ -189,6 +192,8 @@ def validate_board_state(record, *, expected_project=None):
         raise ValueError('Dispatch board c3_area_invalidations must be an object')
     if 'pending_security_latches' in record and not isinstance(record.get('pending_security_latches'), dict):
         raise ValueError('Dispatch board pending_security_latches must be an object')
+    if 'resolved_pending_security_latches' in record and not isinstance(record.get('resolved_pending_security_latches'), dict):
+        raise ValueError('Dispatch board resolved_pending_security_latches must be an object')
     unlinked = record.get('unlinked')
     if unlinked is not None and (not isinstance(unlinked, dict) or unlinked.get('kind') != 'dispatch-unlink-v1'):
         raise ValueError('Dispatch board unlinked must be null or dispatch-unlink-v1')
@@ -257,7 +262,7 @@ class HostDispatchStore:
                 for jf in sorted(self.journal_dir.iterdir()):
                     if jf.is_symlink():
                         raise ValueError('Dispatch board journal entry %s must not be a symlink' % jf.name)
-                    if jf.name.endswith('.tmp'):
+                    if coordination.is_temporary(jf.name) or jf.name.endswith('.tmp'):
                         continue
                     if not jf.name.endswith('.json') or not jf.is_file():
                         raise ValueError('Unexpected entry in dispatch board journal: %s' % jf.name)
@@ -274,6 +279,9 @@ class HostDispatchStore:
         return data
 
     def write_snapshot_and_journal(self, snapshot, journal_entry):
+        if read_program_ever_history(self.project_path, self.project_id) and snapshot.get('program_ever') is not True:
+            snapshot = copy.deepcopy(snapshot)
+            snapshot['program_ever'] = True
         validate_board_state(snapshot, expected_project=self.project_id)
         if self.board_path.is_symlink() or self.journal_dir.is_symlink():
             raise PairingRefusal('Dispatch board path must not be a symlink', status=409, code='corrupt_registry')
@@ -403,7 +411,7 @@ def area_may_have_board(root, path, name):
                 for jf in c_store.journal_dir.iterdir():
                     if jf.is_symlink():
                         return True
-                    if jf.name.endswith('.tmp'):
+                    if coordination.is_temporary(jf.name) or jf.name.endswith('.tmp'):
                         continue
                     if not jf.name.endswith('.json') or not jf.is_file():
                         return True
@@ -425,10 +433,83 @@ def area_may_have_board(root, path, name):
     return False
 
 
+def validate_program_ever_history(record, *, expected_project=None):
+    """Validate .dispatch-program-ever.json write-once acceptance history marker (D03 / R3 / [B])."""
+    if not isinstance(record, dict):
+        raise ValueError('Program history marker must be a JSON object')
+    unknown = set(record) - {'schema_version', 'project', 'program_ever', 'program', 'recorded_at'}
+    if unknown:
+        raise ValueError('Program history marker has unknown keys: ' + ', '.join(sorted(unknown)))
+    if type(record.get('schema_version')) is not int or record['schema_version'] != 1:
+        raise ValueError('Program history marker must have schema_version 1')
+    proj = record.get('project')
+    if not isinstance(proj, str) or not proj.strip():
+        raise ValueError('Program history marker missing valid project')
+    if expected_project is not None and proj != expected_project:
+        raise ValueError('Program history marker project mismatch: %r != %r' % (proj, expected_project))
+    if record.get('program_ever') is not True:
+        raise ValueError('Program history marker program_ever must be true')
+    return record
+
+
+def read_program_ever_history(project_path, project_id):
+    """D03 / R3: Read write-once program acceptance history independently of board activation."""
+    mpath = Path(project_path) / PROGRAM_EVER_FILE
+    if mpath.is_symlink():
+        raise PairingRefusal(
+            'Pairing refused: program acceptance history marker for %s is a symlink' % project_id,
+            status=409, code='corrupt_registry',
+        )
+    if not mpath.exists():
+        return False
+    try:
+        data = export_requirements.parse_json(read_regular_text(mpath))
+        validate_program_ever_history(data, expected_project=str(project_id))
+    except PairingRefusal:
+        raise
+    except Exception as err:
+        raise PairingRefusal(
+            'Pairing refused: program acceptance history marker for %s cannot be verified (%s)'
+            % (project_id, err),
+            status=409, code='corrupt_registry',
+        ) from None
+    return True
+
+
+def mark_program_ever_history(project_path, project_id, *, program=None, now=None):
+    """D03 / R3: Durably record write-once program acceptance history WITHOUT activating a dispatch board."""
+    mpath = Path(project_path) / PROGRAM_EVER_FILE
+    if mpath.is_symlink():
+        raise PairingRefusal(
+            'Pairing refused: program acceptance history marker for %s is a symlink' % project_id,
+            status=409, code='corrupt_registry',
+        )
+    if mpath.exists():
+        read_program_ever_history(project_path, project_id)
+        return False
+    rec = {
+        'schema_version': 1,
+        'project': str(project_id),
+        'program_ever': True,
+        'program': program,
+        'recorded_at': _now_iso(now),
+    }
+    validate_program_ever_history(rec, expected_project=str(project_id))
+    coordination.atomic(mpath, rec)
+    return True
+
+
 def backup_files(project_path):
-    """Collect .dispatch-board.json and flat .dispatch-board/*.json for admin.py backup (symlink-refused)."""
+    """Collect .dispatch-board.json, .dispatch-program-ever.json, and flat .dispatch-board/*.json for admin.py backup."""
     path = Path(project_path)
     out = {}
+    pe_path = path / PROGRAM_EVER_FILE
+    if pe_path.is_symlink():
+        raise ValueError('Program history marker must not be a symlink')
+    if pe_path.exists():
+        pe_data = export_requirements.parse_json(read_regular_text(pe_path))
+        validate_program_ever_history(pe_data)
+        out[PROGRAM_EVER_FILE] = pe_data
     board = path / BOARD_FILE
     if board.is_symlink():
         raise ValueError('Dispatch board snapshot must not be a symlink')
@@ -453,6 +534,8 @@ def mark_program_ever(area_store, *, program=None, now=None):
     """E4: write-once program_ever latch on area board; never cleared, not even by restore."""
     if area_store is None:
         return False
+    if isinstance(area_store, HostDispatchStore):
+        mark_program_ever_history(area_store.project_path, area_store.project_id, program=program, now=now)
     snap = area_store.read_raw()
     if isinstance(snap, dict) and snap.get('program_ever') is True:
         return False
@@ -487,15 +570,38 @@ def merge_restored_board_state(live_snap, backup_snap, *, project_id):
                 'message': 'WARNING: restore preserved consumed_override %s (older backup lacked board; would have re-armed override)' % ref,
             })
         for tid, st in sorted((live_snap.get('sticky_security') or {}).items()):
-            if isinstance(st, dict) and st.get('security') is True and not st.get('cleared'):
+            if not isinstance(st, dict):
+                continue
+            if st.get('cleared') is True:
+                reports.append({
+                    'field': 'sticky_security', 'key': tid,
+                    'message': 'WARNING: restore preserved attested security clear for %s (older backup lacked board)' % tid,
+                })
+            elif st.get('security') is True and not st.get('cleared'):
                 reports.append({
                     'field': 'sticky_security', 'key': tid,
                     'message': 'WARNING: restore preserved sticky_security for %s (older backup lacked board)' % tid,
                 })
+        live_clears_nb = [c for c in (live_snap.get('security_clears') or []) if isinstance(c, dict)]
+        if live_clears_nb:
+            reports.append({
+                'field': 'sticky_security', 'key': 'security_clears',
+                'message': 'WARNING: restore preserved security_clears ledger entries for %s (older backup lacked board)' % project_id,
+            })
+        for pk in sorted((live_snap.get('pending_security_latches') or {})):
+            reports.append({
+                'field': 'sticky_security', 'key': 'pending:' + str(pk),
+                'message': 'WARNING: restore preserved pending security latch %s for %s (older backup lacked board)' % (pk, project_id),
+            })
         if live_snap.get('unlinked') is not None or live_snap.get('retired_unlinks'):
             reports.append({
                 'field': 'unlink', 'key': project_id,
                 'message': 'WARNING: restore preserved unlink records for %s (older backup lacked board)' % project_id,
+            })
+        for a_name in sorted((live_snap.get('c3_area_invalidations') or {})):
+            reports.append({
+                'field': 'unlink', 'key': 'c3:' + str(a_name),
+                'message': 'WARNING: restore preserved durable C3 shared-lane invalidation for area %s in %s (older backup lacked board)' % (a_name, project_id),
             })
         if live_snap.get('program_ever') is True:
             reports.append({
@@ -571,17 +677,34 @@ def merge_restored_board_state(live_snap, backup_snap, *, project_id):
             'field': 'sticky_security', 'key': 'security_clears',
             'message': 'WARNING: restore preserved security_clears ledger entries for %s' % project_id,
         })
-    # Preserve unresolved pending_security_latches monotonically
-    live_pending = live_snap.get('pending_security_latches') or {}
-    if isinstance(live_pending, dict) and live_pending:
-        bak_pending = merged.setdefault('pending_security_latches', {})
-        for pk, pv in sorted(live_pending.items()):
-            if bak_pending.get(pk) != pv:
-                bak_pending[pk] = copy.deepcopy(pv)
-                reports.append({
-                    'field': 'sticky_security', 'key': 'pending:' + str(pk),
-                    'message': 'WARNING: restore preserved pending security latch %s for %s' % (pk, project_id),
-                })
+    # D06: Preserve durable resolved_pending_security_latches monotonically AND never let backup
+    # resurrect a pending latch that live state already resolved!
+    live_resolved = live_snap.get('resolved_pending_security_latches') or {}
+    bak_resolved = merged.setdefault('resolved_pending_security_latches', {})
+    if isinstance(live_resolved, dict):
+        for rk, rv in sorted(live_resolved.items()):
+            if bak_resolved.get(rk) != rv:
+                bak_resolved[rk] = copy.deepcopy(rv)
+    live_pending = live_snap.get('pending_security_latches')
+    live_pending_map = live_pending if isinstance(live_pending, dict) else {}
+    bak_pending = merged.setdefault('pending_security_latches', {})
+    # Drop any backup pending key that was already resolved in live (either recorded in resolved_pending
+    # OR absent from the authoritative live pending set!)
+    for pk in sorted(list(bak_pending.keys())):
+        if pk in bak_resolved or pk not in live_pending_map:
+            bak_pending.pop(pk, None)
+            reports.append({
+                'field': 'sticky_security', 'key': 'resolved_pending:' + str(pk),
+                'message': 'WARNING: restore refused to resurrect resolved pending security latch %s for %s' % (pk, project_id),
+            })
+    # Preserve any unresolved live pending latches missing from backup
+    for pk, pv in sorted(live_pending_map.items()):
+        if bak_pending.get(pk) != pv:
+            bak_pending[pk] = copy.deepcopy(pv)
+            reports.append({
+                'field': 'sticky_security', 'key': 'pending:' + str(pk),
+                'message': 'WARNING: restore preserved pending security latch %s for %s' % (pk, project_id),
+            })
 
     # 3. [B] / C08: unlink records (unlinked + retired_unlinks) never rewound, overwritten, or resurrected
     live_retired = [r for r in (live_snap.get('retired_unlinks') or []) if isinstance(r, dict)]
@@ -715,28 +838,16 @@ def resolve_program_link(area_id, *, area_ref_items=None, program_ref_loader=Non
     import program_view
 
     if isinstance(inprocess_links, dict) and area_id in inprocess_links:
-        info = inprocess_links[area_id]
-        if isinstance(info, dict):
-            prog = info.get('program')
-            ls = info.get('link_state')
-            if 'program_ref_count' in info:
-                cnt = info['program_ref_count']
-            elif isinstance(prog, str) and prog and ls == 'linked' and 'state' not in info:
-                cnt = 1
-            elif prog is None and ls is None and 'state' not in info:
-                cnt = 0
-            else:
-                cnt = 1 if prog is not None else 0
-            return {
-                'program': prog,
-                'link_state': ls,
-                'link_accepted_at': info.get('link_accepted_at'),
-                'program_ref_count': cnt,
-            }
-        return {'program': None, 'link_state': 'malformed', 'link_accepted_at': None, 'program_ref_count': None}
+        # D02 / decision-711: InProcessBackend holds no native bilateral reference records and MUST NEVER
+        # derive LIVE or infer program_ref_count=1 from a stored summary. Fail closed -> INDETERMINATE!
+        return {'program': None, 'link_state': 'inprocess_unverified', 'link_accepted_at': None, 'program_ref_count': None}
+
+    if area_ref_items is None:
+        # D03 / R5: Distinguish an unread/unavailable area reference source from an inspected empty one!
+        return {'program': None, 'link_state': 'unverified', 'link_accepted_at': None, 'program_ref_count': None}
 
     member_items = [
-        item for item in (area_ref_items or ())
+        item for item in area_ref_items
         if isinstance(item, dict) and item.get('key') == program_links.MEMBER_OF
     ]
     if not member_items:
@@ -1117,7 +1228,7 @@ def record_pending_security_latch(area_store, op_key, *, caller, parent=None, so
 
 
 def clear_pending_security_latch(area_store, op_key, *, caller, now=None):
-    """C05 / R7: clear a pending security latch when native bd create fails pre-commit."""
+    """C05 / R7 / D06: clear a pending security latch when native bd create fails pre-commit and record resolution."""
     now_str = _now_iso(now)
     snap = area_store.read_raw()
     if not isinstance(snap, dict):
@@ -1126,6 +1237,9 @@ def clear_pending_security_latch(area_store, op_key, *, caller, now=None):
     if not isinstance(pending, dict) or str(op_key) not in pending:
         return False
     pending.pop(str(op_key), None)
+    snap.setdefault('resolved_pending_security_latches', {})[str(op_key)] = {
+        'resolved_at': now_str, 'task_id': None, 'reason': 'cleared', 'resolved_by': caller,
+    }
     snap['revision'] += 1
     area_store.write_snapshot_and_journal(snap, {
         'schema_version': 1, 'kind': 'sticky-security-v1', 'action': 'clear-pending',
@@ -1135,8 +1249,20 @@ def clear_pending_security_latch(area_store, op_key, *, caller, now=None):
     return True
 
 
+def reconcile_pending_security_latch(area_store, op_key, task_id, *, caller, source='label', now=None):
+    """D12 / R7: Recover/reconcile an unresolved pending create latch once the created canonical task_id is known."""
+    if not isinstance(op_key, str) or not op_key.strip():
+        raise PairingRefusal('Pending security latch op_key is required', status=422, code='invalid_field')
+    if not isinstance(task_id, str) or not task_id.strip():
+        raise PairingRefusal('Canonical task_id is required to reconcile pending security latch',
+                             status=422, code='invalid_field')
+    return latch_sticky_security(
+        area_store, task_id.strip(), caller=caller, source=source, clear_pending_key=op_key.strip(), now=now,
+    )
+
+
 def latch_sticky_security(area_store, task_id, *, caller, source='queue', clear_pending_key=None, now=None):
-    """Persist sticky_security[task_id]=True and pairing_ever_active=True in area store (M1/X1/X3/X8/C05)."""
+    """Persist sticky_security[task_id]=True and pairing_ever_active=True in area store (M1/X1/X3/X8/C05/D06)."""
     now_str = _now_iso(now)
     snap = area_store.read_raw()
     if snap is None:
@@ -1145,6 +1271,9 @@ def latch_sticky_security(area_store, task_id, *, caller, source='queue', clear_
     if clear_pending_key is not None and isinstance(snap.get('pending_security_latches'), dict):
         if str(clear_pending_key) in snap['pending_security_latches']:
             snap['pending_security_latches'].pop(str(clear_pending_key), None)
+            snap.setdefault('resolved_pending_security_latches', {})[str(clear_pending_key)] = {
+                'resolved_at': now_str, 'task_id': task_id, 'reason': 'latched', 'resolved_by': caller,
+            }
             pending_cleared = True
     cur = snap['sticky_security'].get(task_id)
     if isinstance(cur, dict) and cur.get('security') is True and not cur.get('cleared'):
@@ -1553,6 +1682,10 @@ def queue_complete(store, *, lane_id, expected_revision, caller, is_pm=False, ca
         'completed_by': caller,
         'completed_at': now_str,
     }
+    if lane_rec.get('identity_edited') is True:
+        completed['lane_identity_edited'] = True
+        completed['lane_identity_writer_authority'] = copy.deepcopy(lane_rec.get('identity_writer_authority'))
+        completed['lane_owner_scope'] = lane_rec.get('owner_scope')
     q['current'] = None
     q['revision'] += 1
     snap['queues'][lane_id] = q
@@ -1745,7 +1878,7 @@ def attribute_build(
     commit = commit.lower()
     qid = _check_printable(payload.get('queue_entry_id'), 'queue_entry_id', 64, required=True)
 
-    ce, _ = _find_completed_entry(qid, area_store, program_store)
+    ce, owner_store = _find_completed_entry(qid, area_store, program_store)
     if ce is None or ce.get('kind') != 'lane-queue-completed-v1':
         raise PairingRefusal(
             'Build attribution refused for %s: no lane-queue-completed-v1 record exists for queue_entry_id %r'
@@ -1803,6 +1936,18 @@ def attribute_build(
         'recorded_at': now_str,
         'writer_authority': wa,
     }
+    # D08 / R12: preserve lane identity-edit dependency so revoking the lane editor invalidates this attribution!
+    if ce.get('lane_identity_edited') is True:
+        rec['lane_identity_edited'] = True
+        rec['lane_identity_writer_authority'] = copy.deepcopy(ce.get('lane_identity_writer_authority'))
+        rec['lane_owner_scope'] = ce.get('lane_owner_scope')
+    else:
+        owner_snap_b = owner_store.read_raw() if owner_store is not None else None
+        lane_cur_b = ((owner_snap_b or {}).get('lanes') or {}).get(builder_lane)
+        if isinstance(lane_cur_b, dict) and lane_cur_b.get('identity_edited') is True:
+            rec['lane_identity_edited'] = True
+            rec['lane_identity_writer_authority'] = copy.deepcopy(lane_cur_b.get('identity_writer_authority'))
+            rec['lane_owner_scope'] = lane_cur_b.get('owner_scope')
     snap['build_attributions'][key] = rec
     snap['pairing_ever_active'] = True
     if is_sec:
@@ -2279,6 +2424,11 @@ def record_contribute_attribution(
         'recorded_at': now_str,
         'writer_authority': wa,
     }
+    # D08 / R12: preserve lane identity-edit dependency so revoking the lane editor invalidates this attribution!
+    if lane_rec.get('identity_edited') is True:
+        rec['lane_identity_edited'] = True
+        rec['lane_identity_writer_authority'] = copy.deepcopy(lane_rec.get('identity_writer_authority'))
+        rec['lane_owner_scope'] = lane_rec.get('owner_scope')
     snap['build_attributions'][key] = rec
     snap['pairing_ever_active'] = True
     if link_state == 'linked':
@@ -2348,10 +2498,13 @@ def _extract_task_ids_from_bd(argv, stdout_text):
         except ValueError:
             pass
     if not ids and argv and argv[0] == 'update':
-        for tok in argv[1:]:
-            if not tok.startswith('-'):
-                ids.append(tok)
-                break
+        try:
+            import reserved_comments
+            wt = reserved_comments.write_targets(list(argv), {})
+            if isinstance(wt, dict) and isinstance(wt.get('targets'), list):
+                ids.extend(t for t in wt['targets'] if isinstance(t, str) and t.strip())
+        except Exception:
+            pass
     return list(dict.fromkeys(ids))
 
 
@@ -2574,6 +2727,41 @@ def execute_dispatch_mutation(
     reserved_override_ref = None
     eff_op_id = payload.get('operation_id') if isinstance(payload, dict) else None
 
+    def _run_recheck(*, lock_kind):
+        nonlocal eff_is_pm, eff_is_area_coord, eff_r3, writer_principal
+        nonlocal authority_state, operators, web_operators, owners
+        nonlocal link_state, link_accepted_at, program_ref_count
+        if not callable(authority_recheck):
+            return
+        eff_target_now = program_id if (is_shared_target and program_id) else area_id
+        try:
+            refreshed = authority_recheck(target_project=eff_target_now, lock_kind=lock_kind)
+        except TypeError:
+            refreshed = authority_recheck()
+        if isinstance(refreshed, dict):
+            if 'principal' in refreshed:
+                writer_principal = refreshed['principal']
+            if 'authority_state' in refreshed:
+                authority_state = refreshed['authority_state']
+            if 'operators' in refreshed:
+                operators = refreshed['operators']
+            if 'web_operators' in refreshed:
+                web_operators = refreshed['web_operators']
+            if 'owners' in refreshed:
+                owners = refreshed['owners']
+            if 'link_state' in refreshed:
+                link_state = refreshed['link_state']
+            if 'link_accepted_at' in refreshed:
+                link_accepted_at = refreshed['link_accepted_at']
+            if 'program_ref_count' in refreshed:
+                program_ref_count = refreshed['program_ref_count']
+            if 'r3_state' in refreshed:
+                eff_r3 = refreshed['r3_state']
+            if 'is_pm' in refreshed:
+                eff_is_pm = bool(refreshed['is_pm'])
+            if 'is_area_coord' in refreshed:
+                eff_is_area_coord = bool(refreshed['is_area_coord'])
+
     # C09 / C1 / cx3 / r2-4: PRE-AUTHORIZE destination shared-lane entry BEFORE performing any
     # area-side security latch or override consumption so unauthorized/bad-CAS requests write NOTHING!
     if is_shared_target and operation in ('enqueue', 'start', 'update'):
@@ -2655,8 +2843,7 @@ def execute_dispatch_mutation(
         )
         if need_area_step1:
             with _lock(area_lock):
-                if callable(authority_recheck):
-                    authority_recheck()
+                _run_recheck(lock_kind='area')
                 ov_to_record = None
                 if operation in ('enqueue', 'start') and ov_ref and isinstance(ov_entry, dict):
                     a_snap_pre = area_store.read_raw()
@@ -2711,8 +2898,7 @@ def execute_dispatch_mutation(
                                  status=409, code='non_live_link')
         try:
             with _lock(program_lock):
-                if callable(authority_recheck):
-                    authority_recheck()
+                _run_recheck(lock_kind='program')
                 res = _dispatch_op_under_lock(
                     store=program_store, other_store=area_store, area_store=area_store, program_store=program_store,
                     operation=operation, payload=payload, caller=caller, is_pm=eff_is_pm, is_area_coord=eff_is_area_coord,
@@ -2738,8 +2924,7 @@ def execute_dispatch_mutation(
         return res
 
     with _lock(area_lock):
-        if callable(authority_recheck):
-            authority_recheck()
+        _run_recheck(lock_kind='area')
         return _dispatch_op_under_lock(
             store=area_store, other_store=program_store, area_store=area_store, program_store=program_store,
             operation=operation, payload=payload, caller=caller, is_pm=eff_is_pm, is_area_coord=eff_is_area_coord,
@@ -2960,7 +3145,8 @@ def read_board(
     """
     now_str, now_dt = _parse_moment(_now_iso(now), 'now')
     area_snap = area_store.read_raw() if area_store is not None else None
-    eff_prog_store = program_store if (r3_state is None or r3_state == 'LIVE') else None
+    # D09 / R3 / R9: NEVER treat omitted r3_state=None as LIVE; require explicit r3_state == 'LIVE' to merge program_store!
+    eff_prog_store = program_store if r3_state == 'LIVE' else None
     prog_snap = eff_prog_store.read_raw() if eff_prog_store is not None else None
     prog_project_id = linked_program or (eff_prog_store.project_id if eff_prog_store is not None else None)
     is_area_read = bool(prog_snap is not None and prog_project_id and project_id != prog_project_id)
@@ -3011,11 +3197,15 @@ def read_board(
             if isinstance(q, dict):
                 merged_queues[lid] = q
 
-    included_accounts = {reg.get('account') for reg in merged_lanes_map.values() if isinstance(reg, dict) and reg.get('account')}
+    # D09: Derive permitted program capacity accounts ONLY from visible program lanes (never local-only area lanes)!
+    visible_prog_accounts = {
+        reg.get('account') for lid, reg in merged_lanes_map.items()
+        if lid in prog_lanes_for_merge and isinstance(reg, dict) and reg.get('account')
+    }
     cap_map = {}
     if isinstance(prog_snap, dict):
         for acct, rec in (prog_snap.get('capacity') or {}).items():
-            if isinstance(rec, dict) and (not is_area_read or acct in included_accounts):
+            if isinstance(rec, dict) and (not is_area_read or acct in visible_prog_accounts):
                 _, exp_dt = _parse_moment(rec['expires_at'], 'expires_at')
                 cap_map[acct] = dict(rec, expired=(now_dt > exp_dt))
     if isinstance(area_snap, dict):
@@ -3055,7 +3245,7 @@ def read_board(
             'snapshot_only': bool(reg.get('snapshot_only')),
             'done_path_pattern': reg.get('done_path_pattern'),
             'owner_scope': reg.get('owner_scope'),
-            'areas': list(reg.get('areas') or ()),
+            'areas': ([project_id] if (is_area_read and reg.get('owner_scope') == 'shared') else list(reg.get('areas') or ())),
             'restrictions': list(reg.get('restrictions') or ()),
             'active': bool(reg.get('active', True)),
             'capacity_note': cap_map.get(reg.get('account')),
@@ -3111,8 +3301,10 @@ def read_board(
                 unlinked_list.append(dict(a_snap['unlinked'], project=a_name))
         unlinked = unlinked_list
 
+    # D09: On an area read, NEVER copy the program's free-text pm_approvals_owed_note!
     interim_note = None
-    for src in (area_snap, prog_snap):
+    note_sources = (area_snap,) if is_area_read else (area_snap, prog_snap)
+    for src in note_sources:
         if isinstance(src, dict) and src.get('pm_approvals_owed_note'):
             interim_note = src['pm_approvals_owed_note']
             break

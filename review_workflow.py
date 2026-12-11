@@ -3339,6 +3339,8 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, revie
         jpath = Path(journal)
         dispatch_area_store = dispatch_board.HostDispatchStore(jpath, jpath.name)
     dispatch_prog_store = dctx.get('program_store')
+    dispatch_unlink_prog_board = dctx.get('unlink_program_board')
+    dispatch_program_ever = bool(dctx.get('program_ever'))
     dispatch_link_state = dctx.get('link_state')
     dispatch_link_accepted_at = dctx.get('link_accepted_at')
     dispatch_program_ref_count = dctx.get('program_ref_count')
@@ -3492,11 +3494,12 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, revie
                 project=dispatch_area_store.project_id,
                 task_id=task,
                 area_board=area_board,
-                program_board=prog_board,
+                program_board=(prog_board if prog_board is not None else dispatch_unlink_prog_board),
                 link_state=dispatch_link_state,
                 link_accepted_at=dispatch_link_accepted_at,
                 linked_program=dispatch_linked_program,
                 program_ref_count=dispatch_program_ref_count,
+                program_ever=dispatch_program_ever,
                 native_labels=dispatch_pairing.extract_native_labels(issue),
                 contribution_id=contrib.get('comment_id') or payload.get('contribution'),
                 commit=contrib.get('commit'),
@@ -3563,7 +3566,8 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, revie
             from review_recommendations import pairing_projection
             contrib = state.get('contribution') or {}
             area_board = dispatch_area_store.read_raw()
-            prog_board = dispatch_prog_store.read_raw() if dispatch_prog_store is not None else None
+            prog_board = (dispatch_prog_store.read_raw() if dispatch_prog_store is not None
+                          else dispatch_unlink_prog_board)
             # Note N1 / R5-01 / R8: ONE shared standing-recommendation projection (carries author_verified)
             standing_recs = pairing_projection(issue, state)
             p_owners, _ = load_party_owners(owners)
@@ -3578,6 +3582,7 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, revie
                 link_accepted_at=dispatch_link_accepted_at,
                 linked_program=dispatch_linked_program,
                 program_ref_count=dispatch_program_ref_count,
+                program_ever=dispatch_program_ever,
                 native_labels=dispatch_pairing.extract_native_labels(issue),
                 contribution_id=contrib.get('comment_id') or payload.get('contribution'),
                 commit=contrib.get('commit'),
