@@ -88,6 +88,46 @@ class T4cFailureThenUnrelatedSave(handoff.HandoffCase):
         self.assertNotIn(self.agent, log)
 
 
+class T4bCrossProcessLockIsBusyNotFailed(handoff.HandoffCase):
+    """v4 MUST-4 b's table: a try-lock that fails is the BUSY class (kept, counter skipped_busy), never a transient
+    save failure. Another process holding <state>.lock is that case; base pinned it silent (test_http_project_create
+    HeldLockTests), so nothing is printed and the entry is written by the next save."""
+
+    def test_another_process_holding_the_state_lock_is_busy_and_silent(self):
+        self.age()
+        self.assertTrue(self.accept(self.at(self.private(), self.base_moment + 1000)))
+        before = self.last_used()
+        real_lock = http_auth.file_lock
+        lock_path = str(self.svc.store.path) + '.lock'
+
+        def held(path, timeout=60.0, *args, **kwargs):
+            if str(path) == lock_path:
+                raise TimeoutError('Timed out waiting for lock %s' % path)
+            return real_lock(path, timeout, *args, **kwargs)
+        err = io.StringIO()
+        with mock.patch.object(http_auth, 'file_lock', held), mock.patch('sys.stderr', err):
+            self.fold()
+        self.assertEqual('', err.getvalue())
+        self.assertEqual((0, 1), (self.svc.activity_counters['failed'], self.svc.activity_counters['skipped_busy']))
+        self.assertEqual(before, self.last_used())
+        self.assertEqual([self.base_moment + 1000], [c.stamp.moment for c in self.candidates()])
+        self.fold()
+        self.assertEqual(self.base_moment + 1000, self.last_used())
+
+    def test_a_replace_timeout_is_still_a_transient_failure(self):
+        self.age()
+        self.assertTrue(self.accept(self.at(self.private(), self.base_moment + 1000)))
+
+        def refused():
+            raise TimeoutError('The service state file stayed open in a reader; it was not replaced')
+        err = io.StringIO()
+        with mock.patch.object(self.svc.store, '_write', refused), mock.patch('sys.stderr', err):
+            self.fold()
+        self.assertEqual((1, 0), (self.svc.activity_counters['failed'], self.svc.activity_counters['skipped_busy']))
+        self.assertIn('activity save failed (TimeoutError)', err.getvalue())
+        self.assertEqual([self.base_moment + 1000], [c.stamp.moment for c in self.candidates()])
+
+
 class T4aKeepAliveOfferNeverWaits(test_coordinator_grant.Grants):
     def test_the_next_request_on_the_connection_is_entered_while_the_lock_is_still_held(self):
         service = self.service
