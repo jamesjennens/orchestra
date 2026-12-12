@@ -229,6 +229,13 @@
       ],
       "timeout_seconds": 240,
       "note": "real-clock own-job write-cap check at tests/test_588_r4.py:72"
+    },
+    {
+      "module": "tests.test_agent_scores",
+      "covers": [
+        "agent_scores.py"
+      ],
+      "timeout_seconds": 240
     }
   ],
   "extended": [

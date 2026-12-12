@@ -223,7 +223,7 @@ VALUE_OPTIONS = {'--owner', '--state', '--limit', '--offset', '--handoff-limit',
                  '--proposal-limit', '--proposal-offset', '--capability-limit', '--capability-offset',
                  '--recent', '--last', '--kind', '--role', '--silent-hours', '--silent-limit', '--silent-offset', '--days',
                  '--stale-offset', '--max-age',
-                 '--until', '--reason', '--episode', '--request-id'}
+                 '--until', '--reason', '--episode', '--request-id', '--lane', '--model'}
 
 #: At most this many request ids are named per work item (a review record holds at most 20 items).
 PENDING_REQUEST_IDS_MAX = 20
@@ -700,6 +700,7 @@ def help_payload(action='work'):
                    '[--body-budget BYTES]',
         'checkpoint': 'checkpoint TASK --file checkpoint.json [--json] | checkpoint TASK --provenance | checkpoint TASK --verify | checkpoint TASK --latest [--provenance] | checkpoint TASK --directions [--offset N] [--limit N]',
         'waiting': 'waiting [--on-me | --all | --role ROLE] [--silent-hours N] [--limit N] [--offset N] [--silent-limit N] [--silent-offset N] [--stale-offset N] [--max-age N] [--json] | waiting --metrics [--days N] [--json] | waiting snooze TASK --until ISO8601 --reason TEXT [--episode ID] [--request-id ID] [--json]',
+        'scores': 'scores [--days N|all] [--lane ACTOR] [--model MODEL] [--limit N] [--offset N] [--json] | scores assess TASK --file payload.json | scores void TASK --file payload.json',
     }
     payload = {'schema_version': 1, 'contract': CONTRACT_VERSION, 'command': action,
                'usage': usage.get(action, action),
@@ -992,6 +993,17 @@ def help_options(action):
             {'flag': '--stale-offset N', 'description': 'stale waits page offset >= 0 (default 0): a wait older than 14 days, or without a readable start, is listed under stale, oldest first, not in items'},
             {'flag': '--max-age N', 'description': 'list only waits at most N hours old (1..8760); older waits are dropped and counted in aged_out_count. Default: the waiting_max_age_hours config value, else no bound'},
             {'flag': '--request-id ID', 'description': 'idempotency key for waiting snooze retries (requires a principal-bound SSH key)'},
+            *common,
+        ]
+    if action == 'scores':
+        return [
+            {'flag': '--days N|all', 'description': 'window in days 1..365 or all (default 30)'},
+            {'flag': '--lane ACTOR', 'description': 'filter scores to one lane actor'},
+            {'flag': '--model MODEL', 'description': 'filter scores to one model or model family'},
+            {'flag': '--limit N', 'description': 'rows per page 1..100 (default 50)'},
+            {'flag': '--offset N', 'description': 'page offset >= 0 (default 0)'},
+            {'flag': 'assess TASK --file payload.json', 'description': 'record an independent claim check (Kind: score-assessment-v1); no office codes, client data, credentials or personal matters in any record'},
+            {'flag': 'void TASK --file payload.json', 'description': 'append a void record for an assessment (Kind: score-assessment-void-v1)'},
             *common,
         ]
     return common
@@ -1736,6 +1748,62 @@ def queue(rows,actor,args,request_dir=None, operators=None, reverts=None, scopes
             limit=a.capability_limit,offset=a.capability_offset)
     return result
 
+def _scores_coordinators(operators, authority_state, project_name, authority_clock=None):
+    """Whose void of any assessment the fold honours in ``project_name`` (kittrial-5bb.650.4).
+
+    The host's operators; the project's owners and coordinators by role and its superusers, each
+    an account that still coordinates there (``http_authority.still_coordinates``: a disabled
+    one has no standing, Slice 1 r5 review, item 2); and the agents whose coordinator grant is
+    in effect. The grant and the credential behind it are judged on the clock the request's
+    descriptor carries (``authority_clock``, the service's ``(now, raw_now)``: the fold answers
+    as the service that sent the request judges, not on a clock of the endpoint's own), the
+    host clock alone where the request carries none, as the endpoint's own ``decide`` does.
+    The actor a request names is never in this set for being named: who may WRITE a void by
+    another party's standing is the live caller alone (``execute``, below).
+    """
+    import time
+    from http_authority import coordinator_grant_holders, still_coordinates
+    coords = {name for name in (operators or ()) if isinstance(name, str) and name}
+    if isinstance(authority_state, dict):
+        memberships = (authority_state.get('memberships') or {}).get(project_name) or {}
+        if isinstance(memberships, dict):
+            for uid, role in memberships.items():
+                if role in ('owner', 'coordinator') and isinstance(uid, str) \
+                        and still_coordinates(authority_state, {'user_id': uid}, project_name):
+                    coords.add(uid)
+        users = authority_state.get('users') or {}
+        if isinstance(users, dict):
+            for uid, user in users.items():
+                if isinstance(user, dict) and user.get('superuser') and isinstance(uid, str) \
+                        and still_coordinates(authority_state, {'user_id': uid}, project_name):
+                    coords.add(uid)
+        # The grant lives with the project (``coordinator_grants``) and is judged live, as the
+        # service judges it (Slice 1 r5, review item 1): a revoked grant, a lowered account or a
+        # lapsed credential ends the standing at the next read, as a membership does.
+        now, raw_now = authority_clock if authority_clock is not None else (None, None)
+        now = time.time() if now is None else now
+        coords |= coordinator_grant_holders(authority_state, project_name, now,
+                                            raw_now if raw_now is not None else time.time())
+    return coords
+
+
+def lazy_owners(owners):
+    """``owners`` as a zero-argument reader that calls a callable once, on first use and not before.
+
+    A score's same-party check needs the project's actor -> principal map; a write that carries no
+    score must not read the session registry at all (kittrial-5bb.650.4 r9, review item 1). With
+    ``coordinator_writes`` or ``independent_approval`` on and a damaged registry, an eager read
+    refused every review write, where main refuses only the writes whose own rule needs the map:
+    a listed operator's approval is written without a registry read.
+    """
+    cache=[]
+    def read():
+        if not cache:
+            cache.append(owners() if callable(owners) else (owners or {}))
+        return cache[0]
+    return read
+
+
 def pin_tool_model(payload,std_extracted):
     """(tool, model) of a contribution's standards pin. kittrial-5bb.668: a carried contribution's model is the builder
     lane's LISTED model family, labelled as listed, never the carrier's declaration (C4)."""
@@ -1749,6 +1817,8 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
             independent_approval=False,coordinator_writes=False,owners=None,verified_web_authority=False,
             lanes_scope='all',provenance_writes=True,identity_names=None,comment_authority=None,
             authority_state=None,git_observation=None,standards_context=None,rows=None,attention_service=False,
+            own_actors=None,nudges=None,
+            full=False,budget_seconds=None,coordinate_holder=None,authority_clock=None,
             attention_now=None,waiting_now=None,ci_gate=None,external_builder=False,known_names=None):
     """``independent_approval``, ``coordinator_writes`` and ``owners`` are the slices
     6 and 7 settings and the project's actor -> principal map (kittrial-5bb.197),
@@ -1763,6 +1833,11 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
     is not a configured operator, so a lane sees only its own board row. It defaults to
     ``'all'``, so every existing caller is unchanged.
 
+    ``coordinate_holder`` (kittrial-5bb.650.4 Slice 1 r5 review, item 1) is the actor the LIVE
+    caller of a score-assessment void may stand as, decided by the endpoint from the request's
+    descriptor (``http_authority.coordinate_holder``), and ``authority_clock`` the clocks that
+    descriptor carries, ``(now, raw_now)``, for the fold's judgement of grants.
+
     ``waiting_now`` (kittrial-5bb.644 r3) is the clock of the ``waiting`` read when the
     caller has one: the 14-day cut that moves a wait to the stale group reads it, so a
     test that dates its rows against a fixed clock gives that clock here instead of
@@ -1775,6 +1850,37 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
     if action in ('review','handoff'):
         # Structured output is already JSON; accept the flag consistently with brief/show/work.
         args=[token for token in args if token!='--json']
+    scores_sub=None
+    if action=='scores':
+        if args[:1] in (['assess'],['void']):
+            scores_sub=args[0]
+            args=[token for token in args[1:] if token!='--json']
+        else:
+            import agent_scores
+            parsed=agent_scores.parse_read_args(args)
+            from read_cache import cached_export_rows
+            from reserved_comments import RECORD_ANCHOR_LABELS
+            from lifecycle import host_snapshot
+            def _load_score_rows():
+                raw=cached_export_rows(path.parent.parent, path, run)
+                classified=record_json.classify(raw,run,sorted(RECORD_ANCHOR_LABELS)+['gt:slot'],['event','gate'])
+                return host_snapshot(classified, run=run, project=path)
+            coordinators=_scores_coordinators(operators,authority_state,path.name,
+                                              authority_clock=authority_clock)
+            try:
+                report=agent_scores.cached_project_scores(
+                    path.parent.parent, path, run, days=parsed['days'], scope=lanes_scope,
+                    actor=actor, own_actors=own_actors, authority_state=authority_state,
+                    nudges=nudges, coordinators=coordinators, rows_loader=_load_score_rows,
+                    budget_seconds=budget_seconds)
+            except agent_scores.ScoresBudgetExceeded:
+                # The caller's work budget ran out before every task was folded: the project was
+                # NOT read within it, and the answer says so instead of a report that is short.
+                return {'budget_exceeded':True,'project':path.name,'budget_seconds':budget_seconds}
+            # ``full`` (the cross-project roll-up): the whole report, which the caller merges
+            # before paging; otherwise one page of this project's report.
+            return agent_scores.filter_scores(report, lane=parsed['lane'], model=parsed['model'],
+                                              limit=parsed['limit'], offset=parsed['offset'],full=full)
     if action in ('work','wait','waiting'):
         summary_ids = None
         if action == 'work' and args[:1] == ['summary']:
@@ -1907,23 +2013,113 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
             from handoff import disposition as handoff_disposition
             return handoff_disposition(path,actor,payload,run)
         return handoff(path,actor,payload,run)
+    if action=='scores':
+        import agent_scores
+        from lifecycle import read_event_rows, host_snapshot
+        rows=host_snapshot(read_event_rows(run), run=run, project=path)
+        if scores_sub=='assess':
+            score_owners=lazy_owners(owners)
+            std_ctx=standards_context or {}
+            extra_same_party=std_ctx.get('score_same_party_with_actor') or std_ctx.get('same_party_with_actor')
+            from review_workflow import same_party as _rw_same_party
+            def _independent_pair(left, right):
+                if _rw_same_party(left, right, score_owners()):
+                    return False
+                if callable(extra_same_party) and extra_same_party(right):
+                    return False
+                return True
+            # The registry is read by _independent_pair when the same-party check runs, and not
+            # before: execute_assessment never reads ``owners`` when ``independent_check`` is
+            # given, and its earlier refusals (a malformed payload, the assessor scoring their own
+            # work) need none (kittrial-5bb.650.4 r10, review item assess-still-eager).
+            return agent_scores.execute_assessment(
+                rows, task, actor, payload, run, independent_check=_independent_pair, owners=None)
+        # A void by a caller who is not the assessor is written only when the LIVE caller holds
+        # ``coordinate`` (Slice 1 r5 review, item 1): the host's operators, and the actor the
+        # endpoint decided the request's descriptor may stand as (``coordinate_holder``: the
+        # account of a session, the agent of a granted agent's credential). Nobody else's
+        # standing is lent to the write, and the actor the request names is credited for
+        # nothing: an owner's worker credential, whose actor reads as the owner's, voids by
+        # nobody's standing. What the fold honours is decided per record at read.
+        write_set={name for name in (operators or ()) if isinstance(name,str) and name}
+        if coordinate_holder:
+            write_set.add(coordinate_holder)
+        return agent_scores.execute_void(rows, task, actor, payload, run, coordinators=write_set)
     from lifecycle import read_event_rows
     rows=read_event_rows(run)
     from lifecycle import host_snapshot
     rows=host_snapshot(rows, run=run, project=path)
+    import agent_scores
     import review_standards
-    cleaned_payload,std_extracted=review_standards.strip_standards_fields(payload)
+    payload_no_score,_=agent_scores.strip_score_fields(payload)
+    cleaned_payload,std_extracted=review_standards.strip_standards_fields(payload_no_score)
     # kittrial-5bb.680 (G2): missing/None ci_gate fails closed on approve; never means 'off'.
     if cleaned_payload.get('operation')=='approve' and ci_gate is None:
         raise ValueError('approve refused: project CI gate configuration was not supplied; a missing gate fails closed')
     std_store=review_standards.HostStandardsStore(path,path.name,shared_loader=review_standards.host_shared_loader_for(path))
     reg_status,_,_=std_store.inspect_register_raw()
+    op=cleaned_payload.get('operation')
+    matches=[row for row in rows if row.get('id')==task and row.get('issue_type')!='event']
+    issue_row=matches[0] if len(matches)==1 else None
+    # The owners are read when a score's same-party check first needs them, not here (lazy_owners).
+    score_owners=lazy_owners(owners)
+    std_ctx=standards_context or {}
+    extra_score_same_party=std_ctx.get('score_same_party_with_actor') or std_ctx.get('same_party_with_actor')
+    from review_workflow import same_party as _rw_same_party_score
+    def _score_independent(left, right):
+        if _rw_same_party_score(left, right, score_owners()):
+            return False
+        if callable(extra_score_same_party) and extra_score_same_party(right):
+            return False
+        return True
+    has_piggyback=(any(k in payload and payload[k] is not None for k in agent_scores.SCORE_TOP_FIELDS)
+                   or (isinstance(payload.get('items'), list)
+                       and any(isinstance(i, dict) and i.get(agent_scores.CLAIM_TAG) not in (None, False)
+                               for i in payload['items'])))
+    piggyback_assess=None
+    if has_piggyback:
+        if op not in ('request-changes', 'approve', 'recommend'):
+            raise ValueError('Score assessment fields are only supported on request-changes, approve, and recommend')
+        cid=cleaned_payload.get('contribution')
+        subject_author=None
+        if issue_row is not None and isinstance(cid, str):
+            for comment in issue_row.get('comments') or ():
+                if isinstance(comment, dict) and str(comment.get('id'))==cid:
+                    subject_author=str(comment.get('author') or '')
+                    break
+        if subject_author:
+            piggyback_assess=agent_scores.piggyback_assessment_payload(
+                payload, task, cid, subject_author, cleaned_payload.get('operation_id'),
+                assessor_model=std_extracted.get('declared_model'))
+            if piggyback_assess is not None and not _score_independent(actor, subject_author):
+                raise ValueError('Score assessment refused: %s and %s are the same party; nothing was written.'
+                                 % (actor, subject_author))
+    if reg_status=='none' and std_extracted.get('declared_model') is not None and op in agent_scores.REVIEW_OPERATIONS:
+        agent_scores.review_model_payload(
+            task, 'pending-comment', op, std_extracted['declared_model'],
+            cleaned_payload.get('operation_id') or 'pending-op',
+            declared_tool=std_extracted.get('declared_tool'))
+    def _emit_score_siblings(res):
+        if not isinstance(res, dict):
+            return res
+        if (reg_status=='none' and std_extracted.get('declared_model') is not None
+                and op in agent_scores.REVIEW_OPERATIONS and res.get('comment_id')):
+            rm_payload=agent_scores.review_model_payload(
+                task, str(res['comment_id']), op, std_extracted['declared_model'],
+                cleaned_payload.get('operation_id'),
+                declared_tool=std_extracted.get('declared_tool'))
+            res['review_model']=agent_scores.execute_review_model(rows, task, actor, rm_payload, run)
+        if piggyback_assess is not None:
+            res['score_assessment']=agent_scores.execute_assessment(
+                rows, task, actor, piggyback_assess, run,
+                independent_check=_score_independent, owners=score_owners())
+        return res
     if reg_status=='none':
         if cleaned_payload.get('operation')=='recommend':
             # A reviewer's recommendation (kittrial-5bb.115) is a record beside the review
             # chain: it has its own writer and never passes through the chain's.
             from review_recommendations import execute as recommend
-            return recommend(rows,task,actor,cleaned_payload,run,operators=operators,journal=path)
+            return _emit_score_siblings(recommend(rows,task,actor,cleaned_payload,run,operators=operators,journal=path))
         from review_workflow import execute as review
         result=review(rows,task,actor,cleaned_payload,run, operators=operators, journal=path,
                       review_writes=review_writes, independent_approval=independent_approval,
@@ -1935,7 +2131,7 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
         if cleaned_payload.get('operation')=='request-changes':
             # Retry repairs a label update interrupted after the durable review comment.
             run(['update',task,'--remove-label','review-ready','--json'])
-        return result
+        return _emit_score_siblings(result)
 
     if reg_status=='active':
         std_store.reconcile_or_clean_staged(rows)
@@ -2007,7 +2203,7 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
             if chk_st=='ok' and isinstance(chk_bundle,dict) and chk_bundle.get('status')=='staged':
                 committed_rec=dict(chk_bundle,status='committed',recommendation_id=rec_res['comment_id'])
                 std_store.commit_recommendation(cleaned_payload['operation_id'],rec_res['comment_id'],committed_rec)
-        return rec_res
+        return _emit_score_siblings(rec_res)
 
     if op=='contribute':
         if reg_status=='active':
@@ -2028,7 +2224,7 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
             review_standards.record_contribution_pin(
                 std_store,result['comment_id'],cleaned_payload['commit'],
                 declared_tool=tool,declared_model=model)
-        return result
+        return _emit_score_siblings(result)
 
     if op=='request-changes':
         if issue_row is not None and reg_status=='active':
@@ -2080,7 +2276,7 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                       verifiers=verifiers, identity_names=identity_names,
                       move_coordinator=comment_authority, ci_gate=ci_gate)
         run(['update',task,'--remove-label','review-ready','--json'])
-        return result
+        return _emit_score_siblings(result)
 
     if op=='approve' and issue_row is not None:
         rstate=rw_project(issue_row,operators,path)
@@ -2168,7 +2364,7 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                     existing_so=dict(existing_so,status='committed',approval_comment_id=result.get('comment_id'))
                     std_store.commit_signoff(cid_done,op_id,existing_so)
                 result['sign_off']=existing_so
-        return result
+        return _emit_score_siblings(result)
 
     result=review(rows,task,actor,cleaned_payload,run, operators=operators, journal=path,
                   review_writes=review_writes, independent_approval=independent_approval,
@@ -2180,4 +2376,4 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
     if op=='request-changes':
         # Retry repairs a label update interrupted after the durable review comment.
         run(['update',task,'--remove-label','review-ready','--json'])
-    return result
+    return _emit_score_siblings(result)

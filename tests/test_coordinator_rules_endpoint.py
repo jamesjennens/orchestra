@@ -372,6 +372,37 @@ class CoordinatorRulesEndpointTests(RulesHelpers, unittest.TestCase):
             self.approve(other, 'w4', second_id)
         self.assertIn('coordinator-rules off --rule coordinator_writes', str(caught.exception))
 
+    def test_a_scored_review_needs_the_registry_and_an_unscored_one_does_not(self):
+        # kittrial-5bb.650.4 r9 (review item eager-owners-regression): the owners behind a
+        # score's same-party check are read when that check runs, and only then. With
+        # coordinator_writes on and the registry damaged, a review that carries no score is
+        # written (the test above); one that carries a score is refused whole, naming the
+        # rule, with nothing written; and once the registry reads again the same scored
+        # review is written with its assessment.
+        self.deployment(coordinator_writes=True)
+        task = self.task('scored review ' + uuid.uuid4().hex[:8], assignee='w1')
+        (self.project / '.sessions.json').write_text('{ this is not JSON', encoding='utf-8')
+        made = self.contribute(task, 'w1')
+        contribution = json.loads(made['stdout'])['comment_id']
+        scored = {
+            'schema_version': 1, 'operation': 'approve', 'operation_id': 'a-' + secrets.token_hex(8),
+            'task': task, 'previous': contribution, 'contribution': contribution,
+            'summary': 'Reviewed and approved', 'claims_held': 3}
+        before = self.rows()
+        with self.assertRaises(ValueError) as caught:
+            self.post_review(task, 'ops', scored)
+        from review_workflow import CoordinatorRuleRefusal
+        self.assertIsInstance(caught.exception, CoordinatorRuleRefusal)
+        self.assertIn('coordinator_writes', str(caught.exception))
+        self.assertIn('registry cannot be read', str(caught.exception))
+        self.assertEqual(self.rows(), before)
+        (self.project / '.sessions.json').write_text(
+            json.dumps({'schema_version': 1, 'records': {}}), encoding='utf-8')
+        allowed = self.post_review(task, 'ops', scored)
+        self.assertEqual(allowed['returncode'], 0, allowed['stderr'])
+        self.assertEqual(json.loads(allowed['stdout'])['review_state'], 'awaiting-integration')
+        self.assertIn('score_assessment', json.loads(allowed['stdout']))
+
 
 @unittest.skipIf(fixture.endpoint is None, 'endpoint imports fcntl (POSIX-only)')
 @unittest.skipIf(fixture.BD is None, 'no real bd binary (set ORCHESTRA_BD_BIN or put bd on PATH)')

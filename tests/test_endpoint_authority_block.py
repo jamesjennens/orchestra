@@ -315,6 +315,7 @@ class BlockMatchesRequestTests(EndpointHarness):
              'checkpoints.write', 'briefing'),
             ('lanes', lambda: self.payload_request('work', ['lanes']), 'read', 'work'),
             ('task summary', lambda: self.payload_request('work', ['summary', TASK]), 'read', 'work'),
+            ('agent scores', lambda: self.payload_request('scores', ['--days', '30']), 'read', 'work'),
             ('claim', lambda: self.payload_request('bd', ['update', TASK, '--claim', '--json']), 'tasks.write', None),
             ('task create', lambda: self.payload_request('bd', ['create', 'A title', '--json']), 'tasks.write', None),
             ('task comment', lambda: self.payload_request('bd', ['comments', 'add', TASK, 'Literal contributor remark']), 'tasks.write', None),
@@ -485,6 +486,45 @@ class BlockMatchesRequestTests(EndpointHarness):
         self.assertEqual(1, len(writes))
         self.assertEqual(CONTRIBUTOR, writes[0][0])
         self.assertEqual('Literal contributor remark', self.tracker.row['comments'][-1]['text'])
+
+    def test_a_score_write_takes_any_one_of_its_three_standings_and_the_read_takes_the_read_alone(self):
+        # A score assessment or void is sent under whichever of the three standings the caller
+        # holds (``ApiHandler._project_score_write_capability``): the table names all three, as
+        # alternatives, for the two write forms, and the read for every other form of ``scores``.
+        # On r4 it named the read alone, so the endpoint refused every score write the service
+        # sent, whatever descriptor it carried.
+        body = {'schema_version': 1, 'operation': 'void-claim-check', 'operation_id': 'op', 'task': TASK,
+                'target_comment_id': 'comment-2', 'reason': 'checked again'}
+        wanted = http_authority.AnyOf((http_authority.CAP_REVIEWS, http_authority.CAP_COORDINATE,
+                                       http_authority.CAP_APPROVE))
+        self.assertEqual('any of coordinate, reviews.approve, reviews.write', str(wanted))
+        for operation in ('assess', 'void'):
+            with self.subTest(operation=operation):
+                needed = http_authority.required_capability(self.payload_request('scores', [operation, TASK], body))
+                self.assertEqual(wanted, needed)
+                for claimed in sorted(wanted):
+                    with self.subTest(claimed=claimed):
+                        del self.reached[:]
+                        done = self.web(self.payload_request('scores', [operation, TASK], body),
+                                        session_block(OWNER, claimed))
+                        self.assertEqual(0, done.get('returncode'), done)
+                        self.assertEqual(['work'], self.reached)
+                refused = self.web(self.payload_request('scores', [operation, TASK], body), session_block(OWNER, 'read'))
+                self.assertEqual((126, 403), (refused.get('returncode'), refused.get('authority_status')), refused)
+                self.assertEqual(self.WRONG_CAPABILITY % wanted + '; nothing was changed\n', refused['stderr'])
+        for args in (['--days', '30'], ['--limit', '5'], ['--json'], ['--lane', 'agent_x']):
+            with self.subTest(args=args):
+                self.assertEqual('read', http_authority.required_capability(self.payload_request('scores', args)))
+        for claimed in sorted(set(OWNER_HOLDS) - {'read'}):
+            with self.subTest(read_block=claimed):
+                refused = self.web(self.payload_request('scores', ['--days', '30']), session_block(OWNER, claimed))
+                self.assertEqual(self.WRONG_CAPABILITY % 'read' + '; nothing was changed\n', refused['stderr'])
+        # A `scores` request the table cannot judge is in no entry: no subcommand list, a bare
+        # token in its place, a non-string token.
+        for args in ([], 'days', [None]):
+            with self.subTest(args=args):
+                self.assertIsNone(http_authority.required_capability({'project': PROJECT, 'action': 'scores',
+                                                                      'args': args}))
 
 if __name__ == '__main__':
     unittest.main()
