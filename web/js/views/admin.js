@@ -142,30 +142,10 @@ export async function users(ctx) {
   filter.addEventListener('input', draw);
   load();
 
-  const form = h('form', { class: 'form', novalidate: true },
-    h('div', { class: 'form-row' },
-      field({ id: 'u-username', label: 'Username', hint: 'Lowercase letters, digits, dot, dash or underscore.', required: true }),
-      field({ id: 'u-name', label: 'Display name', hint: 'How colleagues will see them.' })),
-    h('p', { class: 'small muted' }, 'New accounts have no password. After creating one, issue a reset code so they can set their own.'),
-    h('div', null, h('button', { type: 'submit', class: 'primary' }, 'Create account')));
-  form.addEventListener('submit', async (event) => {
-    event.preventDefault();
-    const v = formValues(form);
-    const username = v['u-username'].trim().toLowerCase();
-    if (!/^[a-z0-9][a-z0-9._-]{1,63}$/.test(username)) return setFieldError(form, 'u-username', 'Use 2–64 characters: letters, digits, dot, dash or underscore.');
-    setFieldError(form, 'u-username', '');
-    const created = await act(form.querySelector('button'), () => ctx.api.createAccount(username, v['u-name'].trim() || username), {
-      success: 'Account created',
-      onError: (e) => { if (e.status === 409 || e.status === 422) { setFieldError(form, 'u-username', e.message); return true; } return false; },
-    }).catch(() => null);
-    if (created) { form.reset(); load(); }
-  });
-
   return h('div', { class: 'stack' },
-    pageHead({ title: 'People & access', lede: 'Create accounts, reset passwords and disable access. Project membership is managed in each project’s settings.' }),
+    pageHead({ title: 'People & access', lede: ['Reset passwords, disable access and manage account grants. Create new accounts on ', h('a', { href: ctx.href('/people') }, 'People'), '; project membership is managed in each project’s People section.'] }),
     h('div', { class: 'toolbar' }, filter),
     host,
-    h('section', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', { class: 'small' }, 'New account')), h('div', { class: 'panel-body' }, form)),
     h('section', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', { class: 'small' }, 'Who may create projects')), grants),
     agentCredentialPolicyPanel(ctx));
 }

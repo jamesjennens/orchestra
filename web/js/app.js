@@ -11,6 +11,7 @@ import * as admin from './views/admin.js';
 import * as reqs from './views/requirements.js';
 import * as records from './views/records.js';
 import * as agents from './views/agents.js';
+import * as peopleView from './views/people.js';
 import * as setup from './views/setup.js';
 import * as handover from './views/handover.js';
 import * as notes from './views/notes.js';
@@ -28,7 +29,7 @@ import * as waitingView from './views/waiting.js';
 
 // Route name -> view. Patterns live in routes.js (shared ID pattern, testable).
 const VIEWS = {
-  home: work.home, welcome: work.welcome, projects: work.directory, agents: agents.list, agentSetup: agents.setupWizardPage,
+  home: work.home, welcome: work.welcome, projects: work.directory, peopleTab: peopleView.list, agents: agents.list, agentSetup: agents.setupWizardPage,
   project: project.overview, reviews: project.reviews, standards: standards.page, releases: releases.page, feedback: project.feedback, people: project.people, projectAgents: project.projectAgents, settings: project.settings, setup: setup.page, handover: handover.page, notes: notes.page, program: program.page, how: how.page,
   newTask: task.create, task: task.detail,
   lanes: project.lanesPage,
@@ -260,6 +261,7 @@ export async function start(root, options = {}) {
         h('a', { class: 'brand', href: ctx.href('/') }, brandMark(), h('span', null, 'Orchestra')),
         h('div', { class: 'rail-section' },
           link('/', 'My work'),
+          link('/people', 'People'),
           link('/agents', 'Agents'),
           link('/projects', 'All projects')),
         h('div', { class: 'rail-section' },
