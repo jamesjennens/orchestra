@@ -226,17 +226,24 @@ class M4Pins(R3Case):
     def test_z1_a_held_rebuild_keeps_the_coverage_rule(self):
         since = self.worker_since()
         real = http_service.ApiHandler._agent_project_tasks
-        calls = []
+        real_finalize = http_service.ApiHandler._finalize_wait
+        final, calls = threading.Event(), []
 
         def reads(handler, project_id, many=False):
-            calls.append(project_id)
-            if len(calls) == 1:
+            if not final.is_set():
                 return real(handler, project_id, many)
+            calls.append(project_id)          # the rebuild's read: incomplete, and the owner read cannot settle it
             return {'tasks': [], 'complete': False, 'queue': {}}
+
+        def finalize(handler, ctx, status, response):
+            final.set()
+            handler._wait_scope_at_read = ('changed',)
+            return real_finalize(handler, ctx, status, response)
         with mock.patch.object(http_service.ApiHandler, '_agent_project_tasks', reads), \
-                self.owner_read(complete=False), self.churn():
+                mock.patch.object(http_service.ApiHandler, '_finalize_wait', finalize), \
+                self.owner_read(complete=False):
             status, retry, body = raw(self.port, WORKER + '?timeout=1&since=' + since, self.agent)
-        self.assertGreaterEqual(len(calls), 2, 'the final validation never rebuilt the held answer')
+        self.assertTrue(calls, 'the final validation never rebuilt the held answer')
         self.assertEqual((503, '5'), (status, retry), body)
 
     def test_z2_losing_the_last_project_leaks_nothing_of_the_earlier_pass(self):
@@ -337,7 +344,7 @@ class S1ClockAfterTheDecision(R3Case):
         real_hold = http_service.ApiHandler._worker_hold
         real_pass = http_service.ApiHandler._worker_pass
         real_authority = self.service.agent_wait_authority
-        starts, sleeps = [], []
+        starts, sleeps, decisions = [], [], []
 
         def hold(handler, *args, **kwargs):
             clock.enter()
@@ -361,6 +368,7 @@ class S1ClockAfterTheDecision(R3Case):
 
         def authority(principal):
             if getattr(clock.local, 'virtual', False):
+                decisions.append(clock.now)
                 clock.advance(decision)
             return real_authority(principal)
         since = self.worker_since()
@@ -372,11 +380,13 @@ class S1ClockAfterTheDecision(R3Case):
                 mock.patch.object(http_service.ApiHandler, 'WAIT_INTERVAL', interval):
             answer = self.worker('timeout=%d&since=%s' % (timeout, since))
         self.assertEqual(200, answer.status, answer.data)
+        self.decisions = decisions
         return starts, sleeps, answer.data
 
     def test_a_sleep_that_overshoots_the_deadline_starts_no_scan(self):
         starts, sleeps, data = self.schedule(10, overshoot=5.0)
         self.assertEqual((1, 1), (len(starts), len(sleeps)), starts)
+        self.assertEqual([], self.decisions, 'a renewed decision after the deadline had passed')
         self.assertIs(True, data['wait']['timed_out'])
 
     def test_a_renewed_decision_past_the_deadline_starts_no_scan(self):
@@ -434,8 +444,11 @@ class S2T1fBarrier(handoff.HandoffCase):
                 principals[role] = self.svc.authenticate(self.agent, private_activity=private)
             finally:
                 local.role = None
+        # The ordinary use is not written on its own reply (as when the store is busy), so both uses meet in ONE fold,
+        # where the order of their locks must not decide.
         with mock.patch.object(self.svc, '_expiry_now', expiry), \
-                mock.patch.object(self.svc.store, 'refresh_authority', refresh):
+                mock.patch.object(self.svc.store, 'refresh_authority', refresh), \
+                mock.patch.object(self.svc, '_flush_activity', lambda *args, **kwargs: None):
             thread = threading.Thread(target=run, args=('one', one_private), daemon=True)
             thread.start()
             self.assertTrue(sampled.wait(10))
@@ -446,6 +459,7 @@ class S2T1fBarrier(handoff.HandoffCase):
         self.assertEqual(['two', 'one'], locked)          # the later moment took the lock first: the lower seq
         private = principals['one' if one_private else 'two']
         self.assertEqual(moments['one' if one_private else 'two'], private._private_activity[0].moment)
+        self.assertIn(('credential', self.credential_id), self.svc._pending_activity)
         self.assertTrue(self.accept(private))
         self.fold()
         self.assertEqual(self.base_moment + 2000, self.last_used())
