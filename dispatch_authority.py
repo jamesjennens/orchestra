@@ -618,6 +618,15 @@ def approve_operator_allowed(
         if not allow_unscoped_host or os.environ.get(VIA_SSH_ENV):
             return False
         princ = Principal(route='host', kind='host', verified_id=actor, actor=actor, verified=bool(actor))
+    if has_operator_standing(
+        princ,
+        target_project=target_project,
+        operators=operators,
+        web_operators=dctx.get('web_operators') if isinstance(dctx, dict) else None,
+        owners=None,
+        authority_state=dctx.get('authority_state') if isinstance(dctx, dict) else None,
+    ):
+        return True
     owners_resolved = owners
     if callable(owners_resolved):
         from review_workflow import owner_map
@@ -1637,15 +1646,25 @@ class AuthorityDecision:
         )
 
     def approve_operator_allowed(self, actor, *, owners=None, allow_unscoped_host=False):
-        eff_owners = owners if owners is not None else self.owners
-        if callable(eff_owners):
-            from review_workflow import owner_map
-            eff_owners = owner_map(eff_owners)
         princ = self.principal
         if princ is None:
             if not allow_unscoped_host or os.environ.get(VIA_SSH_ENV):
                 return False
             princ = Principal(route='host', kind='host', verified_id=actor, actor=actor, verified=bool(actor))
+        # Listed operators / web operators / superusers do not need `.sessions.json` to be readable.
+        if has_operator_standing(
+            princ,
+            target_project=self.area_project,
+            operators=self.operators,
+            web_operators=self.web_operators,
+            owners=None,
+            authority_state=self.authority_state,
+        ):
+            return True
+        eff_owners = owners if owners is not None else self.owners
+        if callable(eff_owners):
+            from review_workflow import owner_map
+            eff_owners = owner_map(eff_owners)
         return has_operator_standing(
             princ,
             target_project=self.area_project,

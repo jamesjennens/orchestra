@@ -930,7 +930,7 @@ def _is_label_like_token(token):
     return False
 
 
-def bd_label_writes(args, attachments=None, *, strict_unknown=True):
+def bd_label_writes(args, attachments=None, *, strict_unknown=True, strict_csv=True):
     """ONE pflag-faithful bd label-write parser (A3 / B2 / D04).
 
     Shared by sticky-security latch detection, reserved_label_in_args, _guard_reserved_labels,
@@ -950,14 +950,20 @@ def bd_label_writes(args, attachments=None, *, strict_unknown=True):
     flags, _, unknown = _bd_scan(expanded, command)
     if unknown:
         if strict_unknown or any(_is_label_like_token(tok) for tok in unknown):
-            raise ValueError('Refusing bd %s: unresolvable or malformed label-affecting flag(s): %s'
+            raise ValueError('Refusing bd %s: unrecognized flag %s (label-affecting flag cannot be resolved; no native write)'
                              % (command, ', '.join(str(u) for u in unknown)))
     writes = []
     for name, value in flags:
         if name in label_flags:
             if value is None:
                 raise ValueError('Refusing bd %s: incomplete label flag %s cannot be checked' % (command, name))
-            writes.append((name, parse_pflag_labels(value)))
+            try:
+                parsed = parse_pflag_labels(value)
+            except ValueError:
+                if strict_csv:
+                    raise
+                parsed = [p.strip() for p in re.split(r'[,\r\n]+', value)]
+            writes.append((name, parsed))
     return writes
 
 
@@ -1172,7 +1178,7 @@ def reserved_label_in_args(args, attachments=None):
     """First reserved-namespace label written by a create/update label flag (uses bd_label_writes)."""
     if not isinstance(args, list):
         return None
-    for _, labels_list in bd_label_writes(args, attachments=attachments, strict_unknown=False):
+    for _, labels_list in bd_label_writes(args, attachments=attachments, strict_unknown=False, strict_csv=False):
         for part in labels_list:
             label = reserved_label(part)
             if label is not None:

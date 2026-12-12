@@ -2367,9 +2367,9 @@ class InProcessBackend:
                     area_board=approve_decision.evidence.area_board,
                     program_board=approve_decision.evidence.program_board,
                     native_labels=self._dispatch_task_labels(project_id, task['id']),
-                    contribution_id=current[-1]['id'],
-                    commit=current[-1]['commit'],
-                    builder_actor=current[-1]['actor'],
+                    contribution_id=current[-1].get('id'),
+                    commit=current[-1].get('commit'),
+                    builder_actor=current[-1].get('actor'),
                     approver_actor=actor,
                     standing_recommendations=shared_standing_proj,
                     same_party_fn=lambda l, r: (
