@@ -42,15 +42,8 @@ export function peopleFilterQuery(f, { remembered = null } = {}) {
   return params;
 }
 
-export function selectProjectsForPeople(projects, preferredPid = null) {
+export function selectProjectsForPeople(projects) {
   const list = Array.isArray(projects) ? projects.slice() : [];
-  if (preferredPid && preferredPid !== ALL) {
-    const idx = list.findIndex((p) => p && p.id === preferredPid);
-    if (idx > 0) {
-      const [chosen] = list.splice(idx, 1);
-      list.unshift(chosen);
-    }
-  }
   const selected = list.slice(0, MAX_PEOPLE_PROJECTS);
   return {
     selected,
@@ -314,23 +307,43 @@ export async function list(ctx) {
   if (typeof ctx.onLeave === 'function') ctx.onLeave(abortCurrentLoad);
 
   const remembered = typeof ctx.rememberedProject === 'function' ? ctx.rememberedProject() : null;
-  const projects = Array.isArray(ctx.projects) ? ctx.projects : [];
+  let projects = Array.isArray(ctx.projects) ? ctx.projects : [];
   const projectById = (pid) => projects.find((p) => p.id === pid) || null;
   const projectName = (pid) => (projectById(pid) || {}).name || pid;
 
   let f = readPeopleFilters(ctx.query, { remembered, held: projects.map((p) => p.id) });
+  const initialSelection = selectProjectsForPeople(projects);
   let state = {
     loaded: false,
     accountsLoaded: !su,
     completedCount: 0,
     pendingProjectIds: new Set(),
+    loadedProjectIds: new Set(initialSelection.selected.map((p) => p.id)),
     error: null,
     people: [],
-    truncated: false,
-    totalProjects: projects.length,
+    truncated: initialSelection.truncated,
+    totalProjects: initialSelection.totalProjects,
     pagedProjects: [],
     failedProjects: [],
   };
+
+  async function retryProjects() {
+    if (!isCurrent()) return;
+    if (typeof ctx.refreshProjects === 'function') await ctx.refreshProjects();
+    if (!isCurrent()) return;
+    if (ctx.projectsRead !== false) {
+      const beforeToken = typeof ctx.currentView === 'function' ? ctx.currentView() : null;
+      if (typeof ctx.render === 'function') {
+        ctx.render();
+        if (beforeToken !== null && typeof ctx.currentView === 'function' && ctx.currentView() !== beforeToken) return;
+      }
+      projects = Array.isArray(ctx.projects) ? ctx.projects : [];
+      buildFilters();
+      load();
+      return;
+    }
+    draw();
+  }
 
   const showingHost = h('div');
   const noticesHost = h('div', { class: 'stack' });
@@ -369,7 +382,8 @@ export async function list(ctx) {
   function buildFilters() {
     const projSelect = h('select', { 'aria-label': 'Filter by project', 'data-people-filter': 'project', onchange: (e) => setFilters({ project: e.target.value }) },
       h('option', { value: ALL, selected: f.project === ALL ? true : null }, 'All projects'),
-      projects.map((p) => h('option', { value: p.id, selected: f.project === p.id ? true : null }, p.name || p.id)));
+      projects.map((p, idx) => h('option', { value: p.id, selected: f.project === p.id ? true : null },
+        idx >= MAX_PEOPLE_PROJECTS ? `${p.name || p.id} (not loaded here)` : (p.name || p.id))));
     const roleSelect = h('select', { 'aria-label': 'Filter by role', 'data-people-filter': 'role', onchange: (e) => setFilters({ role: e.target.value }) },
       h('option', { value: ANY, selected: f.role === ANY ? true : null }, 'Any'),
       ROLE_NAMES.map(([r, label]) => h('option', { value: r, selected: f.role === r ? true : null }, label)));
@@ -408,6 +422,11 @@ export async function list(ctx) {
 
   function renderNotices() {
     const nodes = [];
+    if (su && ctx.projectsRead === false) {
+      nodes.push(h('div', { class: 'banner crit', role: 'alert', 'data-people-projects-error': 'true' },
+        h('span', null, 'Could not load the project list. Project memberships are not shown. '),
+        h('button', { type: 'button', 'data-action': 'retry-projects', onclick: retryProjects }, 'Try again')));
+    }
     if (state.truncated) {
       nodes.push(h('div', { class: 'banner info', role: 'status', 'data-people-truncated': 'true' },
         `Showing people from the first ${MAX_PEOPLE_PROJECTS} of ${state.totalProjects} projects. Open a project’s People page to see members of a project not listed here.`));
@@ -448,10 +467,35 @@ export async function list(ctx) {
     if (!isCurrent()) return;
     renderShowing();
     renderNotices();
+    if (!su && ctx.projectsRead === false) {
+      countHost.replaceChildren();
+      tableHost.removeAttribute('aria-busy');
+      tableHost.replaceChildren(
+        h('div', { class: 'panel-body' },
+          h('div', { class: 'state error', role: 'alert', 'data-state': 'error', 'data-people-projects-error': 'true' },
+            h('div', { class: 'state-text' },
+              h('strong', null, 'Could not load the project list'),
+              h('p', null, 'The project list could not be read, so people in your projects cannot be loaded yet.')),
+            h('div', { class: 'state-act' },
+              h('button', { type: 'button', 'data-action': 'retry-projects', onclick: retryProjects }, 'Try again')))));
+      return;
+    }
     if (state.error) {
       countHost.replaceChildren();
       tableHost.removeAttribute('aria-busy');
       tableHost.replaceChildren(h('div', { class: 'panel-body' }, errorState(state.error, load)));
+      return;
+    }
+    if (ctx.projectsRead !== false && f.project !== ALL && projectById(f.project) && !state.loadedProjectIds.has(f.project)) {
+      countHost.replaceChildren();
+      tableHost.removeAttribute('aria-busy');
+      const name = projectName(f.project);
+      tableHost.replaceChildren(
+        h('div', { class: 'panel-body', 'data-people-unread': 'true' },
+          empty(
+            `${name} was not loaded here`,
+            `This page loaded the first ${MAX_PEOPLE_PROJECTS} of ${state.totalProjects} projects, so ${name} was not read.`,
+            h('a', { class: 'btn primary', href: ctx.href(`/p/${f.project}/people`), 'data-unread-project-link': f.project }, `Open ${name}’s People page`))));
       return;
     }
     const targetPending = f.project !== ALL && state.pendingProjectIds.has(f.project);
@@ -499,7 +543,8 @@ export async function list(ctx) {
     pool.replaceController(ctrl);
     const isLoadCurrent = () => isCurrent() && loadSeq === myLoad;
 
-    const { selected, truncated, totalProjects } = selectProjectsForPeople(projects, f.project);
+    const { selected, truncated, totalProjects } = selectProjectsForPeople(projects);
+    const loadedProjectIds = new Set(selected.map((p) => p.id));
     const pendingProjectIds = new Set(selected.map((p) => p.id));
     let accounts = [];
     const memberResults = new Array(selected.length);
@@ -512,6 +557,7 @@ export async function list(ctx) {
       accountsLoaded: !su,
       completedCount: 0,
       pendingProjectIds,
+      loadedProjectIds,
       error: null,
       people: [],
       truncated,
@@ -519,6 +565,12 @@ export async function list(ctx) {
       pagedProjects,
       failedProjects,
     };
+
+    if (!su && ctx.projectsRead === false) {
+      state.loaded = true;
+      draw();
+      return;
+    }
 
     const publish = () => {
       if (!isLoadCurrent()) return;
@@ -528,6 +580,7 @@ export async function list(ctx) {
         accountsLoaded: state.accountsLoaded,
         completedCount,
         pendingProjectIds,
+        loadedProjectIds,
         error: null,
         people,
         truncated,
@@ -552,6 +605,7 @@ export async function list(ctx) {
           accountsLoaded: false,
           completedCount: 0,
           pendingProjectIds: new Set(),
+          loadedProjectIds,
           error,
           people: [],
           truncated,
