@@ -6584,10 +6584,13 @@ class EndpointBackend:
         for row in page.get('items') or []:
             if not isinstance(row, dict):
                 continue
+            # rc-207r3 m2: the review state and count as the project converter reads them, so one canonical row
+            # fingerprints alike whichever read carried it.
+            state, pending = self._wait_row_facts(row)
             converted = dict({'id': row.get('task'), 'title': row.get('title'), 'status': row.get('status'),
-                              'assignee': row.get('owner'), 'review_state': row.get('review_state'),
+                              'assignee': row.get('owner'), 'review_state': state,
                               'contribution_id': row.get('contribution_id'),
-                              'pending_review_items': row.get('pending_review_items')},
+                              'pending_review_items': pending},
                              **self._attention_fields(row))
             # r3 (M1d): the move fields _queue_item_from_row keeps, so move_decision reads the same row facts.
             if isinstance(row.get('claimable'), bool):
@@ -6654,6 +6657,12 @@ class EndpointBackend:
     def agent_snapshot(self,project_id):
         return self.review_queue(project_id,stop_if_over_bound=True)
 
+    @staticmethod
+    def _wait_row_facts(row):
+        """A `work` row's review state and open-item count, one normalization for every converter whose rows a wait
+        fingerprints (rc-207r3 m2): the project page's queue item and the owner read's row."""
+        return row.get('review_state') or 'none', row.get('pending_review_items') or 0
+
     def _queue_item_from_row(self, project_id, row, warnings):
         """One `work` row as the service's queue item (shared by the work path and the direct read), or None."""
         if not isinstance(row, dict):
@@ -6673,8 +6682,9 @@ class EndpointBackend:
         for warning in row_warnings:
             if warning not in warnings:
                 warnings.append(warning)
-        projected = queue_item(project_id, task, row.get('review_state'),
-                          contribution, row.get('pending_review_items') or 0,
+        state, pending = self._wait_row_facts(row)
+        projected = queue_item(project_id, task, state,
+                          contribution, pending,
                           integration=row.get('integration'),
                           integration_warnings=row_warnings,
                           attention=self._attention_fields(row),
@@ -12677,9 +12687,16 @@ class ApiHandler(BaseHTTPRequestHandler):
                                 raise self._worker_hold_unavailable('Part of a project could not be read')
                             # Not coordinating here, the agent's moves are its own rows and its named reviews
                             # (move_decision), both complete in the owner read, so they stand for the project.
+                            recovered = [row for row in (owner.get('own') or []) + (owner.get('named') or [])
+                                         if isinstance(row, dict)]
+                            # rc-207r3 m3: the two reads share no snapshot. A row the page shows this agent holding
+                            # that the owner read omits is a disagreement nothing here resolves, never a removal.
+                            known = {row.get('id') for row in recovered}
+                            if any(isinstance(task, dict) and task.get('id') not in known
+                                   and claim_limit.actor_holds(task.get('assignee'), actor) for task in tasks):
+                                raise self._worker_hold_unavailable('Part of a project could not be read')
                             partial = True
-                            tasks = [row for row in (owner.get('own') or []) + (owner.get('named') or [])
-                                     if isinstance(row, dict)]
+                            tasks = recovered
             project_rows = []
             project_move_rows = []
             for task in tasks:
@@ -12770,12 +12787,10 @@ class ApiHandler(BaseHTTPRequestHandler):
                 project_dir = None
             if project_dir is None:
                 continue
+            observed = dict(view, items=waiting.movement(project_move_rows), fingerprint=view['fingerprint'])
+            # rc-207r3 m1: the clock is read after the per-project projection, immediately before the observation.
             self._worker_budget_check(budget)
-            warnings.extend(wake_log.observe(
-                project_dir, actor, since,
-                dict(view, items=waiting.movement(project_move_rows),
-                     fingerprint=view['fingerprint']),
-                project_rows))
+            warnings.extend(wake_log.observe(project_dir, actor, since, observed, project_rows))
         if warnings:
             view['warnings'] = warnings
         if notes is None:
@@ -13370,7 +13385,14 @@ class ApiHandler(BaseHTTPRequestHandler):
             view['changed'] = since != view['fingerprint']
 
     def _owner_replies(self, principal):
-        return owner_todos.OwnerTodos(self.service).read_replies(principal, pointers=True)
+        replies = owner_todos.OwnerTodos(self.service).read_replies(principal, pointers=True)
+        # rc-207r3 s3: a wait pass answers only the replies of its own decision's note set N (scope[5]: the coordinate
+        # right and the account's own owner or coordinator role, the first NOTE_PROJECTS_MAX), the set final validation
+        # compares, so a reply it would no longer allow is never answered, past the note cap included.
+        scope = self._wait_scope_at_read
+        if scope is None:
+            return replies
+        return [reply for reply in replies if reply.get('project') in scope[5]]
 
     def _fold_owner_replies(self, view, principal, since, replies=None):
         import waiting
