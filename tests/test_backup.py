@@ -573,6 +573,98 @@ class BackupTests(unittest.TestCase):
         self.assertIn('backups/source.interviews.json', pre_err2.getvalue())
         self.assertIn('iv-pre-r4/interview.json', pre_err2.getvalue())
 
+    def test_r6_w1_backup_copy_preserves_interviews_crlf_bytes_and_private_mode(self):
+        import hashlib
+        import interview_store
+        (self.source / '.beads').mkdir(exist_ok=True)
+        (self.source / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
+        actor = {'id': 'usr_' + '1' * 16, 'name': 'Coordinator'}
+        interview_store.create(self.source, actor, 'CRLF desk', 'CRLF intro.')
+        with patch.object(admin, 'run_bd', return_value='native synced'), contextlib.redirect_stdout(io.StringIO()):
+            admin.backup_projects(self.root, ['source'])
+        canonical = self.root / 'backups' / 'source.interviews.json'
+        last_complete = admin.last_complete_interviews_path(self.root, 'source')
+        # Rewrite both source interviews files with CRLF bytes (as Windows text mode produces).
+        canonical_doc = json.loads(canonical.read_text(encoding='utf-8'))
+        crlf_canonical = (json.dumps(canonical_doc, ensure_ascii=False, sort_keys=True, indent=2)
+                          .replace('\n', '\r\n') + '\r\n').encode('utf-8')
+        crlf_last = (json.dumps(canonical_doc, ensure_ascii=False, sort_keys=True) + '\r\n').encode('utf-8')
+        self.assertIn(b'\r\n', crlf_canonical)
+        self.assertIn(b'\r\n', crlf_last)
+        canonical.write_bytes(crlf_canonical)
+        last_complete.write_bytes(crlf_last)
+        expected_canonical_sha = hashlib.sha256(crlf_canonical).hexdigest()
+        expected_last_sha = hashlib.sha256(crlf_last).hexdigest()
+        status_path = self.root / 'backups' / 'backup-status.json'
+        status_doc = json.loads(status_path.read_text(encoding='utf-8'))
+        status_doc['projects'][0]['interviews']['sha256'] = expected_canonical_sha
+        status_doc['projects'][0]['interviews']['last_complete']['sha256'] = expected_last_sha
+        status_path.write_text(json.dumps(status_doc, indent=2) + '\n', encoding='utf-8')
+        offbox_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(offbox_tmp.cleanup)
+        offbox = Path(offbox_tmp.name) / 'offmachine'
+        offbox.mkdir()
+        # Pre-seed permissive destination files on POSIX to prove replacement lands as 0600.
+        dest_canonical = offbox / 'source.interviews.json'
+        dest_last = offbox / 'source.interviews.last-complete.json'
+        dest_canonical.write_bytes(b'stale')
+        dest_last.write_bytes(b'stale')
+        if os.name != 'nt':
+            os.chmod(dest_canonical, 0o644)
+            os.chmod(dest_last, 0o644)
+        # Simulate Windows default text-mode newline translation on os.fdopen so this pin fails on
+        # Linux too if interviews staging ever reverts to text mode.
+        real_fdopen = os.fdopen
+
+        def windows_text_fdopen(fd, mode='r', *args, **kwargs):
+            if ('b' not in mode and ('w' in mode or 'a' in mode or '+' in mode)
+                    and len(args) < 4 and kwargs.get('newline') is None):
+                kwargs = dict(kwargs, newline='\r\n')
+            return real_fdopen(fd, mode, *args, **kwargs)
+
+        with patch.object(admin.os, 'fdopen', side_effect=windows_text_fdopen), \
+                contextlib.redirect_stdout(io.StringIO()):
+            admin.backup_copy(self.root, str(offbox))
+        self.assertEqual(crlf_canonical, dest_canonical.read_bytes())
+        self.assertEqual(crlf_last, dest_last.read_bytes())
+        if os.name != 'nt':
+            self.assertEqual(0o600, dest_canonical.stat().st_mode & 0o777)
+            self.assertEqual(0o600, dest_last.stat().st_mode & 0o777)
+        run_record = json.loads((offbox / admin.BACKUP_COPY_RUN_NAME).read_text(encoding='utf-8'))
+        gen = run_record['copied'][0]['generation']
+        self.assertEqual(expected_canonical_sha, gen['interviews_sha256'])
+        self.assertEqual(expected_last_sha, gen['interviews_last_complete_sha256'])
+
+    def test_r6_g3_corrupt_canonical_moves_onto_absent_last_complete_so_restore_refuses(self):
+        import interview_store
+        (self.source / '.beads').mkdir(exist_ok=True)
+        (self.source / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
+        actor = {'id': 'usr_' + '1' * 16, 'name': 'Coordinator'}
+        first = interview_store.create(self.source, actor, 'G3 desk', 'G3 intro.')
+        with patch.object(admin, 'run_bd', return_value='native synced'), contextlib.redirect_stdout(io.StringIO()):
+            admin.backup_projects(self.root, ['source'])
+        canonical = self.root / 'backups' / 'source.interviews.json'
+        last_complete = admin.last_complete_interviews_path(self.root, 'source')
+        # Remove last-complete so it is absent, corrupt canonical, then fail gen 2's interviews step.
+        last_complete.unlink()
+        canonical.write_bytes(b'{corrupt-canonical')
+        (self.source / '.interviews' / first['id'] / interview_store.RECORD).write_text('{broken', encoding='utf-8')
+        with patch.object(admin, 'run_bd', return_value='native synced'), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            admin.backup_projects(self.root, ['source'])
+        # Corrupt canonical must move onto absent last-complete rather than being unlinked,
+        # so restore fails closed ('refuse') instead of treating interviews as 'absent'.
+        self.assertFalse(canonical.exists())
+        self.assertTrue(last_complete.is_file() and not last_complete.is_symlink())
+        self.assertEqual(b'{corrupt-canonical', last_complete.read_bytes())
+        outcome, chosen, _data, problem = admin.interviews_backup_outcome(self.root, 'source')
+        self.assertEqual('refuse', outcome)
+        self.assertIsNone(chosen)
+        self.assertIn('backups/source.interviews.last-complete.json', problem)
+        with self.assertRaises(ValueError) as raised:
+            admin.restore_interviews(self.root, 'source', 'destination')
+        self.assertIn('--without-interviews', str(raised.exception))
+
     def test_onboarding_is_captured_in_backup_and_restored_as_text(self):
         (self.source/'ONBOARDING.md').write_text('Private project instructions 漢',encoding='utf-8')
         with patch.object(admin,'run_bd',return_value='synced'):

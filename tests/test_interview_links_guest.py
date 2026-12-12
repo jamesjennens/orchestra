@@ -1593,6 +1593,9 @@ class WritesTests(GuestCase):
         self.assertEqual(['pause'], [line['kind'] for line in self.lines(two)])
         self.assertIsNone(self.record(two)['bind_nonce_hash'])
         self.assertIsNone(self.record(two)['bind_nonce_until'])
+        saved_two = self.on_disk()['interview_links'][token_hash(two['token'])]
+        self.assertIsNone(saved_two['bind_nonce_hash'])
+        self.assertIsNone(saved_two['bind_nonce_until'])
         self.assertRefused(
             self.guest('POST', '/v1/interview/bind', self.bind_body(two, nonce=nonce2)),
             409, 'link_used')
