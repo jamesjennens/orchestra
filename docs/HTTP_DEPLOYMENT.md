@@ -109,7 +109,8 @@ Timing:
   read again after each sleep and after each renewed authority decision; either can end the hold
   without another pass.
 - Each pass has a 30 second read budget, checked before every read, before each project's empty-wake log
-  lookup and write, and again before the pass is accepted. A canonical (endpoint) read started inside it is given only the time that is left, and its
+  lookup, immediately before its write (after the rows it writes are prepared), and again before the pass
+  is accepted. A canonical (endpoint) read started inside it is given only the time that is left, and its
   process group is stopped when that runs out. A read inside the service process is not interrupted, so a
   pass can overrun its budget by that one read.
 - These end the hold with `503 unavailable` and `Retry-After: 5`, carrying no task data and never an
@@ -118,13 +119,19 @@ Timing:
   bounded snapshot that the owner-filtered read cannot settle. In a project where the agent holds the
   coordinator grant, an incomplete snapshot is never settled: a plan answer it owes on a task it does not
   hold is not in the owner-filtered read. Elsewhere an incomplete snapshot answers only an established
-  change, judged with notes and owner replies included. Read
+  change, judged with notes and owner replies included; a row the snapshot shows the agent holding that
+  the owner-filtered read leaves out is a disagreement the two reads cannot settle, also a 503. Read
   `/v1/agents/me/next`, or poll without `timeout`, instead.
 - A reply rebuilt at the final check (below) reads inside a wait place again, and all its rebuilds share
-  ONE further 30 second read budget. A reply therefore comes within the timeout plus two read budgets
-  (25 + 30 + 30 seconds) and the one read in the service process that each budget can overrun.
-- Give the client's own transport timeout a margin over that; 90 seconds is enough when the canonical
-  endpoint serves the reads.
+  ONE further 30 second read budget. The reads of a reply are therefore bounded by the timeout plus two
+  read budgets (25 + 30 + 30 seconds), plus the one read in the service process that each budget can
+  overrun.
+- That bound does NOT cover the service's own authority decisions: the final check's decision, and each
+  renewed one, take local time (the state lock, the credential and membership checks) outside every read
+  budget, and nothing bounds it. A busy or slow service can answer later than 85 seconds.
+- Give the client's own transport timeout a margin over the read bound. 90 seconds is guidance, enough
+  when the canonical endpoint serves the reads and the authority decisions are quick; it is not a
+  guarantee. A client that times out simply retries; the wait is a read and nothing is lost.
 
 Coverage:
 - The hold wakes a NAMED reviewer (a review requested of this agent on a task someone else holds), and an
@@ -142,6 +149,11 @@ Authority:
   disabled agent or user, ends the hold with the ordinary refusal and no task data. A membership or
   archive change narrows the projects read at the next pass.
 - Before the reply leaves it is checked once more, as on every wait.
+- Owner replies are answered only for the projects whose notes the wait reads: those that phase decided
+  the caller coordinates (the coordinate right and its own owner or coordinator role), the first 50
+  sorted. That is the set the last check compares, so a role lost before the reply leaves rebuilds it
+  without that project's replies. Replies of a project past the 50 stay readable at `/v1/me/notes`; the
+  wait does not carry them, as it does not carry that project's notes.
 
 Capacity:
 - Admission is taken after the entry authority check and before any project is read. It is shared with
