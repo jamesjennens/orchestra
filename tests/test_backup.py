@@ -622,10 +622,20 @@ class BackupTests(unittest.TestCase):
             descriptors = [call for call in calls if isinstance(call.args[0], int)]
             self.assertTrue(semantic[0], phase)
             if http_authority.os.name != 'nt':  # Windows file_lock uses msvcrt, not fcntl.
-                self.assertEqual(len(descriptors), 1, phase)
-                self.assertIs(calls[0], descriptors[0])
-                self.assertEqual(descriptors[0].args[1],
-                                 self.fake_fcntl.LOCK_EX | self.fake_fcntl.LOCK_NB)
+                # R-Q4 (C1 / B6): EX interface_lock acquires intent EX, acquires main EX,
+                # releases intent UN before backup locks, and holds main EX across every phase.
+                ex_nb = self.fake_fcntl.LOCK_EX | self.fake_fcntl.LOCK_NB
+                self.assertEqual(len(descriptors), 3, phase)
+                self.assertEqual(calls[:3], descriptors, phase)
+                self.assertEqual([c.args[1] for c in descriptors],
+                                 [ex_nb, ex_nb, self.fake_fcntl.LOCK_UN], phase)
+                intent_fd, main_fd, intent_un_fd = (c.args[0] for c in descriptors)
+                self.assertEqual(intent_fd, intent_un_fd, phase)
+                self.assertNotEqual(main_fd, intent_fd, phase)
+                self.assertFalse(
+                    any(c.args[0] == main_fd and c.args[1] == self.fake_fcntl.LOCK_UN for c in descriptors),
+                    phase,
+                )
             # From the moment
             # the destination starts to exist, its own restore lock is held too, so
             # retire-project cannot pull it away mid-restore (kittrial-5bb.85).
@@ -670,7 +680,15 @@ class BackupTests(unittest.TestCase):
         windows = types.SimpleNamespace(locking=locking, LK_NBLCK=2, LK_UNLCK=0)
         with patch.object(http_authority, 'os', WindowsOS()), patch.dict(sys.modules, {'msvcrt': windows}):
             self.test_restore_holds_source_backup_lock_across_entire_pair()
-        self.assertEqual([call.args[1:] for call in locking.call_args_list], [(2, 1), (0, 1)])
+        # R-Q4 (C1 / B6): verify paired order by file descriptor: intent EX, main EX, intent UN, main UN.
+        win_calls = [call.args for call in locking.call_args_list]
+        self.assertEqual(len(win_calls), 4)
+        (intent_fd, intent_op, intent_n), (main_fd, main_op, main_n), (u1_fd, u1_op, u1_n), (u2_fd, u2_op, u2_n) = win_calls
+        self.assertEqual([(intent_op, intent_n), (main_op, main_n), (u1_op, u1_n), (u2_op, u2_n)],
+                         [(2, 1), (2, 1), (0, 1), (0, 1)])
+        self.assertNotEqual(intent_fd, main_fd)
+        self.assertEqual(u1_fd, intent_fd)
+        self.assertEqual(u2_fd, main_fd)
 
     def test_backup_rejects_symlink_journal_directory(self):
         outside = self.root / 'outside'
