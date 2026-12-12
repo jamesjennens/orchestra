@@ -923,9 +923,48 @@ def read_snapshot(project_path, project, args, rows, run, operators=None, check_
         raise ValueError('Use requirements list, get ID or brd')
     if len(args) != (2 if args[0] == 'get' else 1):
         raise ValueError('Unexpected requirements read argument')
-    from requirement_terminal import pending_ids, projection, scan
+    from requirement_terminal import projection, scan
     receipts, damaged = scan(project_path, project)
-    pending, pending_error = pending_ids(project_path, project, rows, receipts=receipts, damaged=damaged)
+    items, decisions = validated_items(project_path, project, rows, operators, receipts, damaged,
+                                       check_budget=check_budget)
+    for item in items:
+        item['supersedes'] = [dict(id=old['id'], revision=old['state']['revision'],
+                                  sha256=old['state']['record_sha256']) for old in items
+                             if old.get('requirement_state') == 'superseded'
+                             and old['state']['superseded_by']['id'] == item['id']]
+    recoveries = projection(project_path, project, rows, run, receipts=receipts, damaged=damaged)
+    for item in items:
+        item['pending_transition'] = next((r for r in recoveries['items'] if r['id'] == item['id']), None)
+        item['completion'] = recoveries['completions'].get(item['id'])
+    if args[0] == 'get':
+        found = next((item for item in items if item['id'] == args[1]), None)
+        if found is None:
+            raise ValueError('Requirement was not found')
+        if found.get('unreadable'):
+            raise ValueError(found['message'])
+        return found
+    result = {'project': project, 'governance': governance.read_state(project_path, project),
+              'items': items, 'total': len(items),
+              'nonterminal_ids': [item['id'] for item in items if item.get('requirement_state') == 'active'],
+              'terminal_recoveries': recoveries,
+              'jobs': [{'id': row['id'], 'title': row.get('title', '')}
+                       for row in rows if row.get('issue_type') in ('epic', 'job', 'task')
+                       and not records.TYPE_LABELS.intersection(row.get('labels') or [])
+                       and 'gt:slot' not in (row.get('labels') or [])
+                       and not row.get('malformed')]}
+    if args[0] == 'brd':
+        result['decisions'] = decisions
+    return result
+
+
+def validated_items(project_path, project, rows, operators, receipts, damaged, check_budget=None):
+    """Validate requirement content and state from a caller's native snapshot.
+
+    Recovery actions and their native absence probes belong to the full
+    requirements page. This projection needs only the supplied export and
+    the project-local evidence.
+    """
+    pending, pending_error = terminal.pending_ids(project_path, project, rows, receipts=receipts, damaged=damaged)
     items, decisions = [], []
     for row in rows:
         if check_budget is not None:
@@ -1026,34 +1065,7 @@ def read_snapshot(project_path, project, args, rows, run, operators=None, check_
                           'message': 'Requirement %s cannot be read or its acceptance cannot be verified; ask the project owner to reconcile it' % row['id'],
                           'current': None, 'accepted': None, 'pending_draft': None, 'history': []})
     items.sort(key=lambda item: (item['kind'], (item['current'] or {}).get('key', ''), item['id']))
-    for item in items:
-        item['supersedes'] = [dict(id=old['id'], revision=old['state']['revision'],
-                                  sha256=old['state']['record_sha256']) for old in items
-                             if old.get('requirement_state') == 'superseded'
-                             and old['state']['superseded_by']['id'] == item['id']]
-    recoveries = projection(project_path, project, rows, run, receipts=receipts, damaged=damaged)
-    for item in items:
-        item['pending_transition'] = next((r for r in recoveries['items'] if r['id'] == item['id']), None)
-        item['completion'] = recoveries['completions'].get(item['id'])
-    if args[0] == 'get':
-        found = next((item for item in items if item['id'] == args[1]), None)
-        if found is None:
-            raise ValueError('Requirement was not found')
-        if found.get('unreadable'):
-            raise ValueError(found['message'])
-        return found
-    result = {'project': project, 'governance': governance.read_state(project_path, project),
-              'items': items, 'total': len(items),
-              'nonterminal_ids': [item['id'] for item in items if item.get('requirement_state') == 'active'],
-              'terminal_recoveries': recoveries,
-              'jobs': [{'id': row['id'], 'title': row.get('title', '')}
-                       for row in rows if row.get('issue_type') in ('epic', 'job', 'task')
-                       and not records.TYPE_LABELS.intersection(row.get('labels') or [])
-                       and 'gt:slot' not in (row.get('labels') or [])
-                       and not row.get('malformed')]}
-    if args[0] == 'brd':
-        result['decisions'] = decisions
-    return result
+    return items, decisions
 
 
 def pending_revision_author(row, record):

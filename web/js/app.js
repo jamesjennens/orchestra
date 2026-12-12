@@ -15,6 +15,7 @@ import * as setup from './views/setup.js';
 import * as handover from './views/handover.js';
 import * as notes from './views/notes.js';
 import * as ownerFacts from './views/owner_facts.js';
+import * as ownerTodos from './views/owner_todos.js';
 import * as program from './views/program.js';
 import * as how from './views/how.js';
 import * as rooms from './views/rooms.js';
@@ -36,7 +37,7 @@ const VIEWS = {
   records: records.page, referenceRecord: records.referencePage, capabilityRecord: records.capabilityPage,
   designPage: designs.page, tracePage: trace.page,
   rooms: rooms.list, room: rooms.detail,
-  ownerFacts: ownerFacts.page, projectOwnerFacts: ownerFacts.page,
+  ownerFacts: ownerFacts.page, projectOwnerFacts: ownerFacts.page, ownerTodos: ownerTodos.page,
   users: admin.users, account: admin.account,
 };
 
@@ -44,7 +45,7 @@ const VIEWS = {
 // display name shows its username; one with neither says "Signed in", with no '?' avatar and no bare '@'.
 function whoBox(me) {
   const name = (me && (me.display_name || me.username)) || null;
-  const role = me && me.superuser ? 'Superuser' : me && me.username ? '@' + me.username : null;
+  const role = me && me.superuser ? 'Superuser' : me && me.username ? me.username : null;
   return h('div', { class: 'who' }, name ? h('span', { class: 'avatar', 'aria-hidden': 'true' }, initials(name)) : null,
     h('div', { style: null }, h('div', { class: 'who-name' }, name || 'Signed in'), role ? h('div', { class: 'small muted' }, role) : null));
 }

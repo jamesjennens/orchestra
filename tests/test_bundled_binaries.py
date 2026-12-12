@@ -313,7 +313,8 @@ class BuildCheckTests(ReleaseFixture):
                      '--python-archive', self.python_archive,
                      '--python-sha256', sha(self.python_archive.read_bytes()),
                      '--python-executable', 'bin/python3', '--bd-archive', self.bd_archive,
-                     '--dolt-archive', self.dolt_archive, '--output', output]
+                     '--dolt-archive', self.dolt_archive, '--output', output,
+                     '--register-snapshot', self.register_snapshot, '--no-previous-candidate']     # kittrial-5bb.618
         for option in ('--bd-archive', '--dolt-archive'):
             with self.subTest(option=option):
                 missing = str(self.base/('no-such' + option.replace('--', '-') + '.tar.gz'))
@@ -368,7 +369,9 @@ class BuildCheckTests(ReleaseFixture):
             repo=str(self.repo), commit='HEAD', build_id='says-so',
             python_archive=str(self.python_archive), python_sha256=sha(self.python_archive.read_bytes()),
             python_executable='bin/python3', bd_archive=str(self.bd_archive),
-            dolt_archive=str(self.dolt_archive), output=str(output), target_glibc=None, no_run_check=False)
+            dolt_archive=str(self.dolt_archive), output=str(output), target_glibc=None, no_run_check=False,
+            register_snapshot=str(self.register_snapshot), previous_interfaces=None,       # kittrial-5bb.618
+            no_previous_candidate=True)
         scratch = self.base/'office-release-check-says-so'
 
         def mkdtemp(prefix='', dir=None):

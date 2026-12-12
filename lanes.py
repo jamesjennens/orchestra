@@ -335,27 +335,13 @@ def unreadable_wait_reason(row, task):
     '<task> comment <cid>: created_at is not ISO-8601' for the first comment whose ``created_at`` does not parse (as
     activity.parse_moment reads it), else '<task>: waits could not be read'. One printable line of at most
     WAITS_UNREADABLE_REASON_LIMIT characters; the task and comment ids are data, so they are made printable and
-    clipped, and the unreadable value itself is never included.
+    clipped, and the unreadable value itself is never included. The text is waits.unreadable_wait_reason
+    (kittrial-5bb.644: the dropped row and the tolerant-row advisory share one function); waits.py imports
+    this module's constants, so the import is lazy.
     """
-    from activity import parse_moment as activity_moment
+    import waits as waits_mod
 
-    def printable(value, limit):
-        return ''.join(ch if ch.isprintable() else '?' for ch in str(value))[:limit]
-    comment_id = None
-    for comment in row.get('comments') or []:
-        if not isinstance(comment, dict):
-            continue
-        try:
-            activity_moment(comment.get('created_at'), 'created_at')
-        except (ValueError, TypeError):
-            comment_id = comment.get('id')
-            break
-    name = printable(task, 96)
-    if comment_id is None:
-        reason = '%s: waits could not be read' % name
-    else:
-        reason = '%s comment %s: created_at is not ISO-8601' % (name, printable(comment_id, 96))
-    return reason[:WAITS_UNREADABLE_REASON_LIMIT]
+    return waits_mod.unreadable_wait_reason(row, task)
 
 
 def held_task(row, task, actor, now, threshold, review=None, error=None, comment_authority=None,

@@ -197,6 +197,23 @@ class ViewTests(ExistingCase):
 
 
 class AcceptTests(ExistingCase):
+    def test_home_invited_agent_credential_has_365_day_default(self):
+        self.service.agent_credential_profile = 'home'
+        for method in ('accept', 'redeem'):
+            with self.subTest(method=method):
+                fields = {'agent': {'name': 'Home invite ' + method, 'project': 'south'}}
+                now = self.service._expiry_now()
+                if method == 'accept':
+                    invitation = self.existing(**fields)
+                    status, result = self.accept(invitation['token'], self.erin)
+                else:
+                    invitation = self.invite(**fields)
+                    status, result = self.redeem(invitation['token'])
+                self.assertEqual(201, status, result)
+                key = self.service.state['credentials'][result['credential']['id']]
+                self.assertEqual(365 * 86400, key['expires_at'] - now)
+                self.assertEqual(365 * 86400, key['agent_raw_expires_at'] - key['agent_issued_raw'])
+
     def test_the_named_account_accepts_memberships_agent_and_secret_once(self):
         self.set_role('north', 'erin', 'viewer')
         answer = self.existing(agent={'name': 'Erin bot', 'project': 'south', 'claim_limit': 2})

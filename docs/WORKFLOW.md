@@ -45,6 +45,14 @@ b refresh
 
 Use the ID returned by create in subsequent links and commands; never guess the next child number. The native parent link is authoritative even if an ID does not match a preferred display numbering convention.
 
+## Domain terms
+
+Before you use or define a domain term (a name for something in the owners' business, not a code identifier), look it up. For a term that crosses projects, look first in the program glossary, if your installation keeps one. Then check the owner facts register (`owner-facts list --project PROJECT --q TERM`, or **Owner facts** in the web app) and the project's glossary or decision records.
+
+If the term is missing or its meaning is unclear, stop and ask your coordinator in a task comment. Never draft, name or build on a guessed meaning.
+
+A coordinator who cannot resolve the term asks the program manager, who asks the owner only if it cannot be resolved otherwise. Record the answer where the next reader will find it: the owner facts register for an owner's meaning, the project's records otherwise.
+
 ## During work and interruptions
 
 Use `b brief TASK` for current ownership, position, unresolved items and next action. Publish structured checkpoints with `b checkpoint TASK --file checkpoint.json`; follow [briefings and checkpoints](BRIEFINGS.md) for provenance, stale-write checks and explicit resolution. Use `b history TASK` and its continuation cursor for bounded, lossless evidence reads. Legacy prose is not automatically classified as resolved.

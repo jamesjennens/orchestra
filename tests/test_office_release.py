@@ -75,6 +75,12 @@ class ReleaseFixture(unittest.TestCase):
         (self.repo/'client.py').write_text('pass\n', encoding='utf-8')
         (self.repo/'version.py').write_text('pass\n', encoding='utf-8')
         (self.repo/'provenance.json').write_text('{"source_commit":"unknown"}\n', encoding='utf-8')
+        # kittrial-5bb.618: a release declares its interfaces, and the build reads a saved register snapshot.
+        (self.repo/'interfaces.declared.json').write_text(json.dumps(
+            {'schema_version': 1, 'component': 'orchestra-kit', 'provides': [], 'consumes': [], 'implements': []}),
+            encoding='utf-8')
+        self.register_snapshot = self.base/'register-snapshot.json'
+        self.register_snapshot.write_text(json.dumps({'schema_version': 1, 'items': []}), encoding='utf-8')
         self.commit()
 
     def commit(self):
@@ -88,13 +94,15 @@ class ReleaseFixture(unittest.TestCase):
         return subprocess.run([sys.executable, str(SCRIPT), *map(str, args)],
                               capture_output=True, text=True, env=dict(os.environ, TMPDIR=str(self.scratch)))
 
-    def try_build(self, build_id, *more):
+    def try_build(self, build_id, *more, drop=()):
         output = self.base/(build_id+'.tar.gz')
+        interfaces = [('--register-snapshot', self.register_snapshot), ('--no-previous-candidate',)]
+        interfaces = [flag for option in interfaces if option[0] not in drop for flag in option]
         result = self.run_tool('build', '--repo', self.repo, '--commit', 'HEAD',
             '--build-id', build_id, '--python-archive', self.python_archive,
             '--python-sha256', sha(self.python_archive.read_bytes()),
             '--python-executable', 'bin/python3', '--bd-archive', self.bd_archive,
-            '--dolt-archive', self.dolt_archive, '--output', output, *more)
+            '--dolt-archive', self.dolt_archive, '--output', output, *interfaces, *more)
         return result, output
 
     def build(self, build_id, *more):

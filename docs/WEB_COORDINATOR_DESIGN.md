@@ -302,10 +302,12 @@ A credential lasts 30 days, and then the agent stops until a person issues the
 next: for nine agents, nine renewals a month, and a coordinator that expires
 stops its project. Proposed, as one slice:
 
-- the lifetime becomes a setting of the installation, with a longer default
-  for an office (90 days is proposed; James chooses);
+- the lifetime is an installation setting. Home defaults to 365 days. Office
+  defaults to 30 days and supports an explicit legacy launch lifetime;
 - the web interface and the agent's own "who am I" answer show when a
-  credential expires, and the project page warns for the last seven days;
+  credential expires. The project page uses the installation’s warning
+  band, with seven days on Office and 14 days plus a three-day urgent
+  band on Home by default;
 - an owner of a project may issue the next credential for an agent that is
   granted that project, as a superuser may today, so that a renewal does not
   need the lane account's password. The new secret is shown once to whoever

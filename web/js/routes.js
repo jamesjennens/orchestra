@@ -12,6 +12,7 @@ export const ROUTE_PATTERNS = [
   ['welcome', '/welcome'],
   ['projects', '/projects'],
   ['ownerFacts', '/owner'],
+  ['ownerTodos', '/owner/todos'],
   ['agents', '/agents'],
   ['agentSetup', '/setup'],
   ['project', '/p/{pid}'],

@@ -50,7 +50,7 @@ class NoNullForAnyViewer(unittest.TestCase):
                 self.assertEqual([], got['attrs'])
 
     def test_the_who_box_names_the_viewer_or_says_signed_in(self):
-        self.assertEqual(['PG', 'Paul Grey', '@paul'], seen(self, 'member, every field')['who'])
+        self.assertEqual(['PG', 'Paul Grey', 'paul'], seen(self, 'member, every field')['who'])
         self.assertEqual(['J', 'James', 'Superuser'], seen(self, 'superuser, every field')['who'])
         for viewer in ('member, no display fields', 'member, display fields null'):
             with self.subTest(viewer=viewer):

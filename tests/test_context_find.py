@@ -984,5 +984,67 @@ class ReferenceReaderTests(ReferenceCase):
         self.assertEqual('draft', result['items'][0]['trust_class'])
 
 
+class Followup667ContextFindPinTests(unittest.TestCase):
+    """kittrial-5bb.667 item 2 (.526 Fable SHOULD-1 c1-c3 and NOTE-1)."""
+
+    def test_decision_comment_is_found_when_scope_kinds_lack_decision(self):
+        decision = row('sample-dec-1', title='Unrelated decision', text='Unrelated body',
+                       issue_type='decision',
+                       comments=[comment('Orthogonal decision comment note', 'dec-comment-1')])
+        result = search([decision], args=['--kind', 'comment'], kinds=['comment'])
+        self.assertEqual(1, result['total'], result)
+        self.assertEqual('comment', result['items'][0]['kind'])
+        self.assertEqual('sample-dec-1', result['items'][0]['task'])
+        self.assertEqual('comment:dec-comment-1', result['items'][0]['pointer'])
+        self.assertEqual('current', result['stale'])
+
+    def test_decision_checkpoint_is_found_when_scope_kinds_lack_decision(self):
+        import test_briefing as fixture
+        data = fixture.rows()
+        data[0]['issue_type'] = 'decision'
+        data[0]['title'] = 'Unrelated decision'
+        data[0]['description'] = 'Unrelated body'
+        payload = fixture.checkpoint(data, summary='orthogonal decision checkpoint')
+        fixture.append_checkpoint(data, 'dec-checkpoint-1', payload)
+        result = search(data, args=['--kind', 'checkpoint'], kinds=['checkpoint'])
+        self.assertEqual(1, result['total'], result)
+        self.assertEqual('checkpoint', result['items'][0]['kind'])
+        self.assertEqual(data[0]['id'], result['items'][0]['task'])
+        self.assertEqual('comment:dec-checkpoint-1', result['items'][0]['pointer'])
+        self.assertEqual('current', result['stale'])
+
+    def test_decision_review_is_found_when_scope_kinds_lack_decision(self):
+        import test_briefing as fixture
+        data = fixture.rows()
+        data[0]['issue_type'] = 'decision'
+        data[0]['title'] = 'Unrelated decision'
+        data[0]['description'] = 'Unrelated body'
+        payload = fixture.contribution('b' * 40)
+        payload.update(operation_id='dec-review-op', summary='orthogonal decision review')
+        fixture.add_review(data, payload, 'dec-review-1')
+        result = search(data, args=['--kind', 'review'], kinds=['review'])
+        self.assertEqual(1, result['total'], result)
+        self.assertEqual('review', result['items'][0]['kind'])
+        self.assertEqual(data[0]['id'], result['items'][0]['task'])
+        self.assertEqual('comment:dec-review-1', result['items'][0]['pointer'])
+        self.assertEqual('current', result['stale'])
+
+    def test_lone_surrogate_task_skips_its_plain_comments_while_preserving_healthy_siblings(self):
+        """Pin Fable NOTE-1: lone surrogate in task fields skips that task's plain comments too (continue at :947)."""
+        damaged = row('sample-surrogate', text='damaged \ud800',
+                      comments=[comment('orthogonal plain comment on damaged task', 'damaged-c1')])
+        healthy = row('sample-healthy', text='unrelated task body',
+                      comments=[comment('orthogonal plain comment on healthy task', 'healthy-c1')])
+        for extra_args in (['--kind', 'comment'], []):
+            with self.subTest(args=extra_args):
+                result = search([damaged, healthy], args=extra_args)
+                self.assertEqual(1, result['total'], result)
+                self.assertEqual(['comment:healthy-c1'], [item['pointer'] for item in result['items']])
+                self.assertEqual('partial', result['stale'])
+                self.assertEqual(1, result['coverage']['skipped_malformed'])
+                self.assertTrue(result['total_is_lower_bound'])
+                self.assertIsNone(result['cursor'])
+
+
 if __name__ == '__main__':
     unittest.main()

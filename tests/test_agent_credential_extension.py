@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest import mock
 sys.path[:0] = [str(Path(__file__).resolve().parents[1]), str(Path(__file__).resolve().parent)]
 import http_auth
-from test_agent_credential_lifetime import AgentLifetimeHttp, DAY
+from test_agent_credential_lifetime import AgentLifetimeHttp, DAY, HomeCredentialPolicyCase
 from test_http_agents import AgentHarness
 
 
@@ -221,6 +221,197 @@ class ExtensionHttp(AgentLifetimeHttp):
         self.assertEqual(200,self.request('GET','/v1/sessions/current',token=secret).status)
 
 
+class HomeExpiryHttp(HomeCredentialPolicyCase):
+    def extend(self, owner, agent, credential):
+        path = '/v1/agents/%s/credentials/%s/extend' % (agent, credential)
+        reply = self.request('POST', path, {}, token=owner)
+        self.assertEqual(200, reply.status, reply.data)
+        return reply.data
+
+    def set_deadline(self, credential, days):
+        deadline = self.start + days * DAY
+        record = self.service.state['credentials'][credential]
+        record.update(expires_at=deadline, agent_raw_expires_at=deadline)
+        return record
+
+    def test_home_default_extend_uses_365_days_and_preserves_a_later_deadline(self):
+        owner = self.admin_token()
+        agent, _, made = self.agent_secret(owner, scopes=['read'])
+        credential = made['credential']['id']
+        record = self.set_deadline(credential, 25)
+        self.extend(owner, agent, credential)
+        self.assertEqual((self.start + 365 * DAY,) * 2,
+                         (record['expires_at'], record['agent_raw_expires_at']))
+        self.set_deadline(credential, 366)
+        self.extend(owner, agent, credential)
+        self.assertEqual((self.start + 366 * DAY,) * 2,
+                         (record['expires_at'], record['agent_raw_expires_at']))
+
+    def test_lower_policy_uses_independent_raw_expiry_with_high_water_ahead(self):
+        floor = self.start + 10 * DAY
+        self.store.records.monotonic_now(floor)
+        owner = self.admin_token()
+        self.service.agent_credential_ttl = 45 * DAY
+        agent, _, made = self.agent_secret(owner, scopes=['read'])
+        credential = made['credential']['id']
+        record = self.service.state['credentials'][credential]
+        previous = record['expires_at'], record['agent_raw_expires_at']
+        self.assertEqual((floor + 45 * DAY, self.start + 45 * DAY), previous)
+
+        self.tick[0] += 11 * DAY
+        owner = self.admin_token()
+        for shorter_policy, expected_raw in ((30, previous[1]), (37, self.tick[0] + 37 * DAY)):
+            with self.subTest(days=shorter_policy):
+                self.service.agent_credential_ttl = shorter_policy * DAY
+                self.extend(owner, agent, credential)
+                self.assertEqual((previous[0], expected_raw), (record['expires_at'], record['agent_raw_expires_at']))
+
+    def test_extension_never_shortens_either_deadline_with_clock_skew(self):
+        owner = self.admin_token()
+        agent, _, made = self.agent_secret(owner, scopes=['read'])
+        credential = made['credential']['id']
+        record = self.service.state['credentials'][credential]
+        floor = self.start + 10 * DAY
+        self.store.records.monotonic_now(floor)
+        record.update(expires_at=floor + 366 * DAY, agent_raw_expires_at=self.start + 366 * DAY,
+                      agent_written_raw=floor)
+        previous = record['expires_at'], record['agent_raw_expires_at']
+        self.extend(self.admin_token(), agent, credential)
+        self.assertEqual(previous, (record['expires_at'], record['agent_raw_expires_at']))
+
+    def test_disabled_agent_no_longer_appears_in_my_work_expiry_warnings(self):
+        owner = self.admin_token()
+        agent, _, made = self.agent_secret(owner, name='Disabled warning', scopes=['read'])
+        _, _, other = self.agent_secret(owner, name='Working warning', scopes=['read'])
+        warned = made['credential']['id']
+        working = other['credential']['id']
+        self.set_deadline(warned, 3)
+        self.set_deadline(working, 3)
+
+        def warnings():
+            answer = self.request('GET', '/v1/me/work', token=owner)
+            self.assertEqual(200, answer.status, answer.data)
+            return {row['credential_id'] for row in answer.data['agent_credential_warnings']}
+
+        self.assertEqual({warned, working}, warnings())
+        self.service.state['agents'][agent]['enabled'] = False
+        self.assertEqual({working}, warnings())
+
+    def test_agent_self_read_keeps_warning_fields_on_its_own_key_only(self):
+        owner = self.admin_token()
+        agent, first_token, made = self.agent_secret(owner, scopes=['read'])
+        first = made['credential']['id']
+        issued = self.request('POST', '/v1/agents/' + agent + '/credentials', {}, token=owner)
+        self.assertEqual(201, issued.status, issued.data)
+        second = issued.data['credential']['id']
+        second_token = issued.data['credential']['secret']
+        for key in (first, second):
+            self.set_deadline(key, 3)
+        for token, own, sibling in ((first_token, first, second), (second_token, second, first)):
+            with self.subTest(own=own):
+                answer = self.request('GET', '/v1/agents/me', token=token)
+                self.assertEqual(200, answer.status, answer.data)
+                views = {row['id']: row for row in answer.data['agent']['credentials']}
+                self.assertEqual('urgent', views[own]['expiry_warning'])
+                self.assertFalse(set(http_auth.Service.AGENT_CREDENTIAL_WARNING_FIELDS).intersection(views[sibling]))
+
+    def test_owner_view_strips_warning_fields_on_nonowning_or_project_bindings(self):
+        owner = self.admin_token()
+        agent, _, made = self.agent_secret(owner, scopes=['read'])
+        key = made['credential']['id']
+        lawful = self.set_deadline(key, 3)
+        foreign = self.create_account(owner, 'foreign-key-owner', 'synthetic-password-1')
+        project = self.create_project(owner, 'Project key binding')
+        for key_id, fields in (('cred_scoped_fixture', {'project_id': project}),
+                               ('cred_foreign_fixture', {'user_id': foreign})):
+            self.service.state['credentials'][key_id] = dict(lawful, id=key_id, **fields)
+        answer = self.request('GET', '/v1/agents/' + agent, token=owner)
+        self.assertEqual(200, answer.status, answer.data)
+        views = {row['id']: row for row in answer.data['credentials']}
+        self.assertEqual('urgent', views[key]['expiry_warning'])
+        for fixture in ('cred_scoped_fixture', 'cred_foreign_fixture'):
+            self.assertFalse(set(http_auth.Service.AGENT_CREDENTIAL_WARNING_FIELDS).intersection(views[fixture]))
+
+    def test_home_warning_bands_at_14_and_3_days_escalate(self):
+        _, _, made = self.agent_secret(self.admin_token(), scopes=['read'])
+        record = self.service.state['credentials'][made['credential']['id']]
+        floor = self.start + 2 * DAY
+        for days, warning in ((15, None), (14, 'warning'), (4, 'warning'), (3, 'urgent')):
+            for sooner in ('monotone', 'raw'):
+                with self.subTest(days=days, sooner=sooner):
+                    record['expires_at'] = floor + (days if sooner == 'monotone' else 365) * DAY
+                    record['agent_raw_expires_at'] = self.start + (days if sooner == 'raw' else 365) * DAY
+                    with mock.patch.object(self.service, '_expiry_now', return_value=floor):
+                        expiry = self.service.agent_credential_expiry_view(record)
+                    self.assertTrue(expiry['working'])
+                    self.assertEqual((warning is not None, warning),
+                                     (expiry['expires_soon'], expiry.get('expiry_warning')))
+
+    def test_extension_and_revocation_clear_the_home_warning(self):
+        owner = self.admin_token()
+        agent, _, made = self.agent_secret(owner, scopes=['read'])
+        credential = made['credential']['id']
+
+        def warnings():
+            response = self.request('GET', '/v1/me/work', token=owner)
+            self.assertEqual(200, response.status, response.data)
+            return [item['credential_id'] for item in response.data.get('agent_credential_warnings', [])]
+
+        self.set_deadline(credential, 14)
+        self.assertEqual([credential], warnings())
+        self.assertEqual([credential], warnings())
+        self.extend(owner, agent, credential)
+        self.assertEqual([], warnings())
+        self.set_deadline(credential, 3)
+        self.assertEqual([credential], warnings())
+        path = '/v1/agents/%s/credentials/%s/revoke' % (agent, credential)
+        self.assertEqual(204, self.request('POST', path, {}, token=owner).status)
+        self.assertEqual([], warnings())
+
+    def test_other_owners_expiry_data_is_hidden_from_members_coordinators_and_credentials(self):
+        admin = self.admin_token()
+        project = self.create_project(admin, 'Expiry visibility')
+        sessions = {}
+        for username, role in (('expiry-owner', 'contributor'), ('expiry-member', 'contributor'),
+                               ('expiry-coordinator', 'coordinator')):
+            user = self.create_account(admin, username, 'synthetic-password-1')
+            added = self.request('PUT', '/v1/projects/%s/members/%s' % (project, user), {'role': role}, token=admin)
+            self.assertEqual(200, added.status, added.data)
+            sessions[username] = self.login(username, 'synthetic-password-1')[0]
+        owner = sessions['expiry-owner']
+        agent, secret, made = self.agent_secret(owner, name='Owner expiry', projects=[project], scopes=['read'])
+        credential = made['credential']['id']
+        self.set_deadline(credential, 13)
+        _, other_secret, _ = self.agent_secret(sessions['expiry-coordinator'], name='Other expiry',
+                                               projects=[project], scopes=['read'])
+        for token in (owner, admin):
+            work = self.request('GET', '/v1/me/work', token=token)
+            self.assertEqual(200, work.status, work.data)
+            self.assertIn(credential, [item['credential_id'] for item in
+                                       work.data.get('agent_credential_warnings', [])])
+            agents = self.request('GET', '/v1/agents/' + agent, token=token)
+            self.assertEqual(200, agents.status, agents.data)
+            self.assertEqual('warning', agents.data['credentials'][0].get('expiry_warning'))
+        for username in ('expiry-member', 'expiry-coordinator'):
+            token = sessions[username]
+            work = self.request('GET', '/v1/me/work', token=token)
+            self.assertEqual(200, work.status, work.data)
+            self.assertNotIn(credential, work.body.decode())
+            agents = self.request('GET', '/v1/projects/%s/agents' % project, token=token)
+            self.assertEqual(403, agents.status, agents.data)
+            self.assertNotIn(credential, agents.body.decode())
+            own_agents = self.request('GET', '/v1/agents', token=token)
+            self.assertEqual(200, own_agents.status, own_agents.data)
+            self.assertNotIn(credential, own_agents.body.decode())
+        self.assertEqual(403, self.request('GET', '/v1/me/work', token=other_secret).status)
+        own_key = self.request('GET', '/v1/agents/me', token=secret)
+        self.assertEqual(200, own_key.status, own_key.data)
+        self.assertEqual('warning', own_key.data['credential_expiry'].get('expiry_warning'))
+        other_key = self.request('GET', '/v1/agents/me', token=other_secret)
+        self.assertEqual(200, other_key.status, other_key.data)
+        self.assertNotIn(credential, other_key.body.decode())
+
+
 class TargetAccountHttp(AgentHarness):
     def fixture(self):
         admin=self.admin_token()
@@ -315,7 +506,8 @@ class LifetimePagesHttp(AgentHarness):
             (ROOT/'tests/web_agent_lifetime_screen.mjs').as_uri(),
             (ROOT/'tests/web_dom_shim.mjs').as_uri(),(web/'api.js').as_uri(),
             (web/'views/agents.js').as_uri(),(web/'views/project.js').as_uri(),
-            'http://127.0.0.1:%d'%self.port,pid,aid,cid,uid,owner,self.admin_user['id'],admin)
+            'http://127.0.0.1:%d'%self.port,pid,aid,cid,uid,owner,self.admin_user['id'],admin,
+            (web/'views/admin.js').as_uri())
         self.assertEqual(0,done.returncode,done.stderr[-4000:])
         self.assertNotIn(secret,done.stdout+done.stderr)
         seen=json.loads(done.stdout.strip().splitlines()[-1])
@@ -333,6 +525,14 @@ class LifetimePagesHttp(AgentHarness):
         self.assertTrue(seen['creatorDisclosure']);self.assertTrue(seen['projectExpiry'])
         self.assertEqual([{'status':200,'body':{}}],seen['projectExtension'])
         self.assertTrue(seen['projectPrivacy'])
+        self.assertTrue(seen['officeProfile'])
+        self.assertTrue(seen['profileChangeDisablesCustom'])
+        self.assertTrue(seen['savedHomeProfile'])
+        self.assertTrue(seen['policyHiddenFromMember'])
+        self.assertEqual(1, len(seen['policyWrite']))
+        write = seen['policyWrite'][0]
+        self.assertEqual(('PATCH', 200), (write['method'], write['status']))
+        self.assertEqual({'profile': 'home', 'reason': 'Activate the Home profile from the page'}, write['body'])
         self.assertEqual(2,sum(e['action']=='agents.credentials.extended' for e in self.service.state['audit']))
         self.assertEqual(2,len(self.service.state['agents']))
 

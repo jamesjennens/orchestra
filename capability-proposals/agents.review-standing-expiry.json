@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "operation_id": "capprop-5bb651-agent-review-standing-expiry-0001",
+  "key": "agents.review-standing-expiry",
+  "name": "Agent review standing follows active credential expiry",
+  "aliases": [
+    "agent review standing",
+    "agent approval credential expiry",
+    "agent credential age cap reviews"
+  ],
+  "summary": "Agent review standing and agent approval eligibility require a live credential. The shared liveness check uses the stored deadline, the 366-day cap from the latest credential write or issuance, and the applicable raw-clock deadline. Reaching any applicable deadline ends the credential's contribution to standing and capabilities. Owner approval, project membership and credential scopes still have their own checks.",
+  "requirements": [],
+  "anchors": [
+    "docs/HTTP_DEPLOYMENT.md#extending-an-agent-credential"
+  ],
+  "code": [
+    "http_auth.py::Service.agent_review_standing",
+    "http_auth.py::Service.agent_approves",
+    "http_auth.py::Service._credential_live",
+    "http_authority.py::agent_credential_expired",
+    "http_authority.py::agent_grant_effective",
+    "http_authority.py::credential_capabilities",
+    "http_service.py::ApiHandler._agent_review_actions"
+  ],
+  "tests": [
+    "tests/test_by_agent_decision_560.py::CredentialLivenessParity"
+  ],
+  "owner": "person:orchestra-coordinator",
+  "tags": ["agents", "credentials", "reviews", "expiry"]
+}

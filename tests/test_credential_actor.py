@@ -248,6 +248,12 @@ class RuleTests(unittest.TestCase):
         stale = dict(credentials['b'], revoked_at=None)
         self.assertEqual([], actor_names.own_intervals({'x': stale}, 'lane', 'usr_a', 'probe'))
 
+    def test_agent_records_cannot_supply_a_worker_namespace_interval(self):
+        worker = dict(actor='lane', user_id='usr_a', project_id='probe', issued_raw=10, expires_at=90)
+        agent = dict(worker, agent_id='agt_a', issued_raw=20, expires_at=100)
+        self.assertEqual([(10.0, 90.0)], actor_names.own_intervals(
+            {'worker': worker, 'agent': agent}, 'lane', 'usr_a', 'probe'))
+
     def test_own_intervals_end_at_the_earlier_of_revocation_and_expiry(self):
         """kittrial-5bb.188 revision-3 item 1: an expired predecessor stops lending its name."""
         start = actor_names.instant('2026-01-01T00:00:00Z')

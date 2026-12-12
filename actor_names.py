@@ -353,7 +353,7 @@ def inside_own(when, windows):
 
 
 def own_intervals(credentials, namespace, user_id, project_id, exclude=None):
-    """The lifetimes of earlier credentials whose rows this name may claim (kittrial-5bb.188 item 3).
+    """The lifetimes of earlier worker credentials whose rows this name may claim (kittrial-5bb.188 item 3).
 
     ``credentials`` maps credential id -> record. An earlier credential is a predecessor when
     it has the SAME head (compared as :func:`head`, i.e. case-folded and before the first
@@ -374,7 +374,7 @@ def own_intervals(credentials, namespace, user_id, project_id, exclude=None):
         return []
     windows = []
     for identifier, credential in (credentials or {}).items():
-        if not isinstance(credential, dict) or identifier == exclude:
+        if not isinstance(credential, dict) or credential.get('agent_id') or identifier == exclude:
             continue
         if credential.get('user_id') != user_id or credential.get('project_id') != project_id:
             continue

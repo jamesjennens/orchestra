@@ -269,6 +269,10 @@ WAIT_ESCALATION_PREFIX = 'Kind: wait-escalation-v1\n'
 SCORE_ASSESSMENT_PREFIX = 'Kind: score-assessment-v1\n'
 SCORE_ASSESSMENT_VOID_PREFIX = 'Kind: score-assessment-void-v1\n'
 REVIEW_MODEL_PREFIX = 'Kind: review-model-v1\n'
+# kittrial-5bb.670 r9 (r8-s1). Native escape-hatch acceptance audit comment written only by
+# admin.py interface-apply / interface-reconcile (interface_records._ensure_escape_hatch_audit_comment).
+# Reserved so the raw `comments add` path can never plant or forge one.
+JJBP_ESCAPE_HATCH_AUDIT_PREFIX = 'JJBP staging escape-hatch acceptance by '
 
 RESERVED = (
     (TASK_ASSIGNMENT_PREFIX, 'task assignment notice', 'the dedicated coordinate assignment operation'),
@@ -333,6 +337,8 @@ RESERVED = (
      'scores void TASK --file void.json'),
     (REVIEW_MODEL_PREFIX, 'review model attribution record',
      'review TASK --file payload.json (with declared_model / declared_tool)'),
+    (JJBP_ESCAPE_HATCH_AUDIT_PREFIX, 'JJBP staging escape-hatch acceptance audit',
+     'admin.py interface-apply or admin.py interface-reconcile on the coordination host'),
 )
 
 PREFIXES = tuple(prefix for prefix, _, _ in RESERVED)

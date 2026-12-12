@@ -667,6 +667,25 @@ class PageAndAgentMdTests(unittest.TestCase):
         self.assertIn(member, agent_prompts.MEMBER_NOTE_NOT_AN_INSTRUCTION)
         self.assertIn('A member of your project may also write to its coordinators', got['coordinator']['text'])
 
+    def test_woken_externally_notes_is_separate_and_pinned_both_sides(self):
+        got = node_json(
+            self,
+            ("const p = m.secretlessPayload(%s, 'https://office.example:7443');"
+             "console.log(JSON.stringify({"
+             "guide: m.agentGuide(p, {bridge: false, wokenExternally: true}),"
+             "orig: m.COORDINATOR_NOTES,"
+             "ext: m.COORDINATOR_NOTES_WOKEN_EXTERNALLY}))")
+            % (BUNDLE % "[{ project: 'prog', effective: true }]"),
+        )
+        self.assertEqual(agent_prompts.COORDINATOR_NOTES, got['orig'])
+        self.assertEqual(agent_prompts.COORDINATOR_NOTES_WOKEN_EXTERNALLY, got['ext'])
+        self.assertNotEqual(agent_prompts.COORDINATOR_NOTES, agent_prompts.COORDINATOR_NOTES_WOKEN_EXTERNALLY)
+        self.assertNotIn('every 2 minutes', agent_prompts.COORDINATOR_NOTES_WOKEN_EXTERNALLY)
+        self.assertNotIn('#orchestra', agent_prompts.COORDINATOR_NOTES_WOKEN_EXTERNALLY)
+        lines = got['guide'].split('\n')
+        self.assertEqual(lines[lines.index('## Notes between coordinators') + 2],
+                         agent_prompts.COORDINATOR_NOTES_WOKEN_EXTERNALLY)
+
     def test_the_page_shows_text_as_text_and_offers_only_linked_projects(self):
         import shutil
         import test_http_web

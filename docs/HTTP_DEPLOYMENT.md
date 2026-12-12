@@ -98,6 +98,64 @@ scope `nudges` only) polls `GET /v1/me/nudges`, sends heartbeats to `POST /v1/me
 [docs/design/LANE_NUDGE_DESIGN.md](design/LANE_NUDGE_DESIGN.md), [docs/LANE_BOARD_DESIGN.md](LANE_BOARD_DESIGN.md)
 section 12, [docs/NUDGE_CARRIER.md](NUDGE_CARRIER.md) and [tools/nudge/README.md](../tools/nudge/README.md).
 
+## Fenced credentials (kittrial-5bb.607)
+
+An older kit gives every credential but the nudge carrier's the baseline read, and grants nothing and
+refuses nothing for a scope it does not know (`credential_capabilities`, `http_authority.py:837-855` at
+`b1f2356c`). A credential made for a narrow purpose would therefore read every project of its agent after
+a rollback. So a credential whose scope is **fenced** is kept where an older kit cannot find it.
+
+- **The fenced scopes:** `rooms`, which grants `rooms.post` only (`http_authority.FENCED_SCOPES`). Rooms
+  slice 3 adds its own capabilities to the same scope, and its review checks that none of them reads tasks,
+  boards or comments. kittrial-5bb.591's interviewer credential is meant to join the set.
+- **On disk:** in `fenced_credentials` and `fenced_credential_tokens`, never in `credentials` /
+  `credential_tokens`. The schema version does not change. An older kit loads the file, keeps the two keys
+  as they are, and its one credential lookup finds nothing, so every request with a fenced token is
+  **401 "Authentication required"** there and reads nothing. In memory this kit merges the two sets, so
+  the agent pages, revocation, renewal, expiry and the audit treat a fenced credential like any other.
+- **The rules:**
+  - a fenced scope is **never combined** with another (`422`);
+  - it belongs to an **agent credential only**; a project worker credential is refused it (`422`);
+  - it holds **no baseline read and no grant**: only its scope's capabilities, bounded by the issuer's role;
+  - the dispatcher refuses it on **every route but `FENCED_ROUTES`** (the two room post routes), before the
+    route runs, so a route added later is closed to it by default;
+  - revocation, expiry, a disabled agent and the issuer's membership are checked live, as for any
+    credential.
+- **After another kit wrote the state.** While the state holds fenced credentials, this kit keeps a record
+  beside the file, `<state>.writer.json` (mode 0600, schema 2). It names what this kit last wrote, as the file's
+  sha256 AND its identity on disk: device, inode, size and mtime (`os.fstat` of the open file, as a load checks
+  it). Before each replace it names the file it trusted and the new one; after the replace, the new one
+  alone. A state file it does not name was written or restored by another kit: every kit writer replaces the
+  file, so even an older kit's restore of byte-equal content has a new inode and mtime. This kit then
+  **suspends every fenced credential** and saves that at once, with one `credential.suspend` audit event: each
+  answers `401` "This credential is suspended …" until an operator, with the service stopped, runs
+  `admin.py fenced-credentials confirm` (they work again) or `admin.py fenced-credentials revoke`. A suspended
+  credential stays on the agent's page as **Suspended**, is not extended (`409`) and is never pruned until then.
+  The same happens when the record is missing, damaged or of r1's schema 1. That is the fail-closed side: every
+  roll-forward after a rollback needs this one decision.
+- **What the record cannot tell, and what it fails closed on:**
+  - It is not keyed: it stops an unaware older kit, not a person who can already write the state file.
+  - `mv` of the state file and its record within one filesystem keeps the identity, so a moved office is
+    trusted (the bytes and the file are this kit's).
+  - Every hand copy makes a new file, so it suspends: `install -m 0600 <RESTORED_STATE> …/http-state.json`
+    (the hand restore in section 8, "Backup, restore and rollback"), and `cp -a` / `rsync -a` of the office or its
+    backups to a new disk (docs/OPERATIONS.md, "Copy a completed, quiescent backup pair off-machine"), even
+    though those keep the mtime. Confirm or revoke after each.
+  - Where the filesystem reports inode 0 for every file, the identity is device, size and mtime. There a copy
+    that keeps the mtime onto the same device is trusted when the mtime is coarse enough to match.
+- **Restores:** `restore-new --restore-http-state --credentials revoke` revokes fenced credentials too, and
+  refuses, before anything is written, a fenced partition the load would refuse (not a map of id to record; an
+  id or a token on both sides; a token that names no record on its side) and one that breaks its rules (a
+  fenced scope among the ordinary credentials, an ordinary one among the fenced, a fenced credential of no
+  agent). This kit's own restore writes the record for the file it restores, so it is not taken for another
+  kit's, and `--credentials keep` counts the fenced credentials on their own line.
+- **Rehearsal:** `tools/fenced_rollback_rehearsal.py --scratch /ABSOLUTE/NEW_EMPTY_FOLDER` issues a rooms-only
+  credential, has the older kit (b1f2356c by default) answer 401 for it and write the state, and shows the
+  suspension and the confirmation. Both kits run from `git archive` copies under the scratch folder (this one
+  from `HEAD`), each step as `python -I -B` with its secrets in a 0600 job file it deletes, on 127.0.0.1 only.
+  It refuses a relative or symlinked folder, one inside the checkout or not empty, and an `--older` that is
+  not a full commit id.
+
 ## Guidance and onboarding disclosure
 
 Every current project member, personal agent and worker credential can read this project's **whole onboarding document, including operator-written text**, at `GET /v1/projects/PROJECT/onboarding/read`. This deliberately widens the earlier edit route's disclosure. Do not place secrets in that project document. The edit route `GET /onboarding` still withholds operator-written text; these are distinct reads.
@@ -3050,20 +3108,18 @@ also gets other people's deliveries). The rest of the screens are `screenPlan()`
   → *Test it* (the self-check) → *Save the agent's files* → *Set up in VS Code* → *Start the
   agent*.
 
-*Save your secret* shows the lines to paste into the credential file: `# server = ...`,
-`# server certificate sha256 = ...` (when there is a certificate), the `cacert` line (and
-`ssl-no-revoke` on Windows) for non-Bridge / `curl` agents, and the header line with the secret,
-behind one Copy button, and the file name (`kittrial-5bb.524`). When opened directly with a fresh
+*Save your secret* shows the copyable lines and the file to save. Bridge uses the server
+and optional certificate-fingerprint comments with the secret header. A curl setup with a
+custom certificate saves the header to the `.curlrc.pending` file shown on the screen. On
+macOS/Linux the wizard gives a command to prepare that file with mode `600` first. When opened directly with a fresh
 secret on a service with its own certificate and no chosen route for that agent in this tab, the
 screen first asks **How does this agent connect?** (the same three routes as the first screen:
 **VS Code with Orchestra Bridge 0.14 or later**, **VS Code with an older Bridge, or none yet**, or
 **No Bridge: Claude Code, Codex, a command-line agent**) with no preselected default before showing
-the credential lines: Orchestra Bridge 0.14+ keeps the comment lines and header line only, while
-older Bridge and no-Bridge / `curl` agents include the certificate lines (using `<your-name>`,
-never guessed from `working_directory`) and direct the person to click **Next** for **Update the
-credential options** (preceded by **Save the certificate** and **Move the certificate** on a newly
-created agent; **Update the credential options** expands the real user profile path on their
-machine and sets mode `600` on macOS/Linux without touching the secret). With the server line in
+the credential lines. The curl path leads to **Update the credential options** after saving
+and moving the certificate. The local command creates the usable curlrc with the absolute
+certificate path and removes the pending file after the save. On macOS/Linux it sets mode `600`.
+With the server line in
 the file, the Bridge's Set up proposes the server itself. Opened without a secret (the agent's
 card), that screen says in one line why (`This page cannot show the secret again. Issuing adds a
 NEW credential; the others keep working until revoked.`) with the **Issue a new secret** button
@@ -3081,13 +3137,16 @@ topmost one (`toastLayer()` in `web/js/dom.js`).
 **Move the certificate**: browsers strip the leading dot when saving `.orchestra-agent-<slug>.crt`
 into `Downloads`; the filled-in `Move-Item` / `mv` command moves it into the user profile with the
 dot restored, and with nothing in `Downloads` prints one plain sentence (`Click Save certificate
-first, then run this again.`). **Update the credential options** runs the rewrite command
-(`credentialFileCommand`), which expands the real user profile path on that machine
-(`[Environment]::GetFolderPath('UserProfile')` on Windows, double-quoted `"$HOME/..."` with `\`
-and `"` escaped on macOS/Linux so paths with spaces, backslashes or quotes work too) and writes the
-comment lines and `cacert = ...` with no `<your-name>` to edit. **Test it** gives the self-check (`checkCommands`): it looks for
-`.curlrc.txt`, a leftover `<your-name>`, or a certificate still in
-`Downloads/orchestra-agent-<slug>.crt`, then calls Orchestra; `CURL_ERROR_LINES` (behind "More
+first, then run this again.`). **Update the credential options** runs the local writer
+(`credentialFileCommand`). It expands `%USERPROFILE%` on Windows and `$HOME` on macOS/Linux,
+preserving drive letters and escaping the path inside the curl configuration. It writes the
+comment lines and `cacert` value with the actual profile path. On a repeat it can update the
+options in the saved curlrc. **Test it** uses `checkCommands` to inspect the saved file and make
+one local authenticated `GET /v1/agents/me` with normal TLS certificate verification when HTTPS
+is used. It passes a 64 KiB size limit and a 20-second timeout to curl.
+Curl versions before 8.4 cannot enforce that size limit on a chunked reply.
+The timeout still bounds the transfer. The dialog checks the matching agent’s fresh
+check-in with its existing signed-in read. See [curl's size limit](https://curl.se/docs/manpage.html#--max-filesize). `CURL_ERROR_LINES` (behind "More
 about this") covers `curl` exit codes `2`, `26`, `35`, `60`, `77` and `HTTP 401`. **Save the agent's
 files** is the **Save to agent folder…** button with the agent's recorded folder path printed beside
 it (it passes the last chosen directory handle as `startIn` to `showDirectoryPicker`); the setup
@@ -3519,6 +3578,10 @@ sudo systemctl start orchestra-http
 curl -fsS http://127.0.0.1:8443/healthz          # {"service":"orchestra-office","version":"...","build_id":"...","status":"ok"}
 ```
 
+A state put back this way is a new file, so when it holds fenced credentials (kittrial-5bb.607) the service
+suspends them at its next start: with the service stopped again, run `admin.py fenced-credentials confirm`
+or `revoke` (section "Fenced credentials" above).
+
 `restore-new` validates the operation-store snapshot first (read-only open,
 `PRAGMA quick_check`, the `operations` and `meta` tables) and refuses a corrupt
 snapshot before it creates the destination project, runs the Dolt restore or writes
@@ -3944,13 +4007,17 @@ line separately and unconfined.
   under a `<agent>/<label>` sub-label resolve to the owning `<agent>` record and count
   together with `<agent>`'s own claims against its `claim_limit` and `hard_cap`. For a
   claim or self-assignment of a task already assigned to the agent or its sub-label,
-  the stored assignment establishes that the request adds no held task. The gate
-  passes without reading the held set, and the tracker still decides whether the
-  operation is valid. For a new claim, a failed held read refuses it. If any
-  project's held read reports an incomplete result, one unknown row is added to
-  the active and total counts. Delivered work (awaiting review or beyond) stays
-  outside the count. A person's own session actor is exempt from the limit.
-  The per-agent gate applies only to HTTP claims and agent self-assignments. Host
+  a fresh read under the per-agent lock establishes the current assignment. The
+  lock also covers the holder's own release, owner claim releases
+  (`POST /v1/agents/{id}/release-claims`), and assignment writes for the expected
+  losing holder (including when a coordinator self-assigns a task held by another
+  agent). The limit check passes without reading the held set
+  for an already-held task, and the tracker still decides whether the operation
+  is valid. For a new claim, a failed held read refuses it.
+  If any project's held read reports an incomplete result, one unknown row is
+  added to the active and total counts. Delivered work (awaiting review or beyond)
+  stays outside the count. A person's own session actor is exempt from the limit.
+  The limit check applies only to HTTP claims and agent self-assignments. Host
   and principal-bound SSH starts use the native bd update
   ([`bd_dispatch`](../endpoint.py#L3707-L3708)).
   The SSH wrapper prepares the endpoint launch with project and principal bindings
@@ -3963,29 +4030,31 @@ line separately and unconfined.
   without bound by writing blocker checkpoints on its own claims. A held task the agent
   releases (`POST /v1/projects/{id}/tasks/{task}/release`, kittrial-5bb.301, including a
   claim held under one of its `<agent>/<label>` sub-labels) stops counting at once, which
-  is the other half of the refusal's "Deliver or release one". A PERSON assigning a
-  task to an agent at its limit is still allowed
-  (`POST /v1/projects/{id}/tasks/{task}/assign`): that is the owner's explicit choice,
-  not the agent taking work. An AGENT assigning a task to itself (or to one of its
-  `<agent>/<label>` sub-labels) through that same route is a claim and takes the limit
-  and hard cap, because that IS the agent taking work.
+  is the other half of the refusal's "Deliver or release one". When an authorized
+  person or coordinator agent assigns work to another agent
+  (`POST /v1/projects/{id}/tasks/{task}/assign`), the receiving agent's claim limit
+  and hard cap do not apply. Both limits apply when an agent uses that route to
+  assign a task to its own actor or `<agent>/<label>` sub-label.
   `GET /v1/agents/me/next` reports the limit, `hard_cap`, how many it holds (`held` and
   `blocked`), how many are left (`available`, bounded by both `claim_limit` and the
   `claim_limit + 3` hard cap) and `raise_by` (who may raise it: the owner's account or a
-  superuser on the My agents page), from the same one counted-held rule the gate applies,
-  so the answer cannot disagree with the claim route. `GET /v1/agents/me` is a polled
+  superuser on the My agents page). It uses the same rules for counting known held
+  rows. The view reports zero available when the read is incomplete. The claim
+  calculation above can still allow a new claim on a returned partial snapshot.
+  `GET /v1/agents/me` is a polled
   whoami and stays cheap (kittrial-5bb.303): it answers from the agent record only
   (identity, `claim_limit`, `raise_by`, the calling credential's expiry) and makes no work
   read, so `held`, `blocked` and `available` are read from `/v1/agents/me/next`; each
-  agent record carries the limit. The
-  held set is read from the same bounded `work`
-  snapshot attention already reads, across every project the agent is granted, and it
-  fails closed: a held
-  set that cannot be read refuses the claim rather than reading as "no limit". A
+  agent record carries the limit. The held set comes from the same bounded
+  `work` snapshot attention reads across every project granted to the agent. A
   per-agent lock (`Service.claim_gate(agent_id)`, keyed by the agent id) spans the
-  held-set read and the claim write so concurrent claims by the same agent serialize
-  while claims by different agents do not wait for each other; one service process is the
-  supported setup. This is
+  current target read, held-set read and write for claims and agent self-assignments.
+  The same lock covers the holder read and write for self-release, each task release
+  write in `POST /v1/agents/{id}/release-claims`, and assignment writes for the
+  expected losing holder (when a coordinator self-assigns a task held by another
+  agent, both locks are acquired in sorted normalized key order). Operations for
+  unrelated agents can proceed independently.
+  The supported setup is one service process. This is
   the service's own gate, so it covers the web page, the client and any other client of
   the route; a `bd update --claim` run by hand on the host, outside this service, is not
   gated by it.
@@ -4520,11 +4589,38 @@ is next set.
 
 ## Agent credential lifetime
 
-The installation option `--agent-credential-days DAYS` sets future personal-agent
-credential issuance to 1 through 366 whole days, default 30. The office may choose 90;
-90 is a configuration choice, not a separate code path. Worker credentials, sessions
-and reset values retain their existing lifetimes. Changing the setting does not
-rewrite credentials already issued. Invalid values are refused before opening state.
+Choose the installation profile at launch with `http_service.py --agent-credential-profile home`
+or with `"agent_credential_profile": "home"` in the Office supervisor’s configuration. Use
+`office` for the Office-compatible policy. With no selection the service uses Office defaults.
+An installation superuser can select and save a profile in **People & access**.
+
+| Setting | Home | Office |
+| --- | --- | --- |
+| `agent_credential_days` | 365 | 30, subject to an explicit legacy launch lifetime |
+| `agent_credential_warning_days` | 14 | 7 |
+| `agent_credential_urgent_days` | 3 | 0, off |
+| `agent_credential_extend_all` | on | off |
+| `revoke_agent_credentials_on_account_change` | off | on |
+
+The saved versioned policy takes precedence. Before the first save, an explicit
+`--agent-credential-days DAYS` or Office `"agent_credential_days"` takes precedence over
+the selected profile’s lifetime. An explicit `30` is an override. A shorter legacy
+lifetime also caps its warning band. After a save, later differing launch options generate
+a startup warning. Use **People & access** or the policy PATCH to change the saved values.
+
+`GET /v1/admin/agent-credential-policy` returns the effective `policy`, including its
+profile and source. `PATCH` accepts a profile or any of the five settings with a printable
+`reason` of up to 200 characters. Only a current enabled installation superuser’s session
+can read or change the policy. Changing profile applies the selected defaults before any
+explicit settings in the same PATCH. The lifetime is a whole number from 1 through 366.
+Warnings are zero to disable or whole days up to the lifetime. An enabled urgent band
+must be below the warning band. The two switches require JSON booleans. The service saves
+each change and its actor, reason and before/after values together in the state and audit.
+
+Worker credentials, sessions, reset values and keys already issued keep their deadlines.
+The common issuance path applies the effective lifetime to agent creation, new keys,
+rotation and both invite flows. The shared switches supply the installation defaults
+for the Agents table and account-change controls.
 
 Each new agent key stores its monotone expiry and raw-clock deadline in the existing
 credential row, along with `agent_written_raw`, the raw clock of its most recent
@@ -4572,8 +4668,21 @@ stderr); an unreadable file answers the agents list with the usual 503. The page
 needs no restart. "Extend selected" is always offered: it is the per-key extend, repeated. The
 setting's admin display and its change audit come with kittrial-5bb.629.
 
-The Agents page and the owner's project settings show expiry, the final seven-day
-warning and Extend existing credential. This action keeps the existing secret.
+The Agents page and the owner’s project settings show expiry, the applicable warning
+band and **Extend existing credential**. Warnings use the earlier remaining time on the
+monotone and raw clocks. Home shows warnings at 14 days and marks them urgent at three
+days. Office retains its seven-day indicator by default. Existing credential views can
+carry `agent_credential_warning_days`, `agent_credential_urgent_days` and `expiry_warning`
+when Home, a customized saved warning policy or a shorter legacy Office lifetime is
+active. A shorter legacy Office lifetime caps the display threshold and keeps the
+Office indicator. It does not add a My work attention entry. A credential’s new
+warning fields are scoped to its own expiry. The existing owner and project-owner views carry
+their permitted expiry data in the same response.
+
+**My work** includes the current warnings for the agent’s owner and, within existing
+installation management access, the PM signed in as a superuser. One entry is shown per
+live credential. The entry clears when extension moves it outside the warning window or
+the key stops working.
 Issuing a new secret is a separate action for the agent's own account or a
 superuser; it retains the existing scope confirmation/widening rules and the
 20 working / five retained dead credential bounds. Extension makes no new key.
@@ -4591,10 +4700,44 @@ honoured; a record written before the write stamp existed falls back to its issu
 stamp and still caps. The store is never rewritten by a read. The stamp lives in the same
 store as the expiry and is exactly as editable: this stops careless or stale edits, not a
 host user who can rewrite the state, and there is deliberately no HMAC tamper evidence.
-Rolling back to the released kit removes the cap entirely, because that kit does not
-know the write stamp.
+
+A release from before the credential write stamp cannot enforce the 366-day cap.
 Project-owner credential rows expose only ID, expiry, working/revoked status and
 warning, never labels, hashes, scopes, directories, other grants or secrets.
+
+### Stopped-service operator extension
+
+Save the Home policy on the Agent credential policy page while the web service is
+running, including when Home was selected at launch. The offline command requires a
+saved installation policy for previews and new applies. Then stop the web service and
+run the fallback from the Linux operator account. The command checks the runtime lock
+and the HTTP process. Use an actor from `operators` in `deployment.private.json` and
+give the same reason for the preview and apply.
+
+```sh
+python3 admin.py --root RUNTIME agent-credentials-extend-all --actor OPERATOR --reason 'Extend the Home rollout cohort' --dry-run
+python3 admin.py --root RUNTIME agent-credentials-extend-all --actor OPERATOR --reason 'Extend the Home rollout cohort' --apply PREVIEW
+```
+
+The dry run lists the agent, key ID, current expiry and proposed expiry. Eligible and
+refused rows include `last_used`, a UTC time or null when unknown. A superseded key
+has `used_more_recently_than_selected: true` if it was used after the selected key or
+the selected key has no known use. Ordering uses the original raw issuance stamp.
+A live, otherwise eligible key with an unreadable stamp blocks the whole agent's
+selection, as does a tie for newest. Expired and revoked keys do not block selection.
+The dry run may create `office-service.lock`, create or upgrade the records SQLite
+sidecar, and advance the monotone clock there. It does not write credentials or audit.
+
+Preview and apply report `lifetime_days` and `lifetime_source`. For the Home rollout,
+verify `365` and `stored` in the dry run before applying. Apply rechecks the selected
+keys and keeps the later deadline on each clock, with the stored lifetime from that
+clock's current instant as the minimum. Repeat the dry run if the targets or lifetime
+change. One atomic save records the extensions and a separate audit entry per key.
+A replay of the same preview reports the saved audit result and leaves the deadlines
+alone. An older receipt without lifetime metadata reports `lifetime_days` as null and
+`lifetime_source` as `unrecorded`. The tool uses the installation’s configured state
+path and the same stopped-service guard as HTTP-state restore. It refuses a batch too
+large to retain all its per-key audit entries.
 
 ### A superuser creating for another account
 
@@ -5386,6 +5529,12 @@ record body's revision/hash/F3 conventions. See CLI_CONTRACT's **Program interfa
 register** for the closed fields, lifecycle distinction and pinned `iface:` syntax.
 The defining area's coordinator proposes with program proposal standing; the
 program coordinator accepts, with an interfaces-scoped owner delegation for agents.
+For the [JJBP staging draft route](OPERATIONS.md#jjbp-staging-interface-drafts),
+GET detail adds a verified `proposal_origin` for the reviewed draft. The PM
+uses the same pinned accept request. Acceptance of a draft from this route
+requires the staging route to be enabled, completed host-private provenance,
+and an independent accepting party even when the installation's general
+independence rule is off. Draft detail remains readable when staging is off.
 No link adds membership or read permission. A complete readable, consumer-free view
 is required to accept a state-only retirement; no override is implemented. Schemas
 are pointers/digests, never automatically fetched, and compatibility reads unverified.

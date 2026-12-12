@@ -226,10 +226,54 @@ class ResetLoginNameTests(ServerCase):
         legacy = self.request('POST', '/v1/accounts/%s/reset/redeem' % first,
                               {'reset_value': second_value, 'new_password': 'new-password-1234'})
         self.assertEqual(legacy[0], 401)
-        status, body, _ = self.redeem_body(first, second_value, source=self.address())
+        source = self.address()
+        second_name = self.service.state['users'][second]['username']
+        self.service._record_failure('first', source)
+        self.service._record_failure(second_name, source)
+        first_pair = self.service._throttle_key('first', source)
+        second_pair = self.service._throttle_key(second_name, source)
+        status, body, _ = self.redeem_body(first, second_value, source=source)
         self.assertEqual((status, body['id']), (200, second))
-        status, body, _ = self.redeem_body(first, self.issue(first), source=self.address())
+        self.assertNotIn(second_pair, self.service._failures)
+        self.assertIn(first_pair, self.service._failures)
+        status, body, _ = self.redeem_body(first, self.issue(first), source=source)
         self.assertEqual((status, body['id']), (200, first))
+        self.assertNotIn(first_pair, self.service._failures)
+
+    def test_colliding_identifier_in_source_slow_mode_checks_both_names_before_taking_the_slot(self):
+        first = self.make_account('first')
+        second = self.make_account(first)
+        second_value = self.issue(second)
+        first_value = self.issue(first)
+        source = '127.0.0.1'
+        group = self.service._source_key(source, True)
+        self.service._failures_source[group] = [self.clock()] * http_auth.SHARED_SOURCE_FAIL_LIMIT
+        status, body, _ = self.redeem_body(first, second_value)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body['id'], second)
+        self.assertTrue(self.service.state['reset_tokens'][http_auth.token_hash(second_value)]['used'])
+        self.assertEqual(self.service._failures, {})
+        self.assertEqual(self.service._failures_account, {})
+        status, _, _ = self.redeem_body(first, first_value)
+        self.assertEqual(status, 429)
+        self.assertFalse(self.service.state['reset_tokens'][http_auth.token_hash(first_value)]['used'])
+        self.assertEqual(self.service._slot_source[group], self.clock())
+
+    def test_collision_refusal_takes_no_source_slot_before_all_names_pass(self):
+        first = self.make_account('first')
+        second = self.make_account(first)
+        second_value = self.issue(second)
+        second_name = self.service.state['users'][second]['username']
+        source = '127.0.0.1'
+        group = self.service._source_key(source, True)
+        self.service._failures_source[group] = [self.clock()] * http_auth.SHARED_SOURCE_FAIL_LIMIT
+        pair = self.service._throttle_key(second_name, source, True)
+        self.service._failures[pair] = [self.clock()] * http_auth.LOGIN_MAX_ATTEMPTS
+        self.service._slot_pair[pair] = self.clock()
+        status, _, _ = self.redeem_body(first, second_value)
+        self.assertEqual(status, 429)
+        self.assertFalse(self.service.state['reset_tokens'][http_auth.token_hash(second_value)]['used'])
+        self.assertNotIn(group, self.service._slot_source)
 
     def test_a_colliding_login_and_id_are_throttled_together_before_token_matching(self):
         first = self.make_account('first')
@@ -327,21 +371,30 @@ class ResetLoginNameTests(ServerCase):
              {'reset_value': valid, 'new_password': 'new-password-1234'}),
         ]
         answers = []
+        operations = []
         for method, path, payload in cases:
             with self.subTest(path=path, identifier=payload.get('identifier')):
                 headers = {'X-Forwarded-For': self.address()}
                 with mock.patch.object(http_auth, 'token_hash', wraps=http_auth.token_hash) as hashes, \
-                        mock.patch.object(self.service, '_expiry_now', wraps=self.service._expiry_now) as expiry:
+                        mock.patch.object(self.service, '_expiry_now', wraps=self.service._expiry_now) as expiry, \
+                        mock.patch.object(self.service, '_check_throttle',
+                                          wraps=self.service._check_throttle) as checks, \
+                        mock.patch.object(self.service, '_record_failure',
+                                          wraps=self.service._record_failure) as failures, \
+                        mock.patch.object(self.service, 'audit', wraps=self.service.audit) as audits, \
+                        mock.patch.object(self.store, 'save_soon', wraps=self.store.save_soon) as saves:
                     status, body, response_headers = self.request(method, path, payload, headers)
                 self.assertEqual(status, 401, body)
                 self.assertEqual((body['error']['code'], body['error']['message']),
                                  ('unauthenticated', 'Invalid or expired reset value'))
-                self.assertEqual(hashes.call_count, 1)
-                self.assertEqual(expiry.call_count, 1)
+                operations.append((hashes.call_count, expiry.call_count, checks.call_count,
+                                   failures.call_count, audits.call_count, saves.call_count))
                 answers.append({name: response_headers.get(name) for name in
                                 ('Cache-Control', 'Pragma', 'WWW-Authenticate', 'X-Content-Type-Options',
                                  'Content-Security-Policy', 'Referrer-Policy')})
         self.assertTrue(all(answer == answers[0] for answer in answers))
+        self.assertTrue(all(count == operations[0] for count in operations), operations)
+        self.assertEqual(operations[0], (1, 1, 1, 1, 1, 1))
 
     def test_wrong_codes_share_signin_throttle_across_id_and_login_aliases(self):
         bob = self.make_account('bob', 'bob-password-1234')

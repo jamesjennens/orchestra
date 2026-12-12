@@ -37,7 +37,7 @@ class Harness(unittest.TestCase):
         self.actor = actor
         payload = dict(schema_version=1, operation=operation, operation_id='op-%d' % self.count, task=TASK,
                        previous=w.project(self.issue)['latest_comment_id'], **extra)
-        return w.execute([self.issue], TASK, actor, payload, self.run_native)['comment_id']
+        return w.execute([self.issue], TASK, actor, payload, self.run_native, ci_gate={'mode': 'off'})['comment_id']
 
     def contribute(self, commit=COMMIT, actor='worker'):
         current = w.project(self.issue)['contribution']
@@ -101,7 +101,7 @@ class WriteRuleTests(Harness):
         self.actor = 'owner'
         approved = w.execute([self.issue], TASK, 'owner', dict(
             schema_version=1, operation='approve', operation_id='approve-1', task=TASK, previous=contribution,
-            contribution=contribution, summary='Accepted'), self.run_native)
+            contribution=contribution, summary='Accepted'), self.run_native, ci_gate={'mode': 'off'})
         self.assertEqual(approved['review_state'], 'awaiting-integration')
         # A recommendation is not accepted as an approval by the chain's own writer either.
         with self.assertRaises(ValueError):

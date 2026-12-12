@@ -488,6 +488,8 @@ export function createApi(transport, binaryTransport = fetchBinaryTransport) {
 
     // accounts (superuser)
     accounts: () => call('GET', '/v1/accounts'),
+    agentCredentialPolicy: () => call('GET', '/v1/admin/agent-credential-policy'),
+    updateAgentCredentialPolicy: (values) => mutate('PATCH', '/v1/admin/agent-credential-policy', values),
     createAccount: (username, display_name) => mutate('POST', '/v1/accounts', { username, display_name }),
     issueReset: (uid) => mutate('POST', `/v1/accounts/${uid}/reset`, {}),
     disableAccount: (uid) => mutate('POST', `/v1/accounts/${uid}/disable`, {}),
@@ -499,6 +501,11 @@ export function createApi(transport, binaryTransport = fetchBinaryTransport) {
     project: (pid) => call('GET', `/v1/projects/${pid}`),
     ownerFacts: (pid, params) => call('GET', pid
       ? `/v1/projects/${encodeURIComponent(pid)}/owner-facts` : '/v1/me/owner', { params }),
+    ownerTodos: (params) => call('GET', '/v1/me/owner/todos', { params }),
+    changeOwnerTodo: (pid, id, action, body) => mutate('POST',
+      `/v1/projects/${encodeURIComponent(pid)}/owner-todos/${encodeURIComponent(id)}/${action}`, body),
+    seeOwnerReply: (pid, id) => mutate('POST',
+      `/v1/projects/${encodeURIComponent(pid)}/owner-replies/${encodeURIComponent(id)}/seen`, {}),
     lifecycle: readLifecycle,
     // The read-only merge check (kittrial-5bb.374). No key and no write.
     integrationCheck: (pid, tid, target) => call('GET',

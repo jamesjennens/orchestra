@@ -663,6 +663,70 @@ class OwnerEvidenceTests(unittest.TestCase):
                     field: ACCOUNT}, 'bad-' + field, self.native)
         self.assertEqual(self.native.writes(), [])
 
+    def test_owner_protected_draft_resent_with_fresh_id_gets_owner_refusal_before_duplicate_lookup(self):
+        """kittrial-5bb.667 item 1 (.624 Fable SHOULD-1 / P5): authority runs before duplicate lookup."""
+        for accepted_first in (False, True):
+            with self.subTest(accepted_first=accepted_first):
+                self.native.actor = ACCOUNT
+                item = http.apply(self.path, self.context, 'create', {
+                    'kind': 'requirement', 'parent': 'job-1', 'title': 'Owner text',
+                    'description': 'Owner pending content'}, 'p5-create-' + str(accepted_first), self.native)
+                if accepted_first:
+                    item = self.accept(item, 'p5-accept-' + str(accepted_first))
+                    item = http.apply(self.path, self.context, 'revise', {
+                        'expected_revision': item['revision'], 'expected_sha256': item['sha256'],
+                        'description': 'Owner pending edit'}, 'p5-owner-edit', self.native, item['id'])
+                row = self.native.row(item['id'])
+                latest = records.latest_revision(records.existing_revisions(row))
+                before = copy.deepcopy(row)
+                writes = len(self.native.writes())
+                receipts = {p.relative_to(self.path).as_posix(): p.read_bytes() for p in self.path.rglob('*.json')}
+                # Contributor re-sends the exact same owner-protected draft under a FRESH operation_id.
+                payload = {
+                    'schema_version': 1,
+                    'operation_id': 'p5-fresh-contributor-' + str(accepted_first),
+                    'operation': 'revise' if accepted_first else 'draft',
+                    'kind': 'requirement',
+                    'task': item['id'],
+                    'key': latest['key'],
+                    'title': latest['title'],
+                    'description': latest['description'],
+                    'revision': latest['revision'],
+                    'acceptance_state': 'draft',
+                }
+                self.native.actor = 'alice'
+                with self.assertRaisesRegex(ValueError, 'belongs to the project owner.*Propose'):
+                    records.apply_native(payload, 'alice', self.native, self.path)
+                self.assertEqual(self.native.row(item['id']), before)
+                self.assertEqual(len(self.native.writes()), writes)
+                self.assertEqual(
+                    {p.relative_to(self.path).as_posix(): p.read_bytes() for p in self.path.rglob('*.json')},
+                    receipts)
+
+    def test_unlisted_operator_resent_equal_revision_with_fresh_id_gets_authority_refusal_before_duplicate_lookup(self):
+        """kittrial-5bb.667 item 1 (.624): operator allowlist check (keyed_records.py:492) precedes duplicate lookup."""
+        from test_requirement_records import RequirementRecordTests
+        item = self.create()
+        latest = records.latest_revision(records.existing_revisions(self.native.row(item['id'])))
+        accept_payload = RequirementRecordTests().accept(task=item['id'], key=latest['key'])
+        self.native.actor = 'operator'
+        records.apply_native(accept_payload, 'operator', self.native, self.path,
+                             operator=True, operators=['operator'])
+        row = self.native.row(item['id'])
+        before = copy.deepcopy(row)
+        writes = len(self.native.writes())
+        receipts = {p.relative_to(self.path).as_posix(): p.read_bytes() for p in self.path.rglob('*.json')}
+        fresh_unlisted = dict(accept_payload, operation_id='p5-fresh-unlisted-operator')
+        self.native.actor = 'rogue'
+        with self.assertRaisesRegex(ValueError, 'not a server-side configured operator'):
+            records.apply_native(fresh_unlisted, 'rogue', self.native, self.path,
+                                 operator=True, operators=['operator'])
+        self.assertEqual(self.native.row(item['id']), before)
+        self.assertEqual(len(self.native.writes()), writes)
+        self.assertEqual(
+            {p.relative_to(self.path).as_posix(): p.read_bytes() for p in self.path.rglob('*.json')},
+            receipts)
+
 
 if __name__ == '__main__':
     unittest.main()
