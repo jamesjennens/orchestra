@@ -3,6 +3,11 @@
 M1 (R11/D4 false 200s, 7a-7d, unmocked owner reads), M2 (a real unreadable guidance block), M3 (an unentitled hold
 rebuilt at final validation), M4 (pins for Z1, Z2, Z4, Z5, Z8, Z9), S1 (the clock after the renewed decision, Z3),
 S3 (the coordinator rebuild's wait block, Z6). Every route item is driven through GET /v1/agents/me/wait.
+
+The Rc2* classes answer the combined request rc-207r2 (01a268ae; codexrev review-k207r2-codexrev.md 1fa3ab5a with the
+GLM review): m1 admission and one budget through final validation, m3 the wake-log budget per project, m4 the
+endpoint guidance reader's own failure result, m6 the endpoint owner read unsubstituted, s1 the plan-answer row both
+ways, s2 the close meeting the publisher at the mutex, s4 the largest valid timeout.
 """
 import contextlib
 import tempfile
@@ -14,9 +19,13 @@ from unittest import mock
 
 import guidance
 import http_service
+import owner_todos
 import test_coordinator_blocking_wait as blocking
 import test_http_agents
 import test_wait_activity_handoff_207 as handoff
+import test_wait_review_207r2 as r2
+import waiting
+import wake_log
 import work
 from test_wait_review_207r2 import Case, raw
 from test_worker_hold_207 import WORKER
@@ -69,6 +78,19 @@ class M1PartialCoverage(R3Case):
         self.uncoordinate()
         note = dict(NOTE, to={'project': self.project})
         with self.notes([note]):
+            since = self.worker_since()
+            with self.snapshot([], complete=False), self.owner_read():
+                status, retry, body = raw(self.port, WORKER + '?timeout=1&since=' + since, self.agent)
+        self.assertEqual((503, '5'), (status, retry), body)
+        self.assertNotIn('items', body)
+
+    def test_7a_an_unchanged_owner_reply_does_not_hide_an_incomplete_snapshot(self):
+        """rc-207r2 m5 (b), after the rebase onto main: owner replies (main's _fold_owner_replies) move the
+        fingerprint like a note, so they are judged with the snapshot's coverage too."""
+        self.uncoordinate()
+        reply = {'id': 'reply_1', 'project': self.project, 'todo': 'todo_1'}
+        with mock.patch.object(owner_todos.OwnerTodos, 'read_replies',
+                               lambda todos, principal, pointers=False, project=None: [dict(reply)]):
             since = self.worker_since()
             with self.snapshot([], complete=False), self.owner_read():
                 status, retry, body = raw(self.port, WORKER + '?timeout=1&since=' + since, self.agent)
@@ -469,6 +491,260 @@ class S2T1fBarrier(handoff.HandoffCase):
 
     def test_the_ordinary_request_samples_first_and_locks_last(self):
         self.inverted(one_private=False)
+
+
+
+class Rc2M1AdmissionAndOneBudget(R3Case):
+    """rc-207r2 m1: a held answer rebuilt at final validation reads inside a wait place, the rebuilds of one reply
+    share one read budget, and an unchanged rebuild still says it timed out."""
+
+    def observed_passes(self):
+        reads = []
+        real = http_service.ApiHandler._worker_pass
+
+        def observe(handler, *args, **kwargs):
+            with self.slots._lock:
+                reads.append((self.slots._total, kwargs.get('budget')))
+            return real(handler, *args, **kwargs)
+        return reads, mock.patch.object(http_service.ApiHandler, '_worker_pass', observe)
+
+    def test_a_rebuilt_held_pass_reads_inside_a_wait_place(self):
+        since = self.worker_since()
+        reads, observing = self.observed_passes()
+        with self.churn(), observing:
+            answer = self.worker('timeout=1&since=' + since)
+        self.assertEqual(200, answer.status, answer.data)
+        self.assertGreaterEqual(len(reads), 2, reads)
+        self.assertEqual({1}, {total for total, _budget in reads}, reads)
+        self.assertTrue(self.free())
+
+    def test_gaining_the_first_project_at_final_validation_reads_inside_a_wait_place(self):
+        self.unentitle()
+        since = self.worker_since()
+        real = http_service.ApiHandler._finalize_wait
+
+        def regain(handler, ctx, status, response):
+            answer = self.request('PATCH', '/v1/agents/%s' % self.agent_id, {'projects': [self.project]},
+                                  token=self.tokens['cora'])
+            self.assertEqual(200, answer.status, answer.data)
+            return real(handler, ctx, status, response)
+        reads, observing = self.observed_passes()
+        with mock.patch.object(http_service.ApiHandler, '_finalize_wait', regain), observing, \
+                self.snapshot([], complete=False), self.owner_read(complete=False):
+            status, retry, body = raw(self.port, WORKER + '?timeout=5&since=' + since, self.agent)
+        self.assertEqual((503, '5'), (status, retry), body)
+        self.assertEqual([1], [total for total, budget in reads if budget is not None], reads)
+        self.assertTrue(self.free())
+
+    def test_the_rebuilds_of_one_reply_share_one_read_budget(self):
+        since = self.worker_since()
+        real_rebuild = http_service.ApiHandler._worker_rebuild
+        real_pass = http_service.ApiHandler._worker_pass
+        final, budgets = threading.Event(), []
+
+        def observe(handler, *args, **kwargs):
+            if final.is_set():
+                budgets.append(kwargs.get('budget'))
+            return real_pass(handler, *args, **kwargs)
+
+        def rebuild(handler, *args, **kwargs):
+            final.set()
+            try:
+                return real_rebuild(handler, *args, **kwargs)
+            finally:
+                handler._wait_scope_at_read = ('changed',)      # the scope moves again before each check
+        with self.churn(), mock.patch.object(http_service.ApiHandler, '_worker_rebuild', rebuild), \
+                mock.patch.object(http_service.ApiHandler, '_worker_pass', observe):
+            status, _retry, body = raw(self.port, WORKER + '?timeout=1&since=' + since, self.agent)
+        self.assertEqual(503, status, body)
+        self.assertEqual(3, len(budgets), budgets)
+        self.assertEqual(1, len(set(budgets)), budgets)
+        self.assertTrue(self.free())
+
+    def test_an_unchanged_rebuilt_hold_says_it_timed_out(self):
+        since = self.worker_since()
+        with self.churn():
+            answer = self.worker('timeout=1&since=' + since)
+        self.assertEqual(200, answer.status, answer.data)
+        self.assertIs(False, answer.data['changed'])
+        self.assertIs(True, answer.data['wait']['timed_out'], answer.data)
+
+
+class Rc2M3WakeLogBudget(R3Case):
+    """rc-207r2 m3: once a pass's budget is spent, no later project's wake-log lookup or observation starts."""
+
+    def spend(self, at):
+        """A hold over two projects whose wake-log ``at`` ('dir' or 'observe') of the first spends the budget."""
+        beta = self.create_project(self.admin, 'Beta')
+        self.assertEqual(200, self.member('cora', 'coordinator', project=beta, token=self.admin).status)
+        token, _agent_id = self.agent_with_id('cora', 'Two', projects=[self.project, beta])
+        since = self.worker_since(token)
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        offset, io = [0.0], []
+        real_monotonic = time.monotonic
+
+        def spent(kind, project):
+            io.append((kind, project))
+            if kind == at:
+                offset[0] += http_service.ApiHandler.WORKER_READ_BUDGET + 1
+
+        def directory(project_id):
+            spent('dir', project_id)
+            return Path(holder.name) / project_id
+
+        def observe(project_dir, *args, **kwargs):
+            spent('observe', project_dir.name)
+            return []
+        with mock.patch.object(time, 'monotonic', lambda: real_monotonic() + offset[0]), \
+                mock.patch.object(self.backend, 'wake_project_dir', directory, create=True), \
+                mock.patch.object(wake_log, 'observe', observe):
+            status, retry, body = raw(self.port, WORKER + '?timeout=1&since=' + since, token)
+        self.assertEqual((503, '5'), (status, retry), body)
+        return io
+
+    def test_no_wake_log_io_for_a_later_project_once_an_observation_spent_the_budget(self):
+        io = self.spend('observe')
+        self.assertEqual(['dir', 'observe'], [kind for kind, _project in io], io)
+        self.assertEqual(1, len({project for _kind, project in io}), io)
+
+    def test_no_observation_once_the_directory_lookup_spent_the_budget(self):
+        io = self.spend('dir')
+        self.assertEqual(['dir'], [kind for kind, _project in io], io)
+
+
+class Rc2M4CanonicalGuidance(R3Case):
+    """rc-207r2 m4: the endpoint backend's own guidance reader, unsubstituted, failing its text read (OSError)."""
+
+    def test_the_endpoint_guidance_reader_failing_its_text_read_is_unavailable_on_a_hold(self):
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        endpoint = object.__new__(http_service.EndpointBackend)
+        endpoint.root = holder.name
+        project_path = Path(holder.name) / 'projects' / self.project
+        project_path.mkdir(parents=True)
+        guidance.write_guidance(project_path, 'Read the plan before you start.', 'operator-1')
+        actor = actor_of(self)
+        self.assertFalse(endpoint.guidance_state(self.project, actor).get('unreadable'))
+        since = self.worker_since()
+        with mock.patch.object(guidance, 'read_text', side_effect=OSError('injected text read failure')):
+            self.assertIs(True, endpoint.guidance_state(self.project, actor).get('unreadable'))
+            with mock.patch.object(http_service, 'serves_web_guidance', lambda: (True, True)), \
+                    mock.patch.object(self.backend, 'guidance_state', endpoint.guidance_state, create=True):
+                status, retry, body = raw(self.port, WORKER + '?timeout=1&since=' + since, self.agent)
+                plain = self.worker('since=' + since)
+        self.assertEqual((503, '5'), (status, retry), body)
+        self.assertNotIn('items', body)
+        self.assertEqual(200, plain.status, plain.data)
+
+
+class Rc2M6ProductionOwnerReads(R3Case):
+    """rc-207r2 m6: the endpoint owner read runs unsubstituted under the hold (only its process boundary, _run, is a
+    canned `work --owner` page), so a held row's plan-answer fields decide its move. The in-process adapter is the one
+    M1PartialCoverage.test_a_named_review_wakes_through_the_real_owner_read runs."""
+
+    def test_the_endpoint_owner_read_runs_unsubstituted_under_the_hold(self):
+        self.uncoordinate()
+        actor = actor_of(self)
+        endpoint = object.__new__(http_service.EndpointBackend)
+        endpoint.actor_namespace = 'service'
+        calls = []
+        base = {'title': 't', 'status': 'open', 'owner': actor, 'review_state': 'none', 'contribution_id': None,
+                'pending_review_items': 0}
+        page = {'items': [dict(base, task='task-mine'),
+                          dict(base, task='task-plan', plan_answer_pending=True, next_actor_id='coordinator-c')],
+                'next_offset': None, 'total': 2}
+
+        def run(action, project_id, namespace, args):
+            calls.append((action, project_id, list(args)))
+            return page
+        endpoint._run = run
+        since = self.worker_since()
+        with self.snapshot([], complete=False), \
+                mock.patch.object(self.backend, 'agent_owner_rows', endpoint.agent_owner_rows, create=True):
+            answer = self.worker('timeout=1&since=' + since)
+        self.assertEqual(200, answer.status, answer.data)
+        self.assertEqual(['task-mine'], [item['task'] for item in answer.data['items']], answer.data)
+        self.assertTrue(calls, 'the endpoint owner read never ran')
+        self.assertEqual(('work', self.project), calls[0][:2])
+        self.assertIn('--owner', calls[0][2])
+
+
+class Rc2S1PlanAnswerRowBothWays(R3Case):
+    """rc-207r2 s1 (R6): the plan-answer row follows the pass's coordinate right both ways, and the slot is freed."""
+
+    def test_the_plan_answer_row_follows_the_coordinate_grant_both_ways(self):
+        actor = actor_of(self)
+        plan = self.plan_row('task-plan', actor)
+        with self.snapshot([]):
+            since = self.worker_since()
+        with self.snapshot([plan]):
+            granted = self.worker('timeout=1&since=' + since)
+            self.assertTrue(self.free())
+            self.uncoordinate()
+            revoked = self.worker('timeout=1&since=' + granted.data['fingerprint'])
+        self.assertEqual(200, granted.status, granted.data)
+        self.assertEqual([('task-plan', 'you')],
+                         [(item['task'], item['whose_move']) for item in granted.data['items']])
+        self.assertEqual(200, revoked.status, revoked.data)
+        self.assertEqual(([], True), (revoked.data['items'], revoked.data['changed']))
+        self.assertTrue(self.free())
+
+
+class Rc2S2CloseMeetsThePublisherAtTheMutex(r2.ActivityCase):
+    """rc-207r2 s2 (R8): the publisher has built its candidate and waits for the mutex when shutdown closes
+    admission; it must read closure under the mutex, so the use is dropped and counted, never published."""
+
+    def test_a_close_while_the_publisher_waits_for_the_mutex_drops_it(self):
+        real = self.svc._accepted_lock
+        arrived, proceed = threading.Event(), threading.Event()
+        publisher = {}
+
+        class Gate:
+            def __enter__(gate):
+                if threading.current_thread() is publisher.get('thread'):
+                    arrived.set()
+                    proceed.wait(10)
+                real.acquire()
+                return gate
+
+            def __exit__(gate, *exc):
+                real.release()
+                return False
+
+            def acquire(gate, *args, **kwargs):
+                return real.acquire(*args, **kwargs)
+
+            def release(gate):
+                return real.release()
+        principal = self.at(self.private(), self.base_moment + 1000)
+        result = {}
+
+        def publish():
+            result['accepted'] = self.accept(principal)
+        with mock.patch.object(self.svc, '_accepted_lock', Gate()):
+            thread = threading.Thread(target=publish, daemon=True)
+            publisher['thread'] = thread
+            thread.start()
+            self.assertTrue(arrived.wait(10))
+            self.svc.stop_activity()
+            proceed.set()
+            thread.join(10)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual((False, 0, 1), (result.get('accepted'), len(self.candidates()),
+                                         self.svc.activity_counters['dropped_closed']))
+
+
+class Rc2S4TimeoutUpperBound(R3Case):
+    """rc-207r2 s4: 25 is a valid hold (200 with its wait block); 26 is refused."""
+
+    def test_25_holds_and_26_is_refused(self):
+        since = waiting.digest(['an older cursor'])
+        held = self.worker('timeout=25&since=' + since)
+        self.assertEqual(200, held.status, held.data)
+        self.assertEqual(('soft', True), (held.data['wait']['deadline_kind'], held.data['wait']['blocked']))
+        self.assertEqual(400, self.worker('timeout=26&since=' + since).status)
+        self.assertTrue(self.free())
 
 
 if __name__ == '__main__':

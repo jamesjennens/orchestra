@@ -595,18 +595,22 @@ class R12T4bOneSlowSave(conditions.T4aKeepAliveOfferNeverWaits):
                 time.sleep(slow)
             return real_write()
 
-        real_offer = service.offer_activity
+        real_send = http_service.ApiHandler._send_json
 
-        def offer():
-            marks.setdefault('sent', time.monotonic())   # the reply's bytes are out: the offer follows the send
-            return real_offer()
+        def send(handler, status, body):
+            result = real_send(handler, status, body)
+            if handler.path.startswith('/v1/agents/me/wait'):
+                # rc-207r2 s3 (R12 T4b): the clock starts when the reply's bytes are out, before the hand-off and
+                # the offer, so time spent at publication is measured too.
+                marks.setdefault('sent', time.monotonic())
+            return result
 
         def served(handler, method):
             if 'sent' in marks:
                 marks.setdefault('entered', time.monotonic())
             return real_served(handler, method)
         with mock.patch.object(service.store, '_write', write), \
-                mock.patch.object(service, 'offer_activity', offer), \
+                mock.patch.object(http_service.ApiHandler, '_send_json', send), \
                 mock.patch.object(http_service.ApiHandler, '_dispatch_served', served):
             connection = http.client.HTTPConnection('127.0.0.1', self.port, timeout=30)
             try:
