@@ -2142,14 +2142,13 @@ def guest_request(service, link_id, cookie_token, action, payload, *, secure, en
             check_record(record)
             _narrowing(service)
             return 200, {'link': record['id'], 'state': 'bound', 'forgotten': True}, True
-        # Non-forget write after decision, open interview, expiry and CSRF all passed: spend the bind nonce.
-        if record['bind_nonce_hash'] is not None:
-            record['bind_nonce_hash'] = None
-            record['bind_nonce_until'] = None
-            check_record(record)
-            _narrowing(service)
         if action == 'pause' and _paused(lines):
             # Already paused: no line, and the idle limit is not refreshed (G15).
+            if record['bind_nonce_hash'] is not None:
+                record['bind_nonce_hash'] = None
+                record['bind_nonce_until'] = None
+                check_record(record)
+                _narrowing(service)
             return 200, {'line': None, 'paused': True, 'replayed': False}, False
         operation = payload.get('operation_id')
         if not any(line['operation_id'] == operation for line in lines):
@@ -2163,6 +2162,12 @@ def guest_request(service, link_id, cookie_token, action, payload, *, secure, en
                 guest_name(service, record), now=service._now())
         except interview_store.Refusal as error:
             raise _refused(error) from None
+        # Spend the bind nonce only once the write itself succeeded (G4, G19).
+        if record['bind_nonce_hash'] is not None:
+            record['bind_nonce_hash'] = None
+            record['bind_nonce_until'] = None
+            check_record(record)
+            _narrowing(service)
         if not line['replayed']:
             _touch(service, folder, record)
         return 200, {'line': line, 'paused': action == 'pause', 'replayed': line['replayed']}, False
