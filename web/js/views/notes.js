@@ -1,3 +1,4 @@
+import { ownerReplyItems } from './owner_todos.js';
 // Notes between coordinators (kittrial-5bb.447): notes to this project's coordinators and the notes it sent, shown
 // as text, never as markup. A note goes only to a project linked with this one in a program (the server checks the
 // link live); a reply threads to the note it answers and settles it, and "Noted" settles a note that needs no reply.
@@ -163,7 +164,10 @@ export async function page(ctx, { pid }) {
     let links = null;
     try { links = await ctx.api.programLinks(pid); } catch { links = null; }
     const items = (read && read.items) || [];
+    const replies = (read && read.owner_replies) || [];
     host.replaceChildren(head(), bar,
+      replies.length ? h('section', { class: 'stack' }, h('h2', null, 'Addressed owner replies'),
+        ownerReplyItems(ctx, replies, draw)) : null,
       items.length ? h('ol', { class: 'stack' }, ...items.map((note) => noteItem(ctx, pid, note, box, draw)))
         : h('p', { class: 'muted' }, box === 'to' ? 'No note to this project’s coordinators.' : 'No note sent from this project.'),
       writeForm(ctx, pid, linkedProjects(links), draw));
