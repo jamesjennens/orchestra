@@ -105,14 +105,20 @@ Timing:
   `wait.seconds` says how long it really held.
 - Passes START at least 5 seconds apart, or four times the cost of the slowest pass when that is longer,
   counted from the previous pass's start. When the deadline leaves no room for another pass, the hold
-  answers without one (a 1 second hold makes one pass).
+  answers without one. With the 5 second floor a hold of 5 seconds or less makes one pass. The clock is
+  read again after each sleep and after each renewed authority decision; either can end the hold
+  without another pass.
 - Each pass has a 30 second read budget, checked before every read and again before the pass is
   accepted. A canonical (endpoint) read started inside it is given only the time that is left, and its
   process group is stopped when that runs out. A read inside the service process is not interrupted, so a
   pass can overrun its budget by that one read.
 - These end the hold with `503 unavailable` and `Retry-After: 5`, carrying no task data and never an
-  "unchanged" answer: a pass past its budget, a read that could not finish, a failed guidance read, and a
-  project read past the bounded snapshot that the owner-filtered read below cannot settle. Read
+  "unchanged" answer: a pass past its budget, a read that could not finish, a failed or unreadable
+  guidance read, an owner-filtered read (below) that was itself cut short, and a project read past the
+  bounded snapshot that the owner-filtered read cannot settle. In a project where the agent holds the
+  coordinator grant, an incomplete snapshot is never settled: a plan answer it owes on a task it does not
+  hold is not in the owner-filtered read. Elsewhere an incomplete snapshot answers only an established
+  change, judged with notes included. Read
   `/v1/agents/me/next`, or poll without `timeout`, instead.
 - Give the client's own transport timeout a margin over 25 + 30 seconds; 90 seconds is enough when the
   canonical endpoint serves the reads.
@@ -123,7 +129,8 @@ Coverage:
   made only when the snapshot leaves one of them open: an incomplete snapshot, or a delivery awaiting
   review that someone else holds. A plain poll without `timeout` is unchanged and makes no such read.
 - If the caller's authority changes but stays valid before the reply leaves, a held answer is rebuilt as
-  one pass of the same hold. A refusal, a busy answer or a malformed request is not rebuilt: it keeps its
+  one pass of the same hold. That includes the ordinary empty answer of a hold that had no eligible project:
+  if the new authority has one, the reply is one held pass with a `wait` block. A refusal, a busy answer or a malformed request is not rebuilt: it keeps its
   status and `Retry-After`.
 
 Authority:
