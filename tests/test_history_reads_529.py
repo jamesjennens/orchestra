@@ -1,5 +1,5 @@
 """History reads (kittrial-5bb.529): newest-first and since=, whole comments with
-canonical body + one-release text alias + body_bytes + body_sha256, single-entry
+canonical body + compatibility text alias (removed no earlier than 0.2.0) + body_bytes + body_sha256, single-entry
 lookup (/history/entry) sharing the /history authorization gate, trim-safe in-process
 entry IDs, and explicit old-server detection.
 
@@ -772,6 +772,156 @@ class CanonicalHistoryReads529Tests(fixes.CanonicalEndpointCase):
                 resp = self._history(alex, project, task, {'since': bad})
                 self.assertEqual(400, resp.status, resp.data)
 
+    # -- r4 fail-first pins (rc-529r3.json) ----------------------------------
+    def test_r4_pre_r3_snapshot_without_rules_version_refused_on_continuation(self):
+        import briefing as briefing_mod
+        alex, project, task = self._project_and_task('snapshot rules version')
+        _seed_canonical_task(self.canonical_root, task, [
+            {'id': '1', 'author': 'alex', 'created_at': '2026-02-01T00:00:01Z', 'text': 'ordinary-1'},
+            {'id': '2', 'author': 'alex', 'created_at': '2026-02-01T00:00:02Z', 'text': 'ordinary-2'},
+        ])
+        # Build a pre-r3-shaped saved snapshot file (no `rules_version` field) containing a
+        # leaked reserved child-event comment, plus a matching canonical cursor.
+        stale_data = {
+            'project': project,
+            'task': task,
+            'entries': [
+                {'entry_id': '%s-c1' % task, 'kind': 'comment', 'issue_id': task, 'issue_title': '',
+                 'author': 'alex', 'timestamp': '2026-02-01T00:00:01Z', 'body': 'ordinary-1'},
+                {'entry_id': '%s-ev1-c10' % task, 'kind': 'comment', 'issue_id': task + '-ev1', 'issue_title': '',
+                 'author': 'alex', 'timestamp': '2026-02-01T00:00:02Z',
+                 'body': 'Kind: reference-entry-v1\n{"key": "stale.secret"}'},
+            ],
+            'checkpoints': [],
+            'invalid_checkpoints': [],
+        }
+        digest = briefing_mod.content_hash(stale_data)
+        proj_dir = self.canonical_root / 'projects' / project
+        cache_dir = proj_dir / '.history-snapshots'
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        (cache_dir / (digest + '.json')).write_text(
+            json.dumps({'captured_at': '2026-02-01T00:00:10+00:00', 'data': stale_data}),
+            encoding='utf-8',
+        )
+        stale_cursor = briefing_mod.token({
+            'v': 1, 'kind': 'history', 'project': project, 'task': task,
+            'snapshot': digest, 'since': None, 'index': 1, 'offset': 0,
+        })
+        # Canonical continuation MUST refuse the unversioned pre-r3 snapshot with the existing error.
+        with self.assertRaisesRegex(ValueError, 'unavailable/expired; restart history'):
+            briefing_mod.execute(self.canonical_root, proj_dir, project, 'alex/session', 'history',
+                                 [task, '--cursor', stale_cursor, '--json'], {}, lambda argv: '[]')
+
+        # Pre-r4 HTTP cursor minted without the rules-version binding is also refused (409).
+        principal = self.service.authenticate(alex)
+        old_http_cursor = http_service.make_cursor(
+            principal, project + '/' + task, {'limit': '1'}, 1,
+            http_service._pack_history_cursor(stale_cursor, project, task, False),
+            key=self.service.cursor_key(),
+        )
+        replayed = self._history(alex, project, task, {'limit': 1, 'cursor': old_http_cursor})
+        self.assertEqual(409, replayed.status, replayed.data)
+
+        # Positive control: a fresh r4 read writes a versioned snapshot and its continuation succeeds.
+        p1 = self._history(alex, project, task, {'limit': 1, 'whole': 'true'})
+        self.assertEqual(200, p1.status, p1.data)
+        self.assertTrue(p1.data['next_cursor'])
+        p2 = self._history(alex, project, task, {'limit': 1, 'whole': 'true', 'cursor': p1.data['next_cursor']})
+        self.assertEqual(200, p2.status, p2.data)
+        self.assertEqual(['ordinary-2'], [i['body'] for i in p2.data['items']])
+
+    def test_r4_canonical_pretty_json_exact_1mib_limit(self):
+        import briefing as briefing_mod
+        rows = [{'id': 'T', 'comments': [
+            {'id': str(i), 'created_at': '2026-01-01T00:00:00Z', 'author': 'a', 'text': 'x' * 65000}
+            for i in range(8)
+        ]}]
+
+        def encode():
+            snap = briefing_mod.snapshot(rows, 'pp', 'T')
+            res = briefing_mod.history_page(snap, 'pp', 'T', limit=20, whole=True)
+            res['captured_at'] = '2026-01-01T00:00:00.123456+00:00'
+            return len((json.dumps(res, ensure_ascii=False, indent=2) + '\n').encode('utf-8')), res
+
+        # Tune the 8 comments so that all 8 with `byte_limited: false` would be 1,048,577 bytes (2**20 + 1).
+        size0, _ = encode()
+        delta = (1024 * 1024 + 1) - size0
+        add, odd = divmod(delta, 2)
+        for c in rows[0]['comments']:
+            count = min(add, 535)
+            c['text'] += 'x' * count
+            add -= count
+        if odd:
+            rows[0]['comments'][0]['author'] += 'b'
+
+        size, res = encode()
+        self.assertLessEqual(size, 1024 * 1024, 'canonical pretty JSON %d > 1 MiB' % size)
+        self.assertTrue(res['byte_limited'])
+        self.assertTrue(res['next_cursor'])
+
+    def test_r4_endpoint_tracker_fault_with_anchor_text_stays_503(self):
+        backend = object.__new__(http_service.EndpointBackend)
+        backend._endpoint = mock.Mock(return_value={
+            'returncode': 2,
+            'fault': 'tracker',
+            'stderr': 'fixture diagnostic: Task not found: record anchor',
+        })
+        with self.assertRaises(http_service.HttpError) as caught:
+            backend._history_endpoint_call('pp', 'read', ['T', '--json'])
+        self.assertEqual(503, caught.exception.status)
+
+    def test_r4_child_event_row_that_is_record_anchor_excluded_404(self):
+        alex, project, task = self._project_and_task('child event is anchor')
+        events = [{
+            'id': task + '-evanchor', 'issue_type': 'event', 'title': 'hidden child anchor',
+            'description': 'child-anchor-description-secret', 'created_by': 'alex',
+            'created_at': '2026-02-01T00:00:02Z',
+            'labels': ['reference'], 'status': 'closed',
+            'dependencies': [{'type': 'parent-child', 'depends_on_id': task}],
+            'comments': [
+                {'id': '1', 'author': 'alex', 'created_at': '2026-02-01T00:00:03Z',
+                 'text': 'Kind: reference-entry-v1\n{"key": "child.anchor.record"}'},
+                {'id': '2', 'author': 'alex', 'created_at': '2026-02-01T00:00:04Z',
+                 'text': 'ordinary comment inside child anchor row'},
+            ],
+        }]
+        _seed_canonical_task(self.canonical_root, task, [
+            {'id': '1', 'author': 'alex', 'created_at': '2026-02-01T00:00:01Z', 'text': 'visible-parent'},
+        ], events=events)
+
+        whole = self._history(alex, project, task, {'whole': 'true', 'limit': 20})
+        self.assertEqual(200, whole.status, whole.data)
+        ids = [i['entry_id'] for i in whole.data['items']]
+        self.assertEqual(['%s-c1' % task], ids)
+        self.assertNotIn('%s-evanchor' % task, ids)
+        self.assertNotIn('%s-evanchor-c2' % task, ids)
+
+        r_ev = self._entry(alex, project, task, '%s-evanchor' % task)
+        self.assertEqual(404, r_ev.status, r_ev.data)
+        r_c2 = self._entry(alex, project, task, '%s-evanchor-c2' % task)
+        self.assertEqual(404, r_c2.status, r_c2.data)
+
+    def test_r4_http_endpoint_4096_headroom_enforced_on_whole_page(self):
+        alex, project, task = self._project_and_task('http headroom 4096')
+        # 8 comments of 65,100 bytes each: canonical pretty JSON is ~1,046,200 bytes
+        # (strictly between 1 MiB - 4096 = 1,044,480 and 1 MiB = 1,048,576).
+        body = 'h' * 65100
+        _seed_canonical_task(self.canonical_root, task, [
+            {'id': str(i + 1), 'author': 'alex', 'created_at': '2026-02-01T00:00:%02dZ' % (i + 1), 'text': body}
+            for i in range(8)
+        ])
+        p1 = self._history(alex, project, task, {'whole': 'true', 'limit': 20})
+        self.assertEqual(200, p1.status, p1.data)
+        self.assertLessEqual(len(p1.body), 1024 * 1024 - 4096,
+                             'HTTP page 1 (%d bytes) did not honor 4096-byte headroom' % len(p1.body))
+        self.assertEqual(7, len(p1.data['items']))
+        self.assertTrue(p1.data['next_cursor'])
+        p2 = self._history(alex, project, task, {'whole': 'true', 'limit': 20, 'cursor': p1.data['next_cursor']})
+        self.assertEqual(200, p2.status, p2.data)
+        self.assertLessEqual(len(p2.body), 1024 * 1024)
+        self.assertEqual(1, len(p2.data['items']))
+        self.assertIsNone(p2.data['next_cursor'])
+
 
 class InMemoryHistoryReads529Tests(test_http_agents.AgentHarness):
     """InMemoryBackend: ordering, since=, whole=, entry IDs, trim safety, and wait markers."""
@@ -1183,6 +1333,242 @@ class InMemoryHistoryReads529Tests(test_http_agents.AgentHarness):
         frags = [i for i in non_whole.data['items'] if i.get('entry_id') == 'e-10']
         self.assertEqual([0, 7, 14], [f['body_offset'] for f in frags])
         self.assertEqual(['part-0-', 'part-1-', 'part-2'], [f['body'] for f in frags])
+
+    # -- r4 fail-first pins (InMemoryBackend) ---------------------------------
+    def test_r4_inmemory_comment_index_survives_store_reload_and_prunes(self):
+        import http_auth
+        # 1. Ordinary posted comment.
+        posted = self.request('POST', '/v1/projects/%s/tasks/%s/comments' % (self.project, self.task),
+                              {'text': 'persisted-ordinary'}, token=self.admin, key='m529-r4-reload-1')
+        self.assertEqual(201, posted.status, posted.data)
+        ord_eid = '%s-c%s' % (self.task, posted.data['comment']['id'])
+
+        # 2. Detail-less mapped ordinary comment (files-path / CLI comments add shape).
+        principal = self.service.authenticate(self.admin)
+        task_obj = self.backend.state['tasks'][self.task]
+        files_rec = dict(id='comment_r4_files', issue_id=self.task, author='admin',
+                         text='Kind: task-file-v1\n{"path": "a.txt"}', created_at='2026-03-01T00:00:01Z')
+        task_obj.setdefault('comments', []).append(files_rec)
+        self.backend._event(self.project, self.task, 'comment', principal, 'admin', comment_id=files_rec['id'])
+        files_eid = '%s-c%s' % (self.task, files_rec['id'])
+
+        # 3. Detail-less mapped reserved comment.
+        res_rec = dict(id='comment_r4_reserved', issue_id=self.task, author='admin',
+                       text='Kind: reference-entry-v1\n{"key": "reload.secret"}', created_at='2026-03-01T00:00:02Z')
+        task_obj.setdefault('comments', []).append(res_rec)
+        res_ev_seq = int(self.backend.state.get('events_trimmed') or 0) + len(self.backend.state['events'])
+        self.backend._event(self.project, self.task, 'comment', principal, 'admin', comment_id=res_rec['id'])
+        res_ev_eid = '%s-e%d' % (self.task, res_ev_seq)
+        res_c_eid = '%s-c%s' % (self.task, res_rec['id'])
+
+        self.assertEqual('persisted-ordinary',
+                         self.backend.task_history_entry(self.project, self.task, ord_eid)['entry']['body'])
+        self.assertEqual(files_rec['text'],
+                         self.backend.task_history_entry(self.project, self.task, files_eid)['entry']['body'])
+        self.assertFalse(self.backend.task_history_entry(self.project, self.task, res_ev_eid)['found'])
+        self.assertFalse(self.backend.task_history_entry(self.project, self.task, res_c_eid)['found'])
+
+        # Persist state.json and open a brand-new Store + Service + InProcessBackend.
+        self.store.save()
+        reloaded_store = http_auth.Store(self.tmp_path / 'state.json')
+        reloaded_service = http_auth.Service(reloaded_store, public_url='https://office.example.invalid')
+        reloaded = http_service.InProcessBackend(reloaded_service)
+
+        r_ord = reloaded.task_history_entry(self.project, self.task, ord_eid)
+        self.assertTrue(r_ord['found'], r_ord)
+        self.assertEqual('persisted-ordinary', r_ord['entry']['body'])
+
+        r_files = reloaded.task_history_entry(self.project, self.task, files_eid)
+        self.assertTrue(r_files['found'], r_files)
+        self.assertEqual(files_rec['text'], r_files['entry']['body'])
+
+        # Reserved mapped detail-less event MUST stay suppressed after reload.
+        self.assertFalse(reloaded.task_history_entry(self.project, self.task, res_ev_eid)['found'])
+        self.assertFalse(reloaded.task_history_entry(self.project, self.task, res_c_eid)['found'])
+        whole_after = reloaded.task_history(self.project, self.task, 50, 0, whole=True)
+        self.assertNotIn(res_ev_eid, [i['entry_id'] for i in whole_after['items']])
+        self.assertNotIn(res_c_eid, [i['entry_id'] for i in whole_after['items']])
+
+        # Pushing >5000 events after reload MUST prune reloaded string keys from event_comment_ids.
+        reloaded_p = reloaded_service.authenticate(self.admin)
+        for _ in range(5010):
+            reloaded._event(self.project, None, 'task-updated', reloaded_p)
+        trimmed = int(reloaded.state.get('events_trimmed') or 0)
+        self.assertGreater(trimmed, res_ev_seq)
+        remaining_keys = list((reloaded.state.get('event_comment_ids') or {}).keys())
+        self.assertEqual([], remaining_keys, 'stale reloaded keys were not pruned: %r' % remaining_keys)
+
+    def test_r4_inmemory_unresolved_detailless_and_fragmented_reserved_suppressed_404(self):
+        task_obj = self.backend.state['tasks'][self.task]
+        # Case A: detail-less reserved comment event whose event time differs from comment created_at by 1s.
+        task_obj.setdefault('comments', []).append({
+            'id': 'comment_skew_res', 'issue_id': self.task, 'author': 'admin',
+            'text': 'Kind: reference-entry-v1\n{"key": "skew.secret"}',
+            'created_at': '2026-03-01T00:10:00Z',
+        })
+        ev_idx = len(self.backend.state['events'])
+        self.backend.state['events'].append({
+            'time': '2026-03-01T00:10:01Z', 'project': self.project, 'task': self.task,
+            'action': 'comment', 'user_id': 'u_admin', 'actor': 'admin',
+        })
+        # Case B: fragmented comment whose assembled body is a reserved record comment (split mid-prefix).
+        self.backend.state['events'].extend([
+            {'time': '2026-03-01T00:11:00Z', 'project': self.project, 'task': self.task,
+             'action': 'comment', 'entry_id': 'frag-res-1', 'body': 'Kind: ',
+             'body_offset': 0, 'continued': True, 'user_id': 'u_admin', 'actor': 'admin'},
+            {'time': '2026-03-01T00:11:00Z', 'project': self.project, 'task': self.task,
+             'action': 'comment', 'entry_id': 'frag-res-1',
+             'body': 'reference-entry-v1\n{"key": "frag.secret"}',
+             'body_offset': 6, 'continued': False, 'user_id': 'u_admin', 'actor': 'admin'},
+        ])
+
+        self.assertEqual(404, self._entry(self.admin, '%s-e%d' % (self.task, ev_idx)).status)
+        self.assertEqual(404, self._entry(self.admin, '%s-ccomment_skew_res' % self.task).status)
+        self.assertEqual(404, self._entry(self.admin, 'frag-res-1').status)
+
+        whole = self._history(self.admin, {'whole': 'true', 'limit': 50})
+        self.assertEqual(200, whole.status, whole.data)
+        ids = [i['entry_id'] for i in whole.data['items']]
+        self.assertNotIn('%s-e%d' % (self.task, ev_idx), ids)
+        self.assertNotIn('frag-res-1', ids)
+
+    def test_r4_inmemory_trim_splitting_fragment_group_returns_404_never_partial_body(self):
+        events = self.backend.state['events']
+        events[:] = [
+            {'project': self.project, 'task': self.task, 'actor': 'admin', 'action': 'note',
+             'time': '2026-01-01T00:00:00Z', 'entry_id': 'frag-split', 'body': body,
+             'body_offset': i, 'continued': i == 0}
+            for i, body in enumerate(('A', 'B'))
+        ]
+        events.extend(
+            {'project': self.project, 'task': 'other', 'action': 'note'}
+            for _ in range(4998)
+        )
+        before = self._entry(self.admin, 'frag-split')
+        self.assertEqual(200, before.status, before.data)
+        self.assertEqual('AB', before.data['entry']['body'])
+        self.assertEqual(sha256_utf8('AB'), before.data['entry']['body_sha256'])
+
+        # One append trims index 0 (fragment 'A'), leaving only fragment 'B' (body_offset=1).
+        principal = self.service.authenticate(self.admin)
+        self.backend._event(self.project, None, 'note', principal)
+
+        after = self._entry(self.admin, 'frag-split')
+        self.assertEqual(404, after.status, after.data)
+        whole = self._history(self.admin, {'whole': 'true', 'limit': 50})
+        self.assertEqual(200, whole.status, whole.data)
+        self.assertNotIn('frag-split', [i['entry_id'] for i in whole.data['items']])
+
+    def test_r4_inmemory_overlong_explicit_legacy_entry_id_bounded_and_addressable(self):
+        import briefing as briefing_mod
+        eid_a = ('e' * 512) + '1'
+        eid_b = ('e' * 512) + '2'
+        self.backend.state['events'][:] = [
+            {'entry_id': eid_a, 'action': 'comment', 'detail': 'body-one',
+             'time': '2026-01-01T00:00:01Z', 'project': self.project, 'task': self.task, 'actor': 'admin'},
+            {'entry_id': eid_b, 'action': 'comment', 'detail': 'body-two',
+             'time': '2026-01-01T00:00:02Z', 'project': self.project, 'task': self.task, 'actor': 'admin'},
+        ]
+        page = self._history(self.admin, {'whole': 'true', 'limit': 10})
+        self.assertEqual(200, page.status, page.data)
+        self.assertEqual(2, len(page.data['items']))
+        out_a, out_b = page.data['items'][0]['entry_id'], page.data['items'][1]['entry_id']
+        self.assertLessEqual(len(out_a), briefing_mod.HISTORY_ENTRY_ID_MAX)
+        self.assertLessEqual(len(out_b), briefing_mod.HISTORY_ENTRY_ID_MAX)
+        self.assertNotEqual(out_a, out_b)
+
+        r_a = self._entry(self.admin, out_a)
+        self.assertEqual(200, r_a.status, r_a.data)
+        self.assertEqual('body-one', r_a.data['entry']['body'])
+        self.assertEqual(sha256_utf8('body-one'), r_a.data['entry']['body_sha256'])
+
+        r_b = self._entry(self.admin, out_b)
+        self.assertEqual(200, r_b.status, r_b.data)
+        self.assertEqual('body-two', r_b.data['entry']['body'])
+        self.assertEqual(sha256_utf8('body-two'), r_b.data['entry']['body_sha256'])
+
+    def test_r4_inmemory_default_event_clock_uses_separate_tick_like_main(self):
+        ticks = iter([1797100000.0, 1797100001.0])
+        principal = self.service.authenticate(self.admin)
+        with mock.patch.object(self.service, '_now', side_effect=lambda: next(ticks)):
+            receipt = self.backend._task_comment(principal, self.project,
+                                                 {'task_id': self.task, 'text': 'clock-tick-body'})
+        ev = self.backend.state['events'][-1]
+        task_obj = self.backend.state['tasks'][self.task]
+        # Comment gets tick 1 (:40Z); raw event & task updated_at get tick 2 (:41Z), matching main.
+        self.assertEqual('2026-12-12T18:26:40Z', receipt['created_at'])
+        self.assertEqual('2026-12-12T18:26:41Z', ev['time'])
+        self.assertEqual('2026-12-12T18:26:41Z', task_obj['updated_at'])
+        # Side index still resolves the exact -c<id> despite the 1s clock difference.
+        cid_eid = '%s-c%s' % (self.task, receipt['id'])
+        found = self._entry(self.admin, cid_eid)
+        self.assertEqual(200, found.status, found.data)
+        self.assertEqual('clock-tick-body', found.data['entry']['body'])
+
+    def test_r4_inmemory_same_second_duplicate_comments_after_trim_uses_cid_map(self):
+        # Two identical-text comments by the same author in the EXACT SAME second:
+        # after trimming c1, only the side index (`event_comment_ids`) can preserve c2's -c id.
+        other = self.request('POST', '/v1/projects/%s/tasks' % self.project,
+                             {'title': 'same-sec-filler'}, token=self.admin, key='m529-r4-samesec-f').data['id']
+        principal = self.service.authenticate(self.admin)
+        with mock.patch.object(self.service, '_now', return_value=1797100000.0):
+            p1 = self.request('POST', '/v1/projects/%s/tasks/%s/comments' % (self.project, self.task),
+                              {'text': 'same-second-dup'}, token=self.admin, key='m529-r4-samesec-1')
+            self.assertEqual(201, p1.status, p1.data)
+            cid1 = p1.data['comment']['id']
+            for _ in range(4500):
+                self.backend._event(self.project, other, 'task-updated', principal)
+            p2 = self.request('POST', '/v1/projects/%s/tasks/%s/comments' % (self.project, self.task),
+                              {'text': 'same-second-dup'}, token=self.admin, key='m529-r4-samesec-2')
+            self.assertEqual(201, p2.status, p2.data)
+            cid2 = p2.data['comment']['id']
+            self.assertEqual(p1.data['comment']['created_at'], p2.data['comment']['created_at'])
+            for _ in range(600):
+                self.backend._event(self.project, other, 'task-updated', principal)
+
+        id1 = '%s-c%s' % (self.task, cid1)
+        id2 = '%s-c%s' % (self.task, cid2)
+        self.assertEqual(404, self._entry(self.admin, id1).status)
+        r2 = self._entry(self.admin, id2)
+        self.assertEqual(200, r2.status, r2.data)
+        self.assertEqual(id2, r2.data['entry_id'])
+        self.assertEqual('same-second-dup', r2.data['entry']['body'])
+
+    def test_r4_inmemory_unmapped_legacy_duplicate_comments_after_trim_uses_time_fallback(self):
+        # Unmapped legacy state (no event_comment_ids) with two duplicate-text comments at
+        # distinct seconds after a trim: only the timestamp check in the fallback separates c2 from evicted c1.
+        task_obj = self.backend.state['tasks'][self.task]
+        task_obj['comments'] = [
+            {'id': 'legacy_c1', 'issue_id': self.task, 'author': 'admin',
+             'text': 'legacy-dup', 'created_at': '2026-03-01T00:00:01Z'},
+            {'id': 'legacy_c2', 'issue_id': self.task, 'author': 'admin',
+             'text': 'legacy-dup', 'created_at': '2026-03-01T00:00:05Z'},
+        ]
+        self.backend.state['events_trimmed'] = 100
+        self.backend.state['event_comment_ids'] = {}
+        self.backend.state['events'] = [
+            {'time': '2026-03-01T00:00:05Z', 'project': self.project, 'task': self.task,
+             'action': 'comment', 'user_id': 'u_admin', 'actor': 'admin', 'detail': 'legacy-dup'},
+        ]
+        self.assertEqual(404, self._entry(self.admin, '%s-clegacy_c1' % self.task).status)
+        r2 = self._entry(self.admin, '%s-clegacy_c2' % self.task)
+        self.assertEqual(200, r2.status, r2.data)
+        self.assertEqual('%s-clegacy_c2' % self.task, r2.data['entry_id'])
+        self.assertEqual('legacy-dup', r2.data['entry']['body'])
+
+    def test_r4_inmemory_enriched_cjk_user_name_wire_bytes_under_1mib(self):
+        # Unknown 96-CJK-char native actor is echoed into user_name (288 UTF-8 bytes per item):
+        # HTTP wire bytes MUST stay <= 1 MiB even at limit=100.
+        self.backend.state['events'][:] = [
+            {'project': self.project, 'task': self.task, 'actor': '界' * 96, 'action': 'comment',
+             'time': '2026-01-01T00:00:00Z', 'entry_id': 'cjk-%03d' % i, 'detail': 'x' * 5080}
+            for i in range(100)
+        ]
+        page = self._history(self.admin, {'whole': 'true', 'limit': 100})
+        self.assertEqual(200, page.status, page.data)
+        self.assertLessEqual(len(page.body), 1024 * 1024,
+                             'InMemory enriched HTTP wire bytes %d > 1 MiB' % len(page.body))
+        self.assertGreater(len(page.data['items']), 0)
 
 
 class OldHttpServerDetection529Tests(unittest.TestCase):
