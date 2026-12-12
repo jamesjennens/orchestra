@@ -774,14 +774,16 @@ class CanonicalHistoryReads529Tests(fixes.CanonicalEndpointCase):
 
     # -- r4 fail-first pins (rc-529r3.json) ----------------------------------
     def test_r4_pre_r3_snapshot_without_rules_version_refused_on_continuation(self):
+        import base64
         import briefing as briefing_mod
         alex, project, task = self._project_and_task('snapshot rules version')
         _seed_canonical_task(self.canonical_root, task, [
             {'id': '1', 'author': 'alex', 'created_at': '2026-02-01T00:00:01Z', 'text': 'ordinary-1'},
             {'id': '2', 'author': 'alex', 'created_at': '2026-02-01T00:00:02Z', 'text': 'ordinary-2'},
         ])
-        # Build a pre-r3-shaped saved snapshot file (no `rules_version` field) containing a
-        # leaked reserved child-event comment, plus a matching canonical cursor.
+        # Build a pre-r3-shaped saved snapshot file (no `rules_version` field, exact 3c470980 layout)
+        # containing a leaked reserved child-event comment, written into the real canonical stub
+        # cache directory (self.canonical_root / project / '.history-snapshots').
         stale_data = {
             'project': project,
             'task': task,
@@ -796,39 +798,60 @@ class CanonicalHistoryReads529Tests(fixes.CanonicalEndpointCase):
             'invalid_checkpoints': [],
         }
         digest = briefing_mod.content_hash(stale_data)
-        proj_dir = self.canonical_root / 'projects' / project
+        proj_dir = self.canonical_root / project
         cache_dir = proj_dir / '.history-snapshots'
         cache_dir.mkdir(parents=True, exist_ok=True)
         (cache_dir / (digest + '.json')).write_text(
             json.dumps({'captured_at': '2026-02-01T00:00:10+00:00', 'data': stale_data}),
             encoding='utf-8',
         )
+        # Exact 3c470980 (r3) direct cursor payload (`v: 1`, no rules_version).
         stale_cursor = briefing_mod.token({
             'v': 1, 'kind': 'history', 'project': project, 'task': task,
             'snapshot': digest, 'since': None, 'index': 1, 'offset': 0,
         })
-        # Canonical continuation MUST refuse the unversioned pre-r3 snapshot with the existing error.
+        # 1. Canonical continuation MUST refuse the unversioned pre-r3 snapshot with the restart error.
         with self.assertRaisesRegex(ValueError, 'unavailable/expired; restart history'):
             briefing_mod.execute(self.canonical_root, proj_dir, project, 'alex/session', 'history',
                                  [task, '--cursor', stale_cursor, '--json'], {}, lambda argv: '[]')
 
-        # Pre-r4 HTTP cursor minted without the rules-version binding is also refused (409).
+        # 2. HTTP continuation with a versioned packed cursor pointing at the unversioned snapshot
+        # file on disk MUST be refused with 409 (pins briefing.execute rules_version check + 409 map).
         principal = self.service.authenticate(alex)
-        old_http_cursor = http_service.make_cursor(
+        stale_snap_b64 = base64.urlsafe_b64encode(bytes.fromhex(digest)).decode('ascii').rstrip('=')
+        versioned_to_stale_file = http_service.make_cursor(
             principal, project + '/' + task, {'limit': '1'}, 1,
-            http_service._pack_history_cursor(stale_cursor, project, task, False),
+            [stale_snap_b64, 1, 0, briefing_mod.HISTORY_SNAPSHOT_RULES_VERSION],
             key=self.service.cursor_key(),
         )
-        replayed = self._history(alex, project, task, {'limit': 1, 'cursor': old_http_cursor})
-        self.assertEqual(409, replayed.status, replayed.data)
+        replayed_stale_file = self._history(alex, project, task, {'limit': 1, 'cursor': versioned_to_stale_file})
+        self.assertEqual(409, replayed_stale_file.status, replayed_stale_file.data)
+        self.assertIn('unavailable/expired; restart history', replayed_stale_file.data['error']['message'])
 
-        # Positive control: a fresh r4 read writes a versioned snapshot and its continuation succeeds.
+        # 3. Positive control: a fresh read writes a rules_version=2 snapshot to disk and continues cleanly.
         p1 = self._history(alex, project, task, {'limit': 1, 'whole': 'true'})
         self.assertEqual(200, p1.status, p1.data)
         self.assertTrue(p1.data['next_cursor'])
         p2 = self._history(alex, project, task, {'limit': 1, 'whole': 'true', 'cursor': p1.data['next_cursor']})
         self.assertEqual(200, p2.status, p2.data)
         self.assertEqual(['ordinary-2'], [i['body'] for i in p2.data['items']])
+
+        # 4. Real pre-r4 (3c470980) 3-element packed cursor [snap_b64, 1, 0] (NOT packed by r4/r5)
+        # replayed over HTTP against the LIVE rules_version=2 snapshot MUST be refused with 409
+        # by _unpack_history_cursor (kills mutant r4_unpack_accept_pre_r4).
+        live_state = http_service.read_cursor(
+            principal, project + '/' + task, {'limit': '1', 'whole': 'true'}, p1.data['next_cursor'],
+            key=self.service.cursor_key(),
+        )
+        live_snap_b64 = live_state['x'][0]
+        pre_r4_packed_http_cursor = http_service.make_cursor(
+            principal, project + '/' + task, {'limit': '1'}, 1,
+            [live_snap_b64, 1, 0],  # exact 3c470980 packed list shape (no trailing rules_version)
+            key=self.service.cursor_key(),
+        )
+        replayed_pre_r4 = self._history(alex, project, task, {'limit': 1, 'cursor': pre_r4_packed_http_cursor})
+        self.assertEqual(409, replayed_pre_r4.status, replayed_pre_r4.data)
+        self.assertIn('unavailable/expired; restart history', replayed_pre_r4.data['error']['message'])
 
     def test_r4_canonical_pretty_json_exact_1mib_limit(self):
         import briefing as briefing_mod
@@ -921,6 +944,260 @@ class CanonicalHistoryReads529Tests(fixes.CanonicalEndpointCase):
         self.assertLessEqual(len(p2.body), 1024 * 1024)
         self.assertEqual(1, len(p2.data['items']))
         self.assertIsNone(p2.data['next_cursor'])
+
+    # -- r5 fail-first pins (rc-529r4.json) ----------------------------------
+    def test_r5_canonical_explicit_whole_false_applies_logical_visibility(self):
+        alex, project, task = self._project_and_task('canonical whole false optin')
+        events = [{
+            'id': task + '-ev1', 'issue_type': 'event', 'title': 'child event',
+            'description': 'child-event-visible', 'created_by': 'alex',
+            'created_at': '2026-02-01T00:00:02Z',
+            'dependencies': [{'type': 'parent-child', 'depends_on_id': task}],
+            'comments': [
+                {'id': '10', 'author': 'alex', 'created_at': '2026-02-01T00:00:03Z',
+                 'text': 'Kind: reference-entry-v1\n{"key": "child.secret"}'},
+            ],
+        }]
+        _seed_canonical_task(self.canonical_root, task, [
+            {'id': '1', 'author': 'alex', 'created_at': '2026-02-01T00:00:01Z', 'text': 'ordinary-body'},
+            {'id': '2', 'author': 'alex', 'created_at': '2026-02-01T00:00:04Z',
+             'text': 'Kind: reference-entry-v1\n{"key": "task.secret"}'},
+        ], events=events)
+
+        for params in (
+            {'whole': 'false', 'limit': 20},
+            {'whole': 'false', 'order': 'oldest', 'limit': 20},
+            {'whole': 'false', 'order': 'newest', 'limit': 20},
+            {'whole': 'false', 'since': '2026-02-01T00:00:00Z', 'limit': 20},
+        ):
+            with self.subTest(params=params):
+                resp = self._history(alex, project, task, params)
+                self.assertEqual(200, resp.status, resp.data)
+                self.assertIn('history_capabilities', resp.data)
+                self.assertFalse(resp.data['whole'])
+                self.assertEqual(2, resp.data['total'])
+                raw_text = resp.body.decode('utf-8')
+                self.assertNotIn('child.secret', raw_text)
+                self.assertNotIn('task.secret', raw_text)
+
+        # Direct EndpointBackend call accepts opt_in=True separately from whole=False.
+        direct = self.backend.task_history(project, task, 20, 0, whole=False, opt_in=True)
+        self.assertEqual(2, direct['total'])
+
+    def test_r5_continuation_generation_refuses_real_pre_r4_direct_and_string_cursors(self):
+        import tempfile
+        import briefing as briefing_mod
+
+        # (a) Exact direct canonical cursor produced by r3 commit 3c470980 on the 2-comment
+        # fixture (`pp`/`T`, comments ('one', 'two') at 2026-01-01T00:00:00Z).
+        r3_direct_cursor = (
+            'eyJpbmRleCI6MSwia2luZCI6Imhpc3RvcnkiLCJvZmZzZXQiOjAsInByb2plY3QiOiJwcCIs'
+            'InNpbmNlIjpudWxsLCJzbmFwc2hvdCI6IjM3YTMwMTQ4YjdhNzIzYWVmNTAxMWE5N2Y0NDBk'
+            'M2VhZTVmMzBhYmY1ZjBhOTE4ZDkzNjE3YzI1ZTE3MmJlYjIiLCJ0YXNrIjoiVCIsInYiOjF9'
+        )
+        rows = [dict(id='T', issue_type='task', title='Fixture', comments=[
+            dict(id=str(i), author='a', text=word, created_at='2026-01-01T00:00:00Z')
+            for i, word in enumerate(('one', 'two'), 1)
+        ])]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with mock.patch.object(briefing_mod, 'exported_rows', return_value=rows):
+                # Fresh r5 read writes rules_version=2 snapshot on disk and returns a new cursor.
+                fresh = json.loads(briefing_mod.execute(
+                    root, root, 'pp', 'reader', 'history', ['T', '--json', '--limit', '1'], {}, None,
+                ))
+                current_cursor = fresh['next_cursor']
+                self.assertNotEqual(r3_direct_cursor, current_cursor)
+                # Fresh r5 continuation succeeds.
+                nxt = json.loads(briefing_mod.execute(
+                    root, root, 'pp', 'reader', 'history',
+                    ['T', '--json', '--limit', '1', '--cursor', current_cursor], {}, None,
+                ))
+                self.assertEqual('two', nxt['entries'][0]['body'])
+                # Real r3 direct cursor MUST STILL be refused even AFTER the fresh read upgraded
+                # the saved snapshot file to rules_version=2.
+                with self.assertRaisesRegex(ValueError, 'unavailable/expired; restart history'):
+                    briefing_mod.execute(
+                        root, root, 'pp', 'reader', 'history',
+                        ['T', '--json', '--limit', '1', '--cursor', r3_direct_cursor], {}, None,
+                    )
+
+        # (c) Real pre-r3 (4aec2c8f) `kind=comment` raw string continuation cursor (`cursor['x']`
+        # is a raw briefing token string with v=1) MUST be refused with 409 restart error even
+        # after a fresh r5 read upgrades <digest>.json to rules_version=2.
+        alex, project = self._setup_project()
+        made = self.create_task(alex, project, 'd4 fixture', key='r5-d3-str-01')
+        self.assertEqual(201, made.status, made.data)
+        task = made.data['id']
+        state_file = self.canonical_root / 'canonical.json'
+        data = json.loads(state_file.read_text(encoding='utf-8'))
+        row = next(r for r in data['rows'] if r['id'] == task)
+        row['created_at'] = row['updated_at'] = '2026-01-01T00:00:00Z'
+        row['comments'] = [
+            {'id': '1', 'text': 'ordinary-1', 'author': 'alex', 'created_at': '2026-01-01T00:00:01Z'},
+            {'id': '2', 'text': 'ordinary-2', 'author': 'alex', 'created_at': '2026-01-01T00:00:02Z'},
+        ]
+        state_file.write_text(json.dumps(data), encoding='utf-8')
+        # Fresh r5 read writes rules_version=2 snapshot to disk.
+        fresh_http = self._history(alex, project, task, {'kind': 'comment', 'limit': 1})
+        self.assertEqual(200, fresh_http.status, fresh_http.data)
+
+        # Exact raw string cursor produced by commit 4aec2c8f (main) for GET /history?kind=comment&limit=1
+        # on project='alpha', task='kittrial-5bb.1' with the exact comments above.
+        main_4aec_kind_string_x = (
+            'eyJlbnRyeV9raW5kIjoiY29tbWVudCIsImluZGV4IjoxLCJraW5kIjoiaGlzdG9yeSIsIm9m'
+            'ZnNldCI6MCwicHJvamVjdCI6ImFscGhhIiwic2luY2UiOm51bGwsInNuYXBzaG90IjoiYzA3'
+            'MzM0MmFhYjQxOTEzNWMzMjcwYTcxNDI3OGQ1ZmYyOGNhY2NlNjc1MDkzNmZiMWNiZTlkOWRi'
+            'NDQ1NTdmZSIsInRhc2siOiJraXR0cmlhbC01YmIuMSIsInYiOjF9'
+        )
+        principal = self.service.authenticate(alex)
+        old_str_http_cursor = http_service.make_cursor(
+            principal, project + '/' + task, {'kind': 'comment', 'limit': '1'}, 1,
+            main_4aec_kind_string_x,
+            key=self.service.cursor_key(),
+        )
+        replayed_str = self._history(alex, project, task, {
+            'kind': 'comment', 'limit': 1, 'cursor': old_str_http_cursor,
+        })
+        self.assertEqual(409, replayed_str.status, replayed_str.data)
+        self.assertIn('unavailable/expired; restart history', replayed_str.data['error']['message'])
+
+        with self.assertRaisesRegex(http_service.HttpError, 'unavailable/expired; restart history'):
+            http_service._unpack_history_cursor(
+                main_4aec_kind_string_x, project, task, False, kind='comment',
+            )
+
+    def test_r5_default_paginated_response_differs_from_r3_only_in_next_cursor_and_docs_pinned(self):
+        alex, project = self._setup_project()
+        made = self.create_task(alex, project, 'd4 fixture', key='r5-d4-pin-01')
+        self.assertEqual(201, made.status, made.data)
+        task = made.data['id']
+        state_file = self.canonical_root / 'canonical.json'
+        data = json.loads(state_file.read_text(encoding='utf-8'))
+        row = next(r for r in data['rows'] if r['id'] == task)
+        row['created_at'] = row['updated_at'] = '2026-01-01T00:00:00Z'
+        row['comments'] = [
+            {'id': '1', 'text': 'ordinary-1', 'author': 'alex', 'created_at': '2026-01-01T00:00:01Z'},
+            {'id': '2', 'text': 'ordinary-2', 'author': 'alex', 'created_at': '2026-01-01T00:00:02Z'},
+        ]
+        state_file.write_text(json.dumps(data), encoding='utf-8')
+
+        # Pin (1): Exact bytes captured directly from r3 commit 3c470980 on this deterministic fixture.
+        r3_limit1_body = (
+            '{"items": [{"entry_id": "kittrial-5bb.1-c1", "kind": "comment", '
+            '"timestamp": "2026-01-01T00:00:01Z", "author": {"text": "alex", "omitted_chars": 0}, '
+            '"body": "ordinary-1", "body_offset": 0, "body_total_chars": 10, "continued": false, '
+            '"user_name": null}], "total": 2, "activity_cursor": '
+            '"eyJraW5kIjoiYWN0aXZpdHkiLCJwcm9qZWN0IjoiYWxwaGEiLCJzaGEyNTYiOiJlMmU0NzdkYjFmOWYxNjFjOTMx'
+            'MDdiNzU3NzNmMjQ2MDQyYjQ3OWUxYWQ0Nzg5ODYwMDBhOWM4MDYyYzg0ODEwIiwidGFzayI6ImtpdHRyaWFsLTVi'
+            'Yi4xIiwidiI6MX0", "next_cursor": '
+            '"eyJiIjoiZjhkNjg0YWNmMDBlMDEzNiIsIm8iOjEsInMiOiJoUXVPUmpfQWZSbDlkeWo4dGVjbWR3IiwieCI6WyJ'
+            '3SE0wS3F0QmtUWERKd3B4UW5qVl95akt6T1oxQ1RiN0hMNmRuYlJGVl80IiwxLDBdfQ", '
+            '"order": "oldest-first", "kind": null, "truncated": false, "since_checkpoint": null, '
+            '"checkpoint_author": null, "checkpoint_timestamp": null, "checkpoint_coverage": null, '
+            '"unverified_entries": 0, "checkpoint_note": null}\n'
+        ).encode('utf-8')
+        r3_limit1_cursor = json.loads(r3_limit1_body.decode('utf-8'))['next_cursor']
+
+        r3_kind_body = (
+            '{"items": [{"entry_id": "kittrial-5bb.1-c1", "kind": "comment", '
+            '"timestamp": "2026-01-01T00:00:01Z", "author": {"text": "alex", "omitted_chars": 0}, '
+            '"body": "ordinary-1", "body_offset": 0, "body_total_chars": 10, "continued": false, '
+            '"user_name": null}], "total": 2, "activity_cursor": '
+            '"eyJraW5kIjoiYWN0aXZpdHkiLCJwcm9qZWN0IjoiYWxwaGEiLCJzaGEyNTYiOiJlMmU0NzdkYjFmOWYxNjFjOTMx'
+            'MDdiNzU3NzNmMjQ2MDQyYjQ3OWUxYWQ0Nzg5ODYwMDBhOWM4MDYyYzg0ODEwIiwidGFzayI6ImtpdHRyaWFsLTVi'
+            'Yi4xIiwidiI6MX0", "next_cursor": '
+            '"eyJiIjoiZDU5Zjg4OTkzNmI5ZmU5MCIsIm8iOjEsInMiOiJVRE10T0hReTE3REplWFd4ay1HV3B3IiwieCI6WyJ'
+            '3SE0wS3F0QmtUWERKd3B4UW5qVl95akt6T1oxQ1RiN0hMNmRuYlJGVl80IiwxLDBdfQ", '
+            '"order": "oldest-first", "kind": "comment", "truncated": false, "since_checkpoint": null, '
+            '"checkpoint_author": null, "checkpoint_timestamp": null, "checkpoint_coverage": null, '
+            '"unverified_entries": 0, "checkpoint_note": null}\n'
+        ).encode('utf-8')
+        r3_kind_cursor = json.loads(r3_kind_body.decode('utf-8'))['next_cursor']
+
+        with mock.patch.object(self.service, 'cursor_key', return_value='fixture-r5-d4-key'):
+            r5_limit1 = self._history(alex, project, task, {'limit': 1})
+            r5_kind = self._history(alex, project, task, {'kind': 'comment', 'limit': 1})
+        self.assertEqual(200, r5_limit1.status, r5_limit1.data)
+        self.assertEqual(200, r5_kind.status, r5_kind.data)
+        self.assertTrue(r5_limit1.data.get('next_cursor'))
+        self.assertTrue(r5_kind.data.get('next_cursor'))
+        self.assertNotEqual(r3_limit1_cursor, r5_limit1.data['next_cursor'])
+        self.assertNotEqual(r3_kind_cursor, r5_kind.data['next_cursor'])
+
+        # Replacing ONLY the opaque next_cursor string makes r5 byte-identical to r3 (PM D4 Ruling (a)).
+        self.assertEqual(
+            r3_limit1_body,
+            r5_limit1.body.replace(
+                r5_limit1.data['next_cursor'].encode('utf-8'),
+                r3_limit1_cursor.encode('utf-8'),
+            ),
+        )
+        self.assertEqual(
+            r3_kind_body,
+            r5_kind.body.replace(
+                r5_kind.data['next_cursor'].encode('utf-8'),
+                r3_kind_cursor.encode('utf-8'),
+            ),
+        )
+
+        # Pin (2): Real pre-r5 default cursors (3c470980 packed len 3/4/5 and 4aec2c8f kind=comment
+        # string cursor) ALL get the documented 409 restart error against the live r5 snapshot.
+        principal = self.service.authenticate(alex)
+        r3_snap_b64 = 'wHM0KqtBkTXDJwpxQnjV_yjKzOZ1CTb7HL6dnbRFV_4'  # from 3c470980 above
+        main_kind_str = (
+            'eyJlbnRyeV9raW5kIjoiY29tbWVudCIsImluZGV4IjoxLCJraW5kIjoiaGlzdG9yeSIsIm9m'
+            'ZnNldCI6MCwicHJvamVjdCI6ImFscGhhIiwic2luY2UiOm51bGwsInNuYXBzaG90IjoiYzA3'
+            'MzM0MmFhYjQxOTEzNWMzMjcwYTcxNDI3OGQ1ZmYyOGNhY2NlNjc1MDkzNmZiMWNiZTlkOWRi'
+            'NDQ1NTdmZSIsInRhc2siOiJraXR0cmlhbC01YmIuMSIsInYiOjF9'
+        )
+        pre_r5_cases = [
+            ('r3_default_len3', {'limit': '1'}, [r3_snap_b64, 1, 0]),
+            ('r3_default_scp_len4', {'limit': '1', 'since_checkpoint': 'true'}, [r3_snap_b64, 1, 0, '~c1']),
+            ('r3_default_mcp_len5', {'limit': '1', 'since_my_checkpoint': 'true'}, [r3_snap_b64, 1, 0, None, True]),
+            ('main_4aec_kind_string', {'kind': 'comment', 'limit': '1'}, main_kind_str),
+        ]
+        for label, query, old_x in pre_r5_cases:
+            with self.subTest(case=label):
+                old_cur = http_service.make_cursor(
+                    principal, project + '/' + task, query, 1, old_x,
+                    key=self.service.cursor_key(),
+                )
+                params = dict(query)
+                params['cursor'] = old_cur
+                resp = self._history(alex, project, task, params)
+                self.assertEqual(409, resp.status, (label, resp.data))
+                self.assertIn('unavailable/expired; restart history', resp.data['error']['message'])
+
+        # Pin (3): API docs state that cursors are opaque and invalidated by rule-generation changes.
+        http_doc = (ROOT / 'docs' / 'HTTP_DEPLOYMENT.md').read_text(encoding='utf-8').lower()
+        cli_doc = (ROOT / 'docs' / 'CLI_CONTRACT.md').read_text(encoding='utf-8').lower()
+        for name, doc_text in (('HTTP_DEPLOYMENT.md', http_doc), ('CLI_CONTRACT.md', cli_doc)):
+            self.assertTrue('opaque' in doc_text, '%s must state cursors are opaque' % name)
+            self.assertTrue('rule-generation' in doc_text,
+                            '%s must state cursors are invalidated by rule-generation changes' % name)
+
+    def test_r5_canonical_overlong_comment_id_bounded_and_addressable(self):
+        import briefing as briefing_mod
+        alex, project, task = self._project_and_task('canonical overlong comment id')
+        long_cid_a = 'c' * 500
+        long_cid_b = ('c' * 499) + 'd'
+        _seed_canonical_task(self.canonical_root, task, [
+            {'id': long_cid_a, 'author': 'alex', 'created_at': '2026-02-01T00:00:01Z', 'text': 'body-long-a'},
+            {'id': long_cid_b, 'author': 'alex', 'created_at': '2026-02-01T00:00:02Z', 'text': 'body-long-b'},
+        ])
+        page = self._history(alex, project, task, {'whole': 'true', 'limit': 10})
+        self.assertEqual(200, page.status, page.data)
+        self.assertEqual(2, len(page.data['items']))
+        eid_a = page.data['items'][0]['entry_id']
+        eid_b = page.data['items'][1]['entry_id']
+        self.assertLessEqual(len(eid_a), briefing_mod.HISTORY_ENTRY_ID_MAX)
+        self.assertLessEqual(len(eid_b), briefing_mod.HISTORY_ENTRY_ID_MAX)
+        self.assertNotEqual(eid_a, eid_b)
+        ra = self._entry(alex, project, task, eid_a)
+        rb_resp = self._entry(alex, project, task, eid_b)
+        self.assertEqual((200, 'body-long-a'), (ra.status, ra.data.get('entry', {}).get('body')))
+        self.assertEqual((200, 'body-long-b'), (rb_resp.status, rb_resp.data.get('entry', {}).get('body')))
 
 
 class InMemoryHistoryReads529Tests(test_http_agents.AgentHarness):
@@ -1569,6 +1846,247 @@ class InMemoryHistoryReads529Tests(test_http_agents.AgentHarness):
         self.assertLessEqual(len(page.body), 1024 * 1024,
                              'InMemory enriched HTTP wire bytes %d > 1 MiB' % len(page.body))
         self.assertGreater(len(page.data['items']), 0)
+
+    # -- r5 fail-first pins (InMemoryBackend, rc-529r4.json) -----------------
+    def test_r5_inmemory_explicit_whole_false_applies_logical_visibility(self):
+        import http_auth
+        principal = self.service.authenticate(self.admin)
+        task_obj = self.backend.state['tasks'][self.task]
+        # Clear task creation event so counts are exact.
+        self.backend.state['events'][:] = []
+        # 1. Ordinary comment.
+        posted = self.request('POST', '/v1/projects/%s/tasks/%s/comments' % (self.project, self.task),
+                              {'text': 'visible-ordinary'}, token=self.admin, key='m529-r5-wf-1')
+        self.assertEqual(201, posted.status, posted.data)
+        # 2. Unresolved detail-less comment event.
+        self.backend.state['events'].append({
+            'time': '2026-03-01T00:00:05Z', 'project': self.project, 'task': self.task,
+            'action': 'comment', 'user_id': 'u_admin', 'actor': 'admin',
+        })
+        # 3. Mapped detail-less reserved comment.
+        res_rec = dict(id='comment_r5_wf_res', issue_id=self.task, author='admin',
+                       text='Kind: reference-entry-v1\n{"key": "wf.mapped.secret"}',
+                       created_at='2026-03-01T00:00:10Z')
+        task_obj.setdefault('comments', []).append(res_rec)
+        self.backend._event(self.project, self.task, 'comment', principal, 'admin', comment_id=res_rec['id'])
+        # 4. Detailed reserved comment + fragmented reserved comment.
+        self.backend.state['events'].extend([
+            {'time': '2026-03-01T00:00:15Z', 'project': self.project, 'task': self.task,
+             'action': 'comment', 'user_id': 'u_admin', 'actor': 'admin',
+             'detail': 'Kind: reference-entry-v1\n{"key": "wf.detailed.secret"}'},
+            {'time': '2026-03-01T00:00:20Z', 'project': self.project, 'task': self.task,
+             'action': 'comment', 'entry_id': 'wf-frag-res', 'body': 'Kind: ', 'body_offset': 0,
+             'continued': True, 'user_id': 'u_admin', 'actor': 'admin'},
+            {'time': '2026-03-01T00:00:20Z', 'project': self.project, 'task': self.task,
+             'action': 'comment', 'entry_id': 'wf-frag-res',
+             'body': 'reference-entry-v1\n{"key": "wf.frag.secret"}', 'body_offset': 6,
+             'continued': False, 'user_id': 'u_admin', 'actor': 'admin'},
+        ])
+
+        # Persist and reload to verify reload parity too.
+        self.store.save()
+        reloaded_store = http_auth.Store(self.tmp_path / 'state.json')
+        reloaded_service = http_auth.Service(reloaded_store, public_url='https://office.example.invalid')
+        reloaded = http_service.InProcessBackend(reloaded_service)
+
+        # Every opt-in HTTP variant including explicit whole=false alone excludes all reserved/unresolved events.
+        for params in (
+            {'whole': 'false', 'limit': 50},
+            {'whole': 'false', 'order': 'oldest', 'limit': 50},
+            {'whole': 'false', 'order': 'newest', 'limit': 50},
+            {'whole': 'false', 'since': '2020-01-01T00:00:00Z', 'limit': 50},
+            {'order': 'oldest', 'limit': 50},
+            {'whole': 'true', 'limit': 50},
+        ):
+            with self.subTest(params=params):
+                resp = self._history(self.admin, params)
+                self.assertEqual(200, resp.status, resp.data)
+                self.assertIn('history_capabilities', resp.data)
+                self.assertEqual(1, resp.data['total'], (params, resp.data))
+                self.assertEqual(1, len(resp.data['items']), (params, resp.data))
+                raw_text = resp.body.decode('utf-8')
+                for secret in ('wf.mapped.secret', 'wf.detailed.secret', 'wf.frag.secret'):
+                    self.assertNotIn(secret, raw_text)
+
+        # Direct backend call with opt_in=True and whole=False applies logical visibility after reload.
+        direct_opt = reloaded.task_history(self.project, self.task, 50, 0, whole=False, opt_in=True)
+        self.assertEqual(1, direct_opt['total'])
+        self.assertEqual(1, len(direct_opt['items']))
+
+        # Plain default read (no opt-in selector) keeps the existing raw exception.
+        plain = self._history(self.admin, {'limit': 50})
+        self.assertEqual(200, plain.status, plain.data)
+        self.assertNotIn('history_capabilities', plain.data)
+        self.assertEqual(5, plain.data['total'])
+
+    def test_r5_inmemory_disjoint_ids_no_sha_whitespace_nul_or_nonwhole_breaks(self):
+        import briefing as briefing_mod
+        long_id = 'e' * 513
+        crafted_511 = ('e' * 442) + '~sha:' + sha256_utf8(long_id)
+        crafted_512 = ('e' * 443) + '~sha:' + sha256_utf8(long_id)
+        self.backend.state['events'][:] = [
+            {'entry_id': long_id, 'action': 'comment', 'detail': 'BODY-FROM-513',
+             'time': '2026-01-01T00:00:01Z', 'project': self.project, 'task': self.task, 'actor': 'admin'},
+            {'entry_id': crafted_511, 'action': 'comment', 'detail': 'BODY-FROM-CRAFTED-511',
+             'time': '2026-01-01T00:00:02Z', 'project': self.project, 'task': self.task, 'actor': 'admin'},
+            {'entry_id': crafted_512, 'action': 'comment', 'detail': 'BODY-FROM-CRAFTED-512',
+             'time': '2026-01-01T00:00:03Z', 'project': self.project, 'task': self.task, 'actor': 'admin'},
+            {'entry_id': 'dup-id', 'action': 'comment', 'detail': 'BODY-DUP-CLEAN',
+             'time': '2026-01-01T00:00:04Z', 'project': self.project, 'task': self.task, 'actor': 'admin'},
+            {'entry_id': ' dup-id ', 'action': 'comment', 'detail': 'BODY-DUP-PADDED',
+             'time': '2026-01-01T00:00:05Z', 'project': self.project, 'task': self.task, 'actor': 'admin'},
+            {'entry_id': '\x00   leading', 'action': 'comment', 'detail': 'BODY-NUL-LEADING',
+             'time': '2026-01-01T00:00:06Z', 'project': self.project, 'task': self.task, 'actor': 'admin'},
+        ]
+        expected_bodies = [
+            'BODY-FROM-513', 'BODY-FROM-CRAFTED-511', 'BODY-FROM-CRAFTED-512',
+            'BODY-DUP-CLEAN', 'BODY-DUP-PADDED', 'BODY-NUL-LEADING',
+        ]
+        whole = self._history(self.admin, {'whole': 'true', 'limit': 20})
+        self.assertEqual(200, whole.status, whole.data)
+        whole_ids = [i['entry_id'] for i in whole.data['items']]
+        self.assertEqual(len(expected_bodies), len(whole_ids))
+        self.assertEqual(len(expected_bodies), len(set(whole_ids)), 'emitted IDs collided: %r' % (whole_ids,))
+        for eid, exp_body in zip(whole_ids, expected_bodies):
+            self.assertLessEqual(len(eid), briefing_mod.HISTORY_ENTRY_ID_MAX)
+            self.assertEqual(eid, eid.strip(), 'emitted ID has surrounding whitespace: %r' % (eid,))
+            self.assertNotIn('\x00', eid)
+            got = self._entry(self.admin, eid)
+            self.assertEqual((200, exp_body), (got.status, got.data.get('entry', {}).get('body')), (eid, got.data))
+
+        # (d) Every opt-in non-whole list emits the EXACT SAME bounded, disjoint IDs and all round-trip 200.
+        for params in (
+            {'order': 'oldest', 'limit': 20},
+            {'whole': 'false', 'limit': 20},
+            {'since': '2026-01-01T00:00:00Z', 'limit': 20},
+        ):
+            with self.subTest(params=params):
+                non_whole = self._history(self.admin, params)
+                self.assertEqual(200, non_whole.status, non_whole.data)
+                nw_ids = [i['entry_id'] for i in non_whole.data['items']]
+                self.assertEqual(whole_ids, nw_ids)
+                for eid, exp_body in zip(nw_ids, expected_bodies):
+                    got = self._entry(self.admin, eid)
+                    self.assertEqual((200, exp_body), (got.status, got.data.get('entry', {}).get('body')))
+
+        # Cross-task 404 control: none of task A's IDs address anything on task B.
+        other_task = self.request('POST', '/v1/projects/%s/tasks' % self.project,
+                                  {'title': 'other-task-r5'}, token=self.admin, key='m529-r5-cross-t').data['id']
+        for eid in whole_ids:
+            self.assertEqual(404, self._entry(self.admin, eid, task=other_task).status)
+
+    def test_r5_inmemory_continuation_generation_refuses_real_r3_cursor(self):
+        import briefing as briefing_mod
+        # Exact 2-entry fixture matching r3 commit 3c470980 (`cursor_upgrade.py`).
+        self.backend.state['events'][:] = [
+            {'project': self.project, 'task': self.task, 'action': 'note', 'detail': word,
+             'time': '2026-01-01T00:00:00Z'}
+            for word in ('one', 'two')
+        ]
+        # Fresh r5 cursor carries the rules generation (`rv`).
+        p1 = self._history(self.admin, {'whole': 'true', 'limit': 1})
+        self.assertEqual(200, p1.status, p1.data)
+        self.assertTrue(p1.data['next_cursor'])
+        principal = self.service.authenticate(self.admin)
+        r5_state = http_service.read_cursor(
+            principal, self.project + '/' + self.task, {'limit': '1', 'whole': 'true'},
+            p1.data['next_cursor'], key=self.service.cursor_key(),
+        )
+        self.assertEqual(briefing_mod.HISTORY_SNAPSHOT_RULES_VERSION, r5_state['x'].get('rv'))
+
+        # Build the exact r3 (3c470980) in-process continuation shape: {'m': 'mem', 'snap': ..., 'o': 1}
+        # WITHOUT `'rv'`, testing BOTH unchanged snap (identical to current) AND changed snap!
+        for label, old_snap in (
+            ('r3_mem_same_snap', r5_state['x']['snap']),
+            ('r3_mem_changed_snap', '6634ee8c04bd5af2'),  # exact snap hash from 3c470980 on pp/T
+        ):
+            with self.subTest(case=label):
+                r3_mem_x = {'m': 'mem', 'snap': old_snap, 'o': 1}
+                old_http_cur = http_service.make_cursor(
+                    principal, self.project + '/' + self.task, {'limit': '1', 'whole': 'true'},
+                    1, r3_mem_x, key=self.service.cursor_key(),
+                )
+                resp = self._history(self.admin, {'whole': 'true', 'limit': 1, 'cursor': old_http_cur})
+                self.assertEqual(409, resp.status, (label, resp.data))
+                self.assertIn('unavailable/expired; restart history', resp.data['error']['message'])
+
+        # Positive control: fresh r5 cursor continues to 'two', and live mutation gives stale-query 409.
+        p2 = self._history(self.admin, {'whole': 'true', 'limit': 1, 'cursor': p1.data['next_cursor']})
+        self.assertEqual(200, p2.status, p2.data)
+        self.assertEqual(['two'], [i['body'] for i in p2.data['items']])
+        self.backend.state['events'].append({
+            'project': self.project, 'task': self.task, 'action': 'note', 'detail': 'three',
+            'time': '2026-01-01T00:00:01Z',
+        })
+        mutated = self._history(self.admin, {'whole': 'true', 'limit': 1, 'cursor': p1.data['next_cursor']})
+        self.assertEqual(409, mutated.status, mutated.data)
+        self.assertIn('stale', mutated.data['error']['message'].lower())
+
+    def test_r5_inmemory_fragment_non_int_offset_and_mismatched_entry_id_dropped(self):
+        # (a) Non-int body_offset (str / bool) must be validated BEFORE sorting -> 200 (never 500),
+        # dropping the malformed group cleanly while keeping valid entries intact.
+        self.backend.state['events'][:] = [
+            {'project': self.project, 'task': self.task, 'actor': 'admin', 'action': 'note',
+             'time': '2026-01-01T00:00:00Z', 'entry_id': 'bad-off', 'body': 'A',
+             'body_offset': 'bad', 'continued': True},
+            {'project': self.project, 'task': self.task, 'actor': 'admin', 'action': 'note',
+             'time': '2026-01-01T00:00:00Z', 'entry_id': 'bad-off', 'body': 'B',
+             'body_offset': 1, 'continued': False},
+            {'project': self.project, 'task': self.task, 'actor': 'admin', 'action': 'note',
+             'time': '2026-01-01T00:00:01Z', 'entry_id': 'bool-total', 'body': 'X',
+             'body_offset': 0, 'body_total_chars': True, 'continued': False},
+            # (b) Adjacent fragments with mismatched entry_ids must NOT be merged into one body.
+            {'project': self.project, 'task': self.task, 'actor': 'admin', 'action': 'note',
+             'time': '2026-01-01T00:00:02Z', 'entry_id': 'entry-A', 'body': 'A',
+             'body_offset': 0, 'continued': True},
+            {'project': self.project, 'task': self.task, 'actor': 'admin', 'action': 'note',
+             'time': '2026-01-01T00:00:03Z', 'entry_id': 'entry-B', 'body': 'B',
+             'body_offset': 1, 'continued': False},
+            # Valid control entry.
+            {'project': self.project, 'task': self.task, 'actor': 'admin', 'action': 'note',
+             'time': '2026-01-01T00:00:04Z', 'entry_id': 'good-entry', 'detail': 'still-visible'},
+        ]
+        page = self._history(self.admin, {'whole': 'true', 'limit': 20})
+        self.assertEqual(200, page.status, page.data)
+        self.assertEqual([('good-entry', 'still-visible')],
+                         [(i['entry_id'], i['body']) for i in page.data['items']])
+        for dropped in ('bad-off', 'bool-total', 'entry-A', 'entry-B'):
+            self.assertEqual(404, self._entry(self.admin, dropped).status, dropped)
+
+    def test_r5_inmemory_unicode_digit_cid_key_and_same_second_detailless_ambiguity(self):
+        # (G7) Non-ASCII Unicode digit key ('²'.isdigit() is True, int('²') raises ValueError)
+        # in event_comment_ids MUST NOT crash with HTTP 500.
+        self.backend.state['event_comment_ids'] = {'²': 'comment_x', True: 'comment_bool'}
+        self.backend.state['events'][:] = [
+            {'project': self.project, 'task': self.task, 'actor': 'admin', 'action': 'note',
+             'time': '2026-01-01T00:00:00Z', 'detail': 'ok-after-unicode-key'},
+        ]
+        r_g7 = self._history(self.admin, {'whole': 'true', 'limit': 10})
+        self.assertEqual(200, r_g7.status, r_g7.data)
+        self.assertEqual(['ok-after-unicode-key'], [i['body'] for i in r_g7.data['items']])
+
+        # (G5) At trimmed==0, an unmapped detail-less comment event sharing a second with both
+        # an ordinary comment and a reserved comment must not mis-associate or duplicate the ordinary comment.
+        task_obj = self.backend.state['tasks'][self.task]
+        task_obj['comments'] = [
+            {'id': 'c_ord', 'issue_id': self.task, 'author': 'admin',
+             'text': 'ordinary-same-sec', 'created_at': '2026-03-01T00:00:00Z'},
+            {'id': 'c_res', 'issue_id': self.task, 'author': 'admin',
+             'text': 'Kind: reference-entry-v1\n{"key": "sec.secret"}', 'created_at': '2026-03-01T00:00:00Z'},
+        ]
+        self.backend.state['events_trimmed'] = 0
+        self.backend.state['event_comment_ids'] = {}
+        self.backend.state['events'][:] = [
+            {'time': '2026-03-01T00:00:00Z', 'project': self.project, 'task': self.task,
+             'action': 'comment', 'user_id': 'u_admin', 'actor': 'admin'},
+            {'time': '2026-03-01T00:00:00Z', 'project': self.project, 'task': self.task,
+             'action': 'comment', 'user_id': 'u_admin', 'actor': 'admin', 'detail': 'ordinary-same-sec'},
+        ]
+        r_g5 = self._history(self.admin, {'whole': 'true', 'limit': 20})
+        self.assertEqual(200, r_g5.status, r_g5.data)
+        self.assertEqual([('%s-cc_ord' % self.task, 'ordinary-same-sec')],
+                         [(i['entry_id'], i['body']) for i in r_g5.data['items']])
+        self.assertNotIn('sec.secret', r_g5.body.decode('utf-8'))
 
 
 class OldHttpServerDetection529Tests(unittest.TestCase):
