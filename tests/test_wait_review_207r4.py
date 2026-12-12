@@ -129,9 +129,11 @@ class R4M3OwnedRowDisagreement(R3Case):
         actor = actor_of(self)
         own = self.row('known-own', assignee=actor, review_state='none')
         past = self.row('past-bound', assignee=actor, review_state='none')
-        with self.snapshot([own]):
+        # A task someone else holds is in neither owner list; its absence there is no disagreement.
+        theirs = self.row('theirs', review_state='none')
+        with self.snapshot([own, theirs]):
             baseline = self.worker()
-        with self.snapshot([own], complete=False), self.owner_read(own=[own, past]):
+        with self.snapshot([own, theirs], complete=False), self.owner_read(own=[own, past]):
             answer = self.worker('timeout=1&since=' + baseline.data['fingerprint'])
         self.assertEqual(200, answer.status, answer.data)
         self.assertEqual(['known-own', 'past-bound'], sorted(item['task'] for item in answer.data['items']))
