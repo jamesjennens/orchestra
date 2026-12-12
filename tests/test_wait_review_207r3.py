@@ -16,6 +16,7 @@ import guidance
 import http_service
 import test_coordinator_blocking_wait as blocking
 import test_http_agents
+import test_wait_activity_handoff_207 as handoff
 import work
 from test_wait_review_207r2 import Case, raw
 from test_worker_hold_207 import WORKER
@@ -397,6 +398,63 @@ class S3CoordinatorRebuild(R3Case):
             answer = self.wait(query='&comments=others&timeout=1&since=' + since)
         self.assertEqual(200, answer.status, answer.data)
         self.assertIs(True, (answer.data.get('wait') or {}).get('blocked'), answer.data)
+
+
+class S2T1fBarrier(handoff.HandoffCase):
+    """S2 (amendment v5's T1f): request 1 samples its moment and pauses before store.lock; request 2 samples a later
+    moment, takes the lock first and gets the lower seq. In both orders of form the greater moment is written."""
+
+    def inverted(self, one_private):
+        self.age()
+        sampled, released = threading.Event(), threading.Event()
+        local = threading.local()
+        locked = []
+        real_expiry, real_refresh = self.svc._expiry_now, self.svc.store.refresh_authority
+        moments = {'one': self.base_moment + 1000, 'two': self.base_moment + 2000}
+
+        def expiry():
+            role = getattr(local, 'role', None)
+            if role is None:
+                return real_expiry()
+            if role == 'one' and not released.is_set():
+                sampled.set()
+                self.assertTrue(released.wait(10))
+            return moments[role]
+
+        def refresh(*args, **kwargs):
+            role = getattr(local, 'role', None)
+            if role is not None and role not in locked:
+                locked.append(role)
+            return real_refresh(*args, **kwargs)
+        principals = {}
+
+        def run(role, private):
+            local.role = role
+            try:
+                principals[role] = self.svc.authenticate(self.agent, private_activity=private)
+            finally:
+                local.role = None
+        with mock.patch.object(self.svc, '_expiry_now', expiry), \
+                mock.patch.object(self.svc.store, 'refresh_authority', refresh):
+            thread = threading.Thread(target=run, args=('one', one_private), daemon=True)
+            thread.start()
+            self.assertTrue(sampled.wait(10))
+            run('two', not one_private)
+            released.set()
+            thread.join(10)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(['two', 'one'], locked)          # the later moment took the lock first: the lower seq
+        private = principals['one' if one_private else 'two']
+        self.assertEqual(moments['one' if one_private else 'two'], private._private_activity[0].moment)
+        self.assertTrue(self.accept(private))
+        self.fold()
+        self.assertEqual(self.base_moment + 2000, self.last_used())
+
+    def test_the_held_reply_samples_first_and_locks_last(self):
+        self.inverted(one_private=True)
+
+    def test_the_ordinary_request_samples_first_and_locks_last(self):
+        self.inverted(one_private=False)
 
 
 if __name__ == '__main__':

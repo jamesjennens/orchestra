@@ -328,6 +328,9 @@ class R11NamedReviewAndOwnRecovery(Case):
         self.assertEqual(['you'], [item.get('whose_move') for item in answer.data['items']])
 
     def test_a_known_beyond_bound_own_move_wakes(self):
+        # r3 (M1c): only a worker that coordinates nothing here has its moves wholly in the owner read; a coordinator's
+        # partial project is unavailable (test_wait_review_207r3.M1PartialCoverage.test_7c...).
+        self.assertEqual(200, self.grant(method='DELETE').status)
         since = self.worker_since()
         own = self.row('task-own', assignee=self.agent_actor(), review_state='changes-requested',
                        pending_review_items=1)
