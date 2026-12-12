@@ -329,6 +329,12 @@ CAP_PROPOSALS = 'proposals.write'
 #: coordinator and owner roles hold it; it is deliberately NOT in SCOPE_CAPABILITIES, so
 #: no agent credential can hold it: agents cannot post in this slice.
 CAP_ROOMS_POST = 'rooms.post'
+#: Make and re-issue interview links (kittrial-5bb.672, interview links slice 1). A project's
+#: coordinators and owners hold it; it is deliberately NOT in SCOPE_CAPABILITIES and NOT in
+#: GRANT_CAPABILITIES, so no agent credential ever holds it, whatever grant it carries: an
+#: interview link is a way into a project for a person outside it, and only a person's session
+#: makes one.
+CAP_INTERVIEWS_INVITE = 'interviews.invite'
 #: Propose or revise reference and capability records (.201 slice 5, kittrial-5bb.213).
 #: Contributors, coordinators and owners hold it, and the `tasks` credential scope grants it.
 CAP_RECORDS = 'records'
@@ -407,11 +413,11 @@ ROLE_CAPABILITIES = {
     # Between contributor and owner: approves and coordinates; does not administer the
     # project (members, worker credentials, archive and the audit stay the owner's).
     'coordinator': frozenset({CAP_READ, CAP_TASKS, CAP_RECORDS, CAP_CHECKPOINTS, CAP_REVIEWS,
-                              CAP_FEEDBACK, CAP_PROPOSALS, CAP_ROOMS_POST, CAP_APPROVE,
-                              CAP_COORDINATE}),
+                              CAP_FEEDBACK, CAP_PROPOSALS, CAP_ROOMS_POST, CAP_INTERVIEWS_INVITE,
+                              CAP_APPROVE, CAP_COORDINATE}),
     'owner': frozenset({CAP_READ, CAP_TASKS, CAP_RECORDS, CAP_CHECKPOINTS, CAP_REVIEWS,
-                        CAP_FEEDBACK, CAP_PROPOSALS, CAP_ROOMS_POST, CAP_APPROVE,
-                        CAP_COORDINATE, CAP_PROJECT_ADMIN, CAP_RELEASE}),
+                        CAP_FEEDBACK, CAP_PROPOSALS, CAP_ROOMS_POST, CAP_INTERVIEWS_INVITE,
+                        CAP_APPROVE, CAP_COORDINATE, CAP_PROJECT_ADMIN, CAP_RELEASE}),
 }
 #: What the coordinator grant adds to an agent's credential in the project of the grant.
 GRANT_CAPABILITIES = frozenset({CAP_APPROVE, CAP_COORDINATE, CAP_RECORDS})
@@ -421,7 +427,7 @@ GRANT_CAPABILITIES = frozenset({CAP_APPROVE, CAP_COORDINATE, CAP_RECORDS})
 RELEASE_GRANT_CAPABILITIES = frozenset({CAP_RELEASE})
 CREDENTIAL_FORBIDDEN_CAPABILITIES = frozenset({CAP_APPROVE, CAP_PROJECT_ADMIN,
                                                CAP_PROJECT_CREATE, CAP_ACCOUNTS_ADMIN,
-                                               CAP_AGENTS, CAP_RELEASE})
+                                               CAP_AGENTS, CAP_RELEASE, CAP_INTERVIEWS_INVITE})
 ALL_CAPABILITIES = frozenset(ROLE_CAPABILITIES['owner'] | {CAP_PROJECT_CREATE,
                                                            CAP_ACCOUNTS_ADMIN,
                                                            CAP_AGENTS})

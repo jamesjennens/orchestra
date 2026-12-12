@@ -230,7 +230,7 @@ class NoUnguardedParseTests(unittest.TestCase):
     GUARDED_ONLY = ('artifacts.py', 'capability_records.py', 'capability_verification.py', 'context_find.py', 'feedback.py', 'guidance.py',
                     'jjbp_interface_drafts.py', 'keyed_entries.py', 'project_creation.py', 'recovery.py', 'requirement_baseline_records.py',
                     'requirement_baselines.py', 'reserved_comments.py', 'review_standards.py', 'rooms.py', 'task_assignment.py',
-                    'decision_attest.py', 'delegations.py', 'host_notes.py', 'lookup.py', 'lookup_metrics.py', 'owner_ledger.py', 'work.py')
+                    'decision_attest.py', 'delegations.py', 'host_notes.py', 'interview_store.py', 'lookup.py', 'lookup_metrics.py', 'owner_ledger.py', 'work.py')
 
     def bare(self, path):
         return len(re.findall(r'(?<![A-Za-z_.])json\.loads\(', path.read_text(encoding='utf-8')))
@@ -292,7 +292,7 @@ class NoUnguardedParseTests(unittest.TestCase):
             # (kittrial-5bb.607 r2, condition 5); an unreadable one (RecursionError included) is still said so.
             # The next (kittrial-5bb.680) reads per-project `.ci-gate.json` with duplicate-key
             # rejection so a malformed or deeply nested gate file fails closed as damaged.
-            'admin.py': 17,
+            'admin.py': 19,  # Includes the stopped interview-link state and the private interview backup.
             'context_find.py': 1,  # bounded, duplicate-field-refusing continuation token
             # kittrial-5bb.668 r2 (Neon 1): the operator-kept external lane list, refusing a name given twice.
             'external_lanes.py': 1,
@@ -302,6 +302,11 @@ class NoUnguardedParseTests(unittest.TestCase):
             # message line through the guard: a room post is text a person wrote, and a
             # nested or lookalike file must be a refusal, never a RecursionError.
             'rooms.py': 4,
+            # The guard parses the trailing interview line before recovery can retain it, validates the
+            # index cache before reuse, bounds the interview metadata read, bounds the guest activity
+            # stamp before evaluating idle time, and validates metadata from a backup before restore.
+            # Complete segment lines share rooms._parse_lines and its guarded parse.
+            'interview_store.py': 5,
             # kittrial-5bb.339: read_cache parses the kit's own cached export rows
             # through the guard (corrupt = a miss and a fresh export). The second
             # (kittrial-5bb.346 r2/r4) is the cache file's HEADER line, read by both

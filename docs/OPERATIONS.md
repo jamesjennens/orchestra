@@ -433,6 +433,69 @@ with the capable kit and restore procedure. Older readers ignore marks, so they
 cannot recognize marked integrations as acceptable later bases. Perform recovery
 with the mark-capable kit and honor the renamed-destination warning above.
 
+### Interview links and web-state rollback
+
+Interview links are off unless `interview_links_enabled` is `true` in
+`deployment.private.json`. Binding a link also requires HTTPS (TLS) and a
+configured HTTPS public origin (`public_origin` in the private office JSON,
+forwarded as `--public-origin` to `http_service.py`): without both, the
+inviter's Interviews page reports the missing prerequisite and every guest bind
+is refused (`503` without `public_origin`, `403` over plain HTTP). Guest
+session lifetimes are configured in the same private office JSON (or web
+service flags): `interview_session_idle_minutes` /
+`--interview-session-idle-minutes` (60 to 4320 whole minutes, default 1440 =
+24 hours) and `interview_session_absolute_hours` /
+`--interview-session-absolute-hours` (24 to 336 whole hours, default 168 =
+7 days; never shorter than the idle limit). An optional `interview_rate_limits` object changes
+the guest traffic budgets. Its keys and defaults are `misses` (30),
+`miss_window_seconds` (900), `miss_interval_seconds` (10),
+`view_interval_seconds` (3), `views_per_hour` (60), `read_interval_seconds`
+(3), `write_interval_seconds` (2), `writes_per_interview` (300), and
+`forget_interval_seconds` (60). Values are whole numbers from 1 to 3600.
+Invalid settings use the defaults and are reported to the service log. The
+check code still permits five wrong attempts per link. Guest labels are
+NFKC-normalized and case-folded before comparing with account names or
+whole-word role names, and must contain at least one letter or digit;
+cross-script confusables (such as Cyrillic lookalikes) are an explicit non-goal
+so non-Latin names remain usable without restricting scripts.
+
+**Pre-production dependency before enabling `interview_links_enabled`:** Do not
+set `interview_links_enabled` to `true` in production until Slice 3's
+`disable_user` hook is deployed. Without that hook, disabling an inviter leaves
+already-bound link records in `bound` state until the guest's next request, so
+an inviter who is disabled and re-enabled before the guest returns would allow
+the guest's previous session to continue answering.
+
+Stop the office service before changing versions. On the interview-capable kit,
+run `python3 admin.py --root ROOT interview-links prepare-downgrade` before
+starting the older kit. It disables flagged interviewer agents and revokes any
+ordinary credentials they hold. The command reports the affected ids. The older
+kit cannot find fenced interviewer credentials in its ordinary credential table.
+Skipping preparation leaves any stray ordinary credentials and agent settings
+as they were.
+
+After running a kit older than interview links, keep the service stopped and run
+`python3 admin.py --root ROOT interview-links revoke-unfinished --reason "upgrade after rollback"`
+with the upgraded kit before starting it. If the rollback was because of
+interviews, set `interview_links_enabled` to `false` before upgrading. The command
+ends unfinished guest sessions, revokes their links and unpaired fenced interview
+credentials, and clears any project access and grants on flagged interviewer
+agents. It reports the changes. Inviters see the ended links in My work and on
+the interview page, where they can re-issue them if needed.
+
+When `restore-new --restore-http-state` restores a backed-up web state, it revokes
+unfinished interview links before publishing the state. It also revokes their
+fenced interview credentials and any unrevoked interview-scoped fenced credential,
+even with `--credentials keep`. The restore report lists the affected links and
+credentials. Inviters see a restore notice in Orchestra when the service returns.
+
+Each project with interviews also writes a private `backups/PROJECT.interviews.json`
+and durable `backups/PROJECT.interviews.last-complete.json` (mode `0600`) beside the
+project backup. `backup-status.json` and `backup-copy-run.json` record their SHA-256
+digests, and `backup-copy` copies both files off-machine. `restore-new` verifies the
+interviews backup before creating the destination; pass `--without-interviews` to
+restore the tracker and coordination data when both interviews copies are unusable.
+
 ### Assignee hand-backs: restore and rollback
 
 `admin.py backup` collects `<project>/.assignee-followons/` with the rest of the
@@ -3889,7 +3952,8 @@ first host-operator `revise` is written in a program:
    only the exact directory `backups/PROGRAM` and its exact dot-suffixed
    sidecars (whichever of `.coordination.json`,
    `.coordination.last-complete.json`, `.http-operations.sqlite3`,
-   `.rooms.json`, `.rooms.last-complete.json`, `.standards.json`,
+   `.rooms.json`, `.rooms.last-complete.json`, `.interviews.json`,
+   `.interviews.last-complete.json`, `.standards.json`,
    `.standards.last-complete.json`, and `.task-files` exist) — **never** use
    `backups/PROGRAM*`, which also matches any sibling project whose name starts
    with `PROGRAM` (for example `PROGRAM2`):
@@ -3898,6 +3962,7 @@ first host-operator `revise` is written in a program:
    cp -a "$ROOT/backups/$PROGRAM" "$SAVED_DIR/"
    for suf in .coordination.json .coordination.last-complete.json \
               .http-operations.sqlite3 .rooms.json .rooms.last-complete.json \
+              .interviews.json .interviews.last-complete.json \
               .standards.json .standards.last-complete.json .task-files; do
      [ -e "$ROOT/backups/$PROGRAM$suf" ] && cp -a "$ROOT/backups/$PROGRAM$suf" "$SAVED_DIR/"
    done
@@ -3934,12 +3999,14 @@ first host-operator `revise` is written in a program:
         mv "$ROOT/backups/$PROGRAM" "$POST_REVISE_ASIDE/"
         for suf in .coordination.json .coordination.last-complete.json \
                    .http-operations.sqlite3 .rooms.json .rooms.last-complete.json \
+                   .interviews.json .interviews.last-complete.json \
                    .standards.json .standards.last-complete.json .task-files; do
           [ -e "$ROOT/backups/$PROGRAM$suf" ] && mv "$ROOT/backups/$PROGRAM$suf" "$POST_REVISE_ASIDE/"
         done
         cp -a "$SAVED_DIR/$PROGRAM" "$ROOT/backups/"
         for suf in .coordination.json .coordination.last-complete.json \
                    .http-operations.sqlite3 .rooms.json .rooms.last-complete.json \
+                   .interviews.json .interviews.last-complete.json \
                    .standards.json .standards.last-complete.json .task-files; do
           [ -e "$SAVED_DIR/$PROGRAM$suf" ] && cp -a "$SAVED_DIR/$PROGRAM$suf" "$ROOT/backups/"
         done

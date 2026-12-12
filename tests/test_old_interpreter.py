@@ -25,6 +25,7 @@ OWN = 'Run it with Python 3.10 or newer.'
 ADVICE = {'endpoint.py': 'Set "python" in the client configuration to an interpreter of 3.10 or newer on the server',
           'client.py': 'Run the client with Python 3.10 or newer',
           'admin.py': SERVER, 'office_service.py': SERVER, 'http_service.py': SERVER, 'tools/office_verify.py': SERVER,
+          'interview_links.py': OWN, 'interview_store.py': OWN,
           'capabilities.py': OWN, 'http_client.py': OWN, 'lifecycle.py': OWN, 'coordination.py': OWN,
           'lookup_metrics.py': OWN,
           'requirement_records.py': OWN, 'setup_assistant.py': OWN, 'worker.py': OWN, 'worker_gate.py': OWN,
@@ -35,6 +36,8 @@ ADVICE = {'endpoint.py': 'Set "python" in the client configuration to an interpr
           'tools/authority_audit_check.py': OWN, 'tools/clock_shift_run.py': OWN,
           'tools/wake_carrier.py': OWN, 'tools/stack_trial.py': OWN}
 ENTRY_POINTS = tuple(ADVICE)
+#: These libraries carry and exercise the same check without defining a command-line interface.
+GUARDED_MODULES = ('interview_links.py', 'interview_store.py')
 #: Programs with a ``__main__`` block and NO check, and why. The first two run under the host's
 #: Python 3.6 on purpose. The others were started with ``--help`` under a real Python 3.6.8
 #: (almalinux 8 platform-python, 2026-10-08) and ended without an error; that is all that is
@@ -133,7 +136,9 @@ class TooOldTests(unittest.TestCase):
                 with self.subTest(program=name, version=version):
                     done = started(name, version, '--help')
                     self.assertNotIn('needs Python 3.10 or newer', done.stderr + done.stdout)
-                    if name == 'client.py' or (version == '0.0.0' and sys.platform != 'win32'):
+                    if name in GUARDED_MODULES:
+                        self.assertEqual((done.returncode, done.stdout, done.stderr), (0, '', ''))
+                    elif name == 'client.py' or (version == '0.0.0' and sys.platform != 'win32'):
                         # The others import fcntl, which Windows has not: there they end in that
                         # ImportError, as they did before, and not in the sentence.
                         self.assertEqual(done.returncode, 0, done.stderr)
@@ -385,8 +390,8 @@ class SourceTests(unittest.TestCase):
         for name in RUN_UNDER_3_6 + STARTED_UNDER_3_6:
             self.assertNotIn('needs Python 3.10 or newer', (ROOT/name).read_text(encoding='utf-8'), name)
         # A library module grows a __main__ block only if someone starts running it as a program;
-        # that file then needs the check (kittrial-5bb.222, review item the-listing-test-lost-a-guarantee).
-        for name in MODULES:
+        # that file then needs the check and the supported-interpreter CLI test.
+        for name in MODULES + GUARDED_MODULES:
             with self.subTest(module=name):
                 self.assertFalse(any(isinstance(node, ast.If) and '__main__' in ast.unparse(node.test)
                                      and '__name__' in ast.unparse(node.test)

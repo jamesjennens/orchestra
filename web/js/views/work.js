@@ -3,6 +3,7 @@ import { pageHead, reviewChip, statusChip, priority, empty, field, setFieldError
 import { agentCard, attentionOf } from './agents.js';
 import { myContributionsPanel } from './proposals.js';
 import { waitingOnYouPanel } from './waiting.js';
+import { notices as interviewNotices } from './interviews.js';
 
 function workTable(ctx, rows, { showProject = true, emptyTitle, emptyBody }) {
   if (!rows.length) return empty(emptyTitle, emptyBody);
@@ -123,6 +124,7 @@ export async function home(ctx) {
       key: workKey(ctx, data, incomplete, revisions, assigned), actions: workNext(ctx, data, revisions, assigned) }),
     incomplete ? h('div', { class: 'banner' }, 'Some projects could not be read just now, or there is more work than one page shows. Open a project to see all of its tasks.') : null,
     waitingOnYouPanel(ctx, data.waiting_on_you),
+    interviewNotices(ctx, data.interview_notices, true),
     (data.agent_credential_warnings || []).length ? panel('Agent credentials expiring', data.agent_credential_warnings.length,
       h('div', { class: 'panel-body stack' },
         h('ul', null, data.agent_credential_warnings.map((warning) => h('li', { 'data-expiry-warning': warning.expiry_warning },

@@ -101,6 +101,570 @@ class BackupTests(unittest.TestCase):
         aside = admin.last_complete_sidecar_path(self.root, 'source')
         self.assertEqual(json.loads(aside.read_text(encoding='utf-8'))['status'], 'complete')
 
+    def test_interview_file_is_backed_up_separately_and_restored_under_destination_project(self):
+        import interview_store
+        actor = {'id': 'usr_' + '1' * 16, 'name': 'Coordinator'}
+        interview = interview_store.create(self.source, actor, 'Opening session', 'What can improve?')
+        with patch.object(admin, 'run_bd', return_value='native synced'):
+            self.assertEqual('native synced', admin.backup_project(self.root, 'source'))
+        saved = self.root / 'backups' / 'source.interviews.json'
+        self.assertTrue(saved.is_file())
+        if os.name != 'nt':
+            self.assertEqual(0o600, saved.stat().st_mode & 0o777)
+        self.assertIn('Restored', admin.restore_interviews(self.root, 'source', 'destination'))
+        copied = interview_store.read_interview(self.destination, interview['id'])
+        self.assertEqual('destination', copied['project'])
+        self.assertEqual(interview['intro'], copied['intro'])
+        self.assertEqual('source', interview_store.read_interview(self.source, interview['id'])['project'])
+
+    def test_f_must1_damaged_interview_record_names_file_and_still_completes_tracker_backup(self):
+        import interview_store
+        (self.source / '.beads').mkdir(exist_ok=True)
+        (self.source / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
+        actor = {'id': 'usr_' + '1' * 16, 'name': 'Coordinator'}
+        interview = interview_store.create(self.source, actor, 'Broken desk', 'What broke?')
+        damaged = self.source / '.interviews' / interview['id'] / interview_store.RECORD
+        damaged.write_text('{not json', encoding='utf-8')
+        (self.source / '.merge-context.json').write_text(
+            json.dumps({'holder': 'alice/session', 'task': 'source-9.9', 'target': 'main'}), encoding='utf-8')
+        stderr = io.StringIO()
+        stdout = io.StringIO()
+        with patch.object(admin, 'run_bd', return_value='native synced'), \
+                contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(stdout):
+            admin.backup_projects(self.root, ['source'])
+        self.assertEqual(admin.coordination_backup(self.root, 'source')['.merge-context.json']['task'], 'source-9.9')
+        status = admin.read_backup_status(self.root)
+        entry = status['projects'][0]
+        self.assertEqual('complete', entry['status'])
+        self.assertEqual('failed', entry['interviews']['status'])
+        self.assertIn(interview['id'] + '/interview.json', entry['interviews']['reason'])
+        self.assertIn(interview['id'] + '/interview.json', stderr.getvalue())
+
+    def test_f_must1_leftover_tmp_file_in_interviews_is_named_and_tracker_and_interviews_backup_complete(self):
+        import interview_store
+        (self.source / '.beads').mkdir(exist_ok=True)
+        (self.source / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
+        actor = {'id': 'usr_' + '1' * 16, 'name': 'Coordinator'}
+        interview = interview_store.create(self.source, actor, 'Temp desk', 'What stopped?')
+        top_tmp = self.source / '.interviews' / 'index.json.deadbeef.tmp'
+        top_tmp.write_text('partial', encoding='utf-8')
+        inner_tmp = self.source / '.interviews' / interview['id'] / 'interview.json.cafebabe.tmp'
+        inner_tmp.write_text('partial', encoding='utf-8')
+        self.assertEqual([interview['id']], interview_store.list_ids(self.source))
+        stderr = io.StringIO()
+        stdout = io.StringIO()
+        with patch.object(admin, 'run_bd', return_value='native synced'), \
+                contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(stdout):
+            admin.backup_projects(self.root, ['source'])
+        status = admin.read_backup_status(self.root)
+        entry = status['projects'][0]
+        self.assertEqual('complete', entry['status'])
+        self.assertEqual('backups/source.interviews.json', entry['interviews']['file'])
+        self.assertIn('index.json.deadbeef.tmp', entry['interviews']['ignored_temp_files'])
+        self.assertIn(interview['id'] + '/interview.json.cafebabe.tmp', entry['interviews']['ignored_temp_files'])
+        self.assertIn('index.json.deadbeef.tmp', stderr.getvalue())
+        self.assertIn(interview['id'] + '/interview.json.cafebabe.tmp', stderr.getvalue())
+        self.assertIn('Restored', admin.restore_interviews(self.root, 'source', 'destination'))
+        self.assertEqual('destination', interview_store.read_interview(self.destination, interview['id'])['project'])
+
+    def test_f_should5_backup_refreshes_interviews_last_complete_and_records_status(self):
+        import hashlib
+        import interview_store
+        (self.source / '.beads').mkdir(exist_ok=True)
+        (self.source / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
+        actor = {'id': 'usr_' + '1' * 16, 'name': 'Coordinator'}
+        first = interview_store.create(self.source, actor, 'First desk', 'First intro.')
+        with patch.object(admin, 'run_bd', return_value='native synced'), contextlib.redirect_stdout(io.StringIO()):
+            admin.backup_projects(self.root, ['source'])
+        canonical = self.root / 'backups' / 'source.interviews.json'
+        last_complete = admin.last_complete_interviews_path(self.root, 'source')
+        self.assertTrue(canonical.is_file())
+        self.assertTrue(last_complete.is_file())
+        if os.name != 'nt':
+            self.assertEqual(0o600, last_complete.stat().st_mode & 0o777)
+        first_bytes = last_complete.read_bytes()
+        # Add a second interview and re-run backup: last-complete MUST refresh (kills M71).
+        second = interview_store.create(self.source, actor, 'Second desk', 'Second intro.')
+        with patch.object(admin, 'run_bd', return_value='native synced'), contextlib.redirect_stdout(io.StringIO()):
+            admin.backup_projects(self.root, ['source'])
+        second_bytes = last_complete.read_bytes()
+        self.assertNotEqual(first_bytes, second_bytes)
+        self.assertIn(second['id'], second_bytes.decode('utf-8'))
+        status = admin.read_backup_status(self.root)
+        entry = status['projects'][0]['interviews']
+        self.assertEqual('backups/source.interviews.json', entry['file'])
+        self.assertEqual(hashlib.sha256(canonical.read_bytes()).hexdigest(), entry['sha256'])
+        self.assertEqual('backups/source.interviews.last-complete.json', entry['last_complete']['file'])
+        self.assertEqual(hashlib.sha256(second_bytes).hexdigest(), entry['last_complete']['sha256'])
+        # Fallback to last-complete when canonical is absent.
+        canonical.unlink()
+        outcome, chosen, _data, problem = admin.interviews_backup_outcome(self.root, 'source')
+        self.assertEqual(('answer', last_complete, None), (outcome, chosen, problem))
+
+    def test_f_should5_backup_copy_carries_interviews_prints_lines_and_records_digests(self):
+        import hashlib
+        import interview_store
+        (self.source / '.beads').mkdir(exist_ok=True)
+        (self.source / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
+        actor = {'id': 'usr_' + '1' * 16, 'name': 'Coordinator'}
+        interview_store.create(self.source, actor, 'Offbox desk', 'Carry me off-machine.')
+        with patch.object(admin, 'run_bd', return_value='native synced'), contextlib.redirect_stdout(io.StringIO()):
+            admin.backup_projects(self.root, ['source'])
+        offbox_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(offbox_tmp.cleanup)
+        offbox = Path(offbox_tmp.name) / 'offmachine'
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            admin.backup_copy(self.root, str(offbox))
+        copied = offbox / 'source.interviews.json'
+        copied_last = offbox / 'source.interviews.last-complete.json'
+        # Kills M70: both interviews files must be copied off-machine with lines and digests recorded.
+        self.assertTrue(copied.is_file())
+        self.assertTrue(copied_last.is_file())
+        if os.name != 'nt':
+            self.assertEqual(0o600, copied.stat().st_mode & 0o777)
+            self.assertEqual(0o600, copied_last.stat().st_mode & 0o777)
+        self.assertIn('Copied source interviews:', stdout.getvalue())
+        self.assertIn('Copied source interviews last-complete:', stdout.getvalue())
+        run_record = json.loads((offbox / admin.BACKUP_COPY_RUN_NAME).read_text(encoding='utf-8'))
+        gen = run_record['copied'][0]['generation']
+        self.assertEqual(hashlib.sha256(copied.read_bytes()).hexdigest(), gen['interviews_sha256'])
+        self.assertEqual(hashlib.sha256(copied_last.read_bytes()).hexdigest(), gen['interviews_last_complete_sha256'])
+
+    def test_f_should5_restore_new_checks_interviews_before_creating_destination_and_supports_without_interviews(self):
+        import interview_store
+        (self.source / '.beads').mkdir(exist_ok=True)
+        (self.source / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
+        actor = {'id': 'usr_' + '1' * 16, 'name': 'Coordinator'}
+        interview_store.create(self.source, actor, 'Check before create', 'Check me first.')
+        with patch.object(admin, 'run_bd', return_value='native synced'), contextlib.redirect_stdout(io.StringIO()):
+            admin.backup_projects(self.root, ['source'])
+        # Corrupt both interviews backup copies.
+        (self.root / 'backups' / 'source.interviews.json').write_text('{broken', encoding='utf-8')
+        admin.last_complete_interviews_path(self.root, 'source').write_text('{broken', encoding='utf-8')
+        fresh_dest = self.root / 'projects' / 'nevercreated'
+        # Kills M72: restore-new CLI path must refuse BEFORE calling add_project / creating destination.
+        with patch.object(sys, 'argv', ['admin.py', '--root', str(self.root), 'restore-new', 'source', 'nevercreated']), \
+                patch.object(admin, 'root_path', return_value=self.root), \
+                patch.object(admin, 'add_project') as mocked_add, \
+                patch.object(admin, 'native_restore') as mocked_native:
+            with self.assertRaises(ValueError) as raised:
+                admin.main()
+            mocked_add.assert_not_called()
+            mocked_native.assert_not_called()
+        self.assertIn('--without-interviews', str(raised.exception))
+        self.assertFalse(fresh_dest.exists())
+        # With --without-interviews, restore_interviews skips the bad file cleanly and reports it.
+        line = admin.restore_interviews(self.root, 'source', 'destination', without_interviews=True)
+        self.assertIn('NOT restored (--without-interviews)', line)
+        self.assertFalse((self.destination / interview_store.FOLDER).exists())
+
+    def _run_failed_gen2_interviews_backup(self):
+        import interview_store
+        (self.source / '.beads').mkdir(exist_ok=True)
+        (self.source / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
+        actor = {'id': 'usr_' + '1' * 16, 'name': 'Coordinator'}
+        first = interview_store.create(self.source, actor, 'Gen 1 desk', 'Gen 1 intro.')
+        with patch.object(admin, 'run_bd', return_value='native synced'), contextlib.redirect_stdout(io.StringIO()):
+            admin.backup_projects(self.root, ['source'])
+        canonical = self.root / 'backups' / 'source.interviews.json'
+        last_complete = admin.last_complete_interviews_path(self.root, 'source')
+        gen1_bytes = canonical.read_bytes()
+        # Add a second interview and damage the first so gen 2 fails the interviews backup step.
+        second = interview_store.create(self.source, actor, 'Gen 2 desk', 'Gen 2 intro.')
+        damaged = self.source / '.interviews' / first['id'] / interview_store.RECORD
+        damaged.write_text('{broken', encoding='utf-8')
+        with patch.object(admin, 'run_bd', return_value='native synced'), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            admin.backup_projects(self.root, ['source'])
+        return first, second, canonical, last_complete, gen1_bytes
+
+    def test_r4_s2_failed_interviews_backup_moves_canonical_aside_and_restore_names_previous_generation(self):
+        import interview_store
+        first, _second, canonical, last_complete, gen1_bytes = self._run_failed_gen2_interviews_backup()
+        status = admin.read_backup_status(self.root)['projects'][0]
+        self.assertEqual('complete', status['status'])
+        self.assertEqual('failed', status['interviews']['status'])
+        self.assertIn(first['id'] + '/interview.json', status['interviews']['reason'])
+        # Gen 1's canonical file must be moved aside on failure so it never pretends to be gen 2;
+        # last-complete remains the durable gen-1 fallback.
+        self.assertFalse(canonical.exists())
+        self.assertTrue(last_complete.is_file())
+        self.assertEqual(gen1_bytes, last_complete.read_bytes())
+        line = admin.restore_interviews(self.root, 'source', 'destination')
+        self.assertIn('backups/source.interviews.last-complete.json', line)
+        self.assertIn('previous complete generation', line)
+        self.assertIn(first['id'] + '/interview.json', line)
+        self.assertEqual([first['id']], interview_store.list_ids(self.destination))
+        # When no last-complete exists either, restore_interviews still reports the recorded failure.
+        last_complete.unlink()
+        empty_dest = self.root / 'projects' / 'desttwo'
+        empty_dest.mkdir()
+        absent_line = admin.restore_interviews(self.root, 'source', 'desttwo')
+        self.assertIsNotNone(absent_line)
+        self.assertIn('failed', absent_line)
+        self.assertIn(first['id'] + '/interview.json', absent_line)
+        # A subsequent successful backup restores canonical and labels it as the current generation.
+        (self.source / '.interviews' / first['id'] / interview_store.RECORD).write_text(
+            json.dumps(dict(interview_store.read_interview(self.destination, first['id']), project='source')),
+            encoding='utf-8')
+        with patch.object(admin, 'run_bd', return_value='native synced'), contextlib.redirect_stdout(io.StringIO()):
+            admin.backup_projects(self.root, ['source'])
+        self.assertTrue(canonical.is_file())
+        cur_dest = self.root / 'projects' / 'destcur'
+        cur_dest.mkdir()
+        cur_line = admin.restore_interviews(self.root, 'source', 'destcur')
+        self.assertIn('backups/source.interviews.json', cur_line)
+        self.assertIn('current generation', cur_line)
+
+    def test_r4_s2_restore_new_precheck_uses_last_complete_and_warns_after_failed_interviews_backup(self):
+        first, _second, canonical, last_complete, _gen1_bytes = self._run_failed_gen2_interviews_backup()
+        self.assertFalse(canonical.exists())
+        outcome, chosen, _data, problem = admin.interviews_backup_outcome(self.root, 'source')
+        self.assertEqual(('answer', last_complete, None), (outcome, chosen, problem))
+        stderr = io.StringIO()
+        stdout = io.StringIO()
+        argv = ['admin.py', '--root', str(self.root), 'restore-new', 'source', 'freshclone']
+        with patch.object(sys, 'argv', argv), \
+                patch.object(admin, 'root_path', return_value=self.root), \
+                patch.object(admin, 'add_project', side_effect=RuntimeError('stop-at-create')) as mocked_add, \
+                contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(stdout):
+            with self.assertRaisesRegex(RuntimeError, 'stop-at-create'):
+                admin.main()
+        mocked_add.assert_called_once()
+        warned = stderr.getvalue()
+        self.assertIn('backups/source.interviews.last-complete.json', warned)
+        self.assertIn('previous complete generation', warned)
+        self.assertIn(first['id'] + '/interview.json', warned)
+
+    def test_r4_s2_backup_copy_omits_canonical_interviews_and_clears_stale_copy_after_failed_generation(self):
+        import hashlib
+        import interview_store
+        (self.source / '.beads').mkdir(exist_ok=True)
+        (self.source / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
+        actor = {'id': 'usr_' + '1' * 16, 'name': 'Coordinator'}
+        first = interview_store.create(self.source, actor, 'Copy gen 1', 'Copy gen 1 intro.')
+        with patch.object(admin, 'run_bd', return_value='native synced'), contextlib.redirect_stdout(io.StringIO()):
+            admin.backup_projects(self.root, ['source'])
+        gen1_sha = hashlib.sha256((self.root / 'backups' / 'source.interviews.json').read_bytes()).hexdigest()
+        offbox_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(offbox_tmp.cleanup)
+        offbox = Path(offbox_tmp.name) / 'offmachine'
+        with contextlib.redirect_stdout(io.StringIO()):
+            admin.backup_copy(self.root, str(offbox))
+        self.assertTrue((offbox / 'source.interviews.json').is_file())
+        # Gen 2 fails interviews backup: canonical is moved aside on disk.
+        interview_store.create(self.source, actor, 'Copy gen 2', 'Copy gen 2 intro.')
+        (self.source / '.interviews' / first['id'] / interview_store.RECORD).write_text('{broken', encoding='utf-8')
+        with patch.object(admin, 'run_bd', return_value='native synced'), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            admin.backup_projects(self.root, ['source'])
+        # Repeat backup-copy to existing offbox AND to a fresh offbox2: neither carries canonical gen 1 as gen 2.
+        for label, dest in (('existing', offbox), ('fresh', Path(offbox_tmp.name) / 'offmachine2')):
+            with self.subTest(dest=label):
+                stdout = io.StringIO()
+                with contextlib.redirect_stdout(stdout):
+                    admin.backup_copy(self.root, str(dest))
+                self.assertFalse((dest / 'source.interviews.json').exists())
+                self.assertTrue((dest / 'source.interviews.last-complete.json').is_file())
+                self.assertNotIn('Copied source interviews:', stdout.getvalue())
+                self.assertIn('Copied source interviews last-complete:', stdout.getvalue())
+                run_record = json.loads((dest / admin.BACKUP_COPY_RUN_NAME).read_text(encoding='utf-8'))
+                gen = run_record['copied'][0]['generation']
+                self.assertNotIn('interviews_sha256', gen)
+                self.assertEqual(gen1_sha, gen['interviews_last_complete_sha256'])
+
+    def test_r5_s1_move_aside_replaces_damaged_last_complete_keeping_usable_copy(self):
+        import interview_store
+        (self.source / '.beads').mkdir(exist_ok=True)
+        (self.source / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
+        actor = {'id': 'usr_' + '1' * 16, 'name': 'Coordinator'}
+        first = interview_store.create(self.source, actor, 'F1b gen 1', 'F1b intro 1.')
+        with patch.object(admin, 'run_bd', return_value='native synced'), contextlib.redirect_stdout(io.StringIO()):
+            admin.backup_projects(self.root, ['source'])
+        canonical = self.root / 'backups' / 'source.interviews.json'
+        last_complete = admin.last_complete_interviews_path(self.root, 'source')
+        gen1_bytes = canonical.read_bytes()
+        # Probe F1b: last-complete is damaged while canonical stays valid; gen 2 interviews step fails.
+        last_complete.write_text('{truncated', encoding='utf-8')
+        interview_store.create(self.source, actor, 'F1b gen 2', 'F1b intro 2.')
+        (self.source / '.interviews' / first['id'] / interview_store.RECORD).write_text('{broken', encoding='utf-8')
+        with patch.object(admin, 'run_bd', return_value='native synced'), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            admin.backup_projects(self.root, ['source'])
+        self.assertFalse(canonical.exists())
+        self.assertTrue(last_complete.is_file() and not last_complete.is_symlink())
+        self.assertEqual(gen1_bytes, last_complete.read_bytes())
+        outcome, chosen, _data, problem = admin.interviews_backup_outcome(self.root, 'source')
+        self.assertEqual(('answer', last_complete, None), (outcome, chosen, problem))
+        line = admin.restore_interviews(self.root, 'source', 'destination')
+        self.assertIn('backups/source.interviews.last-complete.json', line)
+        self.assertIn('previous complete generation', line)
+        self.assertEqual([first['id']], interview_store.list_ids(self.destination))
+        # Conversely, a damaged canonical must never overwrite a valid last-complete.
+        canonical.write_text('{corrupt-canonical', encoding='utf-8')
+        with patch.object(admin, 'run_bd', return_value='native synced'), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            admin.backup_projects(self.root, ['source'])
+        self.assertFalse(canonical.exists())
+        self.assertEqual(gen1_bytes, last_complete.read_bytes())
+
+    def test_r5_s1_move_aside_replaces_symlink_last_complete_without_following_target(self):
+        import interview_store
+        (self.source / '.beads').mkdir(exist_ok=True)
+        (self.source / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
+        actor = {'id': 'usr_' + '1' * 16, 'name': 'Coordinator'}
+        first = interview_store.create(self.source, actor, 'F1d gen 1', 'F1d intro 1.')
+        with patch.object(admin, 'run_bd', return_value='native synced'), contextlib.redirect_stdout(io.StringIO()):
+            admin.backup_projects(self.root, ['source'])
+        canonical = self.root / 'backups' / 'source.interviews.json'
+        last_complete = admin.last_complete_interviews_path(self.root, 'source')
+        gen1_bytes = canonical.read_bytes()
+        outside = self.root / 'outside-sentinel.txt'
+        outside.write_text('DO NOT OVERWRITE', encoding='utf-8')
+        # Probe F1d: last-complete is a symlink to an external file while canonical stays valid.
+        last_complete.unlink()
+        self.symlink_or_skip(last_complete, outside)
+        interview_store.create(self.source, actor, 'F1d gen 2', 'F1d intro 2.')
+        (self.source / '.interviews' / first['id'] / interview_store.RECORD).write_text('{broken', encoding='utf-8')
+        with patch.object(admin, 'run_bd', return_value='native synced'), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            admin.backup_projects(self.root, ['source'])
+        self.assertFalse(canonical.exists())
+        self.assertFalse(last_complete.is_symlink())
+        self.assertTrue(last_complete.is_file())
+        self.assertEqual(gen1_bytes, last_complete.read_bytes())
+        self.assertEqual('DO NOT OVERWRITE', outside.read_text(encoding='utf-8'))
+        outcome, chosen, _data, problem = admin.interviews_backup_outcome(self.root, 'source')
+        self.assertEqual(('answer', last_complete, None), (outcome, chosen, problem))
+        line = admin.restore_interviews(self.root, 'source', 'destination')
+        self.assertIn('backups/source.interviews.last-complete.json', line)
+        self.assertEqual([first['id']], interview_store.list_ids(self.destination))
+
+    def test_r5_s2_eacces_move_aside_logs_records_and_never_treats_canonical_as_current(self):
+        import errno
+        import interview_store
+        (self.source / '.beads').mkdir(exist_ok=True)
+        (self.source / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
+        actor = {'id': 'usr_' + '1' * 16, 'name': 'Coordinator'}
+        first = interview_store.create(self.source, actor, 'F1c gen 1', 'F1c intro 1.')
+        with patch.object(admin, 'run_bd', return_value='native synced'), contextlib.redirect_stdout(io.StringIO()):
+            admin.backup_projects(self.root, ['source'])
+        canonical = self.root / 'backups' / 'source.interviews.json'
+        last_complete = admin.last_complete_interviews_path(self.root, 'source')
+        gen1_bytes = canonical.read_bytes()
+        interview_store.create(self.source, actor, 'F1c gen 2', 'F1c intro 2.')
+        (self.source / '.interviews' / first['id'] / interview_store.RECORD).write_text('{broken', encoding='utf-8')
+        real_replace = os.replace
+        real_unlink = Path.unlink
+
+        def deny_replace(src, dst, *args, **kwargs):
+            if Path(src) == canonical:
+                raise PermissionError(errno.EACCES, 'Permission denied', str(src))
+            return real_replace(src, dst, *args, **kwargs)
+
+        def deny_unlink(path_obj, *args, **kwargs):
+            if path_obj == canonical:
+                raise PermissionError(errno.EACCES, 'Permission denied', str(path_obj))
+            return real_unlink(path_obj, *args, **kwargs)
+
+        stderr = io.StringIO()
+        with patch.object(admin, 'run_bd', return_value='native synced'), \
+                patch.object(admin.os, 'replace', side_effect=deny_replace), \
+                patch.object(Path, 'unlink', autospec=True, side_effect=deny_unlink), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+            admin.backup_projects(self.root, ['source'])
+        # Probe F1c: OSError must be printed to stderr and added to the recorded failure reason.
+        self.assertIn('Permission denied', stderr.getvalue())
+        self.assertIn('source.interviews.json', stderr.getvalue())
+        status = admin.read_backup_status(self.root)['projects'][0]
+        self.assertEqual('failed', status['interviews']['status'])
+        self.assertIn(first['id'] + '/interview.json', status['interviews']['reason'])
+        self.assertIn('Permission denied', status['interviews']['reason'])
+        # Canonical stayed on disk (gen 1), yet none of the three restore paths may treat it as current.
+        self.assertTrue(canonical.is_file())
+        self.assertEqual(gen1_bytes, canonical.read_bytes())
+        outcome, chosen, _data, problem = admin.interviews_backup_outcome(self.root, 'source')
+        self.assertEqual(('answer', last_complete, None), (outcome, chosen, problem))
+        line = admin.restore_interviews(self.root, 'source', 'destination')
+        self.assertNotIn('current generation', line)
+        self.assertIn('backups/source.interviews.last-complete.json', line)
+        self.assertIn(first['id'] + '/interview.json', line)
+        self.assertEqual([first['id']], interview_store.list_ids(self.destination))
+        pre_err = io.StringIO()
+        argv = ['admin.py', '--root', str(self.root), 'restore-new', 'source', 'freshf1c']
+        with patch.object(sys, 'argv', argv), \
+                patch.object(admin, 'root_path', return_value=self.root), \
+                patch.object(admin, 'add_project', side_effect=RuntimeError('stop-at-create')), \
+                contextlib.redirect_stderr(pre_err), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, 'stop-at-create'):
+                admin.main()
+        self.assertIn('backups/source.interviews.last-complete.json', pre_err.getvalue())
+        self.assertIn(first['id'] + '/interview.json', pre_err.getvalue())
+        # Even if last-complete is absent and only lingering canonical exists beside failed status,
+        # neither restore_interviews nor restore-new may call canonical current or restore silently.
+        last_complete.unlink()
+        dest_only = self.root / 'projects' / 'destlingercan'
+        dest_only.mkdir()
+        linger_line = admin.restore_interviews(self.root, 'source', 'destlingercan')
+        self.assertNotIn('current generation', linger_line)
+        self.assertIn('backups/source.interviews.json', linger_line)
+        self.assertIn(first['id'] + '/interview.json', linger_line)
+        pre_err2 = io.StringIO()
+        with patch.object(sys, 'argv', argv), \
+                patch.object(admin, 'root_path', return_value=self.root), \
+                patch.object(admin, 'add_project', side_effect=RuntimeError('stop-at-create')), \
+                contextlib.redirect_stderr(pre_err2), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, 'stop-at-create'):
+                admin.main()
+        self.assertIn('backups/source.interviews.json', pre_err2.getvalue())
+        self.assertIn(first['id'] + '/interview.json', pre_err2.getvalue())
+
+    def test_r5_s2_pre_r4_failed_backup_with_lingering_canonical_never_treats_canonical_as_current(self):
+        import interview_store
+        (self.source / '.beads').mkdir(exist_ok=True)
+        (self.source / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
+        actor = {'id': 'usr_' + '1' * 16, 'name': 'Coordinator'}
+        first = interview_store.create(self.source, actor, 'Pre-r4 gen 1', 'Pre-r4 intro.')
+        with patch.object(admin, 'run_bd', return_value='native synced'), contextlib.redirect_stdout(io.StringIO()):
+            admin.backup_projects(self.root, ['source'])
+        canonical = self.root / 'backups' / 'source.interviews.json'
+        last_complete = admin.last_complete_interviews_path(self.root, 'source')
+        self.assertTrue(canonical.is_file() and last_complete.is_file())
+        # Simulate an r3-era backup on disk: gen 2 failed interviews, leaving status failed and gen-1 canonical in place.
+        status_path = self.root / 'backups' / 'backup-status.json'
+        status_doc = json.loads(status_path.read_text(encoding='utf-8'))
+        status_doc['projects'][0]['interviews'] = {
+            'status': 'failed',
+            'reason': 'Invalid interview record iv-pre-r4/interview.json: pre-r4 damage',
+        }
+        status_path.write_text(json.dumps(status_doc, indent=2) + '\n', encoding='utf-8')
+        outcome, chosen, _data, problem = admin.interviews_backup_outcome(self.root, 'source')
+        self.assertEqual(('answer', last_complete, None), (outcome, chosen, problem))
+        line = admin.restore_interviews(self.root, 'source', 'destination')
+        self.assertNotIn('current generation', line)
+        self.assertIn('backups/source.interviews.last-complete.json', line)
+        self.assertIn('iv-pre-r4/interview.json', line)
+        self.assertEqual([first['id']], interview_store.list_ids(self.destination))
+        pre_err = io.StringIO()
+        argv = ['admin.py', '--root', str(self.root), 'restore-new', 'source', 'freshprer4']
+        with patch.object(sys, 'argv', argv), \
+                patch.object(admin, 'root_path', return_value=self.root), \
+                patch.object(admin, 'add_project', side_effect=RuntimeError('stop-at-create')), \
+                contextlib.redirect_stderr(pre_err), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, 'stop-at-create'):
+                admin.main()
+        self.assertIn('backups/source.interviews.last-complete.json', pre_err.getvalue())
+        self.assertIn('iv-pre-r4/interview.json', pre_err.getvalue())
+        # Also verify when last-complete is missing on a pre-r4 failed backup.
+        last_complete.unlink()
+        dest_no_last = self.root / 'projects' / 'destprer4nolast'
+        dest_no_last.mkdir()
+        line2 = admin.restore_interviews(self.root, 'source', 'destprer4nolast')
+        self.assertNotIn('current generation', line2)
+        self.assertIn('iv-pre-r4/interview.json', line2)
+        pre_err2 = io.StringIO()
+        with patch.object(sys, 'argv', argv), \
+                patch.object(admin, 'root_path', return_value=self.root), \
+                patch.object(admin, 'add_project', side_effect=RuntimeError('stop-at-create')), \
+                contextlib.redirect_stderr(pre_err2), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, 'stop-at-create'):
+                admin.main()
+        self.assertIn('backups/source.interviews.json', pre_err2.getvalue())
+        self.assertIn('iv-pre-r4/interview.json', pre_err2.getvalue())
+
+    def test_r6_w1_backup_copy_preserves_interviews_crlf_bytes_and_private_mode(self):
+        import hashlib
+        import interview_store
+        (self.source / '.beads').mkdir(exist_ok=True)
+        (self.source / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
+        actor = {'id': 'usr_' + '1' * 16, 'name': 'Coordinator'}
+        interview_store.create(self.source, actor, 'CRLF desk', 'CRLF intro.')
+        with patch.object(admin, 'run_bd', return_value='native synced'), contextlib.redirect_stdout(io.StringIO()):
+            admin.backup_projects(self.root, ['source'])
+        canonical = self.root / 'backups' / 'source.interviews.json'
+        last_complete = admin.last_complete_interviews_path(self.root, 'source')
+        # Rewrite both source interviews files with CRLF bytes (as Windows text mode produces).
+        canonical_doc = json.loads(canonical.read_text(encoding='utf-8'))
+        crlf_canonical = (json.dumps(canonical_doc, ensure_ascii=False, sort_keys=True, indent=2)
+                          .replace('\n', '\r\n') + '\r\n').encode('utf-8')
+        crlf_last = (json.dumps(canonical_doc, ensure_ascii=False, sort_keys=True) + '\r\n').encode('utf-8')
+        self.assertIn(b'\r\n', crlf_canonical)
+        self.assertIn(b'\r\n', crlf_last)
+        canonical.write_bytes(crlf_canonical)
+        last_complete.write_bytes(crlf_last)
+        expected_canonical_sha = hashlib.sha256(crlf_canonical).hexdigest()
+        expected_last_sha = hashlib.sha256(crlf_last).hexdigest()
+        status_path = self.root / 'backups' / 'backup-status.json'
+        status_doc = json.loads(status_path.read_text(encoding='utf-8'))
+        status_doc['projects'][0]['interviews']['sha256'] = expected_canonical_sha
+        status_doc['projects'][0]['interviews']['last_complete']['sha256'] = expected_last_sha
+        status_path.write_text(json.dumps(status_doc, indent=2) + '\n', encoding='utf-8')
+        offbox_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(offbox_tmp.cleanup)
+        offbox = Path(offbox_tmp.name) / 'offmachine'
+        offbox.mkdir()
+        # Pre-seed permissive destination files on POSIX to prove replacement lands as 0600.
+        dest_canonical = offbox / 'source.interviews.json'
+        dest_last = offbox / 'source.interviews.last-complete.json'
+        dest_canonical.write_bytes(b'stale')
+        dest_last.write_bytes(b'stale')
+        if os.name != 'nt':
+            os.chmod(dest_canonical, 0o644)
+            os.chmod(dest_last, 0o644)
+        # Simulate Windows default text-mode newline translation on os.fdopen so this pin fails on
+        # Linux too if interviews staging ever reverts to text mode.
+        real_fdopen = os.fdopen
+
+        def windows_text_fdopen(fd, mode='r', *args, **kwargs):
+            if ('b' not in mode and ('w' in mode or 'a' in mode or '+' in mode)
+                    and len(args) < 4 and kwargs.get('newline') is None):
+                kwargs = dict(kwargs, newline='\r\n')
+            return real_fdopen(fd, mode, *args, **kwargs)
+
+        with patch.object(admin.os, 'fdopen', side_effect=windows_text_fdopen), \
+                contextlib.redirect_stdout(io.StringIO()):
+            admin.backup_copy(self.root, str(offbox))
+        self.assertEqual(crlf_canonical, dest_canonical.read_bytes())
+        self.assertEqual(crlf_last, dest_last.read_bytes())
+        if os.name != 'nt':
+            self.assertEqual(0o600, dest_canonical.stat().st_mode & 0o777)
+            self.assertEqual(0o600, dest_last.stat().st_mode & 0o777)
+        run_record = json.loads((offbox / admin.BACKUP_COPY_RUN_NAME).read_text(encoding='utf-8'))
+        gen = run_record['copied'][0]['generation']
+        self.assertEqual(expected_canonical_sha, gen['interviews_sha256'])
+        self.assertEqual(expected_last_sha, gen['interviews_last_complete_sha256'])
+
+    def test_r6_g3_corrupt_canonical_moves_onto_absent_last_complete_so_restore_refuses(self):
+        import interview_store
+        (self.source / '.beads').mkdir(exist_ok=True)
+        (self.source / '.beads' / 'metadata.json').write_text('{}', encoding='utf-8')
+        actor = {'id': 'usr_' + '1' * 16, 'name': 'Coordinator'}
+        first = interview_store.create(self.source, actor, 'G3 desk', 'G3 intro.')
+        with patch.object(admin, 'run_bd', return_value='native synced'), contextlib.redirect_stdout(io.StringIO()):
+            admin.backup_projects(self.root, ['source'])
+        canonical = self.root / 'backups' / 'source.interviews.json'
+        last_complete = admin.last_complete_interviews_path(self.root, 'source')
+        # Remove last-complete so it is absent, corrupt canonical, then fail gen 2's interviews step.
+        last_complete.unlink()
+        canonical.write_bytes(b'{corrupt-canonical')
+        (self.source / '.interviews' / first['id'] / interview_store.RECORD).write_text('{broken', encoding='utf-8')
+        with patch.object(admin, 'run_bd', return_value='native synced'), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            admin.backup_projects(self.root, ['source'])
+        # Corrupt canonical must move onto absent last-complete rather than being unlinked,
+        # so restore fails closed ('refuse') instead of treating interviews as 'absent'.
+        self.assertFalse(canonical.exists())
+        self.assertTrue(last_complete.is_file() and not last_complete.is_symlink())
+        self.assertEqual(b'{corrupt-canonical', last_complete.read_bytes())
+        outcome, chosen, _data, problem = admin.interviews_backup_outcome(self.root, 'source')
+        self.assertEqual('refuse', outcome)
+        self.assertIsNone(chosen)
+        self.assertIn('backups/source.interviews.last-complete.json', problem)
+        with self.assertRaises(ValueError) as raised:
+            admin.restore_interviews(self.root, 'source', 'destination')
+        self.assertIn('--without-interviews', str(raised.exception))
+
     def test_onboarding_is_captured_in_backup_and_restored_as_text(self):
         (self.source/'ONBOARDING.md').write_text('Private project instructions 漢',encoding='utf-8')
         with patch.object(admin,'run_bd',return_value='synced'):
