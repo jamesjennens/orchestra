@@ -3340,9 +3340,9 @@ def run_guarded(request, journal_path, effect, authority_config=None,
                     stored = entry.get('envelope')
                     return dict(stored, replayed=True) if isinstance(stored, dict) else stored
                 # The prior attempt reserved the identity and its outcome is unknown.
-                # B10: when caller supplies a reconcile-only handler (never repeating the native write),
-                # try reconciling from committed native state and committing the journal receipt.
-                if callable(reconcile_unknown):
+                # B10 / C03: ONLY 'unknown' receipts (never 'in_progress' reservations) may invoke
+                # a reconcile-only handler to recover from committed native state.
+                if entry.get('state') == 'unknown' and callable(reconcile_unknown):
                     try:
                         rec_env = reconcile_unknown(entry)
                     except Exception:

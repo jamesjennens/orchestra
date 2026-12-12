@@ -905,17 +905,64 @@ LABEL_WRITE_FLAGS = {
 
 
 def parse_pflag_labels(value):
-    """Parse a pflag StringSlice CSV label value strictly (shared by bd_label_writes and raw_lifecycle)."""
-    import csv
+    """Parse a pflag StringSlice CSV label value strictly (Go encoding/csv RFC 4180 semantics, C09).
+
+    Matches spf13/pflag's Go encoding/csv.NewReader (LazyQuotes=false):
+    - Multi-line values (\\r or \\n) fail closed as ambiguous.
+    - Empty string yields [].
+    - Quoted fields start with '"' and must end with '"' followed immediately by ',' or EOF
+      (doubled '""' inside a quoted field unescapes to '"').
+    - Non-quoted fields MUST NOT contain bare '"' anywhere (rejects e.g. 'a"b,security' and 'a, "security"').
+    """
     if not isinstance(value, str):
         raise ValueError('an incomplete label value cannot be checked')
-    try:
-        parsed = list(csv.reader([value], strict=True))
-    except (csv.Error, TypeError):
-        raise ValueError('an ambiguous label value cannot be checked') from None
-    if len(parsed) != 1:
+    if '\n' in value or '\r' in value:
         raise ValueError('an ambiguous label value cannot be checked')
-    return [item.strip() for item in parsed[0]]
+    if value == '':
+        return []
+    fields = []
+    i = 0
+    n = len(value)
+    while True:
+        if i < n and value[i] == '"':
+            i += 1
+            buf = []
+            closed = False
+            while i < n:
+                ch = value[i]
+                if ch == '"':
+                    if i + 1 < n and value[i + 1] == '"':
+                        buf.append('"')
+                        i += 2
+                    else:
+                        i += 1
+                        closed = True
+                        break
+                else:
+                    buf.append(ch)
+                    i += 1
+            if not closed:
+                raise ValueError('an ambiguous label value cannot be checked')
+            if i < n:
+                if value[i] != ',':
+                    raise ValueError('an ambiguous label value cannot be checked')
+                fields.append(''.join(buf))
+                i += 1
+                continue
+            fields.append(''.join(buf))
+            break
+        else:
+            start = i
+            while i < n and value[i] != ',':
+                if value[i] == '"':
+                    raise ValueError('an ambiguous label value cannot be checked')
+                i += 1
+            fields.append(value[start:i])
+            if i < n and value[i] == ',':
+                i += 1
+                continue
+            break
+    return [item.strip() for item in fields]
 
 
 def _is_label_like_token(token):

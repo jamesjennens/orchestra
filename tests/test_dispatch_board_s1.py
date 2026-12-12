@@ -347,6 +347,7 @@ def _decision_from_raw(
     project='',
     area_board=None,
     program_board=None,
+    unlink_program_board=None,
     linked_program=None,
     link_state=None,
     link_accepted_at=None,
@@ -355,20 +356,26 @@ def _decision_from_raw(
     corrupt_reason=None,
     r3_state=None,
     caller_is_pm=False,
+    is_area_coord=None,
+    is_verified_contributor=None,
+    web_verified_author=False,
     principal=None,
     authority_state=None,
     operators=None,
     web_operators=None,
     owners=None,
+    board_read_scope=None,
+    pm_ceiling=True,
 ):
-    """Test-only helper (R-Q2(2a)): construct AuthorityDecision directly from the exact raw values
-    an existing unit test passed to dispatch_pairing before B3 removed raw kwargs."""
+    """Test-only helper (R-Q2(2a) / R-Q5): construct AuthorityDecision directly from the exact raw values
+    an existing unit test passed before B3/C07 removed raw standing kwargs."""
     import dispatch_authority as da
+    eff_unlink_pb = program_board if unlink_program_board is None else unlink_program_board
     ev = da.LinkEvidence(
         discovery='active_candidate',
         area_board=area_board,
         program_board=program_board,
-        unlink_program_board=program_board,
+        unlink_program_board=eff_unlink_pb,
         linked_program=linked_program,
         link_state=link_state,
         link_accepted_at=link_accepted_at,
@@ -381,7 +388,7 @@ def _decision_from_raw(
         eff_r3 = da.derive_r3_link_state(
             area_project=project,
             area_board=area_board,
-            program_board=program_board,
+            program_board=program_board if linked_program else eff_unlink_pb,
             linked_program=linked_program,
             link_state=link_state,
             link_accepted_at=link_accepted_at,
@@ -401,9 +408,21 @@ def _decision_from_raw(
         )
         if principal is not None else da.PARTY_UNKNOWN
     )
+    eff_pm = bool(caller_is_pm)
+    eff_ac = eff_pm if is_area_coord is None else bool(is_area_coord)
+    if is_verified_contributor is not None:
+        eff_vc = bool(is_verified_contributor)
+    elif principal is not None:
+        eff_vc = bool(principal.verified and not principal.is_p4)
+    else:
+        eff_vc = bool(web_verified_author)
+    eff_scope = (
+        None if board_read_scope == ''
+        else (board_read_scope if board_read_scope is not None else ('all' if (eff_pm or eff_ac) else 'own'))
+    )
     return da.AuthorityDecision(
         backend='canonical',
-        pm_ceiling=True,
+        pm_ceiling=bool(pm_ceiling),
         principal=principal,
         party=party,
         evidence=ev,
@@ -413,14 +432,14 @@ def _decision_from_raw(
         target_project=project,
         target_scope='area',
         is_operator=False,
-        is_pm=bool(caller_is_pm),
-        is_area_coord=bool(caller_is_pm),
-        is_own_area_coord=bool(caller_is_pm),
-        can_write_build_attribution=bool(caller_is_pm),
-        can_write_review_attribution_local=bool(caller_is_pm),
-        can_write_review_attribution_shared=bool(caller_is_pm),
-        is_verified_contributor=False,
-        board_read_scope='all' if caller_is_pm else 'own',
+        is_pm=eff_pm,
+        is_area_coord=eff_ac,
+        is_own_area_coord=eff_ac,
+        can_write_build_attribution=bool(eff_pm or eff_ac),
+        can_write_review_attribution_local=eff_ac,
+        can_write_review_attribution_shared=eff_pm,
+        is_verified_contributor=eff_vc,
+        board_read_scope=eff_scope,
         authority_state=authority_state,
         operators=operators,
         web_operators=web_operators,
@@ -692,16 +711,48 @@ class DispatchBoardS1Tests(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _link_context(self, *, link_state='linked', program_id='program', program_store=None,
-                      web_verified_author=True, program_ref_count=None):
-        return {
+                      web_verified_author=True, program_ref_count=None, actor=None, is_pm=False,
+                      is_area_coord=False, owners=None, decision_loader=None):
+        import dispatch_authority as _da_lc
+        import dispatch_board as _db_lc
+        area_st = _db_lc.HostDispatchStore(self.area_dir, 'kittrial')
+        eff_cnt = (1 if link_state == 'linked' else 0) if program_ref_count is None else program_ref_count
+        princ = (
+            _da_lc.Principal(route='web', kind='session', verified_id=actor, actor=actor, user_id=actor, verified=True)
+            if (web_verified_author and isinstance(actor, str) and actor)
+            else None
+        )
+        dec = _decision_from_raw(
+            project='kittrial',
+            area_board=area_st.read_raw() if area_st.exists() else None,
+            program_board=(program_store.read_raw() if (program_store is not None and program_store.exists()) else None),
+            linked_program=program_id,
+            link_state=link_state,
+            program_ref_count=eff_cnt,
+            caller_is_pm=is_pm,
+            is_area_coord=is_area_coord,
+            web_verified_author=web_verified_author,
+            principal=princ,
+            authority_state=self.auth_state,
+            operators=['host-op'],
+            owners=owners,
+            board_read_scope='',
+        )
+        out = {
+            'area_store': area_st,
             'program': program_id,
             'link_state': link_state,
-            'program_ref_count': (1 if link_state == 'linked' else 0) if program_ref_count is None else program_ref_count,
+            'program_ref_count': eff_cnt,
             'program_store': program_store,
-            'web_verified_author': web_verified_author,
             'authority_state': self.auth_state,
             'operators': ['host-op'],
+            'decision': dec,
         }
+        if owners is not None:
+            out['owners'] = owners
+        if decision_loader is not None:
+            out['decision_loader'] = decision_loader
+        return out
 
     # --- T1: Wrong-vendor pairing refusal (same vendor, different models) ---
     def test_T1_wrong_vendor_pairing_refused_different_models(self):
@@ -721,7 +772,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
         res = review_workflow.execute(
             rows, 'kit-1', 'opusw-actor', _contribute_payload('kit-1', 'op-c1', SHA1),
             run, journal=self.area_dir,
-            dispatch_context=self._link_context(program_store=prog_store),
+            dispatch_context=self._link_context(program_store=prog_store, actor='opusw-actor'),
         )
         cid = res['comment_id']
         snap_before = area_store.read_raw()
@@ -743,12 +794,10 @@ class DispatchBoardS1Tests(unittest.TestCase):
                 },
                 expected_revision=0,
                 caller='usr_b000000000000001',
-                is_pm=False,
                 area_store=area_store,
                 program_store=prog_store,
-                link_state='linked', program_ref_count=1,
-                authority_state=self.auth_state,
                 now='2026-12-09T12:10:00Z',
+                decision=_decision_from_raw(project=(area_store).project_id, area_board=(area_store).read_raw(), program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program=((prog_store).project_id if (prog_store) is not None else None), link_state='linked', program_ref_count=1, caller_is_pm=False, authority_state=self.auth_state),
             )
         self.assertIn('anthropic', str(ctx.exception))
         self.assertIn('hkbuild', str(ctx.exception))
@@ -772,13 +821,11 @@ class DispatchBoardS1Tests(unittest.TestCase):
                 },
                 expected_revision=0,
                 caller='usr_b000000000000001',
-                is_pm=False,
                 caller_area='kittrial',
                 area_store=area_store,
                 program_store=prog_store,
-                link_state='linked', program_ref_count=1,
-                authority_state=self.auth_state,
                 now='2026-12-09T12:10:00Z',
+                decision=_decision_from_raw(project=(area_store).project_id, area_board=(area_store).read_raw(), program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program=((prog_store).project_id if (prog_store) is not None else None), link_state='linked', program_ref_count=1, caller_is_pm=False, authority_state=self.auth_state),
             )
         self.assertIn('anthropic', str(ctx2.exception))
         self.assertIn('opusrev', str(ctx2.exception))
@@ -791,7 +838,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
                 rows, 'kit-1', 'opusw-actor',
                 _request_review_payload('kit-1', cid, 'hkbuild-actor', previous=cid, op_id='op-rr-1'),
                 run, journal=self.area_dir, review_writes=True,
-                dispatch_context=self._link_context(program_store=prog_store),
+                dispatch_context=self._link_context(program_store=prog_store, actor='opusw-actor'),
             )
         self.assertIn('anthropic', str(ctx3.exception))
         self.assertEqual(len(rows[0]['comments']), comment_count_before)
@@ -803,7 +850,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
                 rows, 'kit-1', 'hkbuild-actor',
                 _recommend_payload('kit-1', cid, SHA1, op_id='op-rec-bad'),
                 run, journal=self.area_dir,
-                dispatch_context=self._link_context(program_store=prog_store),
+                dispatch_context=self._link_context(program_store=prog_store, actor='hkbuild-actor'),
             )
         self.assertIn('anthropic', str(ctx4.exception))
         self.assertEqual(len(rows[0]['comments']), comment_count_before)
@@ -824,11 +871,10 @@ class DispatchBoardS1Tests(unittest.TestCase):
                 },
                 expected_revision=0,
                 caller='usr_b000000000000001',
-                is_pm=False,
                 area_store=area_store,
                 program_store=prog_store,
-                link_state='linked', program_ref_count=1,
                 now='2026-12-09T12:11:00Z',
+                decision=_decision_from_raw(project=(area_store).project_id, area_board=(area_store).read_raw(), program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program=((prog_store).project_id if (prog_store) is not None else None), link_state='linked', program_ref_count=1, caller_is_pm=False),
             )
         self.assertEqual(ctx5.exception.code, 'restricted_lane')
 
@@ -875,7 +921,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
         c_att = {'f1': {'flag': '--file', 'text': json.dumps(_contribute_payload('kit-1', 'op-c1', SHA1))}}
         c_res = work.execute(
             self.area_dir, 'opusw-actor', 'review', ['kit-1', '@attachment:f1'], c_att, run,
-            dispatch_context=self._link_context(program_store=prog_store),
+            dispatch_context=self._link_context(program_store=prog_store, actor='opusw-actor'),
         )
         cid = c_res['comment_id']
 
@@ -895,12 +941,10 @@ class DispatchBoardS1Tests(unittest.TestCase):
             },
             expected_revision=0,
             caller='usr_b000000000000001',
-            is_pm=False,
             area_store=area_store,
             program_store=prog_store,
-            link_state='linked', program_ref_count=1,
-            authority_state=self.auth_state,
             now='2026-12-09T12:05:00Z',
+            decision=_decision_from_raw(project=(area_store).project_id, area_board=(area_store).read_raw(), program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program=((prog_store).project_id if (prog_store) is not None else None), link_state='linked', program_ref_count=1, caller_is_pm=False, authority_state=self.auth_state),
         )
 
         # Same-vendor recommend by hkbuild-actor via work.execute -> refused BEFORE standards staging!
@@ -909,7 +953,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
         with self.assertRaises(ValueError) as rctx:
             work.execute(
                 self.area_dir, 'hkbuild-actor', 'review', ['kit-1', '@attachment:f2'], rec_att, run,
-                dispatch_context=self._link_context(program_store=prog_store),
+                dispatch_context=self._link_context(program_store=prog_store, actor='hkbuild-actor'),
             )
         self.assertIn('anthropic', str(rctx.exception))
         rec_dir = self.area_dir / '.standards' / 'recommendations'
@@ -921,14 +965,14 @@ class DispatchBoardS1Tests(unittest.TestCase):
         rec_ok_att = {'f3': {'flag': '--file', 'text': json.dumps(_recommend_payload('kit-1', cid, SHA1, op_id='op-rec-ok1'))}}
         work.execute(
             self.area_dir, 'agyneon-actor', 'review', ['kit-1', '@attachment:f3'], rec_ok_att, run,
-            dispatch_context=self._link_context(program_store=prog_store),
+            dispatch_context=self._link_context(program_store=prog_store, actor='agyneon-actor'),
         )
         run._current_actor = 'coord-actor'
         app_att = {'f4': {'flag': '--file', 'text': json.dumps(_approve_payload('kit-1', cid, previous=cid, op_id='op-app-s7'))}}
         with self.assertRaises(ValueError) as actx:
             work.execute(
                 self.area_dir, 'coord-actor', 'review', ['kit-1', '@attachment:f4'], app_att, run,
-                dispatch_context=self._link_context(program_store=prog_store),
+                dispatch_context=self._link_context(program_store=prog_store, actor='coord-actor'),
             )
         self.assertIn('security', str(actx.exception).lower())
         so_dir = self.area_dir / '.standards' / 'signoffs'
@@ -965,12 +1009,16 @@ class DispatchBoardS1Tests(unittest.TestCase):
 
         # Latch queue-only security in DictDispatchStore
         dispatch_board.queue_enqueue(
-            in_area, lane_id='agyneon',
+            in_area,
+            lane_id='agyneon',
             entry={'entry_id': 'q-in-sec', 'area': 'kittrial', 'item': t['id'], 'round': 'r1',
                    'role': 'review', 'security': True, 'contribution_id': in_cid, 'commit': SHA1},
-            expected_revision=0, caller='usr_b000000000000001', is_pm=False,
-            area_store=in_area, program_store=None, link_state=None, program_ref_count=0,
-            authority_state=svc.state, now='2026-12-09T12:05:00Z',
+            expected_revision=0,
+            caller='usr_b000000000000001',
+            area_store=in_area,
+            program_store=None,
+            now='2026-12-09T12:05:00Z',
+            decision=_decision_from_raw(project=(in_area).project_id, area_board=(in_area).read_raw(), program_board=((None).read_raw() if (None) is not None else None), linked_program=((None).project_id if (None) is not None else None), link_state=None, program_ref_count=0, caller_is_pm=False, authority_state=svc.state),
         )
         # Same-vendor recommend refused on InProcessBackend
         with self.assertRaises(http_service.HttpError) as hr:
@@ -1062,7 +1110,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
         res = review_workflow.execute(
             rows, 'kit-1', 'opusw-actor', _contribute_payload('kit-1', 'op-c1', SHA1),
             run, journal=self.area_dir,
-            dispatch_context=self._link_context(program_store=prog_store),
+            dispatch_context=self._link_context(program_store=prog_store, actor='opusw-actor'),
         )
         cid = res['comment_id']
         import review_recommendations
@@ -1070,7 +1118,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
         review_recommendations.execute(
             rows, 'kit-1', 'agyneon-actor', _recommend_payload('kit-1', cid, SHA1, op_id='op-r1'),
             run, journal=self.area_dir,
-            dispatch_context=self._link_context(program_store=prog_store),
+            dispatch_context=self._link_context(program_store=prog_store, actor='agyneon-actor'),
         )
         # Approver is same_party with agyneon-actor via owners map -> excluded -> approve refused!
         owners = {'agyneon-actor': 'person-X', 'approver-x': 'person-X'}
@@ -1079,7 +1127,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
             review_workflow.execute(
                 rows, 'kit-1', 'approver-x', _approve_payload('kit-1', cid, previous=cid, op_id='op-a1'),
                 run, journal=self.area_dir, owners=owners,
-                dispatch_context=self._link_context(program_store=prog_store),
+                dispatch_context=self._link_context(program_store=prog_store, actor='approver-x', owners=owners),
             )
 
     # --- T2 / T2b / T2c (X2 + C2): Immediate contribute attribution (reg_status='none' & 'active'), C2 reconciled retry, immutability, embedded recommend ---
@@ -1101,7 +1149,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
         att = {'f1': {'flag': '--file', 'text': json.dumps(_contribute_payload('kit-1', 'op-c1', SHA1))}}
         res = work.execute(
             self.area_dir, 'opusw-actor', 'review', ['kit-1', '@attachment:f1'], att, run,
-            dispatch_context=self._link_context(program_store=prog_store),
+            dispatch_context=self._link_context(program_store=prog_store, actor='opusw-actor'),
         )
         cid = res['comment_id']
         snap = area_store.read_raw()
@@ -1118,7 +1166,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
         res_retry = review_workflow.execute(
             rows, 'kit-1', 'opusw-actor', _contribute_payload('kit-1', 'op-c1', SHA1),
             run, journal=self.area_dir,
-            dispatch_context=self._link_context(program_store=prog_store),
+            dispatch_context=self._link_context(program_store=prog_store, actor='opusw-actor'),
         )
         self.assertTrue(res_retry['reconciled'])
         self.assertIn(attr_key, area_store.read_raw()['build_attributions'],
@@ -1140,7 +1188,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
         res2 = review_workflow.execute(
             rows2, 'kit-2', 'coord-carrier', _contribute_payload('kit-2', 'op-c2', SHA2),
             run2, journal=self.area_dir,
-            dispatch_context=self._link_context(program_store=prog_store),
+            dispatch_context=self._link_context(program_store=prog_store, actor='coord-carrier'),
         )
         cid2 = res2['comment_id']
         run2._current_actor = 'agyneon-actor'
@@ -1148,7 +1196,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
             review_recommendations.execute(
                 rows2, 'kit-2', 'agyneon-actor', _recommend_payload('kit-2', cid2, SHA2, op_id='op-r-unk'),
                 run2, journal=self.area_dir,
-                dispatch_context=self._link_context(program_store=prog_store),
+                dispatch_context=self._link_context(program_store=prog_store, actor='agyneon-actor'),
             )
         self.assertEqual(unk.exception.code, 'unknown_vendor')
 
@@ -1160,22 +1208,37 @@ class DispatchBoardS1Tests(unittest.TestCase):
             dispatch_board.attribute_build(
                 area_store,
                 {'task_id': 'kit-2', 'contribution_id': cid2, 'commit': SHA2, 'queue_entry_id': 'q-missing'},
-                caller='usr_b000000000000001', is_pm=False, program_store=prog_store,
-                writer_principal=ac_wp, authority_state=self.auth_state, now='2026-12-09T12:20:00Z',
+                caller='usr_b000000000000001',
+                program_store=prog_store,
+                writer_principal=ac_wp,
+                authority_state=self.auth_state,
+                now='2026-12-09T12:20:00Z',
+                decision=_decision_from_raw(project=(area_store).project_id, area_board=(area_store).read_raw(), program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program=((prog_store).project_id if (prog_store) is not None else None), link_state='linked', program_ref_count=1, caller_is_pm=False, is_area_coord=True, principal=ac_wp, authority_state=self.auth_state),
             )
 
         # Complete a build queue entry on opusrev (file, anthropic) -> creates lane-queue-completed-v1 -> attribute-build succeeds
         dispatch_board.queue_enqueue(
-            prog_store, lane_id='opusrev',
+            prog_store,
+            lane_id='opusrev',
             entry={'entry_id': 'q-bld-2', 'area': 'kittrial', 'item': 'kit-2', 'round': 'r1', 'role': 'build', 'security': False},
-            expected_revision=0, caller='usr_b000000000000001', is_pm=False, caller_area='kittrial',
-            area_store=area_store, program_store=prog_store, link_state='linked', program_ref_count=1,
-            authority_state=self.auth_state, now='2026-12-09T12:21:00Z',
+            expected_revision=0,
+            caller='usr_b000000000000001',
+            caller_area='kittrial',
+            area_store=area_store,
+            program_store=prog_store,
+            now='2026-12-09T12:21:00Z',
+            decision=_decision_from_raw(project=(area_store).project_id, area_board=(area_store).read_raw(), program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program=((prog_store).project_id if (prog_store) is not None else None), link_state='linked', program_ref_count=1, caller_is_pm=False, authority_state=self.auth_state),
         )
         dispatch_board.queue_start(
-            prog_store, lane_id='opusrev', expected_revision=1, caller='usr_b000000000000001', is_pm=False,
-            caller_area='kittrial', area_store=area_store, program_store=prog_store, link_state='linked', program_ref_count=1,
-            authority_state=self.auth_state, now='2026-12-09T12:22:00Z',
+            prog_store,
+            lane_id='opusrev',
+            expected_revision=1,
+            caller='usr_b000000000000001',
+            caller_area='kittrial',
+            area_store=area_store,
+            program_store=prog_store,
+            now='2026-12-09T12:22:00Z',
+            decision=_decision_from_raw(project=(area_store).project_id, area_board=(area_store).read_raw(), program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program=((prog_store).project_id if (prog_store) is not None else None), link_state='linked', program_ref_count=1, caller_is_pm=False, authority_state=self.auth_state),
         )
         dispatch_board.queue_complete(
             prog_store, lane_id='opusrev', expected_revision=2, caller='usr_b000000000000001', is_pm=False,
@@ -1185,8 +1248,12 @@ class DispatchBoardS1Tests(unittest.TestCase):
         dispatch_board.attribute_build(
             area_store,
             {'task_id': 'kit-2', 'contribution_id': cid2, 'commit': SHA2, 'queue_entry_id': 'q-bld-2'},
-            caller='usr_b000000000000001', is_pm=False, program_store=prog_store,
-            writer_principal=ac_wp, authority_state=self.auth_state, now='2026-12-09T12:24:00Z',
+            caller='usr_b000000000000001',
+            program_store=prog_store,
+            writer_principal=ac_wp,
+            authority_state=self.auth_state,
+            now='2026-12-09T12:24:00Z',
+            decision=_decision_from_raw(project=(area_store).project_id, area_board=(area_store).read_raw(), program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program=((prog_store).project_id if (prog_store) is not None else None), link_state='linked', program_ref_count=1, caller_is_pm=False, is_area_coord=True, principal=ac_wp, authority_state=self.auth_state),
         )
         k2 = dispatch_board.attribution_key('kittrial', 'kit-2', cid2, SHA2)
         self.assertEqual(area_store.read_raw()['build_attributions'][k2]['builder_lane'], 'opusrev')
@@ -1199,12 +1266,12 @@ class DispatchBoardS1Tests(unittest.TestCase):
         with self.assertRaises(ValueError):
             review_recommendations.execute(
                 rows2, 'kit-2', 'agyneon-actor', forged, run2, journal=self.area_dir,
-                dispatch_context=self._link_context(program_store=prog_store),
+                dispatch_context=self._link_context(program_store=prog_store, actor='agyneon-actor'),
             )
         review_recommendations.execute(
             rows2, 'kit-2', 'agyneon-actor', _recommend_payload('kit-2', cid2, SHA2, op_id='op-r-valid'),
             run2, journal=self.area_dir,
-            dispatch_context=self._link_context(program_store=prog_store),
+            dispatch_context=self._link_context(program_store=prog_store, actor='agyneon-actor'),
         )
         recs, _ = review_recommendations._records(rows2[0])
         self.assertEqual(recs[-1][1]['reviewer_lane'], 'agyneon')
@@ -1228,7 +1295,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
         run._current_actor = 'opusw-actor'
         cid = review_workflow.execute(
             rows, 'kit-1', 'opusw-actor', _contribute_payload('kit-1', 'op-c1', SHA1),
-            run, journal=self.area_dir, dispatch_context=self._link_context(program_store=prog_store),
+            run, journal=self.area_dir, dispatch_context=self._link_context(program_store=prog_store, actor='opusw-actor'),
         )['comment_id']
 
         # 0 reviews -> refused
@@ -1236,19 +1303,19 @@ class DispatchBoardS1Tests(unittest.TestCase):
         with self.assertRaises(dispatch_pairing.PairingRefusal):
             review_workflow.execute(
                 rows, 'kit-1', 'coord-not-a-lane', _approve_payload('kit-1', cid, previous=cid, op_id='op-a0'),
-                run, journal=self.area_dir, dispatch_context=self._link_context(program_store=prog_store),
+                run, journal=self.area_dir, dispatch_context=self._link_context(program_store=prog_store, actor='coord-not-a-lane'),
             )
 
         # 1 qualifying non-builder recommend -> accepted (coordinator approver NOT in registry!)
         run._current_actor = 'agyneon-actor'
         review_recommendations.execute(
             rows, 'kit-1', 'agyneon-actor', _recommend_payload('kit-1', cid, SHA1, op_id='op-r1'),
-            run, journal=self.area_dir, dispatch_context=self._link_context(program_store=prog_store),
+            run, journal=self.area_dir, dispatch_context=self._link_context(program_store=prog_store, actor='agyneon-actor'),
         )
         run._current_actor = 'coord-not-a-lane'
         approved = review_workflow.execute(
             rows, 'kit-1', 'coord-not-a-lane', _approve_payload('kit-1', cid, previous=cid, op_id='op-a1'),
-            run, journal=self.area_dir, dispatch_context=self._link_context(program_store=prog_store),
+            run, journal=self.area_dir, dispatch_context=self._link_context(program_store=prog_store, actor='coord-not-a-lane'),
         )
         self.assertEqual(approved['review_state'], 'awaiting-integration')
 
@@ -1258,29 +1325,29 @@ class DispatchBoardS1Tests(unittest.TestCase):
         run_sec._current_actor = 'opusw-actor'
         cid_s = review_workflow.execute(
             rows_sec, 'kit-sec', 'opusw-actor', _contribute_payload('kit-sec', 'op-cs1', SHA1),
-            run_sec, journal=self.area_dir, dispatch_context=self._link_context(program_store=prog_store),
+            run_sec, journal=self.area_dir, dispatch_context=self._link_context(program_store=prog_store, actor='opusw-actor'),
         )['comment_id']
         run_sec._current_actor = 'agyneon-actor'
         review_recommendations.execute(
             rows_sec, 'kit-sec', 'agyneon-actor', _recommend_payload('kit-sec', cid_s, SHA1, op_id='op-rs1'),
-            run_sec, journal=self.area_dir, dispatch_context=self._link_context(program_store=prog_store),
+            run_sec, journal=self.area_dir, dispatch_context=self._link_context(program_store=prog_store, actor='agyneon-actor'),
         )
         run_sec._current_actor = 'coord-not-a-lane'
         with self.assertRaises(dispatch_pairing.PairingRefusal):
             review_workflow.execute(
                 rows_sec, 'kit-sec', 'coord-not-a-lane', _approve_payload('kit-sec', cid_s, previous=cid_s, op_id='op-as1'),
-                run_sec, journal=self.area_dir, dispatch_context=self._link_context(program_store=prog_store),
+                run_sec, journal=self.area_dir, dispatch_context=self._link_context(program_store=prog_store, actor='coord-not-a-lane'),
             )
         # Add 2nd distinct non-builder vendor: codexrev (openai)
         run_sec._current_actor = 'codexrev-actor'
         review_recommendations.execute(
             rows_sec, 'kit-sec', 'codexrev-actor', _recommend_payload('kit-sec', cid_s, SHA1, op_id='op-rs2'),
-            run_sec, journal=self.area_dir, dispatch_context=self._link_context(program_store=prog_store),
+            run_sec, journal=self.area_dir, dispatch_context=self._link_context(program_store=prog_store, actor='codexrev-actor'),
         )
         run_sec._current_actor = 'coord-not-a-lane'
         approved_sec = review_workflow.execute(
             rows_sec, 'kit-sec', 'coord-not-a-lane', _approve_payload('kit-sec', cid_s, previous=cid_s, op_id='op-as2'),
-            run_sec, journal=self.area_dir, dispatch_context=self._link_context(program_store=prog_store),
+            run_sec, journal=self.area_dir, dispatch_context=self._link_context(program_store=prog_store, actor='coord-not-a-lane'),
         )
         self.assertEqual(approved_sec['review_state'], 'awaiting-integration')
 
@@ -1362,13 +1429,16 @@ class DispatchBoardS1Tests(unittest.TestCase):
         run._current_actor = 'opusw-actor'
         cid = review_workflow.execute(
             rows, 'kit-c1', 'opusw-actor', _contribute_payload('kit-c1', 'op-c1', SHA1),
-            run, journal=self.area_dir, dispatch_context=self._link_context(program_store=prog_store),
+            run, journal=self.area_dir, dispatch_context=self._link_context(program_store=prog_store, actor='opusw-actor'),
         )['comment_id']
 
         with mock.patch.object(endpoint, 'held_coordination_lock', side_effect=tracking_lock):
             dispatch_board.execute_locked_mutation(
-                root=self.root, area_path=self.area_dir, area_id='kittrial',
-                program_path=self.program_dir, program_id='program',
+                root=self.root,
+                area_path=self.area_dir,
+                area_id='kittrial',
+                program_path=self.program_dir,
+                program_id='program',
                 operation='enqueue',
                 payload={
                     'lane_id': 'codexrev',
@@ -1379,8 +1449,10 @@ class DispatchBoardS1Tests(unittest.TestCase):
                         'contribution_id': cid, 'commit': SHA1,
                     },
                 },
-                caller='usr_b000000000000001', is_pm=False, is_area_coord=True, caller_area='kittrial',
-                link_state='linked', program_ref_count=1, authority_state=self.auth_state, now='2026-12-09T12:10:00Z',
+                caller='usr_b000000000000001',
+                caller_area='kittrial',
+                now='2026-12-09T12:10:00Z',
+                decision=_decision_from_raw(project='kittrial', area_board=dispatch_board.HostDispatchStore(self.area_dir, 'kittrial').read_raw(), program_board=(dispatch_board.HostDispatchStore(self.program_dir, 'program').read_raw() if (self.program_dir) is not None else None), linked_program='program', link_state='linked', program_ref_count=1, caller_is_pm=False, is_area_coord=True, authority_state=self.auth_state),
             )
         # Verify strict sequential AREA-FIRST then PROGRAM lock ordering (never nested!)
         self.assertEqual(lock_events[:4], [
@@ -1399,30 +1471,36 @@ class DispatchBoardS1Tests(unittest.TestCase):
         run._current_actor = 'agyneon-actor'
         review_recommendations.execute(
             rows, 'kit-c1', 'agyneon-actor', _recommend_payload('kit-c1', cid, SHA1, op_id='op-r1'),
-            run, journal=self.area_dir, dispatch_context=self._link_context(program_store=prog_store),
+            run, journal=self.area_dir, dispatch_context=self._link_context(program_store=prog_store, actor='agyneon-actor'),
         )
         run._current_actor = 'coord-1'
         with self.assertRaises(dispatch_pairing.PairingRefusal):
             review_workflow.execute(
                 rows, 'kit-c1', 'coord-1', _approve_payload('kit-c1', cid, previous=cid, op_id='op-a1'),
-                run, journal=self.area_dir, dispatch_context=self._link_context(program_store=prog_store),
+                run, journal=self.area_dir, dispatch_context=self._link_context(program_store=prog_store, actor='coord-1'),
             )
 
         # (ii) C5: latch sticky security AFTER native label write (update --add-label security & create --label security)
         dispatch_board.latch_sticky_security_after_bd(
-            self.area_dir, 'kittrial',
+            self.area_dir,
+            'kittrial',
             ['update', 'kit-c5', '--add-label', 'security', '--json'],
             '[{"id": "kit-c5", "labels": ["security"]}]',
-            actor='usr_b000000000000001', program_store=prog_store, link_state='linked', program_ref_count=1,
+            actor='usr_b000000000000001',
+            program_store=prog_store,
             now='2026-12-09T12:12:00Z',
+            decision=_decision_from_raw(project='kittrial', area_board=dispatch_board.HostDispatchStore(self.area_dir, 'kittrial').read_raw(), program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program=((prog_store).project_id if (prog_store) is not None else None), link_state='linked', program_ref_count=1),
         )
         self.assertTrue(area_store.read_raw()['sticky_security']['kit-c5']['security'])
         dispatch_board.latch_sticky_security_after_bd(
-            self.area_dir, 'kittrial',
+            self.area_dir,
+            'kittrial',
             ['create', '--title', 'New sec', '--label', 'security', '--json'],
             '{"id": "kit-c5-new", "labels": ["security"]}',
-            actor='usr_b000000000000001', program_store=prog_store, link_state='linked', program_ref_count=1,
+            actor='usr_b000000000000001',
+            program_store=prog_store,
             now='2026-12-09T12:12:30Z',
+            decision=_decision_from_raw(project='kittrial', area_board=dispatch_board.HostDispatchStore(self.area_dir, 'kittrial').read_raw(), program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program=((prog_store).project_id if (prog_store) is not None else None), link_state='linked', program_ref_count=1),
         )
         self.assertTrue(area_store.read_raw()['sticky_security']['kit-c5-new']['security'])
 
@@ -1432,18 +1510,18 @@ class DispatchBoardS1Tests(unittest.TestCase):
         run_c5._current_actor = 'opusw-actor'
         cid_c5 = review_workflow.execute(
             rows_c5, 'kit-c5', 'opusw-actor', _contribute_payload('kit-c5', 'op-c5', SHA1),
-            run_c5, journal=self.area_dir, dispatch_context=self._link_context(program_store=prog_store),
+            run_c5, journal=self.area_dir, dispatch_context=self._link_context(program_store=prog_store, actor='opusw-actor'),
         )['comment_id']
         run_c5._current_actor = 'agyneon-actor'
         review_recommendations.execute(
             rows_c5, 'kit-c5', 'agyneon-actor', _recommend_payload('kit-c5', cid_c5, SHA1, op_id='op-r5'),
-            run_c5, journal=self.area_dir, dispatch_context=self._link_context(program_store=prog_store),
+            run_c5, journal=self.area_dir, dispatch_context=self._link_context(program_store=prog_store, actor='agyneon-actor'),
         )
         run_c5._current_actor = 'coord-1'
         with self.assertRaises(dispatch_pairing.PairingRefusal):
             review_workflow.execute(
                 rows_c5, 'kit-c5', 'coord-1', _approve_payload('kit-c5', cid_c5, previous=cid_c5, op_id='op-a5'),
-                run_c5, journal=self.area_dir, dispatch_context=self._link_context(program_store=prog_store),
+                run_c5, journal=self.area_dir, dispatch_context=self._link_context(program_store=prog_store, actor='coord-1'),
             )
 
         # (iii) X7: PM-attested security clear required; non-PM or unattested refused; valid clear shown on board
@@ -1459,8 +1537,12 @@ class DispatchBoardS1Tests(unittest.TestCase):
             dispatch_board.security_clear(
                 area_store,
                 {'task_id': 'kit-c5', 'override_decision_id': clear_ref, 'reason': 'not actually security'},
-                caller='usr_b000000000000001', is_pm=False, linked_program='program',
-                authority_state=self.auth_state, decision_loader=dec_loader, now='2026-12-09T12:15:00Z',
+                caller='usr_b000000000000001',
+                linked_program='program',
+                authority_state=self.auth_state,
+                decision_loader=dec_loader,
+                now='2026-12-09T12:15:00Z',
+                decision=_decision_from_raw(project=(area_store).project_id, area_board=(area_store).read_raw(), linked_program='program', link_state=('linked' if ('program') else None), program_ref_count=(1 if ('program') else 0), caller_is_pm=False, authority_state=self.auth_state),
             )
         self.assertEqual(np_err.exception.status, 403)
 
@@ -1471,22 +1553,35 @@ class DispatchBoardS1Tests(unittest.TestCase):
         dispatch_board.security_clear(
             area_store,
             {'task_id': 'kit-c5', 'override_decision_id': clear_ref, 'reason': 'mislabelled task'},
-            caller='usr_a000000000000001', is_pm=True, linked_program='program',
+            caller='usr_a000000000000001',
+            linked_program='program',
             writer_principal=pm_wp,
-            authority_state=self.auth_state, decision_loader=dec_loader, now='2026-12-09T12:15:00Z',
+            authority_state=self.auth_state,
+            decision_loader=dec_loader,
+            now='2026-12-09T12:15:00Z',
+            decision=_decision_from_raw(project=(area_store).project_id, area_board=(area_store).read_raw(), linked_program='program', link_state=('linked' if ('program') else None), program_ref_count=(1 if ('program') else 0), caller_is_pm=True, principal=pm_wp, authority_state=self.auth_state),
         )
         # Reusing same clear decision refused
         with self.assertRaises(dispatch_pairing.PairingRefusal):
             dispatch_board.security_clear(
                 area_store,
                 {'task_id': 'kit-c5', 'override_decision_id': clear_ref, 'reason': 'second try'},
-                caller='usr_a000000000000001', is_pm=True, linked_program='program',
+                caller='usr_a000000000000001',
+                linked_program='program',
                 writer_principal=pm_wp,
-                authority_state=self.auth_state, decision_loader=dec_loader, now='2026-12-09T12:16:00Z',
+                authority_state=self.auth_state,
+                decision_loader=dec_loader,
+                now='2026-12-09T12:16:00Z',
+                decision=_decision_from_raw(project=(area_store).project_id, area_board=(area_store).read_raw(), linked_program='program', link_state=('linked' if ('program') else None), program_ref_count=(1 if ('program') else 0), caller_is_pm=True, principal=pm_wp, authority_state=self.auth_state),
             )
         board = dispatch_board.read_board(
-            area_store, program_store=prog_store, lanes_payload={'items': []},
-            project_id='kittrial', scope='all', now='2026-12-09T12:17:00Z',
+            area_store,
+            program_store=prog_store,
+            lanes_payload={'items': []},
+            project_id='kittrial',
+            scope='all',
+            now='2026-12-09T12:17:00Z',
+            decision=_decision_from_raw(project='kittrial', area_board=(area_store).read_raw(), program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program=((prog_store).project_id if (prog_store) is not None else None), r3_state=('LIVE' if (prog_store) is not None else 'STANDALONE')),
         )
         self.assertEqual(len(board['security_clears']), 1)
         self.assertEqual(board['security_clears'][0]['task_id'], 'kit-c5')
@@ -1494,7 +1589,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
         # Now 1 non-builder recommend satisfies approve!
         approved = review_workflow.execute(
             rows_c5, 'kit-c5', 'coord-1', _approve_payload('kit-c5', cid_c5, previous=cid_c5, op_id='op-a5-ok'),
-            run_c5, journal=self.area_dir, dispatch_context=self._link_context(program_store=prog_store),
+            run_c5, journal=self.area_dir, dispatch_context=self._link_context(program_store=prog_store, actor='coord-1'),
         )
         self.assertEqual(approved['review_state'], 'awaiting-integration')
 
@@ -1523,22 +1618,31 @@ class DispatchBoardS1Tests(unittest.TestCase):
         run._current_actor = 'opusw-actor'
         cid = review_workflow.execute(
             rows, 'kit-1', 'opusw-actor', _contribute_payload('kit-1', 'op-c1', SHA1),
-            run, journal=self.area_dir, dispatch_context=self._link_context(program_store=prog_store),
+            run, journal=self.area_dir, dispatch_context=self._link_context(program_store=prog_store, actor='opusw-actor'),
         )['comment_id']
 
         # Complete a review entry on local lane locgem AND on shared lane agyrev
         dispatch_board.queue_enqueue(
-            area_store, lane_id='locgem',
+            area_store,
+            lane_id='locgem',
             entry={'entry_id': 'q-loc-rev', 'area': 'kittrial', 'item': 'kit-1', 'round': 'r1',
                    'role': 'review', 'security': False, 'contribution_id': cid, 'commit': SHA1},
-            expected_revision=0, caller='usr_b000000000000001', is_pm=False,
-            area_store=area_store, program_store=prog_store, link_state='linked', program_ref_count=1,
-            authority_state=self.auth_state, now='2026-12-09T12:00:00Z',
+            expected_revision=0,
+            caller='usr_b000000000000001',
+            area_store=area_store,
+            program_store=prog_store,
+            now='2026-12-09T12:00:00Z',
+            decision=_decision_from_raw(project=(area_store).project_id, area_board=(area_store).read_raw(), program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program=((prog_store).project_id if (prog_store) is not None else None), link_state='linked', program_ref_count=1, caller_is_pm=False, authority_state=self.auth_state),
         )
         dispatch_board.queue_start(
-            area_store, lane_id='locgem', expected_revision=1, caller='usr_b000000000000001', is_pm=False,
-            area_store=area_store, program_store=prog_store, link_state='linked', program_ref_count=1,
-            authority_state=self.auth_state, now='2026-12-09T12:01:00Z',
+            area_store,
+            lane_id='locgem',
+            expected_revision=1,
+            caller='usr_b000000000000001',
+            area_store=area_store,
+            program_store=prog_store,
+            now='2026-12-09T12:01:00Z',
+            decision=_decision_from_raw(project=(area_store).project_id, area_board=(area_store).read_raw(), program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program=((prog_store).project_id if (prog_store) is not None else None), link_state='linked', program_ref_count=1, caller_is_pm=False, authority_state=self.auth_state),
         )
         dispatch_board.queue_complete(
             area_store, lane_id='locgem', expected_revision=2, caller='usr_b000000000000001', is_pm=False,
@@ -1546,17 +1650,28 @@ class DispatchBoardS1Tests(unittest.TestCase):
         )
 
         dispatch_board.queue_enqueue(
-            prog_store, lane_id='agyrev',
+            prog_store,
+            lane_id='agyrev',
             entry={'entry_id': 'q-sh-rev', 'area': 'kittrial', 'item': 'kit-1', 'round': 'r1',
                    'role': 'review', 'security': False, 'contribution_id': cid, 'commit': SHA1},
-            expected_revision=0, caller='usr_b000000000000001', is_pm=False, caller_area='kittrial',
-            area_store=area_store, program_store=prog_store, link_state='linked', program_ref_count=1,
-            authority_state=self.auth_state, now='2026-12-09T12:00:00Z',
+            expected_revision=0,
+            caller='usr_b000000000000001',
+            caller_area='kittrial',
+            area_store=area_store,
+            program_store=prog_store,
+            now='2026-12-09T12:00:00Z',
+            decision=_decision_from_raw(project=(area_store).project_id, area_board=(area_store).read_raw(), program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program=((prog_store).project_id if (prog_store) is not None else None), link_state='linked', program_ref_count=1, caller_is_pm=False, authority_state=self.auth_state),
         )
         dispatch_board.queue_start(
-            prog_store, lane_id='agyrev', expected_revision=1, caller='usr_b000000000000001', is_pm=False,
-            caller_area='kittrial', area_store=area_store, program_store=prog_store, link_state='linked', program_ref_count=1,
-            authority_state=self.auth_state, now='2026-12-09T12:01:00Z',
+            prog_store,
+            lane_id='agyrev',
+            expected_revision=1,
+            caller='usr_b000000000000001',
+            caller_area='kittrial',
+            area_store=area_store,
+            program_store=prog_store,
+            now='2026-12-09T12:01:00Z',
+            decision=_decision_from_raw(project=(area_store).project_id, area_board=(area_store).read_raw(), program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program=((prog_store).project_id if (prog_store) is not None else None), link_state='linked', program_ref_count=1, caller_is_pm=False, authority_state=self.auth_state),
         )
         dispatch_board.queue_complete(
             prog_store, lane_id='agyrev', expected_revision=2, caller='usr_b000000000000001', is_pm=False,
@@ -1576,9 +1691,12 @@ class DispatchBoardS1Tests(unittest.TestCase):
                 area_store,
                 {'task_id': 'kit-1', 'contribution_id': cid, 'commit': SHA1,
                  'queue_entry_id': 'q-loc-rev', 'report_sha256': REPORT_SHA},
-                caller='usr_a000000000000001', is_area_coord=False, is_pm=True,
-                program_store=prog_store, writer_principal=pm_wp,
-                authority_state=self.auth_state, now='2026-12-09T12:05:00Z',
+                caller='usr_a000000000000001',
+                program_store=prog_store,
+                writer_principal=pm_wp,
+                authority_state=self.auth_state,
+                now='2026-12-09T12:05:00Z',
+                decision=_decision_from_raw(project=(area_store).project_id, area_board=(area_store).read_raw(), program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program=((prog_store).project_id if (prog_store) is not None else None), link_state='linked', program_ref_count=1, caller_is_pm=True, is_area_coord=False, principal=pm_wp, authority_state=self.auth_state),
             )
         self.assertEqual(r1_loc.exception.status, 403)
 
@@ -1588,9 +1706,12 @@ class DispatchBoardS1Tests(unittest.TestCase):
                 area_store,
                 {'task_id': 'kit-1', 'contribution_id': cid, 'commit': SHA1,
                  'queue_entry_id': 'q-sh-rev', 'report_sha256': REPORT_SHA_2},
-                caller='usr_b000000000000001', is_area_coord=True, is_pm=False,
-                program_store=prog_store, writer_principal=ac_wp,
-                authority_state=self.auth_state, now='2026-12-09T12:05:00Z',
+                caller='usr_b000000000000001',
+                program_store=prog_store,
+                writer_principal=ac_wp,
+                authority_state=self.auth_state,
+                now='2026-12-09T12:05:00Z',
+                decision=_decision_from_raw(project=(area_store).project_id, area_board=(area_store).read_raw(), program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program=((prog_store).project_id if (prog_store) is not None else None), link_state='linked', program_ref_count=1, caller_is_pm=False, is_area_coord=True, principal=ac_wp, authority_state=self.auth_state),
             )
         self.assertEqual(r1_sh.exception.status, 403)
 
@@ -1599,9 +1720,12 @@ class DispatchBoardS1Tests(unittest.TestCase):
             area_store,
             {'task_id': 'kit-1', 'contribution_id': cid, 'commit': SHA1,
              'queue_entry_id': 'q-loc-rev', 'report_sha256': REPORT_SHA},
-            caller='coord-A', is_area_coord=True, is_pm=False,
-            program_store=prog_store, writer_principal=coord_a_wp,
-            authority_state=self.auth_state, now='2026-12-09T12:06:00Z',
+            caller='coord-A',
+            program_store=prog_store,
+            writer_principal=coord_a_wp,
+            authority_state=self.auth_state,
+            now='2026-12-09T12:06:00Z',
+            decision=_decision_from_raw(project=(area_store).project_id, area_board=(area_store).read_raw(), program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program=((prog_store).project_id if (prog_store) is not None else None), link_state='linked', program_ref_count=1, caller_is_pm=False, is_area_coord=True, principal=coord_a_wp, authority_state=self.auth_state),
         )
 
         # X4: coord-A cannot attribute-then-approve alone (same_party(recorded_by, approver) is True!)
@@ -1609,7 +1733,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
         with self.assertRaises(dispatch_pairing.PairingRefusal):
             review_workflow.execute(
                 rows, 'kit-1', 'coord-A', _approve_payload('kit-1', cid, previous=cid, op_id='op-a-self'),
-                run, journal=self.area_dir, dispatch_context=self._link_context(program_store=prog_store),
+                run, journal=self.area_dir, dispatch_context=self._link_context(program_store=prog_store, actor='coord-A'),
             )
 
         # X5 (T3e): With INTERIM_REVIEW_ATTRIBUTION_ENABLED = False, review-attribution-v1 stops counting AND attribute-review refuses!
@@ -1619,8 +1743,10 @@ class DispatchBoardS1Tests(unittest.TestCase):
                     area_store,
                     {'task_id': 'kit-1', 'contribution_id': cid, 'commit': SHA1,
                      'queue_entry_id': 'q-sh-rev', 'report_sha256': REPORT_SHA_2},
-                    caller='usr_a000000000000001', is_area_coord=False, is_pm=True,
-                    program_store=prog_store, now='2026-12-09T12:07:00Z',
+                    caller='usr_a000000000000001',
+                    program_store=prog_store,
+                    now='2026-12-09T12:07:00Z',
+                    decision=_decision_from_raw(project=(area_store).project_id, area_board=(area_store).read_raw(), program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program=((prog_store).project_id if (prog_store) is not None else None), link_state='linked', program_ref_count=1, caller_is_pm=True, is_area_coord=False),
                 )
             self.assertEqual(dis_err.exception.code, 'interim_disabled')
             # Even a distinct non-same-party approver is refused when only review-attribution-v1 exists!
@@ -1628,7 +1754,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
             with self.assertRaises(dispatch_pairing.PairingRefusal):
                 review_workflow.execute(
                     rows, 'kit-1', 'coord-B', _approve_payload('kit-1', cid, previous=cid, op_id='op-a-x5'),
-                    run, journal=self.area_dir, dispatch_context=self._link_context(program_store=prog_store),
+                    run, journal=self.area_dir, dispatch_context=self._link_context(program_store=prog_store, actor='coord-B'),
                 )
             # An authenticated .668 on_behalf_of recommendation satisfies pairing without review-attribution-v1!
             _ab_668 = area_store.read_raw()
@@ -1661,7 +1787,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
         run._current_actor = 'coord-B'
         ok = review_workflow.execute(
             rows, 'kit-1', 'coord-B', _approve_payload('kit-1', cid, previous=cid, op_id='op-a-ok'),
-            run, journal=self.area_dir, dispatch_context=self._link_context(program_store=prog_store),
+            run, journal=self.area_dir, dispatch_context=self._link_context(program_store=prog_store, actor='coord-B'),
         )
         self.assertEqual(ok['review_state'], 'awaiting-integration')
 
@@ -1681,7 +1807,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
         run._current_actor = 'opusw-actor'
         cid = review_workflow.execute(
             rows, 'kit-1', 'opusw-actor', _contribute_payload('kit-1', 'op-c1', SHA1),
-            run, journal=self.area_dir, dispatch_context=self._link_context(program_store=prog_store),
+            run, journal=self.area_dir, dispatch_context=self._link_context(program_store=prog_store, actor='opusw-actor'),
         )['comment_id']
 
         # (a) Bare decision id (missing decision:<proj>/<id>@<64-hex>) refused
@@ -1692,7 +1818,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
                 _request_review_payload('kit-1', cid, 'hkbuild-actor', previous=cid, op_id='op-rr-bare',
                                         override_decision_id='dec-bare'),
                 run, operators=['usr_a000000000000001'], journal=self.area_dir, review_writes=True,
-                dispatch_context=self._link_context(program_store=prog_store) | {'is_pm': True},
+                dispatch_context=self._link_context(program_store=prog_store, actor='usr_a000000000000001', is_pm=True),
             )
 
         # (d) Area-project decision attested by area coordinator does NOT count in program-linked area!
@@ -1714,10 +1840,29 @@ class DispatchBoardS1Tests(unittest.TestCase):
                 return prog_dec, self.program_dir
             return None, None
 
-        base_ctx = {
-            'program': 'program', 'link_state': 'linked', 'program_ref_count': 1, 'program_store': prog_store,
-            'authority_state': self.auth_state, 'decision_loader': dec_loader,
-        }
+        def _mk_t4_ctx(*, actor, is_pm=False, web_verified_author=False):
+            import dispatch_authority as _da_t4
+            princ_t4 = (
+                _da_t4.Principal('web', 'session', actor, actor, user_id=actor, verified=True)
+                if web_verified_author else None
+            )
+            return {
+                'area_store': area_store, 'program': 'program', 'link_state': 'linked',
+                'program_ref_count': 1, 'program_store': prog_store,
+                'authority_state': self.auth_state, 'decision_loader': dec_loader,
+                'decision': _decision_from_raw(
+                    project='kittrial',
+                    area_board=area_store.read_raw(),
+                    program_board=prog_store.read_raw(),
+                    linked_program='program',
+                    link_state='linked',
+                    program_ref_count=1,
+                    caller_is_pm=is_pm,
+                    web_verified_author=web_verified_author,
+                    principal=princ_t4,
+                    authority_state=self.auth_state,
+                ),
+            }
 
         with self.assertRaises(dispatch_pairing.PairingRefusal):
             review_workflow.execute(
@@ -1725,7 +1870,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
                 _request_review_payload('kit-1', cid, 'hkbuild-actor', previous=cid, op_id='op-rr-area',
                                         override_decision_id=area_ref),
                 run, operators=['usr_a000000000000001'], journal=self.area_dir, review_writes=True,
-                dispatch_context=dict(base_ctx, is_pm=True),
+                dispatch_context=_mk_t4_ctx(actor='usr_a000000000000001', is_pm=True),
             )
 
         # (e) T4b: Valid PM override consumed at request-review -> honoured by later stages (recommend by hkbuild, approve by non-PM area coord) WITHOUT PM standing!
@@ -1734,7 +1879,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
             _request_review_payload('kit-1', cid, 'hkbuild-actor', previous=cid, op_id='op-rr-ok',
                                     override_decision_id=prog_ref),
             run, operators=['usr_a000000000000001'], journal=self.area_dir, review_writes=True,
-            dispatch_context=dict(base_ctx, is_pm=True),
+            dispatch_context=_mk_t4_ctx(actor='usr_a000000000000001', is_pm=True),
         )
         prev_after_rr = rr_res['comment_id']
 
@@ -1744,7 +1889,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
             rows, 'kit-1', 'hkbuild-actor',
             _recommend_payload('kit-1', cid, SHA1, op_id='op-rec-ov', override_decision_id=prog_ref),
             run, journal=self.area_dir,
-            dispatch_context=dict(base_ctx, is_pm=False, web_verified_author=True),
+            dispatch_context=_mk_t4_ctx(actor='hkbuild-actor', is_pm=False, web_verified_author=True),
         )
 
         # Later stage 2: non-PM area coordinator calls approve (is_pm=False!) -> HONOURED!
@@ -1753,14 +1898,19 @@ class DispatchBoardS1Tests(unittest.TestCase):
             rows, 'kit-1', 'coord-area',
             _approve_payload('kit-1', cid, previous=prev_after_rr, op_id='op-app-ov', override_decision_id=prog_ref),
             run, journal=self.area_dir,
-            dispatch_context=dict(base_ctx, is_pm=False),
+            dispatch_context=_mk_t4_ctx(actor='coord-area', is_pm=False),
         )
         self.assertEqual(app_res['review_state'], 'awaiting-integration')
 
         # Surfaced on area board read
         board = dispatch_board.read_board(
-            area_store, program_store=prog_store, lanes_payload={'items': []},
-            project_id='kittrial', scope='all', now='2026-12-09T12:30:00Z',
+            area_store,
+            program_store=prog_store,
+            lanes_payload={'items': []},
+            project_id='kittrial',
+            scope='all',
+            now='2026-12-09T12:30:00Z',
+            decision=_decision_from_raw(project='kittrial', area_board=(area_store).read_raw(), program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program=((prog_store).project_id if (prog_store) is not None else None), r3_state=('LIVE' if (prog_store) is not None else 'STANDALONE')),
         )
         self.assertEqual(len(board['overrides']), 1)
         self.assertEqual(board['overrides'][0]['decision_ref'], prog_ref)
@@ -1771,7 +1921,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
         run2._current_actor = 'opusw-actor'
         cid2 = review_workflow.execute(
             rows2, 'kit-other', 'opusw-actor', _contribute_payload('kit-other', 'op-co1', SHA2),
-            run2, journal=self.area_dir, dispatch_context=dict(base_ctx, is_pm=False),
+            run2, journal=self.area_dir, dispatch_context=_mk_t4_ctx(actor='opusw-actor', is_pm=False),
         )['comment_id']
         run2._current_actor = 'usr_a000000000000001'
         with self.assertRaises(dispatch_pairing.PairingRefusal):
@@ -1780,7 +1930,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
                 _request_review_payload('kit-other', cid2, 'hkbuild-actor', previous=cid2, op_id='op-rr-reuse',
                                         override_decision_id=prog_ref),
                 run2, operators=['usr_a000000000000001'], journal=self.area_dir, review_writes=True,
-                dispatch_context=dict(base_ctx, is_pm=True),
+                dispatch_context=_mk_t4_ctx(actor='usr_a000000000000001', is_pm=True),
             )
 
     # --- T5 / T5b / T5c: Shared-lane CAS, head ownership, PM-only reorder, PM-only vendor/actor edits + reason, seed auth ---
@@ -1797,34 +1947,58 @@ class DispatchBoardS1Tests(unittest.TestCase):
 
         # Concurrent tail appends by area A (kittrial) and area B (bigblue) with expected_revision CAS
         dispatch_board.queue_enqueue(
-            prog_store, lane_id='opusrev',
+            prog_store,
+            lane_id='opusrev',
             entry={'entry_id': 'q-a1', 'area': 'kittrial', 'item': 'kit-10', 'round': 'r1', 'role': 'build', 'security': False},
-            expected_revision=0, caller='usr_b000000000000001', is_pm=False, caller_area='kittrial',
-            area_store=area_store, program_store=prog_store, link_state='linked', program_ref_count=1, now='2026-12-09T12:00:00Z',
+            expected_revision=0,
+            caller='usr_b000000000000001',
+            caller_area='kittrial',
+            area_store=area_store,
+            program_store=prog_store,
+            now='2026-12-09T12:00:00Z',
+            decision=_decision_from_raw(project=(area_store).project_id, area_board=(area_store).read_raw(), program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program=((prog_store).project_id if (prog_store) is not None else None), link_state='linked', program_ref_count=1, caller_is_pm=False),
         )
         # Stale expected_revision=0 -> 409!
         with self.assertRaises(dispatch_pairing.PairingRefusal) as cas_err:
             dispatch_board.queue_enqueue(
-                prog_store, lane_id='opusrev',
+                prog_store,
+                lane_id='opusrev',
                 entry={'entry_id': 'q-b1', 'area': 'bigblue', 'item': 'bb-10', 'round': 'r1', 'role': 'build', 'security': False},
-                expected_revision=0, caller='usr_c000000000000001', is_pm=False, caller_area='bigblue',
-                area_store=None, program_store=prog_store, link_state='linked', program_ref_count=1, now='2026-12-09T12:01:00Z',
+                expected_revision=0,
+                caller='usr_c000000000000001',
+                caller_area='bigblue',
+                area_store=None,
+                program_store=prog_store,
+                now='2026-12-09T12:01:00Z',
+                decision=_decision_from_raw(project=(prog_store).project_id, area_board=None, program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program=((prog_store).project_id if (prog_store) is not None else None), link_state='linked', program_ref_count=1, caller_is_pm=False),
             )
         self.assertEqual(cas_err.exception.status, 409)
         # Retry with revision 1 succeeds
         dispatch_board.queue_enqueue(
-            prog_store, lane_id='opusrev',
+            prog_store,
+            lane_id='opusrev',
             entry={'entry_id': 'q-b1', 'area': 'bigblue', 'item': 'bb-10', 'round': 'r1', 'role': 'build', 'security': False},
-            expected_revision=1, caller='usr_c000000000000001', is_pm=False, caller_area='bigblue',
-            area_store=None, program_store=prog_store, link_state='linked', program_ref_count=1, now='2026-12-09T12:01:00Z',
+            expected_revision=1,
+            caller='usr_c000000000000001',
+            caller_area='bigblue',
+            area_store=None,
+            program_store=prog_store,
+            now='2026-12-09T12:01:00Z',
+            decision=_decision_from_raw(project=(prog_store).project_id, area_board=None, program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program=((prog_store).project_id if (prog_store) is not None else None), link_state='linked', program_ref_count=1, caller_is_pm=False),
         )
 
         # Area B trying to start queue[0] (owned by kittrial) -> 403!
         with self.assertRaises(dispatch_pairing.PairingRefusal) as head_err:
             dispatch_board.queue_start(
-                prog_store, lane_id='opusrev', expected_revision=2,
-                caller='usr_c000000000000001', is_pm=False, caller_area='bigblue',
-                area_store=None, program_store=prog_store, link_state='linked', program_ref_count=1, now='2026-12-09T12:02:00Z',
+                prog_store,
+                lane_id='opusrev',
+                expected_revision=2,
+                caller='usr_c000000000000001',
+                caller_area='bigblue',
+                area_store=None,
+                program_store=prog_store,
+                now='2026-12-09T12:02:00Z',
+                decision=_decision_from_raw(project=(prog_store).project_id, area_board=None, program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program=((prog_store).project_id if (prog_store) is not None else None), link_state='linked', program_ref_count=1, caller_is_pm=False),
             )
         self.assertEqual(head_err.exception.status, 403)
 
@@ -1907,13 +2081,21 @@ class DispatchBoardS1Tests(unittest.TestCase):
                 caller='usr_b000000000000001', now='2026-12-09T12:00:00Z',
             )
             b1 = dispatch_board.read_board(
-                area_store, lanes_payload={'items': []}, project_id='kittrial',
-                scope='all', now='2026-12-10T00:00:00Z',
+                area_store,
+                lanes_payload={'items': []},
+                project_id='kittrial',
+                scope='all',
+                now='2026-12-10T00:00:00Z',
+                decision=_decision_from_raw(project='kittrial', area_board=(area_store).read_raw(), r3_state='STANDALONE'),
             )
             self.assertEqual(b1['capacity'][0]['expired'], False)
             b2 = dispatch_board.read_board(
-                area_store, lanes_payload={'items': []}, project_id='kittrial',
-                scope='all', now='2026-12-13T00:00:00Z',
+                area_store,
+                lanes_payload={'items': []},
+                project_id='kittrial',
+                scope='all',
+                now='2026-12-13T00:00:00Z',
+                decision=_decision_from_raw(project='kittrial', area_board=(area_store).read_raw(), r3_state='STANDALONE'),
             )
             self.assertEqual(b2['capacity'][0]['expired'], True)
 
@@ -1975,9 +2157,14 @@ class DispatchBoardS1Tests(unittest.TestCase):
 
         # Query board for lane agyim (no pane captures; explicit r3_state='LIVE' per D09)
         board = dispatch_board.read_board(
-            area_store, program_store=prog_store, lanes_payload={'items': []},
-            project_id='kittrial', scope='all', lane_filter='agyim',
-            r3_state='LIVE', linked_program='program', now='2026-12-09T22:40:00Z',
+            area_store,
+            program_store=prog_store,
+            lanes_payload={'items': []},
+            project_id='kittrial',
+            scope='all',
+            lane_filter='agyim',
+            now='2026-12-09T22:40:00Z',
+            decision=_decision_from_raw(project='kittrial', area_board=(area_store).read_raw(), program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program='program', r3_state='LIVE'),
         )
         self.assertEqual(board['schema'], 'dispatch-board-read-v1')
         self.assertEqual(len(board['lanes']), 1)
@@ -2028,8 +2215,14 @@ class DispatchBoardS1Tests(unittest.TestCase):
             caller='usr_b000000000000001', now='2026-12-09T12:00:00Z',
         )
         own_board = dispatch_board.read_board(
-            area_store, program_store=prog_store, lanes_payload={'items': []},
-            project_id='kittrial', scope='own', actor='opusw-actor', now='2026-12-09T12:05:00Z',
+            area_store,
+            program_store=prog_store,
+            lanes_payload={'items': []},
+            project_id='kittrial',
+            scope='own',
+            actor='opusw-actor',
+            now='2026-12-09T12:05:00Z',
+            decision=_decision_from_raw(project='kittrial', area_board=(area_store).read_raw(), program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program=((prog_store).project_id if (prog_store) is not None else None), r3_state=('LIVE' if (prog_store) is not None else 'STANDALONE')),
         )
         self.assertEqual([l['lane_id'] for l in own_board['lanes']], ['opusw'])
         for hidden in ('capacity', 'overrides', 'security_clears', 'unlinked', 'pm_approvals_owed'):
@@ -2139,7 +2332,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
         cid_u = review_workflow.execute(
             rows_u, 'kit-u', 'alice', _contribute_payload('kit-u', 'op-uc1', SHA1),
             run_u, journal=self.area_dir,
-            dispatch_context=self._link_context(link_state='linked', program_store=prog_store),
+            dispatch_context=self._link_context(link_state='linked', program_store=prog_store, actor='alice'),
         )['comment_id']
         run_u._current_actor = 'bob'
         for bad_state in ('superseded', 'left', 'one-sided'):
@@ -2147,7 +2340,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
                 review_workflow.execute(
                     rows_u, 'kit-u', 'bob', _approve_payload('kit-u', cid_u, previous=cid_u, op_id='op-ua-' + bad_state),
                     run_u, journal=self.area_dir,
-                    dispatch_context=self._link_context(link_state=bad_state, program_store=prog_store),
+                    dispatch_context=self._link_context(link_state=bad_state, program_store=prog_store, actor='bob'),
                 )
             self.assertEqual(nl_err.exception.code, 'non_live_link')
 
@@ -2168,8 +2361,12 @@ class DispatchBoardS1Tests(unittest.TestCase):
             dispatch_board.unlink_area(
                 area_store,
                 {'program': 'program', 'override_decision_id': unlink_ref, 'reason': 'retire'},
-                caller='usr_b000000000000001', is_pm=False, program_store=prog_store,
-                authority_state=self.auth_state, decision_loader=dec_loader, now='2026-12-09T12:00:00Z',
+                caller='usr_b000000000000001',
+                program_store=prog_store,
+                authority_state=self.auth_state,
+                decision_loader=dec_loader,
+                now='2026-12-09T12:00:00Z',
+                decision=_decision_from_raw(project=(area_store).project_id, area_board=(area_store).read_raw(), program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program=((prog_store).project_id if (prog_store) is not None else None), link_state=('linked' if (prog_store) is not None else None), program_ref_count=(1 if (prog_store) is not None else 0), caller_is_pm=False, authority_state=self.auth_state),
             )
         self.assertEqual(nu_err.exception.status, 403)
 
@@ -2177,9 +2374,13 @@ class DispatchBoardS1Tests(unittest.TestCase):
         dispatch_board.unlink_area(
             area_store,
             {'program': 'program', 'override_decision_id': unlink_ref, 'reason': 'retiring kittrial'},
-            caller='usr_f000000000000099', is_pm=True, program_store=prog_store,
+            caller='usr_f000000000000099',
+            program_store=prog_store,
             writer_principal=su_wp,
-            authority_state=self.auth_state, decision_loader=dec_loader, now='2026-12-09T12:00:00Z',
+            authority_state=self.auth_state,
+            decision_loader=dec_loader,
+            now='2026-12-09T12:00:00Z',
+            decision=_decision_from_raw(project=(area_store).project_id, area_board=(area_store).read_raw(), program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program=((prog_store).project_id if (prog_store) is not None else None), link_state=('linked' if (prog_store) is not None else None), program_ref_count=(1 if (prog_store) is not None else 0), caller_is_pm=True, principal=su_wp, authority_state=self.auth_state),
         )
         # Even if pairing_ever_active were True, C3 says unlink WINS over pairing_ever_active while not 'linked'!
         snap_u = area_store.read_raw()
@@ -2291,7 +2492,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
         board = work.execute(
             self.area_dir, 'usr_b000000000000001', 'work', ['board', '--lane', 'opusw', '--json'],
             {}, run, lanes_scope='all',
-            dispatch_context=self._link_context(program_store=prog_store),
+            dispatch_context=self._link_context(program_store=prog_store, actor='usr_b000000000000001'),
         )
         self.assertEqual(board['schema'], 'dispatch-board-read-v1')
         self.assertEqual([l['lane_id'] for l in board['lanes']], ['opusw'])
@@ -2560,9 +2761,13 @@ class DispatchBoardS1Tests(unittest.TestCase):
         dispatch_board.unlink_area(
             area_c3,
             {'program': 'program', 'override_decision_id': u_ref, 'reason': 'retire'},
-            caller='usr_f000000000000099', is_pm=True, program_store=prog_store,
+            caller='usr_f000000000000099',
+            program_store=prog_store,
             writer_principal=su_wp_c3,
-            authority_state=self.auth_state, decision_loader=dloader, now='2026-12-09T12:00:00Z',
+            authority_state=self.auth_state,
+            decision_loader=dloader,
+            now='2026-12-09T12:00:00Z',
+            decision=_decision_from_raw(project=(area_c3).project_id, area_board=(area_c3).read_raw(), program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program=((prog_store).project_id if (prog_store) is not None else None), link_state=('linked' if (prog_store) is not None else None), program_ref_count=(1 if (prog_store) is not None else 0), caller_is_pm=True, principal=su_wp_c3, authority_state=self.auth_state),
         )
         # While still unlinked & not linked: inactive
         self.assertFalse(dispatch_pairing.evaluate_board_activation(
@@ -2688,14 +2893,18 @@ class DispatchBoardS1Tests(unittest.TestCase):
         with mock.patch.object(dispatch_board.HostDispatchStore, 'write_snapshot_and_journal', write_or_fail):
             with self.assertRaises(OSError) as err:
                 dispatch_board.execute_locked_mutation(
-                    root=self.root, area_path=self.area_dir, area_id='kittrial',
-                    program_path=self.program_dir, program_id='program',
+                    root=self.root,
+                    area_path=self.area_dir,
+                    area_id='kittrial',
+                    program_path=self.program_dir,
+                    program_id='program',
                     operation='enqueue',
                     payload={'lane_id': 'codexrev', 'expected_revision': 0,
                              'entry': {'entry_id': 'q-pf1', 'item': 'k-pf1', 'area': 'kittrial',
                                        'role': 'build', 'round': 'r1', 'security': True}},
-                    caller='usr_a000000000000001', caller_area='kittrial', is_pm=True, is_area_coord=True,
-                    link_state='linked', program_ref_count=1,
+                    caller='usr_a000000000000001',
+                    caller_area='kittrial',
+                    decision=_decision_from_raw(project='kittrial', area_board=dispatch_board.HostDispatchStore(self.area_dir, 'kittrial').read_raw(), program_board=(dispatch_board.HostDispatchStore(self.program_dir, 'program').read_raw() if (self.program_dir) is not None else None), linked_program='program', link_state='linked', program_ref_count=1, caller_is_pm=True, is_area_coord=True),
                 )
         msg = str(err.exception).lower()
         self.assertIn('committed', msg, 'cx3: partial failure error must state that step 1 (area latch) committed')
@@ -2780,7 +2989,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
         import review_workflow
         cid_b = review_workflow.execute(
             rows_b, 'kit-sh-ov', 'opusw-actor', _contribute_payload('kit-sh-ov', 'op-sh-c1', SHA1),
-            run_b, journal=self.area_dir, dispatch_context=self._link_context(program_store=prog_h),
+            run_b, journal=self.area_dir, dispatch_context=self._link_context(program_store=prog_h, actor='opusw-actor'),
         )['comment_id']
         dec_sh, _, sh_ref = _make_attested_decision(
             self.program_dir, 'program', 'dec-sh-ov',
@@ -2789,8 +2998,11 @@ class DispatchBoardS1Tests(unittest.TestCase):
         )
         sh_loader = lambda p, d: (dec_sh, self.program_dir) if (p == 'program' and d == 'dec-sh-ov') else (None, None)
         dispatch_board.execute_locked_mutation(
-            root=self.root, area_path=self.area_dir, area_id='kittrial',
-            program_path=self.program_dir, program_id='program',
+            root=self.root,
+            area_path=self.area_dir,
+            area_id='kittrial',
+            program_path=self.program_dir,
+            program_id='program',
             operation='enqueue',
             payload={
                 'lane_id': 'opusrev', 'expected_revision': 0,
@@ -2798,16 +3010,22 @@ class DispatchBoardS1Tests(unittest.TestCase):
                           'role': 'review', 'security': False, 'contribution_id': cid_b, 'commit': SHA1,
                           'override_decision_id': sh_ref},
             },
-            caller='usr_a000000000000001', is_pm=True, caller_area='kittrial', link_state='linked', program_ref_count=1,
-            decision_loader=sh_loader, authority_state=self.auth_state, now='2026-12-09T12:10:00Z',
+            caller='usr_a000000000000001',
+            caller_area='kittrial',
+            decision_loader=sh_loader,
+            now='2026-12-09T12:10:00Z',
+            decision=_decision_from_raw(project='kittrial', area_board=dispatch_board.HostDispatchStore(self.area_dir, 'kittrial').read_raw(), program_board=(dispatch_board.HostDispatchStore(self.program_dir, 'program').read_raw() if (self.program_dir) is not None else None), linked_program='program', link_state='linked', program_ref_count=1, caller_is_pm=True, authority_state=self.auth_state),
         )
         self.assertIn(sh_ref, area_h.read_raw()['consumed_overrides'],
                       'cx4: shared-lane enqueue MUST persist override consumption into area store')
         # Second enqueue reusing same sh_ref with different entry_id -> REFUSED (one use per stage)!
         with self.assertRaises(dispatch_pairing.PairingRefusal):
             dispatch_board.execute_locked_mutation(
-                root=self.root, area_path=self.area_dir, area_id='kittrial',
-                program_path=self.program_dir, program_id='program',
+                root=self.root,
+                area_path=self.area_dir,
+                area_id='kittrial',
+                program_path=self.program_dir,
+                program_id='program',
                 operation='enqueue',
                 payload={
                     'lane_id': 'opusrev', 'expected_revision': 1,
@@ -2815,17 +3033,26 @@ class DispatchBoardS1Tests(unittest.TestCase):
                               'role': 'review', 'security': False, 'contribution_id': cid_b, 'commit': SHA1,
                               'override_decision_id': sh_ref},
                 },
-                caller='usr_a000000000000001', is_pm=True, caller_area='kittrial', link_state='linked', program_ref_count=1,
-                decision_loader=sh_loader, authority_state=self.auth_state, now='2026-12-09T12:11:00Z',
+                caller='usr_a000000000000001',
+                caller_area='kittrial',
+                decision_loader=sh_loader,
+                now='2026-12-09T12:11:00Z',
+                decision=_decision_from_raw(project='kittrial', area_board=dispatch_board.HostDispatchStore(self.area_dir, 'kittrial').read_raw(), program_board=(dispatch_board.HostDispatchStore(self.program_dir, 'program').read_raw() if (self.program_dir) is not None else None), linked_program='program', link_state='linked', program_ref_count=1, caller_is_pm=True, authority_state=self.auth_state),
             )
         # Shared-lane start persists 'start' stage consumption too!
         dispatch_board.execute_locked_mutation(
-            root=self.root, area_path=self.area_dir, area_id='kittrial',
-            program_path=self.program_dir, program_id='program',
+            root=self.root,
+            area_path=self.area_dir,
+            area_id='kittrial',
+            program_path=self.program_dir,
+            program_id='program',
             operation='start',
             payload={'lane_id': 'opusrev', 'expected_revision': 1},
-            caller='usr_a000000000000001', is_pm=True, caller_area='kittrial', link_state='linked', program_ref_count=1,
-            decision_loader=sh_loader, authority_state=self.auth_state, now='2026-12-09T12:12:00Z',
+            caller='usr_a000000000000001',
+            caller_area='kittrial',
+            decision_loader=sh_loader,
+            now='2026-12-09T12:12:00Z',
+            decision=_decision_from_raw(project='kittrial', area_board=dispatch_board.HostDispatchStore(self.area_dir, 'kittrial').read_raw(), program_board=(dispatch_board.HostDispatchStore(self.program_dir, 'program').read_raw() if (self.program_dir) is not None else None), linked_program='program', link_state='linked', program_ref_count=1, caller_is_pm=True, authority_state=self.auth_state),
         )
         self.assertIn('start', area_h.read_raw()['consumed_overrides'][sh_ref]['stages'])
 
@@ -2916,7 +3143,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
         run._current_actor = 'opusw-actor'
         cid = review_workflow.execute(
             rows, 'kit-850', 'opusw-actor', _contribute_payload('kit-850', 'op-850-c1', SHA1),
-            run, journal=self.area_dir, dispatch_context=self._link_context(program_store=prog_store),
+            run, journal=self.area_dir, dispatch_context=self._link_context(program_store=prog_store, actor='opusw-actor'),
         )['comment_id']
         dec, _, pin_ref = _make_attested_decision(
             self.program_dir, 'program', 'dec-850',
@@ -2925,8 +3152,14 @@ class DispatchBoardS1Tests(unittest.TestCase):
         )
         dloader = lambda p, d: (dec, self.program_dir) if (p == 'program' and d == 'dec-850') else (None, None)
         dctx = {
-            'program': 'program', 'link_state': 'linked', 'program_ref_count': 1, 'program_store': prog_store,
-            'authority_state': self.auth_state, 'decision_loader': dloader, 'is_pm': True,
+            'area_store': area_store, 'program': 'program', 'link_state': 'linked',
+            'program_ref_count': 1, 'program_store': prog_store,
+            'authority_state': self.auth_state, 'decision_loader': dloader,
+            'decision': _decision_from_raw(
+                project='kittrial', area_board=area_store.read_raw(), program_board=prog_store.read_raw(),
+                linked_program='program', link_state='linked', program_ref_count=1,
+                caller_is_pm=True, authority_state=self.auth_state,
+            ),
         }
         run._current_actor = 'hkbuild-actor'
         review_recommendations.execute(
@@ -2939,7 +3172,14 @@ class DispatchBoardS1Tests(unittest.TestCase):
         with self.assertRaises(dispatch_pairing.PairingRefusal) as no_pin:
             review_workflow.execute(
                 rows, 'kit-850', 'coord-850', _approve_payload('kit-850', cid, previous=cid, op_id='op-850-a1'),
-                run, journal=self.area_dir, dispatch_context=dict(dctx, is_pm=False),
+                run, journal=self.area_dir, dispatch_context=dict(
+                    dctx,
+                    decision=_decision_from_raw(
+                        project='kittrial', area_board=area_store.read_raw(), program_board=prog_store.read_raw(),
+                        linked_program='program', link_state='linked', program_ref_count=1,
+                        caller_is_pm=False, authority_state=self.auth_state,
+                    ),
+                ),
             )
         self.assertEqual(no_pin.exception.code, 'insufficient_reviews')
 
@@ -2960,11 +3200,16 @@ class DispatchBoardS1Tests(unittest.TestCase):
             caller='usr_a000000000000001', is_pm=True, now='2026-12-09T11:00:00Z',
         )
         dispatch_board.queue_enqueue(
-            prog_store, lane_id='opusrev',
+            prog_store,
+            lane_id='opusrev',
             entry={'entry_id': 'q-live-shared', 'area': 'kittrial', 'item': 'kit-live', 'round': 'r1',
                    'role': 'build', 'security': False},
-            expected_revision=0, caller='usr_a000000000000001', is_pm=True, caller_area='kittrial',
-            program_store=prog_store, link_state='linked', program_ref_count=1, now='2026-12-09T11:05:00Z',
+            expected_revision=0,
+            caller='usr_a000000000000001',
+            caller_area='kittrial',
+            program_store=prog_store,
+            now='2026-12-09T11:05:00Z',
+            decision=_decision_from_raw(project=(prog_store).project_id, area_board=(prog_store).read_raw(), program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program=((prog_store).project_id if (prog_store) is not None else None), link_state='linked', program_ref_count=1, caller_is_pm=True),
         )
         before_prog = prog_store.read_raw()
         self.assertFalse((self.area_dir / '.dispatch-board.json').exists())
@@ -3506,15 +3751,18 @@ class DispatchBoardS1Tests(unittest.TestCase):
 
         def _run_canon_enq(payload):
             return dispatch_board.execute_dispatch_mutation(
-                operation='enqueue', payload=payload,
-                area_store=in_area, program_store=in_prog,
-                area_id='kittrial', program_id='program', caller_area='kittrial',
-                link_state='linked', program_ref_count=1,
-                caller=pm_principal.user_id, is_pm=True, is_area_coord=True,
+                operation='enqueue',
+                payload=payload,
+                area_store=in_area,
+                program_store=in_prog,
+                area_id='kittrial',
+                program_id='program',
+                caller_area='kittrial',
+                caller=pm_principal.user_id,
                 native_labels=(),
-                authority_state=svc.state,
                 decision_loader=inproc._dispatch_decision_loader(),
                 now='2026-12-09T12:00:00Z',
+                decision=_decision_from_raw(project='kittrial', area_board=(in_area).read_raw(), program_board=((in_prog).read_raw() if (in_prog) is not None else None), linked_program='program', link_state='linked', program_ref_count=1, caller_is_pm=True, is_area_coord=True, authority_state=svc.state),
             )
 
         with patch.object(dispatch_board.DictDispatchStore, 'write_snapshot_and_journal', _flaky_prog_write):
@@ -3598,8 +3846,13 @@ class DispatchBoardS1Tests(unittest.TestCase):
         # (a) FC-10a: latch_sticky_security_after_bd on active board with unparseable `bd create` stdout MUST fail closed!
         with self.assertRaises(dispatch_pairing.PairingRefusal) as bd_err:
             dispatch_board.latch_sticky_security_after_bd(
-                self.area_dir, 'kittrial', ['create', 'sec task', '--labels', 'security', '--json'],
-                'not-valid-json-output', actor='host-op', program_store=prog_store, link_state='linked', program_ref_count=1,
+                self.area_dir,
+                'kittrial',
+                ['create', 'sec task', '--labels', 'security', '--json'],
+                'not-valid-json-output',
+                actor='host-op',
+                program_store=prog_store,
+                decision=_decision_from_raw(project='kittrial', area_board=dispatch_board.HostDispatchStore(self.area_dir, 'kittrial').read_raw(), program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program=((prog_store).project_id if (prog_store) is not None else None), link_state='linked', program_ref_count=1),
             )
         self.assertEqual(bd_err.exception.code, 'latch_failed')
         self.assertTrue(getattr(bd_err.exception, 'partial_commit', False))
@@ -3611,8 +3864,12 @@ class DispatchBoardS1Tests(unittest.TestCase):
         bad_area_store = dispatch_board.HostDispatchStore(bad_area_dir, 'corrupt_area')
         with self.assertRaises(dispatch_pairing.PairingRefusal) as rb_err:
             dispatch_board.read_board(
-                prog_store, project_id='program', lanes_payload={'items': []}, scope='all',
+                prog_store,
+                project_id='program',
+                lanes_payload={'items': []},
+                scope='all',
                 readable_area_stores={'corrupt_area': bad_area_store},
+                decision=_decision_from_raw(project='program', area_board=(prog_store).read_raw(), r3_state='STANDALONE'),
             )
         self.assertEqual(rb_err.exception.code, 'corrupt_registry')
 
@@ -3788,31 +4045,48 @@ class DispatchBoardS1Tests(unittest.TestCase):
         #    and _dispatch_op_under_lock; unauthorized shared security enqueue must NOT latch Step 1 sticky_security!
         with self.assertRaises(dispatch_pairing.PairingRefusal) as def_err:
             dispatch_board.execute_dispatch_mutation(
-                area_store=area_store, program_store=prog_store, area_id='kittrial', program_id='program',
-                operation='lane-set', payload=_lane_payload('unauth-1', 'openai', 'uu-unauth-1'),
-                caller='opusw-actor', link_state='linked', program_ref_count=1,
+                area_store=area_store,
+                program_store=prog_store,
+                area_id='kittrial',
+                program_id='program',
+                operation='lane-set',
+                payload=_lane_payload('unauth-1', 'openai', 'uu-unauth-1'),
+                caller='opusw-actor',
+                decision=_decision_from_raw(project='kittrial', area_board=(area_store).read_raw(), program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program='program', link_state='linked', program_ref_count=1),
             )
         self.assertEqual(def_err.exception.status, 403, 'r3-m1: execute_dispatch_mutation must default is_area_coord=False')
         with self.assertRaises(dispatch_pairing.PairingRefusal) as step1_err:
             dispatch_board.execute_dispatch_mutation(
-                area_store=area_store, program_store=prog_store, area_id='kittrial', program_id='program',
+                area_store=area_store,
+                program_store=prog_store,
+                area_id='kittrial',
+                program_id='program',
                 operation='enqueue',
                 payload={'lane_id': 'codexrev', 'expected_revision': 0,
                          'entry': {'entry_id': 'e-unauth-sec', 'area': 'kittrial', 'item': 'kit-unauth-sec',
                                    'round': 'r1', 'role': 'build', 'security': True}},
-                caller='opusw-actor', is_pm=False, is_area_coord=False, caller_area='kittrial',
-                link_state='linked', program_ref_count=1, native_labels=('security',),
+                caller='opusw-actor',
+                caller_area='kittrial',
+                native_labels=('security',),
+                decision=_decision_from_raw(project='kittrial', area_board=(area_store).read_raw(), program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program='program', link_state='linked', program_ref_count=1, caller_is_pm=False, is_area_coord=False),
             )
         self.assertEqual(step1_err.exception.status, 403)
         self.assertNotIn('kit-unauth-sec', area_store.read_raw().get('sticky_security') or {},
                          'r3-m1: unauthorized shared security enqueue must refuse BEFORE Step 1 sticky latch')
         with self.assertRaises(dispatch_pairing.PairingRefusal) as lock_err:
             dispatch_board._dispatch_op_under_lock(
-                store=area_store, other_store=prog_store, area_store=area_store, program_store=prog_store,
-                operation='lane-set', payload=_lane_payload('unauth-lock', 'openai', 'uu-unauth-lock'),
-                caller='opusw-actor', is_pm=False, is_area_coord=False, caller_area='kittrial',
-                link_state='linked', program_ref_count=1, native_labels=(), decision_loader=None,
-                authority_state=self.auth_state, operators=None, now='2026-12-09T12:00:00Z',
+                store=area_store,
+                other_store=prog_store,
+                area_store=area_store,
+                program_store=prog_store,
+                operation='lane-set',
+                payload=_lane_payload('unauth-lock', 'openai', 'uu-unauth-lock'),
+                caller='opusw-actor',
+                caller_area='kittrial',
+                native_labels=(),
+                decision_loader=None,
+                now='2026-12-09T12:00:00Z',
+                decision=_decision_from_raw(project=(area_store).project_id, area_board=(area_store).read_raw(), program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program=((prog_store).project_id if (prog_store) is not None else None), link_state='linked', program_ref_count=1, caller_is_pm=False, is_area_coord=False, authority_state=self.auth_state, operators=None),
             )
         self.assertEqual(lock_err.exception.status, 403)
 
@@ -4136,13 +4410,23 @@ class DispatchBoardS1Tests(unittest.TestCase):
         run = _fake_runner(rows)
         run._current_actor = 'opusw-actor'
         import review_workflow
+        import dispatch_authority as _da_p02
         cid = review_workflow.execute(
             rows, 'kit-p02', 'opusw-actor', _contribute_payload('kit-p02', 'op-p02-c', SHA1),
             run, journal=self.area_dir,
             dispatch_context={'area_store': area_store, 'program_store': prog_store,
                               'program': 'program', 'link_state': 'linked', 'program_ref_count': 1,
-                              'is_pm': False, 'is_area_coord': False, 'authority_state': self.auth_state,
-                              'web_verified_author': True},
+                              'authority_state': self.auth_state,
+                              'decision': _decision_from_raw(
+                                  project='kittrial', area_board=area_store.read_raw(),
+                                  program_board=prog_store.read_raw(), linked_program='program',
+                                  link_state='linked', program_ref_count=1, caller_is_pm=False,
+                                  is_area_coord=False, web_verified_author=True,
+                                  principal=_da_p02.Principal(
+                                      'web', 'session', 'opusw-actor', 'opusw-actor',
+                                      user_id='opusw-actor', verified=True),
+                                  authority_state=self.auth_state,
+                              )},
         )['comment_id']
         same_fn = lambda l, r: bool(l and r) and ({l, r} <= {'opusw-actor', 'builder-alt'} or l == r)
         with self.assertRaises(dispatch_pairing.PairingRefusal) as p02_err:
@@ -4156,7 +4440,7 @@ class DispatchBoardS1Tests(unittest.TestCase):
                 standing_recommendations=[{
                     'author': 'builder-alt', 'contribution': cid, 'commit': SHA1,
                     'reviewer_lane': 'codexrev', 'reviewer_vendor': 'openai', 'author_verified': True,
-                    'author_party': ['actor', 'builder-alt'],
+                    'author_party': ['person', 'usr_c000000000000001'],
                 }],
                 same_party_fn=same_fn,
                 decision=_decision_from_raw(
@@ -4242,10 +4526,13 @@ class DispatchBoardS1Tests(unittest.TestCase):
         )
         with self.assertRaises(dispatch_pairing.PairingRefusal):
             dispatch_board.unlink_area(
-                area_store, {'program': 'program', 'override_decision_id': ref_bad_prog, 'reason': 'bad prog'},
-                caller='usr_a000000000000001', is_pm=True, program_store=prog_store,
+                area_store,
+                {'program': 'program', 'override_decision_id': ref_bad_prog, 'reason': 'bad prog'},
+                caller='usr_a000000000000001',
+                program_store=prog_store,
                 authority_state=self.auth_state,
                 decision_loader=lambda p, d: (d_bad_prog, self.program_dir),
+                decision=_decision_from_raw(project=(area_store).project_id, area_board=(area_store).read_raw(), program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program=((prog_store).project_id if (prog_store) is not None else None), link_state=('linked' if (prog_store) is not None else None), program_ref_count=(1 if (prog_store) is not None else 0), caller_is_pm=True, authority_state=self.auth_state),
             )
 
         # A08: endpoint unlink body program != trusted server program -> 409
@@ -4606,12 +4893,17 @@ class DispatchBoardS1Tests(unittest.TestCase):
                                  'commit': commit_sha, 'queue_entry_id': 'eb-ub-1'}),
         ):
             dispatch_board.execute_dispatch_mutation(
-                area_store=area_store, area_id='kittrial', program_store=None, program_id=None,
-                operation=op_b, payload=pay_b,
-                caller='usr_a000000000000001', is_pm=True, is_area_coord=True,
-                caller_area='kittrial', native_labels=('security',),
-                writer_principal=pm_wp_ub, authority_state=self.auth_state, operators=['host-op'],
+                area_store=area_store,
+                area_id='kittrial',
+                program_store=None,
+                program_id=None,
+                operation=op_b,
+                payload=pay_b,
+                caller='usr_a000000000000001',
+                caller_area='kittrial',
+                native_labels=('security',),
                 now='2026-12-09T09:50:00Z',
+                decision=_decision_from_raw(project='kittrial', area_board=(area_store).read_raw(), program_board=((None).read_raw() if (None) is not None else None), linked_program=None, caller_is_pm=True, is_area_coord=True, principal=pm_wp_ub, authority_state=self.auth_state, operators=['host-op']),
             )
         contrib_rec = _contribute_payload('kit-ub', 'op-ub-c1', commit_sha)
         rows_ub = _make_fake_bd_rows('kit-ub', assignee='opusw-actor', labels=['security'], comments=[
@@ -4646,8 +4938,12 @@ class DispatchBoardS1Tests(unittest.TestCase):
         # Approve still refused (insufficient_reviews)
         dctx_app = {
             'area_store': area_store, 'program_store': None, 'program': None,
-            'link_state': None, 'link_accepted_at': None, 'is_pm': False,
-            'is_area_coord': True, 'authority_state': self.auth_state, 'decision_loader': None,
+            'link_state': None, 'link_accepted_at': None,
+            'authority_state': self.auth_state, 'decision_loader': None,
+            'decision': _decision_from_raw(
+                project='kittrial', area_board=area_store.read_raw(),
+                caller_is_pm=False, is_area_coord=True, authority_state=self.auth_state,
+            ),
         }
         with self.assertRaises(dispatch_pairing.PairingRefusal) as err_app:
             review_workflow.execute(
@@ -4732,12 +5028,17 @@ class DispatchBoardS1Tests(unittest.TestCase):
                                  'commit': commit_sha, 'queue_entry_id': 'eb-va-1'}),
         ):
             dispatch_board.execute_dispatch_mutation(
-                area_store=area_store, area_id='kittrial', program_store=None, program_id=None,
-                operation=op_b, payload=pay_b,
-                caller='usr_a000000000000001', is_pm=True, is_area_coord=True,
-                caller_area='kittrial', native_labels=('security',),
-                writer_principal=pm_wp_va, authority_state=self.auth_state, operators=['host-op'],
+                area_store=area_store,
+                area_id='kittrial',
+                program_store=None,
+                program_id=None,
+                operation=op_b,
+                payload=pay_b,
+                caller='usr_a000000000000001',
+                caller_area='kittrial',
+                native_labels=('security',),
                 now='2026-12-09T09:50:00Z',
+                decision=_decision_from_raw(project='kittrial', area_board=(area_store).read_raw(), program_board=((None).read_raw() if (None) is not None else None), linked_program=None, caller_is_pm=True, is_area_coord=True, principal=pm_wp_va, authority_state=self.auth_state, operators=['host-op']),
             )
         contrib_rec = _contribute_payload('kit-va', 'op-va-c1', commit_sha)
 
@@ -4771,8 +5072,12 @@ class DispatchBoardS1Tests(unittest.TestCase):
         def try_approve(rows_list, op_id):
             dctx_app = {
                 'area_store': area_store, 'program_store': None, 'program': None,
-                'link_state': None, 'link_accepted_at': None, 'is_pm': False,
-                'is_area_coord': True, 'authority_state': self.auth_state, 'decision_loader': None,
+                'link_state': None, 'link_accepted_at': None,
+                'authority_state': self.auth_state, 'decision_loader': None,
+                'decision': _decision_from_raw(
+                    project='kittrial', area_board=area_store.read_raw(),
+                    caller_is_pm=False, is_area_coord=True, authority_state=self.auth_state,
+                ),
             }
             return review_workflow.execute(
                 rows_list, 'kit-va', 'coord-B',
@@ -5348,13 +5653,19 @@ class AuthorityModelV32Tests(unittest.TestCase):
         rows = _make_fake_bd_rows('kit-reg', assignee='opusw-actor', labels=['security'])
         run = _fake_runner(rows)
         run._current_actor = 'opusw-actor'
+        import dispatch_authority as _da_501
         owners_501 = {'opusw-actor': 'lane:opusw', 'agyneon-actor': 'lane:agyneon', 'codexrev-actor': 'lane:codexrev'}
         dctx_bld = {
             'area_store': area_store, 'program_store': prog_store, 'program': 'program',
             'link_state': 'linked', 'program_ref_count': 1, 'link_accepted_at': '2026-12-09T09:00:00Z',
-            'is_pm': False, 'is_area_coord': False, 'authority_state': self.auth_state,
-            'verified_key_principal': 'lane:opusw', 'web_verified_author': False,
-            'owners': owners_501,
+            'authority_state': self.auth_state, 'owners': owners_501,
+            'decision': _decision_from_raw(
+                project='kittrial', area_board=area_store.read_raw(), program_board=prog_store.read_raw(),
+                linked_program='program', link_state='linked', program_ref_count=1,
+                link_accepted_at='2026-12-09T09:00:00Z', caller_is_pm=False, is_area_coord=False,
+                principal=_da_501.Principal('ssh', 'key', 'lane:opusw', 'opusw-actor', key_principal='lane:opusw', verified=True),
+                authority_state=self.auth_state, operators=['host-op'], owners=owners_501,
+            ),
         }
         c_att = {'f0': {'flag': '--file', 'text': json.dumps(_contribute_payload('kit-reg', 'op-reg-c1', commit_sha))}}
         c_res = work.execute(
@@ -5372,9 +5683,14 @@ class AuthorityModelV32Tests(unittest.TestCase):
             dctx_r = {
                 'area_store': area_store, 'program_store': prog_store, 'program': 'program',
                 'link_state': 'linked', 'program_ref_count': 1, 'link_accepted_at': '2026-12-09T09:00:00Z',
-                'is_pm': False, 'is_area_coord': False, 'authority_state': self.auth_state,
-                'verified_key_principal': kp, 'web_verified_author': False,
-                'owners': owners_501,
+                'authority_state': self.auth_state, 'owners': owners_501,
+                'decision': _decision_from_raw(
+                    project='kittrial', area_board=area_store.read_raw(), program_board=prog_store.read_raw(),
+                    linked_program='program', link_state='linked', program_ref_count=1,
+                    link_accepted_at='2026-12-09T09:00:00Z', caller_is_pm=False, is_area_coord=False,
+                    principal=_da_501.Principal('ssh', 'key', kp, who, key_principal=kp, verified=True),
+                    authority_state=self.auth_state, operators=['host-op'], owners=owners_501,
+                ),
             }
             rec_pay = _recommend_payload('kit-reg', cid, commit_sha, op_id=op_id)
             r_att = {'f0': {'flag': '--file', 'text': json.dumps(rec_pay)}}
@@ -5392,9 +5708,15 @@ class AuthorityModelV32Tests(unittest.TestCase):
                 self.area_dir, 'agyneon-actor', 'review', ['kit-reg', '@attachment:f0'], retry_att, run,
                 operators=['host-op'], owners=owners_501, dispatch_context={
                     'area_store': area_store, 'program_store': prog_store, 'program': 'program',
-                    'link_state': 'linked', 'program_ref_count': 1, 'is_pm': False, 'is_area_coord': False,
-                    'authority_state': self.auth_state, 'verified_key_principal': 'lane:agyneon',
-                    'owners': owners_501,
+                    'link_state': 'linked', 'program_ref_count': 1,
+                    'authority_state': self.auth_state, 'owners': owners_501,
+                    'decision': _decision_from_raw(
+                        project='kittrial', area_board=area_store.read_raw(), program_board=prog_store.read_raw(),
+                        linked_program='program', link_state='linked', program_ref_count=1,
+                        caller_is_pm=False, is_area_coord=False,
+                        principal=_da_501.Principal('ssh', 'key', 'lane:agyneon', 'agyneon-actor', key_principal='lane:agyneon', verified=True),
+                        authority_state=self.auth_state, operators=['host-op'], owners=owners_501,
+                    ),
                 },
             )
         self.assertTrue(retry_res.get('reconciled'))
@@ -5407,8 +5729,14 @@ class AuthorityModelV32Tests(unittest.TestCase):
         dctx_app = {
             'area_store': area_store, 'program_store': prog_store, 'program': 'program',
             'link_state': 'linked', 'program_ref_count': 1, 'link_accepted_at': '2026-12-09T09:00:00Z',
-            'is_pm': True, 'is_area_coord': True, 'authority_state': self.auth_state,
-            'owners': owners_501,
+            'authority_state': self.auth_state, 'owners': owners_501,
+            'decision': _decision_from_raw(
+                project='kittrial', area_board=area_store.read_raw(), program_board=prog_store.read_raw(),
+                linked_program='program', link_state='linked', program_ref_count=1,
+                link_accepted_at='2026-12-09T09:00:00Z', caller_is_pm=True, is_area_coord=True,
+                principal=_da_501.Principal('host', 'host', 'host-op', 'host-op', verified=True),
+                authority_state=self.auth_state, operators=['host-op'], owners=owners_501,
+            ),
         }
         approved = work.execute(
             self.area_dir, 'host-op', 'review', ['kit-reg', '@attachment:f0'], app_att, run,
@@ -5730,18 +6058,34 @@ class AuthorityModelV32Tests(unittest.TestCase):
 
         # Record a valid build attribution so pairing would pass if coordinator_writes allowed it
         dispatch_board.queue_enqueue(
-            area_store, lane_id='opusw',
+            area_store,
+            lane_id='opusw',
             entry={'entry_id': 'eb-504', 'area': 'kittrial', 'item': 'kit-504', 'round': 'r1',
                    'role': 'build', 'security': False},
-            expected_revision=0, caller=op_actor, is_pm=True, now='2026-12-09T09:50:00Z',
+            expected_revision=0,
+            caller=op_actor,
+            now='2026-12-09T09:50:00Z',
+            decision=_decision_from_raw(project=(area_store).project_id, area_board=(area_store).read_raw(), caller_is_pm=True),
         )
-        dispatch_board.queue_start(area_store, lane_id='opusw', expected_revision=1, caller=op_actor, is_pm=True, now='2026-12-09T09:51:00Z')
+        dispatch_board.queue_start(
+            area_store,
+            lane_id='opusw',
+            expected_revision=1,
+            caller=op_actor,
+            now='2026-12-09T09:51:00Z',
+            decision=_decision_from_raw(project=(area_store).project_id, area_board=(area_store).read_raw(), caller_is_pm=True),
+        )
         dispatch_board.queue_complete(area_store, lane_id='opusw', expected_revision=2, caller=op_actor, is_pm=True, now='2026-12-09T09:52:00Z')
         import dispatch_authority
         op_p5 = dispatch_authority.Principal('host', 'host', op_actor, op_actor, verified=True)
         dispatch_board.attribute_build(
-            area_store, {'task_id': 'kit-504', 'contribution_id': 'cmt_c1', 'commit': SHA1, 'queue_entry_id': 'eb-504'},
-            caller=op_actor, is_pm=True, writer_principal=op_p5, operators=[op_actor], now='2026-12-09T09:53:00Z',
+            area_store,
+            {'task_id': 'kit-504', 'contribution_id': 'cmt_c1', 'commit': SHA1, 'queue_entry_id': 'eb-504'},
+            caller=op_actor,
+            writer_principal=op_p5,
+            operators=[op_actor],
+            now='2026-12-09T09:53:00Z',
+            decision=_decision_from_raw(project=(area_store).project_id, area_board=(area_store).read_raw(), caller_is_pm=True, principal=op_p5, operators=[op_actor]),
         )
 
         def run_forced(req, *, project=None, principal=None):
@@ -6052,20 +6396,30 @@ class AuthorityModelV32Tests(unittest.TestCase):
         import dispatch_authority
         owners_508 = {'opusw-actor': 'lane:opusw', 'agyneon-actor': 'lane:agyneon'}
         dispatch_board.record_contribute_attribution(
-            area_store, task_id='kit-508', contribution_id='cmt_c1', commit=SHA1,
-            actor='opusw-actor', program_store=prog_store, link_state='linked', program_ref_count=1,
-            writer_principal=dispatch_authority.Principal('ssh', 'key', 'lane:opusw', 'opusw-actor',
-                                                          key_principal='lane:opusw', verified=True),
-            owners=owners_508, operators=['host-op'], authority_state=self.auth_state,
+            area_store,
+            task_id='kit-508',
+            contribution_id='cmt_c1',
+            commit=SHA1,
+            actor='opusw-actor',
+            program_store=prog_store,
             now='2026-12-09T10:00:05Z',
+            decision=_decision_from_raw(project=(area_store).project_id, area_board=(area_store).read_raw(), program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program=((prog_store).project_id if (prog_store) is not None else None), link_state='linked', program_ref_count=1, principal=dispatch_authority.Principal('ssh', 'key', 'lane:opusw', 'opusw-actor',
+                                                          key_principal='lane:opusw', verified=True), authority_state=self.auth_state, operators=['host-op'], owners=owners_508),
         )
         run = _fake_runner(rows)
         run._current_actor = 'agyneon-actor'
         dctx_ver = {
             'area_store': area_store, 'program_store': prog_store, 'program': 'program',
-            'link_state': 'linked', 'program_ref_count': 1, 'is_pm': False, 'is_area_coord': False,
-            'authority_state': self.auth_state, 'verified_key_principal': 'lane:agyneon',
-            'owners': owners_508,
+            'link_state': 'linked', 'program_ref_count': 1,
+            'authority_state': self.auth_state, 'owners': owners_508,
+            'decision': _decision_from_raw(
+                project='kittrial', area_board=area_store.read_raw(), program_board=prog_store.read_raw(),
+                linked_program='program', link_state='linked', program_ref_count=1,
+                caller_is_pm=False, is_area_coord=False,
+                principal=dispatch_authority.Principal('ssh', 'key', 'lane:agyneon', 'agyneon-actor',
+                                                       key_principal='lane:agyneon', verified=True),
+                authority_state=self.auth_state, operators=['host-op'], owners=owners_508,
+            ),
         }
         # Verified recommendation by same actor agyneon-actor MUST SUCCEED!
         res_ver = review_recommendations.execute(
@@ -6160,10 +6514,15 @@ class AuthorityModelV32Tests(unittest.TestCase):
             actor='usr_f000000000000001', user_id='usr_f000000000000001', verified=True,
         )
         dispatch_board.unlink_area(
-            area_store, {'program': 'program', 'override_decision_id': u_ref, 'reason': 'retire'},
-            caller='usr_f000000000000001', is_pm=True, program_store=prog_store,
-            authority_state=su_auth, decision_loader=lambda p, d: (dec_u, self.program_dir),
-            writer_principal=su_princ, now='2026-12-09T12:00:00Z',
+            area_store,
+            {'program': 'program', 'override_decision_id': u_ref, 'reason': 'retire'},
+            caller='usr_f000000000000001',
+            program_store=prog_store,
+            authority_state=su_auth,
+            decision_loader=lambda p, d: (dec_u, self.program_dir),
+            writer_principal=su_princ,
+            now='2026-12-09T12:00:00Z',
+            decision=_decision_from_raw(project=(area_store).project_id, area_board=(area_store).read_raw(), program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program=((prog_store).project_id if (prog_store) is not None else None), link_state=('linked' if (prog_store) is not None else None), program_ref_count=(1 if (prog_store) is not None else 0), caller_is_pm=True, principal=su_princ, authority_state=su_auth),
         )
         snap = area_store.read_raw()
         self.assertTrue(snap.get('program_ever'), 'E4: unlink must keep program_ever=True')
@@ -6188,20 +6547,34 @@ class AuthorityModelV32Tests(unittest.TestCase):
 
         # Shared lane codexrev (from program_board) MUST NOT count in RETIRED; local lane agyneon DOES count!
         dispatch_board.queue_enqueue(
-            area_store, lane_id='opusw',
+            area_store,
+            lane_id='opusw',
             entry={'entry_id': 'eb-e1', 'area': 'kittrial', 'item': 'kit-e1', 'round': 'r1', 'role': 'build'},
-            expected_revision=0, caller='usr_f000000000000001', is_pm=True,
-            program_store=prog_store, link_state='left',
-            authority_state=su_auth, operators=['host-op'], now='2026-12-09T12:05:00Z',
+            expected_revision=0,
+            caller='usr_f000000000000001',
+            program_store=prog_store,
+            now='2026-12-09T12:05:00Z',
+            decision=_decision_from_raw(project=(area_store).project_id, area_board=(area_store).read_raw(), program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program=((prog_store).project_id if (prog_store) is not None else None), link_state='left', caller_is_pm=True, authority_state=su_auth, operators=['host-op']),
         )
-        dispatch_board.queue_start(area_store, lane_id='opusw', expected_revision=1, caller='usr_f000000000000001', is_pm=True,
-                                   program_store=prog_store, link_state='left',
-                                   authority_state=su_auth, operators=['host-op'], now='2026-12-09T12:06:00Z')
+        dispatch_board.queue_start(
+            area_store,
+            lane_id='opusw',
+            expected_revision=1,
+            caller='usr_f000000000000001',
+            program_store=prog_store,
+            now='2026-12-09T12:06:00Z',
+            decision=_decision_from_raw(project=(area_store).project_id, area_board=(area_store).read_raw(), program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program=((prog_store).project_id if (prog_store) is not None else None), link_state='left', caller_is_pm=True, authority_state=su_auth, operators=['host-op']),
+        )
         dispatch_board.queue_complete(area_store, lane_id='opusw', expected_revision=2, caller='usr_f000000000000001', is_pm=True, now='2026-12-09T12:07:00Z')
         dispatch_board.attribute_build(
-            area_store, {'task_id': 'kit-e1', 'contribution_id': 'cmt_e1', 'commit': SHA1, 'queue_entry_id': 'eb-e1'},
-            caller='usr_f000000000000001', is_pm=True, writer_principal=su_princ,
-            authority_state=su_auth, operators=['host-op'], now='2026-12-09T12:08:00Z',
+            area_store,
+            {'task_id': 'kit-e1', 'contribution_id': 'cmt_e1', 'commit': SHA1, 'queue_entry_id': 'eb-e1'},
+            caller='usr_f000000000000001',
+            writer_principal=su_princ,
+            authority_state=su_auth,
+            operators=['host-op'],
+            now='2026-12-09T12:08:00Z',
+            decision=_decision_from_raw(project=(area_store).project_id, area_board=(area_store).read_raw(), caller_is_pm=True, principal=su_princ, authority_state=su_auth, operators=['host-op']),
         )
         snap2 = area_store.read_raw()
         # Only shared-lane recommend (codexrev) -> refused in RETIRED (program lanes excluded!)
@@ -6262,28 +6635,49 @@ class AuthorityModelV32Tests(unittest.TestCase):
         # Enqueue/complete build on opusw + review on shared lane agyrev
         for st, lid, eid, role in ((area_store, 'opusw', 'eb-e5', 'build'), (prog_store, 'agyrev', 'er-e5', 'review')):
             dispatch_board.queue_enqueue(
-                st, lane_id=lid,
+                st,
+                lane_id=lid,
                 entry={'entry_id': eid, 'area': 'kittrial', 'item': 'kit-e5', 'round': 'r1', 'role': role,
                        **({'contribution_id': 'cmt_e5', 'commit': SHA1} if role == 'review' else {})},
-                expected_revision=0, caller='host-op', is_pm=True,
-                area_store=area_store, program_store=prog_store, link_state='linked', program_ref_count=1, now='2026-12-09T10:00:00Z',
+                expected_revision=0,
+                caller='host-op',
+                area_store=area_store,
+                program_store=prog_store,
+                now='2026-12-09T10:00:00Z',
+                decision=_decision_from_raw(project=(area_store).project_id, area_board=(area_store).read_raw(), program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program=((prog_store).project_id if (prog_store) is not None else None), link_state='linked', program_ref_count=1, caller_is_pm=True),
             )
             dispatch_board.queue_start(
-                st, lane_id=lid, expected_revision=1, caller='host-op', is_pm=True,
-                area_store=area_store, program_store=prog_store, link_state='linked', program_ref_count=1, now='2026-12-09T10:01:00Z',
+                st,
+                lane_id=lid,
+                expected_revision=1,
+                caller='host-op',
+                area_store=area_store,
+                program_store=prog_store,
+                now='2026-12-09T10:01:00Z',
+                decision=_decision_from_raw(project=(area_store).project_id, area_board=(area_store).read_raw(), program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program=((prog_store).project_id if (prog_store) is not None else None), link_state='linked', program_ref_count=1, caller_is_pm=True),
             )
             dispatch_board.queue_complete(st, lane_id=lid, expected_revision=2, caller='host-op', is_pm=True, now='2026-12-09T10:02:00Z')
         dispatch_board.attribute_build(
-            area_store, {'task_id': 'kit-e5', 'contribution_id': 'cmt_e5', 'commit': SHA1, 'queue_entry_id': 'eb-e5'},
-            caller='host-op', is_pm=True, program_store=prog_store, writer_principal=host_op,
-            operators=['host-op'], now='2026-12-09T10:03:00Z',
+            area_store,
+            {'task_id': 'kit-e5', 'contribution_id': 'cmt_e5', 'commit': SHA1, 'queue_entry_id': 'eb-e5'},
+            caller='host-op',
+            program_store=prog_store,
+            writer_principal=host_op,
+            operators=['host-op'],
+            now='2026-12-09T10:03:00Z',
+            decision=_decision_from_raw(project=(area_store).project_id, area_board=(area_store).read_raw(), program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program=((prog_store).project_id if (prog_store) is not None else None), link_state='linked', program_ref_count=1, caller_is_pm=True, principal=host_op, operators=['host-op']),
         )
         # Host operator P5 writes review-attribution-v1 for shared lane agyrev
         dispatch_board.attribute_review(
-            area_store, {'task_id': 'kit-e5', 'contribution_id': 'cmt_e5', 'commit': SHA1,
+            area_store,
+            {'task_id': 'kit-e5', 'contribution_id': 'cmt_e5', 'commit': SHA1,
                          'queue_entry_id': 'er-e5', 'report_sha256': REPORT_SHA},
-            caller='host-op', is_area_coord=True, is_pm=True, program_store=prog_store,
-            writer_principal=host_op, operators=['host-op'], now='2026-12-09T10:04:00Z',
+            caller='host-op',
+            program_store=prog_store,
+            writer_principal=host_op,
+            operators=['host-op'],
+            now='2026-12-09T10:04:00Z',
+            decision=_decision_from_raw(project=(area_store).project_id, area_board=(area_store).read_raw(), program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program=((prog_store).project_id if (prog_store) is not None else None), link_state='linked', program_ref_count=1, caller_is_pm=True, is_area_coord=True, principal=host_op, operators=['host-op']),
         )
         # Web PM (P1) tries to approve -> E5: same operator party -> REFUSED!
         with self.assertRaises(dispatch_pairing.PairingRefusal) as e5_err:
@@ -6344,25 +6738,48 @@ class AuthorityModelV32Tests(unittest.TestCase):
         )
         for lid, eid, role in (('opusw', 'eb-r12', 'build'), ('locgem', 'er-r12', 'review')):
             dispatch_board.queue_enqueue(
-                area_store, lane_id=lid,
+                area_store,
+                lane_id=lid,
                 entry={'entry_id': eid, 'area': 'kittrial', 'item': 'kit-r12', 'round': 'r1', 'role': role,
                        **({'contribution_id': 'cmt_r12', 'commit': SHA1} if role == 'review' else {})},
-                expected_revision=0, caller='usr_b000000000000001', is_pm=False,
-                area_store=area_store, program_store=prog_store, link_state='linked', program_ref_count=1, now='2026-12-09T10:01:00Z',
+                expected_revision=0,
+                caller='usr_b000000000000001',
+                area_store=area_store,
+                program_store=prog_store,
+                now='2026-12-09T10:01:00Z',
+                decision=_decision_from_raw(project=(area_store).project_id, area_board=(area_store).read_raw(), program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program=((prog_store).project_id if (prog_store) is not None else None), link_state='linked', program_ref_count=1, caller_is_pm=False),
             )
-            dispatch_board.queue_start(area_store, lane_id=lid, expected_revision=1, caller='usr_b000000000000001', is_pm=False,
-                                       area_store=area_store, program_store=prog_store, link_state='linked', program_ref_count=1, now='2026-12-09T10:02:00Z')
+            dispatch_board.queue_start(
+                area_store,
+                lane_id=lid,
+                expected_revision=1,
+                caller='usr_b000000000000001',
+                area_store=area_store,
+                program_store=prog_store,
+                now='2026-12-09T10:02:00Z',
+                decision=_decision_from_raw(project=(area_store).project_id, area_board=(area_store).read_raw(), program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program=((prog_store).project_id if (prog_store) is not None else None), link_state='linked', program_ref_count=1, caller_is_pm=False),
+            )
             dispatch_board.queue_complete(area_store, lane_id=lid, expected_revision=2, caller='usr_b000000000000001', is_pm=False, now='2026-12-09T10:03:00Z')
         dispatch_board.attribute_build(
-            area_store, {'task_id': 'kit-r12', 'contribution_id': 'cmt_r12', 'commit': SHA1, 'queue_entry_id': 'eb-r12'},
-            caller='usr_b000000000000001', is_pm=False, program_store=prog_store, writer_principal=ac_p1,
-            authority_state=self.auth_state, now='2026-12-09T10:04:00Z',
+            area_store,
+            {'task_id': 'kit-r12', 'contribution_id': 'cmt_r12', 'commit': SHA1, 'queue_entry_id': 'eb-r12'},
+            caller='usr_b000000000000001',
+            program_store=prog_store,
+            writer_principal=ac_p1,
+            authority_state=self.auth_state,
+            now='2026-12-09T10:04:00Z',
+            decision=_decision_from_raw(project=(area_store).project_id, area_board=(area_store).read_raw(), program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program=((prog_store).project_id if (prog_store) is not None else None), link_state='linked', program_ref_count=1, caller_is_pm=False, is_area_coord=True, principal=ac_p1, authority_state=self.auth_state),
         )
         dispatch_board.attribute_review(
-            area_store, {'task_id': 'kit-r12', 'contribution_id': 'cmt_r12', 'commit': SHA1,
+            area_store,
+            {'task_id': 'kit-r12', 'contribution_id': 'cmt_r12', 'commit': SHA1,
                          'queue_entry_id': 'er-r12', 'report_sha256': REPORT_SHA},
-            caller='usr_b000000000000001', is_area_coord=True, is_pm=False, program_store=prog_store,
-            writer_principal=ac_p1, authority_state=self.auth_state, now='2026-12-09T10:05:00Z',
+            caller='usr_b000000000000001',
+            program_store=prog_store,
+            writer_principal=ac_p1,
+            authority_state=self.auth_state,
+            now='2026-12-09T10:05:00Z',
+            decision=_decision_from_raw(project=(area_store).project_id, area_board=(area_store).read_raw(), program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program=((prog_store).project_id if (prog_store) is not None else None), link_state='linked', program_ref_count=1, caller_is_pm=False, is_area_coord=True, principal=ac_p1, authority_state=self.auth_state),
         )
 
         # Positive control: writer still holds area coord standing -> approves!
@@ -6477,14 +6894,27 @@ class AuthorityModelV32Tests(unittest.TestCase):
         )
         for lid, eid, role in (('opusw', 'eb-a', 'build'), ('locgem', 'er-a', 'review')):
             dispatch_board.queue_enqueue(
-                in_area, lane_id=lid,
+                in_area,
+                lane_id=lid,
                 entry={'entry_id': eid, 'area': 'kittrial', 'item': 'kit-a', 'round': 'r1', 'role': role,
                        **({'contribution_id': 'cmt_a', 'commit': SHA1} if role == 'review' else {})},
-                expected_revision=0, caller='usr_b000000000000001', is_pm=False,
-                area_store=in_area, program_store=in_prog, link_state='linked', program_ref_count=1, now='2026-12-09T10:01:00Z',
+                expected_revision=0,
+                caller='usr_b000000000000001',
+                area_store=in_area,
+                program_store=in_prog,
+                now='2026-12-09T10:01:00Z',
+                decision=_decision_from_raw(project=(in_area).project_id, area_board=(in_area).read_raw(), program_board=((in_prog).read_raw() if (in_prog) is not None else None), linked_program=((in_prog).project_id if (in_prog) is not None else None), link_state='linked', program_ref_count=1, caller_is_pm=False),
             )
-            dispatch_board.queue_start(in_area, lane_id=lid, expected_revision=1, caller='usr_b000000000000001', is_pm=False,
-                                       area_store=in_area, program_store=in_prog, link_state='linked', program_ref_count=1, now='2026-12-09T10:02:00Z')
+            dispatch_board.queue_start(
+                in_area,
+                lane_id=lid,
+                expected_revision=1,
+                caller='usr_b000000000000001',
+                area_store=in_area,
+                program_store=in_prog,
+                now='2026-12-09T10:02:00Z',
+                decision=_decision_from_raw(project=(in_area).project_id, area_board=(in_area).read_raw(), program_board=((in_prog).read_raw() if (in_prog) is not None else None), linked_program=((in_prog).project_id if (in_prog) is not None else None), link_state='linked', program_ref_count=1, caller_is_pm=False),
+            )
             dispatch_board.queue_complete(in_area, lane_id=lid, expected_revision=2, caller='usr_b000000000000001', is_pm=False, now='2026-12-09T10:03:00Z')
 
         handler = object.__new__(http_service.ApiHandler)
@@ -7000,9 +7430,20 @@ class AuthorityMatrixV32Tests(unittest.TestCase):
                         'area_store': store, 'program_store': None, 'program': None,
                         'link_state': None, 'link_accepted_at': None, 'program_ref_count': 0,
                         'r3_state': 'STANDALONE', 'principal': princ, 'via_ssh': princ.route == 'ssh',
-                        'is_pm': is_pm, 'is_area_coord': True,
                         'authority_state': self.auth_state, 'web_operators': self.web_operators,
                         'owners': owners, 'decision_loader': dec_loader,
+                        'decision': _decision_from_raw(
+                            project='kittrial',
+                            area_board=store.read_raw() if store.exists() else None,
+                            program_ref_count=0,
+                            r3_state='STANDALONE',
+                            caller_is_pm=is_pm,
+                            is_area_coord=True,
+                            principal=princ,
+                            authority_state=self.auth_state,
+                            web_operators=self.web_operators,
+                            owners=owners,
+                        ),
                     }
 
                 def make_task(tid, labels=()):
@@ -7085,18 +7526,24 @@ class AuthorityMatrixV32Tests(unittest.TestCase):
                 # 3. Interim review-attribution-v1: same-party approver NEG vs independent approver POS
                 rows3, run3, con3 = make_task('kit-m7-attr', labels=())
                 enq = dispatch_board.queue_enqueue(
-                    store, lane_id='codexrev',
+                    store,
+                    lane_id='codexrev',
                     entry={'entry_id': 'er-m7', 'item': 'kit-m7-attr', 'round': 'r1', 'role': 'review',
                            'area': 'kittrial', 'security': False, 'contribution_id': con3, 'commit': sha},
-                    expected_revision=0, caller='usr_b000000000000001', is_pm=False,
-                    caller_area='kittrial', authority_state=self.auth_state, owners=owners, operators=['host-op'],
+                    expected_revision=0,
+                    caller='usr_b000000000000001',
+                    caller_area='kittrial',
                     now='2026-12-10T10:02:00Z',
+                    decision=_decision_from_raw(project=(store).project_id, area_board=(store).read_raw(), caller_is_pm=False, authority_state=self.auth_state, operators=['host-op'], owners=owners),
                 )
                 dispatch_board.queue_start(
-                    store, lane_id='codexrev', expected_revision=enq['queue']['revision'],
-                    caller='usr_b000000000000001', is_pm=False, caller_area='kittrial',
-                    authority_state=self.auth_state, owners=owners, operators=['host-op'],
+                    store,
+                    lane_id='codexrev',
+                    expected_revision=enq['queue']['revision'],
+                    caller='usr_b000000000000001',
+                    caller_area='kittrial',
                     now='2026-12-10T10:02:10Z',
+                    decision=_decision_from_raw(project=(store).project_id, area_board=(store).read_raw(), caller_is_pm=False, authority_state=self.auth_state, operators=['host-op'], owners=owners),
                 )
                 dispatch_board.queue_complete(
                     store, lane_id='codexrev', expected_revision=enq['queue']['revision'] + 1,
@@ -7107,8 +7554,11 @@ class AuthorityMatrixV32Tests(unittest.TestCase):
                     store,
                     {'task_id': 'kit-m7-attr', 'contribution_id': con3, 'commit': sha,
                      'queue_entry_id': 'er-m7', 'report_sha256': 'c' * 64},
-                    caller='usr_b000000000000001', is_pm=False, is_area_coord=True, writer_principal=p1_ac,
-                    authority_state=self.auth_state, now='2026-12-10T10:02:30Z',
+                    caller='usr_b000000000000001',
+                    writer_principal=p1_ac,
+                    authority_state=self.auth_state,
+                    now='2026-12-10T10:02:30Z',
+                    decision=_decision_from_raw(project=(store).project_id, area_board=(store).read_raw(), caller_is_pm=False, is_area_coord=True, principal=p1_ac, authority_state=self.auth_state),
                 )
                 # NEG: same party (p1_ac wrote attribution and tries to approve)
                 run3._current_actor = 'usr_b000000000000001'
@@ -7241,8 +7691,9 @@ class AuthorityMatrixV32Tests(unittest.TestCase):
         with self.assertRaises(dispatch_pairing.PairingRefusal):
             dispatch_pairing.verify_attested_decision(
                 'decision:kittrial/dec-1@' + 'a' * 64,
-                area_project='kittrial', decision_row=None, decision_journal=None,
-                caller_is_pm=True,
+                decision_row=None,
+                decision_journal=None,
+                decision=_decision_from_raw(project='kittrial', caller_is_pm=True),
             )
         # (h) labels unknown (None) -> fails closed (PairingRefusal; never defaults to False!)
         with self.assertRaises(dispatch_pairing.PairingRefusal):
@@ -7306,8 +7757,11 @@ class AuthorityMatrixV32Tests(unittest.TestCase):
         with self.assertRaises(OSError):
             dispatch_board.record_contribute_attribution(
                 _fail_store(base_snap_clean),
-                task_id='kit-t1', contribution_id='c1', commit='a' * 40, actor='agyneon',
-                writer_principal=p5, operators=['host-op'],
+                task_id='kit-t1',
+                contribution_id='c1',
+                commit='a' * 40,
+                actor='agyneon',
+                decision=_decision_from_raw(project=(_fail_store(base_snap_clean)).project_id, area_board=(_fail_store(base_snap_clean)).read_raw(), principal=p5, operators=['host-op']),
             )
 
         # 4. Dispatch writer (E7 / teog Ruling 2): first reg POS/NEG + vendor edit requires PM + reason
@@ -7410,9 +7864,13 @@ class AuthorityMatrixV32Tests(unittest.TestCase):
             p4_princ = da.resolve_endpoint_principal(actor='agyneon', project='kittrial', via_ssh=True)
             self.assertTrue(p4_princ.is_p4)
             wrote = dispatch_board.record_contribute_attribution(
-                fc_store, task_id='kit-p4-1', contribution_id='c-p4', commit='e' * 40,
-                actor='agyneon', writer_principal=p4_princ, operators=['host-op'],
+                fc_store,
+                task_id='kit-p4-1',
+                contribution_id='c-p4',
+                commit='e' * 40,
+                actor='agyneon',
                 now='2026-12-10T10:05:00Z',
+                decision=_decision_from_raw(project=(fc_store).project_id, area_board=(fc_store).read_raw(), principal=p4_princ, operators=['host-op']),
             )
             self.assertIsNone(wrote)
             self.assertEqual(fc_store.read_raw()['build_attributions'], {})
@@ -7883,34 +8341,55 @@ class AuthorityModelR7Tests(unittest.TestCase):
         )
         # Enqueue bigblue entry and start it (becomes current), plus enqueue kittrial entry and another bigblue entry
         dispatch_board.queue_enqueue(
-            prog_store, lane_id='codexrev',
+            prog_store,
+            lane_id='codexrev',
             entry={'entry_id': 'e-bb-cur', 'area': 'bigblue', 'item': 'bb-1', 'round': 'r1', 'role': 'build'},
-            expected_revision=0, caller='host-op', is_pm=True, caller_area='bigblue',
+            expected_revision=0,
+            caller='host-op',
+            caller_area='bigblue',
             area_store=dispatch_board.HostDispatchStore(self.area_b_dir, 'bigblue'),
-            program_store=prog_store, link_state='linked', program_ref_count=1, native_labels=(),
-            operators=['host-op'], caller_principal=p5_op, now='2026-12-09T10:01:00Z',
+            program_store=prog_store,
+            native_labels=(),
+            now='2026-12-09T10:01:00Z',
+            decision=_decision_from_raw(project=(dispatch_board.HostDispatchStore(self.area_b_dir, 'bigblue')).project_id, area_board=(dispatch_board.HostDispatchStore(self.area_b_dir, 'bigblue')).read_raw(), program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program=((prog_store).project_id if (prog_store) is not None else None), link_state='linked', program_ref_count=1, caller_is_pm=True, principal=p5_op, operators=['host-op']),
         )
         dispatch_board.queue_start(
-            prog_store, lane_id='codexrev', expected_revision=1, caller='host-op', is_pm=True, caller_area='bigblue',
+            prog_store,
+            lane_id='codexrev',
+            expected_revision=1,
+            caller='host-op',
+            caller_area='bigblue',
             area_store=dispatch_board.HostDispatchStore(self.area_b_dir, 'bigblue'),
-            program_store=prog_store, link_state='linked', program_ref_count=1, native_labels=(),
-            operators=['host-op'], caller_principal=p5_op, now='2026-12-09T10:02:00Z',
+            program_store=prog_store,
+            native_labels=(),
+            now='2026-12-09T10:02:00Z',
+            decision=_decision_from_raw(project=(dispatch_board.HostDispatchStore(self.area_b_dir, 'bigblue')).project_id, area_board=(dispatch_board.HostDispatchStore(self.area_b_dir, 'bigblue')).read_raw(), program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program=((prog_store).project_id if (prog_store) is not None else None), link_state='linked', program_ref_count=1, caller_is_pm=True, principal=p5_op, operators=['host-op']),
         )
         dispatch_board.queue_enqueue(
-            prog_store, lane_id='codexrev',
+            prog_store,
+            lane_id='codexrev',
             entry={'entry_id': 'e-kit-q', 'area': 'kittrial', 'item': 'kit-1', 'round': 'r1', 'role': 'build'},
-            expected_revision=2, caller='host-op', is_pm=True, caller_area='kittrial',
+            expected_revision=2,
+            caller='host-op',
+            caller_area='kittrial',
             area_store=dispatch_board.HostDispatchStore(self.area_dir, 'kittrial'),
-            program_store=prog_store, link_state='linked', program_ref_count=1, native_labels=(),
-            operators=['host-op'], caller_principal=p5_op, now='2026-12-09T10:03:00Z',
+            program_store=prog_store,
+            native_labels=(),
+            now='2026-12-09T10:03:00Z',
+            decision=_decision_from_raw(project=(dispatch_board.HostDispatchStore(self.area_dir, 'kittrial')).project_id, area_board=(dispatch_board.HostDispatchStore(self.area_dir, 'kittrial')).read_raw(), program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program=((prog_store).project_id if (prog_store) is not None else None), link_state='linked', program_ref_count=1, caller_is_pm=True, principal=p5_op, operators=['host-op']),
         )
         dispatch_board.queue_enqueue(
-            prog_store, lane_id='codexrev',
+            prog_store,
+            lane_id='codexrev',
             entry={'entry_id': 'e-bb-q', 'area': 'bigblue', 'item': 'bb-2', 'round': 'r1', 'role': 'build'},
-            expected_revision=3, caller='host-op', is_pm=True, caller_area='bigblue',
+            expected_revision=3,
+            caller='host-op',
+            caller_area='bigblue',
             area_store=dispatch_board.HostDispatchStore(self.area_b_dir, 'bigblue'),
-            program_store=prog_store, link_state='linked', program_ref_count=1, native_labels=(),
-            operators=['host-op'], caller_principal=p5_op, now='2026-12-09T10:04:00Z',
+            program_store=prog_store,
+            native_labels=(),
+            now='2026-12-09T10:04:00Z',
+            decision=_decision_from_raw(project=(dispatch_board.HostDispatchStore(self.area_b_dir, 'bigblue')).project_id, area_board=(dispatch_board.HostDispatchStore(self.area_b_dir, 'bigblue')).read_raw(), program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program=((prog_store).project_id if (prog_store) is not None else None), link_state='linked', program_ref_count=1, caller_is_pm=True, principal=p5_op, operators=['host-op']),
         )
 
         # Canonical web route: LIVE program coordinator (only viewer on kittrial!) calls GET /v1/projects/kittrial/board
@@ -7988,8 +8467,12 @@ class AuthorityModelR7Tests(unittest.TestCase):
         area_h_c03 = dispatch_board.HostDispatchStore(self.area_dir, 'kittrial')
         area_h_c03._write_raw_for_test(unlinked_canon)
         ret_canon = dispatch_board.read_board(
-            area_h_c03, program_store=prog_store, project_id='kittrial', scope='all',
-            r3_state='RETIRED', linked_program='program', operators=['host-op'], now='2026-12-09T12:05:00Z',
+            area_h_c03,
+            program_store=prog_store,
+            project_id='kittrial',
+            scope='all',
+            now='2026-12-09T12:05:00Z',
+            decision=_decision_from_raw(project='kittrial', area_board=(area_h_c03).read_raw(), program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program='program', r3_state='RETIRED', operators=['host-op']),
         )
         self.assertEqual(ret_canon['lanes'], [], 'C03: RETIRED link must NOT merge program lanes on canonical read_board')
 
@@ -8039,8 +8522,14 @@ class AuthorityModelR7Tests(unittest.TestCase):
         dctx = {
             'area_store': area_store, 'program_store': None, 'program': None,
             'link_state': None, 'link_accepted_at': None, 'program_ref_count': 0,
-            'r3_state': 'STANDALONE', 'principal': p5, 'is_pm': True, 'is_area_coord': True,
+            'r3_state': 'STANDALONE', 'principal': p5,
             'authority_state': self.auth_state, 'web_operators': frozenset(), 'owners': {},
+            'decision': _decision_from_raw(
+                project='kittrial', area_board=area_store.read_raw(), program_ref_count=0,
+                r3_state='STANDALONE', caller_is_pm=True, is_area_coord=True,
+                principal=p5, authority_state=self.auth_state, operators=['host-op'],
+                web_operators=frozenset(), owners={},
+            ),
         }
         review_workflow.execute(
             rows_mal, 'kit-mal-lbl', 'opusw-actor', _contribute_payload('kit-mal-lbl', 'op-c-mal', SHA1),
@@ -8052,7 +8541,15 @@ class AuthorityModelR7Tests(unittest.TestCase):
             review_workflow.execute(
                 rows_mal, 'kit-mal-lbl', 'host-op',
                 _approve_payload('kit-mal-lbl', cid, previous=cid, op_id='op-a-mal'),
-                bd, operators=['host-op'], journal=self.area_dir, dispatch_context=dctx,
+                bd, operators=['host-op'], journal=self.area_dir, dispatch_context=dict(
+                    dctx,
+                    decision=_decision_from_raw(
+                        project='kittrial', area_board=area_store.read_raw(), program_ref_count=0,
+                        r3_state='STANDALONE', caller_is_pm=True, is_area_coord=True,
+                        principal=p5, authority_state=self.auth_state, operators=['host-op'],
+                        web_operators=frozenset(), owners={},
+                    ),
+                ),
             )
         self.assertEqual(lbl_err.exception.code, 'labels_unreadable',
                          'C04: missing labels field must fail closed with labels_unreadable')
@@ -8317,12 +8814,20 @@ class AuthorityModelR7Tests(unittest.TestCase):
         rows_std = _make_fake_bd_rows('kit-std1', assignee='opusw-actor', labels=[])
         bd = _fake_runner(rows_std)
         bd._current_actor = 'opusw-actor'
-        dctx_bld = {
-            'area_store': area_store, 'program_store': None, 'program': None,
-            'link_state': None, 'link_accepted_at': None, 'program_ref_count': 0,
-            'r3_state': 'STANDALONE', 'principal': p5, 'is_pm': True, 'is_area_coord': True,
-            'authority_state': self.auth_state, 'web_operators': frozenset(), 'owners': {},
-        }
+        def _mk_std1_ctx(princ, *, is_pm=False, is_area_coord=False):
+            return {
+                'area_store': area_store, 'program_store': None, 'program': None,
+                'link_state': None, 'link_accepted_at': None, 'program_ref_count': 0,
+                'r3_state': 'STANDALONE', 'principal': princ,
+                'authority_state': self.auth_state, 'web_operators': frozenset(), 'owners': {},
+                'decision': _decision_from_raw(
+                    project='kittrial', area_board=area_store.read_raw(), program_ref_count=0,
+                    r3_state='STANDALONE', caller_is_pm=is_pm, is_area_coord=is_area_coord,
+                    principal=princ, authority_state=self.auth_state, operators=['host-op'],
+                    web_operators=frozenset(), owners={},
+                ),
+            }
+        dctx_bld = _mk_std1_ctx(p5, is_pm=True, is_area_coord=True)
         review_workflow.execute(
             rows_std, 'kit-std1', 'opusw-actor', _contribute_payload('kit-std1', 'op-c-std1', SHA1),
             bd, operators=['host-op'], journal=self.area_dir, dispatch_context=dctx_bld,
@@ -8332,7 +8837,7 @@ class AuthorityModelR7Tests(unittest.TestCase):
         # (1) P1 verified recommend by codexrev -> must store author_party AND pairing_projection carries it
         p1_codex = da.Principal('web', 'session', 'usr_e000000000000004', 'codexrev-actor',
                                 user_id='usr_e000000000000004', verified=True)
-        dctx_codex = dict(dctx_bld, principal=p1_codex, is_pm=False, is_area_coord=False)
+        dctx_codex = _mk_std1_ctx(p1_codex, is_pm=False, is_area_coord=False)
         bd._current_actor = 'codexrev-actor'
         review_recommendations.execute(
             rows_std, 'kit-std1', 'codexrev-actor',
@@ -8350,7 +8855,7 @@ class AuthorityModelR7Tests(unittest.TestCase):
         # approve trying adopt_recommendation pointing to unverified agyneon rec MUST be refused!
         p2_agy = da.Principal('web', 'credential', 'agent_agy', 'agyneon-actor',
                               user_id='usr_e000000000000003', agent_id='agent_agy', verified=True)
-        dctx_agy_p2 = dict(dctx_bld, principal=p2_agy, is_pm=False, is_area_coord=False)
+        dctx_agy_p2 = _mk_std1_ctx(p2_agy, is_pm=False, is_area_coord=False)
         rec_p2_payload = dict(
             _recommend_payload('kit-std1', cid, SHA1, op_id='op-rec-agy-p2'),
             checks=[{'rule_id': 'STD-1', 'result': 'pass', 'evidence': {'command': 'unittest', 'exit_code': 0}}],
@@ -8371,7 +8876,7 @@ class AuthorityModelR7Tests(unittest.TestCase):
             work.execute(
                 self.area_dir, 'host-op', 'review', ['kit-std1', '@attachment:a'],
                 {'a': {'flag': '--file', 'text': json.dumps(app_payload)}},
-                bd, operators=['host-op'], dispatch_context=dctx_bld,
+                bd, operators=['host-op'], dispatch_context=_mk_std1_ctx(p5, is_pm=True, is_area_coord=True),
             )
         self.assertIn('cannot adopt recommendation', str(adopt_err.exception).lower())
 
@@ -8520,9 +9025,14 @@ class AuthorityModelR7Tests(unittest.TestCase):
             },
             actor='host-op', author_person='host-op', is_person_session=True, is_coordinator_or_owner=True,
         )
+        _p4_princ = da.Principal('ssh', 'key', None, 'host-op', key_principal=None, verified=False)
         p4_ctx = {
-            'principal': da.Principal('ssh', 'key', None, 'host-op', key_principal=None, verified=False),
+            'principal': _p4_princ,
             'via_ssh': True, 'owners': {}, 'web_operators': frozenset(),
+            'decision': _decision_from_raw(
+                project='kittrial', principal=_p4_princ, operators=['host-op'],
+                owners={}, web_operators=frozenset(),
+            ),
         }
         att = {'a': {'flag': '--file', 'text': json.dumps({
             'operation': 'approve', 'contribution': 'cmt_1', 'checks': [{'rule_id': 'STD-1', 'status': 'pass'}],
@@ -8724,16 +9234,21 @@ class AuthorityModelR7Tests(unittest.TestCase):
                              user_id='usr_b000000000000001', verified=True)
         with self.assertRaises(dispatch_pairing.PairingRefusal) as unauth_q:
             dispatch_board.execute_dispatch_mutation(
-                area_store=area_store, program_store=prog_store, area_id='kittrial', program_id='program',
+                area_store=area_store,
+                program_store=prog_store,
+                area_id='kittrial',
+                program_id='program',
                 operation='enqueue',
                 payload={
                     'lane_id': 'codexrev', 'expected_revision': 0,
                     'entry': {'entry_id': 'e-bad-sec', 'area': 'bigblue', 'item': 'bb-sec-1',
                               'round': 'r1', 'role': 'build', 'security': True},
                 },
-                caller='usr_b000000000000001', is_pm=False, is_area_coord=True, caller_area='kittrial',
-                link_state='linked', program_ref_count=1, r3_state='LIVE', writer_principal=p1_ac,
-                native_labels=(), authority_state=self.auth_state, now='2026-12-09T10:10:00Z',
+                caller='usr_b000000000000001',
+                caller_area='kittrial',
+                native_labels=(),
+                now='2026-12-09T10:10:00Z',
+                decision=_decision_from_raw(project='kittrial', area_board=(area_store).read_raw(), program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program='program', link_state='linked', program_ref_count=1, r3_state='LIVE', caller_is_pm=False, is_area_coord=True, principal=p1_ac, authority_state=self.auth_state),
             )
         self.assertEqual(unauth_q.exception.status, 403)
         self.assertFalse(area_store.exists() and bool((area_store.read_raw() or {}).get('sticky_security')),
@@ -8771,17 +9286,25 @@ class AuthorityModelR7Tests(unittest.TestCase):
         # Now owner LOSES standing (demoted to contributor)!
         st['memberships']['kittrial']['usr_d000000000000001'] = 'contributor'
         board_view = dispatch_board.read_board(
-            area_store, project_id='kittrial', scope='all', r3_state='STANDALONE',
-            authority_state=st, now='2026-12-09T10:10:00Z',
+            area_store,
+            project_id='kittrial',
+            scope='all',
+            now='2026-12-09T10:10:00Z',
+            decision=_decision_from_raw(project='kittrial', area_board=(area_store).read_raw(), r3_state='STANDALONE', authority_state=st),
         )
         self.assertEqual([l['lane_id'] for l in board_view['lanes']], [],
                          'C10: read_board must exclude lane whose identity editor lost PM standing')
         p1_contrib = da.Principal('web', 'session', 'usr_e000000000000003', 'agyneon-actor',
                                   user_id='usr_e000000000000003', verified=True)
         attr = dispatch_board.record_contribute_attribution(
-            area_store, task_id='kit-c10', contribution_id='con-c10', commit=SHA1,
-            actor='agyneon-actor', native_labels=(), writer_principal=p1_contrib,
-            authority_state=st, now='2026-12-09T10:11:00Z',
+            area_store,
+            task_id='kit-c10',
+            contribution_id='con-c10',
+            commit=SHA1,
+            actor='agyneon-actor',
+            native_labels=(),
+            now='2026-12-09T10:11:00Z',
+            decision=_decision_from_raw(project=(area_store).project_id, area_board=(area_store).read_raw(), principal=p1_contrib, authority_state=st),
         )
         self.assertIsNone(attr, 'C10: contribute must NOT write build attribution from lane whose identity editor lost PM')
 
@@ -9638,14 +10161,23 @@ class AuthorityModelR8Tests(unittest.TestCase):
         bld_da = da.Principal('web', 'session', 'usr_e000000000000001', 'opusw-actor', user_id='usr_e000000000000001', verified=True)
         agy_da = da.Principal('web', 'session', 'usr_e000000000000003', 'agyneon-actor', user_id='usr_e000000000000003', verified=True)
         ac_da = da.Principal('web', 'session', 'usr_b000000000000001', 'ac-actor', user_id='usr_b000000000000001', verified=True)
-        dctx_b = {'area_store': area_h, 'program_store': None, 'program': None, 'link_state': None,
-                  'program_ref_count': 0, 'r3_state': 'STANDALONE', 'principal': bld_da,
-                  'authority_state': self.auth_state, 'web_operators': frozenset()}
+        def _mk_d05_ctx(princ, *, web_verified_author=False):
+            return {
+                'area_store': area_h, 'program_store': None, 'program': None, 'link_state': None,
+                'program_ref_count': 0, 'r3_state': 'STANDALONE', 'principal': princ,
+                'authority_state': self.auth_state, 'web_operators': frozenset(),
+                'decision': _decision_from_raw(
+                    project='kittrial', area_board=area_h.read_raw(), program_ref_count=0,
+                    r3_state='STANDALONE', principal=princ, web_verified_author=web_verified_author,
+                    authority_state=self.auth_state, web_operators=frozenset(),
+                ),
+            }
+        dctx_b = _mk_d05_ctx(bld_da)
         cid_c = review_workflow.execute(
             rows_c, 'kit-d05', 'opusw-actor', _contribute_payload('kit-d05', 'op-d05-cc1', SHA1),
             run_c, journal=self.area_dir, dispatch_context=dctx_b,
         )['comment_id']
-        dctx_r = dict(dctx_b, principal=agy_da, web_verified_author=True)
+        dctx_r = _mk_d05_ctx(agy_da, web_verified_author=True)
         review_recommendations.execute(
             rows_c, 'kit-d05', 'agyneon-actor', {
                 'schema_version': 1, 'operation': 'recommend', 'operation_id': 'op-d05-cr1',
@@ -9654,7 +10186,7 @@ class AuthorityModelR8Tests(unittest.TestCase):
             }, run_c, journal=self.area_dir, dispatch_context=dctx_r,
         )
         rows_c[0].pop('labels', None)
-        dctx_a = dict(dctx_b, principal=ac_da)
+        dctx_a = _mk_d05_ctx(ac_da)
         with self.assertRaises(dispatch_pairing.PairingRefusal) as app_c_err:
             review_workflow.execute(
                 rows_c, 'kit-d05', 'ac-actor', _approve_payload('kit-d05', cid_c, previous=cid_c, op_id='op-d05-ca1'),
@@ -9797,10 +10329,16 @@ class AuthorityModelR8Tests(unittest.TestCase):
             author_id='usr_f000000000000001', state=su_auth,
         )
         dispatch_board.unlink_area(
-            area_store, {'program': 'program', 'override_decision_id': u_ref, 'reason': 'retire'},
-            caller='host-op', is_pm=True, program_store=prog_store,
-            writer_principal=p5_op, operators=['host-op'], authority_state=su_auth,
-            decision_loader=lambda p, d: (dec_u, self.program_dir), now='2026-12-09T11:00:00Z',
+            area_store,
+            {'program': 'program', 'override_decision_id': u_ref, 'reason': 'retire'},
+            caller='host-op',
+            program_store=prog_store,
+            writer_principal=p5_op,
+            operators=['host-op'],
+            authority_state=su_auth,
+            decision_loader=lambda p, d: (dec_u, self.program_dir),
+            now='2026-12-09T11:00:00Z',
+            decision=_decision_from_raw(project=(area_store).project_id, area_board=(area_store).read_raw(), program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program=((prog_store).project_id if (prog_store) is not None else None), link_state=('linked' if (prog_store) is not None else None), program_ref_count=(1 if (prog_store) is not None else 0), caller_is_pm=True, principal=p5_op, authority_state=su_auth, operators=['host-op']),
         )
         # Later: PM runs shared lane-set listing kittrial (C3 voids unlink!) then removes kittrial from lane
         dispatch_board.lane_set(
@@ -9895,13 +10433,21 @@ class AuthorityModelR8Tests(unittest.TestCase):
         # While PM edit is valid, independently valid contributor writes build-attribution-v1 & agyneon recommends
         rows = _make_fake_bd_rows('kit-d08', assignee='opusw-actor')
         run = _fake_runner(rows)
-        base_ctx = {'area_store': area_store, 'program_store': None, 'program': None, 'link_state': None,
-                    'program_ref_count': 0, 'r3_state': 'STANDALONE', 'authority_state': st,
-                    'web_operators': frozenset()}
+        def _mk_d08_ctx(princ, *, web_verified_author=False):
+            return {
+                'area_store': area_store, 'program_store': None, 'program': None, 'link_state': None,
+                'program_ref_count': 0, 'r3_state': 'STANDALONE', 'authority_state': st,
+                'web_operators': frozenset(), 'principal': princ,
+                'decision': _decision_from_raw(
+                    project='kittrial', area_board=area_store.read_raw(), program_ref_count=0,
+                    r3_state='STANDALONE', principal=princ, web_verified_author=web_verified_author,
+                    authority_state=st, web_operators=frozenset(),
+                ),
+            }
         run._current_actor = 'opusw-actor'
         cid = review_workflow.execute(
             rows, 'kit-d08', 'opusw-actor', _contribute_payload('kit-d08', 'op-d08-c', SHA1),
-            run, journal=self.area_dir, dispatch_context=dict(base_ctx, principal=bld_da),
+            run, journal=self.area_dir, dispatch_context=_mk_d08_ctx(bld_da),
         )['comment_id']
         run._current_actor = 'agyneon-actor'
         review_recommendations.execute(
@@ -9909,7 +10455,7 @@ class AuthorityModelR8Tests(unittest.TestCase):
                 'schema_version': 1, 'operation': 'recommend', 'operation_id': 'op-d08-r',
                 'task': 'kit-d08', 'contribution': cid, 'commit': SHA1,
                 'verdict': 'approve', 'summary': 'ok', 'items': [],
-            }, run, journal=self.area_dir, dispatch_context=dict(base_ctx, principal=agy_da, web_verified_author=True),
+            }, run, journal=self.area_dir, dispatch_context=_mk_d08_ctx(agy_da, web_verified_author=True),
         )
         run._current_actor = 'ac-actor'
         # NOW demote the lane identity editor (usr_d000000000000001 loses owner/PM standing!)
@@ -9917,7 +10463,7 @@ class AuthorityModelR8Tests(unittest.TestCase):
         with self.assertRaises(dispatch_pairing.PairingRefusal) as err:
             review_workflow.execute(
                 rows, 'kit-d08', 'ac-actor', _approve_payload('kit-d08', cid, previous=cid, op_id='op-d08-a'),
-                run, journal=self.area_dir, dispatch_context=dict(base_ctx, principal=ac_da),
+                run, journal=self.area_dir, dispatch_context=_mk_d08_ctx(ac_da),
             )
         self.assertEqual(err.exception.code, 'unknown_vendor',
                          'D08: existing build attribution must fail unknown_vendor after lane identity editor loses PM')
@@ -9960,8 +10506,13 @@ class AuthorityModelR8Tests(unittest.TestCase):
 
         # (4) Direct Python read_board with omitted r3_state=None MUST NOT merge program lanes
         direct_no_r3 = dispatch_board.read_board(
-            area_store, program_store=prog_store, lanes_payload={'items': []},
-            project_id='kittrial', scope='all', now='2026-12-09T11:00:00Z',
+            area_store,
+            program_store=prog_store,
+            lanes_payload={'items': []},
+            project_id='kittrial',
+            scope='all',
+            now='2026-12-09T11:00:00Z',
+            decision=_decision_from_raw(project='kittrial', area_board=(area_store).read_raw(), program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program=((prog_store).project_id if (prog_store) is not None else None), r3_state=None),
         )
         self.assertNotIn('codexrev', [l['lane_id'] for l in direct_no_r3['lanes']],
                          'D09: read_board with omitted r3_state=None must fail closed and NOT merge program lanes')
@@ -10015,9 +10566,14 @@ class AuthorityModelR8Tests(unittest.TestCase):
             caller='host-op', is_pm=True, is_area_coord=True, now='2026-12-09T10:01:00Z',
         )
         dispatch_board.record_contribute_attribution(
-            area_store, task_id='kit-d10', contribution_id='c1', commit=SHA1,
-            actor='opusw-actor', native_labels=(), writer_principal=bld_da,
-            authority_state=self.auth_state, now='2026-12-09T10:02:00Z',
+            area_store,
+            task_id='kit-d10',
+            contribution_id='c1',
+            commit=SHA1,
+            actor='opusw-actor',
+            native_labels=(),
+            now='2026-12-09T10:02:00Z',
+            decision=_decision_from_raw(project=(area_store).project_id, area_board=(area_store).read_raw(), principal=bld_da, authority_state=self.auth_state),
         )
         legacy_rec = {
             'comment_id': 'rec-legacy-1', 'author': 'legacy-alias', 'author_verified': True,
@@ -10487,8 +11043,6 @@ class AuthorityModelR8Tests(unittest.TestCase):
             tree = ast.parse(pyfile.read_text(encoding='utf-8'), filename=pyfile.name)
             for node in ast.walk(tree):
                 if isinstance(node, ast.FunctionDef) and node.name in s1_primitives:
-                    if pyfile.name == 'dispatch_board.py' and node.name == 'has_pm_standing':
-                        continue
                     self.fail('D14 AST pin: %s redefines S1 primitive %s' % (pyfile.name, node.name))
 
         # (3) Strict credential binding in _credential_record_live (absent agent_id/user_id must fail!)
@@ -11058,6 +11612,15 @@ class AuthorityModelR9Tests(unittest.TestCase):
             json.dumps({'schema_version': 1, 'records': {}, 'owners': {'host-op': 'person:host-op'}}),
             encoding='utf-8',
         )
+        def _ex_lock_is_held(lock_file):
+            with open(lock_file, 'a+b') as f:
+                try:
+                    fcntl.flock(f.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+                    return False
+                except BlockingIOError:
+                    return True
+
         for label, payload in (
             ('single', {'key': 'program.area.kittrial', 'operation': 'accept', 'reason': 'r'}),
             ('batch', {'items': [{'key': 'program.area.kittrial', 'reason': 'r'}]}),
@@ -11065,7 +11628,7 @@ class AuthorityModelR9Tests(unittest.TestCase):
             ex_seen = []
             orig_apply = reference_records.apply_native if label == 'single' else reference_records.apply_batch
             def _spy_ref(*a, **kw):
-                ex_seen.append(_lock_is_held(self.root / '.interface-mutations.lock'))
+                ex_seen.append(_ex_lock_is_held(self.root / '.interface-mutations.lock'))
                 return {'ok': True, 'items': []} if label == 'batch' else {'ok': True}
             req_ref = {
                 'project': 'program', 'actor': 'host-op', 'action': 'coordinator',
@@ -11238,11 +11801,49 @@ class AuthorityModelR9Tests(unittest.TestCase):
             caller='host-op', is_pm=True, is_area_coord=True, now='2026-12-09T10:00:00Z',
         )
 
-        # (2) Multi-target update atomic batch: fault during write leaves ZERO tasks latched
+        # (2) Multi-target update atomic batch: fail on 2nd write (kills L6/RM4 per-task loop) AND verify 1 atomic write!
+        orig_wsj = dispatch_board.HostDispatchStore.write_snapshot_and_journal
+        wsj_calls = [0]
+        def _fail_on_second_write(store_self, snap_w, entry_w):
+            wsj_calls[0] += 1
+            if wsj_calls[0] >= 2:
+                raise OSError('disk full on 2nd write')
+            return orig_wsj(store_self, snap_w, entry_w)
+        with mock.patch.object(dispatch_board.HostDispatchStore, 'write_snapshot_and_journal',
+                               autospec=True, side_effect=_fail_on_second_write), \
+             mock.patch.object(endpoint.subprocess, 'run',
+                               return_value=subprocess.CompletedProcess(['bd'], 0, '[]\n', '')), \
+             mock.patch.object(endpoint, '_guard_claiming_on_assignment', return_value=None), \
+             mock.patch.object(endpoint, '_guard_named_rows', return_value=[{'id': 'kit-m1'}, {'id': 'kit-m2'}]), \
+             mock.patch.object(endpoint, '_guard_record_anchor_status', return_value=None), \
+             mock.patch.object(endpoint, '_guard_record_anchor_title', return_value=None), \
+             mock.patch.object(endpoint, '_guard_attested_decision', return_value=None), \
+             mock.patch.object(endpoint, '_guard_reserved_labels', return_value=[]), \
+             mock.patch.object(endpoint, '_resolved_bd_assignee', side_effect=lambda r, p, a, argv: (argv, None)), \
+             mock.patch.object(endpoint.native, 'run', return_value=subprocess.CompletedProcess(['bd'], 0, '[]\n', '')), \
+             mock.patch.object(reference_records, 'links', return_value={'schema_version': 1, 'items': []}):
+            try:
+                ans_batch = endpoint.execute(self.root, {
+                    'project': 'kittrial', 'actor': 'host-op', 'action': 'bd',
+                    'args': ['update', 'kit-m1', 'kit-m2', '--add-label', 'security'],
+                })
+            except dispatch_pairing.PairingRefusal:
+                ans_batch = None
+        snap_batch_ok = area_store.read_raw()
+        if ans_batch is None:
+            self.assertNotIn('kit-m1', snap_batch_ok.get('sticky_security') or {},
+                             'D04 (L6/RM4): failed 2nd write partially committed kit-m1 (non-atomic batch!)')
+            self.fail('D04 (L6/RM4): multi-target batch latch raised on 2nd write (must do ONE atomic write)')
+        self.assertEqual(ans_batch.get('returncode'), 0)
+        self.assertEqual(wsj_calls[0], 1,
+                         'D04 (L6/RM4): multi-target bd update must batch-latch ALL targets in ONE atomic write')
+        self.assertIn('kit-m1', snap_batch_ok.get('sticky_security') or {})
+        self.assertIn('kit-m2', snap_batch_ok.get('sticky_security') or {})
+        # And fault on the single atomic write leaves ZERO new tasks latched
         with mock.patch.object(dispatch_board.HostDispatchStore, 'write_snapshot_and_journal',
                                side_effect=OSError('disk full')), \
              mock.patch.object(endpoint, '_guard_claiming_on_assignment', return_value=None), \
-             mock.patch.object(endpoint, '_guard_named_rows', return_value=[{'id': 'kit-m1'}, {'id': 'kit-m2'}]), \
+             mock.patch.object(endpoint, '_guard_named_rows', return_value=[{'id': 'kit-m3'}, {'id': 'kit-m4'}]), \
              mock.patch.object(endpoint, '_guard_record_anchor_status', return_value=None), \
              mock.patch.object(endpoint, '_guard_record_anchor_title', return_value=None), \
              mock.patch.object(endpoint, '_guard_attested_decision', return_value=None), \
@@ -11253,12 +11854,12 @@ class AuthorityModelR9Tests(unittest.TestCase):
             with self.assertRaises(dispatch_pairing.PairingRefusal):
                 endpoint.execute(self.root, {
                     'project': 'kittrial', 'actor': 'host-op', 'action': 'bd',
-                    'args': ['update', 'kit-m1', 'kit-m2', '--add-label', 'security'],
+                    'args': ['update', 'kit-m3', 'kit-m4', '--add-label', 'security'],
                 })
         snap_atom = area_store.read_raw()
-        self.assertNotIn('kit-m1', snap_atom.get('sticky_security') or {},
-                         'D04: failed batch latch must not partially commit kit-m1')
-        self.assertNotIn('kit-m2', snap_atom.get('sticky_security') or {})
+        self.assertNotIn('kit-m3', snap_atom.get('sticky_security') or {},
+                         'D04: failed batch latch must not partially commit kit-m3')
+        self.assertNotIn('kit-m4', snap_atom.get('sticky_security') or {})
 
         # (3) B2 pflag spellings on active board: every spelling latches OR refuses with nothing written
         b2_forms = (
@@ -11395,10 +11996,14 @@ class AuthorityModelR9Tests(unittest.TestCase):
         })
         import dispatch_authority as da
         dispatch_board.record_contribute_attribution(
-            area_store, task_id='kit-d05-c', contribution_id='cmt_d05_c', commit=SHA1,
-            actor='opusw-actor', native_labels=(),
-            writer_principal=da.Principal('web', 'session', 'usr_e000000000000001', 'opusw-actor', user_id='usr_e000000000000001', verified=True),
-            authority_state=self.auth_state, now='2026-12-09T10:02:00Z',
+            area_store,
+            task_id='kit-d05-c',
+            contribution_id='cmt_d05_c',
+            commit=SHA1,
+            actor='opusw-actor',
+            native_labels=(),
+            now='2026-12-09T10:02:00Z',
+            decision=_decision_from_raw(project=(area_store).project_id, area_board=(area_store).read_raw(), principal=da.Principal('web', 'session', 'usr_e000000000000001', 'opusw-actor', user_id='usr_e000000000000001', verified=True), authority_state=self.auth_state),
         )
         _, _, h_can = self._make_canonical_http_handler(native_rows_by_proj={'kittrial': [c_row]})
         app_ctx = http_service.RouteContext(
@@ -11411,6 +12016,7 @@ class AuthorityModelR9Tests(unittest.TestCase):
         self.assertEqual(can_err.exception.status, 503)
 
     # --- D06 / B8: Legacy live board lacking pending ledger & double-restore retain backup pending latch ---
+    @unittest.skipIf(os.name == 'nt', 'restore_coordination imports fcntl (POSIX-only)')
     def test_r9_d06_b8_legacy_restore_and_double_restore_preserve_pending_latch(self):
         """D06 / B8 (dispatch_board.py:688-707, admin.py:8378):
         (1) Legacy live board lacking 'pending_security_latches' + backup pending latch -> retained;
@@ -11513,6 +12119,14 @@ class AuthorityModelR9Tests(unittest.TestCase):
                     return {'schema_version': 1, 'items': links_map['kittrial']}
             return {'schema_version': 1, 'items': []}
 
+        # Q1/C05 pin: start WITH an existing area board (program_ever=False, no local lanes); refused unlink must
+        # leave area board, references, and OperationJournal completely unchanged and name the exit path.
+        init_area_snap = dispatch_board.empty_board('kittrial')
+        area_store._write_raw_for_test(init_area_snap)
+        area_bytes_before = (self.area_dir / '.dispatch-board.json').read_bytes()
+        refs_before = copy.deepcopy(links_map)
+        oj_path = self.area_dir / '.operation-journal.json'
+        oj_before = oj_path.read_bytes() if oj_path.exists() else None
         req_unlink = {
             'project': 'kittrial', 'actor': 'host-op', 'action': 'dispatch-board',
             'args': ['unlink'],
@@ -11523,8 +12137,14 @@ class AuthorityModelR9Tests(unittest.TestCase):
             with self.assertRaises(dispatch_pairing.PairingRefusal) as q1_err:
                 endpoint.execute(self.root, req_unlink)
         self.assertEqual(q1_err.exception.status, 409)
-        self.assertFalse(area_store.exists(), 'Q1: refused unlink must write nothing to area board')
+        self.assertEqual((self.area_dir / '.dispatch-board.json').read_bytes(), area_bytes_before,
+                         'Q1/C05: refused unlink must write nothing to existing area board (including program_ever)')
+        self.assertEqual(links_map, refs_before, 'Q1/C05: refused unlink must leave references unchanged')
+        self.assertEqual(oj_path.read_bytes() if oj_path.exists() else None, oj_before,
+                         'Q1/C05: refused unlink must leave OperationJournal unchanged')
         self.assertIn('program', str(q1_err.exception).lower())
+        self.assertIn('exit path', str(q1_err.exception).lower(),
+                      'Q1: refused unlink error message must name the exit path')
 
         # (1b) B9 end-to-end exit path: create program board not listing kittrial -> unlink -> RETIRED -> contribute succeeds
         dispatch_board.lane_set(
@@ -11903,11 +12523,16 @@ class AuthorityModelR9Tests(unittest.TestCase):
                                 caller='host-op', is_pm=True, is_area_coord=True, now='2026-12-09T10:01:00Z')
         # Record a build queue entry for kit-d11 so builder vendor is anthropic
         dispatch_board.queue_enqueue(
-            area_store, lane_id='opusw',
+            area_store,
+            lane_id='opusw',
             entry={'entry_id': 'b-d11', 'area': 'kittrial', 'item': 'kit-d11', 'round': 'r1', 'role': 'build'},
-            expected_revision=0, caller='host-op', is_pm=True, caller_area='kittrial',
-            area_store=area_store, program_store=prog_store, link_state='linked', program_ref_count=1,
-            authority_state=self.auth_state, operators=['host-op'], now='2026-12-09T10:02:00Z',
+            expected_revision=0,
+            caller='host-op',
+            caller_area='kittrial',
+            area_store=area_store,
+            program_store=prog_store,
+            now='2026-12-09T10:02:00Z',
+            decision=_decision_from_raw(project=(area_store).project_id, area_board=(area_store).read_raw(), program_board=((prog_store).read_raw() if (prog_store) is not None else None), linked_program=((prog_store).project_id if (prog_store) is not None else None), link_state='linked', program_ref_count=1, caller_is_pm=True, authority_state=self.auth_state, operators=['host-op']),
         )
         dec_ov, _, ov_ref = _make_attested_decision(
             self.program_dir, 'program', 'dec-d11-ov',
@@ -12206,6 +12831,9 @@ class AuthorityModelR9Tests(unittest.TestCase):
 
 
 
+_REAL_SUBPROCESS_RUN = subprocess.run
+
+
 def _probe_lock_conflict(lock_path, *, probe_shared=False):
     """Subprocess probe returning True iff acquiring LOCK_SH|LOCK_NB (if probe_shared) or LOCK_EX|LOCK_NB fails."""
     code = (
@@ -12221,7 +12849,7 @@ def _probe_lock_conflict(lock_path, *, probe_shared=False):
         '    os.close(fd)\n'
         '    sys.exit(1)\n'
     )
-    proc = subprocess.run([sys.executable, '-c', code, str(lock_path), '1' if probe_shared else '0'], capture_output=True)
+    proc = _REAL_SUBPROCESS_RUN([sys.executable, '-c', code, str(lock_path), '1' if probe_shared else '0'], capture_output=True)
     return proc.returncode == 1
 
 
@@ -12274,7 +12902,7 @@ class AuthorityModelR10Tests(unittest.TestCase):
         st['memberships']['kittrial'].pop('usr_a000000000000001', None)
         st['memberships']['program']['usr_a000000000000001'] = 'coordinator'
         st_path = self._write_http_state(st)
-        acfg = endpoint.AuthorityConfig(str(st_path), str(st_path) + '.lock', 'web')
+        acfg = endpoint.AuthorityConfig(str(st_path), str(st_path) + '.lock')
 
         # (a) G03 / C01: dispatch-board local lane-set by program PM while program.area.kittrial is retired before interface SH
         links_live = self._live_link_items('program', 'kittrial')
@@ -12305,10 +12933,10 @@ class AuthorityModelR10Tests(unittest.TestCase):
 
         edited_lane = dict(self._sample_local_lane('agyneon', 'agyneon-actor', vendor='openai'), reason='pm edit')
         req_ls = {
-            'project': 'kittrial', 'actor': 'pm1', 'action': 'dispatch-board', 'args': ['lane-set'],
+            'project': 'kittrial', 'actor': 'usr_a000000000000001', 'action': 'dispatch-board', 'args': ['lane-set'],
             'body': edited_lane,
-            'authority': {'user_id': 'usr_a000000000000001', 'session_hash': 'sess_pm1_r9', 'via': 'session',
-                          'project': 'kittrial', 'capability': 'read'},
+            'authority': {'user_id': 'usr_a000000000000001', 'session_hash': 'sess_pm_r9', 'via': 'session',
+                          'project': 'kittrial', 'capability': 'coordinate'},
         }
         with mock.patch.object(endpoint.native, 'run', side_effect=_fake_nat_a), \
              mock.patch.object(reference_records, 'links', side_effect=_fake_links_a), \
@@ -12323,7 +12951,7 @@ class AuthorityModelR10Tests(unittest.TestCase):
         # (b) F3 / C01 / G04: real endpoint.execute review write with EX writer changing refs between hold #1 and hold #2
         cur_links['program'] = list(links_live['program'])
         cur_links['kittrial'] = list(links_live['kittrial'])
-        rows_rev = _make_fake_bd_rows('kit-gap', assignee='opusw-actor')
+        rows_rev = _make_fake_bd_rows('kittrial-gap', assignee='usr_e000000000000001')
         comments_written = []
         def _fake_nat_rev(argv, env=None, timeout=None):
             pdir = Path(argv[argv.index('--directory') + 1]).name
@@ -12355,14 +12983,14 @@ class AuthorityModelR10Tests(unittest.TestCase):
                 th.start()
                 th.join(timeout=3.0)
 
-        payload_c = _contribute_payload('kit-gap', 'op-r10-gap', SHA1)
+        payload_c = _contribute_payload('kittrial-gap', 'op-r10-gap', SHA1)
         req_rev = {
-            'project': 'kittrial', 'actor': 'opusw-actor', 'action': 'review',
-            'args': ['kit-gap', '@attachment:0'],
+            'project': 'kittrial', 'actor': 'usr_e000000000000001', 'action': 'review',
+            'args': ['kittrial-gap', '@attachment:0'],
             'attachments': {'0': {'flag': '--file', 'text': json.dumps(payload_c)}},
             'operation_id': 'op-r10-gap',
             'authority': {'user_id': 'usr_e000000000000001', 'session_hash': 'sess_opus_r9', 'via': 'session',
-                          'project': 'kittrial', 'capability': 'write'},
+                          'project': 'kittrial', 'capability': 'reviews.write'},
         }
         with mock.patch.object(endpoint.native, 'run', side_effect=_fake_nat_rev), \
              mock.patch.object(reference_records, 'links', side_effect=_fake_links_a), \
@@ -12381,7 +13009,7 @@ class AuthorityModelR10Tests(unittest.TestCase):
         hold_seq.clear()
         ex_ran[0] = False
         req_wb = {
-            'project': 'kittrial', 'actor': 'ac-actor', 'action': 'work', 'args': ['board'],
+            'project': 'kittrial', 'actor': 'usr_b000000000000001', 'action': 'work', 'args': ['board'],
             'authority': {'user_id': 'usr_b000000000000001', 'session_hash': 'sess_ac_r9', 'via': 'session',
                           'project': 'kittrial', 'capability': 'read'},
         }
@@ -12395,12 +13023,28 @@ class AuthorityModelR10Tests(unittest.TestCase):
                          'C01/G04: work board must refuse 409 concurrent_state_change on ref drift between holds')
 
         # (d) GLM #1: unlink_program_board read error in _refresh_dispatch_decision_under_lock must surface 503, not None
+        # Ensure program board does NOT list kittrial so hold #1 sees valid RETIRED and reaches hold #2 refresh!
+        ps_d = prog_store.read_raw()
+        ps_d['lanes']['codexrev']['areas'] = ['bigblue']
+        prog_store._write_raw_for_test(ps_d)
         snap_u = area_store.read_raw()
         snap_u['program_ever'] = True
+        snap_u['pairing_ever_active'] = False
+        import dispatch_authority as _da_u
+        _wa_pm = _da_u.serialize_writer_authority(
+            _da_u.Principal(
+                route='web', kind='session', verified_id='usr_f000000000000001',
+                verified=True, actor='usr_f000000000000001', user_id='usr_f000000000000001',
+            ),
+            authority_state=self.auth_state,
+        )
         snap_u['unlinked'] = {
+            'schema_version': 1,
             'kind': 'dispatch-unlink-v1', 'project': 'kittrial', 'program': 'program',
-            'program_revision_at_unlink': 1, 'decision_ref': 'decision:program/d@' + 'a' * 64,
-            'unlinked_by': 'host-op', 'unlinked_at': '2026-12-09T10:05:00Z',
+            'program_revision_at_unlink': ps_d['revision'], 'decision_ref': 'decision:program/d@' + 'a' * 64,
+            'reason': 'retire',
+            'unlinked_by': 'usr_f000000000000001', 'unlinked_at': '2026-12-09T10:05:00Z',
+            'writer_authority': _wa_pm,
         }
         area_store._write_raw_for_test(snap_u)
         cur_links['program'] = []
@@ -12503,13 +13147,13 @@ class AuthorityModelR10Tests(unittest.TestCase):
                          'C02/G07: SSH/host bd post-native final latch must reacquire authority SH lock')
 
         # (b) Web committed-create exact retry: authority SH and interface SH must be held at reconcile latch!
-        acfg = endpoint.AuthorityConfig(str(st_path), str(auth_lock_path), 'web')
+        acfg = endpoint.AuthorityConfig(str(st_path), str(auth_lock_path))
         req_web = {
-            'project': 'kittrial', 'actor': 'ac-actor', 'action': 'bd',
+            'project': 'kittrial', 'actor': 'usr_b000000000000001', 'action': 'bd',
             'args': ['create', 'Sec web', '-l', 'security', '--json'],
             'operation_id': 'op-c02-web-replay',
             'authority': {'user_id': 'usr_b000000000000001', 'session_hash': 'sess_ac_r9', 'via': 'session',
-                          'project': 'kittrial', 'capability': 'write'},
+                          'project': 'kittrial', 'capability': http_authority.CAP_TASKS},
         }
         # First create commits journal; then simulate leftover pending latch before exact retry!
         def _fake_bd_web(argv, env=None, timeout=None, **_kw):
@@ -12567,6 +13211,13 @@ class AuthorityModelR10Tests(unittest.TestCase):
             prog_store, self._sample_shared_lane('codexrev', 'codexrev-actor', vendor='openai', areas=('kittrial',)),
             caller='host-op', is_pm=True, is_area_coord=True, now='2026-12-09T10:00:00Z',
         )
+        # Seed 1 pending queue entry on codexrev so pre-auth check passes and reaches _dispatch_op_under_lock
+        ps_f18 = prog_store.read_raw()
+        ps_f18['queues']['codexrev'] = {
+            'revision': 0, 'current': None,
+            'queue': [{'entry_id': 'qe-f18', 'area': 'kittrial', 'item': 'kit-f18', 'role': 'build', 'security': False}],
+        }
+        prog_store._write_raw_for_test(ps_f18)
         # Authorize spy tracks whether _auth_scope is active during record_override_consumption
         in_auth = [False]
         seen_in_auth = []
@@ -12593,7 +13244,14 @@ class AuthorityModelR10Tests(unittest.TestCase):
         )
         orig_dispatch_op = dispatch_board._dispatch_op_under_lock
         def _fake_op_returning_ov(*a, **kw):
-            return {'queue': {'revision': 1}, 'override_used': {'decision_ref': ov_ref, 'operation_id': 'op-f18'}}
+            return {
+                'queue': {'revision': 1},
+                'override_used': {
+                    'decision_ref': ov_ref, 'operation_id': 'op-f18', 'stage': 'start',
+                    'project': 'kittrial', 'task_id': 'kit-f18', 'target': 'kit-f18',
+                    'lane': 'codexrev', 'rule': 'same-vendor',
+                },
+            }
         with mock.patch.object(dispatch_board, '_dispatch_op_under_lock', side_effect=_fake_op_returning_ov), \
              mock.patch.object(dispatch_board, 'record_override_consumption', side_effect=_spy_rec_ov):
             dispatch_board.execute_dispatch_mutation(
@@ -12966,7 +13624,39 @@ class AuthorityModelR10Tests(unittest.TestCase):
                 decision=dec_check,
             )
         self.assertEqual(c06_err.exception.code, 'unknown_vendor',
-                         'C06/Q3: legacy edited-lane record lacking lane_vendor_provenance MUST fail closed even with old edit fields (kills P8)')
+                         'C06/Q3: legacy edited-lane record lacking lane_vendor_provenance MUST fail closed even with old edit fields')
+
+        # (b2) Isolated P8 check: legacy record WITHOUT lane_vendor_provenance AND WITHOUT lane_identity_edited
+        # whose vendor MATCHES the live edited lane (so P9 does not fire) MUST STILL fail closed on raw_l.identity_edited!
+        snap_p8 = copy.deepcopy(snap_leg)
+        snap_p8['build_attributions'][k_g02].pop('lane_identity_edited', None)
+        snap_p8['build_attributions'][k_g02].pop('lane_identity_writer_authority', None)
+        snap_p8['build_attributions'][k_g02]['builder_vendor'] = snap_p8['lanes']['opusw']['vendor']
+        self.assertTrue(snap_p8['lanes']['opusw'].get('identity_edited'))
+        dec_p8 = da.decide_authority(
+            backend='canonical', principal_evidence=ac_p, area_project='kittrial',
+            target_project='kittrial', target_scope='area',
+            evidence=da.LinkEvidence(
+                discovery='active_candidate', area_board=snap_p8, linked_program='program',
+                link_state='linked', link_accepted_at='2026-12-09T09:00:00Z',
+                program_ref_count=1, program_ever_history=True,
+            ),
+            authority_state=st, operators=['host-op'], web_operators=['usr_9000000000000001'], owners={},
+        )
+        with self.assertRaises(dispatch_pairing.PairingRefusal) as p8_err:
+            dispatch_pairing.check_pairing(
+                stage='approve', project='kittrial', task_id='kit-g02',
+                native_labels=(), contribution_id='cmt_g02', commit=SHA1,
+                builder_actor='opusw-actor2', approver_actor='ac-actor',
+                standing_recommendations=[{
+                    'author': 'agyneon-actor', 'author_party': ['person', 'usr_e000000000000003'],
+                    'contribution': 'cmt_g02', 'commit': SHA1, 'reviewer_lane': 'agyneon',
+                    'reviewer_vendor': 'openai', 'author_verified': True,
+                }],
+                decision=dec_p8,
+            )
+        self.assertEqual(p8_err.exception.code, 'unknown_vendor',
+                         'P8: legacy record without provenance/lane_identity_edited on edited lane with matching vendor MUST fail closed')
 
         # (c) GLM RM6: Active queue entry whose provenance PM1 lost standing MUST fail closed!
         snap_aq = area_store.read_raw()
@@ -13044,19 +13734,52 @@ class AuthorityModelR10Tests(unittest.TestCase):
             authority_state=st, operators=['host-op'], web_operators=['usr_9000000000000001'], owners={},
         )
         # Enqueue & start & complete build on opusw (openai) and review on agyneon (anthropic under PM1)
+        opus_p_g01 = da.Principal('web', 'session', 'usr_e000000000000001', 'opusw-actor', user_id='usr_e000000000000001', verified=True)
+        dec_opus_g01 = da.decide_authority(
+            backend='canonical', principal_evidence=opus_p_g01, area_project='kittrial',
+            target_project='kittrial', target_scope='area',
+            evidence=da.LinkEvidence(
+                discovery='active_candidate', area_board=area_store2.read_raw(), linked_program='program',
+                link_state='linked', link_accepted_at='2026-12-09T09:00:00Z',
+                program_ref_count=1, program_ever_history=True,
+            ),
+            authority_state=st, operators=['host-op'], web_operators=['usr_9000000000000001'], owners={},
+        )
         dispatch_board.record_contribute_attribution(
             area_store2, task_id='kit-g01', contribution_id='cmt_g01', commit=SHA1,
-            actor='opusw-actor', decision=dec_enq, now='2026-12-09T10:02:00Z',
+            actor='opusw-actor', decision=dec_opus_g01, now='2026-12-09T10:02:00Z',
+        )
+        # Refresh dec_enq with updated area_board containing the recorded build attribution!
+        dec_enq2 = da.decide_authority(
+            backend='canonical', principal_evidence=pm1_p, area_project='kittrial',
+            target_project='kittrial', target_scope='area',
+            evidence=da.LinkEvidence(
+                discovery='active_candidate', area_board=area_store2.read_raw(), linked_program='program',
+                link_state='linked', link_accepted_at='2026-12-09T09:00:00Z',
+                program_ref_count=1, program_ever_history=True,
+            ),
+            authority_state=st, operators=['host-op'], web_operators=['usr_9000000000000001'], owners={},
         )
         enq_r = dispatch_board.queue_enqueue(
             area_store2, lane_id='agyneon',
-            entry={'area': 'kittrial', 'item': 'kit-g01', 'role': 'review', 'security': False,
+            entry={'entry_id': 'qe-g01-rev', 'area': 'kittrial', 'item': 'kit-g01', 'role': 'review', 'security': False,
+                   'contribution_id': 'cmt_g01', 'commit': SHA1,
                    'builder_lane': 'opusw', 'builder_vendor': 'openai'},
-            expected_revision=0, caller='usr_a000000000000001', area_store=area_store2, decision=dec_enq,
+            expected_revision=0, caller='usr_a000000000000001', area_store=area_store2, decision=dec_enq2,
+        )
+        dec_enq3 = da.decide_authority(
+            backend='canonical', principal_evidence=pm1_p, area_project='kittrial',
+            target_project='kittrial', target_scope='area',
+            evidence=da.LinkEvidence(
+                discovery='active_candidate', area_board=area_store2.read_raw(), linked_program='program',
+                link_state='linked', link_accepted_at='2026-12-09T09:00:00Z',
+                program_ref_count=1, program_ever_history=True,
+            ),
+            authority_state=st, operators=['host-op'], web_operators=['usr_9000000000000001'], owners={},
         )
         dispatch_board.queue_start(
             area_store2, lane_id='agyneon', expected_revision=1, caller='usr_a000000000000001',
-            area_store=area_store2, decision=dec_enq,
+            area_store=area_store2, decision=dec_enq3,
         )
         comp_r = dispatch_board.queue_complete(area_store2, lane_id='agyneon', expected_revision=2, caller='usr_a000000000000001', is_pm=True)
         # PM2 reverts agyneon vendor back to openai BEFORE attribute_review
@@ -13078,7 +13801,7 @@ class AuthorityModelR10Tests(unittest.TestCase):
         ra = dispatch_board.attribute_review(
             area_store2,
             {'task_id': 'kit-g01', 'contribution_id': 'cmt_g01', 'commit': SHA1,
-             'queue_entry_id': comp_r['completed']['entry_id'], 'review_evidence_ref': 'ev-g01'},
+             'queue_entry_id': comp_r['completed']['entry_id'], 'report_sha256': 'e' * 64},
             caller='usr_b000000000000001', writer_principal=ac_p, authority_state=st, decision=dec_ac_ra,
         )
         self.assertIsInstance(ra.get('lane_vendor_provenance'), dict,
@@ -13196,6 +13919,42 @@ class AuthorityModelR10Tests(unittest.TestCase):
             )
         self.assertEqual(p9_err.exception.code, 'unknown_vendor',
                          'P9: legacy record without provenance whose vendor disagrees with non-edited lane must fail closed')
+
+        # (g) RM6: active queue entry (no build_attribution / no completed_entries) with revoked provenance MUST refuse!
+        snap_rm6 = area_store2.read_raw()
+        snap_rm6['build_attributions'] = {}
+        snap_rm6['completed_entries'] = {}
+        snap_rm6['queues'] = {
+            'opusw': {
+                'lane_id': 'opusw', 'revision': 1,
+                'current': {
+                    'entry_id': 'e-rm6', 'area': 'kittrial', 'item': 'kit-rm6', 'round': 'r1',
+                    'role': 'build', 'security': False, 'builder_lane': 'opusw', 'builder_vendor': 'anthropic',
+                    'lane_vendor_provenance': copy.deepcopy(ra['lane_vendor_provenance']),
+                },
+                'queue': [],
+            },
+        }
+        dec_rm6 = da.decide_authority(
+            backend='canonical', principal_evidence=ac_p, area_project='kittrial',
+            target_project='kittrial', target_scope='area',
+            evidence=da.LinkEvidence(
+                discovery='active_candidate', area_board=snap_rm6, linked_program='program',
+                link_state='linked', link_accepted_at='2026-12-09T09:00:00Z',
+                program_ref_count=1, program_ever_history=True,
+            ),
+            authority_state=st_revoked_pm1, operators=['host-op'], web_operators=['usr_9000000000000001'], owners={},
+        )
+        with self.assertRaises(dispatch_pairing.PairingRefusal) as rm6_err:
+            dispatch_pairing.check_pairing(
+                stage='enqueue', project='kittrial', task_id='kit-rm6', round_id='r1',
+                native_labels=(), reviewer_lane_id='agyneon',
+                queue_entry={'entry_id': 'e-rm6-rev', 'area': 'kittrial', 'item': 'kit-rm6',
+                             'round': 'r1', 'role': 'review', 'security': False},
+                decision=dec_rm6,
+            )
+        self.assertEqual(rm6_err.exception.code, 'unknown_vendor',
+                         'RM6: active queue entry with revoked provenance must fail closed as unknown_vendor')
 
     # --- 7. s1r9-no-raw-standing (Codex C07, Opus F7, R-Q5(a)) ---
     def test_r10_07_no_raw_standing_required_decision_and_evidence_boards(self):
@@ -13567,17 +14326,17 @@ class AuthorityModelR10Tests(unittest.TestCase):
             'unknown-even-with-party: valid stored verified author_party must be accepted',
         )
 
-        # RM3: decision_attester_counts must return False when pm_ceiling=False even for a valid program PM attester!
+        # RM3: decision_attester_counts must return False when pm_ceiling=False even for a valid superuser PM attester!
         dec_inproc_rm3 = da.decide_authority(
             backend='inprocess',
-            principal_evidence=da.Principal('web', 'session', 'usr_a000000000000001', 'pm1', user_id='usr_a000000000000001', verified=True),
+            principal_evidence=da.Principal('web', 'session', 'usr_f000000000000001', 'su1', user_id='usr_f000000000000001', verified=True),
             area_project='kittrial', target_project='kittrial', target_scope='area',
             evidence=da.LinkEvidence(discovery='active_candidate', area_board=dispatch_board.empty_board('kittrial')),
             authority_state=self.auth_state, operators=['host-op'], web_operators=['usr_9000000000000001'], owners={},
         )
         self.assertFalse(
-            dec_inproc_rm3.decision_attester_counts('program', 'pm', author='usr_a000000000000001'),
-            'RM3: decision_attester_counts must return False when pm_ceiling=False',
+            dec_inproc_rm3.decision_attester_counts('kittrial', 'pm', author='usr_f000000000000001'),
+            'RM3: decision_attester_counts must return False when pm_ceiling=False (even for superuser on STANDALONE)',
         )
 
         # L6 / RM4: non-atomic batch latch fails on 2nd write (must do ONE write_snapshot_and_journal!)
@@ -13670,7 +14429,7 @@ class AuthorityModelR10Tests(unittest.TestCase):
         board_out = dispatch_board.read_board(
             area_store, program_store=prog_store, project_id='kittrial', scope='all', actor='ac-actor', decision=dec_rb,
         )
-        cap_accounts = set((board_out.get('capacity') or {}).keys())
+        cap_accounts = {c.get('account') for c in (board_out.get('capacity') or ()) if isinstance(c, dict)}
         self.assertNotIn('prog-shared-acc', cap_accounts,
                          'P5: shadowed program lane own account must NOT appear in area board capacity')
         self.assertNotIn('invalid-prog-acc', cap_accounts,
@@ -13748,8 +14507,8 @@ class AuthorityModelR10Tests(unittest.TestCase):
         # P7: in-process http_service.py:2437 must also pass verified author_party to review_standards.evaluate_approval_signoff
         svc_p7, backend_p7, _, _ = self._make_inprocess_http_handler(state=self.auth_state)
         st_p7 = backend_p7._dispatch_store('kittrial', writable=True)
-        dispatch_board.lane_set(st_p7, self._sample_local_lane('opusw', 'opusw-actor', vendor='anthropic'), caller='host-op', is_pm=True, is_area_coord=True)
-        dispatch_board.lane_set(st_p7, self._sample_local_lane('agyneon', 'agyneon-actor', vendor='google'), caller='host-op', is_pm=True, is_area_coord=True)
+        dispatch_board.lane_set(st_p7, self._sample_local_lane('opusw', 'usr_e000000000000001', vendor='anthropic'), caller='host-op', is_pm=True, is_area_coord=True)
+        dispatch_board.lane_set(st_p7, self._sample_local_lane('agyneon', 'usr_e000000000000003', vendor='google'), caller='host-op', is_pm=True, is_area_coord=True)
         std_p7 = backend_p7._standards_store('kittrial', writable=True)
         review_standards.put_register(
             std_p7,
@@ -13763,16 +14522,16 @@ class AuthorityModelR10Tests(unittest.TestCase):
         opus_p7 = http_service.Principal('usr_e000000000000001', 'opusw-actor', False, 'session', 'usr_e000000000000001', session_hash='sess_opus_r9')
         agy_p7 = http_service.Principal('usr_e000000000000003', 'agyneon-actor', False, 'session', 'usr_e000000000000003', session_hash='sess_agy_r9')
         t_p7 = backend_p7._task_create(ac_p7, 'kittrial', {'title': 'P7 task'})
-        backend_p7.state['tasks'][t_p7['id']]['assignee'] = 'opusw-actor'
+        backend_p7.state['tasks'][t_p7['id']]['assignee'] = 'usr_e000000000000001'
         c_p7 = backend_p7._review_add(opus_p7, 'kittrial', {
             'task_id': t_p7['id'], 'operation': 'contribute', 'operation_id': 'op-p7-c',
             'commit': SHA1, 'base_commit': BASE_SHA, 'bundle_sha256': BUNDLE_SHA, 'summary': 'ok',
         })
         cid_p7 = c_p7.get('comment_id') or c_p7['contribution']['id']
-        backend_p7._review_recommend(agy_p7, 'kittrial', {
+        backend_p7._review_add(agy_p7, 'kittrial', {
             'task_id': t_p7['id'], 'operation': 'recommend', 'operation_id': 'op-p7-r',
             'contribution': cid_p7, 'commit': SHA1, 'verdict': 'approve', 'summary': 'ok', 'items': [],
-            'checks': [{'rule_id': 'STD-1', 'status': 'pass'}],
+            'checks': [{'rule_id': 'STD-1', 'result': 'pass', 'evidence': {'command': 'pytest', 'exit_code': 0}}],
         })
         seen_recs_ip = []
         def _capture_eval_ip(*a, **kw):
@@ -13849,21 +14608,25 @@ class AuthorityModelR10Tests(unittest.TestCase):
             prog_store, self._sample_shared_lane('codexrev', 'codexrev-actor', areas=('kittrial',)),
             caller='host-op', is_pm=True, is_area_coord=True, now='2026-12-09T10:00:05Z',
         )
+        import dataclasses as _dc_rm10
+        ac_rm10_p = da.Principal('web', 'session', 'usr_b000000000000001', 'ac-actor', user_id='usr_b000000000000001', verified=True)
+        dec_s1_init = da.decide_authority(
+            backend='canonical', principal_evidence=ac_rm10_p, area_project='kittrial',
+            target_project='program', target_scope='shared',
+            evidence=da.LinkEvidence(
+                discovery='active_candidate', area_board=area_store.read_raw(), program_board=prog_store.read_raw(),
+                linked_program='program', link_state='linked', link_accepted_at='2026-12-09T09:00:00Z',
+                program_ref_count=1, program_ever_history=True,
+            ),
+            authority_state=self.auth_state, operators=['host-op'], web_operators=['usr_9000000000000001'], owners={},
+        )
+        self.assertFalse(dec_s1_init.is_pm)
+        self.assertTrue(dec_s1_init.is_area_coord)
         step_idx = [0]
         @contextlib.contextmanager
         def _widen_on_step2(target, lock_kind):
             step_idx[0] += 1
-            yield _decision_from_raw(
-                project='kittrial', area_board=area_store.read_raw(), program_board=prog_store.read_raw(),
-                linked_program='program', link_state='linked', program_ref_count=1,
-                caller_is_pm=(step_idx[0] >= 2), is_area_coord=True,
-                authority_state=self.auth_state, operators=['host-op'],
-            )
-        dec_s1_init = _decision_from_raw(
-            project='kittrial', area_board=area_store.read_raw(), program_board=prog_store.read_raw(),
-            linked_program='program', link_state='linked', program_ref_count=1,
-            caller_is_pm=False, is_area_coord=True, authority_state=self.auth_state, operators=['host-op'],
-        )
+            yield (_dc_rm10.replace(dec_s1_init, is_pm=True) if step_idx[0] >= 2 else dec_s1_init)
         with self.assertRaises(dispatch_pairing.PairingRefusal) as rm10_err:
             dispatch_board.execute_dispatch_mutation(
                 area_store=area_store, program_store=prog_store, area_id='kittrial', program_id='program',
@@ -13938,7 +14701,9 @@ class AuthorityModelR10Tests(unittest.TestCase):
         self.assertIsNotNone(area_store.read_raw().get('unlinked'))
 
         # Negative control 2: when named program truly has NO board, Q1 409 program_board_absent still holds!
-        (self.program_dir / '.dispatch-board.json').unlink()
+        if prog_store.board_path.exists():
+            prog_store.board_path.unlink()
+        shutil.rmtree(prog_store.journal_dir, ignore_errors=True)
         snap_reset = area_store.read_raw()
         snap_reset.pop('unlinked', None)
         area_store._write_raw_for_test(snap_reset)
@@ -14203,8 +14968,20 @@ class AuthorityModelR10Tests(unittest.TestCase):
             project='kittrial', area_board=area_store.read_raw(), link_state=None, program_ref_count=0,
             caller_is_pm=True, principal=pm1_p, authority_state=self.auth_state, operators=['host-op'],
         )
+        enq_g13 = dispatch_board.queue_enqueue(
+            area_store, lane_id='agyneon',
+            entry={'entry_id': 'qe-g13', 'area': 'kittrial', 'item': 'kit-g13', 'role': 'build', 'security': False},
+            expected_revision=0, caller='pm1', area_store=area_store, decision=dec_g13,
+        )
+        dispatch_board.queue_start(
+            area_store, lane_id='agyneon', expected_revision=1, caller='pm1', area_store=area_store, decision=dec_g13,
+        )
+        comp_g13 = dispatch_board.queue_complete(
+            area_store, lane_id='agyneon', expected_revision=2, caller='pm1', is_pm=True,
+        )
         ab_g13 = dispatch_board.attribute_build(
-            area_store, {'task_id': 'kit-g13', 'contribution_id': 'cmt_g13', 'commit': SHA1, 'builder_lane': 'agyneon'},
+            area_store, {'task_id': 'kit-g13', 'contribution_id': 'cmt_g13', 'commit': SHA1,
+                         'queue_entry_id': comp_g13['completed']['entry_id']},
             caller='pm1', decision=dec_g13,
         )
         self.assertEqual(ab_g13.get('writer_authority'), dec_g13.serialize_writer_authority(),

@@ -1651,7 +1651,7 @@ class AuthorityDecision:
             if not allow_unscoped_host or os.environ.get(VIA_SSH_ENV):
                 return False
             princ = Principal(route='host', kind='host', verified_id=actor, actor=actor, verified=bool(actor))
-        # Listed operators / web operators / superusers do not need `.sessions.json` to be readable.
+        # Listed host operators / Q1 web operators do not need `.sessions.json` to be readable (superusers excluded per Q1).
         if has_operator_standing(
             princ,
             target_project=self.area_project,
@@ -1708,67 +1708,65 @@ def decision_from_dispatch_context(
     operators=None,
     owners=None,
 ):
-    """Return the pre-derived AuthorityDecision from dispatch_context, or derive one via decide_authority
-    for direct unit-test callers that invoke review/work helpers without endpoint._resolve_dispatch_context."""
-    dctx = dispatch_context if isinstance(dispatch_context, dict) else {}
-    existing = dctx.get('decision')
-    if isinstance(existing, AuthorityDecision):
+    """Return the pre-derived AuthorityDecision from dispatch_context (C07 / F7 / R-Q5(a)).
+
+    - If ``dispatch_context`` is not None, it MUST be a dict carrying an AuthorityDecision
+      at ``dispatch_context['decision']`` (no fallback synthesis, no raw ``is_pm`` elevation).
+    - If ``dispatch_context`` is None (non-S1 board-free direct callers), fails closed with
+      PairingRefusal if an area dispatch board or program-ever history exists on disk;
+      otherwise derives a non-PM ``proven_unpaired`` decision via ``decide_authority()``.
+    """
+    if dispatch_context is not None:
+        if not isinstance(dispatch_context, dict):
+            raise TypeError('dispatch_context must be a dict containing an AuthorityDecision at "decision"')
+        existing = dispatch_context.get('decision')
+        if not isinstance(existing, AuthorityDecision):
+            raise TypeError('dispatch_context must carry a dispatch_authority.AuthorityDecision at dispatch_context["decision"]')
         return existing
-    eff_owners = dctx.get('owners') if isinstance(dctx.get('owners'), dict) else owners
+
+    eff_project = area_project or (area_store.project_id if area_store is not None else None) or ''
+    has_board = bool(area_store is not None and area_store.exists())
+    has_hist = False
+    if area_store is not None and hasattr(area_store, 'project_path'):
+        import dispatch_board as _db_chk
+        has_hist = bool(_db_chk.read_program_ever_history(area_store.project_path, eff_project))
+    if has_board or has_hist:
+        raise PairingRefusal(
+            'Authority decision required for %s: a dispatch board or program history exists on disk '
+            '(dispatch_context=None is only permitted for board-free direct callers).' % (eff_project or '<unknown>'),
+            status=409, code='missing_decision',
+        )
+    eff_owners = owners
     if callable(eff_owners):
         try:
             from review_workflow import owner_map
             eff_owners = owner_map(eff_owners)
         except Exception:
             eff_owners = None
-    eff_area_store = dctx.get('area_store') or area_store
-    eff_project = area_project or (eff_area_store.project_id if eff_area_store is not None else None) or ''
-    area_snap = eff_area_store.read_raw() if (eff_area_store is not None and eff_area_store.exists()) else None
-    prog_store = dctx.get('program_store')
-    prog_snap = prog_store.read_raw() if (prog_store is not None and prog_store.exists()) else None
-    unlink_prog_snap = dctx.get('unlink_program_board')
-    linked_prog = dctx.get('program') or (prog_store.project_id if prog_store is not None else None)
-    prog_ever = bool(dctx.get('program_ever'))
-    link_state = dctx.get('link_state')
-    ref_cnt = dctx.get('program_ref_count')
-    if area_snap is None and prog_snap is None and unlink_prog_snap is None and not prog_ever and link_state is None and not ref_cnt:
-        disc = 'proven_unpaired'
-        if ref_cnt is None:
-            ref_cnt = 0
-    else:
-        disc = dctx.get('discovery') or 'active_candidate'
     ev = LinkEvidence(
-        discovery=disc,
-        area_board=area_snap,
-        program_board=prog_snap,
-        unlink_program_board=unlink_prog_snap,
-        linked_program=linked_prog,
-        link_state=link_state,
-        link_accepted_at=dctx.get('link_accepted_at'),
-        program_ref_count=ref_cnt,
-        program_ever_history=prog_ever,
-        corrupt_reason=dctx.get('corrupt_reason'),
+        discovery='proven_unpaired',
+        area_board=None,
+        program_board=None,
+        unlink_program_board=None,
+        linked_program=None,
+        link_state=None,
+        link_accepted_at=None,
+        program_ref_count=0,
+        program_ever_history=False,
+        corrupt_reason=None,
     )
-    princ = dctx.get('principal')
-    if not isinstance(princ, Principal):
-        princ = principal_from_dispatch_context(dctx, actor=actor)
-    dec = decide_authority(
+    return decide_authority(
         backend='canonical',
-        principal_evidence=princ,
+        principal_evidence=None,
         area_project=eff_project,
         target_project=eff_project,
         target_scope='area',
         evidence=ev,
-        authority_state=dctx.get('authority_state'),
+        authority_state=None,
         operators=operators,
-        web_operators=dctx.get('web_operators'),
+        web_operators=None,
         owners=eff_owners,
-        requested_scope=dctx.get('board_scope'),
     )
-    if dctx.get('is_pm') is True and not dec.is_pm and dec.r3_state != 'INDETERMINATE':
-        import dataclasses
-        dec = dataclasses.replace(dec, is_pm=True, is_area_coord=True)
-    return dec
 
 
 def decide_authority(

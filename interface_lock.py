@@ -10,13 +10,17 @@ alone; unrelated reference/capability writes use their ordinary project/authorit
 boundary. A bounded acquisition refuses busy rather than waiting indefinitely.
 """
 from contextlib import contextmanager, ExitStack
+import os
 from pathlib import Path
+import threading
 import time
 
 TIMEOUT = 5.0
 BUSY = 'Interface mutations are busy; retry the identical operation later.'
 INTENT_FILE = '.interface-mutations.intent'
 LOCK_FILE = '.interface-mutations.lock'
+
+_LOCAL = threading.local()
 
 
 class Busy(ValueError):
@@ -25,7 +29,7 @@ class Busy(ValueError):
 
 @contextmanager
 def held(root, timeout=TIMEOUT, *, shared=False):
-    """Acquire the deployment-wide interface mutation lock with writer preference (C1 / B6).
+    """Acquire the deployment-wide interface mutation lock with writer preference (C1 / B6 / F16).
 
     - ``shared=False`` (EX writer): acquires ``.interface-mutations.intent`` EX before
       ``.interface-mutations.lock`` EX, releasing ``intent`` once main EX is held (or on exit),
@@ -33,6 +37,9 @@ def held(root, timeout=TIMEOUT, *, shared=False):
     - ``shared=True`` (SH reader): takes and releases ``.interface-mutations.intent`` SH before
       acquiring ``.interface-mutations.lock`` SH, so incoming readers yield to a waiting writer
       while concurrent readers run in parallel.
+    - Per-thread re-entrancy (F16a): a nested ``held()`` on the same thread skips re-taking
+      ``intent`` (preventing self-deadlock against a waiting writer), while a same-thread SH->EX
+      upgrade raises RuntimeError (B11 refusal, never silent no-op).
     - Respects the total ``timeout`` budget (default 5.0 s) and raises :class:`Busy` (status 503).
     """
     from http_authority import file_lock
@@ -40,6 +47,25 @@ def held(root, timeout=TIMEOUT, *, shared=False):
     root_p = Path(root)
     intent_path = root_p / INTENT_FILE
     main_path = root_p / LOCK_FILE
+    key = os.path.abspath(str(main_path))
+    depths = getattr(_LOCAL, 'held', None)
+    if depths is None:
+        depths = _LOCAL.held = {}
+    if key in depths:
+        cur_mode, cur_count = depths[key]
+        if cur_mode == 'SH' and not shared:
+            raise RuntimeError('Cannot upgrade shared interface_lock to exclusive on the same thread: %s' % key)
+        depths[key] = (cur_mode, cur_count + 1)
+        try:
+            yield
+        finally:
+            rem = depths[key][1] - 1
+            if rem <= 0:
+                depths.pop(key, None)
+            else:
+                depths[key] = (cur_mode, rem)
+        return
+
     deadline = time.monotonic() + max(0.0, float(timeout))
 
     def _remaining():
@@ -58,4 +84,8 @@ def held(root, timeout=TIMEOUT, *, shared=False):
                     stack.enter_context(file_lock(main_path, timeout=_remaining(), shared=False))
         except TimeoutError:
             raise Busy(BUSY) from None
-        yield
+        depths[key] = ('SH' if shared else 'EX', 1)
+        try:
+            yield
+        finally:
+            depths.pop(key, None)

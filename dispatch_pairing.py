@@ -150,46 +150,15 @@ def _require_decision(decision):
 def verify_attested_decision(
     decision_ref,
     *,
-    decision=None,
+    decision,
     decision_row=None,
     decision_journal=None,
     require_caller_pm=True,
     item_label='<item>',
-    area_project=None,
-    linked_program=None,
-    r3_state=None,
-    caller_is_pm=False,
-    authority_state=None,
-    operators=None,
-    web_operators=None,
-    owners=None,
 ):
-    """Verify decision:<project>/<id>@<64-hex> live attestation, pin match, and PM/standing role."""
-    import dataclasses
+    """Verify decision:<project>/<id>@<64-hex> live attestation, pin match, and PM/standing role (C07 / F7: required decision)."""
     import decision_attest
-    import dispatch_authority
 
-    if decision is None:
-        ev = dispatch_authority.LinkEvidence(
-            discovery='active_candidate',
-            linked_program=linked_program,
-            link_state=('linked' if (r3_state == 'LIVE' or linked_program) else None),
-            program_ref_count=(1 if (r3_state == 'LIVE' or linked_program) else 0),
-        )
-        decision = dispatch_authority.decide_authority(
-            backend='canonical',
-            principal_evidence=None,
-            area_project=area_project or '',
-            target_project=area_project or '',
-            target_scope='area',
-            evidence=ev,
-            authority_state=authority_state,
-            operators=operators,
-            web_operators=web_operators,
-            owners=owners,
-        )
-        if caller_is_pm and decision.r3_state != 'INDETERMINATE':
-            decision = dataclasses.replace(decision, is_pm=True, is_area_coord=True)
     dec = _require_decision(decision)
     if require_caller_pm and not dec.is_pm:
         raise PairingRefusal(
@@ -330,6 +299,12 @@ def is_task_security(
 ):
     """Sticky security evaluation (B3: consumes AuthorityDecision, zero re-derivation)."""
     dec = _require_decision(decision)
+    if area_board is None:
+        area_board = dec.evidence.area_board
+    if program_board is None:
+        program_board = (
+            dec.evidence.program_board if dec.evidence.linked_program else dec.evidence.unlink_program_board
+        )
     if (native_labels is None
             or not isinstance(native_labels, (list, tuple, set, frozenset))
             or any(not isinstance(lbl, str) for lbl in native_labels)):
@@ -422,8 +397,8 @@ def resolve_builder_info(
         return True
 
     def _lane_edit_dependency_valid(rec_obj):
-        # D08 / Q3 / R12: validate snapshotted lane_vendor_provenance captured at first vendor copy;
-        # fail closed on pre-r9 legacy records lacking provenance on an identity_edited or vendor-mismatched lane.
+        # D08 / Q3 / R12 / C06: validate snapshotted lane_vendor_provenance captured at first vendor copy;
+        # fail closed on ALL pre-r9 legacy records lacking provenance on an identity_edited or vendor-mismatched lane.
         if not isinstance(rec_obj, dict):
             return False
         if 'lane_vendor_provenance' in rec_obj and rec_obj['lane_vendor_provenance'] is not None:
@@ -434,27 +409,16 @@ def resolve_builder_info(
             elif not _check_provenance_entry(prov):
                 return False
             return True
-        # Legacy record (no lane_vendor_provenance):
+        # Legacy record (no lane_vendor_provenance): Q3 requires fail-closed on ANY identity_edited lane
+        # (even if old lane_identity_edited fields exist) and on ANY vendor mismatch against the live lane!
         if rec_obj.get('lane_identity_edited') is True:
-            scope_val = rec_obj.get('lane_owner_scope')
-            ok_edit = decision.recheck_stored_writer(
-                {'writer_authority': rec_obj.get('lane_identity_writer_authority')},
-                'pm',
-                target_project=(linked_program if scope_val == 'shared' else project),
-            )
-            if not ok_edit:
-                return False
+            return False
         b_lane = rec_obj.get('builder_lane') or rec_obj.get('lane_id')
         if b_lane and b_lane in raw_lanes:
             raw_l = raw_lanes[b_lane]
             if isinstance(raw_l, dict):
-                # Q3: A pre-r9 record without lane_vendor_provenance on an identity_edited lane
-                # (without r8 lane_identity_edited evidence) OR whose current vendor disagrees MUST fail closed!
                 if raw_l.get('identity_edited') is True:
-                    if rec_obj.get('lane_identity_edited') is not True:
-                        return False
-                    if b_lane not in valid_lanes:
-                        return False
+                    return False
                 if (raw_l.get('vendor') in VENDORS and rec_obj.get('builder_vendor') in VENDORS
                         and raw_l.get('vendor') != rec_obj.get('builder_vendor')):
                     return False
@@ -729,8 +693,9 @@ def check_pairing(
             status=403, code='forbidden',
         )
 
-    eff_area_board = area_board if area_board is not None else dec.evidence.area_board
-    eff_prog_src = program_board if program_board is not None else (
+    # C07 / F7: ALWAYS use decision.evidence boards (never prefer caller-passed area_board/program_board!)
+    eff_area_board = dec.evidence.area_board
+    eff_prog_src = (
         dec.evidence.program_board if dec.evidence.linked_program else dec.evidence.unlink_program_board
     )
 
@@ -739,7 +704,40 @@ def check_pairing(
 
     # E1: when local_only (RETIRED with active local lane, or STANDALONE), never grant program-derived lanes!
     eff_prog_board = None if activation.local_only else eff_prog_src
-    lanes = _filter_valid_lanes(merged_lanes(eff_area_board, eff_prog_board), decision=dec)
+    raw_all_lanes = merged_lanes(eff_area_board, eff_prog_board)
+    lanes = _filter_valid_lanes(raw_all_lanes, decision=dec)
+
+    def _reviewer_provenance_valid(rec_obj, r_lane_id, r_vendor_val):
+        """D08 / Q3 / C06 / G01: validate reviewer lane_vendor_provenance (fail closed on legacy edited/mismatched)."""
+        if not isinstance(rec_obj, dict):
+            return False
+        if 'lane_vendor_provenance' in rec_obj and rec_obj['lane_vendor_provenance'] is not None:
+            prov = rec_obj['lane_vendor_provenance']
+            entries = prov if isinstance(prov, list) else [prov]
+            if not entries:
+                return False
+            for pe in entries:
+                if not isinstance(pe, dict):
+                    return False
+                if pe.get('identity_edited') is True:
+                    scope_val = pe.get('owner_scope')
+                    if not decision.recheck_stored_writer(
+                        {'writer_authority': pe.get('identity_writer_authority')},
+                        'pm',
+                        target_project=(decision.linked_program if scope_val == 'shared' else project),
+                    ):
+                        return False
+            return True
+        # Legacy record (no lane_vendor_provenance): fail closed if lane is identity_edited OR vendor mismatches!
+        if rec_obj.get('lane_identity_edited') is True:
+            return False
+        raw_l = raw_all_lanes.get(r_lane_id)
+        if isinstance(raw_l, dict):
+            if raw_l.get('identity_edited') is True:
+                return False
+            if raw_l.get('vendor') in VENDORS and r_vendor_val in VENDORS and raw_l.get('vendor') != r_vendor_val:
+                return False
+        return True
 
     # Restriction check (Q6) on enqueue/start for ANY role
     if stage in ('enqueue', 'start') and reviewer_lane_id:
@@ -934,6 +932,8 @@ def check_pairing(
                     r_vendor = obo['vendor']
             if not r_lane or r_lane not in lanes or r_vendor not in VENDORS:
                 continue
+            if not _reviewer_provenance_valid(rec, r_lane, r_vendor):
+                continue
             if r_vendor == bld_vendor:
                 overridden_candidates.append((r_lane, r_vendor))
                 continue
@@ -956,6 +956,8 @@ def check_pairing(
                 is_sh_lane = (lane_scope == 'shared')
                 req_ra_standing = 'review_attribution_writer_shared' if is_sh_lane else 'review_attribution_writer_local'
                 if not decision.recheck_stored_writer(ra, req_ra_standing, target_project=project):
+                    continue
+                if not _reviewer_provenance_valid(ra, r_lane, r_vendor):
                     continue
                 writer_ref = ra.get('writer_authority')
                 if approver_ref and writer_ref and _same_party(writer_ref, approver_ref):

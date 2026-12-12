@@ -44,7 +44,7 @@ OPERATION = 'recommend'
 FIELDS = {'schema_version', 'operation', 'operation_id', 'task', 'contribution', 'commit', 'verdict', 'summary',
           'items'}
 OPTIONAL_FIELDS = frozenset({'override_decision_id'})
-SERVER_FIELDS = frozenset({'reviewer_lane', 'reviewer_vendor', 'author_verified', 'author_party'})
+SERVER_FIELDS = frozenset({'reviewer_lane', 'reviewer_vendor', 'author_verified', 'author_party', 'lane_vendor_provenance'})
 #: The only verdict. A reviewer who wants changes writes request-changes; "approve with
 #: notes" is this verdict with ``items``.
 VERDICTS = ('approve',)
@@ -283,6 +283,7 @@ def pairing_projection(issue, state):
             'author_verified': bool(r_payload.get('author_verified') is True),
             'author_party': r_payload.get('author_party'),
             'on_behalf_of': r_payload.get('on_behalf_of'),
+            'lane_vendor_provenance': r_payload.get('lane_vendor_provenance'),
         })
     return projected
 
@@ -304,6 +305,7 @@ def inprocess_pairing_projection(records):
             'author_verified': bool(srec.get('author_verified') is True),
             'author_party': srec.get('author_party'),
             'on_behalf_of': srec.get('on_behalf_of'),
+            'lane_vendor_provenance': srec.get('lane_vendor_provenance'),
         })
     return projected
 
@@ -399,15 +401,16 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, dispa
         prog_board = (prog_store.read_raw() if prog_store is not None
                       else dctx.get('unlink_program_board'))
         rec_decision = dispatch_authority.decision_from_dispatch_context(
-            dctx, actor=actor, area_project=area_store.project_id, area_store=area_store,
+            dispatch_context, actor=actor, area_project=area_store.project_id, area_store=area_store,
             operators=operators, owners=dctx.get('owners'),
         )
         pr = dispatch_pairing.check_pairing(
             stage='recommend',
             project=area_store.project_id,
             task_id=task,
-            area_board=area_board,
-            program_board=prog_board,
+            area_board=rec_decision.evidence.area_board,
+            program_board=(rec_decision.evidence.program_board if rec_decision.evidence.linked_program
+                           else rec_decision.evidence.unlink_program_board),
             native_labels=dispatch_pairing.extract_native_labels(issue),
             contribution_id=payload['contribution'],
             commit=payload['commit'],
@@ -419,6 +422,7 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, dispa
             decision=rec_decision,
         )
         if pr.get('active'):
+            import dispatch_board as _db_rec
             board_active = True
             rev_lane = pr['reviewer_lane']
             incoming_verified = rec_decision.derive_author_verified(rev_lane)
@@ -426,6 +430,13 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, dispa
             to_write['reviewer_vendor'] = pr['reviewer_vendor']
             to_write['author_verified'] = incoming_verified
             to_write['author_party'] = rec_decision.serialize_party()
+            ev_ab = rec_decision.evidence.area_board
+            ev_pb = (rec_decision.evidence.program_board if rec_decision.evidence.linked_program
+                     else rec_decision.evidence.unlink_program_board)
+            merged_rec_lanes = dispatch_pairing.merged_lanes(ev_ab, ev_pb)
+            rev_prov = _db_rec._snapshot_lane_vendor_provenance(merged_rec_lanes.get(rev_lane))
+            if rev_prov is not None:
+                to_write['lane_vendor_provenance'] = rev_prov
             pairing_override_used = pr.get('override_used')
 
     # One standing recommendation for a contribution from each actor (kittrial-5bb.154),

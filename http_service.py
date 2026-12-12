@@ -1767,24 +1767,33 @@ class InProcessBackend:
         labels = [str(l).strip() for l in raw_labels if isinstance(l, str) and l.strip()] if isinstance(raw_labels, list) else []
         parent_id = payload.get('parent') if isinstance(payload.get('parent'), str) and payload.get('parent').strip() else None
         needs_sec_latch = any(l.lower() == 'security' for l in labels)
+        create_decision = None
         if not needs_sec_latch and parent_id:
-            # D05 / decision-711: _dispatch_task_labels returns None on absent/malformed 'labels' -> fail closed!
+            # D05 / decision-711 / G06: _dispatch_task_labels returns None on absent/malformed 'labels' -> fail closed!
             parent_lbls = self._dispatch_task_labels(project_id, parent_id)
             if parent_lbls is None or any(l.strip().lower() == 'security' for l in parent_lbls):
                 needs_sec_latch = True
             if not needs_sec_latch:
                 area_ro_p = self._dispatch_store(project_id, writable=False)
                 if area_ro_p.exists():
-                    snap_p = area_ro_p.read_raw()
-                    st_p = (snap_p.get('sticky_security') or {}).get(parent_id) if isinstance(snap_p, dict) else None
-                    if isinstance(st_p, dict) and st_p.get('security') is True and not st_p.get('cleared'):
-                        needs_sec_latch = True
+                    import dispatch_pairing
+                    try:
+                        create_decision = self._decide_authority(principal, project_id)
+                        # G06(b): evaluate parent security through is_task_security(..., decision=...)
+                        # so pm_ceiling=False invalidates cleared:True and latches the child!
+                        if dispatch_pairing.is_task_security(
+                            task_id=parent_id, native_labels=parent_lbls, decision=create_decision,
+                        ):
+                            needs_sec_latch = True
+                    except dispatch_pairing.PairingRefusal as err:
+                        raise self._dispatch_error(err) from None
         # R7 / R7a / C05: resolve dispatch activation AND persist sticky_security latch BEFORE mutating task state!
         latch_active = False
         if needs_sec_latch:
             import dispatch_pairing
             try:
-                create_decision = self._decide_authority(principal, project_id)
+                if create_decision is None:
+                    create_decision = self._decide_authority(principal, project_id)
                 act_c = dispatch_pairing.evaluate_board_activation(decision=create_decision)
                 latch_active = bool(act_c.active)
             except dispatch_pairing.PairingRefusal as err:
@@ -2630,10 +2639,18 @@ class InProcessBackend:
                 decision=rec_decision,
             )
             if pr_rec.get('active'):
-                rec_pairing_meta['reviewer_lane'] = pr_rec['reviewer_lane']
+                rev_lane = pr_rec['reviewer_lane']
+                rec_pairing_meta['reviewer_lane'] = rev_lane
                 rec_pairing_meta['reviewer_vendor'] = pr_rec['reviewer_vendor']
-                rec_pairing_meta['author_verified'] = rec_decision.derive_author_verified(pr_rec['reviewer_lane'])
+                rec_pairing_meta['author_verified'] = rec_decision.derive_author_verified(rev_lane)
                 rec_pairing_meta['author_party'] = rec_decision.serialize_party()
+                merged_rec_lanes = dispatch_pairing.merged_lanes(
+                    rec_decision.evidence.area_board,
+                    rec_decision.evidence.program_board if rec_decision.evidence.linked_program else rec_decision.evidence.unlink_program_board,
+                )
+                rev_prov = dispatch_board._snapshot_lane_vendor_provenance(merged_rec_lanes.get(rev_lane))
+                if rev_prov is not None:
+                    rec_pairing_meta['lane_vendor_provenance'] = rev_prov
                 rec_override_used = pr_rec.get('override_used')
         except dispatch_pairing.PairingRefusal as err:
             raise self._dispatch_error(err) from None
@@ -3615,25 +3632,31 @@ class InProcessBackend:
                           extra_live_sessions=extra_live_sessions, comment_caller=comment_caller)
 
     def board_read(self, project_id, principal, args, actor, scope='own', *, lane_filter=None, area_filter=None,
-                   scope_basis=None):
-        """kittrial-5bb.687.1 S1 (C03 / C10): dispatch board read on InProcessBackend (read-only)."""
+                   scope_basis=None, decision=None):
+        """kittrial-5bb.687.1 S1 (C03 / C08 / C10): dispatch board read on InProcessBackend (read-only).
+
+        When ``decision`` is supplied by project_board under the same store lock, derives scope and
+        projects from that single consistent AuthorityDecision without re-deciding.
+        """
         import dispatch_board
         import dispatch_pairing
-        lanes_payload = self.lanes_read(project_id, principal, list(args), actor, scope=scope)
-        try:
-            area_ro = self._dispatch_store(project_id, writable=False)
-            board_decision = self._decide_authority(
-                principal, project_id, requested_scope=scope, allow_proven_unpaired=False,
-            )
-            return dispatch_board.read_board(
-                area_ro, program_store=None, lanes_payload=lanes_payload,
-                project_id=project_id, scope=scope, scope_basis=scope_basis, actor=actor,
-                lane_filter=lane_filter, area_filter=area_filter,
-                decision=board_decision,
-                now=now_iso(self.service._now()),
-            )
-        except dispatch_pairing.PairingRefusal as err:
-            raise self._dispatch_error(err) from None
+        with self.service.store.lock:
+            try:
+                area_ro = self._dispatch_store(project_id, writable=False)
+                board_decision = decision if decision is not None else self._decide_authority(
+                    principal, project_id, requested_scope=scope, allow_proven_unpaired=False,
+                )
+                eff_scope = (board_decision.board_read_scope or scope) if decision is not None else scope
+                lanes_payload = self.lanes_read(project_id, principal, list(args), actor, scope=eff_scope)
+                return dispatch_board.read_board(
+                    area_ro, program_store=None, lanes_payload=lanes_payload,
+                    project_id=project_id, scope=eff_scope, scope_basis=scope_basis, actor=actor,
+                    lane_filter=lane_filter, area_filter=area_filter,
+                    decision=board_decision,
+                    now=now_iso(self.service._now()),
+                )
+            except dispatch_pairing.PairingRefusal as err:
+                raise self._dispatch_error(err) from None
 
     def _memory_wait_inputs(self, project_id):
         from sessions import read_registry
@@ -18789,15 +18812,17 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     @route('GET', r'/v1/projects/(?P<pid>' + ID + r')/board')
     def project_board(self, ctx):
-        """kittrial-5bb.687.1 S1 (C03 / D15 / decision-711): dispatch board read using board-specific S1 read decision."""
+        """kittrial-5bb.687.1 S1 (C03 / C08 / D15 / decision-711 / G09): dispatch board read using board-specific S1 read decision."""
         import dispatch_authority
         import dispatch_pairing
         pid = ctx.params['pid']
         refuse_ambiguous_query(urlsplit(self.path).query, ('lane', 'area', 'idle_minutes'))
         idle_minutes = self._lanes_idle_minutes(ctx.query.get('idle_minutes'))
+        lane_filter = ctx.query.get('lane')
+        area_filter = ctx.query.get('area')
         if hasattr(self.backend, '_decide_authority'):
-            # InProcessBackend (D15 + decision-711): allow configured Q1 web_operators without area membership,
-            # while keeping 404/403 for outsiders and failing closed for program-derived standing!
+            # InProcessBackend (C08 / D15 / decision-711): derive ONE decision, authorize, compute scope,
+            # AND project the board snapshot under ONE consistent self.service.store.lock hold!
             with self.service.store.lock:
                 if pid not in (self.service.state.get('projects') or {}):
                     raise not_found('Project not found')
@@ -18805,25 +18830,63 @@ class ApiHandler(BaseHTTPRequestHandler):
                     board_decision = self.backend._decide_authority(
                         ctx.principal, pid, allow_proven_unpaired=False, check_live=True,
                     )
+                    if not board_decision.is_operator:
+                        self._project(ctx, CAP_READ)
+                    dispatch_pairing.evaluate_board_activation(decision=board_decision, item_label=pid)
+                    scope = board_decision.require_board_read_scope()
                 except dispatch_pairing.PairingRefusal as err:
                     raise self.backend._dispatch_error(err) from None
-                is_web_op = bool(board_decision.is_operator)
-            if not is_web_op:
-                self._project(ctx, CAP_READ)
-            scope, basis, _role = self._board_scope(ctx.principal, pid)
-        else:
-            # Canonical EndpointBackend (D15): verify project existence & live identity, then let endpoint.py
-            # enforce the unified board-specific read decision (Q1 web_operators, Q2 LIVE program PM, or CAP_READ)!
-            with self.service.store.lock:
-                if pid not in (self.service.state.get('projects') or {}):
-                    raise not_found('Project not found')
-                if not dispatch_authority.verify_inprocess_principal_live(
-                    ctx.principal, self.service.state, now=self.service._expiry_now(), raw_now=self.service._raw_now(),
-                ):
-                    raise HttpError(401, 'unauthenticated', 'Authentication is no longer valid')
-            scope, basis = None, None
-        lane_filter = ctx.query.get('lane')
-        area_filter = ctx.query.get('area')
+                if scope == 'all':
+                    if board_decision.is_operator:
+                        basis = 'operator'
+                    elif getattr(ctx.principal, 'via', None) == 'credential':
+                        basis = 'coordinator-grant'
+                    elif getattr(ctx.principal, 'superuser', False):
+                        basis = 'superuser'
+                    else:
+                        basis = 'project-role'
+                else:
+                    basis = 'own'
+                body = self.backend.board_read(
+                    pid, ctx.principal, ['--idle-minutes', str(idle_minutes)],
+                    self._lanes_actor(ctx.principal), scope,
+                    lane_filter=lane_filter, area_filter=area_filter, scope_basis=basis,
+                    decision=board_decision,
+                )
+            return 200, body
+        # Canonical EndpointBackend (D15 / G09): verify project existence, live identity, AND standing/membership
+        # BEFORE invoking endpoint.py (so unprivileged outsiders fail closed 404 without taking interface_lock(SH)!).
+        with self.service.store.lock:
+            if pid not in (self.service.state.get('projects') or {}):
+                raise not_found('Project not found')
+            if not dispatch_authority.verify_inprocess_principal_live(
+                ctx.principal, self.service.state, now=self.service._expiry_now(), raw_now=self.service._raw_now(),
+            ):
+                raise HttpError(401, 'unauthenticated', 'Authentication is no longer valid')
+            raw_wops = self.service.state.get('web_operators')
+            if isinstance(raw_wops, (list, tuple, set)):
+                wops_set = dispatch_authority.normalize_web_operators(raw_wops)
+            elif getattr(self.backend, 'root', None) is not None:
+                wops_set = dispatch_authority.configured_web_operators(self.backend.root)
+            else:
+                wops_set = frozenset()
+            uid_b = getattr(ctx.principal, 'user_id', None)
+            is_su_or_op = bool(getattr(ctx.principal, 'superuser', False) or (uid_b and uid_b in wops_set))
+            if not is_su_or_op:
+                # Could be a LIVE program PM (coordinator/owner on some program project) OR have direct area CAP_READ.
+                memberships_all = self.service.state.get('memberships') or {}
+                has_any_prog_pm = bool(
+                    getattr(ctx.principal, 'via', None) != 'credential'
+                    and uid_b
+                    and any(
+                        isinstance(pm, dict) and pm.get(uid_b) in ('coordinator', 'owner')
+                        for pm in memberships_all.values()
+                    )
+                )
+                if not has_any_prog_pm:
+                    # Direct area CAP_READ check raises exact 404/403 before endpoint.py or interface_lock!
+                    self._project(ctx, CAP_READ)
+        scope, basis = None, None
         body = self.backend.board_read(
             pid, ctx.principal, ['--idle-minutes', str(idle_minutes)],
             self._lanes_actor(ctx.principal), scope,

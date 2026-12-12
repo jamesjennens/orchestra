@@ -3342,7 +3342,7 @@ def execute(rows, task, actor, payload, run, operators=None, journal=None, revie
     dispatch_unlink_prog_board = dctx.get('unlink_program_board')
     import dispatch_authority
     review_decision = dispatch_authority.decision_from_dispatch_context(
-        dctx,
+        dispatch_context,
         actor=actor,
         area_project=(dispatch_area_store.project_id if dispatch_area_store is not None else None),
         area_store=dispatch_area_store,

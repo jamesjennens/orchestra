@@ -11600,22 +11600,35 @@ def dispatch_reconcile_pending(root,project,*,operation_id,task_id,actor,operato
     if not (area_path/'.beads'/'metadata.json').is_file():
         raise ValueError('Unknown/uninitialized project: %s'%project)
 
-    journal=http_authority.OperationJournal(endpoint.journal_path(area_path))
-    entry=journal.lookup(op_id)
-    if not isinstance(entry,dict) or entry.get('state') not in ('unknown','committed'):
-        raise ValueError('dispatch-reconcile-pending refused: operation_id %r is not in unknown or committed journal state'%(op_id,))
-
+    import dispatch_pairing
     import native
-    out,_=native.split(native.run(native.argv(root_p,area_path,actor,['show',tid,'--json']),
-                                  endpoint.environment(root_p)))
-    rows=export_requirements.parse_json(out) if out.strip() else []
-    row=rows[0] if isinstance(rows,list) and rows else (rows if isinstance(rows,dict) else None)
-    if not isinstance(row,dict) or row.get('id')!=tid:
-        raise ValueError('dispatch-reconcile-pending refused: task %r not found in project %s'%(tid,project))
 
     pending_key='create-op-'+op_id
     area_store=dispatch_board.HostDispatchStore(area_path,project)
+    journal=http_authority.OperationJournal(endpoint.journal_path(area_path))
     with endpoint.held_coordination_lock(area_path,shared=False):
+        entry=journal.lookup(op_id)
+        if not isinstance(entry,dict) or entry.get('state') not in ('unknown','committed'):
+            raise ValueError('dispatch-reconcile-pending refused: operation_id %r is not in unknown or committed journal state'%(op_id,))
+        # F9 / G08: when journal entry is 'committed', tie --task-id strictly to envelope stdout created IDs!
+        if entry.get('state')=='committed':
+            env_obj=entry.get('envelope') if isinstance(entry.get('envelope'),dict) else {}
+            env_ids=dispatch_board._extract_task_ids_from_bd([],env_obj.get('stdout') or '')
+            if tid not in env_ids:
+                raise ValueError(
+                    'dispatch-reconcile-pending refused: task %r does not match committed operation %r created task ID(s) %r'
+                    %(tid,op_id,env_ids)
+                )
+        out,_=native.split(native.run(native.argv(root_p,area_path,actor,['show',tid,'--json']),
+                                      endpoint.environment(root_p)))
+        rows=export_requirements.parse_json(out) if out.strip() else []
+        row=rows[0] if isinstance(rows,list) and rows else (rows if isinstance(rows,dict) else None)
+        if not isinstance(row,dict) or row.get('id')!=tid:
+            raise ValueError('dispatch-reconcile-pending refused: task %r not found in project %s'%(tid,project))
+        # F9: require the native bd row to carry the 'security' label!
+        row_labels=dispatch_pairing.extract_native_labels(row)
+        if row_labels is None or not any(str(l).strip().lower()=='security' for l in row_labels):
+            raise ValueError('dispatch-reconcile-pending refused: task %r in project %s does not carry the security label'%(tid,project))
         snap=area_store.read_raw()
         if not isinstance(snap,dict) or pending_key not in (snap.get('pending_security_latches') or {}):
             raise ValueError('dispatch-reconcile-pending refused: pending latch %r not found on %s'%(pending_key,project))

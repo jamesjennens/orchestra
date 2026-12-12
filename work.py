@@ -1882,7 +1882,7 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
             dctx = dispatch_context if isinstance(dispatch_context, dict) else {}
             area_store = dctx.get('area_store') or dispatch_board.HostDispatchStore(path, path.name)
             board_decision = dispatch_authority.decision_from_dispatch_context(
-                dctx, actor=actor, area_project=path.name, area_store=area_store,
+                dispatch_context, actor=actor, area_project=path.name, area_store=area_store,
                 operators=operators, owners=owners,
             )
             eff_board_scope = dctx.get('board_scope') or board_decision.board_read_scope or lanes_scope
@@ -1942,8 +1942,11 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
     cleaned_payload,std_extracted=review_standards.strip_standards_fields(payload)
     std_store=review_standards.HostStandardsStore(path,path.name,shared_loader=review_standards.host_shared_loader_for(path))
     reg_status,_,_=std_store.inspect_register_raw()
+    op_pre = cleaned_payload.get('operation')
+    if reconcile_only and op_pre != 'contribute':
+        return None
     if reg_status=='none':
-        if cleaned_payload.get('operation')=='recommend':
+        if op_pre=='recommend':
             # A reviewer's recommendation (kittrial-5bb.115) is a record beside the review
             # chain: it has its own writer and never passes through the chain's.
             from review_recommendations import execute as recommend
@@ -1954,8 +1957,11 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                       review_writes=review_writes, independent_approval=independent_approval,
                       coordinator_writes=coordinator_writes, owners=owners, verified_web_authority=verified_web_authority,
                       verifiers=verifiers, identity_names=identity_names,
-                      move_coordinator=comment_authority, dispatch_context=dispatch_context)
-        if cleaned_payload.get('operation')=='request-changes':
+                      move_coordinator=comment_authority, dispatch_context=dispatch_context,
+                      **({'reconcile_only': True} if reconcile_only else {}))
+        if reconcile_only and result is None:
+            return None
+        if op_pre=='request-changes':
             # Retry repairs a label update interrupted after the durable review comment.
             run(['update',task,'--remove-label','review-ready','--json'])
         return result
@@ -2019,7 +2025,7 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
                     d_area = dctx.get('area_store') or dispatch_board.HostDispatchStore(path, path.name)
                     d_prog = dctx.get('program_store')
                     rec_decision = dispatch_authority.decision_from_dispatch_context(
-                        dctx, actor=actor, area_project=d_area.project_id, area_store=d_area,
+                        dispatch_context, actor=actor, area_project=d_area.project_id, area_store=d_area,
                         operators=operators, owners=dctx.get('owners') or owners_map,
                     )
                     dispatch_pairing.check_pairing(
@@ -2150,7 +2156,7 @@ def execute(path,actor,action,args,attachments,run,operators=None,verifiers=None
         import dispatch_board as _db_app
         d_area_app = dctx_app.get('area_store') or _db_app.HostDispatchStore(path, path.name)
         approve_decision = dispatch_authority.decision_from_dispatch_context(
-            dctx_app, actor=actor, area_project=d_area_app.project_id, area_store=d_area_app,
+            dispatch_context, actor=actor, area_project=d_area_app.project_id, area_store=d_area_app,
             operators=operators, owners=dctx_app.get('owners') or owners_map,
         )
         if (not already_landed
