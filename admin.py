@@ -5326,15 +5326,23 @@ def backup_project(root,name):
                     interviews_text=None
                     canonical_interviews=root/'backups'/(name+INTERVIEWS_SUFFIX)
                     last_interviews=last_complete_interviews_path(root,name)
+                    move_aside_error=None
                     try:
-                        if canonical_interviews.is_file() and not canonical_interviews.is_symlink():
-                            if not last_interviews.exists() and not last_interviews.is_symlink():
+                        if not canonical_interviews.is_symlink() and canonical_interviews.is_file():
+                            canonical_data,_=complete_interviews_backup(canonical_interviews,name)
+                            if canonical_data is not None:
+                                os.replace(canonical_interviews,last_interviews)
+                            elif not last_interviews.is_symlink() and not last_interviews.exists():
                                 os.replace(canonical_interviews,last_interviews)
                             else:
                                 canonical_interviews.unlink()
-                    except OSError:
-                        pass
+                    except OSError as cleanup_error:
+                        move_aside_error=failure_reason(cleanup_error)
+                        print('failed to move aside stale interviews backup %s for %s: %s'
+                              %(canonical_interviews.name,name,move_aside_error),file=sys.stderr)
                     reason=failure_reason(error)
+                    if move_aside_error:
+                        reason='%s (also failed to move aside %s: %s)'%(reason,canonical_interviews.name,move_aside_error)
                     print('backup of the interviews of %s failed: %s'%(name,reason),file=sys.stderr)
                     _record_interviews_backup_outcome(error=reason)
                 if interviews_temps:
@@ -8163,8 +8171,9 @@ def interviews_backup_outcome(root,source):
     validate_name(source)
     canonical=root/'backups'/(source+INTERVIEWS_SUFFIX)
     fallback=last_complete_interviews_path(root,source)
+    order=(fallback,canonical) if _interviews_backup_failure_reason(root,source) else (canonical,fallback)
     problems=[]
-    for path in (canonical,fallback):
+    for path in order:
         data,problem=complete_interviews_backup(path,source)
         if data is not None:return 'answer',path,data,None
         if problem is not None:problems.append((path,problem))
@@ -8231,7 +8240,10 @@ def restore_interviews(root,source,destination,without_interviews=False):
             return ('Restored %d interview files from %s (previous complete generation; latest interviews '
                     'backup failed: %s).'%(count,rel,failed_reason))
         return ('Restored %d interview files from %s (previous complete generation; canonical interviews '
-                'backup was absent).'%(count,rel))
+                'backup was absent or unusable).'%(count,rel))
+    if failed_reason:
+        return ('Restored %d interview files from %s (latest interviews backup failed: %s; this file '
+                'predates it).'%(count,rel,failed_reason))
     return 'Restored %d interview files from %s (current generation).'%(count,rel)
 
 def last_complete_standards_path(root,name):
@@ -13657,9 +13669,13 @@ def _main():
                 interviews_failed=_interviews_backup_failure_reason(root,args.project)
                 if interviews_outcome=='answer' and interviews_path==last_complete_interviews_path(root,args.project):
                     detail=('latest interviews backup failed: %s'%interviews_failed if interviews_failed
-                            else 'canonical interviews backup is absent')
+                            else 'canonical interviews backup is absent or unusable')
                     print('Warning: restoring interviews for %s from previous complete generation %s (%s).'
                           %(args.project,interviews_path.relative_to(root).as_posix(),detail),file=sys.stderr)
+                elif interviews_outcome=='answer' and interviews_failed:
+                    print('Warning: restoring interviews for %s from %s (latest interviews backup failed: %s; '
+                          'this file predates it).'
+                          %(args.project,interviews_path.relative_to(root).as_posix(),interviews_failed),file=sys.stderr)
                 elif interviews_outcome=='absent' and interviews_failed:
                     print('Warning: no interviews backup will be restored for %s (latest interviews backup failed: '
                           '%s; no previous complete copy exists).'%(args.project,interviews_failed),file=sys.stderr)
