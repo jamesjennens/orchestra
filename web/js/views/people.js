@@ -15,8 +15,24 @@ export const MEMBER_READ_TIMEOUT_MS = 15000;
 export const PEOPLE_FILTER_KEYS = ['project', 'role', 'active', 'q'];
 
 const ALL = 'all';
+const ALL_PROJECTS = null;
+const PROJECT_ID_PREFIX = 'id:';
 const ANY = 'any';
 const VALID_ROLES = ROLE_NAMES.map(([r]) => r);
+
+export function encodeProjectFilter(pid) {
+  if (pid === ALL_PROJECTS || pid === undefined) return ALL;
+  const text = String(pid);
+  if (text === ALL || text.startsWith(PROJECT_ID_PREFIX)) return PROJECT_ID_PREFIX + text;
+  return text;
+}
+
+export function decodeProjectFilter(raw) {
+  if (raw === null || raw === undefined || raw === '' || raw === ALL) return ALL_PROJECTS;
+  const text = String(raw);
+  if (text.startsWith(PROJECT_ID_PREFIX)) return text.slice(PROJECT_ID_PREFIX.length);
+  return text;
+}
 
 export function readPeopleFilters(query, { remembered = null, held = [] } = {}) {
   const get = (k) => {
@@ -24,7 +40,9 @@ export function readPeopleFilters(query, { remembered = null, held = [] } = {}) 
     return v === null || v === '' ? null : v;
   };
   const rawProject = get('project');
-  const project = rawProject || (remembered && held.includes(remembered) ? remembered : ALL);
+  const project = rawProject !== null
+    ? decodeProjectFilter(rawProject)
+    : (remembered && held.includes(remembered) ? remembered : ALL_PROJECTS);
   const rawRole = get('role');
   const role = VALID_ROLES.includes(rawRole) ? rawRole : ANY;
   const rawActive = get('active');
@@ -35,7 +53,7 @@ export function readPeopleFilters(query, { remembered = null, held = [] } = {}) 
 
 export function peopleFilterQuery(f, { remembered = null } = {}) {
   const params = {};
-  if (f.project !== ALL || remembered) params.project = f.project;
+  if (f.project !== ALL_PROJECTS || remembered) params.project = encodeProjectFilter(f.project);
   if (f.role !== ANY) params.role = f.role;
   if (f.active !== ANY) params.active = f.active;
   if (f.q && f.q.trim()) params.q = f.q.trim();
@@ -55,7 +73,7 @@ export function selectProjectsForPeople(projects) {
 export function filterPeople(items, f) {
   const q = (f.q || '').trim().toLowerCase();
   return (items || []).filter((person) => {
-    if (f.project !== ALL) {
+    if (f.project !== ALL_PROJECTS) {
       const membership = person.projects.find((p) => p.id === f.project);
       if (!membership) return false;
       if (f.role !== ANY && membership.role !== f.role) return false;
@@ -73,9 +91,9 @@ export function filterPeople(items, f) {
   });
 }
 
-export function showingParts(f, { projectName = (pid) => pid } = {}) {
+export function showingParts(f, { projectName = (pid) => pid, isUnlisted = false } = {}) {
   const parts = [];
-  if (f.project !== ALL) parts.push(projectName(f.project));
+  if (f.project !== ALL_PROJECTS) parts.push(isUnlisted ? `Project unavailable (${f.project})` : projectName(f.project));
   if (f.role !== ANY) parts.push(`role: ${f.role}`);
   if (f.active === 'yes') parts.push('active');
   if (f.active === 'no') parts.push('disabled');
@@ -86,7 +104,7 @@ export function showingParts(f, { projectName = (pid) => pid } = {}) {
 export function countLine(rows, f, { projectName = (pid) => pid } = {}) {
   const n = rows.length;
   let text = `${n} ${n === 1 ? 'person' : 'people'}`;
-  if (f.project !== ALL) text += ` in ${projectName(f.project)}`;
+  if (f.project !== ALL_PROJECTS) text += ` in ${projectName(f.project)}`;
   if (f.role !== ANY) text += ` (${f.role})`;
   if (f.active === 'yes') text += ' (active)';
   if (f.active === 'no') text += ' (disabled)';
@@ -359,30 +377,51 @@ export async function list(ctx) {
     draw();
   }
 
+  const isUnlistedProject = () => ctx.projectsRead !== false && f.project !== ALL_PROJECTS && !projectById(f.project);
+
+  const showingTextEl = h('span', { 'data-showing-text': '' });
+  const showingChangeBtn = h('button', { type: 'button', class: 'link', 'data-action': 'change-filters', onclick: () => {
+    const first = filtersEl && filtersEl.querySelector('select');
+    if (first && typeof first.focus === 'function') first.focus();
+  } }, 'change');
+  const showingAllBtn = h('button', { type: 'button', class: 'link', 'data-action': 'show-all', onclick: () => {
+    setFilters({ project: ALL_PROJECTS, role: ANY, active: ANY, q: '' });
+    syncFilterControls();
+  } }, 'show all projects');
+  const showingEl = h('p', { class: 'small', 'data-showing': '' },
+    'Showing: ', showingTextEl, ' · ', showingChangeBtn, ' · ', showingAllBtn);
+
   function renderShowing() {
-    const parts = showingParts(f, { projectName });
+    const parts = showingParts(f, { projectName, isUnlisted: isUnlistedProject() });
     if (!parts.length) {
       showingHost.replaceChildren();
       return;
     }
-    showingHost.replaceChildren(
-      h('p', { class: 'small', 'data-showing': '' },
-        'Showing: ', parts.join(' · '), ' · ',
-        h('button', { type: 'button', class: 'link', 'data-action': 'change-filters', onclick: () => {
-          const first = filtersEl && filtersEl.querySelector('select');
-          if (first && typeof first.focus === 'function') first.focus();
-        } }, 'change'),
-        ' · ',
-        h('button', { type: 'button', class: 'link', 'data-action': 'show-all', onclick: () => {
-          setFilters({ project: ALL, role: ANY, active: ANY, q: '' });
-          syncFilterControls();
-        } }, 'show all projects')));
+    showingTextEl.textContent = parts.join(' · ');
+    if (showingHost.firstChild !== showingEl) {
+      showingHost.replaceChildren(showingEl);
+    }
+  }
+
+  function pruneUnlistedOption() {
+    if (!filtersEl || isUnlistedProject()) return;
+    const stale = filtersEl.all
+      ? filtersEl.all((e) => e.tagName === 'OPTION' && e.attributes['data-unlisted-project'] === 'true')
+      : Array.from(filtersEl.querySelectorAll('option[data-unlisted-project="true"]'));
+    for (const opt of stale) opt.remove();
   }
 
   function buildFilters() {
-    const projSelect = h('select', { 'aria-label': 'Filter by project', 'data-people-filter': 'project', onchange: (e) => setFilters({ project: e.target.value }) },
-      h('option', { value: ALL, selected: f.project === ALL ? true : null }, 'All projects'),
-      projects.map((p, idx) => h('option', { value: p.id, selected: f.project === p.id ? true : null },
+    const unlistedOpt = isUnlistedProject()
+      ? h('option', { value: encodeProjectFilter(f.project), selected: true, 'data-unlisted-project': 'true' }, `${f.project} (unavailable)`)
+      : null;
+    const projSelect = h('select', { 'aria-label': 'Filter by project', 'data-people-filter': 'project', onchange: (e) => {
+      setFilters({ project: decodeProjectFilter(e.target.value) });
+      pruneUnlistedOption();
+    } },
+      h('option', { value: ALL, selected: f.project === ALL_PROJECTS ? true : null }, 'All projects'),
+      unlistedOpt,
+      projects.map((p, idx) => h('option', { value: encodeProjectFilter(p.id), selected: f.project === p.id ? true : null },
         idx >= MAX_PEOPLE_PROJECTS ? `${p.name || p.id} (not loaded here)` : (p.name || p.id))));
     const roleSelect = h('select', { 'aria-label': 'Filter by role', 'data-people-filter': 'role', onchange: (e) => setFilters({ role: e.target.value }) },
       h('option', { value: ANY, selected: f.role === ANY ? true : null }, 'Any'),
@@ -409,12 +448,13 @@ export async function list(ctx) {
 
   function syncFilterControls() {
     if (!filtersEl) return;
+    pruneUnlistedOption();
     const setVal = (key, val) => {
       const el = filtersEl.all ? filtersEl.all((e) => e.attributes['data-people-filter'] === key)[0]
         : filtersEl.querySelector(`[data-people-filter="${key}"]`);
       if (el) el.value = val;
     };
-    setVal('project', f.project);
+    setVal('project', encodeProjectFilter(f.project));
     setVal('role', f.role);
     setVal('active', f.active);
     setVal('q', f.q);
@@ -433,7 +473,7 @@ export async function list(ctx) {
     }
     if (state.pagedProjects.length) {
       nodes.push(h('div', { class: 'banner info', role: 'status', 'data-people-paged': 'true' },
-        `Some members were not loaded because their list exceeded one page: ${state.pagedProjects.join(', ')}. Open each project’s People page to see everyone.`));
+        `More members exist than fit on one page for: ${state.pagedProjects.join(', ')}. Only the first page is shown here and on each project’s People page.`));
     }
     if (state.failedProjects.length) {
       nodes.push(h('div', { class: 'banner warn', role: 'status', 'data-people-failed': 'true' },
@@ -486,7 +526,21 @@ export async function list(ctx) {
       tableHost.replaceChildren(h('div', { class: 'panel-body' }, errorState(state.error, load)));
       return;
     }
-    if (ctx.projectsRead !== false && f.project !== ALL && projectById(f.project) && !state.loadedProjectIds.has(f.project)) {
+    if (isUnlistedProject()) {
+      countHost.replaceChildren();
+      tableHost.removeAttribute('aria-busy');
+      tableHost.replaceChildren(
+        h('div', { class: 'panel-body', 'data-people-unavailable': 'true' },
+          empty(
+            'Project not available',
+            `The project “${f.project}” is not in your project list, or you do not have access to it.`,
+            h('button', { type: 'button', class: 'primary', 'data-action': 'show-all-unavailable', onclick: () => {
+              setFilters({ project: ALL_PROJECTS, role: ANY, active: ANY, q: '' });
+              syncFilterControls();
+            } }, 'Show all projects'))));
+      return;
+    }
+    if (ctx.projectsRead !== false && f.project !== ALL_PROJECTS && projectById(f.project) && !state.loadedProjectIds.has(f.project)) {
       countHost.replaceChildren();
       tableHost.removeAttribute('aria-busy');
       const name = projectName(f.project);
@@ -498,7 +552,7 @@ export async function list(ctx) {
             h('a', { class: 'btn primary', href: ctx.href(`/p/${f.project}/people`), 'data-unread-project-link': f.project }, `Open ${name}’s People page`))));
       return;
     }
-    const targetPending = f.project !== ALL && state.pendingProjectIds.has(f.project);
+    const targetPending = f.project !== ALL_PROJECTS && state.pendingProjectIds.has(f.project);
     const hasPartialData = state.loaded || state.completedCount > 0 || (su && state.accountsLoaded);
     if (targetPending || !hasPartialData) {
       countHost.replaceChildren();
